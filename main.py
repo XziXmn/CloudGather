@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Optional
 
 import requests
-from flask import Flask, render_template
+from flask import Flask, jsonify, render_template, request
 
+from core.bot_auth import BotAuthManager
 from core.log_manager import LogManager
 from core.scheduler import TaskScheduler
 from version import __version__
@@ -243,8 +244,11 @@ def create_app(config_path: Optional[str] = None,
 
     app = Flask(__name__, static_folder='static', template_folder='html')
 
+    bot_auth = BotAuthManager(str(Path(config_path).parent / "bot_config.json"))
+
     store = {
         "scheduler": scheduler,
+        "bot_auth": bot_auth,
         "log_manager": log_manager,
         "log_handler": log_manager.log,
         "config_path": config_path,
@@ -262,20 +266,41 @@ def create_app(config_path: Optional[str] = None,
     from api.settings import settings_bp, init_settings_bp
     from api.strm import strm_bp, init_strm_bp
     from api.runs import runs_bp, init_runs_bp
+    from api.bot import bot_bp, init_bot_bp
 
     init_status_bp(scheduler, config_path, IS_DOCKER, VERSION)
     init_tasks_bp(
         scheduler, log_manager.log, IS_DOCKER, {}, None, log_manager=log_manager
     )
-    init_settings_bp(IS_DOCKER, config_dir=str(Path(config_path).parent))
+    init_settings_bp(
+        IS_DOCKER, config_dir=str(Path(config_path).parent), bot_auth=bot_auth
+    )
     init_strm_bp(scheduler, log_manager.log)
     init_runs_bp(scheduler)
+    init_bot_bp(scheduler, bot_auth)
 
     app.register_blueprint(status_bp, url_prefix='/api')
     app.register_blueprint(tasks_bp, url_prefix='/api')
     app.register_blueprint(settings_bp, url_prefix='/api')
     app.register_blueprint(strm_bp, url_prefix='/api')
     app.register_blueprint(runs_bp, url_prefix='/api')
+    app.register_blueprint(bot_bp, url_prefix='/api/bot/v1')
+
+    @app.before_request
+    def _block_bot_token_on_admin_routes():
+        """Bot 凭据只能访问 Bot 入口，禁止越权管理接口。"""
+        path = request.path or ''
+        if path.startswith('/api/bot/v1/'):
+            return None
+        header = request.headers.get('Authorization', '')
+        if header.lower().startswith('bearer '):
+            token = header[7:].strip()
+            if token.startswith('cgbot_'):
+                return jsonify({
+                    'success': False,
+                    'error': 'BOT_TOKEN_NOT_ALLOWED_ON_ADMIN_ROUTE',
+                }), 403
+        return None
 
     @app.route('/')
     def index():
@@ -322,6 +347,22 @@ def create_app(config_path: Optional[str] = None,
             store["lock_handle"] = acquire_scheduler_lock(lock_path)
         scheduler.start()
 
+    return app
+
+
+def create_bot_app(scheduler, bot_auth, log_handler=None, version: str = None) -> Flask:
+    """构建只注册 Bot 蓝图的独立应用（不含任何管理路由）。"""
+    app = Flask(__name__, static_folder='static', template_folder='html')
+    app.extensions['cloudgather'] = {
+        'scheduler': scheduler,
+        'bot_auth': bot_auth,
+        'log_handler': log_handler,
+        'version': version or VERSION,
+    }
+
+    from api.bot import bot_bp, init_bot_bp
+    init_bot_bp(scheduler, bot_auth)
+    app.register_blueprint(bot_bp, url_prefix='/api/bot/v1')
     return app
 
 

@@ -53,3 +53,10 @@ def get_is_docker(bp: Any, default: bool = False) -> bool:
     if store and "is_docker" in store:
         return bool(store["is_docker"])
     return bool(getattr(bp, "is_docker", default))
+
+
+def get_bot_auth(bp: Any):
+    store = _extension_store()
+    if store and store.get("bot_auth") is not None:
+        return store["bot_auth"]
+    return getattr(bp, "bot_auth", None)

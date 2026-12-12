@@ -11,6 +11,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, request
 import requests
 
+from api.context import get_bot_auth
 from core.config_store import atomic_write_json, safe_load_json
 from core.webdav_client import WebDavClient
 
@@ -26,16 +27,20 @@ settings_bp = Blueprint('settings', __name__)
 _is_docker = False
 
 
-def init_settings_bp(is_docker: bool, config_dir: Optional[str] = None):
+def init_settings_bp(is_docker: bool, config_dir: Optional[str] = None,
+                     bot_auth=None):
     """初始化设置蓝图。
 
     Args:
         is_docker: 是否运行在 Docker 环境
         config_dir: 可选配置目录；提供时统一改写四个模块级配置路径
+        bot_auth: 可选的 Bot 凭据管理器（不传时按配置目录懒加载）
     """
     global _is_docker, OPENLIST_CONFIG_PATH, WEBDAV_CONFIG_PATH
     global EXTENSIONS_CONFIG_PATH, SYSTEM_CONFIG_PATH
     _is_docker = is_docker
+    settings_bp.bot_auth = bot_auth
+    settings_bp.config_dir = Path(config_dir) if config_dir else None
 
     if config_dir:
         config_path = Path(config_dir)
@@ -471,6 +476,90 @@ def save_system_config(config: dict) -> bool:
         return True
     logging.error(f"保存系统配置失败: {SYSTEM_CONFIG_PATH}")
     return False
+
+
+def _get_bot_manager():
+    """获取 Bot 管理器：优先使用注入实例，否则按配置目录懒加载。"""
+    manager = get_bot_auth(settings_bp)
+    if manager is not None:
+        return manager
+
+    config_dir = getattr(settings_bp, 'config_dir', None) or SYSTEM_CONFIG_PATH.parent
+    from core.bot_auth import BotAuthManager
+    manager = BotAuthManager(Path(config_dir) / 'bot_config.json')
+    settings_bp.bot_auth = manager
+    return manager
+
+
+@settings_bp.route('/settings/bot', methods=['GET'])
+def api_get_bot_settings():
+    """读取 Bot 设置（凭据只显示前缀，绝不返回摘要）。"""
+    manager = _get_bot_manager()
+    return jsonify({'success': True, **manager.get_public_config()})
+
+
+@settings_bp.route('/settings/bot', methods=['POST'])
+def api_update_bot_settings():
+    """更新 Bot 开关与限流。"""
+    manager = _get_bot_manager()
+    data = request.get_json(silent=True) or {}
+    try:
+        config = manager.update_settings(
+            enabled=data.get('enabled'),
+            rate_limit_per_minute=data.get('rate_limit_per_minute'),
+        )
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    return jsonify({'success': True, **config})
+
+
+@settings_bp.route('/settings/bot/principals', methods=['POST'])
+def api_create_bot_principal():
+    """创建 Bot 凭据，明文 token 仅在此响应中出现一次。"""
+    manager = _get_bot_manager()
+    data = request.get_json(silent=True) or {}
+    try:
+        principal, token = manager.create_principal(
+            name=data.get('name'),
+            scopes=data.get('scopes'),
+            allowed_task_ids=data.get('allowed_task_ids'),
+        )
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    return jsonify({'success': True, 'principal': principal, 'token': token})
+
+
+@settings_bp.route('/settings/bot/principals/<principal_id>/rotate', methods=['POST'])
+def api_rotate_bot_principal(principal_id: str):
+    """轮换凭据，旧 token 立即失效。"""
+    manager = _get_bot_manager()
+    try:
+        result = manager.rotate_principal(principal_id)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    if result is None:
+        return jsonify({'success': False, 'error': '凭据不存在'}), 404
+    principal, token = result
+    return jsonify({'success': True, 'principal': principal, 'token': token})
+
+
+@settings_bp.route('/settings/bot/principals/<principal_id>/revoke', methods=['POST'])
+def api_revoke_bot_principal(principal_id: str):
+    """撤销凭据。"""
+    manager = _get_bot_manager()
+    principal = manager.revoke_principal(principal_id)
+    if principal is None:
+        return jsonify({'success': False, 'error': '凭据不存在'}), 404
+    return jsonify({'success': True, 'principal': principal})
+
+
+@settings_bp.route('/settings/bot/principals/<principal_id>', methods=['DELETE'])
+def api_delete_bot_principal(principal_id: str):
+    """删除凭据。"""
+    manager = _get_bot_manager()
+    if not manager.delete_principal(principal_id):
+        return jsonify({'success': False, 'error': '凭据不存在'}), 404
+    return jsonify({'success': True})
 
 
 @settings_bp.route('/settings/system', methods=['GET'])

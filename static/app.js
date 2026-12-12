@@ -87,6 +87,7 @@ function switchView(view, navEl = null) {
         loadWebDavConfig();
         loadFileExtensions();
         loadSystemConfig();
+        loadBotSettings();
     }
 }
 
@@ -1874,6 +1875,191 @@ async function loadWebDavConfig() {
 /**
  * 保存所有设置
  */
+/* ================= 智能 Bot 接入（只读） ================= */
+async function loadBotSettings() {
+    const container = document.getElementById('bot-principals-container');
+    if (!container) return;
+
+    try {
+        const response = await fetch('/api/settings/bot');
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '加载 Bot 设置失败');
+        }
+
+        const enabledEl = document.getElementById('bot-enabled');
+        const rateEl = document.getElementById('bot-rate-limit');
+        if (enabledEl) enabledEl.checked = !!data.enabled;
+        if (rateEl) rateEl.value = data.rate_limit_per_minute || 60;
+
+        const principals = data.principals || [];
+        const emptyEl = document.getElementById('bot-principals-empty');
+        if (emptyEl) emptyEl.classList.toggle('hidden', principals.length > 0);
+
+        container.innerHTML = principals.map(item => {
+            const scopes = (item.scopes || [])
+                .map(scope => `<span class="text-xs px-2 py-1 bg-gray-100 rounded mr-1">${escapeHtml(scope)}</span>`)
+                .join('');
+            const taskIds = (item.allowed_task_ids || []).map(id => escapeHtml(id)).join(', ');
+            const state = item.revoked
+                ? '<span class="status-badge status-error"><i class="fas fa-ban mr-1"></i>已撤销</span>'
+                : '<span class="status-badge status-running"><i class="fas fa-check mr-1"></i>有效</span>';
+            const actions = item.revoked
+                ? `<button class="btn btn-secondary text-xs" onclick="deleteBotPrincipal('${escapeJsAttr(item.id)}')"><i class="fas fa-trash"></i>删除</button>`
+                : `<button class="btn btn-secondary text-xs" onclick="rotateBotPrincipal('${escapeJsAttr(item.id)}')"><i class="fas fa-rotate"></i>轮换</button>
+                   <button class="btn btn-secondary text-xs border-red-500 text-red-500" onclick="revokeBotPrincipal('${escapeJsAttr(item.id)}')"><i class="fas fa-ban"></i>撤销</button>`;
+            const lastUsed = item.last_used_at
+                ? `<div class="text-xs text-gray-400 mt-1">最近使用: ${formatRunTime(item.last_used_at)}</div>`
+                : '';
+            return `
+                <tr>
+                    <td class="px-4 py-3 text-sm">${escapeHtml(item.name)}${lastUsed}</td>
+                    <td class="px-4 py-3 text-xs font-mono">${escapeHtml(item.token_prefix)}…</td>
+                    <td class="px-4 py-3">${scopes}</td>
+                    <td class="px-4 py-3 text-xs font-mono break-all">${taskIds || '-'}</td>
+                    <td class="px-4 py-3">${state}</td>
+                    <td class="px-4 py-3">${actions}</td>
+                </tr>
+            `;
+        }).join('');
+    } catch (error) {
+        console.error('加载 Bot 设置失败:', error);
+        showNotification(error.message || '加载 Bot 设置失败', 'error');
+    }
+}
+
+async function saveBotSettings() {
+    const enabledEl = document.getElementById('bot-enabled');
+    const rateEl = document.getElementById('bot-rate-limit');
+    try {
+        const response = await fetch('/api/settings/bot', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                enabled: enabledEl ? enabledEl.checked : false,
+                rate_limit_per_minute: parseInt(rateEl ? rateEl.value : '60', 10) || 60
+            })
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '保存失败');
+        }
+        showNotification(`Bot 接口已${data.enabled ? '启用' : '关闭'}`, 'success');
+        loadBotSettings();
+    } catch (error) {
+        showNotification(error.message || '保存 Bot 设置失败', 'error');
+    }
+}
+
+async function createBotPrincipal() {
+    const nameEl = document.getElementById('bot-new-name');
+    const tasksEl = document.getElementById('bot-new-tasks');
+    const name = (nameEl ? nameEl.value : '').trim();
+    if (!name) {
+        showNotification('请填写凭据名称', 'warning');
+        return;
+    }
+    const taskIds = (tasksEl ? tasksEl.value : '').trim() || '*';
+
+    try {
+        const response = await fetch('/api/settings/bot/principals', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, allowed_task_ids: taskIds })
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '创建凭据失败');
+        }
+        showBotTokenBanner(data.token, data.principal && data.principal.name);
+        if (nameEl) nameEl.value = '';
+        showNotification('凭据已创建', 'success');
+        loadBotSettings();
+    } catch (error) {
+        showNotification(error.message || '创建凭据失败', 'error');
+    }
+}
+
+async function rotateBotPrincipal(principalId) {
+    if (!principalId || !confirm('轮换后旧凭据立即失效，确认继续？')) return;
+    try {
+        const response = await fetch(`/api/settings/bot/principals/${encodeURIComponent(principalId)}/rotate`, {
+            method: 'POST'
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '轮换失败');
+        }
+        showBotTokenBanner(data.token, data.principal && data.principal.name);
+        showNotification('凭据已轮换', 'success');
+        loadBotSettings();
+    } catch (error) {
+        showNotification(error.message || '轮换凭据失败', 'error');
+    }
+}
+
+async function revokeBotPrincipal(principalId) {
+    if (!principalId || !confirm('撤销后该凭据将立即失效，确认继续？')) return;
+    try {
+        const response = await fetch(`/api/settings/bot/principals/${encodeURIComponent(principalId)}/revoke`, {
+            method: 'POST'
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '撤销失败');
+        }
+        showNotification('凭据已撤销', 'success');
+        loadBotSettings();
+    } catch (error) {
+        showNotification(error.message || '撤销凭据失败', 'error');
+    }
+}
+
+async function deleteBotPrincipal(principalId) {
+    if (!principalId || !confirm('确认删除该凭据记录？')) return;
+    try {
+        const response = await fetch(`/api/settings/bot/principals/${encodeURIComponent(principalId)}`, {
+            method: 'DELETE'
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '删除失败');
+        }
+        showNotification('凭据已删除', 'success');
+        loadBotSettings();
+    } catch (error) {
+        showNotification(error.message || '删除凭据失败', 'error');
+    }
+}
+
+function showBotTokenBanner(token, label) {
+    const banner = document.getElementById('bot-token-banner');
+    const valueEl = document.getElementById('bot-token-value');
+    const labelEl = document.getElementById('bot-token-label');
+    if (!banner || !valueEl) return;
+    valueEl.textContent = token || '';
+    if (labelEl) labelEl.textContent = label ? `（${label}）` : '';
+    banner.classList.remove('hidden');
+}
+
+function hideBotTokenBanner() {
+    const banner = document.getElementById('bot-token-banner');
+    const valueEl = document.getElementById('bot-token-value');
+    if (valueEl) valueEl.textContent = '';
+    if (banner) banner.classList.add('hidden');
+}
+
+async function copyBotToken() {
+    const valueEl = document.getElementById('bot-token-value');
+    if (!valueEl) return;
+    try {
+        await navigator.clipboard.writeText(valueEl.textContent || '');
+        showNotification('已复制凭据', 'success');
+    } catch (error) {
+        showNotification('复制失败，请手动选择复制', 'error');
+    }
+}
+
 async function saveAllSettings() {
     // 禁用保存按钮防止重复点击
     const btn = document.querySelector('#view-system-settings .btn-primary');
