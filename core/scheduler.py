@@ -10,6 +10,7 @@ import threading
 import time
 import os
 import shutil
+import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1197,14 +1198,21 @@ class TaskScheduler:
             # 幂等必须优先于活动运行检查：同键同请求重放时应返回原 run，
             # 而不是因为任务仍在排队/运行而报 ALREADY_ACTIVE。
             if idempotency_key:
-                existing = self.db.lookup_idempotency_key(principal, idempotency_key)
+                try:
+                    existing = self.db.lookup_idempotency_key(principal, idempotency_key)
+                except sqlite3.Error as exc:
+                    return False, f"DB_ERROR: {exc}", None
                 if existing:
                     if (existing.get('request_hash') or '') == (request_hash or ''):
                         return True, "IDEMPOTENT_REPLAY", existing.get('run')
                     return False, "IDEMPOTENCY_CONFLICT", existing.get('run')
 
             if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
-                return False, "ALREADY_ACTIVE", self.db.get_active_run(task_id, system_key)
+                try:
+                    active_run = self.db.get_active_run(task_id, system_key)
+                except sqlite3.Error as exc:
+                    return False, f"DB_ERROR: {exc}", None
+                return False, "ALREADY_ACTIVE", active_run
             if task.status == TaskStatus.WAITING_RECOVERY and trigger_source == 'schedule':
                 # 等待恢复期间保留一个等待项，合并定时触发（手动/恢复仍可入队）
                 return False, "任务正在等待存储恢复，合并本次定时触发", None

@@ -89,6 +89,7 @@ function switchView(view, navEl = null) {
         loadSystemConfig();
         loadBotSettings();
         loadDeletionPreview();
+        loadBackups();
     }
 }
 
@@ -2132,6 +2133,117 @@ async function loadBotAuditLogs() {
     } catch (error) {
         console.error('加载 Bot 审计日志失败:', error);
         showNotification(error.message || '加载审计日志失败', 'error');
+    }
+}
+
+/* ================= 备份与恢复 ================= */
+async function loadBackups() {
+    const container = document.getElementById('backups-container');
+    if (!container) return;
+
+    try {
+        const response = await fetch('/api/backups');
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '加载备份列表失败');
+        }
+        const items = data.items || [];
+        const emptyEl = document.getElementById('backups-empty');
+        if (emptyEl) emptyEl.classList.toggle('hidden', items.length > 0);
+
+        container.innerHTML = items.map(item => {
+            const idAttr = escapeJsAttr(item.backup_id || '');
+            const schema = item.schema_version !== undefined && item.schema_version !== null
+                ? item.schema_version : '-';
+            return `
+                <tr>
+                    <td class="px-4 py-3 text-xs text-gray-500">${formatRunTime(item.created_at)}</td>
+                    <td class="px-4 py-3 text-xs font-mono break-all">${escapeHtml(item.backup_id || '-')}</td>
+                    <td class="px-4 py-3 text-xs">${escapeHtml(item.app_version || '-')} / schema ${escapeHtml(schema)}</td>
+                    <td class="px-4 py-3 text-xs">${escapeHtml(item.file_count || 0)} 个 / ${formatBytes(item.total_size || 0)}</td>
+                    <td class="px-4 py-3 text-xs text-gray-500 break-all">${escapeHtml(item.note || '-')}</td>
+                    <td class="px-4 py-3">
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <button class="btn btn-secondary text-xs" onclick="verifyBackup('${idAttr}')"><i class="fas fa-shield-halved"></i>校验</button>
+                            <button class="btn btn-secondary text-xs border-red-500 text-red-500" onclick="restoreBackup('${idAttr}')"><i class="fas fa-rotate-left"></i>恢复</button>
+                        </div>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+    } catch (error) {
+        console.error('加载备份列表失败:', error);
+        showNotification(error.message || '加载备份列表失败', 'error');
+    }
+}
+
+async function createBackup() {
+    const noteEl = document.getElementById('backup-note');
+    const note = (noteEl ? noteEl.value : '').trim();
+    try {
+        const response = await fetch('/api/backups', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ note })
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '创建备份失败');
+        }
+        const backup = data.backup || {};
+        if (noteEl) noteEl.value = '';
+        showNotification(`备份已创建：${backup.backup_id || ''}`, 'success');
+        loadBackups();
+    } catch (error) {
+        showNotification(error.message || '创建备份失败', 'error');
+    }
+}
+
+async function verifyBackup(backupId) {
+    if (!backupId) return null;
+    try {
+        const response = await fetch(`/api/backups/${encodeURIComponent(backupId)}/verify`, {
+            method: 'POST'
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '校验备份失败');
+        }
+        const result = data.result || {};
+        if (result.valid) {
+            showNotification(`备份校验通过（${result.checked_files || 0} 个文件）`, 'success');
+        } else {
+            const reason = (result.errors || []).join('；') || '未知原因';
+            showNotification(`备份校验失败：${reason}`, 'error');
+        }
+        return result;
+    } catch (error) {
+        showNotification(error.message || '校验备份失败', 'error');
+        return null;
+    }
+}
+
+async function restoreBackup(backupId) {
+    if (!backupId) return;
+    if (!confirm('恢复会覆盖当前配置与数据库（恢复前会自动创建安全备份），确认继续？')) return;
+    try {
+        const response = await fetch(`/api/backups/${encodeURIComponent(backupId)}/restore`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ confirm: true })
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '恢复备份失败');
+        }
+        showNotification(`备份已恢复，安全快照：${data.safety_backup_id || '-'}`, 'success');
+        loadBackups();
+        loadTasks();
+        loadSystemConfig();
+        loadBotSettings();
+        loadDeletionPreview();
+    } catch (error) {
+        showNotification(error.message || '恢复备份失败', 'error');
     }
 }
 

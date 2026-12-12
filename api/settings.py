@@ -12,6 +12,13 @@ from flask import Blueprint, jsonify, request
 import requests
 
 from api.context import get_bot_auth, get_scheduler
+from core.backup import (
+    BackupConflictError,
+    create_backup,
+    list_backups,
+    restore_backup,
+    verify_backup,
+)
 from core.config_store import atomic_write_json, safe_load_json
 from core.webdav_client import WebDavClient
 
@@ -498,6 +505,14 @@ def _get_bot_manager():
     return manager
 
 
+def _get_config_dir() -> Path:
+    """当前配置目录（与 init_settings_bp 注入的目录保持一致）。"""
+    configured = getattr(settings_bp, 'config_dir', None)
+    if configured:
+        return Path(configured)
+    return SYSTEM_CONFIG_PATH.parent
+
+
 @settings_bp.route('/settings/bot', methods=['GET'])
 def api_get_bot_settings():
     """读取 Bot 设置（凭据只显示前缀，绝不返回摘要）。"""
@@ -594,6 +609,68 @@ def api_list_bot_audits():
         limit=limit, principal_id=principal_id, action=action,
     )
     return jsonify({'success': True, 'items': items})
+
+
+# ==================== 备份与恢复（v1.0.0-rc1） ====================
+
+@settings_bp.route('/backups', methods=['GET'])
+def api_list_backups():
+    """列出全部可用备份摘要。"""
+    config_dir = _get_config_dir()
+    return jsonify({'success': True, 'items': list_backups(config_dir)})
+
+
+@settings_bp.route('/backups', methods=['POST'])
+def api_create_backup():
+    """创建一份在线备份。"""
+    data = request.get_json(silent=True) or {}
+    note = data.get('note') or ''
+    if not isinstance(note, str):
+        return jsonify({'success': False, 'error': '备注必须是字符串'}), 400
+    try:
+        backup = create_backup(_get_config_dir(), note=note)
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'创建备份失败: {exc}'}), 500
+    return jsonify({'success': True, 'backup': backup})
+
+
+@settings_bp.route('/backups/<backup_id>/verify', methods=['POST'])
+def api_verify_backup(backup_id: str):
+    """校验指定备份的文件摘要与数据库完整性。"""
+    config_dir = _get_config_dir()
+    try:
+        from core.backup import _resolve_backup_dir
+        directory = _resolve_backup_dir(config_dir / 'backups', backup_id)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    if not directory.is_dir():
+        return jsonify({'success': False, 'error': '备份不存在'}), 404
+    return jsonify({'success': True, 'result': verify_backup(directory)})
+
+
+@settings_bp.route('/backups/<backup_id>/restore', methods=['POST'])
+def api_restore_backup(backup_id: str):
+    """恢复备份：必须显式 confirm，且拒绝活动运行期间在线恢复。"""
+    data = request.get_json(silent=True) or {}
+    if data.get('confirm') is not True:
+        return jsonify({'success': False, 'error': '恢复操作需要 confirm=true 确认'}), 400
+
+    config_dir = _get_config_dir()
+    scheduler = get_scheduler(settings_bp)
+    bot_auth = get_bot_auth(settings_bp)
+    try:
+        result = restore_backup(
+            backup_id, config_dir, scheduler=scheduler, bot_auth=bot_auth,
+        )
+    except FileNotFoundError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 404
+    except BackupConflictError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except Exception as exc:
+        return jsonify({'success': False, 'error': f'恢复失败: {exc}'}), 500
+    return jsonify({'success': True, **result})
 
 
 @settings_bp.route('/settings/system', methods=['GET'])

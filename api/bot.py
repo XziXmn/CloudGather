@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -546,7 +547,10 @@ def bot_start_run(scheduler, principal, bot_auth, task_id: str,
 
     db = _db(scheduler)
     if db is not None and hasattr(db, 'lookup_idempotency_key'):
-        existing = db.lookup_idempotency_key(principal_id, idem)
+        try:
+            existing = db.lookup_idempotency_key(principal_id, idem)
+        except sqlite3.Error:
+            return _fail(503, "STORAGE_ERROR", "运行记录存储不可用，请稍后重试")
         if existing:
             if (existing.get('request_hash') or '') == request_hash:
                 payload, status, headers = _start_run_accepted(

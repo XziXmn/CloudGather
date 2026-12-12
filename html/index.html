@@ -846,6 +846,55 @@
                                 </div>
                             </div>
                         </div>
+
+                        <!-- 配置与数据库备份 -->
+                        <div class="card lg:col-span-2">
+                            <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
+                                <div>
+                                    <h3 class="font-bold text-lg flex items-center gap-2">
+                                        <i class="fas fa-box-archive text-indigo-500"></i>配置与数据库备份
+                                    </h3>
+                                    <p class="text-sm text-gray-500 mt-1">在线快照任务配置、运行记录与 Bot 设置，恢复前自动校验并留安全副本</p>
+                                </div>
+                            </div>
+
+                            <div class="p-3 bg-yellow-50 border border-yellow-200 rounded-lg mb-4">
+                                <p class="text-xs text-yellow-700 flex items-start gap-2">
+                                    <i class="fas fa-triangle-exclamation mt-0.5"></i>
+                                    <span>备份使用 SQLite 在线快照并记录每个文件的 SHA-256；恢复前会再次校验摘要与数据库完整性，并自动创建 <code>pre-restore</code> 安全快照。只要存在运行中或排队中的任务，在线恢复会被拒绝，请先等待完成或取消任务。</span>
+                                </p>
+                            </div>
+
+                            <div class="flex items-end gap-3 flex-wrap mb-4">
+                                <div class="flex-1 min-w-[240px]">
+                                    <label class="block text-sm text-gray-600 mb-2">备注（可选）</label>
+                                    <input type="text" id="backup-note" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-indigo-400 outline-none bg-white" placeholder="例如: 升级前快照" maxlength="200">
+                                </div>
+                                <button onclick="createBackup()" class="btn btn-primary text-sm"><i class="fas fa-box-archive"></i>立即备份</button>
+                                <button onclick="loadBackups()" class="btn btn-secondary text-sm"><i class="fas fa-rotate"></i>刷新列表</button>
+                            </div>
+
+                            <div class="overflow-x-auto">
+                                <table class="w-full text-sm text-left">
+                                    <thead class="text-xs uppercase history-table-head">
+                                        <tr>
+                                            <th class="px-4 py-3">时间</th>
+                                            <th class="px-4 py-3">备份编号</th>
+                                            <th class="px-4 py-3">版本 / Schema</th>
+                                            <th class="px-4 py-3">文件 / 大小</th>
+                                            <th class="px-4 py-3">备注</th>
+                                            <th class="px-4 py-3">操作</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="backups-container" class="history-table-body">
+                                    </tbody>
+                                </table>
+                            </div>
+                            <div id="backups-empty" class="text-gray-500 text-center py-8 hidden">
+                                <i class="fas fa-box-archive text-3xl mb-2 opacity-20"></i>
+                                <p class="text-sm">尚未创建备份</p>
+                            </div>
+                        </div>
                     </div>
                 </section>
 
