@@ -71,7 +71,10 @@ class LogManager:
         with self._lock:
             self._append_locked("general", entry)
             if context:
-                self._append_locked(context[0], entry)
+                task_entry = entry
+                if context[1]:
+                    task_entry = f"[run:{str(context[1])[:8]}] {entry}"
+                self._append_locked(context[0], task_entry)
 
     def log_for_task(self, task_id: str, message: str, run_id: Optional[str] = None):
         """显式写入指定任务的日志（不依赖线程上下文）。"""

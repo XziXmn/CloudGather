@@ -158,6 +158,12 @@
         [data-theme="dark"] .bg-yellow-50 .text-gray-700,
         [data-theme="dark"] .bg-yellow-50 .text-gray-600 { color: #e5e7eb; }
         [data-theme="dark"] .bg-yellow-50 .text-gray-500 { color: #cbd5e1; }
+        /* 历史追踪：运行记录表格（与现有面板一致的浅/深色表现） */
+        .history-table-head { color: var(--subtext); background: rgba(148, 163, 184, 0.12); }
+        .history-table-body tr { border-bottom: 1px solid var(--panel-stroke); }
+        .history-table-body tr:last-child { border-bottom: none; }
+        [data-theme="dark"] .history-table-head { background: rgba(148, 163, 184, 0.16); }
+
         
         /* 开关按钮样式 */
         .toggle-switch {
@@ -738,34 +744,72 @@
                     <span class="pill" id="history-count">最近 100 条</span>
                 </div>
                 <div class="flex items-center gap-2">
-                    <button class="btn btn-secondary text-sm" onclick="clearHistory()"><i class="fas fa-trash-alt"></i>清除记录</button>
+                    <button id="btn-clear-file-history" class="btn btn-secondary text-sm hidden" onclick="clearHistory()"><i class="fas fa-trash-alt"></i>清除记录</button>
                     <button class="btn btn-secondary text-sm" onclick="closeOverlay('historyModal')"><i class="fas fa-times"></i>关闭</button>
                 </div>
             </div>
-            <div class="mb-4 flex items-center gap-3">
-                <select id="history-task-filter" class="px-3 py-2 rounded-lg border border-gray-200 text-sm outline-none" onchange="loadHistory()">
+
+            <div class="history-tab-bar flex gap-2 border-b border-gray-200 mb-4">
+                <button type="button" id="tab-history-runs" class="task-tab active" onclick="switchHistoryTab('runs')">
+                    <i class="fas fa-list-check"></i><span>运行记录</span>
+                </button>
+                <button type="button" id="tab-history-files" class="task-tab" onclick="switchHistoryTab('files')">
+                    <i class="fas fa-file-lines"></i><span>文件明细</span>
+                </button>
+            </div>
+
+            <div class="mb-4 flex items-center gap-3 flex-wrap">
+                <select id="history-task-filter" class="px-3 py-2 rounded-lg border border-gray-200 text-sm outline-none" onchange="refreshCurrentHistoryTab()">
                     <option value="">全部任务</option>
                 </select>
-                <div class="text-xs text-gray-500">智能去重：同一文件的连续相同状态已合并。</div>
+                <div id="history-runs-hint" class="text-xs text-gray-500">运行记录持久化在数据库，服务重启后仍保留。</div>
+                <div id="history-files-hint" class="text-xs text-gray-500 hidden">智能去重：同一文件的连续相同状态已合并。</div>
             </div>
-            <div class="overflow-x-auto">
-                <table class="w-full text-sm text-left">
-                    <thead class="text-xs text-gray-500 uppercase bg-gray-50 dark:bg-gray-800">
-                        <tr>
-                            <th class="px-4 py-3">时间</th>
-                            <th class="px-4 py-3">状态</th>
-                            <th class="px-4 py-3">路径</th>
-                            <th class="px-4 py-3">详情</th>
-                        </tr>
-                    </thead>
-                    <tbody id="history-container" class="divide-y divide-gray-100 dark:divide-gray-800">
-                        <!-- 历史记录条目 -->
-                    </tbody>
-                </table>
+
+            <div id="history-runs-panel">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm text-left">
+                        <thead class="text-xs uppercase history-table-head">
+                            <tr>
+                                <th class="px-4 py-3">时间</th>
+                                <th class="px-4 py-3">任务</th>
+                                <th class="px-4 py-3">触发方式</th>
+                                <th class="px-4 py-3">状态</th>
+                                <th class="px-4 py-3">统计</th>
+                                <th class="px-4 py-3">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="history-runs-container" class="history-table-body">
+                            <!-- 运行记录条目 -->
+                        </tbody>
+                    </table>
+                </div>
+                <div id="history-runs-empty" class="text-gray-500 text-center py-12 hidden">
+                    <i class="fas fa-list-check text-4xl mb-3 opacity-20"></i>
+                    <p>暂无运行记录</p>
+                </div>
             </div>
-            <div id="history-empty" class="text-gray-500 text-center py-12 hidden">
-                <i class="fas fa-history text-4xl mb-3 opacity-20"></i>
-                <p>暂无历史记录</p>
+
+            <div id="history-files-panel" class="hidden">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-sm text-left">
+                        <thead class="text-xs text-gray-500 uppercase bg-gray-50 dark:bg-gray-800">
+                            <tr>
+                                <th class="px-4 py-3">时间</th>
+                                <th class="px-4 py-3">状态</th>
+                                <th class="px-4 py-3">路径</th>
+                                <th class="px-4 py-3">详情</th>
+                            </tr>
+                        </thead>
+                        <tbody id="history-container" class="divide-y divide-gray-100 dark:divide-gray-800">
+                            <!-- 历史记录条目 -->
+                        </tbody>
+                    </table>
+                </div>
+                <div id="history-empty" class="text-gray-500 text-center py-12 hidden">
+                    <i class="fas fa-history text-4xl mb-3 opacity-20"></i>
+                    <p>暂无历史记录</p>
+                </div>
             </div>
         </div>
     </div>

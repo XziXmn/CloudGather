@@ -46,7 +46,13 @@ def _task_to_dict(task: StrmTask) -> dict:
     # 添加最终统计信息（如果有）
     if task.id in scheduler.task_stats:
         data['stats'] = scheduler.task_stats[task.id]
-    
+
+    # 上轮运行事实（持久化于 task_runs，重启后仍可看到真实结果）
+    from api.runs import serialize_last_run
+    last_run = serialize_last_run(scheduler, task.id, 'strm')
+    if last_run:
+        data['last_run'] = last_run
+
     return data
 
 
@@ -350,6 +356,9 @@ def api_strm_task(task_id: str):
                 if task.enabled:
                     scheduler._schedule_task(task, system_key='strm')
             
+            # 配置变更递增版本，供运行记录判断请求是否过期
+            task.revision = max(1, int(getattr(task, 'revision', 1) or 1)) + 1
+
             # 保存配置
             scheduler.save_strm_tasks()
             
@@ -375,15 +384,22 @@ def api_trigger_strm_task(task_id: str):
     
     task = scheduler.strm_tasks[task_id]
 
-    ok, reason = scheduler.enqueue_task(task_id, 'strm', trigger_source='manual')
+    from api.runs import enqueue_via_scheduler
+    ok, reason, run = enqueue_via_scheduler(
+        scheduler, task_id, 'strm', trigger_source='manual'
+    )
     if not ok:
         return jsonify({'success': False, 'error': reason or '任务状态非空闲，无法立即执行'}), 400
+
+    payload = {'success': True}
+    if run:
+        payload['run_id'] = run.get('run_id')
 
     log_handler = get_log_handler(strm_bp)
     if log_handler:
         log_handler(f"⚡ 手动触发 STRM 任务: {task.name}")
 
-    return jsonify({'success': True})
+    return jsonify(payload)
 
 
 @strm_bp.route('/strm/tasks/<task_id>/toggle', methods=['POST'])
@@ -418,7 +434,7 @@ def api_toggle_strm_task(task_id: str):
 
 @strm_bp.route('/strm/tasks/<task_id>/full-overwrite', methods=['POST'])
 def api_strm_full_overwrite(task_id: str):
-    """触发全量覆盖生成"""
+    """触发全量覆盖生成（覆盖选项固化在本次运行，不修改任务配置）"""
     scheduler = get_scheduler(strm_bp)
     log_handler = get_log_handler(strm_bp)
     
@@ -426,23 +442,21 @@ def api_strm_full_overwrite(task_id: str):
         return jsonify({'success': False, 'error': '任务不存在'}), 404
     
     task = scheduler.strm_tasks[task_id]
-    if task.status.value != 'IDLE':
-        return jsonify({'success': False, 'error': '任务状态非空闲，无法执行'}), 400
-    
-    def run_full_overwrite():
-        try:
-            log_handler(f"🚀 开始对 STRM 任务「{task.name}」执行全量覆盖生成...")
-            # 使用浅拷贝，避免并发运行期间污染任务配置
-            overwrite_task = copy.copy(task)
-            overwrite_task.overwrite = True
-            generator = StrmGenerator(overwrite_task, log_callback=log_handler, db=scheduler.db)
-            generator.run()
-            log_handler(f"✅ 任务「{task.name}」全量覆盖生成完成")
-        except Exception as e:
-            log_handler(f"❌ 任务「{task.name}」执行失败: {e}")
-            
-    threading.Thread(target=run_full_overwrite, daemon=True).start()
-    return jsonify({'success': True, 'message': '任务已启动'})
+    if log_handler:
+        log_handler(f"🔥 开始对 STRM 任务「{task.name}」执行全量覆盖生成...")
+
+    from api.runs import enqueue_via_scheduler
+    ok, reason, run = enqueue_via_scheduler(
+        scheduler, task_id, 'strm',
+        trigger_source='manual_overwrite', options={'overwrite': True},
+    )
+    if not ok:
+        return jsonify({'success': False, 'error': reason or '任务状态非空闲，无法执行'}), 400
+
+    payload = {'success': True, 'message': '任务已加入队列'}
+    if run:
+        payload['run_id'] = run.get('run_id')
+    return jsonify(payload)
 
 
 @strm_bp.route('/strm/tasks/<task_id>/reconstruct', methods=['POST'])

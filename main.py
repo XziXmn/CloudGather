@@ -261,6 +261,7 @@ def create_app(config_path: Optional[str] = None,
     from api.tasks import tasks_bp, init_tasks_bp
     from api.settings import settings_bp, init_settings_bp
     from api.strm import strm_bp, init_strm_bp
+    from api.runs import runs_bp, init_runs_bp
 
     init_status_bp(scheduler, config_path, IS_DOCKER, VERSION)
     init_tasks_bp(
@@ -268,11 +269,13 @@ def create_app(config_path: Optional[str] = None,
     )
     init_settings_bp(IS_DOCKER, config_dir=str(Path(config_path).parent))
     init_strm_bp(scheduler, log_manager.log)
+    init_runs_bp(scheduler)
 
     app.register_blueprint(status_bp, url_prefix='/api')
     app.register_blueprint(tasks_bp, url_prefix='/api')
     app.register_blueprint(settings_bp, url_prefix='/api')
     app.register_blueprint(strm_bp, url_prefix='/api')
+    app.register_blueprint(runs_bp, url_prefix='/api')
 
     @app.route('/')
     def index():

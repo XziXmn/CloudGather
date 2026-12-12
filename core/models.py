@@ -27,6 +27,35 @@ class TaskStatus(Enum):
     WAITING_RECOVERY = "WAITING_RECOVERY"  # 存储离线，等待自动恢复
 
 
+class RunState(str, Enum):
+    """单次运行（run）的逻辑状态。"""
+
+    QUEUED = "QUEUED"
+    CHECKING = "CHECKING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    PARTIAL_FAILED = "PARTIAL_FAILED"
+    FAILED = "FAILED"
+    WAITING_RECOVERY = "WAITING_RECOVERY"
+    NEEDS_RECONCILE = "NEEDS_RECONCILE"
+    INTERRUPTED = "INTERRUPTED"
+    CANCELLED = "CANCELLED"
+
+
+# 占用活动写入者名额的状态（同一任务同一时刻最多一个）
+ACTIVE_RUN_STATES = {RunState.QUEUED, RunState.CHECKING, RunState.RUNNING}
+
+# 不会再有后续动作的终态
+TERMINAL_RUN_STATES = {
+    RunState.SUCCEEDED,
+    RunState.PARTIAL_FAILED,
+    RunState.FAILED,
+    RunState.NEEDS_RECONCILE,
+    RunState.INTERRUPTED,
+    RunState.CANCELLED,
+}
+
+
 class StrmMode(Enum):
     """STRM 文件生成模式枚举"""
     ALIST_URL = "AlistURL"      # Alist 下载链接
@@ -73,7 +102,8 @@ class SyncTask:
         expected_mount_source: Optional[str] = None,  # 预期挂载来源（Linux mountinfo source）
         storage_id: Optional[str] = None,  # 存储唯一标识，默认使用源路径
         last_error: Optional[str] = None,  # 最近一次失败原因
-        next_retry_at: Optional[str] = None  # 下次自动重试时间（ISO）
+        next_retry_at: Optional[str] = None,  # 下次自动重试时间（ISO）
+        revision: int = 1  # 配置版本，每次修改递增
     ):
         """
         初始化同步任务
@@ -157,6 +187,11 @@ class SyncTask:
         self.storage_id = (storage_id or "").strip() or None
         self.last_error = last_error
         self.next_retry_at = next_retry_at
+
+        try:
+            self.revision = max(1, int(revision))
+        except (TypeError, ValueError):
+            self.revision = 1
     
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -201,7 +236,8 @@ class SyncTask:
             "expected_mount_source": self.expected_mount_source,
             "storage_id": self.storage_id,
             "last_error": self.last_error,
-            "next_retry_at": self.next_retry_at
+            "next_retry_at": self.next_retry_at,
+            "revision": self.revision
         }
     
     @classmethod
@@ -250,7 +286,8 @@ class SyncTask:
             expected_mount_source=data.get("expected_mount_source"),
             storage_id=data.get("storage_id"),
             last_error=data.get("last_error"),
-            next_retry_at=data.get("next_retry_at")
+            next_retry_at=data.get("next_retry_at"),
+            revision=data.get("revision", 1)
         )
     
     def update_status(self, new_status: TaskStatus):
@@ -318,7 +355,8 @@ class StrmTask:
         suffix_mode: str = "NONE",  # 后缀过滤模式
         suffix_list: Optional[list] = None,  # 后缀列表
         # 智能保护配置
-        smart_protection: Optional[Dict[str, Any]] = None  # 智能删除保护配置
+        smart_protection: Optional[Dict[str, Any]] = None,  # 智能删除保护配置
+        revision: int = 1
     ):
         """
         初始化 STRM 任务
@@ -396,6 +434,11 @@ class StrmTask:
         
         # 智能保护配置
         self.smart_protection = smart_protection or {"threshold": 100, "grace_scans": 3}
+
+        try:
+            self.revision = max(1, int(revision))
+        except (TypeError, ValueError):
+            self.revision = 1
     
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -435,7 +478,8 @@ class StrmTask:
             "sync_ignore": self.sync_ignore,
             "suffix_mode": self.suffix_mode,
             "suffix_list": self.suffix_list,
-            "smart_protection": self.smart_protection
+            "smart_protection": self.smart_protection,
+            "revision": self.revision
         }
     
     @classmethod
@@ -480,7 +524,8 @@ class StrmTask:
             sync_ignore=data.get("sync_ignore"),
             suffix_mode=data.get("suffix_mode", "NONE"),
             suffix_list=data.get("suffix_list", []),
-            smart_protection=data.get("smart_protection", {"threshold": 100, "grace_scans": 3})
+            smart_protection=data.get("smart_protection", {"threshold": 100, "grace_scans": 3}),
+            revision=data.get("revision", 1)
         )
     
     def update_status(self, new_status: TaskStatus):

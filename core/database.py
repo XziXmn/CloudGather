@@ -11,6 +11,8 @@ from typing import List, Dict, Optional, Any
 from datetime import datetime
 from contextlib import contextmanager
 
+from core.migrations import run_migrations
+
 
 class Database:
     """SQLite 数据库管理类"""
@@ -30,9 +32,20 @@ class Database:
         
         # 确保数据库目录存在
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        # 初始化数据库结构
+
+        # 判断是否为已存在的旧库（决定迁移前是否备份）
+        existed_before = self.db_path.exists() and self.db_path.stat().st_size > 0
+
+        # 初始化数据库结构（v1 基础表）
         self._init_database()
+
+        # 升级到当前 schema（v2：运行记录、幂等键、操作意图、删除队列 v2）
+        self.migration_result = run_migrations(
+            self.db_path,
+            config_dir=self.db_path.parent,
+            backup_before_migrate=existed_before,
+            is_legacy=existed_before,
+        )
     
     @contextmanager
     def get_connection(self):
@@ -44,6 +57,10 @@ class Database:
                 timeout=30.0
             )
             conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+            except sqlite3.Error:
+                pass
             self._local.conn = conn
             with self._connections_lock:
                 self._connections.append(conn)
@@ -619,6 +636,336 @@ class Database:
         
         return migrated_count
     
+
+    # ==================== 运行记录与操作意图（v0.7.0） ====================
+
+    RUN_UPDATE_FIELDS = {
+        'started_at', 'finished_at', 'last_progress_at', 'next_retry_at',
+        'stats_json', 'error_code', 'error_operation', 'error_message',
+        'retryable', 'attempt',
+    }
+
+    ACTIVE_STATES_SQL = "('QUEUED', 'CHECKING', 'RUNNING')"
+
+    def _row_to_run(self, row) -> Optional[Dict[str, Any]]:
+        """把 task_runs 行转换为字典，并解析 options/stats JSON。"""
+        if row is None:
+            return None
+        data = dict(row)
+        raw_options = data.pop('options_json', None)
+        try:
+            data['options'] = json.loads(raw_options) if raw_options else {}
+        except (TypeError, ValueError):
+            data['options'] = {}
+        raw_stats = data.pop('stats_json', None)
+        try:
+            data['stats'] = json.loads(raw_stats) if raw_stats else None
+        except (TypeError, ValueError):
+            data['stats'] = None
+        data['retryable'] = bool(data.get('retryable'))
+        return data
+
+    @staticmethod
+    def _state_value(state) -> str:
+        return state.value if hasattr(state, 'value') else str(state)
+
+    def enqueue_run_atomic(self, run_id: str, task_id: str, task_type: str,
+                           trigger_source: str, config_revision: int = 1,
+                           options: Optional[Dict[str, Any]] = None,
+                           requested_by: Optional[str] = None,
+                           idempotency_key: Optional[str] = None,
+                           principal: str = 'system',
+                           request_hash: Optional[str] = None):
+        """在单个短事务内完成幂等校验、活动运行校验与登记。
+
+        Returns:
+            (是否受理, 结果代码, run 字典)
+            结果代码：CREATED / IDEMPOTENT_REPLAY / IDEMPOTENCY_CONFLICT /
+                     ALREADY_ACTIVE / DB_ERROR: ...
+        """
+        now = datetime.now().isoformat()
+        options_json = json.dumps(options or {}, ensure_ascii=False, sort_keys=True)
+        request_digest = request_hash or ''
+
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                # 清理可能存在的隐式事务，确保 BEGIN IMMEDIATE 可执行
+                conn.commit()
+                cursor.execute("BEGIN IMMEDIATE")
+                try:
+                    if idempotency_key:
+                        cursor.execute(
+                            "SELECT run_id, request_hash FROM idempotency_keys "
+                            "WHERE principal = ? AND idempotency_key = ?",
+                            (principal, idempotency_key),
+                        )
+                        existing_key = cursor.fetchone()
+                        if existing_key is not None:
+                            existing_run = self.get_run(existing_key['run_id'])
+                            conn.rollback()
+                            if existing_key['request_hash'] == request_digest:
+                                return True, 'IDEMPOTENT_REPLAY', existing_run
+                            return False, 'IDEMPOTENCY_CONFLICT', existing_run
+
+                    cursor.execute(
+                        "SELECT * FROM task_runs WHERE task_id = ? AND task_type = ? "
+                        f"AND state IN {self.ACTIVE_STATES_SQL} LIMIT 1",
+                        (task_id, task_type),
+                    )
+                    active = cursor.fetchone()
+                    if active is not None:
+                        conn.rollback()
+                        return False, 'ALREADY_ACTIVE', self._row_to_run(active)
+
+                    cursor.execute(
+                        "INSERT INTO task_runs "
+                        "(run_id, task_id, task_type, trigger_source, requested_by, "
+                        " config_revision, options_json, state, attempt, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', 1, ?)",
+                        (
+                            run_id, task_id, task_type, trigger_source, requested_by,
+                            int(config_revision or 1), options_json, now,
+                        ),
+                    )
+                    if idempotency_key:
+                        cursor.execute(
+                            "INSERT INTO idempotency_keys "
+                            "(principal, idempotency_key, request_hash, run_id, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (principal, idempotency_key, request_digest, run_id, now),
+                        )
+                    conn.commit()
+                    return True, 'CREATED', self.get_run(run_id)
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    # 并发下部分唯一索引可能先于显式查重触发，语义仍按“已有活动运行”返回
+                    active = self.get_active_run(task_id, task_type)
+                    if active is not None:
+                        return False, 'ALREADY_ACTIVE', active
+                    raise
+                except Exception:
+                    conn.rollback()
+                    raise
+        except sqlite3.Error as exc:
+            return False, f'DB_ERROR: {exc}', None
+
+    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return self._row_to_run(row)
+
+    def get_active_run(self, task_id: str, task_type: str = 'sync') -> Optional[Dict[str, Any]]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_runs WHERE task_id = ? AND task_type = ? "
+                f"AND state IN {self.ACTIVE_STATES_SQL} "
+                "ORDER BY created_at DESC LIMIT 1",
+                (task_id, task_type),
+            ).fetchone()
+            return self._row_to_run(row)
+
+    def get_latest_run(self, task_id: str, task_type: str = 'sync') -> Optional[Dict[str, Any]]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_runs WHERE task_id = ? AND task_type = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (task_id, task_type),
+            ).fetchone()
+            return self._row_to_run(row)
+
+    def update_run_state(self, run_id: str, state, **fields) -> Optional[Dict[str, Any]]:
+        """更新运行状态与允许的字段，返回更新后的 run。"""
+        state_value = self._state_value(state)
+        assignments = ['state = ?']
+        values: List[Any] = [state_value]
+
+        for key, value in fields.items():
+            if key not in self.RUN_UPDATE_FIELDS:
+                continue
+            assignments.append(f"{key} = ?")
+            if key == 'retryable':
+                value = 1 if value else 0
+            values.append(value)
+
+        values.append(run_id)
+        try:
+            with self.get_connection() as conn:
+                conn.execute(
+                    f"UPDATE task_runs SET {', '.join(assignments)} WHERE run_id = ?",
+                    values,
+                )
+                conn.commit()
+            return self.get_run(run_id)
+        except sqlite3.Error:
+            return None
+
+    def list_runs(self, task_id: Optional[str] = None,
+                  task_type: Optional[str] = None, state=None,
+                  limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if task_id:
+            clauses.append('task_id = ?')
+            params.append(task_id)
+        if task_type:
+            clauses.append('task_type = ?')
+            params.append(task_type)
+        if state:
+            clauses.append('state = ?')
+            params.append(self._state_value(state))
+
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+        sql = (
+            f"SELECT * FROM task_runs{where} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        )
+        params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
+
+        with self.get_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_run(row) for row in rows]
+
+    def cancel_run(self, run_id: str, reason: str = ''):
+        """取消运行。仅排队/等待恢复可直接取消。"""
+        run = self.get_run(run_id)
+        if run is None:
+            return False, '运行记录不存在', None
+
+        state = run.get('state')
+        if state in ('QUEUED', 'WAITING_RECOVERY'):
+            updated = self.update_run_state(
+                run_id,
+                'CANCELLED',
+                finished_at=datetime.now().isoformat(),
+                error_message=reason or '用户取消',
+            )
+            return True, '', updated
+        if state in ('RUNNING', 'CHECKING'):
+            return False, '运行中不能强制取消，请等待本轮结束', run
+        return False, f'运行已结束 (状态: {state})', run
+
+    def requeue_run(self, run_id: str):
+        """把等待恢复/排队的运行重新置为 QUEUED，尝试次数加一。"""
+        run = self.get_run(run_id)
+        if run is None:
+            return False, '运行记录不存在', None
+        if run.get('state') not in ('WAITING_RECOVERY', 'QUEUED'):
+            return False, f"状态 {run.get('state')} 不允许重新排队", run
+        try:
+            with self.get_connection() as conn:
+                conn.execute(
+                    "UPDATE task_runs SET state = 'QUEUED', attempt = attempt + 1, "
+                    "next_retry_at = NULL "
+                    "WHERE run_id = ? AND state IN ('WAITING_RECOVERY', 'QUEUED')",
+                    (run_id,),
+                )
+                conn.commit()
+            return True, '', self.get_run(run_id)
+        except sqlite3.Error as exc:
+            return False, f'DB_ERROR: {exc}', None
+
+    def reconcile_on_startup(self) -> Dict[str, Any]:
+        """启动核对：中断遗留运行，列出仍待投递的排队运行。"""
+        now = datetime.now().isoformat()
+        result: Dict[str, Any] = {
+            'interrupted': 0,
+            'needs_reconcile': 0,
+            'queued_runs': [],
+        }
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+
+                # 有未完成操作意图的运行不能直接判定为中断，先转待核对
+                cursor.execute(
+                    "UPDATE task_runs SET state = 'NEEDS_RECONCILE', finished_at = ?, "
+                    "error_code = 'UNFINISHED_OPERATION', "
+                    "error_message = '重启时仍有未完成操作', retryable = 0 "
+                    "WHERE state IN ('RUNNING', 'CHECKING') AND run_id IN ("
+                    "    SELECT DISTINCT run_id FROM operation_intents "
+                    "    WHERE status IN ('PENDING', 'WRITING'))",
+                    (now,),
+                )
+                result['needs_reconcile'] = cursor.rowcount
+
+                cursor.execute(
+                    "UPDATE task_runs SET state = 'INTERRUPTED', finished_at = ?, "
+                    "error_code = 'PROCESS_INTERRUPTED', "
+                    "error_message = '进程重启，运行被中断', retryable = 1 "
+                    "WHERE state IN ('RUNNING', 'CHECKING')",
+                    (now,),
+                )
+                result['interrupted'] = cursor.rowcount
+
+                cursor.execute(
+                    "UPDATE operation_intents SET status = 'NEEDS_RECONCILE', updated_at = ? "
+                    "WHERE status IN ('PENDING', 'WRITING')",
+                    (now,),
+                )
+
+                cursor.execute(
+                    "SELECT run_id FROM task_runs WHERE state = 'QUEUED' "
+                    "ORDER BY created_at ASC"
+                )
+                result['queued_runs'] = [row['run_id'] for row in cursor.fetchall()]
+                conn.commit()
+        except sqlite3.Error as exc:
+            result['error'] = str(exc)
+        return result
+
+    def record_operation_intent(self, op_id: str, run_id: str, task_id: str,
+                                source_path: str, target_path: str,
+                                temp_path: Optional[str] = None,
+                                expected_size: Optional[int] = None,
+                                expected_hash: Optional[str] = None,
+                                status: str = 'PENDING') -> bool:
+        now = datetime.now().isoformat()
+        try:
+            with self.get_connection() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO operation_intents "
+                    "(op_id, run_id, task_id, source_path, target_path, temp_path, "
+                    " status, expected_size, expected_hash, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (op_id, run_id, task_id, source_path, target_path, temp_path,
+                     status, expected_size, expected_hash, now, now),
+                )
+                conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def complete_operation_intent(self, op_id: str, status: str = 'COMPLETED') -> bool:
+        try:
+            with self.get_connection() as conn:
+                conn.execute(
+                    "UPDATE operation_intents SET status = ?, updated_at = ? "
+                    "WHERE op_id = ?",
+                    (status, datetime.now().isoformat(), op_id),
+                )
+                conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def list_pending_intents(self, run_id: Optional[str] = None,
+                             limit: int = 200) -> List[Dict[str, Any]]:
+        sql = (
+            "SELECT * FROM operation_intents "
+            "WHERE status IN ('PENDING', 'WRITING', 'NEEDS_RECONCILE')"
+        )
+        params: List[Any] = []
+        if run_id:
+            sql += ' AND run_id = ?'
+            params.append(run_id)
+        sql += ' ORDER BY created_at ASC LIMIT ?'
+        params.append(max(1, min(int(limit), 1000)))
+        with self.get_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(row) for row in rows]
+
     def close(self):
         """关闭所有线程创建的数据库连接。"""
         with self._connections_lock:

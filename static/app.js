@@ -5,6 +5,7 @@ let tasksCache = [];
 let queueCache = [];
 let currentView = 'dashboard';
 let taskFormDirty = false; // 表单是否已修改
+let currentHistoryTab = 'runs'; // 历史追踪当前标签页: runs/files
 
 /**
  * HTML 转义：所有插入 innerHTML 的动态文本都必须经过它。
@@ -351,6 +352,26 @@ function renderTasks(tasks) {
             mountInfo = `<span class="text-xs px-2 py-1 bg-cyan-100 text-cyan-600 rounded" title="挂载身份与离线保护"><i class="fas fa-shield-halved mr-1"></i>挂载校验·${escapeHtml(modeLabel)}</span>`;
         }
 
+        // 上轮运行摘要（来自持久化运行记录，重启后仍可看到真实结果）
+        let lastRunInfo = '';
+        if (task.last_run) {
+            const lr = task.last_run;
+            const lrStats = lr.stats || {};
+            const lrDetail = lr.error_code
+                ? `<span class="text-red-500 break-all"><i class="fas fa-circle-exclamation mr-1"></i>${escapeHtml(lr.error_code)}</span>`
+                : `<span><i class="fas fa-check text-green-500 mr-1"></i>成功 ${lrStats.success || 0}</span>
+                   <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过 ${lrStats.skipped || 0}</span>
+                   <span><i class="fas fa-times text-red-500 mr-1"></i>失败 ${lrStats.failed || 0}</span>`;
+            lastRunInfo = `
+                <div class="flex items-center gap-3 flex-wrap text-xs text-gray-500 mt-1">
+                    <span><i class="fas fa-clock-rotate-left mr-1"></i>上次运行</span>
+                    ${getRunStateBadge(lr.state)}
+                    <span>${formatTriggerSource(lr.trigger_source)}</span>
+                    <span>${formatRunTime(lr.finished_at || lr.started_at)}</span>
+                    ${lrDetail}
+                </div>`;
+        }
+
         // 等待恢复 / 最近失败提示
         let recoveryInfo = '';
         if (task.last_error || task.next_retry_at) {
@@ -427,6 +448,7 @@ function renderTasks(tasks) {
                 ${filterInfo}
                 ${deleteInfo}
                 ${recoveryInfo}
+                ${lastRunInfo}
             </div>
             <div class="flex items-center gap-4 text-sm text-gray-600 mb-3">
                 ${scheduleInfo}
@@ -1534,8 +1556,152 @@ async function openHistoryModal() {
         }
     }
 
-    loadHistory();
+    switchHistoryTab(currentHistoryTab);
     document.getElementById('historyModal').classList.add('show');
+}
+
+/* ================= 历史追踪：运行记录 / 文件明细 ================= */
+function getRunStateBadge(state) {
+    const badges = {
+        'QUEUED': '<span class="status-badge status-queued"><i class="fas fa-clock mr-1"></i>排队中</span>',
+        'CHECKING': '<span class="status-badge status-queued"><i class="fas fa-magnifying-glass mr-1"></i>检查中</span>',
+        'RUNNING': '<span class="status-badge status-running"><i class="fas fa-spinner fa-spin mr-1"></i>运行中</span>',
+        'SUCCEEDED': '<span class="status-badge status-running"><i class="fas fa-check mr-1"></i>已完成</span>',
+        'PARTIAL_FAILED': '<span class="status-badge status-waiting"><i class="fas fa-circle-exclamation mr-1"></i>部分失败</span>',
+        'WAITING_RECOVERY': '<span class="status-badge status-waiting"><i class="fas fa-hourglass-half mr-1"></i>等待恢复</span>',
+        'NEEDS_RECONCILE': '<span class="status-badge status-waiting"><i class="fas fa-scale-balanced mr-1"></i>待核对</span>',
+        'FAILED': '<span class="status-badge status-error"><i class="fas fa-circle-xmark mr-1"></i>失败</span>',
+        'CANCELLED': '<span class="status-badge status-idle"><i class="fas fa-ban mr-1"></i>已取消</span>',
+        'INTERRUPTED': '<span class="status-badge status-idle"><i class="fas fa-plug-circle-xmark mr-1"></i>已中断</span>'
+    };
+    return badges[state] || '<span class="status-badge status-idle"><i class="fas fa-circle mr-1"></i>未知</span>';
+}
+
+function formatTriggerSource(source) {
+    const labels = {
+        'manual': '手动',
+        'schedule': '定时',
+        'recovery': '自动恢复',
+        'manual_overwrite': '全量覆盖',
+        'bot': 'Bot'
+    };
+    const key = String(source || '');
+    return labels[key] || escapeHtml(key || '-');
+}
+
+function formatRunTime(value) {
+    if (!value) return '-';
+    const date = new Date(value);
+    if (isNaN(date.getTime())) return escapeHtml(value);
+    return date.toLocaleString();
+}
+
+function switchHistoryTab(tab) {
+    currentHistoryTab = tab === 'files' ? 'files' : 'runs';
+    const isRuns = currentHistoryTab === 'runs';
+
+    const runsPanel = document.getElementById('history-runs-panel');
+    const filesPanel = document.getElementById('history-files-panel');
+    const runsTab = document.getElementById('tab-history-runs');
+    const filesTab = document.getElementById('tab-history-files');
+    const runsHint = document.getElementById('history-runs-hint');
+    const filesHint = document.getElementById('history-files-hint');
+    const clearBtn = document.getElementById('btn-clear-file-history');
+
+    if (runsPanel) runsPanel.classList.toggle('hidden', !isRuns);
+    if (filesPanel) filesPanel.classList.toggle('hidden', isRuns);
+    if (runsTab) runsTab.classList.toggle('active', isRuns);
+    if (filesTab) filesTab.classList.toggle('active', !isRuns);
+    if (runsHint) runsHint.classList.toggle('hidden', !isRuns);
+    if (filesHint) filesHint.classList.toggle('hidden', isRuns);
+    if (clearBtn) clearBtn.classList.toggle('hidden', isRuns);
+
+    refreshCurrentHistoryTab();
+}
+
+function refreshCurrentHistoryTab() {
+    if (currentHistoryTab === 'files') {
+        loadHistory();
+    } else {
+        loadRunsHistory();
+    }
+}
+
+async function loadRunsHistory() {
+    const container = document.getElementById('history-runs-container');
+    const emptyEl = document.getElementById('history-runs-empty');
+    const countEl = document.getElementById('history-count');
+    if (!container || !emptyEl) return;
+
+    const filterEl = document.getElementById('history-task-filter');
+    const taskId = filterEl ? filterEl.value : '';
+
+    container.innerHTML = '<tr><td colspan="6" class="px-4 py-8 text-center text-gray-400"><i class="fas fa-spinner fa-spin mr-2"></i>正在加载...</td></tr>';
+    emptyEl.classList.add('hidden');
+
+    try {
+        const params = new URLSearchParams({ limit: '100' });
+        if (taskId) params.set('task_id', taskId);
+        const response = await fetch(`/api/runs?${params.toString()}`);
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '加载运行记录失败');
+        }
+
+        const runs = data.runs || [];
+        if (countEl) countEl.textContent = `最近 ${runs.length} 条运行`;
+
+        if (runs.length === 0) {
+            container.innerHTML = '';
+            emptyEl.classList.remove('hidden');
+            return;
+        }
+
+        container.innerHTML = runs.map(run => {
+            const counts = run.stats || {};
+            const statText = `成功 ${counts.success || 0} / 跳过 ${counts.skipped || 0} / 失败 ${counts.failed || 0}`;
+            const detail = run.error_code
+                ? `<div class="text-xs text-red-500 mt-1" title="${escapeHtml(run.error_message || '')}">${escapeHtml(run.error_code)}</div>`
+                : '';
+            const canCancel = run.state === 'QUEUED' || run.state === 'WAITING_RECOVERY';
+            const action = canCancel
+                ? `<button class="btn btn-secondary text-xs" onclick="cancelRunFromUi('${escapeJsAttr(run.run_id)}')"><i class="fas fa-ban mr-1"></i>取消</button>`
+                : '<span class="text-xs text-gray-400">-</span>';
+            return `
+                <tr>
+                    <td class="px-4 py-3 text-xs font-mono">${formatRunTime(run.created_at)}</td>
+                    <td class="px-4 py-3 text-sm">${escapeHtml(run.task_name || run.task_id)}</td>
+                    <td class="px-4 py-3 text-xs">${formatTriggerSource(run.trigger_source)}</td>
+                    <td class="px-4 py-3">${getRunStateBadge(run.state)}${detail}</td>
+                    <td class="px-4 py-3 text-xs text-gray-600">${statText}</td>
+                    <td class="px-4 py-3">${action}</td>
+                </tr>
+            `;
+        }).join('');
+    } catch (error) {
+        console.error('加载运行记录失败:', error);
+        container.innerHTML = `<tr><td colspan="6" class="px-4 py-8 text-center text-red-500">${escapeHtml(error.message || '加载失败')}</td></tr>`;
+    }
+}
+
+async function cancelRunFromUi(runId) {
+    if (!runId || !confirm('确认取消这次运行？')) return;
+    try {
+        const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: '用户在界面取消' })
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '取消失败');
+        }
+        showNotification('已取消运行', 'success');
+        loadRunsHistory();
+        loadTasks();
+    } catch (error) {
+        showNotification(error.message || '取消失败', 'error');
+    }
 }
 
 async function loadHistory() {

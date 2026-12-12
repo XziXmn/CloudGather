@@ -12,6 +12,8 @@ from flask import Blueprint, jsonify, request
 from apscheduler.triggers.cron import CronTrigger
 
 from api.context import get_is_docker, get_log_handler, get_log_manager, get_scheduler
+from api.runs import enqueue_via_scheduler as _enqueue_via_scheduler
+from api.runs import serialize_last_run as _serialize_last_run
 from core.models import COPY_MODES, MOUNT_CHECK_TARGETS, TARGET_TYPES, SyncTask
 from core.storage_health import nearest_existing_ancestor
 from core.worker import FileSyncer, validate_source_target_relation
@@ -47,6 +49,11 @@ def _task_to_dict(task: SyncTask) -> dict:
     # 添加最终统计信息（如果有）
     if task.id in scheduler.task_stats:
         data['stats'] = scheduler.task_stats[task.id]
+
+    # 上轮运行事实（持久化于 task_runs，重启后仍可看到真实结果）
+    last_run = _serialize_last_run(scheduler, task.id, 'sync')
+    if last_run:
+        data['last_run'] = last_run
     
     return data
 
@@ -448,9 +455,14 @@ def api_task_detail(task_id: str):
 def api_trigger_task(task_id: str):
     """立即触发任务（ERROR 状态同样允许重试）"""
     scheduler = get_scheduler(tasks_bp)
-    ok, reason = scheduler.enqueue_task(task_id, 'sync', trigger_source='manual')
+    ok, reason, run = _enqueue_via_scheduler(
+        scheduler, task_id, 'sync', trigger_source='manual'
+    )
     if ok:
-        return jsonify({'success': True})
+        payload = {'success': True}
+        if run:
+            payload['run_id'] = run.get('run_id')
+        return jsonify(payload)
     return jsonify({'success': False, 'error': reason or '任务状态非空闲或不存在'}), 400
 
 
@@ -467,14 +479,18 @@ def api_full_overwrite_task(task_id: str):
     if log_handler:
         log_handler(f"🔥 开始执行全量覆盖: {task.name}")
 
-    ok, reason = scheduler.enqueue_task(
+    ok, reason, run = _enqueue_via_scheduler(
+        scheduler,
         task_id,
         'sync',
         trigger_source='manual_overwrite',
         options={'overwrite_existing': True},
     )
     if ok:
-        return jsonify({'success': True})
+        payload = {'success': True}
+        if run:
+            payload['run_id'] = run.get('run_id')
+        return jsonify(payload)
     return jsonify({'success': False, 'error': reason or '触发任务失败'}), 400
 
 

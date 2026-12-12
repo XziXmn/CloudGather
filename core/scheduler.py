@@ -3,12 +3,14 @@
 使用 APScheduler 进行定时调度，通过队列解耦调度和执行
 """
 
+import copy
 import json
 import queue
 import threading
 import time
 import os
 import shutil
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Callable, Set
@@ -19,7 +21,14 @@ from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from core.models import SyncTask, TaskStatus, ScheduleType, StrmTask
+from core.models import (
+    RunState,
+    TERMINAL_RUN_STATES,
+    SyncTask,
+    TaskStatus,
+    ScheduleType,
+    StrmTask,
+)
 from core.worker import FileSyncer, WebDavSyncer, validate_source_target_relation
 from core.database import Database
 from core.config_store import atomic_write_json, safe_load_json
@@ -75,6 +84,9 @@ class TaskScheduler:
             max_workers=2, thread_name_prefix="RecoveryProbe"
         )
         self._recovery_inflight: Set[str] = set()
+        # 运行记录：task_id -> run_id（供进度节流写入）
+        self._active_runs: Dict[str, str] = {}
+        self._run_progress_ts: Dict[str, float] = {}
         
         # 向后兼容：保留内存队列（已废弃，仅用于迁移）
         self.delete_queue: List[dict] = []
@@ -387,6 +399,20 @@ class TaskScheduler:
             "percent": round(percent, 1),
         }
 
+        # 运行记录的进度心跳（节流，避免每次回调都写库）
+        run_id = self._active_runs.get(task_id)
+        if run_id:
+            now_ts = time.monotonic()
+            if now_ts - self._run_progress_ts.get(task_id, 0.0) >= 2.0:
+                self._run_progress_ts[task_id] = now_ts
+                try:
+                    self.db.update_run_state(
+                        run_id, RunState.RUNNING,
+                        last_progress_at=datetime.now().isoformat(),
+                    )
+                except Exception:
+                    pass
+
     def _auto_migrate_cache_if_needed(self):
         """自动检测并执行缓存迁移（Result-driven Reconstruction）
         在系统启动时检测缓存表是否为空，如果为空则自动执行迁移
@@ -634,6 +660,9 @@ class TaskScheduler:
                 if hasattr(task, key):
                     setattr(task, key, value)
 
+            if kwargs:
+                task.revision = max(1, int(getattr(task, 'revision', 1) or 1)) + 1
+
             schedule_changed = (
                 task.interval != old_interval
                 or task.enabled != old_enabled
@@ -700,6 +729,74 @@ class TaskScheduler:
             return value.lower() in {"true", "1", "yes", "on"}
         return bool(value)
 
+    def _security_snapshot(self, task) -> dict:
+        """运行入队时固化的安全相关配置，执行前用于复核。"""
+        return {
+            'delete_source': bool(getattr(task, 'delete_source', False)),
+            'delete_parent': bool(getattr(task, 'delete_parent', False)),
+            'delete_parent_levels': int(getattr(task, 'delete_parent_levels', 0) or 0),
+            'copy_mode': getattr(task, 'copy_mode', 'COPY'),
+            'target_type': getattr(task, 'target_type', 'LOCAL'),
+            'target_path': getattr(task, 'target_path', ''),
+        }
+
+    def _security_snapshot_changed(self, task, snapshot) -> str:
+        """返回安全配置变化的说明；无变化返回空字符串。"""
+        if not isinstance(snapshot, dict) or not snapshot:
+            return ''
+        current = self._security_snapshot(task)
+        if snapshot.get('target_path') != current['target_path']:
+            return '目标路径已变更'
+        if not snapshot.get('delete_source') and current['delete_source']:
+            return '运行排队后新开启了删除源文件'
+        if snapshot.get('copy_mode') != current['copy_mode']:
+            return '写入方式已变更'
+        if snapshot.get('target_type') != current['target_type']:
+            return '目标类型已变更'
+        return ''
+
+    def _set_task_context(self, task_id: Optional[str], run_id: Optional[str] = None):
+        """兼容单参数/双参数的任务上下文回调。"""
+        callback = self.task_context_callback
+        if callback is None:
+            return
+        try:
+            callback(task_id, run_id)
+        except TypeError:
+            try:
+                callback(task_id)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _finish_run(self, run_id: Optional[str], stats: dict, total_skipped: int = 0):
+        """按统计结果收敛运行终态。"""
+        if not run_id:
+            return
+        failed = int(stats.get('failed', 0) or 0)
+        success = int(stats.get('success', 0) or 0)
+        if failed <= 0:
+            state = RunState.SUCCEEDED
+            error_code = None
+            retryable = 0
+        elif success > 0 or total_skipped > 0:
+            state = RunState.PARTIAL_FAILED
+            error_code = 'PARTIAL_FAILURE'
+            retryable = 0
+        else:
+            state = RunState.FAILED
+            error_code = 'ALL_FILES_FAILED'
+            retryable = 1
+        self.db.update_run_state(
+            run_id,
+            state,
+            finished_at=datetime.now().isoformat(),
+            stats_json=json.dumps(stats, ensure_ascii=False),
+            error_code=error_code,
+            retryable=retryable,
+        )
+
     def _recovery_job_id(self, task_id: str) -> str:
         """恢复探测的 APScheduler job_id（与同步任务 job 分开命名空间）。"""
         return f"recovery_{task_id}"
@@ -729,7 +826,8 @@ class TaskScheduler:
             if task is not None:
                 task.next_retry_at = None
 
-    def _enter_waiting_recovery(self, task, storage_key: str, code, message: str):
+    def _enter_waiting_recovery(self, task, storage_key: str, code, message: str,
+                                run_id: Optional[str] = None):
         """把任务置为等待恢复，并按退避序列安排下一次探测。"""
         if not isinstance(code, ErrorCode):
             try:
@@ -743,6 +841,17 @@ class TaskScheduler:
         task.update_status(TaskStatus.WAITING_RECOVERY)
         task.last_error = f"[{code.value}] {message}"[:300]
         task.next_retry_at = retry_at.isoformat()
+
+        if run_id:
+            self.db.update_run_state(
+                run_id,
+                RunState.WAITING_RECOVERY,
+                next_retry_at=retry_at.isoformat(),
+                error_code=code.value,
+                error_message=(message or '')[:300],
+                retryable=1,
+                last_progress_at=datetime.now().isoformat(),
+            )
 
         if self.is_running and getattr(task, "enabled", True):
             try:
@@ -811,11 +920,29 @@ class TaskScheduler:
                 self._cancel_recovery(task_id, clear_retry=False)
                 task.update_status(TaskStatus.IDLE)
                 self.save_tasks()
-                ok, reason = self.enqueue_task(task_id, "sync", trigger_source="recovery")
-                if ok:
-                    self._log(f"✓ 存储已恢复，任务重新入队: {task.name}")
-                else:
-                    self._log(f"⚠ 存储已恢复，但重新入队失败: {task.name} - {reason}")
+
+                # 优先复用等待恢复的原 run，保证一条运行记录覆盖完整生命周期
+                latest = self.db.get_latest_run(task_id, 'sync')
+                reused = False
+                if latest and latest.get('state') == RunState.WAITING_RECOVERY.value:
+                    requeued, _reason, _run = self.db.requeue_run(latest['run_id'])
+                    if requeued:
+                        with self._state_lock:
+                            task.update_status(TaskStatus.QUEUED)
+                            self.task_queue.put((
+                                'sync', task_id, latest['run_id'],
+                                dict(latest.get('options') or {}),
+                            ))
+                        reused = True
+                        self._log(f"✓ 存储已恢复，复用原运行继续执行: {task.name}")
+                if not reused:
+                    ok, reason, _run = self.enqueue_run(
+                        task_id, "sync", trigger_source="recovery"
+                    )
+                    if ok:
+                        self._log(f"✓ 存储已恢复，任务重新入队: {task.name}")
+                    else:
+                        self._log(f"⚠ 存储已恢复，但重新入队失败: {task.name} - {reason}")
                 return
 
             if probe.recoverable:
@@ -895,36 +1022,95 @@ class TaskScheduler:
             name = task.name if task else task_id
             self._log(f"⚠ 跳过本次调度: {name} [{system_key}] - {reason}")
 
-    def enqueue_task(self, task_id: str, system_key: str = 'sync',
-                     trigger_source: str = 'manual',
-                     options: Optional[dict] = None) -> tuple[bool, str]:
-        """将任务加入执行队列（唯一入队入口）。
+    def enqueue_run(self, task_id: str, system_key: str = 'sync',
+                    trigger_source: str = 'manual',
+                    options: Optional[dict] = None,
+                    requested_by: Optional[str] = None,
+                    idempotency_key: Optional[str] = None,
+                    principal: str = 'system',
+                    request_hash: Optional[str] = None
+                    ) -> tuple[bool, str, Optional[dict]]:
+        """登记并投递一次运行（唯一入队入口）。
 
-        IDLE 与 ERROR 状态均允许入队：ERROR 代表上一次执行失败，必须能够重试。
-        QUEUED / RUNNING 状态拒绝重复入队，避免同一任务并发执行。
+        IDLE / ERROR / WAITING_RECOVERY 允许入队；QUEUED / RUNNING 拒绝重复入队。
+        只有数据库持久受理成功后才会写入内存队列。
 
         Returns:
-            (是否入队成功, 失败原因)
+            (是否受理, 结果代码, run 字典)
         """
         if not self.is_running:
-            return False, "调度器未运行"
+            return False, "调度器未运行", None
 
         task = self.tasks.get(task_id) if system_key == 'sync' else self.strm_tasks.get(task_id)
         if task is None:
-            return False, "任务不存在"
+            return False, "任务不存在", None
         if not getattr(task, 'enabled', True):
-            return False, "任务已禁用"
+            return False, "任务已禁用", None
 
         with self._state_lock:
             if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
-                return False, f"任务正在执行或排队中 (状态: {task.status.value})"
+                return False, f"任务正在执行或排队中 (状态: {task.status.value})", None
+            if task.status == TaskStatus.WAITING_RECOVERY and trigger_source == 'schedule':
+                # 等待恢复期间保留一个等待项，合并定时触发（手动/恢复仍可入队）
+                return False, "任务正在等待存储恢复，合并本次定时触发", None
+
+            payload_options = dict(options or {})
+            payload_options.setdefault('_snapshot', self._security_snapshot(task))
+
+            run_id = f"run_{uuid.uuid4().hex[:16]}"
+            ok, code, run = self.db.enqueue_run_atomic(
+                run_id=run_id,
+                task_id=task_id,
+                task_type=system_key,
+                trigger_source=trigger_source,
+                config_revision=getattr(task, 'revision', 1),
+                options=payload_options,
+                requested_by=requested_by,
+                idempotency_key=idempotency_key,
+                principal=principal,
+                request_hash=request_hash,
+            )
+            if not ok:
+                return False, code, run
+            if code == 'IDEMPOTENT_REPLAY':
+                # 同一幂等键的重复请求：返回原 run，绝不重复投递
+                return True, code, run
+
             task.update_status(TaskStatus.QUEUED)
             if system_key == 'sync':
                 self._cancel_recovery(task_id)
-            self.task_queue.put((system_key, task_id, dict(options or {})))
+            queue_run_id = run['run_id'] if run else run_id
+            self.task_queue.put((system_key, task_id, queue_run_id, payload_options))
 
-        self._log(f"⏱ 任务已加入队列: {task.name} [{system_key}] ({trigger_source})")
-        return True, ""
+        self._log(
+            f"⏱ 任务已加入队列: {task.name} [{system_key}] "
+            f"({trigger_source}, run={queue_run_id[:12]})"
+        )
+        return True, code, run
+
+    def enqueue_task(self, task_id: str, system_key: str = 'sync',
+                     trigger_source: str = 'manual',
+                     options: Optional[dict] = None) -> tuple[bool, str]:
+        """兼容旧接口：返回 (是否入队成功, 失败原因)。"""
+        ok, reason, _run = self.enqueue_run(
+            task_id, system_key, trigger_source, options
+        )
+        return ok, reason
+
+    def cancel_run(self, run_id: str, reason: str = ''):
+        """取消一次运行；排队/等待恢复可直接取消。"""
+        ok, message, run = self.db.cancel_run(run_id, reason)
+        if ok and run:
+            task_type = run.get('task_type', 'sync')
+            task_id = run.get('task_id')
+            task = self.tasks.get(task_id) if task_type == 'sync' else self.strm_tasks.get(task_id)
+            if task is not None:
+                self._cancel_recovery(task_id)
+                if task.status in (TaskStatus.QUEUED, TaskStatus.WAITING_RECOVERY):
+                    task.update_status(TaskStatus.IDLE)
+                    task.next_retry_at = None
+                    self.save_tasks()
+        return ok, message, run
 
     def get_queue_snapshot(self) -> List[dict]:
         """返回当前队列快照（不消费），供状态接口展示。"""
@@ -935,8 +1121,11 @@ class TaskScheduler:
         for item in items:
             system_key = 'sync'
             task_id = item
+            run_id = None
             if isinstance(item, tuple):
-                if len(item) == 3:
+                if len(item) == 4:
+                    system_key, task_id, run_id, _options = item
+                elif len(item) == 3:
                     system_key, task_id, _options = item
                 elif len(item) == 2:
                     system_key, task_id = item
@@ -945,7 +1134,12 @@ class TaskScheduler:
             if not task_id:
                 continue
             task = self.tasks.get(task_id) if system_key == 'sync' else self.strm_tasks.get(task_id)
-            snapshot.append({"system_key": system_key, "task_id": task_id, "task": task})
+            snapshot.append({
+                "system_key": system_key,
+                "task_id": task_id,
+                "run_id": run_id,
+                "task": task,
+            })
         return snapshot
 
     def _task_consumer(self):
@@ -961,8 +1155,11 @@ class TaskScheduler:
 
                 system_key = 'sync'
                 options: dict = {}
+                run_id: Optional[str] = None
                 if isinstance(queue_item, tuple):
-                    if len(queue_item) == 3:
+                    if len(queue_item) == 4:
+                        system_key, task_id, run_id, options = queue_item
+                    elif len(queue_item) == 3:
                         system_key, task_id, options = queue_item
                     elif len(queue_item) == 2:
                         system_key, task_id = queue_item
@@ -979,13 +1176,13 @@ class TaskScheduler:
                         if task is None:
                             self._log(f"⚠ 同步任务不存在，跳过: {task_id}")
                             continue
-                        self._execute_sync_task(task, options=options)
+                        self._execute_sync_task(task, options=options, run_id=run_id)
                     elif system_key == 'strm':
                         task = self.strm_tasks.get(task_id)
                         if task is None:
                             self._log(f"⚠ STRM 任务不存在，跳过: {task_id}")
                             continue
-                        self._execute_strm_task(task)
+                        self._execute_strm_task(task, options=options, run_id=run_id)
                     else:
                         self._log(f"⚠ 未知的任务系统: {system_key}")
                 finally:
@@ -999,31 +1196,98 @@ class TaskScheduler:
 
         self._log("📌 任务线程已停止")
 
-    def _execute_sync_task(self, task: SyncTask, options: Optional[dict] = None):
-        """执行同步任务。"""
+    def _prepare_run(self, task, run_id: Optional[str]):
+        """执行前校验运行记录，返回 (是否继续执行, 有效 run_id)。"""
+        if not run_id:
+            return True, None
+
+        run_meta = self.db.get_run(run_id)
+        if run_meta is None:
+            self._log(f"⚠ 运行记录不存在，按旧流程执行: {task.name} (run={run_id[:12]})")
+            return True, None
+
+        state = run_meta.get('state')
+        if state == RunState.CANCELLED.value:
+            task.update_status(TaskStatus.IDLE)
+            self._log(f"⏹ 运行已取消，跳过执行: {task.name} (run={run_id[:12]})")
+            return False, None
+        if state in TERMINAL_RUN_STATES:
+            task.update_status(TaskStatus.IDLE)
+            self._log(
+                f"⏹ 运行已结束，跳过重复执行: {task.name} (run={run_id[:12]}, {state})"
+            )
+            return False, None
+
+        changed = self._security_snapshot_changed(
+            task, (run_meta.get('options') or {}).get('_snapshot')
+        )
+        if changed:
+            self.db.update_run_state(
+                run_id, RunState.CANCELLED,
+                finished_at=datetime.now().isoformat(),
+                error_code='CONFIG_CHANGED',
+                error_message=changed,
+                retryable=0,
+            )
+            task.update_status(TaskStatus.IDLE)
+            self._log(
+                f"⏹ 配置在排队期间发生安全相关变化，取消本次运行: {task.name} - {changed}"
+            )
+            return False, None
+
+        self.db.update_run_state(
+            run_id, RunState.CHECKING,
+            started_at=datetime.now().isoformat(),
+            last_progress_at=datetime.now().isoformat(),
+        )
+        self._active_runs[task.id] = run_id
+        return True, run_id
+
+    def _fail_run(self, run_id: Optional[str], error_code: str, operation: str,
+                  message: str = ""):
+        """把运行记录收敛为失败终态。"""
+        if not run_id:
+            return
+        self.db.update_run_state(
+            run_id, RunState.FAILED,
+            finished_at=datetime.now().isoformat(),
+            error_code=error_code,
+            error_operation=operation,
+            error_message=(message or "")[:300],
+            retryable=0,
+        )
+
+    def _execute_sync_task(self, task: SyncTask, options: Optional[dict] = None,
+                           run_id: Optional[str] = None):
+        """执行同步任务（v0.7.0：带运行记录状态机）。"""
         task_id = task.id
         options = options or {}
         run_overwrite = self._truthy_option(
             options.get("overwrite_existing"), task.overwrite_existing
         )
 
-        if self.task_context_callback:
-            self.task_context_callback(task_id)
+        self._set_task_context(task_id, run_id)
 
         probe = None
         try:
+            proceed, run_id = self._prepare_run(task, run_id)
+            if not proceed:
+                return
+
             # 存储预检：不创建目录、不触碰删除队列、不开始同步
             probe = self.storage_health.probe_task(task)
             if not probe.healthy:
                 if probe.recoverable:
                     self._enter_waiting_recovery(
-                        task, probe.failed_storage_id, probe.code, probe.message()
+                        task, probe.failed_storage_id, probe.code, probe.message(),
+                        run_id=run_id,
                     )
                     self._log(f"⏸ 存储暂不可用，等待自动恢复: {task.name} - {probe.message()}")
                     return
                 task.update_status(TaskStatus.ERROR)
                 task.last_error = f"[{probe.code.value}] {probe.message()}"[:300]
                 task.next_retry_at = None
+                self._fail_run(run_id, probe.code.value, 'storage_probe', probe.message())
                 self._log(f"✗ 存储不可用且无法自动恢复，任务终止: {task.name} - {probe.message()}")
                 return
 
@@ -1033,11 +1297,17 @@ class TaskScheduler:
             task.next_retry_at = None
 
             task.update_status(TaskStatus.RUNNING)
+            if run_id:
+                self.db.update_run_state(
+                    run_id, RunState.RUNNING,
+                    last_progress_at=datetime.now().isoformat(),
+                )
             self._log(f"▶ 开始执行任务: {task.name}")
 
             # 先校验路径：校验不通过时绝不触碰删除队列（哪怕只是告警）
             if not self._validate_task_paths(task):
                 task.update_status(TaskStatus.ERROR)
+                self._fail_run(run_id, 'PATH_CHECK_FAILED', 'path_check', '路径检查失败')
                 self._log(f"✗ 路径检查失败，任务终止: {task.name}")
                 return
 
@@ -1131,11 +1401,14 @@ class TaskScheduler:
                 f"失败: {stats.get('failed', 0)})"
             )
 
+            self._finish_run(run_id, stats, total_skipped)
+
         except (OSError, TimeoutError) as e:
             code, recoverable = classify_os_error(e)
             if recoverable:
                 self._enter_waiting_recovery(
-                    task, self._storage_key_for(task, probe), code, str(e)
+                    task, self._storage_key_for(task, probe), code, str(e),
+                    run_id=run_id,
                 )
                 self._log(
                     f"⏸ 任务执行中遇到可恢复存储故障，转入等待恢复: "
@@ -1145,6 +1418,7 @@ class TaskScheduler:
                 task.update_status(TaskStatus.ERROR)
                 task.last_error = f"[{code.value}] {str(e)}"[:300]
                 task.next_retry_at = None
+                self._fail_run(run_id, code.value, 'execute', str(e))
                 self._log(f"✗ 任务执行失败: {task.name} - {str(e)}")
                 import traceback
                 self._log(f"错误详情: {traceback.format_exc()}")
@@ -1153,49 +1427,60 @@ class TaskScheduler:
             task.update_status(TaskStatus.ERROR)
             task.last_error = str(e)[:300]
             task.next_retry_at = None
+            self._fail_run(run_id, 'UNEXPECTED_ERROR', 'execute', str(e))
             self._log(f"✗ 任务执行失败: {task.name} - {str(e)}")
             import traceback
             self._log(f"错误详情: {traceback.format_exc()}")
 
         finally:
             self.task_progress.pop(task_id, None)
-            if self.task_context_callback:
-                self.task_context_callback(None)
+            self._active_runs.pop(task_id, None)
+            self._run_progress_ts.pop(task_id, None)
+            self._set_task_context(None)
             self.save_tasks()
 
-    def _execute_strm_task(self, task: StrmTask):
-        """执行 STRM 任务"""
+    def _execute_strm_task(self, task: StrmTask, options: Optional[dict] = None,
+                           run_id: Optional[str] = None):
+        """执行 STRM 任务（v0.7.0：带运行记录状态机）。"""
         task_id = task.id
-        
-        # 设置当前任务上下文
-        if self.task_context_callback:
-            self.task_context_callback(task_id)
-        
-        # 更新状态为 RUNNING
-        task.update_status(TaskStatus.RUNNING)
-        self._log(f"▶ 开始执行 STRM 任务: {task.name}")
-        
-        # 执行 STRM 生成
+        options = options or {}
+        self._set_task_context(task_id, run_id)
+
         try:
+            proceed, run_id = self._prepare_run(task, run_id)
+            if not proceed:
+                return
+
+            task.update_status(TaskStatus.RUNNING)
+            if run_id:
+                self.db.update_run_state(
+                    run_id, RunState.RUNNING,
+                    last_progress_at=datetime.now().isoformat(),
+                )
+            self._log(f"▶ 开始执行 STRM 任务: {task.name}")
+
             from core.strm_generator import StrmGenerator
-            
+
+            # 全量覆盖固化在本次运行选项中，不修改共享任务对象
+            run_task = task
+            if self._truthy_option(options.get("overwrite"), False) and not task.overwrite:
+                run_task = copy.copy(task)
+                run_task.overwrite = True
+
             generator = StrmGenerator(
-                task=task,
+                task=run_task,
                 log_callback=self._log,
                 db=self.db
             )
-            
+
             stats = generator.run(
                 progress_callback=lambda s: self._update_progress(task_id, s)
             )
-            
-            # 更新状态为 IDLE
+
             task.update_status(TaskStatus.IDLE)
             task.update_last_run_time()
-            
-            # 保存统计信息
             self.task_stats[task_id] = stats
-            
+
             self._log(
                 f"✓ STRM 任务完成: {task.name} "
                 f"(总计: {stats['total']} "
@@ -1203,25 +1488,51 @@ class TaskScheduler:
                 f"跳过: {stats['skipped']} "
                 f"失败: {stats['failed']})"
             )
-            
+
+            self._finish_run(run_id, stats, int(stats.get('skipped', 0) or 0))
+
         except Exception as e:
-            # 更新状态为 ERROR
             task.update_status(TaskStatus.ERROR)
             self._log(f"✗ STRM 任务失败: {task.name} - {str(e)}")
             import traceback
             self._log(f"错误详情: {traceback.format_exc()}")
-        
-        finally:
-            # 清除任务进度缓存
-            self.task_progress.pop(task_id, None)
-            
-            # 清除任务上下文（task_done 统一由消费线程负责）
-            if self.task_context_callback:
-                self.task_context_callback(None)
+            self._fail_run(run_id, 'UNEXPECTED_ERROR', 'strm_generate', str(e))
 
-            # 保存任务状态
+        finally:
+            self.task_progress.pop(task_id, None)
+            self._active_runs.pop(task_id, None)
+            self._run_progress_ts.pop(task_id, None)
+            self._set_task_context(None)
             self.save_strm_tasks()
-    
+
+    def _recover_queued_runs(self, run_ids: List[str]):
+        """重启后重新投递仍处于排队状态的运行。"""
+        for run_id in run_ids or []:
+            try:
+                run = self.db.get_run(run_id)
+                if run is None:
+                    continue
+                system_key = run.get('task_type', 'sync')
+                task_id = run.get('task_id')
+                task = (
+                    self.tasks.get(task_id) if system_key == 'sync'
+                    else self.strm_tasks.get(task_id)
+                )
+                if task is None or not getattr(task, 'enabled', True):
+                    self.db.cancel_run(run_id, '重启后任务不存在或已禁用')
+                    self._log(f"⏹ 重启后取消无效的排队运行: {run_id}")
+                    continue
+                if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING,
+                                   TaskStatus.WAITING_RECOVERY):
+                    continue
+                payload_options = dict(run.get('options') or {})
+                with self._state_lock:
+                    task.update_status(TaskStatus.QUEUED)
+                    self.task_queue.put((system_key, task_id, run_id, payload_options))
+                self._log(f"↻ 重启后恢复排队运行: {task.name} (run={run_id[:12]})")
+            except Exception as e:
+                self._log(f"⚠ 恢复排队运行失败: {run_id} - {e}")
+
     def start(self):
         """启动调度器和任务线程（支持多任务系统）"""
         if self.is_running:
@@ -1229,6 +1540,17 @@ class TaskScheduler:
             return
         
         self.is_running = True
+
+        # 启动核对：收敛上次进程遗留的活动运行，并重新投递仍排队的运行
+        reconcile = self.db.reconcile_on_startup()
+        if reconcile.get('interrupted') or reconcile.get('needs_reconcile'):
+            self._log(
+                f"🔎 启动核对: 中断 {reconcile.get('interrupted', 0)} 条, "
+                f"待核对 {reconcile.get('needs_reconcile', 0)} 条"
+            )
+        if reconcile.get('error'):
+            self._log(f"⚠ 启动核对失败: {reconcile['error']}")
+        self._recover_queued_runs(reconcile.get('queued_runs') or [])
 
         if self._recovery_executor is None:
             self._recovery_executor = ThreadPoolExecutor(
