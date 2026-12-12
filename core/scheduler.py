@@ -29,8 +29,15 @@ from core.models import (
     ScheduleType,
     StrmTask,
 )
-from core.worker import FileSyncer, WebDavSyncer, validate_source_target_relation
-from core.database import Database
+from core.database import BufferedDbWriter, Database
+from core.execution_pool import ExecutionPool
+from core.subprocess_worker import WorkerStuckError, run_sync_in_subprocess
+from core.worker import (
+    FileSyncer,
+    WebDavSyncer,
+    record_file_result,
+    validate_source_target_relation,
+)
 from core.config_store import atomic_write_json, safe_load_json
 from core.storage_health import (
     ErrorCode,
@@ -87,6 +94,12 @@ class TaskScheduler:
         # 运行记录：task_id -> run_id（供进度节流写入）
         self._active_runs: Dict[str, str] = {}
         self._run_progress_ts: Dict[str, float] = {}
+
+        # v0.8.0：跨存储并发隔离 + 非阻塞派发
+        self.execution_pool = ExecutionPool(max_workers=2)
+        self._worker_executor: Optional[ThreadPoolExecutor] = None
+        self._pending_items: List[dict] = []
+        self._pending_lock = threading.Lock()
         
         # 向后兼容：保留内存队列（已废弃，仅用于迁移）
         self.delete_queue: List[dict] = []
@@ -375,6 +388,29 @@ class TaskScheduler:
             # 出错时保守处理，返回 True 避免误删
             return True
 
+    def _load_system_config(self) -> dict:
+        """读取系统配置：优先本调度器配置目录下的 system.json。"""
+        from api.settings import SYSTEM_CONFIG_DEFAULTS
+
+        config = dict(SYSTEM_CONFIG_DEFAULTS)
+        path = self.config_path.parent / 'system.json'
+        if path.exists():
+            data, error = safe_load_json(path, default=None)
+            if error:
+                self._log(f"⚠ 读取系统配置失败: {error}")
+            if isinstance(data, dict):
+                config.update(data)
+            return config
+
+        try:
+            from api.settings import load_system_config
+            data = load_system_config()
+            if isinstance(data, dict):
+                config.update(data)
+        except Exception:
+            pass
+        return config
+
     def _update_progress(self, task_id: str, stats: dict):
         """更新任务进度，兼容同步任务与 STRM 任务的统计结构。"""
         success = int(stats.get("success", 0) or 0)
@@ -388,16 +424,34 @@ class TaskScheduler:
 
         done = success + skipped + failed
         total = int(stats.get("total", 0) or 0)
-        percent = (done / total * 100) if total > 0 else 0
+        scanning = bool(stats.get("scanning"))
+        discovered = int(stats.get("discovered", stats.get("scanned", 0)) or 0)
 
-        self.task_progress[task_id] = {
-            "done": done,
-            "total": total,
-            "success": success,
-            "skipped": skipped,
-            "failed": failed,
-            "percent": round(percent, 1),
-        }
+        if scanning:
+            # 扫描阶段总量未知：展示不确定进度，避免 0% 卡死观感
+            progress = {
+                "done": done,
+                "total": 0,
+                "success": success,
+                "skipped": skipped,
+                "failed": failed,
+                "scanning": True,
+                "discovered": discovered,
+                "percent": None,
+            }
+        else:
+            percent = (done / total * 100) if total > 0 else 0
+            progress = {
+                "done": done,
+                "total": total,
+                "success": success,
+                "skipped": skipped,
+                "failed": failed,
+                "scanning": False,
+                "discovered": discovered,
+                "percent": round(percent, 1),
+            }
+        self.task_progress[task_id] = progress
 
         # 运行记录的进度心跳（节流，避免每次回调都写库）
         run_id = self._active_runs.get(task_id)
@@ -1113,9 +1167,14 @@ class TaskScheduler:
         return ok, message, run
 
     def get_queue_snapshot(self) -> List[dict]:
-        """返回当前队列快照（不消费），供状态接口展示。"""
+        """返回当前队列快照（含暂存在内存的待派发项），不消费。"""
         with self.task_queue.mutex:
             items = list(self.task_queue.queue)
+        with self._pending_lock:
+            items.extend(
+                (item["system_key"], item["task_id"], item["run_id"], item["options"])
+                for item in self._pending_items
+            )
 
         snapshot: List[dict] = []
         for item in items:
@@ -1143,58 +1202,199 @@ class TaskScheduler:
         return snapshot
 
     def _task_consumer(self):
-        """后台任务线程：从队列取出任务并执行（支持多任务系统）。"""
+        """后台任务线程：收集队列项，按存储隔离规则非阻塞派发。"""
         self._log("📌 任务线程已启动")
 
         while self.is_running:
             try:
-                try:
-                    queue_item = self.task_queue.get(timeout=1)
-                except queue.Empty:
-                    continue
-
-                system_key = 'sync'
-                options: dict = {}
-                run_id: Optional[str] = None
-                if isinstance(queue_item, tuple):
-                    if len(queue_item) == 4:
-                        system_key, task_id, run_id, options = queue_item
-                    elif len(queue_item) == 3:
-                        system_key, task_id, options = queue_item
-                    elif len(queue_item) == 2:
-                        system_key, task_id = queue_item
-                    else:
-                        self._log(f"⚠ 无法识别的队列项: {queue_item!r}")
-                        continue
-                else:
-                    # 向后兼容：旧版本只有 task_id
-                    task_id = queue_item
-
-                try:
-                    if system_key == 'sync':
-                        task = self.tasks.get(task_id)
-                        if task is None:
-                            self._log(f"⚠ 同步任务不存在，跳过: {task_id}")
-                            continue
-                        self._execute_sync_task(task, options=options, run_id=run_id)
-                    elif system_key == 'strm':
-                        task = self.strm_tasks.get(task_id)
-                        if task is None:
-                            self._log(f"⚠ STRM 任务不存在，跳过: {task_id}")
-                            continue
-                        self._execute_strm_task(task, options=options, run_id=run_id)
-                    else:
-                        self._log(f"⚠ 未知的任务系统: {system_key}")
-                finally:
-                    # 每个队列项只调用一次 task_done，避免计数不一致
-                    self.task_queue.task_done()
-
+                self._collect_pending_items()
+                dispatched = self._dispatch_pending_items()
+                if not dispatched:
+                    time.sleep(0.05)
             except Exception as e:
                 self._log(f"任务线程异常: {str(e)}")
                 import traceback
                 self._log(f"错误详情: {traceback.format_exc()}")
+                time.sleep(0.2)
 
         self._log("📌 任务线程已停止")
+
+    def _collect_pending_items(self):
+        """把 task_queue 中的项转存到 _pending_items（不阻塞）。"""
+        while True:
+            try:
+                item = self.task_queue.get_nowait()
+            except queue.Empty:
+                break
+            parsed = self._parse_queue_item(item)
+            if parsed is None:
+                try:
+                    self.task_queue.task_done()
+                except ValueError:
+                    pass
+                continue
+            with self._pending_lock:
+                self._pending_items.append(parsed)
+
+    def _parse_queue_item(self, item):
+        """解析队列项，任务不存在或系统未知时返回 None。"""
+        system_key = 'sync'
+        options: dict = {}
+        run_id: Optional[str] = None
+        if isinstance(item, tuple):
+            if len(item) == 4:
+                system_key, task_id, run_id, options = item
+            elif len(item) == 3:
+                system_key, task_id, options = item
+            elif len(item) == 2:
+                system_key, task_id = item
+            else:
+                self._log(f"⚠ 无法识别的队列项: {item!r}")
+                return None
+        else:
+            task_id = item
+
+        if system_key == 'sync':
+            task = self.tasks.get(task_id)
+        elif system_key == 'strm':
+            task = self.strm_tasks.get(task_id)
+        else:
+            task = None
+        if task is None:
+            self._log(f"⚠ 任务不存在，跳过: {system_key}/{task_id}")
+            return None
+
+        return {
+            "system_key": system_key,
+            "task_id": task_id,
+            "run_id": run_id,
+            "options": dict(options or {}),
+            "task": task,
+            "pool_key": f"{system_key}:{task_id}",
+        }
+
+    def _dispatch_metadata(self, item) -> tuple:
+        """计算派发所需的存储键、写入路径、读取路径与是否远端。"""
+        task = item["task"]
+        if item["system_key"] == 'sync':
+            is_remote = getattr(task, "target_type", "LOCAL") == "WEBDAV"
+            storage_id = self._storage_key_for(task)
+            write_paths = [getattr(task, "target_path", "")]
+            if getattr(task, "delete_source", False):
+                write_paths.append(getattr(task, "source_path", ""))
+            read_paths = [] if is_remote else [getattr(task, "source_path", "")]
+            return storage_id, write_paths, read_paths, is_remote
+
+        storage_id = f"strm:{getattr(task, 'id', item['task_id'])}"
+        write_paths = [getattr(task, "target_dir", "")]
+        return storage_id, write_paths, [], False
+
+    def _remove_pending_item(self, item):
+        with self._pending_lock:
+            for index, existing in enumerate(self._pending_items):
+                if existing is item:
+                    self._pending_items.pop(index)
+                    break
+
+    def _fail_isolated_item(self, item, storage_id: str):
+        """已隔离存储的排队项立即失败，避免无限等待。"""
+        self._remove_pending_item(item)
+        task = item["task"]
+        task.update_status(TaskStatus.ERROR)
+        task.last_error = f"[STORAGE_ISOLATED] 存储已隔离: {storage_id}"[:300]
+        task.next_retry_at = None
+        self._fail_run(item["run_id"], "STORAGE_ISOLATED", "dispatch", "存储已隔离")
+        if item["system_key"] == 'sync':
+            self.save_tasks()
+        else:
+            self.save_strm_tasks()
+        self._log(f"⛔ 存储已隔离，取消排队任务: {task.name} ({storage_id})")
+        try:
+            self.task_queue.task_done()
+        except ValueError:
+            pass
+
+    def _dispatch_pending_items(self) -> int:
+        """尝试把暂存项派发到 worker 线程池，返回本轮派发数。"""
+        executor = self._worker_executor
+        if executor is None:
+            return 0
+
+        # 已隔离存储：立即失败，不占用槽位
+        with self._pending_lock:
+            pending = list(self._pending_items)
+        for item in pending:
+            storage_id = self._dispatch_metadata(item)[0]
+            if self.execution_pool.is_storage_isolated(storage_id):
+                self._fail_isolated_item(item, storage_id)
+
+        attempted = set()
+        dispatched = 0
+        while self.is_running:
+            with self._pending_lock:
+                remaining = [
+                    item for item in self._pending_items
+                    if item["pool_key"] not in attempted
+                ]
+            if not remaining:
+                break
+
+            index = self.execution_pool.pick_next_index([
+                {
+                    "task_id": item["task_id"],
+                    "storage_id": self._dispatch_metadata(item)[0],
+                }
+                for item in remaining
+            ])
+            if index is None:
+                break
+            item = remaining[index]
+            attempted.add(item["pool_key"])
+
+            storage_id, write_paths, read_paths, is_remote = self._dispatch_metadata(item)
+            ok, reason = self.execution_pool.try_acquire(
+                item["pool_key"], storage_id, write_paths,
+                is_remote=is_remote, read_paths=read_paths,
+            )
+            if not ok:
+                if reason == "STORAGE_ISOLATED":
+                    self._fail_isolated_item(item, storage_id)
+                elif reason == "POOL_BUSY":
+                    break
+                # STORAGE_BUSY / PATH_CONFLICT / ALREADY_ACTIVE：跳过该项，继续尝试其他存储
+                continue
+
+            self._remove_pending_item(item)
+            executor.submit(self._run_dispatched_item, item)
+            dispatched += 1
+
+        return dispatched
+
+    def _run_dispatched_item(self, item):
+        """线程池入口：执行任务并保证释放槽位与 task_done 精确一次。"""
+        task = item["task"]
+        try:
+            if item["system_key"] == 'sync':
+                self._execute_sync_task(
+                    task, options=item["options"], run_id=item["run_id"]
+                )
+            else:
+                self._execute_strm_task(
+                    task, options=item["options"], run_id=item["run_id"]
+                )
+        except Exception as e:
+            self._log(f"⚠ 派发任务执行异常: {task.name} - {e}")
+        finally:
+            self.execution_pool.release(item["pool_key"])
+            try:
+                self.task_queue.task_done()
+            except ValueError:
+                pass
+
+    def _on_file_synced_fast(self, task: SyncTask, source_file: Path, result: str):
+        """worker 已批量写入缓存/历史，这里只负责删除队列调度。"""
+        if result == "Success":
+            self._schedule_file_deletion(task, source_file)
 
     def _prepare_run(self, task, run_id: Optional[str]):
         """执行前校验运行记录，返回 (是否继续执行, 有效 run_id)。"""
@@ -1256,6 +1456,55 @@ class TaskScheduler:
             error_message=(message or "")[:300],
             retryable=0,
         )
+
+    def _run_sync_in_subprocess_for_task(self, task, run_overwrite, options,
+                                         system_config, run_id):
+        """在子进程中执行本地同步；心跳超时由 _execute_sync_task 捕获并隔离存储。"""
+        if not self.execution_pool.can_spawn_process():
+            raise RuntimeError("残留同步子进程过多，已暂停新建子进程")
+
+        payload = {
+            "source_dir": task.source_path,
+            "target_dir": task.target_path,
+            "overwrite_existing": bool(run_overwrite),
+            "rule_not_exists": bool(getattr(task, "rule_not_exists", False)),
+            "rule_size_diff": bool(getattr(task, "rule_size_diff", False)),
+            "rule_mtime_newer": bool(getattr(task, "rule_mtime_newer", False)),
+            "thread_count": int(getattr(task, "thread_count", 1) or 1),
+            "size_min_bytes": getattr(task, "size_min_bytes", None),
+            "size_max_bytes": getattr(task, "size_max_bytes", None),
+            "suffix_mode": getattr(task, "suffix_mode", "NONE"),
+            "suffix_list": getattr(task, "suffix_list", None),
+            "retry_count": int(system_config.get("sync_retry_count", 3) or 0),
+            "copy_mode": getattr(task, "copy_mode", "COPY"),
+        }
+        for key in ("stability_check_delay", "debug_hang_seconds"):
+            if options.get(key) is not None:
+                payload[key] = options[key]
+
+        timeout = float(system_config.get("worker_heartbeat_timeout", 60.0) or 60.0)
+        storage_id = self._storage_key_for(task)
+        writer = BufferedDbWriter(self.db, flush_count=100)
+
+        def on_file_result(source, _target, result):
+            path = Path(source)
+            record_file_result(self.db, task.id, path, result, writer=writer)
+            if result == "Success":
+                self._schedule_file_deletion(task, path)
+
+        try:
+            return run_sync_in_subprocess(
+                payload,
+                on_progress=lambda stats: self._update_progress(task.id, stats),
+                on_log=self._log,
+                on_file_result=on_file_result,
+                heartbeat_timeout=timeout,
+                storage_id=storage_id,
+            )
+        finally:
+            writer.flush()
+            if writer.write_failed:
+                self._log(f"⚠ 子进程结果批量写库失败: {writer.last_error}")
 
     def _execute_sync_task(self, task: SyncTask, options: Optional[dict] = None,
                            run_id: Optional[str] = None):
@@ -1326,7 +1575,9 @@ class TaskScheduler:
                 syncer = WebDavSyncer(
                     source_dir=task.source_path,
                     target_dir=task.target_path,
-                    client=create_webdav_client(webdav_config)
+                    client=create_webdav_client(webdav_config),
+                    db=self.db,
+                    task_id=task_id,
                 )
                 # WebDavSyncer 不支持 is_slow_storage / copy_mode 参数
                 stats = syncer.sync_directory(
@@ -1341,33 +1592,44 @@ class TaskScheduler:
                     size_max_bytes=task.size_max_bytes,
                     suffix_mode=task.suffix_mode,
                     suffix_list=task.suffix_list,
-                    file_result_callback=lambda src, dst, result: self._on_file_synced(task, src, result),
+                    file_result_callback=lambda src, dst, result: self._on_file_synced_fast(task, src, result),
                     retry_count=retry_count
                 )
             else:
-                syncer = FileSyncer(
-                    source_dir=task.source_path,
-                    target_dir=task.target_path,
-                    task_id=task_id,
-                    db=self.db
+                isolate_worker = bool(
+                    options.get(
+                        "isolate_worker_process",
+                        system_config.get("isolate_worker_process", False),
+                    )
                 )
-                stats = syncer.sync_directory(
-                    overwrite_existing=run_overwrite,
-                    rule_not_exists=task.rule_not_exists,
-                    rule_size_diff=task.rule_size_diff,
-                    rule_mtime_newer=task.rule_mtime_newer,
-                    thread_count=task.thread_count,
-                    log_callback=self._log,
-                    progress_callback=lambda s: self._update_progress(task_id, s),
-                    is_slow_storage=task.is_slow_storage,
-                    size_min_bytes=task.size_min_bytes,
-                    size_max_bytes=task.size_max_bytes,
-                    suffix_mode=task.suffix_mode,
-                    suffix_list=task.suffix_list,
-                    file_result_callback=lambda src, dst, result: self._on_file_synced(task, src, result),
-                    retry_count=retry_count,
-                    copy_mode=getattr(task, "copy_mode", "COPY")
-                )
+                if isolate_worker:
+                    stats = self._run_sync_in_subprocess_for_task(
+                        task, run_overwrite, options, system_config, run_id
+                    )
+                else:
+                    syncer = FileSyncer(
+                        source_dir=task.source_path,
+                        target_dir=task.target_path,
+                        task_id=task_id,
+                        db=self.db
+                    )
+                    stats = syncer.sync_directory(
+                        overwrite_existing=run_overwrite,
+                        rule_not_exists=task.rule_not_exists,
+                        rule_size_diff=task.rule_size_diff,
+                        rule_mtime_newer=task.rule_mtime_newer,
+                        thread_count=task.thread_count,
+                        log_callback=self._log,
+                        progress_callback=lambda s: self._update_progress(task_id, s),
+                        is_slow_storage=task.is_slow_storage,
+                        size_min_bytes=task.size_min_bytes,
+                        size_max_bytes=task.size_max_bytes,
+                        suffix_mode=task.suffix_mode,
+                        suffix_list=task.suffix_list,
+                        file_result_callback=lambda src, dst, result: self._on_file_synced_fast(task, src, result),
+                        retry_count=retry_count,
+                        copy_mode=getattr(task, "copy_mode", "COPY")
+                    )
 
             # 同步完成后再次检查删除队列（仍然冻结，仅告警）
             try:
@@ -1402,6 +1664,24 @@ class TaskScheduler:
             )
 
             self._finish_run(run_id, stats, total_skipped)
+
+        except WorkerStuckError as e:
+            storage_key = e.storage_id or self._storage_key_for(task, probe)
+            self.execution_pool.isolate_storage(storage_key, reason=str(e))
+            self.execution_pool.record_stuck_process(storage_key, e.pid, reason=str(e))
+            task.update_status(TaskStatus.ERROR)
+            task.last_error = f"[WORKER_STUCK] {e}"[:300]
+            task.next_retry_at = None
+            if run_id:
+                self.db.update_run_state(
+                    run_id, RunState.NEEDS_RECONCILE,
+                    finished_at=datetime.now().isoformat(),
+                    error_code='WORKER_STUCK',
+                    error_operation='subprocess',
+                    error_message=str(e)[:300],
+                    retryable=0,
+                )
+            self._log(f"⛔ 同步子进程心跳超时，已隔离存储: {task.name} - {e}")
 
         except (OSError, TimeoutError) as e:
             code, recoverable = classify_os_error(e)
@@ -1541,6 +1821,17 @@ class TaskScheduler:
         
         self.is_running = True
 
+        # 执行池：按配置的并发存储数创建 worker 线程池
+        system_config = self._load_system_config()
+        self.execution_pool.set_max_workers(
+            system_config.get('max_concurrent_storages', 2)
+        )
+        if self._worker_executor is None:
+            self._worker_executor = ThreadPoolExecutor(
+                max_workers=self.execution_pool.max_workers,
+                thread_name_prefix="SyncWorker",
+            )
+
         # 启动核对：收敛上次进程遗留的活动运行，并重新投递仍排队的运行
         reconcile = self.db.reconcile_on_startup()
         if reconcile.get('interrupted') or reconcile.get('needs_reconcile'):
@@ -1638,6 +1929,27 @@ class TaskScheduler:
                 pass
         with self._state_lock:
             self._recovery_inflight.clear()
+
+        # 关闭同步 worker 线程池（不等待阻塞中的挂载 IO）
+        executor = self._worker_executor
+        self._worker_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+
+        # 未派发的暂存项必须精确 task_done，避免队列计数悬挂
+        with self._pending_lock:
+            pending = list(self._pending_items)
+            self._pending_items.clear()
+        for _ in pending:
+            try:
+                self.task_queue.task_done()
+            except ValueError:
+                pass
 
         # 保存任务状态
         self.save_tasks()
@@ -1863,13 +2175,10 @@ class TaskScheduler:
         return True
 
     def get_queue_size(self) -> int:
-        """
-        获取当前队列中等待执行的任务数
-        
-        Returns:
-            队列大小
-        """
-        return self.task_queue.qsize()
+        """获取当前等待派发的任务数（含内存暂存项）。"""
+        with self._pending_lock:
+            pending = len(self._pending_items)
+        return self.task_queue.qsize() + pending
     
     def get_next_run_time(self, task_id: str):
         """

@@ -213,6 +213,15 @@
 
         .progress-bar { height: 10px; background: var(--muted); border-radius: 999px; overflow: hidden; }
         .progress-fill { height: 100%; background: var(--primary); transition: width 0.3s ease; }
+        /* 扫描阶段总量未知：不确定进度条 */
+        .progress-indeterminate {
+            width: 40%;
+            animation: progressIndeterminate 1.4s ease-in-out infinite;
+        }
+        @keyframes progressIndeterminate {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(350%); }
+        }
         
         /* Task Tab 样式 */
         .task-tab {
@@ -634,7 +643,32 @@
                                         <i class="fas fa-info-circle"></i> 当文件同步失败时自动重新尝试。如果超过次数仍失败，该文件将暂时不计入删除列表。
                                     </p>
                                 </div>
-                                
+
+                                <div>
+                                    <label class="block text-sm text-gray-600 mb-2">最大并发存储数</label>
+                                    <div class="flex items-center gap-3">
+                                        <input type="number" id="system-max-concurrent-storages" class="w-32 px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-green-400 outline-none bg-white"
+                                               min="1" max="4" placeholder="2" value="2">
+                                        <span class="text-sm text-gray-500">个 (默认 2，范围 1-4)</span>
+                                    </div>
+                                    <p class="text-xs text-gray-500 mt-2">
+                                        <i class="fas fa-info-circle"></i> 不同磁盘/挂载点可并行同步；同一存储或路径重叠的任务自动串行，避免互相争抢 IO。
+                                    </p>
+                                </div>
+
+                                <div class="flex items-center justify-between gap-4">
+                                    <div>
+                                        <label class="block text-sm text-gray-600">子进程隔离与心跳监控</label>
+                                        <p class="text-xs text-gray-500 mt-1">
+                                            <i class="fas fa-info-circle"></i> 本地同步在独立子进程执行；挂载点无响应时按心跳超时终止并隔离该存储，不影响其他磁盘。
+                                        </p>
+                                    </div>
+                                    <label class="toggle-switch">
+                                        <input type="checkbox" id="system-isolate-worker">
+                                        <span class="toggle-slider"></span>
+                                    </label>
+                                </div>
+
                                 <div class="p-3 bg-blue-50 border border-blue-100 rounded-lg">
                                     <p class="text-xs text-blue-700 flex items-start gap-2">
                                         <i class="fas fa-magic mt-0.5"></i>

@@ -11,7 +11,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, request
 import requests
 
-from api.context import get_bot_auth
+from api.context import get_bot_auth, get_scheduler
 from core.config_store import atomic_write_json, safe_load_json
 from core.webdav_client import WebDavClient
 
@@ -457,17 +457,23 @@ def save_extensions_config_api():
 
 # ========== 系统通用设置 ==========
 
+SYSTEM_CONFIG_DEFAULTS = {
+    'sync_retry_count': 3,
+    'max_concurrent_storages': 2,
+    'isolate_worker_process': False,
+    'worker_heartbeat_timeout': 60.0,
+}
+
+
 def load_system_config() -> dict:
-    """加载系统通用配置"""
+    """加载系统通用配置，缺失字段用默认值补齐。"""
     data, error = safe_load_json(SYSTEM_CONFIG_PATH, default=None)
     if error:
         logging.error(error)
+    config = dict(SYSTEM_CONFIG_DEFAULTS)
     if isinstance(data, dict):
-        return data
-    # 返回默认配置
-    return {
-        'sync_retry_count': 3
-    }
+        config.update(data)
+    return config
 
 
 def save_system_config(config: dict) -> bool:
@@ -569,32 +575,61 @@ def get_system_config():
     return jsonify({'success': True, 'config': config})
 
 
+def _coerce_int(value, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('必须是整数')
+    return max(minimum, min(maximum, number))
+
+
+def _coerce_float(value, minimum: float, maximum: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError('必须是数字')
+    return max(minimum, min(maximum, number))
+
+
 @settings_bp.route('/settings/system', methods=['POST'])
 def save_system_config_api():
-    """保存系统通用配置"""
+    """保存系统通用配置（未提供的字段沿用当前值）。"""
     try:
-        data = request.get_json()
-        if not data:
-            return jsonify({'success': False, 'error': '无效的请求数据'}), 400
-        
-        # 构建配置对象
-        config = {
-            'sync_retry_count': int(data.get('sync_retry_count', 3))
-        }
-        
-        # 验证重试次数
-        if config['sync_retry_count'] < 0:
-            config['sync_retry_count'] = 0
-        if config['sync_retry_count'] > 10:
-            config['sync_retry_count'] = 10
-            
-        # 保存配置
+        data = request.get_json(silent=True) or {}
+        current = load_system_config()
+        config = dict(current)
+
+        try:
+            if 'sync_retry_count' in data:
+                config['sync_retry_count'] = _coerce_int(data.get('sync_retry_count'), 0, 10)
+            if 'max_concurrent_storages' in data:
+                config['max_concurrent_storages'] = _coerce_int(
+                    data.get('max_concurrent_storages'), 1, 4
+                )
+            if 'isolate_worker_process' in data:
+                value = data.get('isolate_worker_process')
+                if isinstance(value, str):
+                    value = value.strip().lower() in ('1', 'true', 'yes', 'on')
+                config['isolate_worker_process'] = bool(value)
+            if 'worker_heartbeat_timeout' in data:
+                config['worker_heartbeat_timeout'] = _coerce_float(
+                    data.get('worker_heartbeat_timeout'), 1.0, 600.0
+                )
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': f'配置项格式错误: {exc}'}), 400
+
         if save_system_config(config):
-            logging.info(f"✅ 系统通用配置已保存")
-            return jsonify({'success': True, 'message': '配置已保存'})
-        else:
-            return jsonify({'success': False, 'error': '保存配置失败'}), 500
-            
+            logging.info("✅ 系统通用配置已保存")
+            scheduler = get_scheduler(settings_bp)
+            pool = getattr(scheduler, 'execution_pool', None)
+            if pool is not None and hasattr(pool, 'set_max_workers'):
+                try:
+                    pool.set_max_workers(config['max_concurrent_storages'])
+                except Exception:
+                    pass
+            return jsonify({'success': True, 'message': '配置已保存', 'config': config})
+        return jsonify({'success': False, 'error': '保存配置失败'}), 500
+
     except Exception as e:
         logging.error(f"保存系统配置异常: {e}")
         return jsonify({'success': False, 'error': _safe_error(e)}), 500

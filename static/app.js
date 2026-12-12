@@ -278,19 +278,33 @@ function renderTasks(tasks) {
         let progressBar = '';
         if (task.status === 'RUNNING' && task.progress) {
             const p = task.progress;
+            const scanning = Boolean(p.scanning) || p.percent === null || p.percent === undefined;
+            const doneCount = p.done ?? 0;
+            const discoveredCount = p.discovered ?? 0;
+            const progressLabel = scanning
+                ? `扫描中：已发现 ${discoveredCount} 个，已处理 ${doneCount} 个`
+                : `进度: ${doneCount} / ${p.total ?? 0} 文件`;
+            const progressRight = scanning
+                ? '<span class="text-blue-600 font-bold"><i class="fas fa-magnifying-glass fa-spin mr-1"></i>扫描</span>'
+                : `<span class="text-blue-600 font-bold">${p.percent}%</span>`;
+            const progressTrack = scanning
+                ? `<div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+                        <div class="h-full bg-blue-500 progress-indeterminate"></div>
+                    </div>`
+                : `<div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+                        <div class="h-full bg-blue-500 transition-all" style="width: ${p.percent}%"></div>
+                    </div>`;
             progressBar = `
                 <div class="mt-3 mb-2">
                     <div class="flex items-center justify-between text-xs mb-1">
-                        <span class="text-gray-600">进度: ${p.done} / ${p.total} 文件</span>
-                        <span class="text-blue-600 font-bold">${p.percent}%</span>
+                        <span class="text-gray-600">${progressLabel}</span>
+                        ${progressRight}
                     </div>
-                    <div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
-                        <div class="h-full bg-blue-500 transition-all" style="width: ${p.percent}%"></div>
-                    </div>
+                    ${progressTrack}
                     <div class="flex items-center gap-3 text-xs text-gray-500 mt-1">
-                        <span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${p.success}</span>
-                        <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${p.skipped}</span>
-                        <span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${p.failed}</span>
+                        <span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${p.success ?? 0}</span>
+                        <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${p.skipped ?? 0}</span>
+                        <span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${p.failed ?? 0}</span>
                     </div>
                 </div>
             `;
@@ -2094,7 +2108,9 @@ async function saveAllSettings() {
             };
             
             const systemConfig = {
-                sync_retry_count: parseInt(document.getElementById('system-retry-count').value)
+                sync_retry_count: parseInt(document.getElementById('system-retry-count').value),
+                max_concurrent_storages: parseInt(document.getElementById('system-max-concurrent-storages').value) || 2,
+                isolate_worker_process: Boolean(document.getElementById('system-isolate-worker').checked)
             };
             
             const requests = [];
@@ -2129,7 +2145,7 @@ async function saveAllSettings() {
             if (data.every(d => d.success)) {
                 showNotification('所有设置已保存', 'success');
                 // 重新加载配置以刷新 has_* 状态（不回显明文）
-                await Promise.all([loadOpenListConfig(), loadWebDavConfig()]);
+                await Promise.all([loadOpenListConfig(), loadWebDavConfig(), loadSystemConfig()]);
             } else {
                 const errors = data.filter(d => !d.success).map(d => d.error).join('; ');
                 showNotification('部分设置保存失败: ' + errors, 'error');
@@ -2357,7 +2373,15 @@ async function loadSystemConfig() {
             if (data.success && data.config) {
                 const retryInput = document.getElementById('system-retry-count');
                 if (retryInput) {
-                    retryInput.value = data.config.sync_retry_count || 3;
+                    retryInput.value = data.config.sync_retry_count ?? 3;
+                }
+                const storageInput = document.getElementById('system-max-concurrent-storages');
+                if (storageInput) {
+                    storageInput.value = data.config.max_concurrent_storages ?? 2;
+                }
+                const isolateInput = document.getElementById('system-isolate-worker');
+                if (isolateInput) {
+                    isolateInput.checked = Boolean(data.config.isolate_worker_process);
                 }
             }
         }
@@ -2371,22 +2395,33 @@ async function loadSystemConfig() {
  */
 async function saveSystemConfig() {
     const retryCount = parseInt(document.getElementById('system-retry-count').value);
-    
+    const maxStorages = parseInt(document.getElementById('system-max-concurrent-storages').value);
+    const isolateWorker = Boolean(document.getElementById('system-isolate-worker').checked);
+
     if (isNaN(retryCount) || retryCount < 0) {
         showNotification('重试次数必须是非负整数', 'error');
         return;
     }
-    
+    if (isNaN(maxStorages) || maxStorages < 1 || maxStorages > 4) {
+        showNotification('最大并发存储数必须在 1-4 之间', 'error');
+        return;
+    }
+
     try {
         const response = await fetch('/api/settings/system', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sync_retry_count: retryCount })
+            body: JSON.stringify({
+                sync_retry_count: retryCount,
+                max_concurrent_storages: maxStorages,
+                isolate_worker_process: isolateWorker
+            })
         });
-        
+
         const result = await response.json();
         if (result.success) {
             showNotification('系统配置已保存', 'success');
+            await loadSystemConfig();
         } else {
             showNotification(result.error || '保存失败', 'error');
         }

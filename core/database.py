@@ -6,6 +6,7 @@
 import sqlite3
 import json
 import threading
+import time
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from datetime import datetime
@@ -377,8 +378,18 @@ class Database:
                 ON CONFLICT(task_id, path) DO UPDATE SET
                     size = excluded.size,
                     mtime = excluded.mtime,
-                    hash = COALESCE(excluded.hash, hash),
-                    hash_at = COALESCE(excluded.hash_at, hash_at),
+                    hash = CASE
+                        WHEN excluded.hash IS NOT NULL THEN excluded.hash
+                        WHEN file_cache.size IS NOT excluded.size
+                             OR file_cache.mtime IS NOT excluded.mtime THEN NULL
+                        ELSE file_cache.hash
+                    END,
+                    hash_at = CASE
+                        WHEN excluded.hash_at IS NOT NULL THEN excluded.hash_at
+                        WHEN file_cache.size IS NOT excluded.size
+                             OR file_cache.mtime IS NOT excluded.mtime THEN NULL
+                        ELSE file_cache.hash_at
+                    END,
                     sync_status = excluded.sync_status,
                     synced_at = COALESCE(excluded.synced_at, synced_at),
                     deleted_at = COALESCE(excluded.deleted_at, deleted_at),
@@ -475,8 +486,18 @@ class Database:
                 ON CONFLICT(task_id, path) DO UPDATE SET
                     size = excluded.size,
                     mtime = excluded.mtime,
-                    hash = COALESCE(excluded.hash, hash),
-                    hash_at = COALESCE(excluded.hash_at, hash_at),
+                    hash = CASE
+                        WHEN excluded.hash IS NOT NULL THEN excluded.hash
+                        WHEN file_cache.size IS NOT excluded.size
+                             OR file_cache.mtime IS NOT excluded.mtime THEN NULL
+                        ELSE file_cache.hash
+                    END,
+                    hash_at = CASE
+                        WHEN excluded.hash_at IS NOT NULL THEN excluded.hash_at
+                        WHEN file_cache.size IS NOT excluded.size
+                             OR file_cache.mtime IS NOT excluded.mtime THEN NULL
+                        ELSE file_cache.hash_at
+                    END,
                     sync_status = excluded.sync_status,
                     synced_at = COALESCE(excluded.synced_at, synced_at),
                     deleted_at = COALESCE(excluded.deleted_at, deleted_at),
@@ -488,6 +509,33 @@ class Database:
 
     # ==================== 历史记录操作 ====================
 
+    @staticmethod
+    def _add_history_record_cursor(cursor, task_id: str, path: str, status: str,
+                                   details: Optional[str], now: str) -> str:
+        """在给定游标上执行单条历史去重写入，返回 inserted/updated。"""
+        cursor.execute("""
+            SELECT id, status, count FROM sync_history 
+            WHERE task_id = ? AND path = ? 
+            ORDER BY timestamp DESC LIMIT 1
+        """, (task_id, path))
+        last_record = cursor.fetchone()
+
+        if last_record and last_record['status'] == status:
+            cursor.execute("""
+                UPDATE sync_history SET 
+                    timestamp = ?, 
+                    details = ?,
+                    count = count + 1
+                WHERE id = ?
+            """, (now, details, last_record['id']))
+            return 'updated'
+
+        cursor.execute("""
+            INSERT INTO sync_history (task_id, path, status, timestamp, details)
+            VALUES (?, ?, ?, ?, ?)
+        """, (task_id, path, status, now, details))
+        return 'inserted'
+
     def add_history_record(self, task_id: str, path: str, status: str, details: Optional[str] = None):
         """
         添加历史记录，实现智能去重逻辑：
@@ -496,32 +544,33 @@ class Database:
         now = datetime.now().isoformat()
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            
-            # 查找该文件最后一条记录
-            cursor.execute("""
-                SELECT id, status, count FROM sync_history 
-                WHERE task_id = ? AND path = ? 
-                ORDER BY timestamp DESC LIMIT 1
-            """, (task_id, path))
-            last_record = cursor.fetchone()
-            
-            if last_record and last_record['status'] == status:
-                # 状态相同，更新时间戳和计数
-                cursor.execute("""
-                    UPDATE sync_history SET 
-                        timestamp = ?, 
-                        details = ?,
-                        count = count + 1
-                    WHERE id = ?
-                """, (now, details, last_record['id']))
-            else:
-                # 状态不同或无记录，新增
-                cursor.execute("""
-                    INSERT INTO sync_history (task_id, path, status, timestamp, details)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (task_id, path, status, now, details))
-            
+            self._add_history_record_cursor(cursor, task_id, path, status, details, now)
             conn.commit()
+
+    def batch_add_history_records(self, records: List[Dict[str, Any]]) -> int:
+        """单事务批量写入同步历史，逐条执行与 add_history_record 相同的去重逻辑。
+
+        records: [{'task_id', 'path', 'status', 'details', 'timestamp'?}, ...]
+        返回处理的记录条数。
+        """
+        if not records:
+            return 0
+        default_now = datetime.now().isoformat()
+        written = 0
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            for record in records:
+                self._add_history_record_cursor(
+                    cursor,
+                    record.get('task_id'),
+                    record.get('path'),
+                    record.get('status'),
+                    record.get('details'),
+                    record.get('timestamp') or default_now,
+                )
+                written += 1
+            conn.commit()
+        return written
 
     def get_history(self, task_id: Optional[str] = None, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
         """获取历史记录"""
@@ -981,3 +1030,91 @@ class Database:
                 delattr(self._local, 'conn')
             except Exception:
                 pass
+
+
+class BufferedDbWriter:
+    """文件缓存与同步历史的批量缓冲写入器。
+
+    单条 upsert/insert 每次 commit，在上千文件时会放大 fsync 次数。
+    本类把记录攒到 flush_count 条或 flush_interval 秒后一次性提交。
+    task_runs / operation_intents / 删除队列等可靠性关键数据不得走此通道。
+    """
+
+    CACHE_FIELDS = (
+        'task_id', 'path', 'size', 'mtime', 'hash', 'hash_at', 'sync_status',
+        'synced_at', 'deleted_at', 'last_seen_at', 'last_error', 'metadata',
+    )
+
+    def __init__(self, db: 'Database', flush_count: int = 100, flush_interval: float = 1.0):
+        self.db = db
+        self.flush_count = max(1, int(flush_count))
+        self.flush_interval = max(0.0, float(flush_interval))
+        self._lock = threading.RLock()
+        self._cache_records: List[Dict[str, Any]] = []
+        self._history_records: List[Dict[str, Any]] = []
+        self._last_flush = time.monotonic()
+        self.write_failed = False
+        self.last_error: Optional[str] = None
+        self.flushed_records = 0
+
+    def add_cache(self, record: Dict[str, Any]):
+        """缓冲一条 file_cache 记录（字段缺失补 None，sync_status 默认 PENDING）。"""
+        item = {field: record.get(field) for field in self.CACHE_FIELDS}
+        if not item.get('sync_status'):
+            item['sync_status'] = 'PENDING'
+        with self._lock:
+            self._cache_records.append(item)
+            self._maybe_flush_locked()
+
+    def add_history(self, task_id: str, path: str, status: str,
+                    details: Optional[str] = None, timestamp: Optional[str] = None):
+        """缓冲一条 sync_history 记录。"""
+        with self._lock:
+            self._history_records.append({
+                'task_id': task_id,
+                'path': path,
+                'status': status,
+                'details': details,
+                'timestamp': timestamp,
+            })
+            self._maybe_flush_locked()
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._cache_records) + len(self._history_records)
+
+    def _maybe_flush_locked(self):
+        total = len(self._cache_records) + len(self._history_records)
+        if total >= self.flush_count:
+            self.flush()
+        elif total and self.flush_interval:
+            if (time.monotonic() - self._last_flush) >= self.flush_interval:
+                self.flush()
+
+    def flush(self) -> bool:
+        """提交当前缓冲；返回是否全部成功。失败记录会被丢弃并置 write_failed。"""
+        with self._lock:
+            cache_records = self._cache_records
+            history_records = self._history_records
+            self._cache_records = []
+            self._history_records = []
+            self._last_flush = time.monotonic()
+
+        if not cache_records and not history_records:
+            return not self.write_failed
+
+        ok = True
+        try:
+            if cache_records:
+                self.db.batch_upsert_file_cache(cache_records)
+            if history_records:
+                self.db.batch_add_history_records(history_records)
+        except Exception as exc:  # 数据库错误不中断同步，由调用方通过 write_failed 感知
+            ok = False
+            with self._lock:
+                self.write_failed = True
+                self.last_error = str(exc)
+        else:
+            with self._lock:
+                self.flushed_records += len(cache_records) + len(history_records)
+        return ok

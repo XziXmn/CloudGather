@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable, Optional, Tuple, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from core.database import BufferedDbWriter
 from core.models import COPY_MODES
 from core.webdav_client import WebDavClient
 
@@ -38,6 +39,151 @@ def validate_source_target_relation(source_dir, target_dir) -> tuple[bool, str]:
     if target in source.parents:
         return False, "源目录不能位于目标目录内部"
     return True, ""
+
+
+BATCH_LIMIT = 256
+STABILITY_BATCH_SIZE = 100
+DOWNLOADER_TEMP_SUFFIXES = (
+    ".!qb", ".part", ".crdownload", ".aria2", ".downloading", ".bc!", ".utpart",
+)
+DOWNLOADER_COMPANION_SUFFIXES = (".aria2", ".part")
+# list_dir_entries 抛错（403/500 等）时的缓存标记：绝不当作空目录
+REMOTE_LIST_ERROR = "__remote_list_error__"
+
+
+def has_downloader_active_marker(file_path: Path) -> bool:
+    """文件带下载器临时后缀，或存在下载器伴生文件时，视为仍在下载。"""
+    name = file_path.name.lower()
+    if name.endswith(DOWNLOADER_TEMP_SUFFIXES):
+        return True
+    for suffix in DOWNLOADER_COMPANION_SUFFIXES:
+        if os.path.exists(str(file_path) + suffix):
+            return True
+    return False
+
+
+def _is_within_root(root_real: str, candidate: str) -> bool:
+    """判断 candidate 是否位于 root_real 内（大小写不敏感，跨盘符返回 False）。"""
+    root_key = os.path.normcase(root_real)
+    candidate_key = os.path.normcase(candidate)
+    try:
+        return os.path.commonpath([root_key, candidate_key]) == root_key
+    except ValueError:
+        return False
+
+
+def iter_source_files(source_dir, scan_state: dict, log_callback=None):
+    """流式遍历源目录，逐个产出 (绝对路径, 相对路径)。
+
+    - os.scandir 逐层推进，不一次性把整棵树放进内存；
+    - (st_dev, st_ino) 防目录环；
+    - 越界软链接不跟随；
+    - 不可读子树记入 scan_state 后继续，不中断整轮同步。
+    """
+    root = Path(source_dir)
+    try:
+        root_real = os.path.realpath(str(root))
+        root_stat = root.stat()
+    except OSError as exc:
+        scan_state["scan_incomplete"] = True
+        scan_state.setdefault("errors", []).append(f"{root}: {exc}")
+        return
+
+    visited = {(root_stat.st_dev, root_stat.st_ino)}
+    stack = [(root, Path(""))]
+
+    while stack:
+        current_dir, rel_dir = stack.pop()
+        try:
+            with os.scandir(str(current_dir)) as entries:
+                for entry in entries:
+                    entry_path = Path(entry.path)
+                    rel_path = (rel_dir / entry.name) if rel_dir.parts else Path(entry.name)
+                    try:
+                        if entry.is_symlink():
+                            real_path = os.path.realpath(str(entry_path))
+                            if not _is_within_root(root_real, real_path):
+                                if log_callback:
+                                    log_callback(f"⚠ 跳过越界软链接: {entry_path}")
+                                continue
+
+                        if entry.is_dir(follow_symlinks=True):
+                            try:
+                                # 跟随软链取目标目录 inode，才能识别「目录内软链指回父目录」
+                                dir_stat = os.stat(str(entry_path))
+                                key = (dir_stat.st_dev, dir_stat.st_ino)
+                            except OSError:
+                                key = None
+                            if key is not None:
+                                if key in visited:
+                                    if log_callback:
+                                        log_callback(f"⚠ 跳过目录环: {entry_path}")
+                                    continue
+                                visited.add(key)
+                            stack.append((entry_path, rel_path))
+                            continue
+
+                        if entry.is_file(follow_symlinks=True):
+                            scan_state["discovered"] = scan_state.get("discovered", 0) + 1
+                            yield entry_path, rel_path
+                    except OSError as exc:
+                        scan_state["scan_incomplete"] = True
+                        scan_state.setdefault("errors", []).append(f"{entry_path}: {exc}")
+        except OSError as exc:
+            scan_state["scan_incomplete"] = True
+            scan_state.setdefault("errors", []).append(f"{current_dir}: {exc}")
+
+
+FILE_RESULT_STATUS = {
+    "Success": "SYNCED",
+    "Skipped (Unchanged)": "SKIPPED",
+    "Skipped (Filtered)": "SKIPPED",
+    "Skipped (Ignored)": "SKIPPED",
+    "Skipped (Active)": "PENDING",
+    "Failed": "FAILED",
+}
+
+
+def record_file_result(db, task_id, source_file, result, writer=None):
+    """把单文件结果写入 file_cache 与 sync_history（writer 存在时走批量缓冲）。"""
+    if db is None or not task_id:
+        return
+    status = FILE_RESULT_STATUS.get(result, "PENDING")
+    error = result if status == "FAILED" else None
+    try:
+        stat = Path(source_file).stat()
+    except OSError:
+        return
+    now = datetime.now().isoformat()
+    record = {
+        "task_id": task_id,
+        "path": str(source_file),
+        "size": stat.st_size,
+        "mtime": stat.st_mtime,
+        "sync_status": status,
+        "synced_at": now if status in ("SYNCED", "SKIPPED") else None,
+        "last_error": error,
+    }
+    try:
+        if writer is not None:
+            writer.add_cache(record)
+            writer.add_history(task_id, str(source_file), status, error)
+        else:
+            db.upsert_file_cache(
+                task_id=task_id,
+                path=str(source_file),
+                size=stat.st_size,
+                mtime=stat.st_mtime,
+                sync_status=status,
+                synced_at=record["synced_at"],
+                last_error=error,
+            )
+            db.add_history_record(
+                task_id=task_id, path=str(source_file), status=status, details=error
+            )
+    except Exception:
+        # 数据库写入失败不应中断同步；BufferedDbWriter 会记录 write_failed
+        pass
 
 
 class FileSyncer:
@@ -291,7 +437,9 @@ class FileSyncer:
         suffix_mode: str = "NONE",
         suffix_list: Optional[list[str]] = None,
         retry_count: int = 0,
-        copy_mode: str = "COPY"
+        copy_mode: str = "COPY",
+        skip_stability_check: bool = False,
+        db_writer: Any = None
     ) -> str:
         """
         同步单个文件（原子化写入，支持子规则，支持重试）
@@ -328,6 +476,12 @@ class FileSyncer:
                     if log_callback:
                         log_callback(f"已忽略: {source_file.name}")
                     return "Skipped (Ignored)"
+
+                # 1.5 下载器临时文件/伴生文件：视为仍在下载
+                if has_downloader_active_marker(source_file):
+                    if log_callback:
+                        log_callback(f"已跳过: {source_file.name} (下载器临时文件)")
+                    return "Skipped (Active)"
                 
                 # 2. 后缀过滤
                 mode = (suffix_mode or "NONE").upper()
@@ -379,12 +533,15 @@ class FileSyncer:
                         log_callback(f"已跳过: {source_file.name}")
                     return "Skipped (Unchanged)"
                 
-                # 5. 静默期检测
-                is_stable, file_size = self.check_file_stability(source_file, log_callback)
-                if not is_stable:
-                    if log_callback:
-                        log_callback(f"已跳过: {source_file.name} (文件活动中)")
-                    return "Skipped (Active)"
+                # 5. 静默期检测（批量模式下由调用方统一采样，此处跳过重复等待）
+                if skip_stability_check:
+                    file_size = source_file.stat().st_size
+                else:
+                    is_stable, file_size = self.check_file_stability(source_file, log_callback)
+                    if not is_stable:
+                        if log_callback:
+                            log_callback(f"已跳过: {source_file.name} (文件活动中)")
+                        return "Skipped (Active)"
                 
                 # 6. 准备临时文件路径（唯一名称，避免并发任务互相覆盖）
                 target_file.parent.mkdir(parents=True, exist_ok=True)
@@ -487,29 +644,24 @@ class FileSyncer:
         retry_count: int = 0,
         copy_mode: str = "COPY"
     ) -> dict:
+        """同步整个目录（流式扫描 + 批量静默窗口 + 可选并发写入）。
+
+        相比一次性 glob 全树，本实现边扫描边按 BATCH_LIMIT 处理，
+        每批候选文件共享一次 STABILITY_CHECK_DELAY 静默窗口。
         """
-        同步整个目录（支持多线程，固定递归模式，支持子规则）
-        
-        Args:
-            overwrite_existing: 是否覆盖已存在的文件（主规则，内部使用）
-            rule_not_exists: 子规刑1 - 目标文件不存在时同步
-            rule_size_diff: 子规刑2 - 文件大小不一致时同步
-            rule_mtime_newer: 子规刑3 - 源文件修改时间更新时同步
-            thread_count: 线程数（1=单线程，>1=多线程）
-            log_callback: 日志回调函数
-            progress_callback: 进度回调函数
-            is_slow_storage: 是否为慢速存储（会启用重试机制）
-            size_min_bytes: 最小文件大小（字节），None 表示不限制
-            size_max_bytes: 最大文件大小（字节），None 表示不限制
-            suffix_mode: 后缀过滤模式：NONE/INCLUDE/EXCLUDE
-            suffix_list: 后缀列表，小写且不带点，如 ["mp4", "mkv"]
-            file_result_callback: 单文件处理结果回调，参数为 (source_file, target_file, result)
-            retry_count: 失败重试次数
-            copy_mode: 写入方式：COPY/HARDLINK/SYMLINK
-            
-        Returns:
-            同步统计信息字典
-        """
+        options = {
+            "overwrite_existing": overwrite_existing,
+            "rule_not_exists": rule_not_exists,
+            "rule_size_diff": rule_size_diff,
+            "rule_mtime_newer": rule_mtime_newer,
+            "thread_count": max(1, int(thread_count or 1)),
+            "size_min_bytes": size_min_bytes,
+            "size_max_bytes": size_max_bytes,
+            "suffix_mode": suffix_mode,
+            "suffix_list": suffix_list,
+            "retry_count": retry_count,
+            "copy_mode": copy_mode,
+        }
         stats = {
             "success": 0,
             "skipped_ignored": 0,
@@ -517,96 +669,264 @@ class FileSyncer:
             "skipped_unchanged": 0,
             "skipped_filtered": 0,
             "failed": 0,
-            "total": 0
+            "total": 0,
+            "scanned": 0,
+            "discovered": 0,
+            "scanning": True,
+            "scan_incomplete": False,
+            "db_write_failed": False,
         }
-        
+        scan_state = {"scan_incomplete": False, "errors": [], "discovered": 0}
+        writer = None
+        if self.db is not None and self.task_id:
+            writer = BufferedDbWriter(self.db, flush_count=100)
+
         if log_callback:
             log_callback(f"开始同步目录: {self.source_dir} -> {self.target_dir}")
-            if thread_count > 1:
-                log_callback(f"多线程模式: {thread_count} 个线程")
-        
-        # 收集所有需要同步的文件（固定递归模式）
-        # 注意：不再全树清扫 .tmp_*，避免误删其他任务/用户正在写入的临时文件；
-        # 本模块的临时文件带 .cg_tmp_ 唯一前缀，并在 finally 中自行清理。
-        pattern = "**/*"
-        file_tasks = []
-        for source_file in self.source_dir.glob(pattern):
-            if not source_file.is_file():
-                continue
-            
-            stats["total"] += 1
-            relative_path = source_file.relative_to(self.source_dir)
-            target_file = self.target_dir / relative_path
-            file_tasks.append((source_file, target_file))
-        
-        # 单线程模式
-        if thread_count == 1:
-            for source_file, target_file in file_tasks:
-                result = self.sync_file(
-                    source_file, target_file, overwrite_existing,
-                    rule_not_exists, rule_size_diff, rule_mtime_newer,
-                    log_callback,
-                    size_min_bytes=size_min_bytes,
-                    size_max_bytes=size_max_bytes,
-                    suffix_mode=suffix_mode,
-                    suffix_list=suffix_list,
-                    retry_count=retry_count,
-                    copy_mode=copy_mode
+            if options["thread_count"] > 1:
+                log_callback(f"多线程模式: {options['thread_count']} 个线程")
+
+        def emit_progress():
+            if progress_callback:
+                progress_callback(stats)
+
+        batch = []
+        try:
+            emit_progress()
+            for source_file, relative_path in iter_source_files(
+                self.source_dir, scan_state, log_callback
+            ):
+                stats["discovered"] = scan_state.get("discovered", 0)
+                stats["scanned"] = stats["discovered"]
+                batch.append((source_file, self.target_dir / relative_path))
+                if len(batch) >= BATCH_LIMIT:
+                    self._process_batch(
+                        batch, options, stats, log_callback,
+                        progress_callback, file_result_callback, writer,
+                    )
+                    batch = []
+                    emit_progress()
+            if batch:
+                self._process_batch(
+                    batch, options, stats, log_callback,
+                    progress_callback, file_result_callback, writer,
                 )
-                if file_result_callback:
-                    file_result_callback(source_file, target_file, result)
-                self._update_stats(stats, result)
-                # 调用进度回调
+                batch = []
+        finally:
+            stats["scanning"] = False
+            stats["scan_incomplete"] = bool(scan_state.get("scan_incomplete"))
+            stats["discovered"] = int(scan_state.get("discovered", stats["total"]))
+            stats["scanned"] = stats["discovered"]
+            if scan_state.get("errors") and log_callback:
+                for error in scan_state["errors"][:5]:
+                    log_callback(f"⚠ 扫描不完整: {error}")
+                remaining = len(scan_state["errors"]) - 5
+                if remaining > 0:
+                    log_callback(f"⚠ 另有 {remaining} 个目录/文件无法访问")
+            if writer is not None:
+                writer.flush()
+                if writer.write_failed:
+                    stats["db_write_failed"] = True
+                    if log_callback:
+                        log_callback(f"⚠ 批量写入数据库失败: {writer.last_error}")
+            emit_progress()
+
+        return stats
+
+    def _process_batch(self, batch, options, stats, log_callback,
+                       progress_callback, file_result_callback, writer):
+        """预处理一批文件，再按 STABILITY_BATCH_SIZE 分享静默窗口后写入。"""
+        candidates = []
+        for source_file, target_file in batch:
+            result = self._precheck_file(source_file, target_file, options, log_callback)
+            if result is None:
+                candidates.append((source_file, target_file))
+                continue
+            self._finish_file(
+                source_file, target_file, result, stats,
+                file_result_callback, writer, log_callback,
+            )
+            if progress_callback:
+                progress_callback(stats)
+
+        for start in range(0, len(candidates), STABILITY_BATCH_SIZE):
+            self._sync_stable_chunk(
+                candidates[start:start + STABILITY_BATCH_SIZE],
+                options, stats, log_callback, progress_callback,
+                file_result_callback, writer,
+            )
+
+    def _sync_stable_chunk(self, candidates, options, stats, log_callback,
+                           progress_callback, file_result_callback, writer):
+        """对一小批候选做两次采样（共享一次等待），稳定后才写入。"""
+        samples = {}
+        for source_file, _target_file in candidates:
+            try:
+                stat = source_file.stat()
+                samples[source_file] = (stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                continue
+
+        if samples:
+            time.sleep(self.STABILITY_CHECK_DELAY)
+
+        stable = []
+        for source_file, target_file in candidates:
+            before = samples.get(source_file)
+            result = None
+            try:
+                stat = source_file.stat()
+            except OSError:
+                result = "Skipped (Active)"
+            else:
+                if before is None or (stat.st_size, stat.st_mtime_ns) != before:
+                    result = "Skipped (Active)"
+                else:
+                    stable.append((source_file, target_file))
+
+            if result is not None:
+                self._finish_file(
+                    source_file, target_file, result, stats,
+                    file_result_callback, writer, log_callback,
+                )
                 if progress_callback:
                     progress_callback(stats)
-        
-        # 多线程模式
-        else:
-            with ThreadPoolExecutor(max_workers=thread_count) as executor:
-                # 提交所有任务
-                future_to_file = {
-                    executor.submit(
-                        self.sync_file,
-                        source_file,
-                        target_file,
-                        overwrite_existing,
-                        rule_not_exists,
-                        rule_size_diff,
-                        rule_mtime_newer,
-                        log_callback,
-                        size_min_bytes,
-                        size_max_bytes,
-                        suffix_mode,
-                        suffix_list,
-                        retry_count,
-                        copy_mode
-                    ): (source_file, target_file)
-                    for source_file, target_file in file_tasks
-                }
-                
-                # 等待并处理结果
-                for future in as_completed(future_to_file):
-                    try:
-                        result = future.result()
-                        source_file, target_file = future_to_file[future]
-                        if file_result_callback:
-                            file_result_callback(source_file, target_file, result)
-                        self._update_stats(stats, result)
-                        # 调用进度回调
-                        if progress_callback:
-                            progress_callback(stats)
-                    except Exception as e:
-                        source_file, target_file = future_to_file[future]
-                        if log_callback:
-                            log_callback(f"线程处理失败: {source_file.name} - {str(e)}")
-                        stats["failed"] += 1
-                        # 失败也要更新进度
-                        if progress_callback:
-                            progress_callback(stats)
-        
-        # 不再在这里输出详细统计，统计信息将在调度器层面汇总输出
-        
-        return stats
+
+        if not stable:
+            return
+
+        if options["thread_count"] <= 1:
+            for source_file, target_file in stable:
+                result = self.sync_file(
+                    source_file, target_file,
+                    options["overwrite_existing"],
+                    options["rule_not_exists"],
+                    options["rule_size_diff"],
+                    options["rule_mtime_newer"],
+                    log_callback,
+                    size_min_bytes=options["size_min_bytes"],
+                    size_max_bytes=options["size_max_bytes"],
+                    suffix_mode=options["suffix_mode"],
+                    suffix_list=options["suffix_list"],
+                    retry_count=options["retry_count"],
+                    copy_mode=options["copy_mode"],
+                    skip_stability_check=True,
+                    db_writer=writer,
+                )
+                self._finish_file(
+                    source_file, target_file, result, stats,
+                    file_result_callback, writer, log_callback,
+                )
+                if progress_callback:
+                    progress_callback(stats)
+            return
+
+        max_workers = min(BATCH_LIMIT, max(options["thread_count"] * 4, 16))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_item = {}
+            for source_file, target_file in stable:
+                future = executor.submit(
+                    self.sync_file,
+                    source_file,
+                    target_file,
+                    overwrite_existing=options["overwrite_existing"],
+                    rule_not_exists=options["rule_not_exists"],
+                    rule_size_diff=options["rule_size_diff"],
+                    rule_mtime_newer=options["rule_mtime_newer"],
+                    log_callback=log_callback,
+                    size_min_bytes=options["size_min_bytes"],
+                    size_max_bytes=options["size_max_bytes"],
+                    suffix_mode=options["suffix_mode"],
+                    suffix_list=options["suffix_list"],
+                    retry_count=options["retry_count"],
+                    copy_mode=options["copy_mode"],
+                    skip_stability_check=True,
+                    db_writer=writer,
+                )
+                future_to_item[future] = (source_file, target_file)
+
+            for future in as_completed(future_to_item):
+                source_file, target_file = future_to_item[future]
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    if log_callback:
+                        log_callback(f"线程处理失败: {source_file.name} - {exc}")
+                    result = "Failed"
+                self._finish_file(
+                    source_file, target_file, result, stats,
+                    file_result_callback, writer, log_callback,
+                )
+                if progress_callback:
+                    progress_callback(stats)
+
+    def _precheck_file(self, source_file, target_file, options, log_callback):
+        """同步前的轻量过滤；返回 None 表示进入候选，否则返回跳过结果。"""
+        if self.should_ignore(source_file):
+            if log_callback:
+                log_callback(f"已忽略: {source_file.name}")
+            return "Skipped (Ignored)"
+
+        if has_downloader_active_marker(source_file):
+            if log_callback:
+                log_callback(f"已跳过: {source_file.name} (下载器临时文件)")
+            return "Skipped (Active)"
+
+        mode = (options["suffix_mode"] or "NONE").upper()
+        if mode != "NONE":
+            ext = source_file.suffix.lower().lstrip(".")
+            suffixes = [s.lower().lstrip(".") for s in options["suffix_list"]] if options["suffix_list"] else []
+            if mode == "INCLUDE" and (not ext or ext not in suffixes):
+                if log_callback:
+                    log_callback(f"已过滤: {source_file.name} (mode=INCLUDE, ext={ext or '-'})")
+                return "Skipped (Filtered)"
+            if mode == "EXCLUDE" and ext and ext in suffixes:
+                if log_callback:
+                    log_callback(f"已过滤: {source_file.name} (mode=EXCLUDE, ext={ext})")
+                return "Skipped (Filtered)"
+
+        size_min = options["size_min_bytes"]
+        size_max = options["size_max_bytes"]
+        if size_min is not None or size_max is not None:
+            try:
+                size = source_file.stat().st_size
+            except OSError as exc:
+                if log_callback:
+                    log_callback(f"⚠ 无法读取文件大小: {source_file.name} - {exc}")
+                return "Failed"
+            if size_min is not None and size < size_min:
+                if log_callback:
+                    log_callback(f"已跳过: {source_file.name} ({self._format_size(size)} < 最小 {self._format_size(size_min)})")
+                return "Skipped (Filtered)"
+            if size_max is not None and size > size_max:
+                if log_callback:
+                    log_callback(f"已跳过: {source_file.name} ({self._format_size(size)} > 最大 {self._format_size(size_max)})")
+                return "Skipped (Filtered)"
+
+        should_sync, _reason = self.should_sync_file(
+            source_file, target_file,
+            options["overwrite_existing"],
+            options["rule_not_exists"],
+            options["rule_size_diff"],
+            options["rule_mtime_newer"],
+        )
+        if not should_sync:
+            if log_callback:
+                log_callback(f"已跳过: {source_file.name}")
+            return "Skipped (Unchanged)"
+        return None
+
+    def _finish_file(self, source_file, target_file, result, stats,
+                     file_result_callback, writer, log_callback=None):
+        stats["total"] += 1
+        self._update_stats(stats, result)
+        record_file_result(self.db, self.task_id, source_file, result, writer=writer)
+        if file_result_callback:
+            try:
+                file_result_callback(source_file, target_file, result)
+            except Exception as exc:
+                if log_callback:
+                    log_callback(f"⚠ 文件结果回调失败: {source_file.name} - {exc}")
 
     @staticmethod
     def _update_stats(stats: dict, result: str):
@@ -807,10 +1127,13 @@ class WebDavSyncer:
     IGNORE_LIST = FileSyncer.IGNORE_LIST
     STABILITY_CHECK_DELAY = FileSyncer.STABILITY_CHECK_DELAY
 
-    def __init__(self, source_dir: str, target_dir: str, client: WebDavClient):
+    def __init__(self, source_dir: str, target_dir: str, client: WebDavClient,
+                 db: Any = None, task_id: Optional[str] = None):
         self.source_dir = Path(source_dir)
         self.target_dir = target_dir
         self.client = client
+        self.db = db
+        self.task_id = task_id
 
         if not self.source_dir.exists():
             raise ValueError(f"源目录不存在: {self.source_dir}")
@@ -831,7 +1154,18 @@ class WebDavSyncer:
         file_result_callback: Optional[Callable[[Path, Path, str], None]] = None,
         retry_count: int = 0,
     ) -> dict:
-        """同步本地目录到 WebDAV 远端目录"""
+        """同步本地目录到 WebDAV 远端目录（流式扫描 + 批量静默窗口）。"""
+        options = {
+            "overwrite_existing": overwrite_existing,
+            "rule_not_exists": rule_not_exists,
+            "rule_size_diff": rule_size_diff,
+            "rule_mtime_newer": rule_mtime_newer,
+            "size_min_bytes": size_min_bytes,
+            "size_max_bytes": size_max_bytes,
+            "suffix_mode": suffix_mode,
+            "suffix_list": suffix_list,
+            "retry_count": retry_count,
+        }
         stats = {
             "success": 0,
             "skipped_ignored": 0,
@@ -839,44 +1173,250 @@ class WebDavSyncer:
             "skipped_unchanged": 0,
             "skipped_filtered": 0,
             "failed": 0,
-            "total": 0
+            "total": 0,
+            "scanned": 0,
+            "discovered": 0,
+            "scanning": True,
+            "scan_incomplete": False,
+            "db_write_failed": False,
         }
+        scan_state = {"scan_incomplete": False, "errors": [], "discovered": 0}
+        writer = None
+        if self.db is not None and self.task_id:
+            writer = BufferedDbWriter(self.db, flush_count=100)
+
+        remote_cache = {}
+
+        def emit_progress():
+            if progress_callback:
+                progress_callback(stats)
 
         if log_callback:
             log_callback(f"开始 WebDAV 同步: {self.source_dir} -> {self.target_dir}")
             if thread_count > 1:
                 log_callback("WebDAV MVP 使用单线程上传")
 
-        file_tasks = []
-        for source_file in self.source_dir.glob("**/*"):
-            if not source_file.is_file():
-                continue
-            stats["total"] += 1
-            remote_path = self._remote_path(source_file.relative_to(self.source_dir))
-            file_tasks.append((source_file, remote_path))
+        batch = []
+        try:
+            emit_progress()
+            for source_file, _relative_path in iter_source_files(
+                self.source_dir, scan_state, log_callback
+            ):
+                stats["discovered"] = scan_state.get("discovered", 0)
+                stats["scanned"] = stats["discovered"]
+                batch.append(source_file)
+                if len(batch) >= BATCH_LIMIT:
+                    self._process_batch(
+                        batch, options, stats, log_callback, progress_callback,
+                        file_result_callback, writer, remote_cache,
+                    )
+                    batch = []
+                    emit_progress()
+            if batch:
+                self._process_batch(
+                    batch, options, stats, log_callback, progress_callback,
+                    file_result_callback, writer, remote_cache,
+                )
+                batch = []
+        finally:
+            stats["scanning"] = False
+            stats["scan_incomplete"] = bool(scan_state.get("scan_incomplete"))
+            stats["discovered"] = int(scan_state.get("discovered", stats["total"]))
+            stats["scanned"] = stats["discovered"]
+            if scan_state.get("errors") and log_callback:
+                for error in scan_state["errors"][:5]:
+                    log_callback(f"⚠ 扫描不完整: {error}")
+                remaining = len(scan_state["errors"]) - 5
+                if remaining > 0:
+                    log_callback(f"⚠ 另有 {remaining} 个目录/文件无法访问")
+            if writer is not None:
+                writer.flush()
+                if writer.write_failed:
+                    stats["db_write_failed"] = True
+                    if log_callback:
+                        log_callback(f"⚠ 批量写入数据库失败: {writer.last_error}")
+            emit_progress()
 
-        for source_file, remote_path in file_tasks:
-            result = self.sync_file(
-                source_file=source_file,
-                remote_path=remote_path,
-                overwrite_existing=overwrite_existing,
-                rule_not_exists=rule_not_exists,
-                rule_size_diff=rule_size_diff,
-                rule_mtime_newer=rule_mtime_newer,
-                log_callback=log_callback,
-                size_min_bytes=size_min_bytes,
-                size_max_bytes=size_max_bytes,
-                suffix_mode=suffix_mode,
-                suffix_list=suffix_list,
-                retry_count=retry_count,
+        return stats
+
+    def _process_batch(self, batch, options, stats, log_callback, progress_callback,
+                       file_result_callback, writer, remote_cache):
+        """本地过滤 → 同目录一次 PROPFIND → 远端判断 → 稳定性采样。"""
+        # 1) 本地过滤（不访问远端）
+        candidates = []
+        for source_file in batch:
+            remote_path = self._remote_path(source_file.relative_to(self.source_dir))
+            try:
+                filtered = self._filter_source(
+                    source_file,
+                    log_callback,
+                    options["size_min_bytes"],
+                    options["size_max_bytes"],
+                    options["suffix_mode"],
+                    options["suffix_list"],
+                )
+            except OSError as exc:
+                if log_callback:
+                    log_callback(f"⚠ 读取文件失败: {source_file.name} - {exc}")
+                filtered = "Failed"
+
+            if not filtered and has_downloader_active_marker(source_file):
+                if log_callback:
+                    log_callback(f"已跳过: {source_file.name} (下载器临时文件)")
+                filtered = "Skipped (Active)"
+
+            if filtered:
+                self._finish_file(
+                    source_file, remote_path, filtered, stats,
+                    file_result_callback, writer, log_callback,
+                )
+                if progress_callback:
+                    progress_callback(stats)
+                continue
+            candidates.append((source_file, remote_path))
+
+        # 2) 同一远端目录 >=2 个候选时，只发一次 PROPFIND Depth 1
+        parent_counts = {}
+        for _source_file, remote_path in candidates:
+            parent = posixpath.dirname(remote_path) or "/"
+            parent_counts[parent] = parent_counts.get(parent, 0) + 1
+
+        for parent, count in parent_counts.items():
+            if parent in remote_cache:
+                continue
+            if count < 2:
+                # 单文件目录不值得列举，逐文件 info() 更省
+                remote_cache[parent] = None
+                continue
+            try:
+                remote_cache[parent] = self.client.list_dir_entries(parent)
+            except Exception as exc:
+                # 403/500 等错误绝不能当作「目录为空/文件不存在」
+                remote_cache[parent] = REMOTE_LIST_ERROR
+                if log_callback:
+                    log_callback(f"⚠ 远端目录列举失败: {parent} - {exc}")
+
+        # 3) 远端判断
+        ready = []
+        for source_file, remote_path in candidates:
+            parent = posixpath.dirname(remote_path) or "/"
+            cached = remote_cache.get(parent)
+
+            if cached == REMOTE_LIST_ERROR:
+                if log_callback:
+                    log_callback(f"✗ 远端目录不可访问: {remote_path}")
+                result = "Failed"
+            else:
+                entries = cached if isinstance(cached, dict) else None
+                try:
+                    should_sync, _reason = self.should_sync_file(
+                        source_file,
+                        remote_path,
+                        options["overwrite_existing"],
+                        options["rule_not_exists"],
+                        options["rule_size_diff"],
+                        options["rule_mtime_newer"],
+                        remote_entries=entries,
+                    )
+                except Exception as exc:
+                    if log_callback:
+                        log_callback(f"⚠ 远端状态查询失败: {remote_path} - {exc}")
+                    should_sync = False
+                    result = "Failed"
+                else:
+                    result = None if should_sync else "Skipped (Unchanged)"
+
+            if result is None:
+                ready.append((source_file, remote_path))
+                continue
+
+            if result == "Skipped (Unchanged)" and log_callback:
+                log_callback(f"已跳过: {source_file.name}")
+            self._finish_file(
+                source_file, remote_path, result, stats,
+                file_result_callback, writer, log_callback,
             )
-            if file_result_callback:
-                file_result_callback(source_file, Path(remote_path), result)
-            FileSyncer._update_stats(stats, result)
             if progress_callback:
                 progress_callback(stats)
 
-        return stats
+        for start in range(0, len(ready), STABILITY_BATCH_SIZE):
+            self._sync_stable_chunk(
+                ready[start:start + STABILITY_BATCH_SIZE],
+                options, stats, log_callback, progress_callback,
+                file_result_callback, writer,
+            )
+
+    def _sync_stable_chunk(self, candidates, options, stats, log_callback,
+                           progress_callback, file_result_callback, writer):
+        """对一小批候选做两次采样（共享一次等待），稳定后才上传。"""
+        samples = {}
+        for source_file, _remote_path in candidates:
+            try:
+                stat = source_file.stat()
+                samples[source_file] = (stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                continue
+
+        if samples:
+            time.sleep(self.STABILITY_CHECK_DELAY)
+
+        stable = []
+        for source_file, remote_path in candidates:
+            before = samples.get(source_file)
+            result = None
+            try:
+                stat = source_file.stat()
+            except OSError:
+                result = "Skipped (Active)"
+            else:
+                if before is None or (stat.st_size, stat.st_mtime_ns) != before:
+                    result = "Skipped (Active)"
+                else:
+                    stable.append((source_file, remote_path))
+
+            if result is not None:
+                self._finish_file(
+                    source_file, remote_path, result, stats,
+                    file_result_callback, writer, log_callback,
+                )
+                if progress_callback:
+                    progress_callback(stats)
+
+        for source_file, remote_path in stable:
+            result = self.sync_file(
+                source_file=source_file,
+                remote_path=remote_path,
+                overwrite_existing=options["overwrite_existing"],
+                rule_not_exists=options["rule_not_exists"],
+                rule_size_diff=options["rule_size_diff"],
+                rule_mtime_newer=options["rule_mtime_newer"],
+                log_callback=log_callback,
+                size_min_bytes=options["size_min_bytes"],
+                size_max_bytes=options["size_max_bytes"],
+                suffix_mode=options["suffix_mode"],
+                suffix_list=options["suffix_list"],
+                retry_count=options["retry_count"],
+                skip_stability_check=True,
+                skip_remote_check=True,
+            )
+            self._finish_file(
+                source_file, remote_path, result, stats,
+                file_result_callback, writer, log_callback,
+            )
+            if progress_callback:
+                progress_callback(stats)
+
+    def _finish_file(self, source_file, remote_path, result, stats,
+                     file_result_callback, writer, log_callback=None):
+        stats["total"] += 1
+        FileSyncer._update_stats(stats, result)
+        record_file_result(self.db, self.task_id, source_file, result, writer=writer)
+        if file_result_callback:
+            try:
+                file_result_callback(source_file, Path(remote_path), result)
+            except Exception as exc:
+                if log_callback:
+                    log_callback(f"⚠ 文件结果回调失败: {source_file.name} - {exc}")
 
     def sync_file(
         self,
@@ -892,6 +1432,9 @@ class WebDavSyncer:
         suffix_mode: str = "NONE",
         suffix_list: Optional[list[str]] = None,
         retry_count: int = 0,
+        skip_stability_check: bool = False,
+        remote_entries: Optional[dict] = None,
+        skip_remote_check: bool = False,
     ) -> str:
         """同步单个文件到 WebDAV"""
         max_attempts = retry_count + 1
@@ -912,24 +1455,31 @@ class WebDavSyncer:
                 if filtered:
                     return filtered
 
-                should_sync, _ = self.should_sync_file(
-                    source_file,
-                    remote_path,
-                    overwrite_existing,
-                    rule_not_exists,
-                    rule_size_diff,
-                    rule_mtime_newer,
-                )
+                if skip_remote_check:
+                    should_sync = True
+                else:
+                    should_sync, _ = self.should_sync_file(
+                        source_file,
+                        remote_path,
+                        overwrite_existing,
+                        rule_not_exists,
+                        rule_size_diff,
+                        rule_mtime_newer,
+                        remote_entries=remote_entries,
+                    )
                 if not should_sync:
                     if log_callback:
                         log_callback(f"已跳过: {source_file.name}")
                     return "Skipped (Unchanged)"
 
-                is_stable, file_size = FileSyncer.check_file_stability(self, source_file, log_callback)
-                if not is_stable:
-                    if log_callback:
-                        log_callback(f"已跳过: {source_file.name} (文件活动中)")
-                    return "Skipped (Active)"
+                if skip_stability_check:
+                    file_size = source_file.stat().st_size
+                else:
+                    is_stable, file_size = FileSyncer.check_file_stability(self, source_file, log_callback)
+                    if not is_stable:
+                        if log_callback:
+                            log_callback(f"已跳过: {source_file.name} (文件活动中)")
+                        return "Skipped (Active)"
 
                 if log_callback:
                     log_callback(f"开始 WebDAV 上传: {source_file.name} ({FileSyncer._format_size(file_size)})")
@@ -958,9 +1508,20 @@ class WebDavSyncer:
         rule_not_exists: bool,
         rule_size_diff: bool,
         rule_mtime_newer: bool,
+        remote_entries: Optional[dict] = None,
     ) -> Tuple[bool, str]:
-        """判断 WebDAV 远端文件是否需要上传"""
-        info = self.client.info(remote_path)
+        """判断 WebDAV 远端文件是否需要上传。
+
+        remote_entries 来自同一目录的 PROPFIND Depth 1；为 None 时才回退逐文件 info()。
+        """
+        if remote_entries is not None:
+            entry = remote_entries.get(posixpath.basename(remote_path))
+            info = (
+                {"size": entry.get("size"), "modified": entry.get("modified")}
+                if entry else None
+            )
+        else:
+            info = self.client.info(remote_path)
         if not info:
             if rule_not_exists:
                 return True, "target_not_exists (rule)"

@@ -58,6 +58,44 @@ class WebDavClient:
             })
         return sorted(dirs, key=lambda item: item["name"].lower())
 
+    def list_dir_entries(self, path: str = "/", max_bytes: int = 8 * 1024 * 1024) -> Optional[dict]:
+        """一次 PROPFIND（Depth 1）列出目录下的文件与子目录。
+
+        返回 {name: {"is_dir", "size", "modified", "href"}}。
+        目录不存在返回 {}；非 207 响应抛 HTTPError（绝不静默当作 404）；
+        响应体超过 max_bytes 返回 None，由调用方回退到逐文件 info()。
+        """
+        response = self._request(
+            "PROPFIND",
+            path,
+            headers={"Depth": "1"},
+            data=self._propfind_body(),
+        )
+        if response.status_code == 404:
+            return {}
+        self._raise_for_status(response, {207})
+
+        body = response.content or b""
+        if len(body) > max_bytes:
+            return None
+
+        base_path = self._path_from_url(self._url(path)).rstrip("/")
+        entries = {}
+        for item in self._parse_multistatus(response.text):
+            href_path = self._path_from_url(item["href"]).rstrip("/")
+            if href_path == base_path:
+                continue
+            name = unquote(posixpath.basename(href_path))
+            if not name:
+                continue
+            entries[name] = {
+                "is_dir": item["is_dir"],
+                "size": item["size"],
+                "modified": item["modified"],
+                "href": item["href"],
+            }
+        return entries
+
     def info(self, path: str) -> Optional[dict]:
         """获取文件或目录信息，不存在返回 None"""
         response = self._request(

@@ -44,6 +44,17 @@ def _storage_health_snapshot(scheduler) -> list:
         return []
 
 
+def _execution_pool_snapshot(scheduler) -> dict:
+    """执行池快照，兼容没有该能力的旧调度器/测试替身。"""
+    pool = getattr(scheduler, 'execution_pool', None)
+    if pool is None or not hasattr(pool, 'get_snapshot'):
+        return {}
+    try:
+        return pool.get_snapshot()
+    except Exception:
+        return {}
+
+
 def _public_task_dict(task, system_key: str) -> dict:
     """任务脱敏字典，供队列接口使用"""
     data = task.to_dict()
@@ -138,6 +149,9 @@ def api_status():
 
         # 存储健康快照（挂载探测结果）
         'storage_health': _storage_health_snapshot(scheduler),
+
+        # 执行池快照（并发存储数、活动任务、隔离存储、残留进程）
+        'execution_pool': _execution_pool_snapshot(scheduler),
 
         # 最近执行的任务（包含 STRM）
         'recent_tasks': [
