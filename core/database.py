@@ -5,6 +5,7 @@
 
 import sqlite3
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -1014,6 +1015,199 @@ class Database:
         with self.get_connection() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [dict(row) for row in rows]
+
+    # ==================== 删除队列 v2（可复核清理） ====================
+
+    def add_delete_record_v2(self, task_id: str, run_id: Optional[str], source_path: str,
+                             source_size: Optional[int], source_mtime_ns: Optional[int],
+                             source_inode: Optional[int], source_hash: Optional[str],
+                             target_path: Optional[str], target_identity: Optional[str],
+                             target_hash: Optional[str], delete_at: str,
+                             delete_parent: bool = False,
+                             time_base: str = 'SYNC_COMPLETE',
+                             state: str = 'PENDING_VERIFIED',
+                             reason: Optional[str] = None) -> int:
+        """写入/更新一条可复核清理记录，返回记录 id。"""
+        now = datetime.now().isoformat()
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO delete_queue_v2
+                    (task_id, run_id, source_path, source_size, source_mtime_ns,
+                     source_inode, source_hash, target_path, target_identity, target_hash,
+                     delete_at, delete_parent, time_base, state, reason, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, source_path) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    source_size = excluded.source_size,
+                    source_mtime_ns = excluded.source_mtime_ns,
+                    source_inode = excluded.source_inode,
+                    source_hash = excluded.source_hash,
+                    target_path = excluded.target_path,
+                    target_identity = excluded.target_identity,
+                    target_hash = excluded.target_hash,
+                    delete_at = excluded.delete_at,
+                    delete_parent = excluded.delete_parent,
+                    time_base = excluded.time_base,
+                    state = excluded.state,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    task_id, run_id, source_path, source_size, source_mtime_ns,
+                    source_inode, source_hash, target_path, target_identity, target_hash,
+                    delete_at, 1 if delete_parent else 0, time_base, state, reason,
+                    now, now,
+                ),
+            )
+            conn.commit()
+            row = cursor.execute(
+                "SELECT id FROM delete_queue_v2 WHERE task_id = ? AND source_path = ?",
+                (task_id, source_path),
+            ).fetchone()
+            return int(row['id']) if row is not None else 0
+
+    def get_delete_record_v2(self, record_id: int) -> Optional[Dict[str, Any]]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM delete_queue_v2 WHERE id = ?", (int(record_id),)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_delete_records_v2(self, task_id: Optional[str] = None,
+                               states: Optional[List[str]] = None,
+                               limit: int = 200) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if task_id:
+            clauses.append('task_id = ?')
+            params.append(task_id)
+        if states:
+            placeholders = ','.join('?' * len(states))
+            clauses.append(f"state IN ({placeholders})")
+            params.extend(states)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+        params.append(max(1, min(int(limit), 1000)))
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM delete_queue_v2{where} "
+                "ORDER BY delete_at ASC, id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_due_delete_records_v2(self, task_id: str,
+                                 current_time: str) -> List[Dict[str, Any]]:
+        """仅返回已到期且仍待复核（PENDING_VERIFIED）的记录。"""
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM delete_queue_v2 WHERE task_id = ? "
+                "AND state = 'PENDING_VERIFIED' AND delete_at <= ? "
+                "ORDER BY delete_at ASC",
+                (task_id, current_time),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def update_delete_record_v2_state(self, record_id: int, state: str,
+                                      reason: Optional[str] = None) -> bool:
+        try:
+            with self.get_connection() as conn:
+                conn.execute(
+                    "UPDATE delete_queue_v2 SET state = ?, "
+                    "reason = COALESCE(?, reason), updated_at = ? WHERE id = ?",
+                    (state, reason, datetime.now().isoformat(), int(record_id)),
+                )
+                conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def has_pending_delete_v2(self, task_id: str, base_dir: str,
+                              current_time: str) -> bool:
+        """目录子树下是否还有未到期的待复核记录或冻结的遗留记录。
+
+        Windows 路径分隔符为 ``\\``，无法用 SQL LIKE 前缀可靠匹配，
+        因此取出候选后在 Python 侧按规范化后的严格子树判定。
+        """
+        base_key = self._normalize_delete_path(base_dir)
+        if not base_key:
+            return False
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT source_path FROM delete_queue_v2 WHERE task_id = ? "
+                "AND (state = 'FROZEN_LEGACY' "
+                "     OR (state = 'PENDING_VERIFIED' AND delete_at > ?))",
+                (task_id, current_time),
+            ).fetchall()
+        for row in rows:
+            candidate = self._normalize_delete_path(row['source_path'])
+            if not candidate:
+                continue
+            if candidate == base_key:
+                continue
+            if self._is_path_within(base_key, candidate):
+                return True
+        return False
+
+    @staticmethod
+    def _normalize_delete_path(path: Any) -> str:
+        """规范化路径用于子树比较；空值返回空串。"""
+        if not path:
+            return ""
+        try:
+            return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
+        except (OSError, ValueError):
+            return ""
+
+    @staticmethod
+    def _is_path_within(base_key: str, candidate_key: str) -> bool:
+        """candidate 是否位于 base 的严格子树内（跨盘返回 False）。"""
+        try:
+            common = os.path.commonpath([base_key, candidate_key])
+        except ValueError:
+            return False
+        return os.path.normcase(common) == os.path.normcase(base_key)
+
+    def get_delete_queue_summary(self, task_id: Optional[str] = None) -> Dict[str, Any]:
+        """按状态汇总 delete_queue_v2。"""
+        summary: Dict[str, Any] = {
+            'verified_pending': 0,
+            'legacy_frozen': 0,
+            'deleted': 0,
+            'invalidated': 0,
+            'dismissed': 0,
+            'never_verified': 0,
+            'total': 0,
+        }
+        clauses: List[str] = []
+        params: List[Any] = []
+        if task_id:
+            clauses.append('task_id = ?')
+            params.append(task_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT state, COUNT(*) AS n FROM delete_queue_v2{where} GROUP BY state",
+                params,
+            ).fetchall()
+
+        mapping = {
+            'PENDING_VERIFIED': 'verified_pending',
+            'FROZEN_LEGACY': 'legacy_frozen',
+            'DELETED': 'deleted',
+            'INVALIDATED': 'invalidated',
+            'DISMISSED': 'dismissed',
+        }
+        for row in rows:
+            count = int(row['n'])
+            summary['total'] += count
+            key = mapping.get(str(row['state']))
+            if key:
+                summary[key] += count
+            else:
+                summary['never_verified'] += count
+        return summary
 
     def close(self):
         """关闭所有线程创建的数据库连接。"""

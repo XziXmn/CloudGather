@@ -47,16 +47,24 @@ class StrmGenerator:
             'strm_created': 0,
             'strm_skipped': 0,
             'strm_deleted': 0,
-            'extra_synced': 0  # 字幕、图片、NFO 等额外文件
+            'extra_synced': 0,  # 字幕、图片、NFO 等额外文件
+            'extra_failed': 0,
+            'scan_incomplete': False,
+            'scan_errors': [],
+            'deletion_skipped_reason': None,
         }
-        
+
+        # 本轮远端目录条目缓存：{目录: [原始条目]}，供额外文件同步复用
+        self._dir_entries: Dict[str, List[Dict[str, Any]]] = {}
+
         # 智能保护管理器
         self.protection: Optional[StrmProtectionManager] = None
         if self.task.smart_protection:
             self.protection = StrmProtectionManager(
                 target_dir=Path(self.task.target_dir),
                 threshold=self.task.smart_protection.get('threshold', 100),
-                grace_scans=self.task.smart_protection.get('grace_scans', 3)
+                grace_scans=self.task.smart_protection.get('grace_scans', 3),
+                max_delete_ratio=self.task.smart_protection.get('max_delete_ratio', 0.3)
             )
     
     def log(self, message: str):
@@ -93,27 +101,44 @@ class StrmGenerator:
             
             # 3. 遍历文件并生成 STRM
             self.log("🔍 开始扫描文件...")
-            
-            # 收集所有视频文件
+
+            remote_files, scan_complete, scan_errors, dir_entries = self._scan_remote_files(client)
+            self._dir_entries = dir_entries
+
             video_files: List[OpenListFile] = []
-            for file in client.iter_all_files(self.task.source_dir):
+            for file in remote_files:
                 if client.is_video_file(file):
                     video_files.append(file)
-            
+
+            if not scan_complete:
+                self.stats['scan_incomplete'] = True
+                self.stats['scan_errors'] = list(scan_errors or [])[:20]
+                self.log(
+                    f"⚠️ 远端扫描不完整（{len(scan_errors or [])} 处异常），本轮不做任何删除决策"
+                )
+                for error in self.stats['scan_errors'][:5]:
+                    self.log(f"  ⚠ {error}")
+
             self.stats['total'] = len(video_files)
             self.log(f"📊 发现 {self.stats['total']} 个视频文件")
-            
+
             if self.stats['total'] == 0:
                 self.log("⚠️ 未发现任何视频文件")
                 return self.stats
-            
+
             # 4. 处理 BDMV 文件（如果有）
             video_files = self._process_bdmv_files(video_files)
-            
+
             # 5. 收集现有的 .strm 文件
             target_dir = Path(self.task.target_dir)
             existing_strm = self._collect_existing_strm(target_dir)
-            
+
+            # 5.1 扁平化重名保护：不同远端路径映射到同一 .strm 时不能推断缺失
+            flatten_collision = self._detect_flatten_collisions(video_files)
+            if flatten_collision:
+                self.stats['deletion_skipped_reason'] = 'flatten_collision'
+                self.log("🛡 检测到扁平化重名冲突，本轮不做任何删除决策")
+
             # 6. 生成 .strm 文件
             generated_strm = set()
             for idx, file in enumerate(video_files, 1):
@@ -139,9 +164,26 @@ class StrmGenerator:
                     self.log(f"❌ 处理失败: {file.full_path} - {e}")
                     self.stats['failed'] += 1
             
-            # 7. 删除过时的 .strm 文件
+            # 7. 删除过时的 .strm 文件（多重安全门控）
             if self.task.sync_server:
-                self._sync_deletions(existing_strm, generated_strm)
+                skip_reason = None
+                if not scan_complete:
+                    skip_reason = 'scan_incomplete'
+                elif self.stats['failed'] > 0:
+                    skip_reason = 'partial_failure'
+                elif flatten_collision:
+                    skip_reason = 'flatten_collision'
+
+                if skip_reason:
+                    self.stats['deletion_skipped_reason'] = skip_reason
+                    self.log(
+                        f"🛡 本轮跳过 .strm 删除决策（原因: {skip_reason}），"
+                        "不推进任何保护计数"
+                    )
+                else:
+                    self._sync_deletions(
+                        existing_strm, generated_strm, scan_complete=scan_complete
+                    )
             
             # 8. 同步本地删除到服务器：已暂停
             # 仅凭"本地文件缺失"就删除远端文件存在误删风险（本地目录未挂载、
@@ -163,6 +205,10 @@ class StrmGenerator:
             self.log(f"🗑️ 删除 STRM: {self.stats['strm_deleted']} 个")
             if self.stats['extra_synced'] > 0:
                 self.log(f"📎 同步额外文件: {self.stats['extra_synced']} 个")
+            if self.stats['extra_failed'] > 0:
+                self.log(f"⚠ 额外文件下载失败: {self.stats['extra_failed']} 个")
+            if self.stats['scan_incomplete']:
+                self.log("⚠ 本轮扫描不完整，已跳过全部删除决策")
             
             return self.stats
             
@@ -173,6 +219,71 @@ class StrmGenerator:
             # 交给调度器标记 ERROR，不能把异常当成功
             raise
     
+    def _scan_remote_files(self, client):
+        """扫描远端文件，返回 (files, scan_complete, errors, dir_entries)。"""
+        if isinstance(client, OpenListClient):
+            try:
+                return client.scan_all_files(self.task.source_dir)
+            except Exception as exc:
+                self.log(f"⚠ 递归扫描失败，回退逐项遍历: {exc}")
+        files = list(client.iter_all_files(self.task.source_dir))
+        return files, True, [], {}
+
+    def _detect_flatten_collisions(self, files: List[OpenListFile]) -> bool:
+        """扁平化模式下，不同远端路径映射到同一 .strm 时判定为重名冲突。"""
+        if not getattr(self.task, 'flatten_mode', False):
+            return False
+        target_dir = Path(self.task.target_dir)
+        seen: Dict[str, str] = {}
+        collision = False
+        for file in files:
+            strm_path = target_dir / Path(file.name).with_suffix('.strm')
+            key = str(strm_path)
+            previous = seen.get(key)
+            if previous is not None and previous != file.full_path:
+                collision = True
+                self.log(f"⚠ 扁平化重名冲突: {previous} 与 {file.full_path}")
+            else:
+                seen[key] = file.full_path
+        return collision
+
+    def _remember_generated_strm(self, strm_path: Path):
+        """把本任务生成/确认的 .strm 记入 file_cache，作为删除决策的历史映射。"""
+        if not self.db or not self.task:
+            return
+        try:
+            stat = strm_path.stat()
+            self.db.upsert_file_cache(
+                task_id=self.task.id,
+                path=str(strm_path),
+                size=stat.st_size,
+                mtime=stat.st_mtime,
+                sync_status='SYNCED',
+                synced_at=datetime.now().isoformat(),
+                metadata=json.dumps({'type': 'strm'}, ensure_ascii=False),
+            )
+        except Exception:
+            pass
+
+    def _known_generated_strm(self):
+        """返回本任务历史上生成过的 .strm 集合；无数据库或查询失败返回 None。"""
+        if not self.db or not self.task:
+            return None
+        try:
+            rows = self.db.get_history(self.task.id, limit=5000)
+        except Exception:
+            return None
+        if not rows:
+            return None
+        known = set()
+        for row in rows:
+            status = str(row.get('status') or '')
+            if status in ('SYNCED', 'SKIPPED'):
+                path = str(row.get('path') or '')
+                if path:
+                    known.add(path)
+        return known or None
+
     def _create_client(self) -> Optional[OpenListClient]:
         """创建 OpenList 客户端"""
         # 从全局配置加载（如果任务未配置）
@@ -294,6 +405,7 @@ class StrmGenerator:
                     status="SKIPPED",
                     details="STRM Exists"
                 )
+                self._remember_generated_strm(strm_path)
             return strm_path
         
         # 确保目标目录存在
@@ -323,13 +435,16 @@ class StrmGenerator:
                     status="SYNCED",
                     details="STRM Created"
                 )
+                self._remember_generated_strm(strm_path)
         except Exception as e:
             self.log(f"❌ 写入 STRM 失败: {strm_path} - {e}")
             raise
-        
+
         # 同步额外文件（字幕、图片、NFO 等）
         if self.task.subtitle or self.task.image or self.task.nfo:
-            self._sync_extra_files(client, file, strm_path.parent)
+            self._sync_extra_files(
+                client, file, strm_path.parent, dir_entries=self._dir_entries
+            )
         
         return strm_path
     
@@ -337,24 +452,30 @@ class StrmGenerator:
         self,
         client: OpenListClient,
         video_file: OpenListFile,
-        target_dir: Path
+        target_dir: Path,
+        dir_entries: Optional[Dict[str, List[Dict[str, Any]]]] = None
     ):
         """
         同步额外文件（字幕、图片、NFO 等）
-        
+
         Args:
             client: OpenList 客户端
             video_file: 视频文件信息
             target_dir: 目标目录
+            dir_entries: 本轮按目录缓存的远端条目，命中时不再重复列目录
         """
-        # 列出视频文件所在目录的所有文件
-        result = client.list_dir(video_file.path)
-        if not result or 'content' not in result:
-            return
-        
+        items = None
+        if dir_entries is not None:
+            items = dir_entries.get(video_file.path)
+        if items is None:
+            result = client.list_dir(video_file.path)
+            if not result or 'content' not in result:
+                return
+            items = result['content']
+
         video_stem = video_file.stem
-        
-        for item in result['content']:
+
+        for item in items:
             if item.get('is_dir'):
                 continue
             
@@ -376,10 +497,27 @@ class StrmGenerator:
             
             if should_sync:
                 target_file = target_dir / file_name
-                if not target_file.exists() or self.task.overwrite:
-                    # 这里简化处理，实际应该下载文件
-                    # 由于是 demo，暂时只记录日志
+                if target_file.exists() and not self.task.overwrite:
+                    continue
+
+                downloader = getattr(client, 'download_file', None)
+                if not callable(downloader):
                     self.stats['extra_synced'] += 1
+                    continue
+
+                payload = dict(item)
+                payload['_parent'] = video_file.path
+                payload.setdefault(
+                    'full_path',
+                    f"{video_file.path}/{file_name}".replace('//', '/')
+                )
+                if downloader(payload, target_file):
+                    self.stats['extra_synced'] += 1
+                    self.log(f"  📎 已同步额外文件: {file_name}")
+                else:
+                    self.stats['extra_failed'] += 1
+                    self.stats['failed'] += 1
+                    self.log(f"  ❌ 同步额外文件失败: {file_name}")
     
     def _collect_existing_strm(self, target_dir: Path) -> Set[Path]:
         """
@@ -478,24 +616,51 @@ class StrmGenerator:
         
         return stats
 
-    def _sync_deletions(self, existing_strm: Set[Path], generated_strm: Set[Path]):
+    def _sync_deletions(self, existing_strm: Set[Path], generated_strm: Set[Path],
+                        scan_complete: bool = True):
         """
         同步删除过时的 .strm 文件
-        
+
         Args:
             existing_strm: 现有的 .strm 文件集合
             generated_strm: 本次生成的 .strm 文件集合
+            scan_complete: 本轮远端扫描是否完整
         """
+        if not scan_complete:
+            self.log("🛡 扫描不完整，本轮不评估任何 .strm 删除")
+            return
+
         to_delete = existing_strm - generated_strm
-        
+
         if not to_delete:
             return
-        
+
         self.log(f"🗑️ 发现 {len(to_delete)} 个过时的 .strm 文件")
-        
-        # 使用智能保护
+
+        # 历史映射：只允许删除能证明由本任务生成过的 .strm
+        known = self._known_generated_strm()
+        if known is not None:
+            unknown = {path for path in to_delete if str(path) not in known}
+            if unknown:
+                self.log(f"🛡 保留 {len(unknown)} 个无法证明由本任务生成的 .strm")
+                to_delete = to_delete - unknown
+
+        suffix_mode = str(getattr(self.task, 'suffix_mode', 'NONE') or 'NONE').upper()
+        if suffix_mode != 'NONE' and known is None:
+            self.log("🛡 任务启用了后缀过滤且无历史映射，本轮不删除任何 .strm")
+            return
+
+        if not to_delete:
+            return
+
+        # 使用智能保护（扫描完整性已在上面校验）
         if self.protection:
-            to_delete = self.protection.process(to_delete, generated_strm)
+            to_delete = self.protection.process(
+                to_delete,
+                generated_strm,
+                total_existing=len(existing_strm),
+                scan_complete=scan_complete,
+            )
         
         # 执行删除
         for strm_file in to_delete:

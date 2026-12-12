@@ -39,6 +39,12 @@ from core.worker import (
     validate_source_target_relation,
 )
 from core.config_store import atomic_write_json, safe_load_json
+from core.delete_verifier import (
+    compute_target_identity,
+    execute_verified_deletions,
+    preview_deletions,
+    sha256_file,
+)
 from core.storage_health import (
     ErrorCode,
     StorageHealthManager,
@@ -153,8 +159,14 @@ class TaskScheduler:
         if self.log_callback:
             self.log_callback(message)
     
-    def _schedule_file_deletion(self, task: SyncTask, source_file: Path):
-        """根据任务配置为单个文件计算删除时间并加入队列"""
+    def _schedule_file_deletion(self, task: SyncTask, source_file: Path,
+                                target_file: Optional[Path] = None,
+                                run_id: Optional[str] = None):
+        """为成功复制的文件登记一条「待复核」清理记录。
+
+        v0.8.1：只有本地复制（COPY）且源/目标内容一致时才进入可复核队列；
+        WebDAV、硬链接、软链接一律不登记，避免没有强证据却授权删除。
+        """
         # 未开启删除则直接返回
         if not getattr(task, "delete_source", False):
             return
@@ -186,25 +198,70 @@ class TaskScheduler:
 
         delete_at = base_time + timedelta(days=delay_days)
 
-        record = {
-            "task_id": task.id,
-            "source_path": str(source_file),
-            "delete_at": delete_at.isoformat(),
-            "delete_parent": bool(getattr(task, "delete_parent", False)),
-            "time_base": base_type,
-        }
+        # 1) 只处理本地复制：其他写入方式没有可核对的强证据
+        if getattr(task, "copy_mode", "COPY") != "COPY":
+            self._log(
+                f"🛡 非复制模式不登记自动清源: {source_file} "
+                f"(copy_mode={getattr(task, 'copy_mode', 'COPY')})"
+            )
+            return
+        if getattr(task, "target_type", "LOCAL") != "LOCAL":
+            self._log(f"🛡 非本地目标不登记自动清源: {source_file}")
+            return
 
-        # 写入数据库（替代内存队列）
+        target_path = Path(target_file) if target_file else None
+        if target_path is None:
+            self._log(f"🛡 缺少目标路径，无法登记自动清源: {source_file}")
+            return
+
+        source_path = Path(source_file)
+        # 2) 软链接一律不清源
         try:
-            self.db.add_delete_record(
+            if os.path.islink(str(source_path)) or not source_path.is_file():
+                self._log(f"🛡 源路径不是普通文件，跳过自动清源: {source_path}")
+                return
+            if os.path.islink(str(target_path)) or not target_path.is_file():
+                self._log(f"🛡 目标路径不是普通文件，跳过自动清源: {target_path}")
+                return
+        except OSError as exc:
+            self._log(f"⚠ 检查源/目标失败，跳过自动清源: {source_file} - {exc}")
+            return
+
+        # 3) 计算并比对源/目标 SHA-256（删除授权必须有强证据）
+        try:
+            source_stat = os.lstat(str(source_path))
+            source_hash = sha256_file(source_path)
+            target_hash = sha256_file(target_path)
+            target_identity = compute_target_identity(Path(task.target_path), task)
+        except OSError as exc:
+            self._log(f"⚠ 计算删除证据失败，跳过自动清源: {source_file} - {exc}")
+            return
+
+        if source_hash != target_hash:
+            self._log(f"🛡 源/目标内容不一致，不登记自动清源: {source_file.name}")
+            return
+
+        # 4) 写入可复核队列（到期后仍需再次复核）
+        try:
+            self.db.add_delete_record_v2(
                 task_id=task.id,
-                source_path=str(source_file),
+                run_id=run_id,
+                source_path=str(source_path),
+                source_size=int(getattr(source_stat, "st_size", 0) or 0),
+                source_mtime_ns=int(getattr(source_stat, "st_mtime_ns", 0) or 0),
+                source_inode=int(getattr(source_stat, "st_ino", 0) or 0),
+                source_hash=source_hash,
+                target_path=str(target_path),
+                target_identity=target_identity,
+                target_hash=target_hash,
                 delete_at=delete_at.isoformat(),
                 delete_parent=bool(getattr(task, "delete_parent", False)),
-                time_base=base_type
+                time_base=base_type,
+                state="PENDING_VERIFIED",
+                reason="等待到期后复核源/目标内容",
             )
         except Exception as e:
-            self._log(f"⚠ 添加删除记录失败: {source_file} - {e}")
+            self._log(f"⚠ 登记可复核清理失败: {source_file} - {e}")
 
     def _on_file_synced(self, task: SyncTask, source_file: Path, result: str):
         """单个文件同步完成回调，用于调度删除和更新缓存"""
@@ -247,31 +304,50 @@ class TaskScheduler:
         if result == "Success":
             self._schedule_file_deletion(task, source_file)
 
-    def _process_delete_queue_for_task(self, task: SyncTask):
-        """删除队列已冻结：只统计与告警，绝不删除任何文件。
+    def _process_delete_queue_for_task(self, task: SyncTask, allow_cleanup: bool = True):
+        """清理队列：默认只读统计；仅当系统开关开启且本轮证据完整时才执行复核删除。
 
-        v0.6.3 起，源文件删除必须经过完整性复核（源/目标哈希、元数据一致性），
-        在 v0.8.1 的删除复核器落地之前一律不执行删除，也不清除队列记录。
+        旧 delete_queue（含 v0.6.x 遗留记录）永不自动删除，只做统计告警。
         """
         task_id = task.id
         try:
             records = self.db.get_all_delete_records(task_id)
         except Exception as e:
             self._log(f"⚠ 读取删除队列失败: {e}")
-            return
-
-        if not records:
-            return
+            records = []
 
         try:
-            expired = self.db.get_expired_records(task_id, datetime.now().isoformat())
+            summary = self.db.get_delete_queue_summary(task_id)
+            due = self.db.get_due_delete_records_v2(task_id, datetime.now().isoformat())
         except Exception:
-            expired = []
+            summary = {}
+            due = []
 
+        config = self._load_system_config()
+        enabled = bool(config.get("enable_verified_delete", False))
+        task_allows = bool(getattr(task, "delete_source", False))
+
+        if not enabled or not allow_cleanup or not task_allows:
+            self._log(
+                f"🛡 清理队列只读: 任务「{task.name}」旧队列 {len(records)} 条，"
+                f"可复核队列 {summary.get('verified_pending', 0)} 条（到期 {len(due)} 条）。"
+                f"自动清源开关: {'开' if enabled else '关'}，"
+                f"本轮允许清理: {'是' if allow_cleanup else '否'}。"
+            )
+            return
+
+        stats = execute_verified_deletions(
+            self.db,
+            task,
+            self.tasks,
+            storage_health=self.storage_health,
+            log_callback=self._log,
+            cleanup_parent_fn=self._cleanup_parent_dirs_for_deleted,
+        )
         self._log(
-            f"🛡 删除队列已冻结: 任务「{task.name}」共有 {len(records)} 条待清理记录，"
-            f"其中 {len(expired)} 条已到期。为避免误删，本版本不会执行任何删除，"
-            f"也不会清除记录。"
+            f"🧹 可复核清理完成: 任务「{task.name}」检查 {stats['checked']} 条，"
+            f"删除 {stats['deleted']} 个，保留 {stats['kept']} 个，"
+            f"失效 {stats['invalidated']} 个，失败 {stats['failed']} 个。"
         )
 
     def _cleanup_parent_dirs_for_deleted(self, task: SyncTask, deleted_files: List[Path], delete_stats: dict, now: datetime):
@@ -375,17 +451,27 @@ class TaskScheduler:
 
     def _has_pending_delete_entries(self, task_id: str, base_dir: Path, queue_snapshot: List[dict], now: datetime) -> bool:
         """判断指定目录子树下是否存在未到删除时间的记录"""
-        # 使用数据库查询
+        # 使用数据库查询（旧队列）
         try:
             pending_records = self.db.get_pending_records(
                 task_id=task_id,
                 current_time=now.isoformat(),
                 base_dir=str(base_dir)
             )
-            return len(pending_records) > 0
+            if len(pending_records) > 0:
+                return True
         except Exception as e:
             self._log(f"⚠ 查询未到期记录失败: {e}")
             # 出错时保守处理，返回 True 避免误删
+            return True
+
+        # 可复核队列（含冻结的遗留记录）
+        try:
+            return self.db.has_pending_delete_v2(
+                task_id, str(base_dir), now.isoformat()
+            )
+        except Exception as e:
+            self._log(f"⚠ 查询可复核清理记录失败: {e}")
             return True
 
     def _load_system_config(self) -> dict:
@@ -400,15 +486,6 @@ class TaskScheduler:
                 self._log(f"⚠ 读取系统配置失败: {error}")
             if isinstance(data, dict):
                 config.update(data)
-            return config
-
-        try:
-            from api.settings import load_system_config
-            data = load_system_config()
-            if isinstance(data, dict):
-                config.update(data)
-        except Exception:
-            pass
         return config
 
     def _update_progress(self, task_id: str, stats: dict):
@@ -830,7 +907,17 @@ class TaskScheduler:
             return
         failed = int(stats.get('failed', 0) or 0)
         success = int(stats.get('success', 0) or 0)
-        if failed <= 0:
+        if stats.get('needs_reconcile'):
+            # 提交结果未知：必须人工/重启核对，不能报告成功
+            state = RunState.NEEDS_RECONCILE
+            error_code = 'UNCERTAIN_COMMIT'
+            retryable = 0
+        elif stats.get('scan_incomplete'):
+            # 远端扫描不完整：即使没有单文件失败也不能算成功
+            state = RunState.PARTIAL_FAILED
+            error_code = 'SCAN_INCOMPLETE'
+            retryable = 0
+        elif failed <= 0:
             state = RunState.SUCCEEDED
             error_code = None
             retryable = 0
@@ -1391,10 +1478,12 @@ class TaskScheduler:
             except ValueError:
                 pass
 
-    def _on_file_synced_fast(self, task: SyncTask, source_file: Path, result: str):
-        """worker 已批量写入缓存/历史，这里只负责删除队列调度。"""
+    def _on_file_synced_fast(self, task: SyncTask, source_file: Path, result: str,
+                             target_file: Optional[Path] = None,
+                             run_id: Optional[str] = None):
+        """worker 已批量写入缓存/历史，这里只负责登记可复核清理。"""
         if result == "Success":
-            self._schedule_file_deletion(task, source_file)
+            self._schedule_file_deletion(task, source_file, target_file, run_id)
 
     def _prepare_run(self, task, run_id: Optional[str]):
         """执行前校验运行记录，返回 (是否继续执行, 有效 run_id)。"""
@@ -1486,11 +1575,12 @@ class TaskScheduler:
         storage_id = self._storage_key_for(task)
         writer = BufferedDbWriter(self.db, flush_count=100)
 
-        def on_file_result(source, _target, result):
+        def on_file_result(source, target, result):
             path = Path(source)
+            target_path = Path(target) if target else None
             record_file_result(self.db, task.id, path, result, writer=writer)
             if result == "Success":
-                self._schedule_file_deletion(task, path)
+                self._schedule_file_deletion(task, path, target_path, run_id)
 
         try:
             return run_sync_in_subprocess(
@@ -1560,14 +1650,14 @@ class TaskScheduler:
                 self._log(f"✗ 路径检查失败，任务终止: {task.name}")
                 return
 
-            # 删除队列当前处于冻结状态：只告警、不删除文件
+            # 同步前只做只读统计，绝不在本轮复制完成前删除文件
             try:
-                self._process_delete_queue_for_task(task)
+                self._process_delete_queue_for_task(task, allow_cleanup=False)
             except Exception as e:
                 self._log(f"⚠ 处理删除队列失败: {task.name} - {e}")
 
-            from api.settings import create_webdav_client, load_system_config, load_webdav_config
-            system_config = load_system_config()
+            from api.settings import create_webdav_client, load_webdav_config
+            system_config = self._load_system_config()
             retry_count = system_config.get('sync_retry_count', 3)
 
             if getattr(task, "target_type", "LOCAL") == "WEBDAV":
@@ -1626,14 +1716,21 @@ class TaskScheduler:
                         size_max_bytes=task.size_max_bytes,
                         suffix_mode=task.suffix_mode,
                         suffix_list=task.suffix_list,
-                        file_result_callback=lambda src, dst, result: self._on_file_synced_fast(task, src, result),
+                        file_result_callback=lambda src, dst, result: self._on_file_synced_fast(
+                            task, src, result, dst, run_id
+                        ),
                         retry_count=retry_count,
                         copy_mode=getattr(task, "copy_mode", "COPY")
                     )
 
-            # 同步完成后再次检查删除队列（仍然冻结，仅告警）
+            # 同步完成后：只有本轮证据完整（写库成功、扫描完整、无不确定提交）才允许清理
+            allow_cleanup = not (
+                stats.get('db_write_failed')
+                or stats.get('scan_incomplete')
+                or stats.get('needs_reconcile')
+            )
             try:
-                self._process_delete_queue_for_task(task)
+                self._process_delete_queue_for_task(task, allow_cleanup=allow_cleanup)
             except Exception as e:
                 self._log(f"⚠ 同步完成后处理删除队列失败: {task.name} - {e}")
 

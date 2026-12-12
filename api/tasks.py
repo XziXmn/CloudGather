@@ -14,6 +14,7 @@ from apscheduler.triggers.cron import CronTrigger
 from api.context import get_is_docker, get_log_handler, get_log_manager, get_scheduler
 from api.runs import enqueue_via_scheduler as _enqueue_via_scheduler
 from api.runs import serialize_last_run as _serialize_last_run
+from core.delete_verifier import execute_verified_deletions, preview_deletions
 from core.models import COPY_MODES, MOUNT_CHECK_TARGETS, TARGET_TYPES, SyncTask
 from core.storage_health import nearest_existing_ancestor
 from core.worker import FileSyncer, validate_source_target_relation
@@ -785,3 +786,127 @@ def api_reconstruct_task(task_id: str):
             
     threading.Thread(target=run_reconstruction, daemon=True).start()
     return jsonify({'success': True, 'message': '缓存重构已在后台启动'})
+
+# ========== 可复核清理队列 ==========
+
+def _verified_delete_enabled(scheduler) -> bool:
+    """读取自动清源开关：优先调度器自身配置目录，回退到全局设置。"""
+    loader = getattr(scheduler, '_load_system_config', None)
+    if callable(loader):
+        try:
+            return bool(loader().get('enable_verified_delete', False))
+        except Exception:
+            pass
+    try:
+        from api.settings import load_system_config
+        return bool(load_system_config().get('enable_verified_delete', False))
+    except Exception:
+        return False
+
+
+def _scheduler_tasks(scheduler) -> dict:
+    """返回 task_id -> SyncTask 映射；测试替身可能给出 list，这里统一归一化。"""
+    tasks = getattr(scheduler, 'tasks', {}) or {}
+    return tasks if isinstance(tasks, dict) else {}
+
+
+def _decorate_deletion_items(scheduler, items):
+    """补充任务名称，便于前端直接展示。"""
+    tasks = _scheduler_tasks(scheduler)
+    for item in items:
+        task = tasks.get(item.get('task_id'))
+        item['task_name'] = getattr(task, 'name', '') if task else ''
+    return items
+
+
+@tasks_bp.route('/deletions/preview', methods=['GET'])
+def api_deletions_preview():
+    """只读预览可复核清理队列（不改动文件与状态）。"""
+    scheduler = get_scheduler(tasks_bp)
+    task_id = (request.args.get('task_id') or '').strip() or None
+    try:
+        result = preview_deletions(
+            scheduler.db,
+            _scheduler_tasks(scheduler),
+            task_id=task_id,
+            storage_health=getattr(scheduler, 'storage_health', None),
+        )
+        items = _decorate_deletion_items(scheduler, result.get('items', []))
+        return jsonify({
+            'success': True,
+            'enable_verified_delete': _verified_delete_enabled(scheduler),
+            'summary': result.get('summary', {}),
+            'items': items,
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@tasks_bp.route('/deletions/execute', methods=['POST'])
+def api_deletions_execute():
+    """对已到期且复核通过的记录执行真实删除。"""
+    scheduler = get_scheduler(tasks_bp)
+    if not _verified_delete_enabled(scheduler):
+        return jsonify({
+            'success': False,
+            'error': '可复核自动清源开关未开启，已拒绝执行删除',
+            'code': 'VERIFIED_DELETE_DISABLED',
+        }), 409
+
+    payload = request.get_json(silent=True) or {}
+    task_id = (payload.get('task_id') or '').strip() or None
+
+    tasks_map = _scheduler_tasks(scheduler)
+    if task_id:
+        task = tasks_map.get(task_id)
+        if task is None:
+            return jsonify({'success': False, 'error': '任务不存在'}), 404
+        targets = [task]
+    else:
+        targets = [
+            task for task in tasks_map.values()
+            if getattr(task, 'delete_source', False)
+        ]
+
+    record_ids = None
+    raw_ids = payload.get('record_ids')
+    if isinstance(raw_ids, (list, tuple, set)) and raw_ids:
+        try:
+            record_ids = {int(value) for value in raw_ids}
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'error': 'record_ids 必须是整数数组'}), 400
+
+    total = {
+        'checked': 0, 'deleted': 0, 'kept': 0, 'deferred': 0,
+        'invalidated': 0, 'failed': 0, 'dirs_deleted': 0,
+    }
+    try:
+        for task in targets:
+            stats = execute_verified_deletions(
+                scheduler.db,
+                task,
+                tasks_map,
+                storage_health=getattr(scheduler, 'storage_health', None),
+                log_callback=getattr(tasks_bp, 'log_handler', None),
+                record_ids=record_ids,
+                cleanup_parent_fn=getattr(scheduler, '_cleanup_parent_dirs_for_deleted', None),
+            )
+            for key in total:
+                total[key] += int(stats.get(key, 0) or 0)
+        return jsonify({'success': True, 'stats': total})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@tasks_bp.route('/deletions/<int:record_id>/dismiss', methods=['POST'])
+def api_deletions_dismiss(record_id: int):
+    """人工忽略一条待处理清理记录。"""
+    scheduler = get_scheduler(tasks_bp)
+    record = scheduler.db.get_delete_record_v2(record_id)
+    if not record:
+        return jsonify({'success': False, 'error': '记录不存在'}), 404
+    if not scheduler.db.update_delete_record_v2_state(
+        record_id, 'DISMISSED', '管理员人工忽略'
+    ):
+        return jsonify({'success': False, 'error': '更新记录失败'}), 500
+    return jsonify({'success': True})

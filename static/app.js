@@ -88,6 +88,7 @@ function switchView(view, navEl = null) {
         loadFileExtensions();
         loadSystemConfig();
         loadBotSettings();
+        loadDeletionPreview();
     }
 }
 
@@ -2107,10 +2108,12 @@ async function saveAllSettings() {
                 timeout: parseInt(document.getElementById('webdav-timeout').value) || 30
             };
             
+            const verifiedDeleteEl = document.getElementById('system-enable-verified-delete');
             const systemConfig = {
                 sync_retry_count: parseInt(document.getElementById('system-retry-count').value),
                 max_concurrent_storages: parseInt(document.getElementById('system-max-concurrent-storages').value) || 2,
-                isolate_worker_process: Boolean(document.getElementById('system-isolate-worker').checked)
+                isolate_worker_process: Boolean(document.getElementById('system-isolate-worker').checked),
+                enable_verified_delete: Boolean(verifiedDeleteEl && verifiedDeleteEl.checked)
             };
             
             const requests = [];
@@ -2146,6 +2149,7 @@ async function saveAllSettings() {
                 showNotification('所有设置已保存', 'success');
                 // 重新加载配置以刷新 has_* 状态（不回显明文）
                 await Promise.all([loadOpenListConfig(), loadWebDavConfig(), loadSystemConfig()]);
+                await loadDeletionPreview();
             } else {
                 const errors = data.filter(d => !d.success).map(d => d.error).join('; ');
                 showNotification('部分设置保存失败: ' + errors, 'error');
@@ -2383,6 +2387,10 @@ async function loadSystemConfig() {
                 if (isolateInput) {
                     isolateInput.checked = Boolean(data.config.isolate_worker_process);
                 }
+                const verifiedDeleteInput = document.getElementById('system-enable-verified-delete');
+                if (verifiedDeleteInput) {
+                    verifiedDeleteInput.checked = Boolean(data.config.enable_verified_delete);
+                }
             }
         }
     } catch (error) {
@@ -2397,6 +2405,8 @@ async function saveSystemConfig() {
     const retryCount = parseInt(document.getElementById('system-retry-count').value);
     const maxStorages = parseInt(document.getElementById('system-max-concurrent-storages').value);
     const isolateWorker = Boolean(document.getElementById('system-isolate-worker').checked);
+    const verifiedDeleteInput = document.getElementById('system-enable-verified-delete');
+    const enableVerifiedDelete = Boolean(verifiedDeleteInput && verifiedDeleteInput.checked);
 
     if (isNaN(retryCount) || retryCount < 0) {
         showNotification('重试次数必须是非负整数', 'error');
@@ -2414,7 +2424,8 @@ async function saveSystemConfig() {
             body: JSON.stringify({
                 sync_retry_count: retryCount,
                 max_concurrent_storages: maxStorages,
-                isolate_worker_process: isolateWorker
+                isolate_worker_process: isolateWorker,
+                enable_verified_delete: enableVerifiedDelete
             })
         });
 
@@ -2422,12 +2433,141 @@ async function saveSystemConfig() {
         if (result.success) {
             showNotification('系统配置已保存', 'success');
             await loadSystemConfig();
+            await loadDeletionPreview();
         } else {
             showNotification(result.error || '保存失败', 'error');
         }
     } catch (error) {
         console.error('保存系统配置失败:', error);
         showNotification('保存失败: ' + error.message, 'error');
+    }
+}
+
+/** ================= 可复核清理队列 ================= */
+const DELETION_DECISION_META = {
+    ALLOW: { cls: 'status-running', label: '可清理' },
+    DEFER: { cls: 'status-waiting', label: '未到期' },
+    KEEP: { cls: 'status-queued', label: '保留' },
+    INVALIDATE: { cls: 'status-error', label: '已失效' }
+};
+
+function updateDeletionSummary(summary) {
+    const data = summary || {};
+    const pairs = [
+        ['deletion-summary-allow', '可清理', data.allow],
+        ['deletion-summary-defer', '未到期', data.defer],
+        ['deletion-summary-keep', '保留', data.keep],
+        ['deletion-summary-legacy', '遗留冻结', data.legacy_frozen]
+    ];
+    pairs.forEach(([id, label, value]) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = `${label} ${Number(value || 0)}`;
+    });
+}
+
+function updateDeletionSwitchHint(enabled) {
+    const hint = document.getElementById('deletion-switch-hint');
+    if (!hint) return;
+    if (enabled) {
+        hint.innerHTML = '<i class="fas fa-circle-check"></i> 自动清源开关已开启：执行时仅删除通过复核且已到期的记录，其余记录保留。';
+    } else {
+        hint.innerHTML = '<i class="fas fa-triangle-exclamation"></i> 自动清源开关为关闭状态，下方仅作只读预览，不会删除任何文件。';
+    }
+}
+
+async function loadDeletionPreview() {
+    const body = document.getElementById('deletion-preview-body');
+    if (!body) return;
+
+    try {
+        const response = await fetch('/api/deletions/preview');
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '加载清理预览失败');
+        }
+
+        updateDeletionSwitchHint(Boolean(data.enable_verified_delete));
+        updateDeletionSummary(data.summary);
+
+        const items = data.items || [];
+        const emptyEl = document.getElementById('deletion-preview-empty');
+        if (emptyEl) emptyEl.classList.toggle('hidden', items.length > 0);
+
+        body.innerHTML = items.map(item => {
+            const meta = DELETION_DECISION_META[item.decision] || DELETION_DECISION_META.KEEP;
+            const taskName = escapeHtml(item.task_name || '-');
+            const taskId = escapeHtml(item.task_id || '');
+            const sourcePath = escapeHtml(item.source_path || '-');
+            const reason = escapeHtml(item.reason || '-');
+            const plannedAt = formatRunTime(item.delete_at);
+            const recordId = Number(item.record_id);
+            const action = Number.isFinite(recordId) && recordId > 0
+                ? `<button class="btn btn-secondary text-xs" onclick="dismissDeletionRecord(${recordId})"><i class="fas fa-ban"></i>忽略</button>`
+                : '-';
+            return `
+                <tr>
+                    <td class="px-4 py-3 text-sm">
+                        <div class="font-medium">${taskName}</div>
+                        <div class="text-xs text-gray-400 font-mono">${taskId}</div>
+                    </td>
+                    <td class="px-4 py-3 text-xs font-mono break-all">${sourcePath}</td>
+                    <td class="px-4 py-3"><span class="status-badge ${meta.cls}">${meta.label}</span></td>
+                    <td class="px-4 py-3 text-xs text-gray-500 break-all">${reason}</td>
+                    <td class="px-4 py-3 text-xs text-gray-500">${plannedAt}</td>
+                    <td class="px-4 py-3">${action}</td>
+                </tr>
+            `;
+        }).join('');
+    } catch (error) {
+        console.error('加载清理预览失败:', error);
+        if (body) body.innerHTML = '';
+        const emptyEl = document.getElementById('deletion-preview-empty');
+        if (emptyEl) emptyEl.classList.remove('hidden');
+    }
+}
+
+async function executeVerifiedDeletions() {
+    if (!confirm('将立即复核并删除已到期且校验通过的源文件，确定继续？')) return;
+
+    try {
+        const response = await fetch('/api/deletions/execute', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+        });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '执行清理失败');
+        }
+        const stats = data.stats || {};
+        showNotification(
+            `复核 ${Number(stats.checked || 0)} 条：删除 ${Number(stats.deleted || 0)}，` +
+            `保留 ${Number(stats.kept || 0)}，未到期 ${Number(stats.deferred || 0)}，` +
+            `失效 ${Number(stats.invalidated || 0)}，失败 ${Number(stats.failed || 0)}`,
+            'success'
+        );
+        await loadDeletionPreview();
+    } catch (error) {
+        console.error('执行清理失败:', error);
+        showNotification('执行清理失败: ' + error.message, 'error');
+    }
+}
+
+async function dismissDeletionRecord(recordId) {
+    const id = Number(recordId);
+    if (!Number.isFinite(id) || id <= 0) return;
+
+    try {
+        const response = await fetch(`/api/deletions/${id}/dismiss`, { method: 'POST' });
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '忽略记录失败');
+        }
+        showNotification('已忽略该清理记录', 'success');
+        await loadDeletionPreview();
+    } catch (error) {
+        console.error('忽略清理记录失败:', error);
+        showNotification('忽略记录失败: ' + error.message, 'error');
     }
 }
 

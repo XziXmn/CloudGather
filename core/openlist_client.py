@@ -4,10 +4,13 @@ OpenList (原 AList) 客户端
 """
 
 import logging
+import os
+import uuid
 import requests
-from typing import Optional, Dict, Any, List, AsyncIterator
+from typing import Optional, Dict, Any, List, AsyncIterator, Tuple
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 
 @dataclass
@@ -174,30 +177,14 @@ class OpenListClient:
             headers['Authorization'] = f'Bearer {self.token}'
         return headers
     
-    def list_dir(
-        self, 
-        path: str, 
-        page: int = 1, 
+    def list_dir_strict(
+        self,
+        path: str,
+        page: int = 1,
         per_page: int = 100,
         refresh: bool = False
-    ) -> Dict[str, Any]:
-        """
-        列出目录内容
-        
-        Args:
-            path: 目录路径
-            page: 页码（从 1 开始）
-            per_page: 每页数量
-            refresh: 是否刷新缓存
-            
-        Returns:
-            包含文件列表的字典，格式如：
-            {
-                'content': [...],
-                'total': 100,
-                'provider': 'xxx'
-            }
-        """
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """严格列目录：任何失败都返回 (None, 错误摘要)，绝不伪装成空目录。"""
         try:
             response = self._session.post(
                 f"{self.url}/api/fs/list",
@@ -210,21 +197,44 @@ class OpenListClient:
                 headers=self._get_headers(),
                 timeout=self.timeout
             )
-            
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('code') == 200:
-                    return data.get('data', {})
-                else:
-                    logging.warning(f"⚠️ 列目录失败: {path} - {data.get('message', '未知错误')}")
-                    return {}
-            else:
-                logging.warning(f"⚠️ 列目录失败: {path} - HTTP {response.status_code}")
-                return {}
-                
         except Exception as e:
             logging.error(f"❌ 列目录异常: {path} - {e}")
+            return None, f"请求异常: {e}"
+
+        if response.status_code != 200:
+            logging.warning(f"⚠️ 列目录失败: {path} - HTTP {response.status_code}")
+            return None, f"HTTP {response.status_code}"
+
+        try:
+            data = response.json()
+        except Exception as e:
+            logging.warning(f"⚠️ 列目录响应不是 JSON: {path} - {e}")
+            return None, f"响应解析失败: {e}"
+
+        if not isinstance(data, dict) or data.get('code') != 200:
+            message = data.get('message', '未知错误') if isinstance(data, dict) else '未知错误'
+            logging.warning(f"⚠️ 列目录失败: {path} - {message}")
+            return None, str(message)
+
+        payload = data.get('data')
+        if not isinstance(payload, dict):
+            payload = {}
+        return payload, None
+
+    def list_dir(
+        self, 
+        path: str, 
+        page: int = 1, 
+        per_page: int = 100,
+        refresh: bool = False
+    ) -> Dict[str, Any]:
+        """列出目录内容（兼容旧调用：失败时返回空字典）。"""
+        payload, error = self.list_dir_strict(
+            path, page=page, per_page=per_page, refresh=refresh
+        )
+        if error is not None or payload is None:
             return {}
+        return payload
     
     def get_file_info(self, path: str) -> Optional[Dict[str, Any]]:
         """
@@ -327,6 +337,179 @@ class OpenListClient:
         
         yield from _iter_recursive(root_path)
     
+    def _build_openlist_file(self, item: Dict[str, Any], parent_path: str) -> Optional[OpenListFile]:
+        """把原始条目转换为 OpenListFile，并补齐下载地址。"""
+        name = item.get('name', '')
+        if not name:
+            return None
+        full_path = f"{parent_path}/{name}".replace('//', '/')
+        file_obj = OpenListFile(
+            name=name,
+            path=parent_path,
+            full_path=full_path,
+            is_dir=False,
+            size=item.get('size', 0) or 0,
+            modified=item.get('modified', '') or '',
+            sign=item.get('sign', '') or '',
+            raw_url=item.get('raw_url', '') or ''
+        )
+        if file_obj.sign:
+            download_url = f"{self.url}/d/{file_obj.sign}/{quote(file_obj.name)}"
+            if self.public_url:
+                download_url = download_url.replace(self.url, self.public_url)
+            file_obj.download_url = download_url
+        if file_obj.raw_url:
+            file_obj.download_url = file_obj.download_url or file_obj.raw_url
+        return file_obj
+
+    def scan_all_files(
+        self,
+        root_path: str,
+        per_page: int = 100
+    ) -> Tuple[List[OpenListFile], bool, List[str], Dict[str, List[Dict[str, Any]]]]:
+        """递归分页扫描整个目录树。
+
+        Returns:
+            (files, scan_complete, errors, dir_entries)
+            dir_entries 按目录缓存原始条目，供额外文件同步复用，避免重复列目录。
+        """
+        files: List[OpenListFile] = []
+        errors: List[str] = []
+        dir_entries: Dict[str, List[Dict[str, Any]]] = {}
+        scan_complete = True
+        visited = set()
+        stack = [root_path or "/"]
+
+        while stack:
+            current = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+
+            collected: List[Dict[str, Any]] = []
+            page = 1
+            while True:
+                payload, error = self.list_dir_strict(
+                    current, page=page, per_page=per_page
+                )
+                if error is not None or payload is None:
+                    errors.append(f"{current} (第 {page} 页): {error}")
+                    scan_complete = False
+                    break
+
+                content = payload.get('content') or []
+                try:
+                    total = int(payload.get('total') or 0)
+                except (TypeError, ValueError):
+                    total = 0
+
+                if isinstance(content, list):
+                    collected.extend(item for item in content if isinstance(item, dict))
+
+                if not content:
+                    if total and len(collected) < total:
+                        errors.append(
+                            f"{current}: 分页提前结束 ({len(collected)}/{total})"
+                        )
+                        scan_complete = False
+                    break
+                if total and len(collected) >= total:
+                    break
+                if not total and len(content) < per_page:
+                    break
+
+                page += 1
+                if page > 1000:
+                    errors.append(f"{current}: 分页超出上限")
+                    scan_complete = False
+                    break
+
+            dir_entries[current] = collected
+
+            for item in collected:
+                name = item.get('name', '')
+                if not name:
+                    continue
+                if item.get('is_dir'):
+                    child = f"{current}/{name}".replace('//', '/')
+                    if child not in visited:
+                        stack.append(child)
+                    continue
+                file_obj = self._build_openlist_file(item, current)
+                if file_obj is not None:
+                    files.append(file_obj)
+
+        return files, scan_complete, errors, dir_entries
+
+    def download_file(
+        self,
+        target,
+        target_path: Path,
+        max_bytes: int = 50 * 1024 * 1024
+    ) -> bool:
+        """把远端文件真实下载到 target_path（唯一临时文件 + 原子替换）。"""
+        target_path = Path(target_path)
+
+        if isinstance(target, OpenListFile):
+            name = target.name
+            full_path = target.full_path
+            download_url = target.download_url
+            raw_url = target.raw_url
+            sign = target.sign
+        elif isinstance(target, dict):
+            name = target.get('name', '') or target_path.name
+            parent = target.get('_parent') or target_path.parent.as_posix()
+            full_path = target.get('full_path') or f"{parent}/{name}".replace('//', '/')
+            download_url = target.get('download_url', '') or ''
+            raw_url = target.get('raw_url', '') or ''
+            sign = target.get('sign', '') or ''
+        else:
+            logging.warning(f"⚠️ 不支持的下载参数类型: {type(target)!r}")
+            return False
+
+        url = download_url or raw_url
+        if not url:
+            info = self.get_file_info(full_path)
+            if isinstance(info, dict):
+                url = info.get('raw_url') or ''
+                sign = sign or (info.get('sign') or '')
+            if not url and sign:
+                url = f"{self.url}/d/{sign}/{quote(name)}"
+                if self.public_url:
+                    url = url.replace(self.url, self.public_url)
+        if not url:
+            logging.warning(f"⚠️ 无法获取下载地址: {full_path}")
+            return False
+
+        temp_path = target_path.parent / f".cg_tmp_{uuid.uuid4().hex[:12]}"
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._session.get(url, stream=True, timeout=self.timeout) as response:
+                if response.status_code != 200:
+                    logging.warning(f"⚠️ 下载失败: {full_path} - HTTP {response.status_code}")
+                    return False
+                written = 0
+                with open(temp_path, 'wb') as handle:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if written > max_bytes:
+                            logging.warning(f"⚠️ 下载超过大小上限: {full_path}")
+                            return False
+                        handle.write(chunk)
+            os.replace(temp_path, target_path)
+            return True
+        except Exception as e:
+            logging.error(f"❌ 下载异常: {full_path} - {e}")
+            return False
+        finally:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
+
     def is_video_file(self, file: OpenListFile) -> bool:
         """判断是否为视频文件"""
         return file.suffix.lower() in self.VIDEO_EXTENSIONS

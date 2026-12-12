@@ -462,6 +462,7 @@ SYSTEM_CONFIG_DEFAULTS = {
     'max_concurrent_storages': 2,
     'isolate_worker_process': False,
     'worker_heartbeat_timeout': 60.0,
+    'enable_verified_delete': False,
 }
 
 
@@ -615,6 +616,11 @@ def save_system_config_api():
                 config['worker_heartbeat_timeout'] = _coerce_float(
                     data.get('worker_heartbeat_timeout'), 1.0, 600.0
                 )
+            if 'enable_verified_delete' in data:
+                value = data.get('enable_verified_delete')
+                if isinstance(value, str):
+                    value = value.strip().lower() in ('1', 'true', 'yes', 'on')
+                config['enable_verified_delete'] = bool(value)
         except ValueError as exc:
             return jsonify({'success': False, 'error': f'配置项格式错误: {exc}'}), 400
 

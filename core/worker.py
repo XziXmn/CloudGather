@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.database import BufferedDbWriter
 from core.models import COPY_MODES
-from core.webdav_client import WebDavClient
+from core.webdav_client import WebDavClient, WebDavUncertainCommitError
 
 
 def validate_source_target_relation(source_dir, target_dir) -> tuple[bool, str]:
@@ -141,6 +141,7 @@ FILE_RESULT_STATUS = {
     "Skipped (Ignored)": "SKIPPED",
     "Skipped (Active)": "PENDING",
     "Failed": "FAILED",
+    "Uncertain": "FAILED",
 }
 
 
@@ -675,6 +676,8 @@ class FileSyncer:
             "scanning": True,
             "scan_incomplete": False,
             "db_write_failed": False,
+            "uncertain": 0,
+            "needs_reconcile": False,
         }
         scan_state = {"scan_incomplete": False, "errors": [], "discovered": 0}
         writer = None
@@ -949,6 +952,11 @@ class FileSyncer:
             stats["skipped_filtered"] += 1
         elif result == "Failed":
             stats["failed"] += 1
+        elif result == "Uncertain":
+            # 提交结果未知：既不能报告成功，也不能自动重传或清源
+            stats["failed"] += 1
+            stats["uncertain"] = int(stats.get("uncertain", 0) or 0) + 1
+            stats["needs_reconcile"] = True
     
     @staticmethod
     def _format_size(size_bytes: int) -> str:
@@ -1179,6 +1187,8 @@ class WebDavSyncer:
             "scanning": True,
             "scan_incomplete": False,
             "db_write_failed": False,
+            "uncertain": 0,
+            "needs_reconcile": False,
         }
         scan_state = {"scan_incomplete": False, "errors": [], "discovered": 0}
         writer = None
@@ -1296,11 +1306,12 @@ class WebDavSyncer:
                 if log_callback:
                     log_callback(f"⚠ 远端目录列举失败: {parent} - {exc}")
 
-        # 3) 远端判断
+        # 3) 远端判断（同时记录目标是否已存在，决定 MOVE 覆盖语义）
         ready = []
         for source_file, remote_path in candidates:
             parent = posixpath.dirname(remote_path) or "/"
             cached = remote_cache.get(parent)
+            target_exists = False
 
             if cached == REMOTE_LIST_ERROR:
                 if log_callback:
@@ -1309,7 +1320,7 @@ class WebDavSyncer:
             else:
                 entries = cached if isinstance(cached, dict) else None
                 try:
-                    should_sync, _reason = self.should_sync_file(
+                    should_sync, reason = self.should_sync_file(
                         source_file,
                         remote_path,
                         options["overwrite_existing"],
@@ -1324,10 +1335,11 @@ class WebDavSyncer:
                     should_sync = False
                     result = "Failed"
                 else:
+                    target_exists = not str(reason or "").startswith("target_not_exists")
                     result = None if should_sync else "Skipped (Unchanged)"
 
             if result is None:
-                ready.append((source_file, remote_path))
+                ready.append((source_file, remote_path, target_exists))
                 continue
 
             if result == "Skipped (Unchanged)" and log_callback:
@@ -1350,7 +1362,7 @@ class WebDavSyncer:
                            progress_callback, file_result_callback, writer):
         """对一小批候选做两次采样（共享一次等待），稳定后才上传。"""
         samples = {}
-        for source_file, _remote_path in candidates:
+        for source_file, _remote_path, _target_exists in candidates:
             try:
                 stat = source_file.stat()
                 samples[source_file] = (stat.st_size, stat.st_mtime_ns)
@@ -1361,7 +1373,7 @@ class WebDavSyncer:
             time.sleep(self.STABILITY_CHECK_DELAY)
 
         stable = []
-        for source_file, remote_path in candidates:
+        for source_file, remote_path, target_exists in candidates:
             before = samples.get(source_file)
             result = None
             try:
@@ -1372,7 +1384,7 @@ class WebDavSyncer:
                 if before is None or (stat.st_size, stat.st_mtime_ns) != before:
                     result = "Skipped (Active)"
                 else:
-                    stable.append((source_file, remote_path))
+                    stable.append((source_file, remote_path, target_exists))
 
             if result is not None:
                 self._finish_file(
@@ -1382,7 +1394,7 @@ class WebDavSyncer:
                 if progress_callback:
                     progress_callback(stats)
 
-        for source_file, remote_path in stable:
+        for source_file, remote_path, target_exists in stable:
             result = self.sync_file(
                 source_file=source_file,
                 remote_path=remote_path,
@@ -1398,6 +1410,7 @@ class WebDavSyncer:
                 retry_count=options["retry_count"],
                 skip_stability_check=True,
                 skip_remote_check=True,
+                allow_overwrite=target_exists,
             )
             self._finish_file(
                 source_file, remote_path, result, stats,
@@ -1435,8 +1448,13 @@ class WebDavSyncer:
         skip_stability_check: bool = False,
         remote_entries: Optional[dict] = None,
         skip_remote_check: bool = False,
+        allow_overwrite: Optional[bool] = None,
     ) -> str:
-        """同步单个文件到 WebDAV"""
+        """同步单个文件到 WebDAV。
+
+        allow_overwrite 决定 MOVE 的 Overwrite 语义：目标原本不存在时必须为 False，
+        避免并发出现的同名新文件被静默替换。
+        """
         max_attempts = retry_count + 1
 
         for attempt in range(max_attempts):
@@ -1457,8 +1475,9 @@ class WebDavSyncer:
 
                 if skip_remote_check:
                     should_sync = True
+                    reason = "skip_remote_check"
                 else:
-                    should_sync, _ = self.should_sync_file(
+                    should_sync, reason = self.should_sync_file(
                         source_file,
                         remote_path,
                         overwrite_existing,
@@ -1484,11 +1503,29 @@ class WebDavSyncer:
                 if log_callback:
                     log_callback(f"开始 WebDAV 上传: {source_file.name} ({FileSyncer._format_size(file_size)})")
 
-                self.client.upload_file(source_file, remote_path)
+                if allow_overwrite is not None:
+                    overwrite_flag = bool(allow_overwrite)
+                else:
+                    overwrite_flag = not str(reason or "").startswith("target_not_exists")
+                self.client.upload_file(
+                    source_file, remote_path, overwrite=overwrite_flag
+                )
 
                 if log_callback:
                     log_callback(f"✓ WebDAV 上传成功: {source_file.name}")
                 return "Success"
+
+            except FileExistsError as e:
+                # 目标已存在且本次按新增处理：保留远端文件，绝不覆盖
+                if log_callback:
+                    log_callback(f"⚠ WebDAV 目标已存在，停止重试: {source_file.name} - {e}")
+                return "Failed"
+
+            except WebDavUncertainCommitError as e:
+                # 结果未知：禁止重传、禁止安排清源，等待人工/重启核对
+                if log_callback:
+                    log_callback(f"⚠ WebDAV 提交结果不确定，需人工核对: {source_file.name} - {e}")
+                return "Uncertain"
 
             except Exception as e:
                 if log_callback:
