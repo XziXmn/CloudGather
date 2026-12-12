@@ -148,6 +148,16 @@
         .status-running { background: #e3f7ec; color: #16a34a; }
         .status-queued { background: #fff4dd; color: #d97706; }
         .status-error { background: #fde2e2; color: #dc2626; }
+        .status-waiting { background: #fff3e0; color: #c2410c; }
+        [data-theme="dark"] .status-idle { background: #263449; color: #cbd5e1; }
+        [data-theme="dark"] .status-running { background: rgba(22, 163, 74, 0.18); color: #4ade80; }
+        [data-theme="dark"] .status-queued { background: rgba(217, 119, 6, 0.2); color: #fbbf24; }
+        [data-theme="dark"] .status-error { background: rgba(220, 38, 38, 0.2); color: #f87171; }
+        [data-theme="dark"] .status-waiting { background: rgba(249, 115, 22, 0.2); color: #fdba74; }
+        [data-theme="dark"] .bg-yellow-50 { background: rgba(234, 179, 8, 0.14); border-color: rgba(234, 179, 8, 0.35); }
+        [data-theme="dark"] .bg-yellow-50 .text-gray-700,
+        [data-theme="dark"] .bg-yellow-50 .text-gray-600 { color: #e5e7eb; }
+        [data-theme="dark"] .bg-yellow-50 .text-gray-500 { color: #cbd5e1; }
         
         /* 开关按钮样式 */
         .toggle-switch {
@@ -380,6 +390,16 @@
                             <div id="recent-tasks" class="space-y-1 text-sm">
                                 <p class="text-gray-500">暂无最近执行记录</p>
                             </div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="flex items-center justify-between mb-3">
+                            <div class="flex items-center gap-2"><i class="fas fa-hard-drive text-cyan-500"></i><h3 class="font-bold">存储健康状态</h3></div>
+                            <span class="text-xs text-gray-500">最近一次挂载探测结果</span>
+                        </div>
+                        <div id="storage-health-list" class="space-y-2 text-sm">
+                            <p class="text-gray-500">暂无挂载探测记录</p>
                         </div>
                     </div>
                 </section>
@@ -794,6 +814,47 @@
                     <div class="task-tab-basic">
                         <label class="block text-sm text-gray-600 mb-2"><span id="targetPathLabel">目标目录</span> * <span class="text-xs text-gray-400">(输入后自动提示)</span></label>
                         <input type="text" id="taskTarget" required class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white" placeholder="/target/movies" autocomplete="off">
+                    </div>
+
+                    <!-- 挂载与离线保护 -->
+                    <div class="md:col-span-2 task-tab-basic">
+                        <div class="border border-gray-200 rounded-lg p-4 bg-white dark:bg-gray-900 space-y-3">
+                            <div class="flex items-start gap-3">
+                                <input type="checkbox" id="requireMountCheck" class="mt-1 w-5 h-5 text-blue-600 rounded focus:ring-2 focus:ring-blue-400" onchange="toggleMountCheckOptions()">
+                                <div>
+                                    <label for="requireMountCheck" class="text-sm font-semibold text-gray-700 cursor-pointer">启用挂载身份与离线保护</label>
+                                    <p class="text-xs text-gray-500 mt-1">开启后允许保存暂时离线的目标路径；执行前先校验挂载身份，失联时自动进入等待恢复，绝不强行创建目录。</p>
+                                </div>
+                            </div>
+                            <div id="mountCheckOptions" class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-gray-100" style="display: none;">
+                                <div>
+                                    <label class="block text-xs text-gray-500 mb-1">检查对象</label>
+                                    <select id="mountCheckTarget" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white">
+                                        <option value="TARGET" selected>目标目录</option>
+                                        <option value="SOURCE">源目录</option>
+                                        <option value="BOTH">源与目标</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label class="block text-xs text-gray-500 mb-1">存储分组 ID <span class="text-gray-400">(可选)</span></label>
+                                    <input type="text" id="storageId" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white" placeholder="同一存储共用，如 nas-movies">
+                                </div>
+                                <div>
+                                    <label class="block text-xs text-gray-500 mb-1">预置标识文件 <span class="text-gray-400">(可选)</span></label>
+                                    <input type="text" id="expectedMountMarker" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white" placeholder="如 .cloudgather-mount">
+                                </div>
+                                <div>
+                                    <label class="block text-xs text-gray-500 mb-1">预期挂载源 <span class="text-gray-400">(Linux 可选)</span></label>
+                                    <input type="text" id="expectedMountSource" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white" placeholder="如 nas:/volume1/movies">
+                                </div>
+                                <div class="md:col-span-2">
+                                    <div class="bg-yellow-50 border border-yellow-200 rounded-lg p-3 text-xs text-gray-600">
+                                        <i class="fas fa-triangle-exclamation text-yellow-600 mr-1"></i>
+                                        标识文件必须由管理员在挂载正常时预先创建，应用绝不自动生成；挂载失联时不会创建任何目录。
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                     
                     <!-- 同步规则 -->

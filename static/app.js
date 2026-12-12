@@ -142,12 +142,55 @@ async function loadSystemStatus() {
             document.getElementById('recent-tasks').innerHTML = '<p class="text-gray-500">暂无最近执行记录</p>';
         }
         
+        renderStorageHealth(data.storage_health || []);
+
         document.getElementById('config-path').textContent = data.config_path;
         document.getElementById('is-docker').textContent = data.is_docker ? 'Docker' : '本地';
         document.getElementById('app-version').textContent = 'v' + (data.version || 'Unknown');  // 显示版本号
     } catch (error) {
         console.error('加载系统状态失败:', error);
     }
+}
+
+function getStorageStateBadge(state) {
+    const map = {
+        'HEALTHY': ['status-idle', '正常'],
+        'OFFLINE': ['status-waiting', '离线'],
+        'RECOVERING': ['status-queued', '恢复中'],
+        'ERROR': ['status-error', '异常']
+    };
+    const entry = map[state] || map['HEALTHY'];
+    return `<span class="status-badge ${entry[0]}">${entry[1]}</span>`;
+}
+
+function renderStorageHealth(items) {
+    const container = document.getElementById('storage-health-list');
+    if (!container) return;
+    if (!Array.isArray(items) || items.length === 0) {
+        container.innerHTML = '<p class="text-gray-500">暂无挂载探测记录</p>';
+        return;
+    }
+    container.innerHTML = items.map(item => {
+        const fullPath = String(item.storage_id || item.path || '');
+        const shortPath = fullPath.length > 60 ? fullPath.slice(0, 57) + '...' : fullPath;
+        const detail = [];
+        if (item.message && item.message !== '正常') {
+            detail.push(escapeHtml(item.message));
+        }
+        if (typeof item.failures === 'number' && item.failures > 0) {
+            detail.push(`连续失败 ${item.failures} 次`);
+        }
+        if (item.checked_at) {
+            detail.push(`探测于 ${new Date(item.checked_at).toLocaleTimeString('zh-CN')}`);
+        }
+        return `<div class="flex items-start justify-between gap-3 py-1 border-b border-gray-100 last:border-0">
+            <div class="min-w-0 flex-1">
+                <p class="font-mono text-xs truncate" title="${escapeHtml(fullPath)}">${escapeHtml(shortPath)}</p>
+                <p class="text-xs text-gray-500 mt-1">${detail.join(' · ') || '正常'}</p>
+            </div>
+            <div class="shrink-0">${getStorageStateBadge(item.state)}</div>
+        </div>`;
+    }).join('');
 }
 
 function formatBytes(bytes) {
@@ -171,7 +214,8 @@ function getStatusBadge(status) {
         'IDLE': '<span class="status-badge status-idle"><i class="fas fa-circle mr-1"></i>空闲</span>',
         'QUEUED': '<span class="status-badge status-queued"><i class="fas fa-clock mr-1"></i>队列中</span>',
         'RUNNING': '<span class="status-badge status-running"><i class="fas fa-spinner fa-spin mr-1"></i>运行中</span>',
-        'ERROR': '<span class="status-badge status-error"><i class="fas fa-exclamation-circle mr-1"></i>错误</span>'
+        'ERROR': '<span class="status-badge status-error"><i class="fas fa-exclamation-circle mr-1"></i>错误</span>',
+        'WAITING_RECOVERY': '<span class="status-badge status-waiting"><i class="fas fa-hourglass-half mr-1"></i>等待恢复</span>'
     };
     return badges[status] || badges['IDLE'];
 }
@@ -295,6 +339,35 @@ function renderTasks(tasks) {
             HARDLINK: '硬链接',
             SYMLINK: '软链接'
         }[task.copy_mode] || '';
+
+        // 挂载身份检查徽章
+        let mountInfo = '';
+        if (task.require_mount_check) {
+            const modeLabel = {
+                TARGET: '目标',
+                SOURCE: '源',
+                BOTH: '源与目标'
+            }[task.mount_check_target || 'TARGET'] || '目标';
+            mountInfo = `<span class="text-xs px-2 py-1 bg-cyan-100 text-cyan-600 rounded" title="挂载身份与离线保护"><i class="fas fa-shield-halved mr-1"></i>挂载校验·${escapeHtml(modeLabel)}</span>`;
+        }
+
+        // 等待恢复 / 最近失败提示
+        let recoveryInfo = '';
+        if (task.last_error || task.next_retry_at) {
+            const nextText = task.next_retry_at
+                ? new Date(task.next_retry_at).toLocaleString('zh-CN')
+                : '';
+            recoveryInfo = `
+                <div class="mt-2 bg-yellow-50 border border-yellow-200 rounded-lg p-3 text-xs">
+                    <div class="flex items-start gap-2">
+                        <i class="fas fa-triangle-exclamation text-yellow-600 mt-0.5"></i>
+                        <div class="flex-1 min-w-0">
+                            ${task.last_error ? `<div class="text-gray-700 break-all">${escapeHtml(task.last_error)}</div>` : ''}
+                            ${nextText ? `<div class="text-gray-500 mt-1"><i class="fas fa-clock mr-1"></i>下次自动探测: ${escapeHtml(nextText)}</div>` : ''}
+                        </div>
+                    </div>
+                </div>`;
+        }
         
         // 删除源文件配置概览
         let deleteInfo = '';
@@ -334,6 +407,7 @@ function renderTasks(tasks) {
                         ${(task.target_type || 'LOCAL') === 'WEBDAV' ? '<span class="text-xs px-2 py-1 bg-cyan-100 text-cyan-600 rounded" title="WebDAV 目标"><i class="fas fa-cloud-arrow-up mr-1"></i>WebDAV</span>' : ''}
                         ${task.is_slow_storage ? '<span class="text-xs px-2 py-1 bg-orange-100 text-orange-600 rounded" title="网络云盘优化"><i class="fas fa-hdd mr-1"></i>云盘</span>' : ''}
                         ${copyModeLabel ? `<span class="text-xs px-2 py-1 bg-blue-100 text-blue-600 rounded" title="写入方式"><i class="fas fa-link mr-1"></i>${copyModeLabel}</span>` : ''}
+                        ${mountInfo}
                     </div>
                 </div>
                 <div class="flex items-center gap-2" title="${task.enabled ? '任务已启用' : '任务已禁用'}">
@@ -352,6 +426,7 @@ function renderTasks(tasks) {
                 </div>
                 ${filterInfo}
                 ${deleteInfo}
+                ${recoveryInfo}
             </div>
             <div class="flex items-center gap-4 text-sm text-gray-600 mb-3">
                 ${scheduleInfo}
@@ -561,6 +636,19 @@ function showAddTaskModal() {
     if (deleteParentCheckbox) deleteParentCheckbox.checked = false;
     if (deleteParentLevelsSelect) deleteParentLevelsSelect.value = '1';
     if (deleteParentForceCheckbox) deleteParentForceCheckbox.checked = false;
+
+    // 重置挂载与离线保护
+    const requireMountCheckBox = document.getElementById('requireMountCheck');
+    const mountCheckTargetSelect = document.getElementById('mountCheckTarget');
+    const expectedMountMarkerInput = document.getElementById('expectedMountMarker');
+    const expectedMountSourceInput = document.getElementById('expectedMountSource');
+    const storageIdInput = document.getElementById('storageId');
+    if (requireMountCheckBox) requireMountCheckBox.checked = false;
+    if (mountCheckTargetSelect) mountCheckTargetSelect.value = 'TARGET';
+    if (expectedMountMarkerInput) expectedMountMarkerInput.value = '';
+    if (expectedMountSourceInput) expectedMountSourceInput.value = '';
+    if (storageIdInput) storageIdInput.value = '';
+    toggleMountCheckOptions();
             
     // 重置子规则按钮状态（默认启用「文件不存在」规则）
     ['ruleNotExists', 'ruleSizeDiff', 'ruleMtimeNewer'].forEach(id => {
@@ -601,6 +689,19 @@ function loadDraft() {
             document.getElementById('taskThreadCount').value = draft.thread_count || 1;
             const copyModeSelect = document.getElementById('copyMode');
             if (copyModeSelect) copyModeSelect.value = draft.copy_mode || 'COPY';
+
+            // 恢复挂载与离线保护
+            const requireMountCheckBox = document.getElementById('requireMountCheck');
+            if (requireMountCheckBox) requireMountCheckBox.checked = !!draft.require_mount_check;
+            const mountCheckTargetSelect = document.getElementById('mountCheckTarget');
+            if (mountCheckTargetSelect) mountCheckTargetSelect.value = draft.mount_check_target || 'TARGET';
+            const expectedMountMarkerInput = document.getElementById('expectedMountMarker');
+            if (expectedMountMarkerInput) expectedMountMarkerInput.value = draft.expected_mount_marker || '';
+            const expectedMountSourceInput = document.getElementById('expectedMountSource');
+            if (expectedMountSourceInput) expectedMountSourceInput.value = draft.expected_mount_source || '';
+            const storageIdInput = document.getElementById('storageId');
+            if (storageIdInput) storageIdInput.value = draft.storage_id || '';
+            toggleMountCheckOptions();
             
             // 恢复子规则状态
             const rules = {
@@ -634,11 +735,23 @@ function saveDraft() {
         cron_expression: document.getElementById('cronExpression').value,
         thread_count: parseInt(document.getElementById('taskThreadCount').value) || 1,
         copy_mode: document.getElementById('copyMode') ? document.getElementById('copyMode').value : 'COPY',
+        require_mount_check: document.getElementById('requireMountCheck') ? document.getElementById('requireMountCheck').checked : false,
+        mount_check_target: document.getElementById('mountCheckTarget') ? document.getElementById('mountCheckTarget').value : 'TARGET',
+        expected_mount_marker: document.getElementById('expectedMountMarker') ? document.getElementById('expectedMountMarker').value : '',
+        expected_mount_source: document.getElementById('expectedMountSource') ? document.getElementById('expectedMountSource').value : '',
+        storage_id: document.getElementById('storageId') ? document.getElementById('storageId').value : '',
         rule_not_exists: document.getElementById('ruleNotExists').dataset.active === 'true',
         rule_size_diff: document.getElementById('ruleSizeDiff').dataset.active === 'true',
         rule_mtime_newer: document.getElementById('ruleMtimeNewer').dataset.active === 'true'
     };
     localStorage.setItem('task-draft', JSON.stringify(draft));
+}
+
+function toggleMountCheckOptions() {
+    const checkbox = document.getElementById('requireMountCheck');
+    const options = document.getElementById('mountCheckOptions');
+    if (!options) return;
+    options.style.display = (checkbox && checkbox.checked) ? '' : 'none';
 }
 
 function closeTaskModal() {
@@ -760,6 +873,19 @@ async function editTask(taskId) {
         if (copyModeSelect) {
             copyModeSelect.value = task.copy_mode || 'COPY';
         }
+
+        // 挂载与离线保护
+        const requireMountCheckBox = document.getElementById('requireMountCheck');
+        if (requireMountCheckBox) requireMountCheckBox.checked = !!task.require_mount_check;
+        const mountCheckTargetSelect = document.getElementById('mountCheckTarget');
+        if (mountCheckTargetSelect) mountCheckTargetSelect.value = task.mount_check_target || 'TARGET';
+        const expectedMountMarkerInput = document.getElementById('expectedMountMarker');
+        if (expectedMountMarkerInput) expectedMountMarkerInput.value = task.expected_mount_marker || '';
+        const expectedMountSourceInput = document.getElementById('expectedMountSource');
+        if (expectedMountSourceInput) expectedMountSourceInput.value = task.expected_mount_source || '';
+        const storageIdInput = document.getElementById('storageId');
+        if (storageIdInput) storageIdInput.value = task.storage_id || '';
+        toggleMountCheckOptions();
         
         // 填充过滤规则
         const sizeMinInput = document.getElementById('sizeMinMb');
@@ -844,6 +970,11 @@ document.getElementById('taskForm').addEventListener('submit', async (e) => {
         rule_mtime_newer: document.getElementById('ruleMtimeNewer').dataset.active === 'true',
         copy_mode: document.getElementById('copyMode') ? document.getElementById('copyMode').value : 'COPY',
         is_slow_storage: document.getElementById('isSlowStorage') ? document.getElementById('isSlowStorage').checked : false,
+        require_mount_check: document.getElementById('requireMountCheck') ? document.getElementById('requireMountCheck').checked : false,
+        mount_check_target: document.getElementById('mountCheckTarget') ? document.getElementById('mountCheckTarget').value : 'TARGET',
+        expected_mount_marker: document.getElementById('expectedMountMarker') ? document.getElementById('expectedMountMarker').value.trim() : '',
+        expected_mount_source: document.getElementById('expectedMountSource') ? document.getElementById('expectedMountSource').value.trim() : '',
+        storage_id: document.getElementById('storageId') ? document.getElementById('storageId').value.trim() : '',
         enabled: true  // 默认启用，后续可通过开关控制
     };
     
@@ -950,7 +1081,7 @@ document.getElementById('taskForm').addEventListener('submit', async (e) => {
 
 // 监听表单变化
 function initFormChangeListener() {
-    const inputs = ['taskName', 'taskSource', 'taskTarget', 'targetType', 'cronExpression', 'taskThreadCount', 'copyMode', 'sizeMinMb', 'sizeMaxMb', 'suffixList', 'deleteDelayDays'];
+    const inputs = ['taskName', 'taskSource', 'taskTarget', 'targetType', 'cronExpression', 'taskThreadCount', 'copyMode', 'sizeMinMb', 'sizeMaxMb', 'suffixList', 'deleteDelayDays', 'requireMountCheck', 'mountCheckTarget', 'expectedMountMarker', 'expectedMountSource', 'storageId'];
     inputs.forEach(id => {
         const el = document.getElementById(id);
         if (el) {

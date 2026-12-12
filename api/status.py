@@ -29,7 +29,19 @@ def _task_status_counts(tasks) -> dict:
         'running': sum(1 for t in tasks if t.status.value == 'RUNNING'),
         'queued': sum(1 for t in tasks if t.status.value == 'QUEUED'),
         'error': sum(1 for t in tasks if t.status.value == 'ERROR'),
+        'waiting_recovery': sum(1 for t in tasks if t.status.value == 'WAITING_RECOVERY'),
     }
+
+
+def _storage_health_snapshot(scheduler) -> list:
+    """存储健康快照，兼容没有该能力的旧调度器/测试替身。"""
+    manager = getattr(scheduler, 'storage_health', None)
+    if manager is None or not hasattr(manager, 'get_snapshot'):
+        return []
+    try:
+        return manager.get_snapshot()
+    except Exception:
+        return []
 
 
 def _public_task_dict(task, system_key: str) -> dict:
@@ -123,6 +135,9 @@ def api_status():
 
         # 任务统计
         'task_stats': task_stats,
+
+        # 存储健康快照（挂载探测结果）
+        'storage_health': _storage_health_snapshot(scheduler),
 
         # 最近执行的任务（包含 STRM）
         'recent_tasks': [

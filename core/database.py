@@ -24,6 +24,9 @@ class Database:
         """
         self.db_path = Path(db_path)
         self._local = threading.local()
+        # 记录所有线程创建的连接，close() 时统一关闭，避免 Windows 文件句柄残留
+        self._connections: List[sqlite3.Connection] = []
+        self._connections_lock = threading.Lock()
         
         # 确保数据库目录存在
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,12 +38,15 @@ class Database:
     def get_connection(self):
         """获取线程本地的数据库连接（上下文管理器）"""
         if not hasattr(self._local, 'conn'):
-            self._local.conn = sqlite3.connect(
+            conn = sqlite3.connect(
                 str(self.db_path),
                 check_same_thread=False,
                 timeout=30.0
             )
-            self._local.conn.row_factory = sqlite3.Row
+            conn.row_factory = sqlite3.Row
+            self._local.conn = conn
+            with self._connections_lock:
+                self._connections.append(conn)
         
         try:
             yield self._local.conn
@@ -614,7 +620,17 @@ class Database:
         return migrated_count
     
     def close(self):
-        """关闭数据库连接"""
+        """关闭所有线程创建的数据库连接。"""
+        with self._connections_lock:
+            connections = list(self._connections)
+            self._connections.clear()
+        for conn in connections:
+            try:
+                conn.close()
+            except Exception:
+                pass
         if hasattr(self._local, 'conn'):
-            self._local.conn.close()
-            delattr(self._local, 'conn')
+            try:
+                delattr(self._local, 'conn')
+            except Exception:
+                pass

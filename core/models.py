@@ -9,6 +9,7 @@ from enum import Enum
 
 COPY_MODES = {"COPY", "HARDLINK", "SYMLINK"}
 TARGET_TYPES = {"LOCAL", "WEBDAV"}
+MOUNT_CHECK_TARGETS = {"TARGET", "SOURCE", "BOTH"}
 
 
 class ScheduleType(Enum):
@@ -23,6 +24,7 @@ class TaskStatus(Enum):
     QUEUED = "QUEUED"       # 已加入队列，等待执行
     RUNNING = "RUNNING"     # 正在执行
     ERROR = "ERROR"         # 执行出错
+    WAITING_RECOVERY = "WAITING_RECOVERY"  # 存储离线，等待自动恢复
 
 
 class StrmMode(Enum):
@@ -64,7 +66,14 @@ class SyncTask:
         delete_parent_levels: int = 0,  # 从文件所在目录向上最多尝试删除的层级数（0 表示不删目录）
         delete_parent_force: bool = False,  # 是否强制删除非空目录，就算目录下有未同步的元数据或者其他文件也删除
         copy_mode: str = "COPY",  # 写入方式：COPY/HARDLINK/SYMLINK
-        target_type: str = "LOCAL"  # 目标类型：LOCAL/WEBDAV
+        target_type: str = "LOCAL",  # 目标类型：LOCAL/WEBDAV
+        require_mount_check: bool = False,  # 是否启用挂载身份检查
+        mount_check_target: str = "TARGET",  # 检查哪一侧：TARGET/SOURCE/BOTH
+        expected_mount_marker: Optional[str] = None,  # 管理员预置的挂载标识（相对路径）
+        expected_mount_source: Optional[str] = None,  # 预期挂载来源（Linux mountinfo source）
+        storage_id: Optional[str] = None,  # 存储唯一标识，默认使用源路径
+        last_error: Optional[str] = None,  # 最近一次失败原因
+        next_retry_at: Optional[str] = None  # 下次自动重试时间（ISO）
     ):
         """
         初始化同步任务
@@ -138,6 +147,16 @@ class SyncTask:
         self.target_type = (target_type or "LOCAL").upper()
         if self.target_type not in TARGET_TYPES:
             self.target_type = "LOCAL"
+
+        # 挂载感知与离线自动恢复
+        self.require_mount_check = bool(require_mount_check)
+        check_target = (mount_check_target or "TARGET").strip().upper()
+        self.mount_check_target = check_target if check_target in MOUNT_CHECK_TARGETS else "TARGET"
+        self.expected_mount_marker = (expected_mount_marker or "").strip() or None
+        self.expected_mount_source = (expected_mount_source or "").strip() or None
+        self.storage_id = (storage_id or "").strip() or None
+        self.last_error = last_error
+        self.next_retry_at = next_retry_at
     
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -175,7 +194,14 @@ class SyncTask:
             "delete_parent_levels": self.delete_parent_levels,
             "delete_parent_force": self.delete_parent_force,
             "copy_mode": self.copy_mode,
-            "target_type": self.target_type
+            "target_type": self.target_type,
+            "require_mount_check": self.require_mount_check,
+            "mount_check_target": self.mount_check_target,
+            "expected_mount_marker": self.expected_mount_marker,
+            "expected_mount_source": self.expected_mount_source,
+            "storage_id": self.storage_id,
+            "last_error": self.last_error,
+            "next_retry_at": self.next_retry_at
         }
     
     @classmethod
@@ -217,7 +243,14 @@ class SyncTask:
             delete_parent_levels=data.get("delete_parent_levels", 0),
             delete_parent_force=data.get("delete_parent_force", False),
             copy_mode=data.get("copy_mode", "COPY"),
-            target_type=data.get("target_type", "LOCAL")
+            target_type=data.get("target_type", "LOCAL"),
+            require_mount_check=data.get("require_mount_check", False),
+            mount_check_target=data.get("mount_check_target", "TARGET"),
+            expected_mount_marker=data.get("expected_mount_marker"),
+            expected_mount_source=data.get("expected_mount_source"),
+            storage_id=data.get("storage_id"),
+            last_error=data.get("last_error"),
+            next_retry_at=data.get("next_retry_at")
         )
     
     def update_status(self, new_status: TaskStatus):

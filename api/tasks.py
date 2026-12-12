@@ -12,7 +12,8 @@ from flask import Blueprint, jsonify, request
 from apscheduler.triggers.cron import CronTrigger
 
 from api.context import get_is_docker, get_log_handler, get_log_manager, get_scheduler
-from core.models import COPY_MODES, TARGET_TYPES, SyncTask
+from core.models import COPY_MODES, MOUNT_CHECK_TARGETS, TARGET_TYPES, SyncTask
+from core.storage_health import nearest_existing_ancestor
 from core.worker import FileSyncer, validate_source_target_relation
 
 tasks_bp = Blueprint('tasks', __name__)
@@ -71,16 +72,47 @@ def _parse_target_type(value):
     return target_type if target_type in TARGET_TYPES else None
 
 
-def _validate_paths_for_request(source_path: str, target_path: str, target_type: str = "LOCAL"):
-    """校验源/目标路径可用性，并在需要时创建目标目录"""
+def _parse_mount_check_target(value):
+    """解析挂载检查对象（TARGET/SOURCE/BOTH）"""
+    mode = (value or "TARGET").upper()
+    return mode if mode in MOUNT_CHECK_TARGETS else "TARGET"
+
+
+def _extract_mount_fields(data, base: dict) -> dict:
+    """从请求体提取挂载感知字段，缺省保持 base 中的值。"""
+    result = dict(base)
+    if 'require_mount_check' in data:
+        result['require_mount_check'] = _parse_bool(data['require_mount_check'], False)
+    if 'mount_check_target' in data:
+        result['mount_check_target'] = _parse_mount_check_target(data['mount_check_target'])
+    if 'expected_mount_marker' in data:
+        result['expected_mount_marker'] = (data.get('expected_mount_marker') or '').strip() or None
+    if 'expected_mount_source' in data:
+        result['expected_mount_source'] = (data.get('expected_mount_source') or '').strip() or None
+    if 'storage_id' in data:
+        result['storage_id'] = (data.get('storage_id') or '').strip() or None
+    return result
+
+
+def _validate_paths_for_request(source_path: str, target_path: str, target_type: str = "LOCAL",
+                                allow_offline_target: bool = False):
+    """校验源/目标路径可用性。
+
+    allow_offline_target=True 时（开启挂载保护），允许目标当前离线：
+    不做 mkdir、不要求目标存在，只校验路径关系与最近存在的上级目录。
+    """
     source = Path(source_path)
-    
+
     if not source.exists():
-        return False, f"源目录不存在: {source}"
-    if not source.is_dir():
-        return False, f"源路径不是目录: {source}"
-    if not os.access(source, os.R_OK):
-        return False, f"没有读取源目录的权限: {source}"
+        if not allow_offline_target:
+            return False, f"源目录不存在: {source}"
+        if nearest_existing_ancestor(source_path) is None:
+            return False, f"源目录及其上级均不存在: {source}"
+    else:
+        if not source.is_dir():
+            return False, f"源路径不是目录: {source}"
+        if not os.access(source, os.R_OK):
+            return False, f"没有读取源目录的权限: {source}"
 
     if target_type == "WEBDAV":
         if not target_path or not str(target_path).strip():
@@ -92,6 +124,21 @@ def _validate_paths_for_request(source_path: str, target_path: str, target_type:
     ok, reason = validate_source_target_relation(source, target)
     if not ok:
         return False, reason
+
+    if allow_offline_target:
+        # 离线保护：绝不自动创建目录，避免挂载失联时写进根分区
+        if target.exists():
+            if not target.is_dir():
+                return False, f"目标路径不是目录: {target}"
+            if not os.access(target, os.W_OK):
+                return False, f"没有写入目标目录的权限: {target}"
+        else:
+            nearest = nearest_existing_ancestor(target_path)
+            if nearest is None:
+                return False, f"目标目录及其上级均不存在: {target}"
+            if not os.path.isdir(nearest):
+                return False, f"目标上级路径不是目录: {nearest}"
+        return True, None
 
     try:
         if not target.exists():
@@ -128,7 +175,18 @@ def api_tasks():
     target_type = _parse_target_type(data.get('target_type', 'LOCAL'))
     if not target_type:
         return jsonify({'success': False, 'error': '目标类型无效'}), 400
-    ok, err = _validate_paths_for_request(source_path, target_path, target_type)
+
+    mount_fields = _extract_mount_fields(data, {
+        'require_mount_check': False,
+        'mount_check_target': 'TARGET',
+        'expected_mount_marker': None,
+        'expected_mount_source': None,
+        'storage_id': None,
+    })
+    ok, err = _validate_paths_for_request(
+        source_path, target_path, target_type,
+        allow_offline_target=bool(mount_fields.get('require_mount_check')),
+    )
     if not ok:
         return jsonify({'success': False, 'error': err}), 400
 
@@ -202,7 +260,12 @@ def api_tasks():
             delete_parent_levels=delete_parent_levels,
             delete_parent_force=delete_parent_force,
             copy_mode=copy_mode,
-            target_type=target_type
+            target_type=target_type,
+            require_mount_check=mount_fields['require_mount_check'],
+            mount_check_target=mount_fields['mount_check_target'],
+            expected_mount_marker=mount_fields['expected_mount_marker'],
+            expected_mount_source=mount_fields['expected_mount_source'],
+            storage_id=mount_fields['storage_id']
         )
     else:
         # 间隔调度
@@ -238,7 +301,12 @@ def api_tasks():
             delete_parent_levels=delete_parent_levels,
             delete_parent_force=delete_parent_force,
             copy_mode=copy_mode,
-            target_type=target_type
+            target_type=target_type,
+            require_mount_check=mount_fields['require_mount_check'],
+            mount_check_target=mount_fields['mount_check_target'],
+            expected_mount_marker=mount_fields['expected_mount_marker'],
+            expected_mount_source=mount_fields['expected_mount_source'],
+            storage_id=mount_fields['storage_id']
         )
 
     if scheduler.add_task(task):
@@ -341,6 +409,9 @@ def api_task_detail(task_id: str):
             return jsonify({'success': False, 'error': '复制方式无效'}), 400
         updates['copy_mode'] = copy_mode
 
+    mount_updates = _extract_mount_fields(data, {})
+    updates.update(mount_updates)
+
     effective_copy_mode = updates.get('copy_mode', getattr(task, 'copy_mode', 'COPY'))
     effective_delete_source = updates.get('delete_source', getattr(task, 'delete_source', False))
     effective_target_type = updates.get('target_type', getattr(task, 'target_type', 'LOCAL'))
@@ -354,7 +425,13 @@ def api_task_detail(task_id: str):
         new_source = updates.get('source_path', task.source_path)
         new_target = updates.get('target_path', task.target_path)
         new_target_type = updates.get('target_type', getattr(task, 'target_type', 'LOCAL'))
-        ok, err = _validate_paths_for_request(new_source, new_target, new_target_type)
+        allow_offline = bool(updates.get(
+            'require_mount_check', getattr(task, 'require_mount_check', False)
+        ))
+        ok, err = _validate_paths_for_request(
+            new_source, new_target, new_target_type,
+            allow_offline_target=allow_offline,
+        )
         if not ok:
             return jsonify({'success': False, 'error': err}), 400
 

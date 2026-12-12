@@ -9,6 +9,7 @@ import threading
 import time
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Callable, Set
 from datetime import datetime, timedelta
@@ -16,11 +17,17 @@ from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
 from core.models import SyncTask, TaskStatus, ScheduleType, StrmTask
 from core.worker import FileSyncer, WebDavSyncer, validate_source_target_relation
 from core.database import Database
 from core.config_store import atomic_write_json, safe_load_json
+from core.storage_health import (
+    ErrorCode,
+    StorageHealthManager,
+    classify_os_error,
+)
 
 # 配置文件 Schema 版本号，用于兼容旧版配置并做迁移
 CONFIG_SCHEMA_VERSION = 1
@@ -61,6 +68,13 @@ class TaskScheduler:
         # 初始化数据库（SQLite）
         db_path = self.config_path.parent / "cloudgather.db"
         self.db = Database(str(db_path))
+
+        # 挂载感知与离线自动恢复
+        self.storage_health = StorageHealthManager()
+        self._recovery_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="RecoveryProbe"
+        )
+        self._recovery_inflight: Set[str] = set()
         
         # 向后兼容：保留内存队列（已废弃，仅用于迁移）
         self.delete_queue: List[dict] = []
@@ -572,6 +586,7 @@ class TaskScheduler:
             job_id = self._job_id(task_id, 'sync')
             if self.scheduler.get_job(job_id):
                 self.scheduler.remove_job(job_id)
+            self._cancel_recovery(task_id)
             
             # 从任务字典中移除
             del self.tasks[task_id]
@@ -635,6 +650,12 @@ class TaskScheduler:
                 if task.enabled:
                     self._schedule_task(task)
             
+            if not task.enabled:
+                self._cancel_recovery(task_id)
+                if task.status == TaskStatus.WAITING_RECOVERY:
+                    task.update_status(TaskStatus.IDLE)
+                    task.next_retry_at = None
+
             # 保存配置
             self.save_tasks()
             
@@ -678,6 +699,144 @@ class TaskScheduler:
         if isinstance(value, str):
             return value.lower() in {"true", "1", "yes", "on"}
         return bool(value)
+
+    def _recovery_job_id(self, task_id: str) -> str:
+        """恢复探测的 APScheduler job_id（与同步任务 job 分开命名空间）。"""
+        return f"recovery_{task_id}"
+
+    def _storage_key_for(self, task, probe=None) -> str:
+        """任务对应的存储键，用于退避计数与状态快照。"""
+        if probe is not None:
+            keys = probe.storage_keys()
+            if keys:
+                return keys[0]
+        return (
+            getattr(task, "storage_id", None)
+            or getattr(task, "source_path", "")
+            or getattr(task, "id", "")
+        )
+
+    def _cancel_recovery(self, task_id: str, clear_retry: bool = True):
+        """移除待执行的恢复探测 job。"""
+        try:
+            job_id = self._recovery_job_id(task_id)
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+        except Exception:
+            pass
+        if clear_retry:
+            task = self.tasks.get(task_id)
+            if task is not None:
+                task.next_retry_at = None
+
+    def _enter_waiting_recovery(self, task, storage_key: str, code, message: str):
+        """把任务置为等待恢复，并按退避序列安排下一次探测。"""
+        if not isinstance(code, ErrorCode):
+            try:
+                code = ErrorCode(str(code))
+            except ValueError:
+                code = ErrorCode.UNKNOWN
+
+        delay = self.storage_health.record_failure(storage_key, code, message or "")
+        retry_at = datetime.now() + timedelta(seconds=delay)
+
+        task.update_status(TaskStatus.WAITING_RECOVERY)
+        task.last_error = f"[{code.value}] {message}"[:300]
+        task.next_retry_at = retry_at.isoformat()
+
+        if self.is_running and getattr(task, "enabled", True):
+            try:
+                self.scheduler.add_job(
+                    func=self._schedule_recovery_probe,
+                    trigger=DateTrigger(run_date=retry_at),
+                    id=self._recovery_job_id(task.id),
+                    args=[task.id, storage_key],
+                    replace_existing=True,
+                    misfire_grace_time=300,
+                    max_instances=1,
+                )
+            except Exception as e:
+                self._log(f"⚠ 注册恢复探测失败: {task.name} - {e}")
+
+        self._log(
+            f"⏸ 任务进入等待恢复: {task.name} "
+            f"(原因: {code.value}, 第 {self.storage_health.get_failures(storage_key)} 次失败, "
+            f"下次探测: {retry_at.strftime('%H:%M:%S')})"
+        )
+        self.save_tasks()
+
+    def _schedule_recovery_probe(self, task_id: str, storage_key: str):
+        """调度线程只负责提交探测任务，绝不在此等待 I/O。"""
+        with self._state_lock:
+            if task_id in self._recovery_inflight:
+                return
+            task = self.tasks.get(task_id)
+            if task is None or not getattr(task, "enabled", True):
+                return
+            if task.status != TaskStatus.WAITING_RECOVERY:
+                return
+            self._recovery_inflight.add(task_id)
+
+        executor = self._recovery_executor
+        if executor is None:
+            with self._state_lock:
+                self._recovery_inflight.discard(task_id)
+            return
+        try:
+            executor.submit(self._attempt_recovery, task_id, storage_key)
+        except Exception as e:
+            with self._state_lock:
+                self._recovery_inflight.discard(task_id)
+            self._log(f"⚠ 提交恢复探测失败: {task_id} - {e}")
+
+    def _attempt_recovery(self, task_id: str, storage_key: str):
+        """在专用线程池中执行实际探测，成功后自动补一轮。"""
+        try:
+            if not self.is_running:
+                return
+            task = self.tasks.get(task_id)
+            if task is None or not getattr(task, "enabled", True):
+                return
+            if task.status != TaskStatus.WAITING_RECOVERY:
+                return
+
+            self._log(f"🔍 开始恢复探测: {task.name}")
+            probe = self.storage_health.probe_task(task)
+
+            if probe.healthy:
+                for key in probe.storage_keys():
+                    self.storage_health.record_success(key)
+                task.last_error = None
+                task.next_retry_at = None
+                self._cancel_recovery(task_id, clear_retry=False)
+                task.update_status(TaskStatus.IDLE)
+                self.save_tasks()
+                ok, reason = self.enqueue_task(task_id, "sync", trigger_source="recovery")
+                if ok:
+                    self._log(f"✓ 存储已恢复，任务重新入队: {task.name}")
+                else:
+                    self._log(f"⚠ 存储已恢复，但重新入队失败: {task.name} - {reason}")
+                return
+
+            if probe.recoverable:
+                self._enter_waiting_recovery(
+                    task, probe.failed_storage_id, probe.code, probe.message()
+                )
+                return
+
+            task.update_status(TaskStatus.ERROR)
+            task.last_error = f"[{probe.code.value}] {probe.message()}"[:300]
+            task.next_retry_at = None
+            self._cancel_recovery(task_id, clear_retry=False)
+            self._log(
+                f"✗ 恢复探测判定为不可恢复故障，任务终止: {task.name} - {probe.message()}"
+            )
+            self.save_tasks()
+        except Exception as e:
+            self._log(f"⚠ 恢复探测异常: {task_id} - {e}")
+        finally:
+            with self._state_lock:
+                self._recovery_inflight.discard(task_id)
 
     def _schedule_task(self, task, system_key='sync'):
         """
@@ -760,6 +919,8 @@ class TaskScheduler:
             if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
                 return False, f"任务正在执行或排队中 (状态: {task.status.value})"
             task.update_status(TaskStatus.QUEUED)
+            if system_key == 'sync':
+                self._cancel_recovery(task_id)
             self.task_queue.put((system_key, task_id, dict(options or {})))
 
         self._log(f"⏱ 任务已加入队列: {task.name} [{system_key}] ({trigger_source})")
@@ -849,10 +1010,31 @@ class TaskScheduler:
         if self.task_context_callback:
             self.task_context_callback(task_id)
 
-        task.update_status(TaskStatus.RUNNING)
-        self._log(f"▶ 开始执行任务: {task.name}")
-
+        probe = None
         try:
+            # 存储预检：不创建目录、不触碰删除队列、不开始同步
+            probe = self.storage_health.probe_task(task)
+            if not probe.healthy:
+                if probe.recoverable:
+                    self._enter_waiting_recovery(
+                        task, probe.failed_storage_id, probe.code, probe.message()
+                    )
+                    self._log(f"⏸ 存储暂不可用，等待自动恢复: {task.name} - {probe.message()}")
+                    return
+                task.update_status(TaskStatus.ERROR)
+                task.last_error = f"[{probe.code.value}] {probe.message()}"[:300]
+                task.next_retry_at = None
+                self._log(f"✗ 存储不可用且无法自动恢复，任务终止: {task.name} - {probe.message()}")
+                return
+
+            for key in probe.storage_keys():
+                self.storage_health.record_success(key)
+            task.last_error = None
+            task.next_retry_at = None
+
+            task.update_status(TaskStatus.RUNNING)
+            self._log(f"▶ 开始执行任务: {task.name}")
+
             # 先校验路径：校验不通过时绝不触碰删除队列（哪怕只是告警）
             if not self._validate_task_paths(task):
                 task.update_status(TaskStatus.ERROR)
@@ -949,8 +1131,28 @@ class TaskScheduler:
                 f"失败: {stats.get('failed', 0)})"
             )
 
+        except (OSError, TimeoutError) as e:
+            code, recoverable = classify_os_error(e)
+            if recoverable:
+                self._enter_waiting_recovery(
+                    task, self._storage_key_for(task, probe), code, str(e)
+                )
+                self._log(
+                    f"⏸ 任务执行中遇到可恢复存储故障，转入等待恢复: "
+                    f"{task.name} - [{code.value}] {e}"
+                )
+            else:
+                task.update_status(TaskStatus.ERROR)
+                task.last_error = f"[{code.value}] {str(e)}"[:300]
+                task.next_retry_at = None
+                self._log(f"✗ 任务执行失败: {task.name} - {str(e)}")
+                import traceback
+                self._log(f"错误详情: {traceback.format_exc()}")
+
         except Exception as e:
             task.update_status(TaskStatus.ERROR)
+            task.last_error = str(e)[:300]
+            task.next_retry_at = None
             self._log(f"✗ 任务执行失败: {task.name} - {str(e)}")
             import traceback
             self._log(f"错误详情: {traceback.format_exc()}")
@@ -1027,11 +1229,43 @@ class TaskScheduler:
             return
         
         self.is_running = True
-        
+
+        if self._recovery_executor is None:
+            self._recovery_executor = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="RecoveryProbe"
+            )
+
         # 为所有启用的同步任务添加调度
         for task in self.tasks.values():
             if task.enabled:
                 self._schedule_task(task, system_key='sync')
+
+        # 重启后为等待恢复的任务重新安排探测（不依赖定时器间隔）
+        for task in self.tasks.values():
+            if not task.enabled or task.status != TaskStatus.WAITING_RECOVERY:
+                continue
+            retry_at = None
+            if task.next_retry_at:
+                try:
+                    parsed = datetime.fromisoformat(task.next_retry_at)
+                    retry_at = parsed if parsed > datetime.now() else datetime.now() + timedelta(seconds=2)
+                except (TypeError, ValueError):
+                    retry_at = None
+            if retry_at is None:
+                retry_at = datetime.now() + timedelta(seconds=2)
+            task.next_retry_at = retry_at.isoformat()
+            try:
+                self.scheduler.add_job(
+                    func=self._schedule_recovery_probe,
+                    trigger=DateTrigger(run_date=retry_at),
+                    id=self._recovery_job_id(task.id),
+                    args=[task.id, self._storage_key_for(task)],
+                    replace_existing=True,
+                    misfire_grace_time=300,
+                    max_instances=1,
+                )
+            except Exception as e:
+                self._log(f"⚠ 重启后注册恢复探测失败: {task.name} - {e}")
         
         # 为所有启用的 STRM 任务添加调度
         for task in self.strm_tasks.values():
@@ -1070,6 +1304,19 @@ class TaskScheduler:
         if self.consumer_thread and self.consumer_thread.is_alive():
             self.consumer_thread.join(timeout=5)
         
+        # 关闭恢复探测线程池（不等待阻塞中的网络探测）
+        executor = self._recovery_executor
+        self._recovery_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+        with self._state_lock:
+            self._recovery_inflight.clear()
+
         # 保存任务状态
         self.save_tasks()
         self.save_strm_tasks()
@@ -1156,8 +1403,9 @@ class TaskScheduler:
             for task_data in data.get("tasks", []):
                 try:
                     task = SyncTask.from_dict(task_data)
-                    # 重置状态为 IDLE（避免启动时状态不一致）
-                    task.update_status(TaskStatus.IDLE)
+                    # 等待恢复状态需要跨重启保留，其余状态重置为 IDLE
+                    if task.status != TaskStatus.WAITING_RECOVERY:
+                        task.update_status(TaskStatus.IDLE)
                     self.tasks[task.id] = task
                     loaded_count += 1
                     
