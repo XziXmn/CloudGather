@@ -1,8 +1,8 @@
-"""Bot 凭据、权限与限流管理（v0.7.1 只读阶段）。
+"""Bot 凭据、权限与限流管理（v0.7.1 只读，v0.9.0 开放受限写）。
 
 设计要点：
 1. 磁盘只保存 SHA-256 摘要，明文凭据仅在创建/轮换时返回一次；
-2. 默认关闭（enabled=False），写权限单独开关（write_enabled），v0.7.1 不开放写；
+2. 默认关闭（enabled=False），写权限单独开关（write_enabled），写接口仅限非破坏性复制；
 3. 权限按 scope 与任务白名单收敛，认证失败不区分「不存在」与「摘要不匹配」；
 4. 限流使用进程内 60 秒滑窗，按主体计数。
 """
@@ -313,6 +313,35 @@ class BotAuthManager:
     def can_access_task(principal: Dict[str, Any], task_id: str) -> bool:
         allowed = principal.get("allowed_task_ids") or []
         return "*" in allowed or str(task_id) in allowed
+
+    def get_principal(self, principal_id: str) -> Optional[Dict[str, Any]]:
+        """按 ID 读取主体公开信息（不含 token_hash）。"""
+        with self._lock:
+            principal = self._find(principal_id)
+            return self._public(principal) if principal else None
+
+    def verify_principal_for_run(self, principal_id: str, task_id: str,
+                                 required_scope: str = "runs:start") -> Tuple[bool, str, str]:
+        """消费前二次复核：Bot 开关、凭据状态、scope 与任务白名单。
+
+        返回 (是否允许, 错误码, 说明)。
+        """
+        if not self.is_enabled():
+            return False, "BOT_DISABLED", "Bot 接口已被关闭"
+        if not self.is_write_enabled():
+            return False, "BOT_WRITE_DISABLED", "Bot 写权限已被关闭"
+        with self._lock:
+            principal = self._find(principal_id)
+            if principal is None:
+                return False, "PRINCIPAL_NOT_FOUND", "发起运行的主体已不存在"
+            if principal.get("revoked"):
+                return False, "TOKEN_REVOKED", "发起运行的凭据已被撤销"
+            public = self._public(principal)
+        if not self.has_scope(public, required_scope):
+            return False, "INSUFFICIENT_SCOPE", f"缺少所需权限 {required_scope}"
+        if not self.can_access_task(public, task_id):
+            return False, "TASK_NOT_AUTHORIZED", "任务不在该凭据的白名单内"
+        return True, "OK", ""
 
     def check_rate_limit(self, principal_id: str, now: float = None) -> Tuple[bool, int]:
         """60 秒滑窗限流，返回 (是否允许, 建议重试秒数)。"""

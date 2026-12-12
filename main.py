@@ -245,6 +245,8 @@ def create_app(config_path: Optional[str] = None,
     app = Flask(__name__, static_folder='static', template_folder='html')
 
     bot_auth = BotAuthManager(str(Path(config_path).parent / "bot_config.json"))
+    if hasattr(scheduler, 'set_bot_auth'):
+        scheduler.set_bot_auth(bot_auth)
 
     store = {
         "scheduler": scheduler,
@@ -361,6 +363,9 @@ def create_bot_app(scheduler, bot_auth, log_handler=None, version: str = None) -
     }
 
     from api.bot import bot_bp, init_bot_bp
+    if (getattr(scheduler, 'bot_auth', None) is None
+            and hasattr(scheduler, 'set_bot_auth')):
+        scheduler.set_bot_auth(bot_auth)
     init_bot_bp(scheduler, bot_auth)
     app.register_blueprint(bot_bp, url_prefix='/api/bot/v1')
     return app

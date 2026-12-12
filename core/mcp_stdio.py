@@ -1,7 +1,8 @@
-"""本地 stdio MCP 只读适配（v0.7.1）。
+"""本地 stdio MCP 适配（v0.7.1 只读，v0.9.0 受限写入）。
 
-用纯标准库实现最小 JSON-RPC 2.0 服务器，复用 `api.bot` 的共享查询函数与
-`core.bot_auth` 的凭据校验。仅暴露 4 个只读工具，不提供任何写操作。
+用纯标准库实现最小 JSON-RPC 2.0 服务器，复用 `api.bot` 的共享函数与
+`core.bot_auth` 的凭据校验。默认只暴露 4 个只读工具；仅当 Bot 写开关
+开启时，额外暴露 start_run（受 runs:start 与任务白名单约束）。
 
 启动方式：
     set CLOUDGATHER_BOT_TOKEN=cgbot_xxx
@@ -17,7 +18,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from api.bot import bot_get_health, bot_get_run, bot_get_task, bot_list_tasks
+import version as version_module
+
+from api.bot import (
+    bot_get_health,
+    bot_get_run,
+    bot_get_task,
+    bot_list_tasks,
+    bot_start_run,
+)
 from core.bot_auth import BotAuthManager
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -66,11 +75,30 @@ MCP_TOOLS = [
     },
 ]
 
+WRITE_MCP_TOOLS = [
+    {
+        "name": "start_run",
+        "description": "启动一次非破坏性复制运行；必须提供幂等键，重复调用返回原运行。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "idempotency_key": {"type": "string", "maxLength": 128},
+                "reason": {"type": "string", "maxLength": 200},
+                "expected_revision": {"type": "integer", "minimum": 1},
+            },
+            "required": ["task_id", "idempotency_key"],
+            "additionalProperties": False,
+        },
+    },
+]
+
 TOOL_SCOPES = {
     "get_health": "health:read",
     "list_tasks": "tasks:read",
     "get_task": "tasks:read",
     "get_run": "runs:read",
+    "start_run": "runs:start",
 }
 
 
@@ -98,8 +126,18 @@ def _tool_error(code: str, message: str = "") -> dict:
     }
 
 
+def visible_tools(bot_auth: BotAuthManager) -> list:
+    """按写开关返回可见工具；关闭时严格保持 4 个只读工具。"""
+    write_enabled = bool(
+        bot_auth is not None
+        and hasattr(bot_auth, 'is_write_enabled')
+        and bot_auth.is_write_enabled()
+    )
+    return list(MCP_TOOLS) + (list(WRITE_MCP_TOOLS) if write_enabled else [])
+
+
 def _tool_by_name(name: str) -> Optional[dict]:
-    for tool in MCP_TOOLS:
+    for tool in list(MCP_TOOLS) + list(WRITE_MCP_TOOLS):
         if tool["name"] == name:
             return tool
     return None
@@ -123,6 +161,20 @@ def _validate_arguments(tool: dict, arguments) -> Optional[str]:
 
     if "type" in arguments and arguments["type"] not in ("sync", "strm"):
         return "type 仅支持 sync 或 strm"
+
+    if "reason" in arguments:
+        reason = arguments["reason"]
+        if not isinstance(reason, str) or isinstance(reason, bool):
+            return "reason 必须是字符串"
+        if len(reason) > 200:
+            return "reason 最长 200 字符"
+
+    if "expected_revision" in arguments:
+        revision = arguments["expected_revision"]
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            return "expected_revision 必须是正整数"
+        if revision < 1:
+            return "expected_revision 必须是正整数"
     return None
 
 
@@ -148,7 +200,10 @@ def handle_jsonrpc_message(message: dict, scheduler, bot_auth: BotAuthManager,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "cloudgather-bot", "version": "0.7.1"},
+                "serverInfo": {
+                    "name": "cloudgather-bot",
+                    "version": str(getattr(version_module, "__version__", "0.9.0")),
+                },
             },
         }
 
@@ -156,7 +211,11 @@ def handle_jsonrpc_message(message: dict, scheduler, bot_auth: BotAuthManager,
         return None
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": message_id, "result": {"tools": MCP_TOOLS}}
+        return {
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "result": {"tools": visible_tools(bot_auth)},
+        }
 
     if method != "tools/call":
         return _jsonrpc_error(message_id, -32601, f"未知方法: {method}")
@@ -188,11 +247,39 @@ def handle_jsonrpc_message(message: dict, scheduler, bot_auth: BotAuthManager,
         return {"jsonrpc": "2.0", "id": message_id,
                 "result": _tool_error("RATE_LIMITED", f"请 {retry_after} 秒后重试")}
 
+    if (tool["name"] == "start_run"
+            and not (hasattr(bot_auth, 'is_write_enabled') and bot_auth.is_write_enabled())):
+        return {"jsonrpc": "2.0", "id": message_id,
+                "result": _tool_error("BOT_WRITE_DISABLED", "Bot 写权限未开启")}
+
     if not bot_auth.has_scope(principal, TOOL_SCOPES[tool["name"]]):
         return {"jsonrpc": "2.0", "id": message_id,
                 "result": _tool_error("INSUFFICIENT_SCOPE", TOOL_SCOPES[tool["name"]])}
 
     arguments = arguments or {}
+    if tool["name"] == "start_run":
+        try:
+            payload, status, _headers = bot_start_run(
+                scheduler, principal, bot_auth, str(arguments["task_id"]),
+                idempotency_key=str(arguments["idempotency_key"]),
+                body={
+                    key: arguments[key]
+                    for key in ("reason", "expected_revision")
+                    if key in arguments
+                },
+            )
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": message_id,
+                    "result": _tool_error("START_RUN_FAILED", str(exc))}
+        if status == 202:
+            return {"jsonrpc": "2.0", "id": message_id, "result": _tool_result(payload)}
+        error = (payload or {}).get("error") or {}
+        return {"jsonrpc": "2.0", "id": message_id,
+                "result": _tool_error(
+                    error.get("code") or "START_RUN_FAILED",
+                    error.get("message") or "",
+                )}
+
     if tool["name"] == "get_health":
         payload = bot_get_health(scheduler, principal, bot_auth)
     elif tool["name"] == "list_tasks":

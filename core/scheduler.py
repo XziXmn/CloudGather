@@ -77,6 +77,7 @@ class TaskScheduler:
         self.scheduler = BackgroundScheduler()  # APScheduler 后台调度器
         self.consumer_thread: Optional[threading.Thread] = None
         self.is_running = False
+        self.bot_auth = None  # 消费前二次复核依赖，由 create_app 注入
         self.log_callback: Optional[Callable[[str], None]] = None
         self.task_context_callback: Optional[Callable[[Optional[str]], None]] = None  # 任务上下文回调
         self.task_progress: Dict[str, dict] = {}  # 任务进度缓存: task_id -> progress_info
@@ -1163,6 +1164,10 @@ class TaskScheduler:
             name = task.name if task else task_id
             self._log(f"⚠ 跳过本次调度: {name} [{system_key}] - {reason}")
 
+    def set_bot_auth(self, bot_auth) -> None:
+        """注入 Bot 凭据管理器，用于消费前复核 Bot 发起的运行。"""
+        self.bot_auth = bot_auth
+
     def enqueue_run(self, task_id: str, system_key: str = 'sync',
                     trigger_source: str = 'manual',
                     options: Optional[dict] = None,
@@ -1189,14 +1194,26 @@ class TaskScheduler:
             return False, "任务已禁用", None
 
         with self._state_lock:
+            # 幂等必须优先于活动运行检查：同键同请求重放时应返回原 run，
+            # 而不是因为任务仍在排队/运行而报 ALREADY_ACTIVE。
+            if idempotency_key:
+                existing = self.db.lookup_idempotency_key(principal, idempotency_key)
+                if existing:
+                    if (existing.get('request_hash') or '') == (request_hash or ''):
+                        return True, "IDEMPOTENT_REPLAY", existing.get('run')
+                    return False, "IDEMPOTENCY_CONFLICT", existing.get('run')
+
             if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
-                return False, f"任务正在执行或排队中 (状态: {task.status.value})", None
+                return False, "ALREADY_ACTIVE", self.db.get_active_run(task_id, system_key)
             if task.status == TaskStatus.WAITING_RECOVERY and trigger_source == 'schedule':
                 # 等待恢复期间保留一个等待项，合并定时触发（手动/恢复仍可入队）
                 return False, "任务正在等待存储恢复，合并本次定时触发", None
 
             payload_options = dict(options or {})
             payload_options.setdefault('_snapshot', self._security_snapshot(task))
+            if idempotency_key:
+                # 下划线前缀，public_run_dict 对外自动过滤；供消费前复核审计关联
+                payload_options['_idempotency_key'] = idempotency_key
 
             run_id = f"run_{uuid.uuid4().hex[:16]}"
             ok, code, run = self.db.enqueue_run_atomic(
@@ -1507,6 +1524,33 @@ class TaskScheduler:
             )
             return False, None
 
+        if run_meta.get('trigger_source') == 'bot':
+            rejected = self._bot_run_precheck(task, run_meta)
+            if rejected:
+                code, message = rejected
+                self.db.update_run_state(
+                    run_id, RunState.CANCELLED,
+                    finished_at=datetime.now().isoformat(),
+                    error_code=code,
+                    error_message=message,
+                    retryable=0,
+                )
+                task.update_status(TaskStatus.IDLE)
+                self.db.add_bot_audit(
+                    action='start_run_precheck',
+                    principal_id=run_meta.get('requested_by'),
+                    task_id=getattr(task, 'id', None),
+                    run_id=run_id,
+                    idempotency_key=(run_meta.get('options') or {}).get('_idempotency_key'),
+                    status_code=403,
+                    result_code=code,
+                    detail=message,
+                )
+                self._log(
+                    f"⏹ Bot 运行复核未通过，取消本次运行: {task.name} - {code}: {message}"
+                )
+                return False, None
+
         changed = self._security_snapshot_changed(
             task, (run_meta.get('options') or {}).get('_snapshot')
         )
@@ -1519,6 +1563,17 @@ class TaskScheduler:
                 retryable=0,
             )
             task.update_status(TaskStatus.IDLE)
+            if run_meta.get('trigger_source') == 'bot':
+                self.db.add_bot_audit(
+                    action='start_run_precheck',
+                    principal_id=run_meta.get('requested_by'),
+                    task_id=getattr(task, 'id', None),
+                    run_id=run_id,
+                    idempotency_key=(run_meta.get('options') or {}).get('_idempotency_key'),
+                    status_code=403,
+                    result_code='CONFIG_CHANGED',
+                    detail=changed,
+                )
             self._log(
                 f"⏹ 配置在排队期间发生安全相关变化，取消本次运行: {task.name} - {changed}"
             )
@@ -1531,6 +1586,36 @@ class TaskScheduler:
         )
         self._active_runs[task.id] = run_id
         return True, run_id
+
+    def _bot_run_precheck(self, task, run_meta: dict) -> Optional[tuple[str, str]]:
+        """消费前二次复核 Bot 发起的运行；返回 (错误码, 说明) 表示应拒绝。"""
+        if not getattr(task, 'enabled', True):
+            return 'TASK_DISABLED', '任务在排队期间被禁用'
+        if (run_meta.get('task_type') or 'sync') != 'sync':
+            return 'HIGH_RISK_TASK', 'Bot 仅可启动普通同步复制任务'
+        if getattr(task, 'delete_source', False):
+            return 'HIGH_RISK_TASK', '任务开启了删除源文件，拒绝 Bot 启动'
+        if getattr(task, 'overwrite_existing', False):
+            return 'HIGH_RISK_TASK', '任务开启了强制覆盖，拒绝 Bot 启动'
+        if str(getattr(task, 'copy_mode', 'COPY') or 'COPY').upper() != 'COPY':
+            return 'HIGH_RISK_TASK', '仅支持普通复制（COPY）模式'
+
+        bot_auth = getattr(self, 'bot_auth', None)
+        if bot_auth is None:
+            return 'BOT_DISABLED', 'Bot 凭据管理器不可用'
+        allowed, code, message = bot_auth.verify_principal_for_run(
+            run_meta.get('requested_by'), getattr(task, 'id', '')
+        )
+        if not allowed:
+            return code, message
+
+        expected_revision = run_meta.get('config_revision')
+        try:
+            if expected_revision is not None and int(expected_revision) != int(getattr(task, 'revision', 1)):
+                return 'CONFIG_CHANGED', '任务配置在排队期间被修改'
+        except (TypeError, ValueError):
+            return 'CONFIG_CHANGED', '任务配置版本无法校验'
+        return None
 
     def _fail_run(self, run_id: Optional[str], error_code: str, operation: str,
                   message: str = ""):

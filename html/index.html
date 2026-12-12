@@ -747,16 +747,25 @@
                             <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
                                 <div>
                                     <h3 class="font-bold text-lg flex items-center gap-2">
-                                        <i class="fas fa-robot text-cyan-500"></i>智能 Bot 接入（只读）
+                                        <i class="fas fa-robot text-cyan-500"></i>智能 Bot 接入
                                     </h3>
-                                    <p class="text-sm text-gray-500 mt-1">为外部 Bot 提供受限的只读查询接口，默认关闭</p>
+                                    <p class="text-sm text-gray-500 mt-1">为外部 Bot 提供受限的查询与非破坏性运行入口，默认全部关闭</p>
                                 </div>
-                                <div class="flex items-center gap-2" title="启用 Bot 只读接口">
-                                    <span class="text-sm text-gray-600">启用</span>
-                                    <label class="toggle-switch">
-                                        <input type="checkbox" id="bot-enabled" onchange="saveBotSettings()">
-                                        <span class="toggle-slider"></span>
-                                    </label>
+                                <div class="flex items-center gap-4 flex-wrap">
+                                    <div class="flex items-center gap-2" title="启用 Bot 接口">
+                                        <span class="text-sm text-gray-600">启用</span>
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" id="bot-enabled" onchange="saveBotSettings()">
+                                            <span class="toggle-slider"></span>
+                                        </label>
+                                    </div>
+                                    <div class="flex items-center gap-2" title="允许 Bot 启动非破坏性复制任务">
+                                        <span class="text-sm text-gray-600">允许启动任务</span>
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" id="bot-write-enabled" onchange="saveBotSettings()">
+                                            <span class="toggle-slider"></span>
+                                        </label>
+                                    </div>
                                 </div>
                             </div>
 
@@ -767,12 +776,20 @@
                                 </p>
                             </div>
 
+                            <div class="p-3 bg-yellow-50 border border-yellow-200 rounded-lg mb-4">
+                                <p class="text-xs text-yellow-700 flex items-start gap-2">
+                                    <i class="fas fa-triangle-exclamation mt-0.5"></i>
+                                    <span>写权限默认关闭。开启后 Bot 也只能启动普通复制任务：拒绝删除源文件、强制覆盖、硬链接/软链接与 STRM 任务；启动必须携带 <code>Idempotency-Key</code>，并在真正执行前再次复核凭据、任务白名单与配置版本，任一变化即刻取消运行。</span>
+                                </p>
+                            </div>
+
                             <div class="flex items-end gap-3 flex-wrap mb-4">
                                 <div>
                                     <label class="block text-sm text-gray-600 mb-2">每分钟请求上限</label>
                                     <input type="number" id="bot-rate-limit" class="w-32 px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-cyan-400 outline-none bg-white" min="1" max="600" value="60">
                                 </div>
                                 <button onclick="saveBotSettings()" class="btn btn-primary text-sm"><i class="fas fa-save"></i>保存 Bot 设置</button>
+                                <button onclick="openBotAuditModal()" class="btn btn-secondary text-sm"><i class="fas fa-clipboard-list"></i>查看审计日志</button>
                             </div>
 
                             <div class="border-t border-gray-200 pt-4">
@@ -786,8 +803,12 @@
                                         <label class="block text-sm text-gray-600 mb-2">授权任务 ID</label>
                                         <input type="text" id="bot-new-tasks" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-cyan-400 outline-none bg-white font-mono text-sm" placeholder="* 或逗号分隔的任务 ID" value="*">
                                     </div>
-                                    <button onclick="createBotPrincipal()" class="btn btn-secondary text-sm"><i class="fas fa-plus"></i>创建只读凭据</button>
+                                    <button onclick="createBotPrincipal()" class="btn btn-secondary text-sm"><i class="fas fa-plus"></i>创建凭据</button>
                                 </div>
+                                <label class="inline-flex items-center gap-2 text-sm text-gray-600 cursor-pointer mb-3">
+                                    <input type="checkbox" id="bot-new-allow-write" class="w-4 h-4 rounded border-gray-300">
+                                    <span>授予运行权限（<code>runs:start</code>，仅限非破坏性复制）</span>
+                                </label>
 
                                 <div id="bot-token-banner" class="bg-yellow-50 border border-yellow-200 rounded-lg p-3 hidden mb-3">
                                     <div class="flex items-start gap-2">
@@ -994,6 +1015,44 @@
                     <i class="fas fa-history text-4xl mb-3 opacity-20"></i>
                     <p>暂无历史记录</p>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bot 审计日志模态框 -->
+    <div id="botAuditModal" class="overlay-modal">
+        <div class="modal-card card max-w-4xl w-full" onclick="event.stopPropagation()">
+            <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
+                <div class="flex items-center gap-2">
+                    <h3 class="text-xl font-bold"><i class="fas fa-robot text-cyan-500 mr-2"></i>Bot 审计日志</h3>
+                    <span class="pill" id="bot-audit-count">最近 100 条</span>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button class="btn btn-secondary text-sm" onclick="loadBotAuditLogs()"><i class="fas fa-rotate"></i>刷新</button>
+                    <button class="btn btn-secondary text-sm" onclick="closeOverlay('botAuditModal')"><i class="fas fa-times"></i>关闭</button>
+                </div>
+            </div>
+
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm text-left">
+                    <thead class="text-xs uppercase history-table-head">
+                        <tr>
+                            <th class="px-4 py-3">时间</th>
+                            <th class="px-4 py-3">主体</th>
+                            <th class="px-4 py-3">动作</th>
+                            <th class="px-4 py-3">任务</th>
+                            <th class="px-4 py-3">运行 ID</th>
+                            <th class="px-4 py-3">结果</th>
+                            <th class="px-4 py-3">详情</th>
+                        </tr>
+                    </thead>
+                    <tbody id="bot-audit-body" class="history-table-body">
+                    </tbody>
+                </table>
+            </div>
+            <div id="bot-audit-empty" class="text-gray-500 text-center py-12 hidden">
+                <i class="fas fa-clipboard-list text-4xl mb-3 opacity-20"></i>
+                <p>暂无审计记录</p>
             </div>
         </div>
     </div>

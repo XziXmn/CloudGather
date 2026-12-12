@@ -192,7 +192,29 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_sync_history_timestamp 
                 ON sync_history(timestamp)
             """)
-            
+
+            # Bot 审计日志（v0.9.0）：只记录动作与结果，绝不保存明文 token 或 token 哈希
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS bot_audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    principal_id TEXT,
+                    principal_name TEXT,
+                    action TEXT NOT NULL,
+                    task_id TEXT,
+                    run_id TEXT,
+                    idempotency_key TEXT,
+                    status_code INTEGER NOT NULL,
+                    result_code TEXT,
+                    detail TEXT
+                )
+            """)
+
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_bot_audit_created
+                ON bot_audit_logs(created_at DESC, id DESC)
+            """)
+
             conn.commit()
     
     # ==================== 删除队列操作 ====================
@@ -1208,6 +1230,125 @@ class Database:
             else:
                 summary['never_verified'] += count
         return summary
+
+    # ==================== Bot 审计与幂等查表（v0.9.0） ====================
+
+    _BOT_REDACTED = "[REDACTED]"
+
+    @classmethod
+    def _sanitize_bot_text(cls, value: Any, limit: Optional[int] = None) -> Optional[str]:
+        """审计文本脱敏：抹掉疑似凭据，并按需截断。"""
+        if value is None:
+            return None
+        text = str(value)
+        if "cgbot_" in text:
+            return cls._BOT_REDACTED
+        if limit is not None and len(text) > limit:
+            text = text[:limit]
+        return text
+
+    def lookup_idempotency_key(self, principal: str, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        """按 (principal, key) 查询已受理的幂等请求，附带对应运行记录。"""
+        if not principal or not idempotency_key:
+            return None
+        with self.get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT principal, idempotency_key, request_hash, run_id, created_at, expires_at
+                FROM idempotency_keys
+                WHERE principal = ? AND idempotency_key = ?
+                """,
+                (str(principal), str(idempotency_key)),
+            ).fetchone()
+        if not row:
+            return None
+        record = {
+            'principal': row['principal'],
+            'idempotency_key': row['idempotency_key'],
+            'request_hash': row['request_hash'],
+            'run_id': row['run_id'],
+            'created_at': row['created_at'],
+            'expires_at': row['expires_at'],
+        }
+        record['run'] = self.get_run(record['run_id'])
+        return record
+
+    def add_bot_audit(self, action: str, principal_id: Optional[str] = None,
+                      principal_name: Optional[str] = None, task_id: Optional[str] = None,
+                      run_id: Optional[str] = None, idempotency_key: Optional[str] = None,
+                      status_code: int = 200, result_code: Optional[str] = None,
+                      detail: Optional[str] = None) -> bool:
+        """写入一条 Bot 审计日志；失败不抛异常，避免影响主流程。"""
+        if not action:
+            return False
+        try:
+            created_at = datetime.now().isoformat()
+            safe_detail = self._sanitize_bot_text(detail, limit=200)
+            safe_key = self._sanitize_bot_text(idempotency_key, limit=128)
+            with self.get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO bot_audit_logs (
+                        created_at, principal_id, principal_name, action, task_id,
+                        run_id, idempotency_key, status_code, result_code, detail
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        created_at,
+                        principal_id,
+                        principal_name,
+                        str(action),
+                        task_id,
+                        run_id,
+                        safe_key,
+                        int(status_code),
+                        result_code,
+                        safe_detail,
+                    ),
+                )
+                conn.commit()
+            return True
+        except Exception:
+            return False
+
+    def list_bot_audits(self, limit: int = 100, offset: int = 0,
+                        principal_id: Optional[str] = None,
+                        action: Optional[str] = None) -> List[Dict[str, Any]]:
+        """按时间倒序列出 Bot 审计日志。"""
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(200, limit))
+        try:
+            offset = int(offset)
+        except (TypeError, ValueError):
+            offset = 0
+        offset = max(0, offset)
+
+        clauses: List[str] = []
+        params: List[Any] = []
+        if principal_id:
+            clauses.append('principal_id = ?')
+            params.append(principal_id)
+        if action:
+            clauses.append('action = ?')
+            params.append(action)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ''
+        params.extend([limit, offset])
+
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, created_at, principal_id, principal_name, action, task_id,
+                       run_id, idempotency_key, status_code, result_code, detail
+                FROM bot_audit_logs{where}
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def close(self):
         """关闭所有线程创建的数据库连接。"""

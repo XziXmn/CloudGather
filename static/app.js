@@ -1828,7 +1828,7 @@ async function clearHistory() {
         }
         
         // 其他模态框保持原有逻辑
-        ['runningModal', 'queueModal', 'historyModal'].forEach(id => {
+        ['runningModal', 'queueModal', 'historyModal', 'botAuditModal'].forEach(id => {
             const modal = document.getElementById(id);
             if (modal) modal.addEventListener('click', (e) => { if (e.target.id === id) modal.classList.remove('show'); });
         });
@@ -1903,8 +1903,10 @@ async function loadBotSettings() {
         }
 
         const enabledEl = document.getElementById('bot-enabled');
+        const writeEl = document.getElementById('bot-write-enabled');
         const rateEl = document.getElementById('bot-rate-limit');
         if (enabledEl) enabledEl.checked = !!data.enabled;
+        if (writeEl) writeEl.checked = !!data.write_enabled;
         if (rateEl) rateEl.value = data.rate_limit_per_minute || 60;
 
         const principals = data.principals || [];
@@ -1945,6 +1947,7 @@ async function loadBotSettings() {
 
 async function saveBotSettings() {
     const enabledEl = document.getElementById('bot-enabled');
+    const writeEl = document.getElementById('bot-write-enabled');
     const rateEl = document.getElementById('bot-rate-limit');
     try {
         const response = await fetch('/api/settings/bot', {
@@ -1952,6 +1955,7 @@ async function saveBotSettings() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 enabled: enabledEl ? enabledEl.checked : false,
+                write_enabled: writeEl ? writeEl.checked : false,
                 rate_limit_per_minute: parseInt(rateEl ? rateEl.value : '60', 10) || 60
             })
         });
@@ -1959,7 +1963,9 @@ async function saveBotSettings() {
         if (!response.ok || data.success === false) {
             throw new Error(data.error || '保存失败');
         }
-        showNotification(`Bot 接口已${data.enabled ? '启用' : '关闭'}`, 'success');
+        const stateText = data.enabled ? '启用' : '关闭';
+        const writeText = data.write_enabled ? '，写权限已开启' : '，写权限关闭';
+        showNotification(`Bot 接口已${stateText}${writeText}`, 'success');
         loadBotSettings();
     } catch (error) {
         showNotification(error.message || '保存 Bot 设置失败', 'error');
@@ -1969,18 +1975,20 @@ async function saveBotSettings() {
 async function createBotPrincipal() {
     const nameEl = document.getElementById('bot-new-name');
     const tasksEl = document.getElementById('bot-new-tasks');
+    const writeEl = document.getElementById('bot-new-allow-write');
     const name = (nameEl ? nameEl.value : '').trim();
     if (!name) {
         showNotification('请填写凭据名称', 'warning');
         return;
     }
     const taskIds = (tasksEl ? tasksEl.value : '').trim() || '*';
+    const allowWrite = !!(writeEl && writeEl.checked);
 
     try {
         const response = await fetch('/api/settings/bot/principals', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, allowed_task_ids: taskIds })
+            body: JSON.stringify({ name, allowed_task_ids: taskIds, allow_write: allowWrite })
         });
         const data = await response.json();
         if (!response.ok || data.success === false) {
@@ -1988,7 +1996,8 @@ async function createBotPrincipal() {
         }
         showBotTokenBanner(data.token, data.principal && data.principal.name);
         if (nameEl) nameEl.value = '';
-        showNotification('凭据已创建', 'success');
+        if (writeEl) writeEl.checked = false;
+        showNotification(allowWrite ? '凭据已创建（含运行权限）' : '凭据已创建', 'success');
         loadBotSettings();
     } catch (error) {
         showNotification(error.message || '创建凭据失败', 'error');
@@ -2072,6 +2081,57 @@ async function copyBotToken() {
         showNotification('已复制凭据', 'success');
     } catch (error) {
         showNotification('复制失败，请手动选择复制', 'error');
+    }
+}
+
+/* ================= Bot 审计日志 ================= */
+function openBotAuditModal() {
+    const modal = document.getElementById('botAuditModal');
+    if (modal) modal.classList.add('show');
+    loadBotAuditLogs();
+}
+
+function botAuditBadge(statusCode) {
+    const code = parseInt(statusCode, 10) || 0;
+    if (code >= 200 && code < 300) return 'status-running';
+    if (code >= 400 && code < 500) return 'status-queued';
+    return 'status-error';
+}
+
+async function loadBotAuditLogs() {
+    const body = document.getElementById('bot-audit-body');
+    const emptyEl = document.getElementById('bot-audit-empty');
+    const countEl = document.getElementById('bot-audit-count');
+    if (!body) return;
+
+    try {
+        const response = await fetch('/api/settings/bot/audit?limit=100');
+        const data = await response.json();
+        if (!response.ok || data.success === false) {
+            throw new Error(data.error || '加载审计日志失败');
+        }
+        const items = data.items || [];
+        if (countEl) countEl.textContent = `最近 ${items.length} 条`;
+        if (emptyEl) emptyEl.classList.toggle('hidden', items.length > 0);
+
+        body.innerHTML = items.map(item => {
+            const badge = botAuditBadge(item.status_code);
+            const result = `${escapeHtml(item.status_code)}${item.result_code ? ' / ' + escapeHtml(item.result_code) : ''}`;
+            return `
+                <tr>
+                    <td class="px-4 py-3 text-xs text-gray-500">${formatRunTime(item.created_at)}</td>
+                    <td class="px-4 py-3 text-sm">${escapeHtml(item.principal_name || item.principal_id || '-')}</td>
+                    <td class="px-4 py-3 text-xs font-mono">${escapeHtml(item.action || '-')}</td>
+                    <td class="px-4 py-3 text-xs font-mono">${escapeHtml(item.task_id || '-')}</td>
+                    <td class="px-4 py-3 text-xs font-mono">${escapeHtml(item.run_id || '-')}</td>
+                    <td class="px-4 py-3"><span class="status-badge ${badge}">${result}</span></td>
+                    <td class="px-4 py-3 text-xs text-gray-500 break-all">${escapeHtml(item.detail || '-')}</td>
+                </tr>
+            `;
+        }).join('');
+    } catch (error) {
+        console.error('加载 Bot 审计日志失败:', error);
+        showNotification(error.message || '加载审计日志失败', 'error');
     }
 }
 

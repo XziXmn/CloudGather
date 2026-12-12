@@ -514,6 +514,7 @@ def api_update_bot_settings():
         config = manager.update_settings(
             enabled=data.get('enabled'),
             rate_limit_per_minute=data.get('rate_limit_per_minute'),
+            write_enabled=data.get('write_enabled'),
         )
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
@@ -525,10 +526,14 @@ def api_create_bot_principal():
     """创建 Bot 凭据，明文 token 仅在此响应中出现一次。"""
     manager = _get_bot_manager()
     data = request.get_json(silent=True) or {}
+    scopes = data.get('scopes')
+    if not scopes and data.get('allow_write'):
+        from core.bot_auth import READ_SCOPES, WRITE_SCOPES
+        scopes = list(READ_SCOPES) + list(WRITE_SCOPES)
     try:
         principal, token = manager.create_principal(
             name=data.get('name'),
-            scopes=data.get('scopes'),
+            scopes=scopes,
             allowed_task_ids=data.get('allowed_task_ids'),
         )
     except ValueError as exc:
@@ -567,6 +572,28 @@ def api_delete_bot_principal(principal_id: str):
     if not manager.delete_principal(principal_id):
         return jsonify({'success': False, 'error': '凭据不存在'}), 404
     return jsonify({'success': True})
+
+
+@settings_bp.route('/settings/bot/audit', methods=['GET'])
+def api_list_bot_audits():
+    """列出 Bot 审计日志（最近优先，最多 200 条）。"""
+    scheduler = get_scheduler(settings_bp)
+    db = getattr(scheduler, 'db', None)
+    if db is None or not hasattr(db, 'list_bot_audits'):
+        return jsonify({'success': False, 'error': '审计日志不可用'}), 503
+
+    try:
+        limit = int(request.args.get('limit', 100))
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(200, limit))
+
+    action = (request.args.get('action') or '').strip() or None
+    principal_id = (request.args.get('principal_id') or '').strip() or None
+    items = db.list_bot_audits(
+        limit=limit, principal_id=principal_id, action=action,
+    )
+    return jsonify({'success': True, 'items': items})
 
 
 @settings_bp.route('/settings/system', methods=['GET'])
