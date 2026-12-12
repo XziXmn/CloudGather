@@ -1,26 +1,28 @@
 """
 CloudGather（云集）- 媒体文件同步工具
 使用 Flask + HTML 前端
+
+设计约束：
+* 导入本模块不得启动调度器、不得创建/修改 config 目录下的文件；
+* 只有在显式调用 create_app(start_scheduler=True) 时才获取单实例锁并启动后台线程。
 """
 
 import atexit
+import glob
+import logging
 import os
 import sys
-import psutil
-import threading
-import logging
-from logging.handlers import RotatingFileHandler
-import requests
-import glob
 import time
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Optional
 
-from flask import Flask, jsonify, render_template, request
+import requests
+from flask import Flask, render_template
 
+from core.log_manager import LogManager
 from core.scheduler import TaskScheduler
-from core.models import SyncTask
 from version import __version__
 
 # 版本信息
@@ -29,57 +31,100 @@ VERSION = __version__
 # 环境适配：判断是否在 Docker 环境中
 IS_DOCKER = os.getenv('IS_DOCKER', 'false').lower() == 'true'
 
-# 配置日志格式
-# 确保日志目录存在
-log_dir = Path('logs')
-log_dir.mkdir(exist_ok=True)
-
 # 从环境变量读取日志级别配置
-LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()  # 文件日志级别
-CONSOLE_LEVEL = os.getenv('CONSOLE_LEVEL', 'WARNING').upper()  # 控制台日志级别（默认只显示警告和错误）
-LOG_SAVE_DAYS = int(os.getenv('LOG_SAVE_DAYS', '7'))  # 日志保留天数
+LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
+CONSOLE_LEVEL = os.getenv('CONSOLE_LEVEL', 'WARNING').upper()
+LOG_SAVE_DAYS = int(os.getenv('LOG_SAVE_DAYS', '7'))
 
-# 配置 root logger
-root_logger = logging.getLogger()
-root_logger.setLevel(logging.DEBUG)  # 设置为 DEBUG 以捕捉所有级别
+MAX_LOGS = 500
 
-# 文件 handler - 保存所有日志
-file_handler = RotatingFileHandler(
-    log_dir / 'cloudgather.log',
-    maxBytes=10*1024*1024,  # 10MB
-    backupCount=5,
-    encoding='utf-8'
-)
-file_handler.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
-file_formatter = logging.Formatter(
-    '[%(asctime)s] %(levelname)s: %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-file_handler.setFormatter(file_formatter)
-root_logger.addHandler(file_handler)
-
-# 控制台 handler - 默认只显示警告和错误，不显示任务执行信息
-console_handler = logging.StreamHandler(sys.stdout)  # 显式指定 stdout
-console_handler.setLevel(getattr(logging, CONSOLE_LEVEL, logging.WARNING))
-console_formatter = logging.Formatter(
-    '[%(asctime)s] %(levelname)s: %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-console_handler.setFormatter(console_formatter)
-root_logger.addHandler(console_handler)
-
-# Docker 环境下强制刷新输出
-if IS_DOCKER:
-    sys.stdout.reconfigure(line_buffering=True)
-    sys.stderr.reconfigure(line_buffering=True)
+# 日志初始化状态：重复调用 create_app 时不重复添加 handler
+_LOGGING_STATE = {"configured": False, "file_handler": None, "console_handler": None, "log_dir": None}
 
 
-def cleanup_old_logs():
+def _build_file_handler(log_dir: Path) -> RotatingFileHandler:
+    handler = RotatingFileHandler(
+        log_dir / 'cloudgather.log',
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding='utf-8',
+    )
+    handler.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
+    handler.setFormatter(logging.Formatter(
+        '[%(asctime)s] %(levelname)s: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    ))
+    return handler
+
+
+def _setup_logging(log_dir: Path) -> RotatingFileHandler:
+    """配置 root logger（幂等）。返回文件 handler 供日志管理器复用。"""
+    global _LOGGING_STATE
+    log_dir = Path(log_dir).resolve()
+
+    if (
+        _LOGGING_STATE["configured"]
+        and _LOGGING_STATE["log_dir"] == log_dir
+        and _LOGGING_STATE["file_handler"] is not None
+    ):
+        return _LOGGING_STATE["file_handler"]
+
+    # 日志目录变化时替换旧 handler，避免占用已失效的日志文件
+    if _LOGGING_STATE["configured"]:
+        root_logger = logging.getLogger()
+        for key in ("file_handler", "console_handler"):
+            handler = _LOGGING_STATE.get(key)
+            if handler is not None:
+                try:
+                    root_logger.removeHandler(handler)
+                    handler.close()
+                except Exception:
+                    pass
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG)
+
+    file_handler = _build_file_handler(log_dir)
+    root_logger.addHandler(file_handler)
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(getattr(logging, CONSOLE_LEVEL, logging.WARNING))
+    console_handler.setFormatter(logging.Formatter(
+        '[%(asctime)s] %(levelname)s: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    ))
+    root_logger.addHandler(console_handler)
+
+    # Docker 环境下强制刷新输出
+    if IS_DOCKER:
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+            sys.stderr.reconfigure(line_buffering=True)
+        except Exception:
+            pass
+
+    _LOGGING_STATE = {
+        "configured": True,
+        "file_handler": file_handler,
+        "console_handler": console_handler,
+        "log_dir": log_dir,
+    }
+
+    cleanup_old_logs(log_dir, file_handler)
+    return file_handler
+
+
+def cleanup_old_logs(log_dir: Path = None, file_handler: logging.Handler = None):
     """清理过期日志文件"""
+    log_dir = Path(log_dir or (_LOGGING_STATE.get("log_dir") or Path('logs')))
+    file_handler = file_handler or _LOGGING_STATE.get("file_handler")
+    if file_handler is None:
+        return
     try:
-        cutoff_time = time.time() - (LOG_SAVE_DAYS * 86400)  # 转换为秒
+        cutoff_time = time.time() - (LOG_SAVE_DAYS * 86400)
         log_files = glob.glob(str(log_dir / 'cloudgather.log.*'))
-        
         removed_count = 0
         for log_file in log_files:
             try:
@@ -87,142 +132,194 @@ def cleanup_old_logs():
                 if file_path.stat().st_mtime < cutoff_time:
                     file_path.unlink()
                     removed_count += 1
-            except Exception as e:
-                # 只写入文件，不输出控制台
+            except Exception as exc:
                 file_handler.handle(logging.LogRecord(
-                    name='cloudgather',
-                    level=logging.WARNING,
-                    pathname='',
-                    lineno=0,
-                    msg=f"删除过期日志失败: {log_file} - {e}",
-                    args=(),
-                    exc_info=None
+                    name='cloudgather', level=logging.WARNING, pathname='', lineno=0,
+                    msg=f"删除过期日志失败: {log_file} - {exc}", args=(), exc_info=None,
                 ))
-        
-        # 清理成功信息只写入文件
         if removed_count > 0:
             file_handler.handle(logging.LogRecord(
-                name='cloudgather',
-                level=logging.INFO,
-                pathname='',
-                lineno=0,
-                msg=f"✅ 已清理 {removed_count} 个过期日志文件",
-                args=(),
-                exc_info=None
+                name='cloudgather', level=logging.INFO, pathname='', lineno=0,
+                msg=f"✅ 已清理 {removed_count} 个过期日志文件", args=(), exc_info=None,
             ))
-    except Exception as e:
-        # 错误信息只写入文件
+    except Exception as exc:
         file_handler.handle(logging.LogRecord(
-            name='cloudgather',
-            level=logging.ERROR,
-            pathname='',
-            lineno=0,
-            msg=f"清理日志失败: {e}",
-            args=(),
-            exc_info=None
+            name='cloudgather', level=logging.ERROR, pathname='', lineno=0,
+            msg=f"清理日志失败: {exc}", args=(), exc_info=None,
         ))
 
 
-# 启动时清理一次过期日志
-cleanup_old_logs()
+# ==================== 单实例文件锁 ====================
 
-# 环境适配：配置路径
-CONFIG_PATH = '/app/config/tasks.json' if IS_DOCKER else 'config/tasks.json'
-
-# 全局调度器实例
-scheduler = TaskScheduler(config_path=CONFIG_PATH)
-
-# 日志存储
-log_lock = threading.Lock()
-MAX_LOGS = 500
-_task_logs: Dict[str, List[str]] = {"general": []}  # task_id -> logs
-_current_task_id: Optional[str] = None  # 当前正在执行的任务ID
-
-
-def log_handler(message: str):
-    """统一日志处理器，存入内存供前端拉取，只写文件不输出控制台"""
-    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    entry = f"[{timestamp}] {message}"
-    
-    # 只写入文件日志，不输出到控制台
-    file_handler.handle(logging.LogRecord(
-        name='cloudgather',
-        level=logging.INFO,
-        pathname='',
-        lineno=0,
-        msg=message,
-        args=(),
-        exc_info=None
-    ))
-    
-    with log_lock:
-        # 添加到全局日志
-        logs = _task_logs.setdefault('general', [])
-        logs.append(entry)
-        if len(logs) > MAX_LOGS:
-            _task_logs['general'] = logs[-MAX_LOGS:]
-        
-        # 如果有当前任务，也添加到任务专属日志
-        if _current_task_id:
-            task_logs = _task_logs.setdefault(_current_task_id, [])
-            task_logs.append(entry)
-            if len(task_logs) > MAX_LOGS:
-                _task_logs[_current_task_id] = task_logs[-MAX_LOGS:]
+def acquire_scheduler_lock(lock_path: Path):
+    """获取调度器单实例文件锁，失败抛 RuntimeError。返回文件句柄。"""
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()).encode("ascii", errors="ignore"))
+        handle.flush()
+        return handle
+    except OSError:
+        handle.close()
+        raise RuntimeError(f"另一个 CloudGather 实例正在运行（锁文件: {lock_path}）")
 
 
-def set_current_task(task_id: Optional[str]):
-    """设置当前正在执行的任务ID"""
-    global _current_task_id
-    _current_task_id = task_id
+def release_scheduler_lock(handle):
+    """释放单实例文件锁。"""
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    finally:
+        try:
+            handle.close()
+        except Exception:
+            pass
 
 
-# 绑定调度器日志
-scheduler.set_log_callback(log_handler)
-scheduler.set_task_context_callback(set_current_task)
+# ==================== 应用工厂 ====================
 
-# 启动调度器（幂等）
-def ensure_scheduler_running():
-    if not scheduler.is_running:
+def _resolve_config_paths(config_path=None, strm_config_path=None, config_dir=None):
+    if config_dir:
+        base = Path(config_dir)
+        config_path = config_path or str(base / "tasks.json")
+        strm_config_path = strm_config_path or str(base / "strm_tasks.json")
+    if not config_path:
+        config_path = '/app/config/tasks.json' if IS_DOCKER else 'config/tasks.json'
+    if not strm_config_path:
+        strm_config_path = '/app/config/strm_tasks.json' if IS_DOCKER else 'config/strm_tasks.json'
+    return config_path, strm_config_path
+
+
+def create_app(config_path: Optional[str] = None,
+               strm_config_path: Optional[str] = None,
+               start_scheduler: bool = False,
+               config_dir: Optional[str] = None,
+               log_dir: Optional[str] = None,
+               enable_scheduler_lock: bool = True) -> Flask:
+    """构建 Flask 应用。
+
+    Args:
+        config_path: 同步任务配置路径
+        strm_config_path: STRM 任务配置路径
+        start_scheduler: 是否启动后台调度器（默认 False，便于测试隔离）
+        config_dir: 配置目录（提供时覆盖上面两个路径的目录部分）
+        log_dir: 日志目录
+        enable_scheduler_lock: start_scheduler 时是否获取单实例锁
+    """
+    config_path, strm_config_path = _resolve_config_paths(
+        config_path, strm_config_path, config_dir
+    )
+
+    file_handler = _setup_logging(Path(log_dir) if log_dir else Path('logs'))
+
+    log_manager = LogManager(MAX_LOGS)
+    log_manager.attach_file_handler(file_handler)
+
+    scheduler = TaskScheduler(
+        config_path=config_path,
+        strm_config_path=strm_config_path,
+    )
+    scheduler.set_log_callback(log_manager.log)
+    scheduler.set_task_context_callback(log_manager.set_context)
+
+    app = Flask(__name__, static_folder='static', template_folder='html')
+
+    store = {
+        "scheduler": scheduler,
+        "log_manager": log_manager,
+        "log_handler": log_manager.log,
+        "config_path": config_path,
+        "strm_config_path": strm_config_path,
+        "is_docker": IS_DOCKER,
+        "version": VERSION,
+        "file_handler": file_handler,
+        "lock_handle": None,
+    }
+    app.extensions['cloudgather'] = store
+
+    # 注册 API 蓝图
+    from api.status import status_bp, init_status_bp
+    from api.tasks import tasks_bp, init_tasks_bp
+    from api.settings import settings_bp, init_settings_bp
+    from api.strm import strm_bp, init_strm_bp
+
+    init_status_bp(scheduler, config_path, IS_DOCKER, VERSION)
+    init_tasks_bp(
+        scheduler, log_manager.log, IS_DOCKER, {}, None, log_manager=log_manager
+    )
+    init_settings_bp(IS_DOCKER, config_dir=str(Path(config_path).parent))
+    init_strm_bp(scheduler, log_manager.log)
+
+    app.register_blueprint(status_bp, url_prefix='/api')
+    app.register_blueprint(tasks_bp, url_prefix='/api')
+    app.register_blueprint(settings_bp, url_prefix='/api')
+    app.register_blueprint(strm_bp, url_prefix='/api')
+
+    @app.route('/')
+    def index():
+        return render_template('index.html')
+
+    def cleanup():
+        """释放调度器、数据库、单实例锁与当前日志 handler。"""
+        global _LOGGING_STATE
+        try:
+            if scheduler.is_running:
+                scheduler.stop()
+        except Exception:
+            pass
+        try:
+            scheduler.db.close()
+        except Exception:
+            pass
+        release_scheduler_lock(store.get("lock_handle"))
+        store["lock_handle"] = None
+
+        # 仅当当前全局 handler 属于本 app 时才关闭，避免影响其他实例
+        if _LOGGING_STATE.get("file_handler") is store.get("file_handler"):
+            root_logger = logging.getLogger()
+            for key in ("file_handler", "console_handler"):
+                handler = _LOGGING_STATE.get(key)
+                if handler is not None:
+                    try:
+                        root_logger.removeHandler(handler)
+                        handler.close()
+                    except Exception:
+                        pass
+            _LOGGING_STATE = {
+                "configured": False,
+                "file_handler": None,
+                "console_handler": None,
+                "log_dir": None,
+            }
+
+    store["cleanup"] = cleanup
+
+    if start_scheduler:
+        if enable_scheduler_lock:
+            lock_path = Path(config_path).parent / ".scheduler.lock"
+            store["lock_handle"] = acquire_scheduler_lock(lock_path)
         scheduler.start()
 
-
-ensure_scheduler_running()
-
-# Flask 应用
-app = Flask(__name__, static_folder='static', template_folder='html')
-
-# 设置 Werkzeug 日志：将 HTTP 访问日志压低到 WARNING 级别
-werkzeug_logger = logging.getLogger('werkzeug')
-werkzeug_logger.setLevel(logging.WARNING)  # 只显示警告和错误
-werkzeug_logger.propagate = True  # 传递到 root logger，确保警告/错误会被记录到文件
-
-# 注册 API 蓝图
-from api.status import status_bp, init_status_bp
-from api.tasks import tasks_bp, init_tasks_bp
-from api.settings import settings_bp, init_settings_bp
-from api.strm import strm_bp, init_strm_bp
-
-init_status_bp(scheduler, CONFIG_PATH, IS_DOCKER, VERSION)
-init_tasks_bp(scheduler, log_handler, IS_DOCKER, _task_logs, log_lock)
-init_settings_bp(IS_DOCKER)
-init_strm_bp(scheduler, log_handler)
-
-app.register_blueprint(status_bp, url_prefix='/api')
-app.register_blueprint(tasks_bp, url_prefix='/api')
-app.register_blueprint(settings_bp, url_prefix='/api')
-app.register_blueprint(strm_bp, url_prefix='/api')
-
-
-@app.route('/')
-def index():
-    return render_template('index.html')
-
-
-@atexit.register
-def _cleanup():
-    """退出时清理资源"""
-    if scheduler.is_running:
-        scheduler.stop()
+    return app
 
 
 def fetch_hitokoto():
@@ -233,27 +330,30 @@ def fetch_hitokoto():
         text = data.get('hitokoto', '今天也要加油哦！')
         from_who = data.get('from', '')
         return f"{text} —— {from_who}" if from_who else text
-    except Exception as e:
+    except Exception:
         return '保持热爱，奔赴山海'
 
 
 if __name__ == '__main__':
     # 获取一言
     hitokoto = fetch_hitokoto()
-    
-    # 只在非 debug 模式或主进程中显示启动信息
-    # debug 模式下，os.environ.get('WERKZEUG_RUN_MAIN') 只在子进程中为 'true'
-    if IS_DOCKER or os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
-        # 启动信息
+
+    debug_mode = not IS_DOCKER
+    is_reloader_child = os.environ.get('WERKZEUG_RUN_MAIN') == 'true'
+    should_start_scheduler = (not debug_mode) or is_reloader_child
+
+    app = create_app(start_scheduler=should_start_scheduler)
+    atexit.register(app.extensions['cloudgather']['cleanup'])
+
+    if IS_DOCKER or is_reloader_child:
         print(f'\n✅ CloudGather v{VERSION} 启动成功')
         print(f'⏰ 时区: {os.getenv("TZ", "UTC")}')
         print(f'🌐 访问地址: http://127.0.0.1:3602')
         print(f'💬 一言: {hitokoto}')
         print('▶️  服务运行中... (按 CTRL+C 停止)\n')
-    
-    # 启动 Flask
+
     app.run(
         host='0.0.0.0' if IS_DOCKER else '127.0.0.1',
         port=3602,
-        debug=not IS_DOCKER
+        debug=debug_mode,
     )

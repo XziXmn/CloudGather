@@ -185,6 +185,6 @@ class WebDavClient:
     def _raise_for_status(response, expected: set[int]):
         if response.status_code not in expected:
             raise requests.HTTPError(
-                f"WebDAV {response.request.method} {response.url} HTTP {response.status_code}: {response.text[:200]}",
+                f"WebDAV {response.request.method} HTTP {response.status_code}",
                 response=response,
             )

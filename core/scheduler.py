@@ -18,8 +18,9 @@ from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
 
 from core.models import SyncTask, TaskStatus, ScheduleType, StrmTask
-from core.worker import FileSyncer, WebDavSyncer
+from core.worker import FileSyncer, WebDavSyncer, validate_source_target_relation
 from core.database import Database
+from core.config_store import atomic_write_json, safe_load_json
 
 # 配置文件 Schema 版本号，用于兼容旧版配置并做迁移
 CONFIG_SCHEMA_VERSION = 1
@@ -51,6 +52,11 @@ class TaskScheduler:
         self.task_context_callback: Optional[Callable[[Optional[str]], None]] = None  # 任务上下文回调
         self.task_progress: Dict[str, dict] = {}  # 任务进度缓存: task_id -> progress_info
         self.task_stats: Dict[str, dict] = {}  # 任务最终统计信息: task_id -> stats
+        # 保护任务状态与入队判断，避免定时触发/手动触发并发重复入队
+        self._state_lock = threading.RLock()
+        # 配置文件损坏时禁止写回，避免把损坏文件覆盖成空任务列表
+        self._config_corrupted = False
+        self._strm_config_corrupted = False
         
         # 初始化数据库（SQLite）
         db_path = self.config_path.parent / "cloudgather.db"
@@ -199,113 +205,35 @@ class TaskScheduler:
             self._log(f"⚠ 更新文件缓存失败: {source_file} - {e}")
 
         # 调度删除
-        if result in ("Success", "Skipped (Unchanged)"):
+        if result == "Success":
             self._schedule_file_deletion(task, source_file)
 
     def _process_delete_queue_for_task(self, task: SyncTask):
-        """扫描删除队列中属于指定任务且到期的记录，并执行删除"""
-        now = datetime.now()
-        task_id = task.id
-        task_source_root = Path(task.source_path)
+        """删除队列已冻结：只统计与告警，绝不删除任何文件。
 
-        # 从数据库获取到期记录
+        v0.6.3 起，源文件删除必须经过完整性复核（源/目标哈希、元数据一致性），
+        在 v0.8.1 的删除复核器落地之前一律不执行删除，也不清除队列记录。
+        """
+        task_id = task.id
         try:
-            expired_records = self.db.get_expired_records(task_id, now.isoformat())
+            records = self.db.get_all_delete_records(task_id)
         except Exception as e:
-            self._log(f"⚠ 获取删除队列失败: {e}")
+            self._log(f"⚠ 读取删除队列失败: {e}")
             return
 
-        # 删除统计
-        delete_stats = {
-            "files_deleted": 0,
-            "dirs_deleted": 0,
-            "files_not_exist": 0,
-            "files_failed": 0
-        }
-        # 本轮成功删除的源文件路径列表（用于后续目录清理）
-        deleted_files: List[Path] = []
-        deleted_record_ids: List[int] = []  # 已处理的记录ID
-        
-        for record in expired_records:
-            record_id = record.get("id")
-            source_path = record.get("source_path")
-            delete_parent = bool(record.get("delete_parent", False))
+        if not records:
+            return
 
-            if not source_path:
-                continue
-
-            path = Path(source_path)
-            try:
-                # 安全性增强：验证同步记录
-                if not self.db.is_file_synced(task_id, source_path):
-                    self._log(f"🛡 安全拦截：文件未确认同步，拒绝删除: {path}")
-                    # 不移除记录，标记为失败以便后续重试或人工检查
-                    delete_stats["files_failed"] += 1
-                    continue
-
-                if path.exists():
-                    try:
-                        path.unlink()
-                        delete_stats["files_deleted"] += 1
-                        deleted_files.append(path)
-                        deleted_record_ids.append(record_id)
-                        
-                        # 更新缓存树中的删除时间
-                        self.db.update_sync_status(
-                            task_id=task_id,
-                            path=source_path,
-                            status="DELETED",
-                            deleted_at=datetime.now().isoformat()
-                        )
-                        
-                        # 添加历史记录（带去重）
-                        self.db.add_history_record(
-                            task_id=task_id,
-                            path=source_path,
-                            status="DELETED"
-                        )
-                        
-                        self._log(f"🗑 已删除源文件: {path}")
-                    except IsADirectoryError:
-                        # 极端情况：记录的是目录
-                        if path.is_dir():
-                            shutil.rmtree(path, ignore_errors=False)
-                            delete_stats["dirs_deleted"] += 1
-                            deleted_files.append(path)
-                            deleted_record_ids.append(record_id)
-                            self._log(f"🗑 已删除目录: {path}")
-                else:
-                    delete_stats["files_not_exist"] += 1
-                    deleted_record_ids.append(record_id)  # 文件不存在也从队列中移除
-                    self._log(f"ℹ 源文件已不存在，跳过: {path}")
-            except Exception as e:
-                delete_stats["files_failed"] += 1
-                self._log(f"⚠ 删除源文件失败: {path} - {e}")
-                # 删除失败不移除记录，下次重试
-                continue
-
-        # 从数据库中移除已处理的记录
         try:
-            self.db.remove_delete_records_by_id(deleted_record_ids)
-        except Exception as e:
-            self._log(f"⚠ 清理删除记录失败: {e}")
-        
-        # 基于本轮成功删除的文件，按任务配置清理上级目录
-        try:
-            self._cleanup_parent_dirs_for_deleted(task, deleted_files, delete_stats, now)
-        except Exception as e:
-            self._log(f"⚠ 处理上级目录删除时发生异常: {e}")
-        
-        # 输出删除统计汇总
-        total_deleted = delete_stats["files_deleted"] + delete_stats["dirs_deleted"]
-        if total_deleted > 0 or delete_stats["files_not_exist"] > 0 or delete_stats["files_failed"] > 0:
-            self._log(
-                f"✅ 删除队列处理完成: "
-                f"删除文件 {delete_stats['files_deleted']} 个, "
-                f"删除目录 {delete_stats['dirs_deleted']} 个, "
-                f"已不存在 {delete_stats['files_not_exist']} 个, "
-                f"删除失败 {delete_stats['files_failed']} 个"
-            )
+            expired = self.db.get_expired_records(task_id, datetime.now().isoformat())
+        except Exception:
+            expired = []
+
+        self._log(
+            f"🛡 删除队列已冻结: 任务「{task.name}」共有 {len(records)} 条待清理记录，"
+            f"其中 {len(expired)} 条已到期。为避免误删，本版本不会执行任何删除，"
+            f"也不会清除记录。"
+        )
 
     def _cleanup_parent_dirs_for_deleted(self, task: SyncTask, deleted_files: List[Path], delete_stats: dict, now: datetime):
         """根据任务配置，为本轮已删除的文件向上尝试删除上级目录"""
@@ -339,8 +267,8 @@ class TaskScheduler:
         if max_levels <= 0:
             return
 
-        # 是否强制删除非空目录（仍然会保护未到期文件）
-        force_delete_nonempty = bool(getattr(task, "delete_parent_force", False))
+        # v0.6.3 起禁用「强制删除非空目录」：只允许删除空目录
+        force_delete_nonempty = False
 
         processed_dirs: Set[Path] = set()
 
@@ -394,7 +322,7 @@ class TaskScheduler:
 
                 # 安全删除该目录
                 try:
-                    shutil.rmtree(cand, ignore_errors=False)
+                    os.rmdir(str(cand))
                     delete_stats["dirs_deleted"] += 1
                     self._log(f"🗑 已删除上级目录: {cand}")
                 except Exception as e:
@@ -422,23 +350,29 @@ class TaskScheduler:
             return True
 
     def _update_progress(self, task_id: str, stats: dict):
-        """
-            task_id: 任务ID
-            stats: 同步统计信息
-        """
-        done = stats["success"] + stats["skipped_ignored"] + stats["skipped_active"] + stats["skipped_unchanged"] + stats.get("skipped_filtered", 0) + stats["failed"]
-        total = stats["total"]
+        """更新任务进度，兼容同步任务与 STRM 任务的统计结构。"""
+        success = int(stats.get("success", 0) or 0)
+        failed = int(stats.get("failed", 0) or 0)
+        skipped = int(stats.get("skipped", 0) or 0)
+        if not skipped:
+            skipped = sum(
+                int(stats.get(key, 0) or 0)
+                for key in ("skipped_ignored", "skipped_active", "skipped_unchanged", "skipped_filtered")
+            )
+
+        done = success + skipped + failed
+        total = int(stats.get("total", 0) or 0)
         percent = (done / total * 100) if total > 0 else 0
-        
+
         self.task_progress[task_id] = {
             "done": done,
             "total": total,
-            "success": stats["success"],
-            "skipped": stats["skipped_ignored"] + stats["skipped_active"] + stats["skipped_unchanged"] + stats.get("skipped_filtered", 0),
-            "failed": stats["failed"],
-            "percent": round(percent, 1)
+            "success": success,
+            "skipped": skipped,
+            "failed": failed,
+            "percent": round(percent, 1),
         }
-    
+
     def _auto_migrate_cache_if_needed(self):
         """自动检测并执行缓存迁移（Result-driven Reconstruction）
         在系统启动时检测缓存表是否为空，如果为空则自动执行迁移
@@ -502,10 +436,7 @@ class TaskScheduler:
                     "last_saved": datetime.now().isoformat(),
                     "delete_queue": []
                 }
-                self.config_path.write_text(
-                    json.dumps(data, indent=2, ensure_ascii=False),
-                    encoding='utf-8'
-                )
+                atomic_write_json(self.config_path, data)
         except Exception as e:
             # 使用 print 保证启动阶段也能看到
             print(f"⚠️ 无法创建配置文件 {self.config_path}: {e}")
@@ -522,10 +453,7 @@ class TaskScheduler:
                     "tasks": [],
                     "last_saved": datetime.now().isoformat()
                 }
-                self.strm_config_path.write_text(
-                    json.dumps(data, indent=2, ensure_ascii=False),
-                    encoding='utf-8'
-                )
+                atomic_write_json(self.strm_config_path, data)
         except Exception as e:
             print(f"⚠️ 无法创建 STRM 配置文件 {self.strm_config_path}: {e}")
             if self.log_callback:
@@ -573,7 +501,12 @@ class TaskScheduler:
             if not os.access(target, os.W_OK):
                 self._log(f"✗ 没有写入目标目录的权限: {target}")
                 return False
-            
+
+            ok, reason = validate_source_target_relation(source, target)
+            if not ok:
+                self._log(f"✗ {reason}")
+                return False
+
             return True
         except PermissionError as e:
             self._log(f"✗ 目录权限不足: {e}")
@@ -635,9 +568,10 @@ class TaskScheduler:
             
             task = self.tasks[task_id]
             
-            # 从调度器中移除
-            if self.scheduler.get_job(task_id):
-                self.scheduler.remove_job(task_id)
+            # 从调度器中移除（真实 job_id 带系统前缀）
+            job_id = self._job_id(task_id, 'sync')
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
             
             # 从任务字典中移除
             del self.tasks[task_id]
@@ -671,16 +605,32 @@ class TaskScheduler:
             task = self.tasks[task_id]
             old_interval = task.interval
             old_enabled = task.enabled
-            
+            old_schedule_type = task.schedule_type
+            old_cron = task.cron_expression
+
             # 更新字段
             for key, value in kwargs.items():
+                if key == 'schedule_type' and isinstance(value, str):
+                    try:
+                        value = ScheduleType[value.upper()]
+                    except KeyError:
+                        self._log(f"✗ 无效的调度类型: {value}")
+                        return False
                 if hasattr(task, key):
                     setattr(task, key, value)
-            
-            # 如果间隔或启用状态改变，重新调度
-            if (task.interval != old_interval or task.enabled != old_enabled) and self.is_running:
-                if self.scheduler.get_job(task_id):
-                    self.scheduler.remove_job(task_id)
+
+            schedule_changed = (
+                task.interval != old_interval
+                or task.enabled != old_enabled
+                or task.schedule_type != old_schedule_type
+                or task.cron_expression != old_cron
+            )
+
+            # 调度配置变化时重建 APScheduler job
+            if schedule_changed and self.is_running:
+                job_id = self._job_id(task_id, 'sync')
+                if self.scheduler.get_job(job_id):
+                    self.scheduler.remove_job(job_id)
                 
                 if task.enabled:
                     self._schedule_task(task)
@@ -716,6 +666,19 @@ class TaskScheduler:
         """
         return list(self.tasks.values())
     
+    def _job_id(self, task_id: str, system_key: str = 'sync') -> str:
+        """APScheduler 内部的真实 job_id（带系统前缀）。"""
+        return f"{system_key}_{task_id}"
+
+    def _truthy_option(self, value, default=False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.lower() in {"true", "1", "yes", "on"}
+        return bool(value)
+
     def _schedule_task(self, task, system_key='sync'):
         """
         将任务添加到 APScheduler（支持多任务系统）
@@ -754,8 +717,8 @@ class TaskScheduler:
             trigger = IntervalTrigger(seconds=task.interval)
             self._log(f"任务已调度 (Interval): {task.name} (间隔: {task.interval}s)")
         
-        # 关键改造：使用 system_key 前缀
-        job_id = f"{system_key}_{task.id}"
+        # 统一 job_id 规则，读写必须使用同一个 ID
+        job_id = self._job_id(task.id, system_key)
         
         self.scheduler.add_job(
             func=self._on_task_triggered,
@@ -766,120 +729,142 @@ class TaskScheduler:
         )
     
     def _on_task_triggered(self, task_id: str, system_key: str = 'sync'):
+        """定时器触发回调：统一走 enqueue_task。"""
+        ok, reason = self.enqueue_task(task_id, system_key=system_key, trigger_source='schedule')
+        if not ok:
+            task = self.tasks.get(task_id) if system_key == 'sync' else self.strm_tasks.get(task_id)
+            name = task.name if task else task_id
+            self._log(f"⚠ 跳过本次调度: {name} [{system_key}] - {reason}")
+
+    def enqueue_task(self, task_id: str, system_key: str = 'sync',
+                     trigger_source: str = 'manual',
+                     options: Optional[dict] = None) -> tuple[bool, str]:
+        """将任务加入执行队列（唯一入队入口）。
+
+        IDLE 与 ERROR 状态均允许入队：ERROR 代表上一次执行失败，必须能够重试。
+        QUEUED / RUNNING 状态拒绝重复入队，避免同一任务并发执行。
+
+        Returns:
+            (是否入队成功, 失败原因)
         """
-        定时器触发回调：将任务加入队列（支持多任务系统）
-        
-        Args:
-            task_id: 任务ID
-            system_key: 系统标识（'sync' 或 'strm'）
-        """
-        # 根据 system_key 路由到不同的任务字典
-        if system_key == 'sync':
-            if task_id not in self.tasks:
-                return
-            task = self.tasks[task_id]
-        elif system_key == 'strm':
-            if task_id not in self.strm_tasks:
-                return
-            task = self.strm_tasks[task_id]
-        else:
-            self._log(f"⚠ 未知的任务系统: {system_key}")
-            return
-        
-        # 检查任务状态，避免重复入队
-        if task.status == TaskStatus.IDLE:
-            # 更新状态为 QUEUED
+        if not self.is_running:
+            return False, "调度器未运行"
+
+        task = self.tasks.get(task_id) if system_key == 'sync' else self.strm_tasks.get(task_id)
+        if task is None:
+            return False, "任务不存在"
+        if not getattr(task, 'enabled', True):
+            return False, "任务已禁用"
+
+        with self._state_lock:
+            if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
+                return False, f"任务正在执行或排队中 (状态: {task.status.value})"
             task.update_status(TaskStatus.QUEUED)
-            
-            # 将任务信息放入队列（元组：(system_key, task_id)）
-            self.task_queue.put((system_key, task_id))
-            
-            self._log(f"⏱ 任务已加入队列: {task.name} [{system_key}]")
-        else:
-            self._log(f"⚠ 任务仍在执行中，跳过本次调度: {task.name} (状态: {task.status.value})")
-    
+            self.task_queue.put((system_key, task_id, dict(options or {})))
+
+        self._log(f"⏱ 任务已加入队列: {task.name} [{system_key}] ({trigger_source})")
+        return True, ""
+
+    def get_queue_snapshot(self) -> List[dict]:
+        """返回当前队列快照（不消费），供状态接口展示。"""
+        with self.task_queue.mutex:
+            items = list(self.task_queue.queue)
+
+        snapshot: List[dict] = []
+        for item in items:
+            system_key = 'sync'
+            task_id = item
+            if isinstance(item, tuple):
+                if len(item) == 3:
+                    system_key, task_id, _options = item
+                elif len(item) == 2:
+                    system_key, task_id = item
+                else:
+                    continue
+            if not task_id:
+                continue
+            task = self.tasks.get(task_id) if system_key == 'sync' else self.strm_tasks.get(task_id)
+            snapshot.append({"system_key": system_key, "task_id": task_id, "task": task})
+        return snapshot
+
     def _task_consumer(self):
-        """
-        后台任务线程：从队列取出任务并执行（支持多任务系统）
-        """
+        """后台任务线程：从队列取出任务并执行（支持多任务系统）。"""
         self._log("📌 任务线程已启动")
-        
+
         while self.is_running:
             try:
-                # 从队列取出任务信息（超时1秒，避免阻塞关闭）
                 try:
                     queue_item = self.task_queue.get(timeout=1)
                 except queue.Empty:
                     continue
-                
-                # 解析队列项：(system_key, task_id)
-                if isinstance(queue_item, tuple) and len(queue_item) == 2:
-                    system_key, task_id = queue_item
+
+                system_key = 'sync'
+                options: dict = {}
+                if isinstance(queue_item, tuple):
+                    if len(queue_item) == 3:
+                        system_key, task_id, options = queue_item
+                    elif len(queue_item) == 2:
+                        system_key, task_id = queue_item
+                    else:
+                        self._log(f"⚠ 无法识别的队列项: {queue_item!r}")
+                        continue
                 else:
                     # 向后兼容：旧版本只有 task_id
-                    system_key = 'sync'
                     task_id = queue_item
-                
-                # 根据 system_key 路由到不同的任务系统
-                if system_key == 'sync':
-                    if task_id not in self.tasks:
-                        self._log(f"⚠ 同步任务不存在，跳过: {task_id}")
-                        self.task_queue.task_done()
-                        continue
-                    task = self.tasks[task_id]
-                    self._execute_sync_task(task)
-                    
-                elif system_key == 'strm':
-                    if task_id not in self.strm_tasks:
-                        self._log(f"⚠ STRM 任务不存在，跳过: {task_id}")
-                        self.task_queue.task_done()
-                        continue
-                    task = self.strm_tasks[task_id]
-                    self._execute_strm_task(task)
-                    
-                else:
-                    self._log(f"⚠ 未知的任务系统: {system_key}")
+
+                try:
+                    if system_key == 'sync':
+                        task = self.tasks.get(task_id)
+                        if task is None:
+                            self._log(f"⚠ 同步任务不存在，跳过: {task_id}")
+                            continue
+                        self._execute_sync_task(task, options=options)
+                    elif system_key == 'strm':
+                        task = self.strm_tasks.get(task_id)
+                        if task is None:
+                            self._log(f"⚠ STRM 任务不存在，跳过: {task_id}")
+                            continue
+                        self._execute_strm_task(task)
+                    else:
+                        self._log(f"⚠ 未知的任务系统: {system_key}")
+                finally:
+                    # 每个队列项只调用一次 task_done，避免计数不一致
                     self.task_queue.task_done()
-                    continue
-                
+
             except Exception as e:
                 self._log(f"任务线程异常: {str(e)}")
                 import traceback
                 self._log(f"错误详情: {traceback.format_exc()}")
-        
+
         self._log("📌 任务线程已停止")
-    
-    def _execute_sync_task(self, task: SyncTask):
-        """执行同步任务（原有逻辑）"""
+
+    def _execute_sync_task(self, task: SyncTask, options: Optional[dict] = None):
+        """执行同步任务。"""
         task_id = task.id
-        
-        # 在执行同步前处理该任务已到期的删除队列
-        try:
-            self._process_delete_queue_for_task(task)
-        except Exception as e:
-            self._log(f"⚠ 处理删除队列失败: {task.name} - {e}")
-        
-        # 设置当前任务上下文
+        options = options or {}
+        run_overwrite = self._truthy_option(
+            options.get("overwrite_existing"), task.overwrite_existing
+        )
+
         if self.task_context_callback:
             self.task_context_callback(task_id)
-        
-        # 更新状态为 RUNNING
+
         task.update_status(TaskStatus.RUNNING)
         self._log(f"▶ 开始执行任务: {task.name}")
-        
-        # 运行前校验路径，并在目标缺失时尝试创建
-        if not self._validate_task_paths(task):
-            task.update_status(TaskStatus.ERROR)
-            self._log(f"✗ 路径检查失败，任务终止: {task.name}")
-            if self.task_context_callback:
-                self.task_context_callback(None)
-            self.task_queue.task_done()
-            self.save_tasks()
-            return
-        
-        # 执行同步
+
         try:
-            # 获取系统重试设置
+            # 先校验路径：校验不通过时绝不触碰删除队列（哪怕只是告警）
+            if not self._validate_task_paths(task):
+                task.update_status(TaskStatus.ERROR)
+                self._log(f"✗ 路径检查失败，任务终止: {task.name}")
+                return
+
+            # 删除队列当前处于冻结状态：只告警、不删除文件
+            try:
+                self._process_delete_queue_for_task(task)
+            except Exception as e:
+                self._log(f"⚠ 处理删除队列失败: {task.name} - {e}")
+
             from api.settings import create_webdav_client, load_system_config, load_webdav_config
             system_config = load_system_config()
             retry_count = system_config.get('sync_retry_count', 3)
@@ -891,7 +876,22 @@ class TaskScheduler:
                     target_dir=task.target_path,
                     client=create_webdav_client(webdav_config)
                 )
-                thread_count = 1
+                # WebDavSyncer 不支持 is_slow_storage / copy_mode 参数
+                stats = syncer.sync_directory(
+                    overwrite_existing=run_overwrite,
+                    rule_not_exists=task.rule_not_exists,
+                    rule_size_diff=task.rule_size_diff,
+                    rule_mtime_newer=task.rule_mtime_newer,
+                    thread_count=1,
+                    log_callback=self._log,
+                    progress_callback=lambda s: self._update_progress(task_id, s),
+                    size_min_bytes=task.size_min_bytes,
+                    size_max_bytes=task.size_max_bytes,
+                    suffix_mode=task.suffix_mode,
+                    suffix_list=task.suffix_list,
+                    file_result_callback=lambda src, dst, result: self._on_file_synced(task, src, result),
+                    retry_count=retry_count
+                )
             else:
                 syncer = FileSyncer(
                     source_dir=task.source_path,
@@ -899,75 +899,68 @@ class TaskScheduler:
                     task_id=task_id,
                     db=self.db
                 )
-                thread_count = task.thread_count
-            
-            stats = syncer.sync_directory(
-                overwrite_existing=task.overwrite_existing,
-                rule_not_exists=task.rule_not_exists,
-                rule_size_diff=task.rule_size_diff,
-                rule_mtime_newer=task.rule_mtime_newer,
-                thread_count=thread_count,
-                log_callback=self._log,
-                progress_callback=lambda s: self._update_progress(task_id, s),
-                is_slow_storage=task.is_slow_storage,
-                size_min_bytes=task.size_min_bytes,
-                size_max_bytes=task.size_max_bytes,
-                suffix_mode=task.suffix_mode,
-                suffix_list=task.suffix_list,
-                file_result_callback=lambda src, dst, result: self._on_file_synced(task, src, result),
-                retry_count=retry_count,
-                copy_mode=getattr(task, "copy_mode", "COPY")
-            )
-            
-            # 同步完成后再次处理该任务删除队列（确保延迟为 0 的记录立即执行）
+                stats = syncer.sync_directory(
+                    overwrite_existing=run_overwrite,
+                    rule_not_exists=task.rule_not_exists,
+                    rule_size_diff=task.rule_size_diff,
+                    rule_mtime_newer=task.rule_mtime_newer,
+                    thread_count=task.thread_count,
+                    log_callback=self._log,
+                    progress_callback=lambda s: self._update_progress(task_id, s),
+                    is_slow_storage=task.is_slow_storage,
+                    size_min_bytes=task.size_min_bytes,
+                    size_max_bytes=task.size_max_bytes,
+                    suffix_mode=task.suffix_mode,
+                    suffix_list=task.suffix_list,
+                    file_result_callback=lambda src, dst, result: self._on_file_synced(task, src, result),
+                    retry_count=retry_count,
+                    copy_mode=getattr(task, "copy_mode", "COPY")
+                )
+
+            # 同步完成后再次检查删除队列（仍然冻结，仅告警）
             try:
                 self._process_delete_queue_for_task(task)
             except Exception as e:
                 self._log(f"⚠ 同步完成后处理删除队列失败: {task.name} - {e}")
-            
-            # 更新状态为 IDLE
+
             task.update_status(TaskStatus.IDLE)
             task.update_last_run_time()
-            
-            # 保存最终统计信息
-            total_skipped = stats['skipped_ignored'] + stats['skipped_active'] + stats['skipped_unchanged'] + stats.get('skipped_filtered', 0)
+
+            total_skipped = (
+                stats.get('skipped_ignored', 0)
+                + stats.get('skipped_active', 0)
+                + stats.get('skipped_unchanged', 0)
+                + stats.get('skipped_filtered', 0)
+                + stats.get('skipped', 0)
+            )
             self.task_stats[task_id] = {
-                "total": stats['total'],
-                "success": stats['success'],
+                "total": stats.get('total', 0),
+                "success": stats.get('success', 0),
                 "skipped": total_skipped,
-                "failed": stats['failed'],
+                "failed": stats.get('failed', 0),
                 "skipped_filtered": stats.get('skipped_filtered', 0)
             }
-            
+
             self._log(
                 f"✓ 任务执行完成: {task.name} "
-                f"(总文件数: {stats['total']} "
-                f"成功: {stats['success']} "
+                f"(总文件数: {stats.get('total', 0)} "
+                f"成功: {stats.get('success', 0)} "
                 f"跳过: {total_skipped} "
-                f"失败: {stats['failed']})"
+                f"失败: {stats.get('failed', 0)})"
             )
-            
+
         except Exception as e:
-            # 更新状态为 ERROR
             task.update_status(TaskStatus.ERROR)
             self._log(f"✗ 任务执行失败: {task.name} - {str(e)}")
             import traceback
             self._log(f"错误详情: {traceback.format_exc()}")
-        
+
         finally:
-            # 清除任务进度缓存
             self.task_progress.pop(task_id, None)
-            
-            # 清除任务上下文
             if self.task_context_callback:
                 self.task_context_callback(None)
-            
-            # 标记任务完成
-            self.task_queue.task_done()
-            
-            # 保存任务状态
             self.save_tasks()
-    
+
     def _execute_strm_task(self, task: StrmTask):
         """执行 STRM 任务"""
         task_id = task.id
@@ -1020,13 +1013,10 @@ class TaskScheduler:
             # 清除任务进度缓存
             self.task_progress.pop(task_id, None)
             
-            # 清除任务上下文
+            # 清除任务上下文（task_done 统一由消费线程负责）
             if self.task_context_callback:
                 self.task_context_callback(None)
-            
-            # 标记任务完成
-            self.task_queue.task_done()
-            
+
             # 保存任务状态
             self.save_strm_tasks()
     
@@ -1125,8 +1115,17 @@ class TaskScheduler:
                 self._log(f"ℹ️ 配置文件不存在，使用空任务列表")
                 return
             
-            with open(self.config_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data, load_error = safe_load_json(self.config_path, default={})
+            if load_error:
+                # 损坏文件已在 safe_load_json 中备份；这里禁止后续写回，等待人工处理
+                self._config_corrupted = True
+                self._log(f"⚠ {load_error}")
+                self._log("🛡 已暂停写回同步任务配置，避免覆盖损坏文件；请修复或删除该文件后重启")
+                return
+            self._config_corrupted = False
+            if not isinstance(data, dict):
+                self._log("⚠ 同步任务配置结构异常，已按空配置处理")
+                data = {}
 
             # 根据 schema_version 对配置进行迁移，兼容旧版本
             data = self._migrate_config(data)
@@ -1185,9 +1184,17 @@ class TaskScheduler:
                 self._log(f"ℹ️ STRM 配置文件不存在，使用空任务列表")
                 return
             
-            with open(self.strm_config_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            
+            data, load_error = safe_load_json(self.strm_config_path, default={})
+            if load_error:
+                self._strm_config_corrupted = True
+                self._log(f"⚠ {load_error}")
+                self._log("🛡 已暂停写回 STRM 任务配置，避免覆盖损坏文件；请修复或删除该文件后重启")
+                return
+            self._strm_config_corrupted = False
+            if not isinstance(data, dict):
+                self._log("⚠ STRM 任务配置结构异常，已按空配置处理")
+                data = {}
+
             # 根据 schema_version 对配置进行迁移
             data = self._migrate_config(data)
             
@@ -1218,8 +1225,14 @@ class TaskScheduler:
             import traceback
             self._log(f"错误详情: {traceback.format_exc()}")
     
-    def save_tasks(self):
-        """保存同步任务到配置文件（删除队列已迁移到数据库，不再保存到 JSON）"""
+    def save_tasks(self, force: bool = False):
+        """保存同步任务到配置文件（删除队列已迁移到数据库，不再保存到 JSON）。
+
+        配置文件损坏时默认拒绝写回，除非显式 force=True。
+        """
+        if self._config_corrupted and not force:
+            self._log("🛡 同步任务配置处于损坏保护状态，已跳过写回")
+            return
         try:
             # 确保配置目录存在
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1232,8 +1245,8 @@ class TaskScheduler:
                 "delete_queue": []
             }
 
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            if not atomic_write_json(self.config_path, data):
+                raise IOError(f"原子写入失败: {self.config_path}")
             
             # self._log(f"💾 同步任务配置已保存")
             
@@ -1242,8 +1255,11 @@ class TaskScheduler:
             import traceback
             self._log(f"错误详情: {traceback.format_exc()}")
     
-    def save_strm_tasks(self):
-        """保存 STRM 任务到配置文件"""
+    def save_strm_tasks(self, force: bool = False):
+        """保存 STRM 任务到配置文件。配置文件损坏时默认拒绝写回。"""
+        if self._strm_config_corrupted and not force:
+            self._log("🛡 STRM 任务配置处于损坏保护状态，已跳过写回")
+            return
         try:
             # 确保配置目录存在
             self.strm_config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1254,8 +1270,8 @@ class TaskScheduler:
                 "last_saved": datetime.now().isoformat()
             }
             
-            with open(self.strm_config_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            if not atomic_write_json(self.strm_config_path, data):
+                raise IOError(f"原子写入失败: {self.strm_config_path}")
             
             # self._log(f"💾 STRM 任务配置已保存")
             
@@ -1265,30 +1281,17 @@ class TaskScheduler:
             self._log(f"错误详情: {traceback.format_exc()}")
     
     def trigger_task_now(self, task_id: str) -> bool:
-        """
-        立即触发任务执行（手动触发）
-        
-        Args:
-            task_id: 任务ID
-            
-        Returns:
-            是否成功加入队列
-        """
-        if task_id not in self.tasks:
-            self._log(f"任务不存在: {task_id}")
+        """立即触发任务执行（手动触发）。"""
+        ok, reason = self.enqueue_task(task_id, 'sync', trigger_source='manual')
+        if not ok:
+            self._log(f"⚠ 无法立即执行任务: {task_id} - {reason}")
             return False
-        
-        task = self.tasks[task_id]
-        
-        if task.status != TaskStatus.IDLE:
-            self._log(f"⚠ 任务状态非空闲，无法立即执行: {task.name} (状态: {task.status.value})")
-            return False
-        
-        # 手动触发
-        self._on_task_triggered(task_id)
-        self._log(f"⚡ 手动触发任务: {task.name}")
+
+        task = self.tasks.get(task_id)
+        if task:
+            self._log(f"⚡ 手动触发任务: {task.name}")
         return True
-    
+
     def get_queue_size(self) -> int:
         """
         获取当前队列中等待执行的任务数
@@ -1318,7 +1321,7 @@ class TaskScheduler:
             return None
         
         # 从 APScheduler 获取下次执行时间
-        job = self.scheduler.get_job(task_id)
+        job = self.scheduler.get_job(self._job_id(task_id, 'sync'))
         if job and job.next_run_time:
             return job.next_run_time
         

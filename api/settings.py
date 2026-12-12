@@ -3,14 +3,15 @@
 处理 OpenList 配置等系统设置
 """
 
-import json
 import logging
 import posixpath
+import re
 from pathlib import Path
 from typing import Optional
 from flask import Blueprint, jsonify, request
 import requests
 
+from core.config_store import atomic_write_json, safe_load_json
 from core.webdav_client import WebDavClient
 
 # 配置文件路径
@@ -25,60 +26,87 @@ settings_bp = Blueprint('settings', __name__)
 _is_docker = False
 
 
-def init_settings_bp(is_docker: bool):
-    """初始化设置蓝图"""
-    global _is_docker
+def init_settings_bp(is_docker: bool, config_dir: Optional[str] = None):
+    """初始化设置蓝图。
+
+    Args:
+        is_docker: 是否运行在 Docker 环境
+        config_dir: 可选配置目录；提供时统一改写四个模块级配置路径
+    """
+    global _is_docker, OPENLIST_CONFIG_PATH, WEBDAV_CONFIG_PATH
+    global EXTENSIONS_CONFIG_PATH, SYSTEM_CONFIG_PATH
     _is_docker = is_docker
-    
+
+    if config_dir:
+        config_path = Path(config_dir)
+        OPENLIST_CONFIG_PATH = config_path / 'openlist.json'
+        WEBDAV_CONFIG_PATH = config_path / 'webdav.json'
+        EXTENSIONS_CONFIG_PATH = config_path / 'extensions.json'
+        SYSTEM_CONFIG_PATH = config_path / 'system.json'
+
     # 确保配置目录存在
-    OPENLIST_CONFIG_PATH.parent.mkdir(exist_ok=True)
-    WEBDAV_CONFIG_PATH.parent.mkdir(exist_ok=True)
-    EXTENSIONS_CONFIG_PATH.parent.mkdir(exist_ok=True)
-    SYSTEM_CONFIG_PATH.parent.mkdir(exist_ok=True)
+    for path in (OPENLIST_CONFIG_PATH, WEBDAV_CONFIG_PATH, EXTENSIONS_CONFIG_PATH, SYSTEM_CONFIG_PATH):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+
+def _safe_error(exc: Exception, limit: int = 300) -> str:
+    """返回可安全回显给前端的错误摘要：截断并去除 HTML 标签。"""
+    message = str(exc or "")
+    message = re.sub(r"<[^>]*>", " ", message)
+    message = re.sub(r"\s+", " ", message).strip()
+    if len(message) > limit:
+        message = message[:limit] + "..."
+    return message or "未知错误"
+
+
+def _normalize_identity(url: str, username: str) -> tuple[str, str]:
+    """规范化服务器地址与用户名，用于判断凭据是否可复用。"""
+    return ((url or "").strip().rstrip("/"), (username or "").strip())
+
+
+def _sanitize_public_config(config: dict, secret_keys: tuple[str, ...]) -> dict:
+    """隐藏敏感字段并给出 has_* 标记。"""
+    public = dict(config or {})
+    for key in secret_keys:
+        value = public.get(key) or ""
+        public[key] = ""
+        public[f"has_{key}"] = bool(str(value).strip())
+    return public
 
 
 def load_openlist_config() -> dict:
-    """加载 OpenList 配置"""
-    if OPENLIST_CONFIG_PATH.exists():
-        try:
-            with open(OPENLIST_CONFIG_PATH, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logging.error(f"加载 OpenList 配置失败: {e}")
-    return {}
+    """加载 OpenList 配置（损坏文件会被备份并返回空配置）"""
+    data, error = safe_load_json(OPENLIST_CONFIG_PATH, default={})
+    if error:
+        logging.error(error)
+    return data if isinstance(data, dict) else {}
 
 
 def save_openlist_config(config: dict) -> bool:
-    """保存 OpenList 配置"""
-    try:
-        with open(OPENLIST_CONFIG_PATH, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+    """保存 OpenList 配置（原子写入）"""
+    if atomic_write_json(OPENLIST_CONFIG_PATH, config):
         return True
-    except Exception as e:
-        logging.error(f"保存 OpenList 配置失败: {e}")
-        return False
+    logging.error(f"保存 OpenList 配置失败: {OPENLIST_CONFIG_PATH}")
+    return False
 
 
 def load_webdav_config() -> dict:
-    """加载 WebDAV 配置"""
-    if WEBDAV_CONFIG_PATH.exists():
-        try:
-            with open(WEBDAV_CONFIG_PATH, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logging.error(f"加载 WebDAV 配置失败: {e}")
-    return {}
+    """加载 WebDAV 配置（损坏文件会被备份并返回空配置）"""
+    data, error = safe_load_json(WEBDAV_CONFIG_PATH, default={})
+    if error:
+        logging.error(error)
+    return data if isinstance(data, dict) else {}
 
 
 def save_webdav_config(config: dict) -> bool:
-    """保存 WebDAV 配置"""
-    try:
-        with open(WEBDAV_CONFIG_PATH, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+    """保存 WebDAV 配置（原子写入）"""
+    if atomic_write_json(WEBDAV_CONFIG_PATH, config):
         return True
-    except Exception as e:
-        logging.error(f"保存 WebDAV 配置失败: {e}")
-        return False
+    logging.error(f"保存 WebDAV 配置失败: {WEBDAV_CONFIG_PATH}")
+    return False
 
 
 def create_webdav_client(config: dict) -> WebDavClient:
@@ -96,12 +124,8 @@ def create_webdav_client(config: dict) -> WebDavClient:
 def get_openlist_config():
     """获取 OpenList 配置"""
     config = load_openlist_config()
-    # 不返回密码
-    if 'password' in config:
-        config_copy = config.copy()
-        config_copy['password'] = ''
-        return jsonify({'success': True, 'config': config_copy})
-    return jsonify({'success': True, 'config': config})
+    # 密码与 Token 永不回显，仅返回是否已配置
+    return jsonify({'success': True, 'config': _sanitize_public_config(config, ('password', 'token'))})
 
 
 @settings_bp.route('/settings/openlist', methods=['POST'])
@@ -126,11 +150,24 @@ def save_openlist_config_api():
             'public_url': data.get('public_url', '').strip()
         }
         
-        # 如果没有提供新密码，保留旧密码
-        if not config['password']:
-            old_config = load_openlist_config()
-            if 'password' in old_config:
-                config['password'] = old_config['password']
+        # 未提供新凭据时，只有服务器地址与用户名都未变才复用旧值；
+        # 换了地址/用户名仍复用旧密码会把它发送到另一台服务器。
+        old_config = load_openlist_config()
+        identity_unchanged = _normalize_identity(config['url'], config['username']) == _normalize_identity(
+            old_config.get('url', ''), old_config.get('username', '')
+        )
+        if identity_unchanged:
+            if not config['password']:
+                config['password'] = old_config.get('password', '') or ''
+            if not config['token']:
+                config['token'] = old_config.get('token', '') or ''
+        else:
+            config['password'] = config['password'] or ''
+            config['token'] = config['token'] or ''
+
+        # Token 与密码至少保留一个凭据来源（允许都为空，表示稍后配置）
+        config['password'] = config['password'].strip()
+        config['token'] = config['token'].strip()
         
         # 保存配置
         if save_openlist_config(config):
@@ -141,7 +178,7 @@ def save_openlist_config_api():
             
     except Exception as e:
         logging.error(f"保存 OpenList 配置异常: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
 @settings_bp.route('/settings/openlist/test', methods=['POST'])
@@ -156,6 +193,15 @@ def test_openlist_connection():
         username = data.get('username', '').strip()
         password = data.get('password', '').strip()
         token = data.get('token', '').strip()
+
+        # 前端不回显凭据：两者都留空时，只有身份一致才复用已保存凭据
+        if not token and not password:
+            old_config = load_openlist_config()
+            if _normalize_identity(url, username) == _normalize_identity(
+                old_config.get('url', ''), old_config.get('username', '')
+            ):
+                token = (old_config.get('token') or '').strip()
+                password = (old_config.get('password') or '').strip()
         
         if not url:
             return jsonify({'success': False, 'error': '服务器地址不能为空'}), 400
@@ -182,17 +228,14 @@ def test_openlist_connection():
         
     except Exception as e:
         logging.error(f"测试 OpenList 连接异常: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
 @settings_bp.route('/settings/webdav', methods=['GET'])
 def get_webdav_config():
     """获取 WebDAV 配置"""
     config = load_webdav_config()
-    config_copy = config.copy()
-    if 'password' in config_copy:
-        config_copy['password'] = ''
-    return jsonify({'success': True, 'config': config_copy})
+    return jsonify({'success': True, 'config': _sanitize_public_config(config, ('password',))})
 
 
 @settings_bp.route('/settings/webdav', methods=['POST'])
@@ -213,10 +256,13 @@ def save_webdav_config_api():
             'root_path': data.get('root_path', '/').strip() or '/',
             'timeout': int(data.get('timeout') or 30)
         }
-        if not config['password']:
-            old_config = load_webdav_config()
-            if 'password' in old_config:
-                config['password'] = old_config['password']
+        # 仅当地址与用户名都未变时复用旧密码
+        old_config = load_webdav_config()
+        identity_unchanged = _normalize_identity(config['url'], config['username']) == _normalize_identity(
+            old_config.get('url', ''), old_config.get('username', '')
+        )
+        if identity_unchanged and not config['password']:
+            config['password'] = old_config.get('password', '') or '' 
         if config['timeout'] < 5:
             config['timeout'] = 5
         if config['timeout'] > 300:
@@ -228,7 +274,7 @@ def save_webdav_config_api():
         return jsonify({'success': False, 'error': '保存配置失败'}), 500
     except Exception as e:
         logging.error(f"保存 WebDAV 配置异常: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
 @settings_bp.route('/settings/webdav/test', methods=['POST'])
@@ -240,7 +286,10 @@ def test_webdav_connection():
             return jsonify({'success': False, 'error': 'WebDAV 地址不能为空'}), 400
         if not data.get('password', '').strip():
             old_config = load_webdav_config()
-            data['password'] = old_config.get('password', '')
+            if _normalize_identity(data.get('url', ''), data.get('username', '')) == _normalize_identity(
+                old_config.get('url', ''), old_config.get('username', '')
+            ):
+                data['password'] = old_config.get('password', '')
 
         client = create_webdav_client(data)
         if client.test_connection():
@@ -248,7 +297,7 @@ def test_webdav_connection():
         return jsonify({'success': False, 'error': 'WebDAV 根目录不可访问'})
     except Exception as e:
         logging.error(f"测试 WebDAV 连接异常: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
 @settings_bp.route('/webdav/directories', methods=['GET'])
@@ -269,7 +318,7 @@ def api_webdav_directories():
             'directories': dirs
         })
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e), 'current_path': path, 'directories': []})
+        return jsonify({'success': False, 'error': _safe_error(e), 'current_path': path, 'directories': []})
 
 
 def _test_with_token(url: str, token: str) -> dict:
@@ -293,7 +342,7 @@ def _test_with_token(url: str, token: str) -> dict:
     except requests.exceptions.ConnectionError:
         return {'success': False, 'error': '无法连接到服务器'}
     except Exception as e:
-        return {'success': False, 'error': str(e)}
+        return {'success': False, 'error': _safe_error(e)}
 
 
 def _login_openlist(url: str, username: str, password: str) -> dict:
@@ -326,19 +375,18 @@ def _login_openlist(url: str, username: str, password: str) -> dict:
     except requests.exceptions.ConnectionError:
         return {'success': False, 'error': '无法连接到服务器'}
     except Exception as e:
-        return {'success': False, 'error': str(e)}
+        return {'success': False, 'error': _safe_error(e)}
 
 
 # ========== 文件扩展名设置 ==========
 
 def load_extensions_config() -> dict:
     """加载文件扩展名配置"""
-    if EXTENSIONS_CONFIG_PATH.exists():
-        try:
-            with open(EXTENSIONS_CONFIG_PATH, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logging.error(f"加载文件扩展名配置失败: {e}")
+    data, error = safe_load_json(EXTENSIONS_CONFIG_PATH, default=None)
+    if error:
+        logging.error(error)
+    if isinstance(data, dict):
+        return data
     # 返回默认配置
     return {
         'subtitle': '.srt,.ass,.ssa,.sub,.vtt',
@@ -349,14 +397,11 @@ def load_extensions_config() -> dict:
 
 
 def save_extensions_config(config: dict) -> bool:
-    """保存文件扩展名配置"""
-    try:
-        with open(EXTENSIONS_CONFIG_PATH, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+    """保存文件扩展名配置（原子写入）"""
+    if atomic_write_json(EXTENSIONS_CONFIG_PATH, config):
         return True
-    except Exception as e:
-        logging.error(f"保存文件扩展名配置失败: {e}")
-        return False
+    logging.error(f"保存文件扩展名配置失败: {EXTENSIONS_CONFIG_PATH}")
+    return False
 
 
 @settings_bp.route('/settings/extensions', methods=['GET'])
@@ -402,19 +447,18 @@ def save_extensions_config_api():
             
     except Exception as e:
         logging.error(f"保存文件扩展名配置异常: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500
 
 
 # ========== 系统通用设置 ==========
 
 def load_system_config() -> dict:
     """加载系统通用配置"""
-    if SYSTEM_CONFIG_PATH.exists():
-        try:
-            with open(SYSTEM_CONFIG_PATH, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logging.error(f"加载系统配置失败: {e}")
+    data, error = safe_load_json(SYSTEM_CONFIG_PATH, default=None)
+    if error:
+        logging.error(error)
+    if isinstance(data, dict):
+        return data
     # 返回默认配置
     return {
         'sync_retry_count': 3
@@ -422,14 +466,11 @@ def load_system_config() -> dict:
 
 
 def save_system_config(config: dict) -> bool:
-    """保存系统通用配置"""
-    try:
-        with open(SYSTEM_CONFIG_PATH, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+    """保存系统通用配置（原子写入）"""
+    if atomic_write_json(SYSTEM_CONFIG_PATH, config):
         return True
-    except Exception as e:
-        logging.error(f"保存系统配置失败: {e}")
-        return False
+    logging.error(f"保存系统配置失败: {SYSTEM_CONFIG_PATH}")
+    return False
 
 
 @settings_bp.route('/settings/system', methods=['GET'])
@@ -467,4 +508,4 @@ def save_system_config_api():
             
     except Exception as e:
         logging.error(f"保存系统配置异常: {e}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': _safe_error(e)}), 500

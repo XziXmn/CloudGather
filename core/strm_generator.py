@@ -85,13 +85,11 @@ class StrmGenerator:
             # 1. 创建 OpenList 客户端
             client = self._create_client()
             if not client:
-                self.log("❌ 创建 OpenList 客户端失败")
-                return self.stats
-            
+                raise RuntimeError("创建 OpenList 客户端失败，请检查 OpenList 配置")
+
             # 2. 测试连接
             if not client.test_connection():
-                self.log("❌ OpenList 连接测试失败")
-                return self.stats
+                raise RuntimeError("OpenList 连接测试失败，任务未执行")
             
             # 3. 遍历文件并生成 STRM
             self.log("🔍 开始扫描文件...")
@@ -145,9 +143,14 @@ class StrmGenerator:
             if self.task.sync_server:
                 self._sync_deletions(existing_strm, generated_strm)
             
-            # 8. 同步本地删除到服务器
+            # 8. 同步本地删除到服务器：已暂停
+            # 仅凭"本地文件缺失"就删除远端文件存在误删风险（本地目录未挂载、
+            # 扫描不完整都会造成假缺失），在完整性复核落地前不执行任何远端删除。
             if getattr(self.task, 'sync_local_delete', False):
-                self._sync_local_deletions_to_server(client, video_files, existing_strm)
+                self.log(
+                    "🛡 已暂停「同步本地删除到服务器」：本版本不会因本地文件缺失而删除远端文件，"
+                    "该功能将在删除复核机制完成后重新开放"
+                )
             
             # 9. 输出统计信息
             self.log("=" * 50)
@@ -167,7 +170,8 @@ class StrmGenerator:
             self.log(f"❌ 任务执行异常: {e}")
             import traceback
             self.log(traceback.format_exc())
-            return self.stats
+            # 交给调度器标记 ERROR，不能把异常当成功
+            raise
     
     def _create_client(self) -> Optional[OpenListClient]:
         """创建 OpenList 客户端"""

@@ -55,7 +55,7 @@ function renderStrmTasks(tasks) {
         // 调度信息
         let scheduleInfo = '';
         if (task.schedule_type === 'CRON') {
-            scheduleInfo = `<div class="flex items-center"><i class="fas fa-calendar-alt text-purple-500 mr-2"></i><code class="px-2 py-1 bg-gray-100 rounded text-xs font-mono">${task.cron_expression}</code></div>`;
+            scheduleInfo = `<div class="flex items-center"><i class="fas fa-calendar-alt text-purple-500 mr-2"></i><code class="px-2 py-1 bg-gray-100 rounded text-xs font-mono">${escapeHtml(task.cron_expression)}</code></div>`;
         } else {
             scheduleInfo = `<div class="flex items-center"><i class="fas fa-clock text-yellow-500 mr-2"></i><span>间隔：${formatInterval(task.interval)}</span></div>`;
         }
@@ -98,11 +98,11 @@ function renderStrmTasks(tasks) {
         const modeBadge = modeBadges[task.mode] || '';
         
         return `
-            <div class="task-card" data-task-id="${task.id}">
+            <div class="task-card" data-task-id="${escapeHtml(task.id)}">
                 <div class="flex items-start justify-between mb-3">
                     <div class="flex-1">
                         <div class="flex items-center gap-3 mb-1">
-                            <h4 class="text-lg font-bold">${task.name}</h4>
+                            <h4 class="text-lg font-bold">${escapeHtml(task.name)}</h4>
                             <div class="status-badge-container">${getStatusBadge(task.status)}</div>
                             ${modeBadge}
                         </div>
@@ -111,7 +111,7 @@ function renderStrmTasks(tasks) {
                         <span class="text-sm text-gray-600">${task.enabled ? '已启用' : '已禁用'}</span>
                         <label class="toggle-switch">
                             <input type="checkbox" ${task.enabled ? 'checked' : ''} 
-                                   onchange="toggleStrmTask('${task.id}')" 
+                                   onchange="toggleStrmTask('${escapeHtml(task.id)}')" 
                                    ${task.status === 'RUNNING' ? 'disabled' : ''}>
                             <span class="toggle-slider"></span>
                         </label>
@@ -120,9 +120,9 @@ function renderStrmTasks(tasks) {
                 
                 <div class="mb-3">
                     <div class="flex items-center text-sm text-gray-600">
-                        <div class="flex items-center"><i class="fas fa-folder-open text-blue-500 mr-2"></i><span class="font-mono truncate" title="${task.source_dir}">${task.source_dir}</span></div>
+                        <div class="flex items-center"><i class="fas fa-folder-open text-blue-500 mr-2"></i><span class="font-mono truncate" title="${escapeHtml(task.source_dir)}">${escapeHtml(task.source_dir)}</span></div>
                         <span class="mx-1 text-gray-400">→</span>
-                        <div class="flex items-center"><i class="fas fa-folder text-green-500 mr-2"></i><span class="font-mono truncate" title="${task.target_dir}">${task.target_dir}</span></div>
+                        <div class="flex items-center"><i class="fas fa-folder text-green-500 mr-2"></i><span class="font-mono truncate" title="${escapeHtml(task.target_dir)}">${escapeHtml(task.target_dir)}</span></div>
                     </div>
                 </div>
 
@@ -132,11 +132,11 @@ function renderStrmTasks(tasks) {
                 </div>
 
                 <div class="flex gap-2 flex-wrap mt-3">
-                    <button onclick="triggerStrmTask('${task.id}')" class="btn btn-primary text-sm" ${task.status !== 'IDLE' ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}><i class="fas fa-play"></i>立即运行</button>
-                    <button onclick="openLogWindow('${task.id}', '${task.name} - STRM 日志')" class="btn btn-secondary text-sm"><i class="fas fa-terminal"></i>查看日志</button>
-                    <button onclick="showStrmAdvancedTools('${task.id}')" class="btn btn-secondary text-sm"><i class="fas fa-wrench"></i>高级工具</button>
-                    <button onclick="showEditStrmTaskModal('${task.id}')" class="btn btn-secondary text-sm"><i class="fas fa-edit"></i>编辑</button>
-                    <button onclick="deleteStrmTask('${task.id}')" class="btn btn-secondary text-sm border-red-500 text-red-500"><i class="fas fa-trash"></i>删除</button>
+                    <button onclick="triggerStrmTask('${escapeHtml(task.id)}')" class="btn btn-primary text-sm" ${(['RUNNING', 'QUEUED'].includes(task.status) || !task.enabled) ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}><i class="fas fa-play"></i>立即运行</button>
+                    <button onclick="openLogWindow('${escapeHtml(task.id)}', '${escapeJsAttr(task.name)} - STRM 日志')" class="btn btn-secondary text-sm"><i class="fas fa-terminal"></i>查看日志</button>
+                    <button onclick="showStrmAdvancedTools('${escapeHtml(task.id)}')" class="btn btn-secondary text-sm"><i class="fas fa-wrench"></i>高级工具</button>
+                    <button onclick="showEditStrmTaskModal('${escapeHtml(task.id)}')" class="btn btn-secondary text-sm"><i class="fas fa-edit"></i>编辑</button>
+                    <button onclick="deleteStrmTask('${escapeHtml(task.id)}')" class="btn btn-secondary text-sm border-red-500 text-red-500"><i class="fas fa-trash"></i>删除</button>
                 </div>
                 
                 ${progressBar}
@@ -281,20 +281,20 @@ function renderStrmTaskForm(task = null) {
             <div class="md:col-span-2">
                 <label class="block text-sm text-gray-600 mb-2">任务名称 *</label>
                 <input type="text" id="strmTaskName" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none" 
-                       placeholder="例如：电影库 STRM 生成" value="${task?.name || ''}" required>
+                       placeholder="例如：电影库 STRM 生成" value="${escapeHtml(task?.name || '')}" required>
             </div>
             
             <div>
                 <label class="block text-sm text-gray-600 mb-2">OpenList 源目录 * <span class="text-xs text-gray-400">(输入后自动提示)</span></label>
                 <input type="text" id="strmSourceDir" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none" 
-                       placeholder="/电影" value="${task?.source_dir || ''}" autocomplete="off" required>
+                       placeholder="/电影" value="${escapeHtml(task?.source_dir || '')}" autocomplete="off" required>
                 <p class="text-xs text-gray-500 mt-1"><i class="fas fa-info-circle"></i> OpenList 中的源目录路径</p>
             </div>
             
             <div>
                 <label class="block text-sm text-gray-600 mb-2">本地目标目录 * <span class="text-xs text-gray-400">(输入后自动提示)</span></label>
                 <input type="text" id="strmTargetDir" class="w-full px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none" 
-                       placeholder="/mnt/media/strm" value="${task?.target_dir || ''}" autocomplete="off" required>
+                       placeholder="/mnt/media/strm" value="${escapeHtml(task?.target_dir || '')}" autocomplete="off" required>
                 <p class="text-xs text-gray-500 mt-1"><i class="fas fa-info-circle"></i> 本地生成 .strm 文件的目录</p>
             </div>
             
@@ -367,7 +367,7 @@ function renderStrmTaskForm(task = null) {
                     <label class="block text-sm text-gray-600 mb-2">Cron 表达式 * <span class="text-xs text-gray-400">(格式: 分 时 日 月 星期)</span></label>
                     <div class="flex gap-2 mb-2">
                         <input type="text" id="strmCronExpression" class="flex-1 px-4 py-3 rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white font-mono" 
-                               placeholder="0 2 * * *" value="${task?.cron_expression || ''}" oninput="validateStrmCron()" required>
+                               placeholder="0 2 * * *" value="${escapeHtml(task?.cron_expression || '')}" oninput="validateStrmCron()" required>
                         <button type="button" onclick="showStrmCronPresets()" class="btn btn-secondary whitespace-nowrap"><i class="fas fa-list"></i> 预设</button>
                         <button type="button" onclick="generateStrmRandomCron()" class="btn btn-secondary"><i class="fas fa-dice"></i></button>
                     </div>
@@ -399,6 +399,15 @@ function renderStrmTaskForm(task = null) {
                             <p class="text-xs text-gray-500">当本地 .strm 被删除后，尝试同步删除服务器上的源文件</p>
                         </div>
                     </label>
+                </div>
+
+                <div class="bg-yellow-50 border border-yellow-200 rounded-lg p-3 mt-3">
+                    <div class="flex items-start gap-2">
+                        <i class="fas fa-exclamation-triangle text-yellow-600 mt-0.5"></i>
+                        <p class="text-xs text-yellow-700">
+                            <strong>安全提示：</strong>当前版本已暂停「同步本地删除到服务器」。本地目录未挂载或扫描不完整会被误判为文件缺失，从而误删远端文件，因此本版本不会因本地文件缺失而删除任何远端文件。
+                        </p>
+                    </div>
                 </div>
             </div>
 
@@ -435,7 +444,7 @@ function renderStrmTaskForm(task = null) {
                         </select>
                         <div class="relative w-full md:flex-1">
                             <input type="text" id="strmSuffixList" class="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 focus:ring-2 focus:ring-blue-400 outline-none bg-white font-mono" 
-                                   placeholder="例如: mp4,mkv,nfo" value="${(task?.suffix_list || []).join(',')}"
+                                   placeholder="例如: mp4,mkv,nfo" value="${escapeHtml((task?.suffix_list || []).join(','))}"
                                    onfocus="document.getElementById('strmSuffixPresetPanel').style.display='block'">
                             
                             <!-- 后缀预设面板 -->
@@ -731,9 +740,9 @@ async function validateStrmCron() {
             const data = await response.json();
             
             if (data.valid) {
-                validationDiv.innerHTML = `<span class="text-green-600">✓ ${data.description}</span>`;
+                validationDiv.innerHTML = `<span class="text-green-600">✓ ${escapeHtml(data.description)}</span>`;
             } else {
-                validationDiv.innerHTML = `<span class="text-red-600">✗ ${data.error}</span>`;
+                validationDiv.innerHTML = `<span class="text-red-600">✗ ${escapeHtml(data.error)}</span>`;
             }
         } catch (error) {
             validationDiv.innerHTML = `<span class="text-red-600">✗ 验证失败</span>`;
@@ -768,7 +777,7 @@ async function showStrmCronPresets() {
     }
     
     container.innerHTML = strmCronPresetsCache.map(preset => `
-        <div class="px-3 py-2 bg-white hover:bg-blue-50 rounded cursor-pointer text-sm transition-colors" onclick="selectStrmCronPreset('${preset.expression}')">
+        <div class="px-3 py-2 bg-white hover:bg-blue-50 rounded cursor-pointer text-sm transition-colors" onclick="selectStrmCronPreset('${escapeJsAttr(preset.expression)}')">
             <div class="flex items-center justify-between">
                 <span class="font-semibold">${preset.name}</span>
                 <code class="text-xs bg-gray-100 px-2 py-1 rounded">${preset.expression}</code>
@@ -841,8 +850,8 @@ function showStrmAdvancedTools(taskId) {
                 <button class="btn btn-secondary text-sm" onclick="closeStrmAdvancedTools()"><i class="fas fa-times"></i>关闭</button>
             </div>
             <div class="mb-4">
-                <p class="text-sm text-gray-600 mb-2">任务: <span class="font-bold">${task.name}</span></p>
-                <p class="text-xs text-gray-500">${task.source_dir} → ${task.target_dir}</p>
+                <p class="text-sm text-gray-600 mb-2">任务: <span class="font-bold">${escapeHtml(task.name)}</span></p>
+                <p class="text-xs text-gray-500">${escapeHtml(task.source_dir)} → ${escapeHtml(task.target_dir)}</p>
             </div>
             <div class="space-y-3">
                 <div class="border border-gray-200 rounded-lg p-4 hover:border-purple-300 transition-colors">
@@ -851,7 +860,7 @@ function showStrmAdvancedTools(taskId) {
                         <div class="flex-1">
                             <h4 class="font-bold text-lg mb-1">全量覆盖生成</h4>
                             <p class="text-sm text-gray-600 mb-3">强制重新扫描并生成所有 .strm 文件，覆盖已存在的文件。此操作不会修改任务的持久配置。</p>
-                            <button onclick="triggerStrmFullOverwrite('${taskId}')" class="btn btn-primary text-sm" ${task.status !== 'IDLE' ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
+                            <button onclick="triggerStrmFullOverwrite('${escapeHtml(taskId)}')" class="btn btn-primary text-sm" ${['RUNNING', 'QUEUED'].includes(task.status) ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
                                 <i class="fas fa-bolt"></i>立即执行
                             </button>
                         </div>
@@ -864,7 +873,7 @@ function showStrmAdvancedTools(taskId) {
                         <div class="flex-1">
                             <h4 class="font-bold text-lg mb-1">重构历史缓存</h4>
                             <p class="text-sm text-gray-600 mb-3">扫描目标端已存在的 .strm 文件并回填缓存树。可避免升级后重复生成已存在的文件。</p>
-                            <button onclick="triggerStrmReconstruct('${taskId}')" class="btn btn-secondary text-sm" ${task.status !== 'IDLE' ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
+                            <button onclick="triggerStrmReconstruct('${escapeHtml(taskId)}')" class="btn btn-secondary text-sm" ${['RUNNING', 'QUEUED'].includes(task.status) ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
                                 <i class="fas fa-hammer"></i>开始重构
                             </button>
                         </div>

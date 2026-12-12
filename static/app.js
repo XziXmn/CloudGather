@@ -6,6 +6,32 @@ let queueCache = [];
 let currentView = 'dashboard';
 let taskFormDirty = false; // 表单是否已修改
 
+/**
+ * HTML 转义：所有插入 innerHTML 的动态文本都必须经过它。
+ */
+function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * 用于 HTML 属性内嵌 JS 字符串的参数：先做 JS 转义，再做 HTML 转义。
+ */
+function escapeJsAttr(value) {
+    const escaped = String(value === null || value === undefined ? '' : value)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'");
+    return escapeHtml(escaped);
+}
+
+window.escapeHtml = escapeHtml;
+window.escapeJsAttr = escapeJsAttr;
+
 function applyTheme(theme) {
     document.body.setAttribute('data-theme', theme);
     const toggle = document.getElementById('themeToggle');
@@ -107,7 +133,7 @@ async function loadSystemStatus() {
             const recentHtml = data.recent_tasks.map(t => {
                 const time = t.last_run_time ? new Date(t.last_run_time).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'}) : '-';
                 return `<div class="flex items-center justify-between py-1 border-b border-gray-100 dark:border-gray-700 last:border-0">
-                    <span class="truncate flex-1" title="${t.name}">${t.name}</span>
+                    <span class="truncate flex-1" title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</span>
                     <span class="text-xs text-gray-500 ml-2">${time}</span>
                 </div>`;
             }).join('');
@@ -197,7 +223,7 @@ function renderTasks(tasks) {
         // 根据调度类型显示不同信息
         let scheduleInfo = '';
         if (task.schedule_type === 'CRON') {
-            scheduleInfo = `<div class="flex items-center"><i class="fas fa-calendar-alt text-purple-500 mr-2"></i><code class="px-2 py-1 bg-gray-100 rounded text-xs font-mono">${task.cron_expression}</code></div>`;
+            scheduleInfo = `<div class="flex items-center"><i class="fas fa-calendar-alt text-purple-500 mr-2"></i><code class="px-2 py-1 bg-gray-100 rounded text-xs font-mono">${escapeHtml(task.cron_expression)}</code></div>`;
         } else {
             scheduleInfo = `<div class="flex items-center"><i class="fas fa-clock text-yellow-500 mr-2"></i><span>间隔：${formatInterval(task.interval)}</span></div>`;
         }
@@ -299,11 +325,11 @@ function renderTasks(tasks) {
         }
         
         return `
-        <div class="task-card" data-task-id="${task.id}">
+        <div class="task-card" data-task-id="${escapeHtml(task.id)}">
             <div class="flex items-start justify-between mb-3">
                 <div class="flex-1">
                     <div class="flex items-center gap-3 mb-1">
-                        <h4 class="text-lg font-bold">${task.name}</h4>
+                        <h4 class="text-lg font-bold">${escapeHtml(task.name)}</h4>
                         <span class="status-badge-container">${getStatusBadge(task.status)}</span>
                         ${(task.target_type || 'LOCAL') === 'WEBDAV' ? '<span class="text-xs px-2 py-1 bg-cyan-100 text-cyan-600 rounded" title="WebDAV 目标"><i class="fas fa-cloud-arrow-up mr-1"></i>WebDAV</span>' : ''}
                         ${task.is_slow_storage ? '<span class="text-xs px-2 py-1 bg-orange-100 text-orange-600 rounded" title="网络云盘优化"><i class="fas fa-hdd mr-1"></i>云盘</span>' : ''}
@@ -313,16 +339,16 @@ function renderTasks(tasks) {
                 <div class="flex items-center gap-2" title="${task.enabled ? '任务已启用' : '任务已禁用'}">
                     <span class="text-sm text-gray-600">${task.enabled ? '已启用' : '已禁用'}</span>
                     <label class="toggle-switch">
-                        <input type="checkbox" ${task.enabled ? 'checked' : ''} onchange="toggleTaskEnabled('${task.id}', this.checked)">
+                        <input type="checkbox" ${task.enabled ? 'checked' : ''} onchange="toggleTaskEnabled('${escapeHtml(task.id)}', this.checked)">
                         <span class="toggle-slider"></span>
                     </label>
                 </div>
             </div>
             <div class="mb-3">
                 <div class="flex items-center text-sm text-gray-600">
-                    <div class="flex items-center"><i class="fas fa-folder-open text-blue-500 mr-2"></i><span class="font-mono">${task.source_path}</span></div>
+                    <div class="flex items-center"><i class="fas fa-folder-open text-blue-500 mr-2"></i><span class="font-mono">${escapeHtml(task.source_path)}</span></div>
                     <span class="mx-1 text-gray-400">→</span>
-                    <div class="flex items-center"><i class="fas fa-folder text-green-500 mr-2"></i><span class="font-mono">${task.target_path}</span></div>
+                    <div class="flex items-center"><i class="fas fa-folder text-green-500 mr-2"></i><span class="font-mono">${escapeHtml(task.target_path)}</span></div>
                 </div>
                 ${filterInfo}
                 ${deleteInfo}
@@ -333,11 +359,11 @@ function renderTasks(tasks) {
                 ${task.next_run_time ? `<span class="text-xs text-blue-600"><i class="fas fa-clock mr-1"></i>下次: ${new Date(task.next_run_time).toLocaleString()}</span>` : ''}
             </div>
             <div class="flex gap-2 flex-wrap mt-3">
-                <button onclick="triggerTask('${task.id}')" class="btn btn-primary text-sm" ${task.status !== 'IDLE' ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}><i class="fas fa-play"></i>立即运行</button>
-                <button onclick="openLogWindow('${task.id}', '${task.name.replace(/'/g, "''")} 日志')" class="btn btn-secondary text-sm"><i class="fas fa-terminal"></i>查看日志</button>
-                <button onclick="showAdvancedTools('${task.id}')" class="btn btn-secondary text-sm"><i class="fas fa-wrench"></i>高级工具</button>
-                <button onclick="editTask('${task.id}')" class="btn btn-secondary text-sm"><i class="fas fa-edit"></i>编辑</button>
-                <button onclick="deleteTask('${task.id}', '${task.name.replace(/'/g, "''")}')" class="btn btn-secondary text-sm border-red-500 text-red-500"><i class="fas fa-trash"></i>删除</button>
+                <button onclick="triggerTask('${escapeHtml(task.id)}')" class="btn btn-primary text-sm" ${(['RUNNING', 'QUEUED'].includes(task.status) || !task.enabled) ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}><i class="fas fa-play"></i>立即运行</button>
+                <button onclick="openLogWindow('${escapeHtml(task.id)}', '${escapeJsAttr(task.name)} 日志')" class="btn btn-secondary text-sm"><i class="fas fa-terminal"></i>查看日志</button>
+                <button onclick="showAdvancedTools('${escapeHtml(task.id)}')" class="btn btn-secondary text-sm"><i class="fas fa-wrench"></i>高级工具</button>
+                <button onclick="editTask('${escapeHtml(task.id)}')" class="btn btn-secondary text-sm"><i class="fas fa-edit"></i>编辑</button>
+                <button onclick="deleteTask('${escapeHtml(task.id)}', '${escapeJsAttr(task.name)}')" class="btn btn-secondary text-sm border-red-500 text-red-500"><i class="fas fa-trash"></i>删除</button>
             </div>
             ${progressBar}
             ${statsInfo}
@@ -369,8 +395,11 @@ function renderQueueTab(queue) {
             <div class="flex items-center gap-4">
                 <div class="h-10 w-10 rounded-full bg-yellow-100 flex items-center justify-center text-yellow-700 font-bold">${index + 1}</div>
                 <div class="flex-1">
-                    <h4 class="font-bold">${task.name}</h4>
-                    <p class="text-sm text-gray-500">${task.source_path} → ${task.target_path}</p>
+                    <div class="flex items-center gap-2">
+                        <h4 class="font-bold">${escapeHtml(task.name)}</h4>
+                        ${((task.system_key || 'sync') === 'strm') ? '<span class="text-xs px-2 py-1 bg-purple-100 text-purple-600 rounded"><i class="fas fa-film mr-1"></i>STRM</span>' : '<span class="text-xs px-2 py-1 bg-blue-100 text-blue-600 rounded"><i class="fas fa-sync mr-1"></i>同步</span>'}
+                    </div>
+                    <p class="text-sm text-gray-500">${escapeHtml(task.source_path || task.source_dir || '')} → ${escapeHtml(task.target_path || task.target_dir || '')}</p>
                 </div>
                 ${getStatusBadge(task.status)}
             </div>
@@ -391,8 +420,11 @@ function renderQueueModal(queue = []) {
             <div class="flex items-center gap-4">
                 <div class="h-10 w-10 rounded-full bg-yellow-100 flex items-center justify-center text-yellow-700 font-bold">${index + 1}</div>
                 <div class="flex-1">
-                    <h4 class="font-bold">${task.name}</h4>
-                    <p class="text-sm text-gray-500">${task.source_path} → ${task.target_path}</p>
+                    <div class="flex items-center gap-2">
+                        <h4 class="font-bold">${escapeHtml(task.name)}</h4>
+                        ${((task.system_key || 'sync') === 'strm') ? '<span class="text-xs px-2 py-1 bg-purple-100 text-purple-600 rounded"><i class="fas fa-film mr-1"></i>STRM</span>' : '<span class="text-xs px-2 py-1 bg-blue-100 text-blue-600 rounded"><i class="fas fa-sync mr-1"></i>同步</span>'}
+                    </div>
+                    <p class="text-sm text-gray-500">${escapeHtml(task.source_path || task.source_dir || '')} → ${escapeHtml(task.target_path || task.target_dir || '')}</p>
                 </div>
                 ${getStatusBadge(task.status)}
             </div>
@@ -411,7 +443,7 @@ function showNotification(message, type = 'info') {
     notification.innerHTML = `
         <div class="flex flex-col items-center gap-2">
             <i class="fas ${type === 'success' ? 'fa-check-circle' : type === 'error' ? 'fa-times-circle' : 'fa-info-circle'} text-2xl"></i>
-            <div class="font-bold">${message}</div>
+            <div class="font-bold">${escapeHtml(message)}</div>
         </div>
     `;
     document.body.appendChild(notification);
@@ -1195,8 +1227,8 @@ function showAdvancedTools(taskId) {
                 <button class="btn btn-secondary text-sm" onclick="closeAdvancedTools()"><i class="fas fa-times"></i>关闭</button>
             </div>
             <div class="mb-4">
-                <p class="text-sm text-gray-600 mb-2">任务: <span class="font-bold">${task.name}</span></p>
-                <p class="text-xs text-gray-500">${task.source_path} → ${task.target_path}</p>
+                <p class="text-sm text-gray-600 mb-2">任务: <span class="font-bold">${escapeHtml(task.name)}</span></p>
+                <p class="text-xs text-gray-500">${escapeHtml(task.source_path)} → ${escapeHtml(task.target_path)}</p>
             </div>
             <div class="space-y-3">
                 <div class="border border-gray-200 rounded-lg p-4 hover:border-blue-300 transition-colors">
@@ -1205,7 +1237,7 @@ function showAdvancedTools(taskId) {
                         <div class="flex-1">
                             <h4 class="font-bold text-lg mb-1">全量覆盖更新</h4>
                             <p class="text-sm text-gray-600 mb-3">强制覆盖所有已存在的同名文件，不删除目标多余文件。此操作不会修改任务的持久配置。</p>
-                            <button onclick="triggerFullOverwrite('${taskId}')" class="btn btn-primary text-sm" ${task.status !== 'IDLE' ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
+                            <button onclick="triggerFullOverwrite('${escapeHtml(taskId)}')" class="btn btn-primary text-sm" ${['RUNNING', 'QUEUED'].includes(task.status) ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
                                 <i class="fas fa-bolt"></i>立即执行
                             </button>
                         </div>
@@ -1218,7 +1250,7 @@ function showAdvancedTools(taskId) {
                         <div class="flex-1">
                             <h4 class="font-bold text-lg mb-1">重构历史缓存</h4>
                             <p class="text-sm text-gray-600 mb-3">扫描目标端已存在的文件并回填缓存树。适用于老用户升级或手动维护目标端后的状态同步，可避免重复同步。</p>
-                            <button onclick="triggerReconstruct('${taskId}')" class="btn btn-secondary text-sm" ${task.status !== 'IDLE' ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
+                            <button onclick="triggerReconstruct('${escapeHtml(taskId)}')" class="btn btn-secondary text-sm" ${['RUNNING', 'QUEUED'].includes(task.status) ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>
                                 <i class="fas fa-hammer"></i>开始重构
                             </button>
                         </div>
@@ -1400,7 +1432,7 @@ async function loadHistory() {
         container.innerHTML = history.map(item => {
             const time = new Date(item.timestamp).toLocaleString();
             let statusClass = 'bg-gray-100 text-gray-600';
-            let statusText = item.status;
+            let statusText = escapeHtml(item.status);
             
             if (item.status === 'SYNCED') { statusClass = 'bg-green-100 text-green-700'; statusText = '同步成功'; }
             else if (item.status === 'SKIPPED') { statusClass = 'bg-blue-100 text-blue-700'; statusText = '跳过'; }
@@ -1416,8 +1448,8 @@ async function loadHistory() {
                     <td class="px-4 py-3">
                         <span class="px-2 py-1 rounded-md font-bold text-xs ${statusClass}">${statusText}${countBadge}</span>
                     </td>
-                    <td class="px-4 py-3 truncate max-w-xs" title="${item.path}">${item.path}</td>
-                    <td class="px-4 py-3 text-xs text-gray-400">${item.details || '-'}</td>
+                    <td class="px-4 py-3 truncate max-w-xs" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</td>
+                    <td class="px-4 py-3 text-xs text-gray-400">${escapeHtml(item.details || '-')}</td>
                 </tr>
             `;
         }).join('');
@@ -1503,10 +1535,16 @@ async function loadOpenListConfig() {
             if (data.success && data.config) {
                 document.getElementById('openlist-url').value = data.config.url || '';
                 document.getElementById('openlist-username').value = data.config.username || '';
-                document.getElementById('openlist-password').value = ''; // 不回显密码
+                const passwordInput = document.getElementById('openlist-password');
+                const tokenInput = document.getElementById('openlist-token');
+                passwordInput.value = ''; // 不回显密码
+                passwordInput.placeholder = data.config.has_password ? '已保存，留空保持不变' : '输入密码';
+                tokenInput.value = ''; // 不回显 Token
+                tokenInput.placeholder = data.config.has_token ? '已保存，留空保持不变' : '留空将使用用户名密码登录获取';
+                window.__openlistHasPassword = !!data.config.has_password;
+                window.__openlistHasToken = !!data.config.has_token;
                 // 添加密码状态提示
                 updatePasswordStatusHint();
-                document.getElementById('openlist-token').value = data.config.token || '';
                 document.getElementById('openlist-public-url').value = data.config.public_url || '';
             }
         }
@@ -1523,7 +1561,10 @@ async function loadWebDavConfig() {
             if (data.success && data.config) {
                 document.getElementById('webdav-url').value = data.config.url || '';
                 document.getElementById('webdav-username').value = data.config.username || '';
-                document.getElementById('webdav-password').value = '';
+                const webdavPasswordInput = document.getElementById('webdav-password');
+                webdavPasswordInput.value = '';
+                webdavPasswordInput.placeholder = data.config.has_password ? '已保存，留空保持不变' : '输入密码';
+                window.__webdavHasPassword = !!data.config.has_password;
                 document.getElementById('webdav-root-path').value = data.config.root_path || '/';
                 document.getElementById('webdav-timeout').value = data.config.timeout || 30;
             }
@@ -1604,10 +1645,8 @@ async function saveAllSettings() {
             
             if (data.every(d => d.success)) {
                 showNotification('所有设置已保存', 'success');
-                // 清空密码框并更新状态提示
-                document.getElementById('openlist-password').value = '';
-                document.getElementById('webdav-password').value = '';
-                updatePasswordStatusHint();
+                // 重新加载配置以刷新 has_* 状态（不回显明文）
+                await Promise.all([loadOpenListConfig(), loadWebDavConfig()]);
             } else {
                 const errors = data.filter(d => !d.success).map(d => d.error).join('; ');
                 showNotification('部分设置保存失败: ' + errors, 'error');
@@ -1663,9 +1702,8 @@ async function saveOpenListConfig() {
         const result = await response.json();
         if (result.success) {
             showNotification('OpenList 配置已保存', 'success');
-            // 清空密码输入框并更新状态提示（已保存到后端）
-            document.getElementById('openlist-password').value = '';
-            updatePasswordStatusHint();
+            // 重新加载配置以刷新 has_* 状态（不回显明文）
+            await loadOpenListConfig();
         } else {
             showNotification(result.error || '保存失败', 'error');
         }
@@ -1680,18 +1718,23 @@ async function saveOpenListConfig() {
  */
 function updatePasswordStatusHint() {
     const passwordInput = document.getElementById('openlist-password');
+    if (!passwordInput) return;
     const hintElement = document.getElementById('password-status-hint');
-    
+    const hasPassword = !!window.__openlistHasPassword;
+    const hintText = hasPassword
+        ? '密码已保存，如需修改请重新输入'
+        : '尚未保存密码，请填写后保存';
+
     if (!hintElement) {
         // 创建提示元素
         const hint = document.createElement('div');
         hint.id = 'password-status-hint';
         hint.className = 'text-xs text-gray-500 mt-1 flex items-center';
-        hint.innerHTML = '<i class="fas fa-info-circle mr-1"></i>密码已保存，如需修改请重新输入';
+        hint.innerHTML = '<i class="fas fa-info-circle mr-1"></i>' + hintText;
         passwordInput.parentNode.appendChild(hint);
     } else {
         // 更新提示文本
-        hintElement.innerHTML = '<i class="fas fa-info-circle mr-1"></i>密码已保存，如需修改请重新输入';
+        hintElement.innerHTML = '<i class="fas fa-info-circle mr-1"></i>' + hintText;
     }
 }
 
@@ -1747,15 +1790,15 @@ async function testOpenListConnection() {
         
         const result = await response.json();
         if (result.success) {
-            statusEl.innerHTML = '<i class="fas fa-check-circle text-green-500"></i> <span class="text-green-600">' + result.message + '</span>';
-            showNotification('OpenList 连接测试成功: ' + result.message, 'success');
+            statusEl.innerHTML = '<i class="fas fa-check-circle text-green-500"></i> <span class="text-green-600">' + escapeHtml(result.message) + '</span>';
+            showNotification('OpenList 连接测试成功: ' + (result.message || ''), 'success');
         } else {
-            statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + (result.error || '未知错误') + '</span>';
+            statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + escapeHtml(result.error || '未知错误') + '</span>';
             showNotification('连接失败: ' + (result.error || '未知错误'), 'error');
         }
     } catch (error) {
         console.error('测试 OpenList 连接失败:', error);
-        statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + error.message + '</span>';
+        statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + escapeHtml(error.message) + '</span>';
         showNotification('连接测试失败: ' + error.message, 'error');
     }
 }
@@ -1785,15 +1828,15 @@ async function testWebDavConnection() {
         });
         const result = await response.json();
         if (result.success) {
-            statusEl.innerHTML = '<i class="fas fa-check-circle text-green-500"></i> <span class="text-green-600">' + result.message + '</span>';
+            statusEl.innerHTML = '<i class="fas fa-check-circle text-green-500"></i> <span class="text-green-600">' + escapeHtml(result.message) + '</span>';
             showNotification(result.message, 'success');
         } else {
-            statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + (result.error || '未知错误') + '</span>';
+            statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + escapeHtml(result.error || '未知错误') + '</span>';
             showNotification('WebDAV 连接失败: ' + (result.error || '未知错误'), 'error');
         }
     } catch (error) {
         console.error('测试 WebDAV 连接失败:', error);
-        statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + error.message + '</span>';
+        statusEl.innerHTML = '<i class="fas fa-times-circle text-red-500"></i> <span class="text-red-600">连接失败: ' + escapeHtml(error.message) + '</span>';
         showNotification('WebDAV 连接测试失败: ' + error.message, 'error');
     }
 }

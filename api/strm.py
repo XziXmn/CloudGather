@@ -1,12 +1,14 @@
 """
 STRM 任务管理 API 蓝图
 """
+import copy
 import logging
 import threading
 from typing import Dict
 from flask import Blueprint, jsonify, request
 
-from core.models import StrmTask
+from api.context import get_log_handler, get_scheduler
+from core.models import ScheduleType, StrmMode, StrmTask
 from core.strm_generator import StrmGenerator
 
 strm_bp = Blueprint('strm', __name__)
@@ -19,9 +21,15 @@ def init_strm_bp(scheduler, log_handler):
 
 
 def _task_to_dict(task: StrmTask) -> dict:
-    """将 STRM 任务对象转换为字典"""
-    scheduler = strm_bp.scheduler
+    """将 STRM 任务对象转换为字典（凭据永不回显）"""
+    scheduler = get_scheduler(strm_bp)
     data = task.to_dict()
+
+    # 凭据脱敏：只暴露是否已配置
+    for field in ('openlist_password', 'openlist_token'):
+        value = data.get(field) or ''
+        data[field] = ''
+        data[f'has_{field}'] = bool(str(value).strip())
     
     # 添加下次执行时间
     job_id = f"strm_{task.id}"
@@ -42,6 +50,29 @@ def _task_to_dict(task: StrmTask) -> dict:
     return data
 
 
+def _parse_schedule_type(value) -> ScheduleType:
+    """把字符串转换为调度类型枚举"""
+    normalized = (value or '').strip().upper()
+    if normalized not in ('INTERVAL', 'CRON'):
+        raise ValueError(f"无效的调度类型: {value}")
+    return ScheduleType[normalized]
+
+
+def _parse_strm_mode(value) -> StrmMode:
+    """把字符串转换为 STRM 生成模式枚举"""
+    if isinstance(value, StrmMode):
+        return value
+    key = str(value or '').strip().upper().replace('_', '')
+    mapping = {
+        'ALISTURL': StrmMode.ALIST_URL,
+        'RAWURL': StrmMode.RAW_URL,
+        'ALISTPATH': StrmMode.ALIST_PATH,
+    }
+    if key not in mapping:
+        raise ValueError(f"无效的生成模式: {value}")
+    return mapping[key]
+
+
 def _parse_bool(value, default=False):
     """解析布尔值"""
     if isinstance(value, bool):
@@ -54,7 +85,7 @@ def _parse_bool(value, default=False):
 @strm_bp.route('/strm/tasks', methods=['GET', 'POST'])
 def api_strm_tasks():
     """获取所有 STRM 任务或创建新任务"""
-    scheduler = strm_bp.scheduler
+    scheduler = get_scheduler(strm_bp)
     
     if request.method == 'GET':
         tasks = [_task_to_dict(t) for t in scheduler.strm_tasks.values()]
@@ -162,8 +193,8 @@ def api_strm_tasks():
         # 保存配置
         scheduler.save_strm_tasks()
         
-        if strm_bp.log_handler:
-            strm_bp.log_handler(f"✓ STRM 任务添加完成: {task.name}")
+        if get_log_handler(strm_bp):
+            get_log_handler(strm_bp)(f"✓ STRM 任务添加完成: {task.name}")
         
         return jsonify({'success': True, 'task': _task_to_dict(task)})
         
@@ -177,7 +208,7 @@ def api_strm_tasks():
 @strm_bp.route('/strm/tasks/<task_id>', methods=['GET', 'PUT', 'DELETE'])
 def api_strm_task(task_id: str):
     """获取、更新或删除指定的 STRM 任务"""
-    scheduler = strm_bp.scheduler
+    scheduler = get_scheduler(strm_bp)
     
     if task_id not in scheduler.strm_tasks:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
@@ -201,8 +232,8 @@ def api_strm_task(task_id: str):
         # 保存配置
         scheduler.save_strm_tasks()
         
-        if strm_bp.log_handler:
-            strm_bp.log_handler(f"✓ STRM 任务已移除: {task.name}")
+        if get_log_handler(strm_bp):
+            get_log_handler(strm_bp)(f"✓ STRM 任务已移除: {task.name}")
         
         return jsonify({'success': True})
     
@@ -215,6 +246,8 @@ def api_strm_task(task_id: str):
         old_interval = task.interval
         old_cron = task.cron_expression
         old_schedule_type = task.schedule_type
+        old_openlist_url = task.openlist_url
+        old_openlist_username = task.openlist_username
         
         try:
             # 更新字段
@@ -227,7 +260,10 @@ def api_strm_task(task_id: str):
             if 'interval' in data:
                 task.interval = int(data['interval'])
             if 'schedule_type' in data:
-                task.schedule_type = data['schedule_type']
+                try:
+                    task.schedule_type = _parse_schedule_type(data['schedule_type'])
+                except ValueError as exc:
+                    return jsonify({'success': False, 'error': str(exc)}), 400
             if 'cron_expression' in data:
                 task.cron_expression = data['cron_expression']
             if 'enabled' in data:
@@ -238,16 +274,31 @@ def api_strm_task(task_id: str):
                 task.openlist_url = data['openlist_url']
             if 'openlist_username' in data:
                 task.openlist_username = data['openlist_username']
-            if 'openlist_password' in data:
-                task.openlist_password = data['openlist_password']
-            if 'openlist_token' in data:
-                task.openlist_token = data['openlist_token']
             if 'openlist_public_url' in data:
                 task.openlist_public_url = data['openlist_public_url']
             
+            # 凭据：身份变化时必须清空，避免把旧凭据发到新服务器
+            identity_changed = (
+                task.openlist_url != old_openlist_url
+                or task.openlist_username != old_openlist_username
+            )
+            new_password = str(data.get('openlist_password') or '').strip()
+            new_token = str(data.get('openlist_token') or '').strip()
+            if new_password:
+                task.openlist_password = new_password
+            elif identity_changed:
+                task.openlist_password = None
+            if new_token:
+                task.openlist_token = new_token
+            elif identity_changed:
+                task.openlist_token = None
+
             # STRM 配置
             if 'mode' in data:
-                task.mode = data['mode']
+                try:
+                    task.mode = _parse_strm_mode(data['mode'])
+                except ValueError as exc:
+                    return jsonify({'success': False, 'error': str(exc)}), 400
             if 'flatten_mode' in data:
                 task.flatten_mode = _parse_bool(data['flatten_mode'], False)
             if 'subtitle' in data:
@@ -302,8 +353,8 @@ def api_strm_task(task_id: str):
             # 保存配置
             scheduler.save_strm_tasks()
             
-            if strm_bp.log_handler:
-                strm_bp.log_handler(f"✓ STRM 任务已更新: {task.name}")
+            if get_log_handler(strm_bp):
+                get_log_handler(strm_bp)(f"✓ STRM 任务已更新: {task.name}")
             
             return jsonify({'success': True, 'task': _task_to_dict(task)})
             
@@ -317,29 +368,28 @@ def api_strm_task(task_id: str):
 @strm_bp.route('/strm/tasks/<task_id>/trigger', methods=['POST'])
 def api_trigger_strm_task(task_id: str):
     """立即触发 STRM 任务执行"""
-    scheduler = strm_bp.scheduler
+    scheduler = get_scheduler(strm_bp)
     
     if task_id not in scheduler.strm_tasks:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
     
     task = scheduler.strm_tasks[task_id]
-    
-    if task.status.value != 'IDLE':
-        return jsonify({'success': False, 'error': f'任务状态非空闲，无法立即执行 (状态: {task.status.value})'}), 400
-    
-    # 手动触发
-    scheduler._on_task_triggered(task_id, system_key='strm')
-    
-    if strm_bp.log_handler:
-        strm_bp.log_handler(f"⚡ 手动触发 STRM 任务: {task.name}")
-    
+
+    ok, reason = scheduler.enqueue_task(task_id, 'strm', trigger_source='manual')
+    if not ok:
+        return jsonify({'success': False, 'error': reason or '任务状态非空闲，无法立即执行'}), 400
+
+    log_handler = get_log_handler(strm_bp)
+    if log_handler:
+        log_handler(f"⚡ 手动触发 STRM 任务: {task.name}")
+
     return jsonify({'success': True})
 
 
 @strm_bp.route('/strm/tasks/<task_id>/toggle', methods=['POST'])
 def api_toggle_strm_task(task_id: str):
     """启用/禁用 STRM 任务"""
-    scheduler = strm_bp.scheduler
+    scheduler = get_scheduler(strm_bp)
     
     if task_id not in scheduler.strm_tasks:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
@@ -360,8 +410,8 @@ def api_toggle_strm_task(task_id: str):
     scheduler.save_strm_tasks()
     
     status_text = "启用" if task.enabled else "禁用"
-    if strm_bp.log_handler:
-        strm_bp.log_handler(f"✓ STRM 任务已{status_text}: {task.name}")
+    if get_log_handler(strm_bp):
+        get_log_handler(strm_bp)(f"✓ STRM 任务已{status_text}: {task.name}")
     
     return jsonify({'success': True, 'enabled': task.enabled})
 
@@ -369,8 +419,8 @@ def api_toggle_strm_task(task_id: str):
 @strm_bp.route('/strm/tasks/<task_id>/full-overwrite', methods=['POST'])
 def api_strm_full_overwrite(task_id: str):
     """触发全量覆盖生成"""
-    scheduler = strm_bp.scheduler
-    log_handler = strm_bp.log_handler
+    scheduler = get_scheduler(strm_bp)
+    log_handler = get_log_handler(strm_bp)
     
     if task_id not in scheduler.strm_tasks:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
@@ -382,9 +432,11 @@ def api_strm_full_overwrite(task_id: str):
     def run_full_overwrite():
         try:
             log_handler(f"🚀 开始对 STRM 任务「{task.name}」执行全量覆盖生成...")
-            generator = StrmGenerator(task, scheduler.db)
-            generator.task.overwrite = True # 临时覆盖
-            generator.run(log_callback=log_handler)
+            # 使用浅拷贝，避免并发运行期间污染任务配置
+            overwrite_task = copy.copy(task)
+            overwrite_task.overwrite = True
+            generator = StrmGenerator(overwrite_task, log_callback=log_handler, db=scheduler.db)
+            generator.run()
             log_handler(f"✅ 任务「{task.name}」全量覆盖生成完成")
         except Exception as e:
             log_handler(f"❌ 任务「{task.name}」执行失败: {e}")
@@ -396,8 +448,8 @@ def api_strm_full_overwrite(task_id: str):
 @strm_bp.route('/strm/tasks/<task_id>/reconstruct', methods=['POST'])
 def api_strm_reconstruct(task_id: str):
     """重构 STRM 任务缓存"""
-    scheduler = strm_bp.scheduler
-    log_handler = strm_bp.log_handler
+    scheduler = get_scheduler(strm_bp)
+    log_handler = get_log_handler(strm_bp)
     
     if task_id not in scheduler.strm_tasks:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
@@ -409,7 +461,7 @@ def api_strm_reconstruct(task_id: str):
     def run_reconstruction():
         try:
             log_handler(f"🛠 开始对 STRM 任务「{task.name}」执行缓存重构...")
-            generator = StrmGenerator(task, scheduler.db)
+            generator = StrmGenerator(task, log_callback=log_handler, db=scheduler.db)
             generator.reconstruct_cache_from_target(log_callback=log_handler)
             log_handler(f"✅ 任务「{task.name}」缓存重构完成")
         except Exception as e:

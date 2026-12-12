@@ -17,7 +17,7 @@ function openLogWindow(logId, title) {
             <div class="log-header">
                 <div class="flex items-center gap-2">
                     <i class="fas fa-terminal"></i>
-                    <span class="font-bold">${title}</span>
+                    <span class="font-bold">${escapeHtml(title)}</span>
                 </div>
                 <div class="flex items-center gap-2 text-sm">
                     <button class="btn btn-secondary" onclick="clearLogs('${logId}')"><i class="fas fa-eraser"></i>清空</button>
@@ -66,7 +66,7 @@ async function loadLogsFor(logId) {
         if (logs.length === 0) {
             container.innerHTML = '<div class="text-gray-400">暂无日志</div>';
         } else {
-            container.innerHTML = logs.map(log => `<div class="mb-1">${log}</div>`).join('');
+            container.innerHTML = logs.map(log => `<div class="mb-1">${escapeHtml(log)}</div>`).join('');
             // 智能滚动：只有当 logAutoScroll[logId] 为 true 时才自动滚动到底部
             if (logAutoScroll[logId] !== false) {
                 container.scrollTop = container.scrollHeight;

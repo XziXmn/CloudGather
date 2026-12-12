@@ -9,6 +9,7 @@ import time
 import shutil
 import hashlib
 import posixpath
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional, Tuple, Any
@@ -16,6 +17,27 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.models import COPY_MODES
 from core.webdav_client import WebDavClient
+
+
+def validate_source_target_relation(source_dir, target_dir) -> tuple[bool, str]:
+    """校验源目录与目标目录的关系。
+
+    禁止两者相同、互相嵌套：否则同步会把目标当成新的源文件无限复制，
+    或者覆盖/删除源目录里的内容。
+    """
+    try:
+        source = Path(source_dir).resolve()
+        target = Path(target_dir).resolve()
+    except Exception as exc:
+        return False, f"路径解析失败: {exc}"
+
+    if source == target:
+        return False, "源目录与目标目录不能相同"
+    if source in target.parents:
+        return False, "目标目录不能位于源目录内部"
+    if target in source.parents:
+        return False, "源目录不能位于目标目录内部"
+    return True, ""
 
 
 class FileSyncer:
@@ -54,7 +76,11 @@ class FileSyncer:
         # 确保目录存在
         if not self.source_dir.exists():
             raise ValueError(f"源目录不存在: {self.source_dir}")
-        
+
+        ok, reason = validate_source_target_relation(self.source_dir, self.target_dir)
+        if not ok:
+            raise ValueError(reason)
+
         self.target_dir.mkdir(parents=True, exist_ok=True)
     
     def should_ignore(self, file_path: Path) -> bool:
@@ -360,37 +386,65 @@ class FileSyncer:
                         log_callback(f"已跳过: {source_file.name} (文件活动中)")
                     return "Skipped (Active)"
                 
-                # 6. 准备临时文件路径
+                # 6. 准备临时文件路径（唯一名称，避免并发任务互相覆盖）
                 target_file.parent.mkdir(parents=True, exist_ok=True)
-                temp_file = target_file.parent / f".tmp_{target_file.name}"
-                
-                # 7. 复制文件
+                temp_file = target_file.parent / f".cg_tmp_{uuid.uuid4().hex[:8]}_{target_file.name}"
+
                 copy_mode = (copy_mode or "COPY").upper()
                 if copy_mode not in COPY_MODES:
                     copy_mode = "COPY"
                 action_name = self._copy_mode_label(copy_mode)
+
+                # 硬链接模式下，目标已与源是同一 inode 时无需重复写入
+                if copy_mode == "HARDLINK":
+                    try:
+                        if os.path.lexists(str(target_file)) and os.path.samefile(source_file, target_file):
+                            if log_callback:
+                                log_callback(f"已跳过: {source_file.name} (硬链接已存在)")
+                            return "Skipped (Unchanged)"
+                    except OSError:
+                        pass
+
+                # 目标文件的并发改写保护：写入前记录状态，落盘前再次比对
+                target_before = self._snapshot_optional(target_file)
+
+                # 写入前快照源文件，写入后再次核对，检测复制过程中的并发改写
+                before = self._snapshot_file(source_file)
+
                 if log_callback:
                     log_callback(f"开始{action_name}: {source_file.name} ({self._format_size(file_size)})")
-                
-                self._write_target(source_file, temp_file, copy_mode)
-                
-                if log_callback:
-                    log_callback(f"{action_name}完成: {source_file.name}")
-                
-                # 8. 校验文件大小
-                temp_size = temp_file.stat().st_size
-                if temp_size != file_size:
-                    raise IOError(f"大小校验失败 (期望: {file_size}, 实际: {temp_size})")
-                
-                # 9. 原子化重命名
-                if target_file.exists():
-                    target_file.unlink()
-                
-                os.rename(temp_file, target_file)
-                
+
+                try:
+                    self._write_target(source_file, temp_file, copy_mode)
+
+                    if log_callback:
+                        log_callback(f"{action_name}完成: {source_file.name}")
+
+                    # 7. 校验大小
+                    temp_size = temp_file.stat().st_size
+                    if temp_size != file_size:
+                        raise IOError(f"大小校验失败 (期望: {file_size}, 实际: {temp_size})")
+
+                    after = self._snapshot_file(source_file)
+                    if after != before:
+                        raise IOError("源文件在复制过程中被改写，已放弃本次写入")
+
+                    # 8. 原子替换：os.replace 覆盖目标，失败时原目标保持不变
+                    target_after = self._snapshot_optional(target_file)
+                    if not overwrite_existing and target_after != target_before:
+                        raise IOError("目标文件在复制期间被外部修改，已放弃覆盖")
+                    os.replace(str(temp_file), str(target_file))
+                finally:
+                    # 只清理本次创建的临时文件，绝不动目标原文件
+                    try:
+                        if os.path.lexists(str(temp_file)):
+                            os.unlink(str(temp_file))
+                    except OSError:
+                        pass
+
                 if log_callback:
                     log_callback(f"✓ 同步成功: {source_file.name}")
-                
+
                 return "Success"
                 
             except Exception as e:
@@ -398,11 +452,11 @@ class FileSyncer:
                 if log_callback:
                     log_callback(f"✗ 同步出错 (第 {attempt + 1} 次尝试): {source_file.name} - {last_error}")
                 
-                # 清理临时文件
+                # 清理临时文件（lexists 可覆盖悬空软链接）
                 try:
-                    if 'temp_file' in locals() and temp_file.exists():
-                        temp_file.unlink()
-                except:
+                    if 'temp_file' in locals() and os.path.lexists(str(temp_file)):
+                        os.unlink(str(temp_file))
+                except OSError:
                     pass
                 
                 # 如果还有重试机会，等待一会再试
@@ -471,10 +525,9 @@ class FileSyncer:
             if thread_count > 1:
                 log_callback(f"多线程模式: {thread_count} 个线程")
         
-        # 0. 清理残留临时文件
-        self._cleanup_temp_files(log_callback)
-        
         # 收集所有需要同步的文件（固定递归模式）
+        # 注意：不再全树清扫 .tmp_*，避免误删其他任务/用户正在写入的临时文件；
+        # 本模块的临时文件带 .cg_tmp_ 唯一前缀，并在 finally 中自行清理。
         pattern = "**/*"
         file_tasks = []
         for source_file in self.source_dir.glob(pattern):
@@ -603,6 +656,29 @@ class FileSyncer:
         }.get(copy_mode, "复制")
 
     @staticmethod
+    def _snapshot_file(file_path: Path):
+        """记录文件关键元数据，用于检测并发改写。"""
+        stat = file_path.stat()
+        return (
+            int(getattr(stat, "st_size", 0)),
+            int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))),
+            int(getattr(stat, "st_ino", 0)),
+        )
+
+    @staticmethod
+    def _snapshot_optional(file_path: Path):
+        """文件不存在（含悬空链接）返回 None，存在则返回 lstat 关键元数据。"""
+        if not os.path.lexists(str(file_path)):
+            return None
+        stat = os.lstat(str(file_path))
+        return (
+            int(stat.st_mode),
+            int(getattr(stat, "st_size", 0)),
+            int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))),
+            int(getattr(stat, "st_ino", 0)),
+        )
+
+    @staticmethod
     def _write_target(source_file: Path, temp_file: Path, copy_mode: str):
         """按指定模式写入临时目标文件"""
         if copy_mode == "HARDLINK":
@@ -614,13 +690,13 @@ class FileSyncer:
         shutil.copy2(source_file, temp_file)
 
     def _cleanup_temp_files(self, log_callback: Optional[Callable[[str], None]] = None):
-        """清理目标目录中的临时文件"""
+        """清理本模块遗留的临时文件（保留方法供手动调用，不在每轮同步时执行）。"""
         if log_callback:
             log_callback("正在检查并清理未完成的临时文件...")
         
         cleanup_count = 0
         try:
-            for temp_file in self.target_dir.glob("**/.tmp_*"):
+            for temp_file in self.target_dir.glob("**/.cg_tmp_*"):
                 if temp_file.is_file():
                     try:
                         temp_file.unlink()

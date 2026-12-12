@@ -11,24 +11,26 @@ from typing import Dict, Optional
 from flask import Blueprint, jsonify, request
 from apscheduler.triggers.cron import CronTrigger
 
+from api.context import get_is_docker, get_log_handler, get_log_manager, get_scheduler
 from core.models import COPY_MODES, TARGET_TYPES, SyncTask
-from core.worker import FileSyncer
+from core.worker import FileSyncer, validate_source_target_relation
 
 tasks_bp = Blueprint('tasks', __name__)
 
 
-def init_tasks_bp(scheduler, log_handler, is_docker: bool, task_logs, log_lock):
+def init_tasks_bp(scheduler, log_handler, is_docker: bool, task_logs, log_lock, log_manager=None):
     """初始化任务蓝图，注入依赖"""
     tasks_bp.scheduler = scheduler
     tasks_bp.log_handler = log_handler
     tasks_bp.is_docker = is_docker
     tasks_bp.task_logs = task_logs
     tasks_bp.log_lock = log_lock
+    tasks_bp.log_manager = log_manager
 
 
 def _task_to_dict(task: SyncTask) -> dict:
     """将任务对象转换为字典"""
-    scheduler = tasks_bp.scheduler
+    scheduler = get_scheduler(tasks_bp)
     data = task.to_dict()
     # 添加下次执行时间
     next_run_time = scheduler.get_next_run_time(task.id)
@@ -86,7 +88,11 @@ def _validate_paths_for_request(source_path: str, target_path: str, target_type:
         return True, None
 
     target = Path(target_path)
-    
+
+    ok, reason = validate_source_target_relation(source, target)
+    if not ok:
+        return False, reason
+
     try:
         if not target.exists():
             target.mkdir(parents=True, exist_ok=True)
@@ -105,7 +111,7 @@ def _validate_paths_for_request(source_path: str, target_path: str, target_type:
 @tasks_bp.route('/tasks', methods=['GET', 'POST'])
 def api_tasks():
     """获取所有任务或创建新任务"""
-    scheduler = tasks_bp.scheduler
+    scheduler = get_scheduler(tasks_bp)
     
     if request.method == 'GET':
         tasks = [_task_to_dict(t) for t in scheduler.get_all_tasks()]
@@ -243,7 +249,7 @@ def api_tasks():
 @tasks_bp.route('/tasks/<task_id>', methods=['PUT', 'DELETE'])
 def api_task_detail(task_id: str):
     """更新或删除任务"""
-    scheduler = tasks_bp.scheduler
+    scheduler = get_scheduler(tasks_bp)
     task = scheduler.get_task(task_id)
     if not task:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
@@ -363,55 +369,50 @@ def api_task_detail(task_id: str):
 
 @tasks_bp.route('/tasks/<task_id>/trigger', methods=['POST'])
 def api_trigger_task(task_id: str):
-    """立即触发任务"""
-    scheduler = tasks_bp.scheduler
-    if scheduler.trigger_task_now(task_id):
+    """立即触发任务（ERROR 状态同样允许重试）"""
+    scheduler = get_scheduler(tasks_bp)
+    ok, reason = scheduler.enqueue_task(task_id, 'sync', trigger_source='manual')
+    if ok:
         return jsonify({'success': True})
-    return jsonify({'success': False, 'error': '任务状态非空闲或不存在'}), 400
+    return jsonify({'success': False, 'error': reason or '任务状态非空闲或不存在'}), 400
 
 
 @tasks_bp.route('/tasks/<task_id>/full-overwrite', methods=['POST'])
 def api_full_overwrite_task(task_id: str):
-    """全量覆盖：一次性强制覆盖所有已存在文件"""
-    scheduler = tasks_bp.scheduler
-    log_handler = tasks_bp.log_handler
-    
+    """全量覆盖：本次运行强制覆盖已存在文件（不修改任务配置）"""
+    scheduler = get_scheduler(tasks_bp)
+    log_handler = get_log_handler(tasks_bp)
+
     task = scheduler.get_task(task_id)
     if not task:
         return jsonify({'success': False, 'error': '任务不存在'}), 404
-    
-    if task.status.value != 'IDLE':
-        return jsonify({'success': False, 'error': '任务状态非空闲，无法执行'}), 400
-    
-    # 临时设置为覆盖模式
-    original_overwrite = task.overwrite_existing
-    task.overwrite_existing = True
-    
-    log_handler(f"🔥 开始执行全量覆盖: {task.name}")
-    
-    success = scheduler.trigger_task_now(task_id)
-    
-    if success:
-        # 在后台恢复原始设置
-        def reset_overwrite():
-            import time
-            time.sleep(1)
-            task.overwrite_existing = original_overwrite
-        threading.Thread(target=reset_overwrite, daemon=True).start()
-        
+
+    if log_handler:
+        log_handler(f"🔥 开始执行全量覆盖: {task.name}")
+
+    ok, reason = scheduler.enqueue_task(
+        task_id,
+        'sync',
+        trigger_source='manual_overwrite',
+        options={'overwrite_existing': True},
+    )
+    if ok:
         return jsonify({'success': True})
-    else:
-        task.overwrite_existing = original_overwrite
-        return jsonify({'success': False, 'error': '触发任务失败'}), 500
+    return jsonify({'success': False, 'error': reason or '触发任务失败'}), 400
 
 
 @tasks_bp.route('/logs', methods=['GET'])
 def api_logs():
-    """获取日志"""
-    task_logs = tasks_bp.task_logs
-    log_lock = tasks_bp.log_lock
-    
+    """获取日志（优先使用线程安全的 LogManager）"""
     task_id = request.args.get('task_id', 'general')
+    log_manager = get_log_manager(tasks_bp)
+    if log_manager is not None:
+        return jsonify({'logs': log_manager.get_logs(task_id)})
+
+    task_logs = getattr(tasks_bp, 'task_logs', {}) or {}
+    log_lock = getattr(tasks_bp, 'log_lock', None)
+    if log_lock is None:
+        return jsonify({'logs': list(task_logs.get(task_id, []))})
     with log_lock:
         logs = list(task_logs.get(task_id, []))
     return jsonify({'logs': logs})
@@ -420,10 +421,18 @@ def api_logs():
 @tasks_bp.route('/logs/clear', methods=['POST'])
 def api_clear_logs():
     """清除日志"""
-    task_logs = tasks_bp.task_logs
-    log_lock = tasks_bp.log_lock
-    
     task_id = request.args.get('task_id', 'general')
+    log_manager = get_log_manager(tasks_bp)
+    if log_manager is not None:
+        log_manager.clear(task_id)
+        return jsonify({'success': True})
+
+    task_logs = getattr(tasks_bp, 'task_logs', {}) or {}
+    log_lock = getattr(tasks_bp, 'log_lock', None)
+    if log_lock is None:
+        if task_id in task_logs:
+            task_logs[task_id] = []
+        return jsonify({'success': True})
     with log_lock:
         if task_id in task_logs:
             task_logs[task_id] = []
@@ -433,7 +442,7 @@ def api_clear_logs():
 @tasks_bp.route('/directories', methods=['GET'])
 def api_list_directories():
     """列出指定路径下的目录"""
-    is_docker = tasks_bp.is_docker
+    is_docker = get_is_docker(tasks_bp)
     path = request.args.get('path', '/')
     requested_path = path
     try:
@@ -623,7 +632,7 @@ def api_cron_validate():
 @tasks_bp.route('/history', methods=['GET'])
 def api_history():
     """获取历史记录"""
-    scheduler = tasks_bp.scheduler
+    scheduler = get_scheduler(tasks_bp)
     task_id = request.args.get('task_id')
     limit = int(request.args.get('limit', 100))
     offset = int(request.args.get('offset', 0))
@@ -638,7 +647,7 @@ def api_history():
 @tasks_bp.route('/history/file', methods=['GET'])
 def api_file_history():
     """获取单个文件的审计历史"""
-    scheduler = tasks_bp.scheduler
+    scheduler = get_scheduler(tasks_bp)
     task_id = request.args.get('task_id')
     path = request.args.get('path')
     
@@ -655,8 +664,8 @@ def api_file_history():
 @tasks_bp.route('/tasks/<task_id>/reconstruct', methods=['POST'])
 def api_reconstruct_task(task_id: str):
     """重构任务缓存（Result-driven Reconstruction）"""
-    scheduler = tasks_bp.scheduler
-    log_handler = tasks_bp.log_handler
+    scheduler = get_scheduler(tasks_bp)
+    log_handler = get_log_handler(tasks_bp)
     
     task = scheduler.get_task(task_id)
     if not task:
