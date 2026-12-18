@@ -931,11 +931,14 @@ class TaskScheduler:
             state = RunState.FAILED
             error_code = 'ALL_FILES_FAILED'
             retryable = 1
+        persisted_stats = dict(stats or {})
+        if 'skipped' not in persisted_stats:
+            persisted_stats['skipped'] = int(total_skipped or 0)
         self.db.update_run_state(
             run_id,
             state,
             finished_at=datetime.now().isoformat(),
-            stats_json=json.dumps(stats, ensure_ascii=False),
+            stats_json=json.dumps(persisted_stats, ensure_ascii=False),
             error_code=error_code,
             retryable=retryable,
         )

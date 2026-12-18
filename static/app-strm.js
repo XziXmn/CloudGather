@@ -60,33 +60,45 @@ function renderStrmTasks(tasks) {
             scheduleInfo = `<div class="flex items-center"><i class="fas fa-clock text-yellow-500 mr-2"></i><span>间隔：${formatInterval(task.interval)}</span></div>`;
         }
         
-        // 进度条
+        const lr = task.last_run || null;
+        const lrIsActive = Boolean(lr && typeof ACTIVE_RUN_STATES !== 'undefined' && ACTIVE_RUN_STATES.has(lr.state));
+        const isRunning = task.status === 'RUNNING';
+        const lastTime = (!lrIsActive && lr && (lr.finished_at || lr.started_at)) || task.last_run_time;
+
+        // 进度条与统计栏互斥：运行中仅展示进度条
         let progressBar = '';
-        if (task.status === 'RUNNING' && task.progress) {
-            const p = task.progress;
-            progressBar = `
-                <div class="mt-3 mb-2">
-                    <div class="flex items-center justify-between text-xs mb-1">
-                        <span class="text-gray-600">进度: ${p.done} / ${p.total} 文件</span>
-                        <span class="text-blue-600 font-bold">${p.percent}%</span>
-                    </div>
-                    <div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
-                        <div class="h-full bg-blue-500 transition-all" style="width: ${p.percent}%"></div>
-                    </div>
-                </div>
-            `;
-        }
-        
-        // 统计信息
         let statsInfo = '';
-        if (task.stats) {
-            statsInfo = `
-                <div class="mt-2 text-xs text-gray-500">
-                    <span class="mr-3"><i class="fas fa-check-circle text-green-500"></i> 成功: ${task.stats.success}</span>
-                    <span class="mr-3"><i class="fas fa-skip-forward text-gray-400"></i> 跳过: ${task.stats.skipped}</span>
-                    <span><i class="fas fa-times-circle text-red-500"></i> 失败: ${task.stats.failed}</span>
-                </div>
-            `;
+        if (isRunning) {
+            if (task.progress) {
+                const p = task.progress;
+                progressBar = `
+                    <div class="mt-3 mb-2">
+                        <div class="flex items-center justify-between text-xs mb-1">
+                            <span class="text-gray-600">进度: ${p.done} / ${p.total} 文件</span>
+                            <span class="text-blue-600 font-bold">${p.percent}%</span>
+                        </div>
+                        <div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+                            <div class="h-full bg-blue-500 transition-all" style="width: ${p.percent}%"></div>
+                        </div>
+                    </div>
+                `;
+            }
+        } else {
+            const finishedRun = !lrIsActive ? lr : null;
+            const hasLrStats = Boolean(finishedRun && finishedRun.stats && Object.keys(finishedRun.stats).length > 0);
+            const s = task.stats || (hasLrStats ? finishedRun.stats : null);
+            if (s) {
+                const skippedCount = typeof getStatsSkipped === 'function' ? getStatsSkipped(s) : (s.skipped || 0);
+                statsInfo = `
+                    <div class="mt-2 p-2 task-stats-bar rounded text-xs">
+                        <div class="flex items-center gap-3 flex-wrap">
+                            <span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${s.success ?? 0}</span>
+                            <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${skippedCount}</span>
+                            <span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${s.failed ?? 0}</span>
+                        </div>
+                    </div>
+                `;
+            }
         }
         
         // STRM 模式徽章
@@ -128,7 +140,7 @@ function renderStrmTasks(tasks) {
 
                 <div class="flex items-center gap-4 text-sm text-gray-600 mb-3">
                     ${scheduleInfo}
-                    ${task.last_run_time ? `<span class="text-xs text-gray-500"><i class="fas fa-history mr-1"></i>上次: ${new Date(task.last_run_time).toLocaleString()}</span>` : ''}
+                    ${(!isRunning && lastTime) ? `<span class="text-xs text-gray-500"><i class="fas fa-history mr-1"></i>上次: ${formatRunTime(lastTime)}</span>` : ''}
                 </div>
 
                 <div class="flex gap-2 flex-wrap mt-3">

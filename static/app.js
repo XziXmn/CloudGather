@@ -261,6 +261,19 @@ function updateTaskStatus(tasks) {
     });
 }
 
+const ACTIVE_RUN_STATES = new Set(['QUEUED', 'CHECKING', 'RUNNING']);
+
+function getStatsSkipped(stats) {
+    if (!stats || typeof stats !== 'object') return 0;
+    if (typeof stats.skipped === 'number') return stats.skipped;
+    return (
+        (stats.skipped_ignored || 0)
+        + (stats.skipped_active || 0)
+        + (stats.skipped_unchanged || 0)
+        + (stats.skipped_filtered || 0)
+    );
+}
+
 function renderTasks(tasks) {
     const container = document.getElementById('tasks-container');
     if (tasks.length === 0) {
@@ -268,6 +281,10 @@ function renderTasks(tasks) {
         return;
     }
     container.innerHTML = tasks.map(task => {
+        const lr = task.last_run || null;
+        const lrIsActive = Boolean(lr && ACTIVE_RUN_STATES.has(lr.state));
+        const isRunning = task.status === 'RUNNING';
+
         // 根据调度类型显示不同信息
         let scheduleInfo = '';
         if (task.schedule_type === 'CRON') {
@@ -275,61 +292,96 @@ function renderTasks(tasks) {
         } else {
             scheduleInfo = `<div class="flex items-center"><i class="fas fa-clock text-yellow-500 mr-2"></i><span>间隔：${formatInterval(task.interval)}</span></div>`;
         }
-        
-        // 渲染进度条（仅当任务正在运行时）
-        let progressBar = '';
-        if (task.status === 'RUNNING' && task.progress) {
-            const p = task.progress;
-            const scanning = Boolean(p.scanning) || p.percent === null || p.percent === undefined;
-            const doneCount = p.done ?? 0;
-            const discoveredCount = p.discovered ?? 0;
-            const progressLabel = scanning
-                ? `扫描中：已发现 ${discoveredCount} 个，已处理 ${doneCount} 个`
-                : `进度: ${doneCount} / ${p.total ?? 0} 文件`;
-            const progressRight = scanning
-                ? '<span class="text-blue-600 font-bold"><i class="fas fa-magnifying-glass fa-spin mr-1"></i>扫描</span>'
-                : `<span class="text-blue-600 font-bold">${p.percent}%</span>`;
-            const progressTrack = scanning
-                ? `<div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
-                        <div class="h-full bg-blue-500 progress-indeterminate"></div>
-                    </div>`
-                : `<div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
-                        <div class="h-full bg-blue-500 transition-all" style="width: ${p.percent}%"></div>
-                    </div>`;
-            progressBar = `
-                <div class="mt-3 mb-2">
-                    <div class="flex items-center justify-between text-xs mb-1">
-                        <span class="text-gray-600">${progressLabel}</span>
-                        ${progressRight}
-                    </div>
-                    ${progressTrack}
-                    <div class="flex items-center gap-3 text-xs text-gray-500 mt-1">
-                        <span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${p.success ?? 0}</span>
-                        <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${p.skipped ?? 0}</span>
-                        <span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${p.failed ?? 0}</span>
-                    </div>
-                </div>
-            `;
+
+        // 唯一时间展示：运行中只显示本次启动，空闲/异常只显示最近一次结束
+        let runTimeInfo = '';
+        if (isRunning) {
+            const currentStarted = lrIsActive ? (lr.started_at || lr.created_at) : null;
+            if (currentStarted) {
+                runTimeInfo = `<span class="text-xs text-gray-500"><i class="fas fa-play mr-1"></i>本次（${formatTriggerSource(lr.trigger_source)}）: ${formatRunTime(currentStarted)}</span>`;
+            }
+        } else {
+            const lastTime = (!lrIsActive && lr && (lr.finished_at || lr.started_at)) || task.last_run_time;
+            if (lastTime) {
+                runTimeInfo = `<span class="text-xs text-gray-500"><i class="fas fa-history mr-1"></i>上次: ${formatRunTime(lastTime)}</span>`;
+            }
         }
-        
-        // 渲染最终统计信息（仅当任务有执行结果时）
+
+        // 进度条与统计栏互斥：运行中只渲染进度条，结束后才渲染唯一统计栏
+        let progressBar = '';
         let statsInfo = '';
-        if (task.stats) {
-            const s = task.stats;
-            const filteredInfo = typeof s.skipped_filtered === 'number' && s.skipped_filtered > 0
-                ? `<span><i class="fas fa-filter mr-1"></i>过滤: ${s.skipped_filtered}</span>`
-                : '';
-            statsInfo = `
-                <div class="mt-2 p-2 bg-gray-50 dark:bg-gray-800 rounded text-xs">
-                    <div class="flex items-center gap-3 text-gray-600 dark:text-gray-400">
-                        <span><i class="fas fa-file mr-1"></i>总数: ${s.total}</span>
-                        <span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${s.success}</span>
-                        <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${s.skipped}</span>
-                        <span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${s.failed}</span>
-                        ${filteredInfo}
+        if (isRunning) {
+            if (task.progress) {
+                const p = task.progress;
+                const scanning = Boolean(p.scanning) || p.percent === null || p.percent === undefined;
+                const doneCount = p.done ?? 0;
+                const discoveredCount = p.discovered ?? 0;
+                const progressLabel = scanning
+                    ? `扫描中：已发现 ${discoveredCount} 个，已处理 ${doneCount} 个`
+                    : `进度: ${doneCount} / ${p.total ?? 0} 文件`;
+                const progressRight = scanning
+                    ? '<span class="text-blue-600 font-bold"><i class="fas fa-magnifying-glass fa-spin mr-1"></i>扫描</span>'
+                    : `<span class="text-blue-600 font-bold">${p.percent}%</span>`;
+                const progressTrack = scanning
+                    ? `<div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+                            <div class="h-full bg-blue-500 progress-indeterminate"></div>
+                        </div>`
+                    : `<div class="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+                            <div class="h-full bg-blue-500 transition-all" style="width: ${p.percent}%"></div>
+                        </div>`;
+                progressBar = `
+                    <div class="mt-3 mb-2">
+                        <div class="flex items-center justify-between text-xs mb-1">
+                            <span class="text-gray-600">${progressLabel}</span>
+                            ${progressRight}
+                        </div>
+                        ${progressTrack}
+                        <div class="flex items-center gap-3 text-xs text-gray-500 mt-1">
+                            <span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${p.success ?? 0}</span>
+                            <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${p.skipped ?? 0}</span>
+                            <span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${p.failed ?? 0}</span>
+                        </div>
                     </div>
-                </div>
-            `;
+                `;
+            }
+        } else {
+            const finishedRun = !lrIsActive ? lr : null;
+            const hasLrStats = Boolean(finishedRun && finishedRun.stats && Object.keys(finishedRun.stats).length > 0);
+            const s = task.stats || (hasLrStats ? finishedRun.stats : null);
+            if (s || finishedRun) {
+                const parts = [];
+                if (finishedRun) {
+                    if (finishedRun.trigger_source) {
+                        parts.push(`<span class="px-1.5 py-0.5 rounded bg-gray-100 text-xs">${formatTriggerSource(finishedRun.trigger_source)}</span>`);
+                    }
+                    if (finishedRun.state && finishedRun.state !== 'SUCCEEDED') {
+                        parts.push(getRunStateBadge(finishedRun.state));
+                    }
+                    if (finishedRun.error_code && !(task.last_error && task.last_error.includes(finishedRun.error_code))) {
+                        parts.push(`<span class="text-red-500 break-all"><i class="fas fa-circle-exclamation mr-1"></i>${escapeHtml(finishedRun.error_code)}</span>`);
+                    }
+                }
+                if (s) {
+                    const skippedCount = getStatsSkipped(s);
+                    const totalCount = typeof s.total === 'number'
+                        ? s.total
+                        : ((s.success || 0) + skippedCount + (s.failed || 0));
+                    parts.push(`<span><i class="fas fa-file mr-1"></i>总数: ${totalCount}</span>`);
+                    parts.push(`<span><i class="fas fa-check text-green-500 mr-1"></i>成功: ${s.success ?? 0}</span>`);
+                    parts.push(`<span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过: ${skippedCount}</span>`);
+                    parts.push(`<span><i class="fas fa-times text-red-500 mr-1"></i>失败: ${s.failed ?? 0}</span>`);
+                    if (typeof s.skipped_filtered === 'number' && s.skipped_filtered > 0) {
+                        parts.push(`<span><i class="fas fa-filter mr-1"></i>过滤: ${s.skipped_filtered}</span>`);
+                    }
+                }
+                statsInfo = `
+                    <div class="mt-2 p-2 task-stats-bar rounded text-xs">
+                        <div class="flex items-center gap-3 flex-wrap">
+                            ${parts.join('')}
+                        </div>
+                    </div>
+                `;
+            }
         }
         
         // 过滤规则概览
@@ -369,26 +421,6 @@ function renderTasks(tasks) {
             mountInfo = `<span class="text-xs px-2 py-1 bg-cyan-100 text-cyan-600 rounded" title="挂载身份与离线保护"><i class="fas fa-shield-halved mr-1"></i>挂载校验·${escapeHtml(modeLabel)}</span>`;
         }
 
-        // 上轮运行摘要（来自持久化运行记录，重启后仍可看到真实结果）
-        let lastRunInfo = '';
-        if (task.last_run) {
-            const lr = task.last_run;
-            const lrStats = lr.stats || {};
-            const lrDetail = lr.error_code
-                ? `<span class="text-red-500 break-all"><i class="fas fa-circle-exclamation mr-1"></i>${escapeHtml(lr.error_code)}</span>`
-                : `<span><i class="fas fa-check text-green-500 mr-1"></i>成功 ${lrStats.success || 0}</span>
-                   <span><i class="fas fa-forward text-yellow-500 mr-1"></i>跳过 ${lrStats.skipped || 0}</span>
-                   <span><i class="fas fa-times text-red-500 mr-1"></i>失败 ${lrStats.failed || 0}</span>`;
-            lastRunInfo = `
-                <div class="flex items-center gap-3 flex-wrap text-xs text-gray-500 mt-1">
-                    <span><i class="fas fa-clock-rotate-left mr-1"></i>上次运行</span>
-                    ${getRunStateBadge(lr.state)}
-                    <span>${formatTriggerSource(lr.trigger_source)}</span>
-                    <span>${formatRunTime(lr.finished_at || lr.started_at)}</span>
-                    ${lrDetail}
-                </div>`;
-        }
-
         // 等待恢复 / 最近失败提示
         let recoveryInfo = '';
         if (task.last_error || task.next_retry_at) {
@@ -407,7 +439,7 @@ function renderTasks(tasks) {
                 </div>`;
         }
         
-        // 删除源文件配置概览
+        // 删除源文件配置概览（v0.6.3 起仅允许清理空目录）
         let deleteInfo = '';
         if (task.delete_source) {
             const baseLabel = (task.delete_time_base || 'SYNC_COMPLETE') === 'FILE_CREATE' ? '创建时间' : '同步完成时间';
@@ -417,7 +449,7 @@ function renderTasks(tasks) {
             }
             let parentLabel = '';
             if (task.delete_parent) {
-                parentLabel = '，尝试删除文件目录';
+                parentLabel = '，尝试删除空目录';
                 const levels = typeof task.delete_parent_levels === 'number' ? task.delete_parent_levels : 0;
                 let levelLabel = '';
                 if (levels === 0) {
@@ -429,8 +461,7 @@ function renderTasks(tasks) {
                 } else if (levels > 2) {
                     levelLabel = `（最多向上 ${levels} 层）`;
                 }
-                const forceLabel = task.delete_parent_force ? '，可删除非空目录' : '';
-                parentLabel += levelLabel + forceLabel;
+                parentLabel += levelLabel;
             }
             deleteInfo = `<div class="text-xs text-red-500 mt-1"><i class="fas fa-trash-can mr-1"></i>${delayLabel}（基于${baseLabel}${parentLabel}）</div>`;
         }
@@ -465,11 +496,10 @@ function renderTasks(tasks) {
                 ${filterInfo}
                 ${deleteInfo}
                 ${recoveryInfo}
-                ${lastRunInfo}
             </div>
             <div class="flex items-center gap-4 text-sm text-gray-600 mb-3">
                 ${scheduleInfo}
-                ${task.last_run_time ? `<span class="text-xs text-gray-500"><i class="fas fa-history mr-1"></i>上次: ${new Date(task.last_run_time).toLocaleString()}</span>` : ''}
+                ${runTimeInfo}
                 ${task.next_run_time ? `<span class="text-xs text-blue-600"><i class="fas fa-clock mr-1"></i>下次: ${new Date(task.next_run_time).toLocaleString()}</span>` : ''}
             </div>
             <div class="flex gap-2 flex-wrap mt-3">
@@ -1676,7 +1706,7 @@ async function loadRunsHistory() {
 
         container.innerHTML = runs.map(run => {
             const counts = run.stats || {};
-            const statText = `成功 ${counts.success || 0} / 跳过 ${counts.skipped || 0} / 失败 ${counts.failed || 0}`;
+            const statText = `成功 ${counts.success || 0} / 跳过 ${getStatsSkipped(counts)} / 失败 ${counts.failed || 0}`;
             const detail = run.error_code
                 ? `<div class="text-xs text-red-500 mt-1" title="${escapeHtml(run.error_message || '')}">${escapeHtml(run.error_code)}</div>`
                 : '';

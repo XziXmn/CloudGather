@@ -531,7 +531,23 @@ class RunsApiTests(SchedulerTestCase):
         target = next(item for item in tasks if item["id"] == self.task.id)
         self.assertIn("last_run", target)
         self.assertEqual(target["last_run"]["run_id"], payload["run_id"])
+        self.assertIn("created_at", target["last_run"])
         self.assertNotIn("_snapshot", json.dumps(listing.get_json()))
+
+    def test_finish_run_persists_skipped_count(self):
+        self.scheduler.cancel_run("run_waiting", "cleanup")
+        ok, code, _ = self.scheduler.db.enqueue_run_atomic(
+            run_id="run_skip_count", task_id=self.task.id, task_type="sync",
+            trigger_source="manual",
+        )
+        self.assertTrue(ok, code)
+        self.scheduler._finish_run(
+            "run_skip_count",
+            {"total": 16, "success": 0, "skipped_unchanged": 16, "failed": 0},
+            total_skipped=16,
+        )
+        run = self.scheduler.db.get_run("run_skip_count")
+        self.assertEqual(run["stats"]["skipped"], 16)
 
 
 if __name__ == "__main__":

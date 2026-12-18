@@ -96,8 +96,8 @@ def serialize_last_run(scheduler, task_id: str, task_type: str = 'sync'):
     if not run:
         return None
     fields = (
-        'run_id', 'state', 'trigger_source', 'started_at', 'finished_at',
-        'stats', 'error_code', 'error_message',
+        'run_id', 'state', 'trigger_source', 'created_at', 'started_at',
+        'finished_at', 'stats', 'error_code', 'error_message',
     )
     return {key: run.get(key) for key in fields}
 
