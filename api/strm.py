@@ -256,33 +256,90 @@ def api_strm_task(task_id: str):
         old_openlist_username = task.openlist_username
         
         try:
-            # 更新字段
+            # 先在局部变量中完成解析与校验，全部通过后再统一写入 task
+            updates = {}
             if 'name' in data:
-                task.name = data['name']
+                name_val = str(data.get('name') or '').strip()
+                if not name_val:
+                    return jsonify({'success': False, 'error': '任务名称不能为空'}), 400
+                updates['name'] = name_val
             if 'source_dir' in data:
-                task.source_dir = data['source_dir']
+                src_val = str(data.get('source_dir') or '').strip()
+                if not src_val:
+                    return jsonify({'success': False, 'error': '源目录不能为空'}), 400
+                updates['source_dir'] = src_val
             if 'target_dir' in data:
-                task.target_dir = data['target_dir']
-            if 'interval' in data:
-                task.interval = int(data['interval'])
+                dst_val = str(data.get('target_dir') or '').strip()
+                if not dst_val:
+                    return jsonify({'success': False, 'error': '目标目录不能为空'}), 400
+                updates['target_dir'] = dst_val
             if 'schedule_type' in data:
                 try:
-                    task.schedule_type = _parse_schedule_type(data['schedule_type'])
+                    updates['schedule_type'] = _parse_schedule_type(data['schedule_type'])
                 except ValueError as exc:
                     return jsonify({'success': False, 'error': str(exc)}), 400
+            effective_schedule_type = updates.get('schedule_type', task.schedule_type)
+            if 'interval' in data:
+                try:
+                    new_interval = int(data['interval'])
+                except (TypeError, ValueError):
+                    return jsonify({'success': False, 'error': '同步间隔必须是数字'}), 400
+                if effective_schedule_type == ScheduleType.INTERVAL and new_interval < 60:
+                    return jsonify({'success': False, 'error': '同步间隔需大于等于 60 秒'}), 400
+                updates['interval'] = new_interval
+            elif effective_schedule_type == ScheduleType.INTERVAL and int(task.interval or 0) < 60:
+                return jsonify({'success': False, 'error': '同步间隔需大于等于 60 秒'}), 400
             if 'cron_expression' in data:
-                task.cron_expression = data['cron_expression']
+                cron_expr = str(data.get('cron_expression') or '').strip()
+                if effective_schedule_type == ScheduleType.CRON:
+                    if not cron_expr:
+                        return jsonify({'success': False, 'error': 'Cron 表达式不能为空'}), 400
+                    if len(cron_expr.split()) != 5:
+                        return jsonify({'success': False, 'error': 'Cron 表达式格式错误，应为 5 个字段：分 时 日 月 星期'}), 400
+                updates['cron_expression'] = cron_expr or None
+            elif effective_schedule_type == ScheduleType.CRON:
+                cur_cron = str(task.cron_expression or '').strip()
+                if not cur_cron or len(cur_cron.split()) != 5:
+                    return jsonify({'success': False, 'error': 'Cron 表达式格式错误，应为 5 个字段：分 时 日 月 星期'}), 400
             if 'enabled' in data:
-                task.enabled = _parse_bool(data['enabled'], True)
-            
+                updates['enabled'] = _parse_bool(data['enabled'], True)
+
             # OpenList 配置
             if 'openlist_url' in data:
-                task.openlist_url = data['openlist_url']
+                updates['openlist_url'] = data['openlist_url']
             if 'openlist_username' in data:
-                task.openlist_username = data['openlist_username']
+                updates['openlist_username'] = data['openlist_username']
             if 'openlist_public_url' in data:
-                task.openlist_public_url = data['openlist_public_url']
-            
+                updates['openlist_public_url'] = data['openlist_public_url']
+
+            # STRM 配置
+            if 'mode' in data:
+                try:
+                    updates['mode'] = _parse_strm_mode(data['mode'])
+                except ValueError as exc:
+                    return jsonify({'success': False, 'error': str(exc)}), 400
+            for flag in ('flatten_mode', 'subtitle', 'image', 'nfo', 'overwrite', 'sync_server', 'sync_local_delete'):
+                if flag in data:
+                    updates[flag] = _parse_bool(data[flag], False)
+            for field in ('other_ext', 'sync_ignore', 'suffix_mode', 'suffix_list', 'smart_protection'):
+                if field in data:
+                    updates[field] = data[field]
+
+            # 性能配置
+            try:
+                if 'max_workers' in data:
+                    updates['max_workers'] = int(data['max_workers'])
+                if 'max_downloaders' in data:
+                    updates['max_downloaders'] = int(data['max_downloaders'])
+                if 'wait_time' in data:
+                    updates['wait_time'] = float(data['wait_time'])
+            except (TypeError, ValueError):
+                return jsonify({'success': False, 'error': '性能参数必须是数字'}), 400
+
+            # 所有校验通过，统一写入 task
+            for k, v in updates.items():
+                setattr(task, k, v)
+
             # 凭据：身份变化时必须清空，避免把旧凭据发到新服务器
             identity_changed = (
                 task.openlist_url != old_openlist_url
@@ -298,47 +355,6 @@ def api_strm_task(task_id: str):
                 task.openlist_token = new_token
             elif identity_changed:
                 task.openlist_token = None
-
-            # STRM 配置
-            if 'mode' in data:
-                try:
-                    task.mode = _parse_strm_mode(data['mode'])
-                except ValueError as exc:
-                    return jsonify({'success': False, 'error': str(exc)}), 400
-            if 'flatten_mode' in data:
-                task.flatten_mode = _parse_bool(data['flatten_mode'], False)
-            if 'subtitle' in data:
-                task.subtitle = _parse_bool(data['subtitle'], False)
-            if 'image' in data:
-                task.image = _parse_bool(data['image'], False)
-            if 'nfo' in data:
-                task.nfo = _parse_bool(data['nfo'], False)
-            if 'overwrite' in data:
-                task.overwrite = _parse_bool(data['overwrite'], False)
-            if 'other_ext' in data:
-                task.other_ext = data['other_ext']
-            
-            # 性能配置
-            if 'max_workers' in data:
-                task.max_workers = int(data['max_workers'])
-            if 'max_downloaders' in data:
-                task.max_downloaders = int(data['max_downloaders'])
-            if 'wait_time' in data:
-                task.wait_time = float(data['wait_time'])
-            
-            # 同步配置
-            if 'sync_server' in data:
-                task.sync_server = _parse_bool(data['sync_server'], False)
-            if 'sync_local_delete' in data:
-                task.sync_local_delete = _parse_bool(data['sync_local_delete'], False)
-            if 'sync_ignore' in data:
-                task.sync_ignore = data['sync_ignore']
-            if 'suffix_mode' in data:
-                task.suffix_mode = data['suffix_mode']
-            if 'suffix_list' in data:
-                task.suffix_list = data['suffix_list']
-            if 'smart_protection' in data:
-                task.smart_protection = data['smart_protection']
             
             # 如果间隔、启用状态或调度类型改变，重新调度
             schedule_changed = (
