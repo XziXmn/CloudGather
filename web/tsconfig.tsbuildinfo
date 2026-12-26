@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/kit/kitprimitives.tsx","./src/components/shadcn/ui.tsx","./src/data/store.tsx","./src/lib/utils.ts","./src/views/filesview.tsx","./src/views/logsview.tsx","./src/views/pluginsview.tsx","./src/views/settingsview.tsx","./src/views/storagemodal.tsx","./src/views/taskmodal.tsx","./src/views/tasksview.tsx"],"version":"5.9.3"}

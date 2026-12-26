@@ -1,0 +1,303 @@
+import React, { useId } from 'react'
+import { cva, type VariantProps } from 'class-variance-authority'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
+import * as SelectPrimitive from '@radix-ui/react-select'
+import * as SwitchPrimitive from '@radix-ui/react-switch'
+import * as CheckboxPrimitive from '@radix-ui/react-checkbox'
+import { CaretDown, Check, X } from '@phosphor-icons/react'
+import { motion } from 'framer-motion'
+import { cn } from '@/lib/utils'
+
+/* ---------------- Button ---------------- */
+const buttonVariants = cva(
+  'pressable inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-[13.5px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 disabled:pointer-events-none disabled:opacity-45 shrink-0',
+  {
+    variants: {
+      variant: {
+        primary: 'bg-primary text-primary-foreground hover:bg-[hsl(var(--primary-hover))] shadow-[0_1px_2px_rgba(15,23,42,0.06)]',
+        outline: 'border border-border bg-card text-foreground hover:bg-muted/70 hover:border-foreground/15',
+        ghost: 'text-muted-foreground hover:bg-muted hover:text-foreground',
+        danger: 'bg-destructive text-destructive-foreground hover:opacity-92',
+        dangerSoft: 'bg-[var(--destructive-soft)] text-[var(--destructive-text)] border border-[hsl(var(--destructive)/0.22)] hover:opacity-90',
+      },
+      size: {
+        default: 'h-9 px-3.5',
+        sm: 'h-[30px] px-2.5 text-[12.5px] rounded-md',
+        icon: 'h-8 w-8 p-0',
+      },
+    },
+    defaultVariants: { variant: 'outline', size: 'default' },
+  },
+)
+
+export interface ShButtonProps
+  extends React.ButtonHTMLAttributes<HTMLButtonElement>,
+    VariantProps<typeof buttonVariants> {}
+
+export const ShButton = React.forwardRef<HTMLButtonElement, ShButtonProps>(
+  ({ className, variant, size, ...props }, ref) => (
+    <button ref={ref} className={cn(buttonVariants({ variant, size }), className)} {...props} />
+  ),
+)
+ShButton.displayName = 'ShButton'
+
+/* ---------------- Input ---------------- */
+export const ShInput = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(
+  ({ className, ...props }, ref) => (
+    <input
+      ref={ref}
+      className={cn(
+        'flex h-9 w-full rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground placeholder:text-muted-foreground/65 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
+        className,
+      )}
+      {...props}
+    />
+  ),
+)
+ShInput.displayName = 'ShInput'
+
+/* ---------------- Switch ---------------- */
+export function ShSwitch({
+  checked,
+  onCheckedChange,
+  disabled,
+  'aria-label': ariaLabel,
+}: {
+  checked: boolean
+  onCheckedChange: (v: boolean) => void
+  disabled?: boolean
+  'aria-label'?: string
+}) {
+  return (
+    <SwitchPrimitive.Root
+      checked={checked}
+      onCheckedChange={onCheckedChange}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      className={cn(
+        'peer inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-45',
+        checked ? 'bg-primary' : 'bg-input',
+      )}
+    >
+      <SwitchPrimitive.Thumb
+        className={cn(
+          'pointer-events-none block h-[18px] w-[18px] rounded-full bg-white shadow-sm ring-0 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]',
+          checked ? 'translate-x-4' : 'translate-x-0',
+        )}
+      />
+    </SwitchPrimitive.Root>
+  )
+}
+
+/* ---------------- Checkbox ---------------- */
+export function ShCheckbox({
+  checked,
+  onCheckedChange,
+  disabled,
+}: {
+  checked: boolean
+  onCheckedChange: (v: boolean) => void
+  disabled?: boolean
+}) {
+  return (
+    <CheckboxPrimitive.Root
+      checked={checked}
+      onCheckedChange={v => onCheckedChange(Boolean(v))}
+      disabled={disabled}
+      className={cn(
+        'pressable grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border border-input bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-45',
+        checked && 'border-primary bg-primary text-primary-foreground',
+      )}
+    >
+      <CheckboxPrimitive.Indicator>
+        <Check className="h-3 w-3" weight="bold" />
+      </CheckboxPrimitive.Indicator>
+    </CheckboxPrimitive.Root>
+  )
+}
+
+/* ---------------- Select (Radix Popover, Origin-Aware Animation) ---------------- */
+export interface SelectOption {
+  value: string
+  label: string
+}
+
+export function ShSelect({
+  value,
+  onValueChange,
+  options,
+  placeholder = '请选择',
+  className,
+  footerAction,
+}: {
+  value: string
+  onValueChange: (v: string) => void
+  options: SelectOption[]
+  placeholder?: string
+  className?: string
+  footerAction?: { label: string; onClick: () => void }
+}) {
+  return (
+    <SelectPrimitive.Root value={value} onValueChange={onValueChange}>
+      <SelectPrimitive.Trigger
+        className={cn(
+          'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25',
+          className,
+        )}
+      >
+        <span className="truncate">
+          <SelectPrimitive.Value placeholder={placeholder} />
+        </span>
+        <SelectPrimitive.Icon>
+          <CaretDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" weight="bold" />
+        </SelectPrimitive.Icon>
+      </SelectPrimitive.Trigger>
+      <SelectPrimitive.Portal>
+        <SelectPrimitive.Content
+          position="popper"
+          sideOffset={5}
+          className="anim-popover z-[200] max-h-64 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+        >
+          <SelectPrimitive.Viewport className="flex flex-col gap-0.5">
+            {options.map(opt => (
+              <SelectPrimitive.Item
+                key={opt.value}
+                value={opt.value}
+                className="relative flex h-8 cursor-pointer select-none items-center justify-between rounded-md px-2.5 text-[13px] font-medium text-foreground/85 outline-none data-[highlighted]:bg-muted data-[state=checked]:bg-primary-soft data-[state=checked]:text-[var(--primary-text)]"
+              >
+                <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
+                <SelectPrimitive.ItemIndicator>
+                  <Check className="h-3.5 w-3.5" weight="bold" />
+                </SelectPrimitive.ItemIndicator>
+              </SelectPrimitive.Item>
+            ))}
+          </SelectPrimitive.Viewport>
+          {footerAction && (
+            <div className="mt-1 border-t border-border pt-1">
+              <button
+                type="button"
+                onClick={footerAction.onClick}
+                className="flex h-8 w-full items-center rounded-md px-2.5 text-[12.5px] font-medium primary-text hover:bg-muted"
+              >
+                {footerAction.label}
+              </button>
+            </div>
+          )}
+        </SelectPrimitive.Content>
+      </SelectPrimitive.Portal>
+    </SelectPrimitive.Root>
+  )
+}
+
+/* ---------------- Segmented Tabs (Spring Sliding Thumb via layoutId) ---------------- */
+export function ShTabs({
+  value,
+  onValueChange,
+  items,
+  fullWidth,
+  className,
+  layoutId,
+}: {
+  value: string
+  onValueChange: (v: string) => void
+  items: Array<{ value: string; label: string; count?: number }>
+  fullWidth?: boolean
+  className?: string
+  layoutId?: string
+}) {
+  const autoId = useId()
+  const pillId = layoutId || `seg-thumb-${autoId}`
+
+  return (
+    <div
+      className={cn(
+        'inline-flex h-9 items-center gap-0.5 rounded-[10px] border border-border/75 bg-muted p-[3px]',
+        fullWidth && 'grid w-full',
+        className,
+      )}
+      style={fullWidth ? { gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` } : undefined}
+    >
+      {items.map(it => {
+        const active = value === it.value
+        return (
+          <button
+            key={it.value}
+            type="button"
+            onClick={() => onValueChange(it.value)}
+            className={cn(
+              'relative inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150',
+              active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {active && (
+              <motion.span
+                layoutId={pillId}
+                transition={{ type: 'spring', duration: 0.32, bounce: 0.12 }}
+                className="absolute inset-0 rounded-[7px] bg-card shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
+              />
+            )}
+            <span className="relative z-10">{it.label}</span>
+            {it.count !== undefined && (
+              <span
+                className={cn(
+                  'relative z-10 text-[11.5px] num transition-colors duration-150',
+                  active ? 'primary-text' : 'text-muted-foreground/70',
+                )}
+              >
+                {it.count}
+              </span>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+/* ---------------- Dialog (Centered scale(0.96)->1) ---------------- */
+export function ShDialog({
+  open,
+  onOpenChange,
+  title,
+  children,
+  footer,
+  className,
+}: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  title: string
+  children: React.ReactNode
+  footer?: React.ReactNode
+  className?: string
+}) {
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="anim-overlay fixed inset-0 z-[100] bg-slate-950/25 backdrop-blur-[2px]" />
+        <DialogPrimitive.Content
+          aria-describedby={undefined}
+          onOpenAutoFocus={e => e.preventDefault()}
+          className={cn(
+            'anim-dialog fixed left-1/2 top-1/2 z-[101] flex max-h-[calc(100dvh-28px)] w-[min(460px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl focus:outline-none',
+            className,
+          )}
+        >
+          <div className="flex h-[52px] shrink-0 items-center justify-between border-b border-border px-5">
+            <DialogPrimitive.Title className="text-[15.5px] font-semibold text-foreground">
+              {title}
+            </DialogPrimitive.Title>
+            <DialogPrimitive.Close className="pressable grid h-8 w-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45">
+              <X className="h-4 w-4" weight="bold" />
+            </DialogPrimitive.Close>
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+          {footer && (
+            <div className="flex h-[56px] shrink-0 items-center justify-between gap-3 border-t border-border bg-card px-5">
+              {footer}
+            </div>
+          )}
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  )
+}

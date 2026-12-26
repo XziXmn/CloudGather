@@ -1,0 +1,179 @@
+@import './styles/themes.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Emil Kowalski motion tokens */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@layer base {
+  html {
+    scrollbar-gutter: stable;
+  }
+  * {
+    border-color: hsl(var(--border));
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-x: clip;
+    min-height: 100dvh;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+    transition: background-color 220ms ease, color 180ms ease;
+  }
+}
+
+.num { font-variant-numeric: tabular-nums; }
+.primary-text { color: var(--primary-text); }
+.success-text { color: var(--success-text); }
+.warning-text { color: var(--warning-text); }
+.destructive-text { color: var(--destructive-text); }
+
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: hsl(var(--border)); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: hsl(var(--muted-foreground) / 0.42); }
+
+/* Tactile press feedback (Emil principle: explicit props, never transition: all) */
+.pressable {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    opacity 150ms ease;
+}
+.pressable:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Spatial task card surface + hover gated to fine pointers */
+.soft-card {
+  background: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
+}
+[data-palette='dark'] .soft-card {
+  box-shadow: none;
+}
+
+.task-card {
+  background: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
+  border-radius: 18px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02);
+  transition:
+    transform 200ms var(--ease-out),
+    border-color 180ms ease,
+    box-shadow 220ms var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .task-card:hover {
+    transform: translateY(-2px);
+    border-color: hsl(var(--primary) / 0.42);
+    box-shadow: 0 10px 26px -14px hsl(var(--primary) / 0.28), 0 2px 6px rgba(15, 23, 42, 0.03);
+  }
+}
+.task-card:active {
+  transform: scale(0.992);
+}
+
+/* Fixed task & storage modal geometry on desktop (0px jump) */
+.modal-task-frame {
+  width: min(760px, calc(100vw - 24px)) !important;
+  max-width: min(760px, calc(100vw - 24px)) !important;
+  height: min(676px, calc(100dvh - 28px)) !important;
+}
+.modal-storage-frame {
+  width: min(660px, calc(100vw - 24px)) !important;
+  max-width: min(660px, calc(100vw - 24px)) !important;
+  height: min(532px, calc(100dvh - 32px)) !important;
+}
+
+/* GPU-only animated flow rail beam for active running tasks */
+.flow-track {
+  position: relative;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--track-line);
+}
+.flow-beam {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, transparent, var(--track-beam), transparent);
+  animation: flowBeam 1.65s linear infinite;
+  will-change: transform;
+}
+@keyframes flowBeam {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(300%); }
+}
+
+/* Origin-aware popovers & centered modals (never scale(0)) */
+@keyframes modalFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes modalPop {
+  from { opacity: 0; transform: translate(-50%, -48.5%) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes sheetSlide {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+@keyframes selectPop {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes cardFadeOnly {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.anim-overlay { animation: modalFade 200ms var(--ease-out); }
+.anim-dialog { animation: modalPop 220ms var(--ease-out); }
+.anim-sheet { animation: sheetSlide 340ms var(--ease-drawer); }
+.anim-popover {
+  transform-origin: var(--radix-select-content-transform-origin, top center);
+  animation: selectPop 170ms var(--ease-out);
+}
+
+/* Accordion smooth reveal */
+@keyframes accOpen {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.anim-acc {
+  animation: accOpen 180ms var(--ease-out);
+}
+
+/* Compact density adjustment */
+[data-compact='true'] .task-card-pad {
+  padding: 15px 16px !important;
+}
+
+/* Reduced motion: keep gentle opacity cues, drop movement */
+@media (prefers-reduced-motion: reduce) {
+  .anim-dialog, .anim-sheet, .anim-popover, .anim-acc {
+    animation: cardFadeOnly 150ms ease;
+  }
+  .flow-beam {
+    animation: none;
+    width: 100%;
+    opacity: 0.6;
+  }
+  .task-card:hover {
+    transform: none;
+  }
+}

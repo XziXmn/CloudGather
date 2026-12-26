@@ -1,0 +1,819 @@
+import React, { useMemo, useState } from 'react'
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowsClockwise,
+  CaretRight,
+  Check,
+  CloudArrowUp,
+  FilmStrip,
+  HardDrives,
+  MagnifyingGlass,
+  Play,
+  Plus,
+  ShieldCheck,
+  Sparkle,
+  Stop,
+  TelevisionSimple,
+  Trash,
+  Warning,
+} from '@phosphor-icons/react'
+import { AnimatePresence, motion } from 'framer-motion'
+import { toast } from 'sonner'
+import { TASK_STEPS, useApp, type TaskItem, type TaskStep } from '@/data/store'
+import {
+  ConfirmModal,
+  KButton,
+  KDialog,
+  KInput,
+  KProgress,
+  KSwitch,
+  KTabs,
+  StatusText,
+} from '@/components/kit/KitPrimitives'
+import { cn } from '@/lib/utils'
+
+const STEP_ICON = {
+  backup: CloudArrowUp,
+  strm: FilmStrip,
+  metadata: Sparkle,
+  refresh: ArrowsClockwise,
+}
+
+function renderStatus(t: TaskItem) {
+  if (t.status === 'running') return <StatusText tone="primary" pulse>运行中</StatusText>
+  if (t.status === 'idle') return <StatusText tone="success">空闲就绪</StatusText>
+  if (t.status === 'queued') return <StatusText tone="primary">排队中</StatusText>
+  if (t.status === 'offline') return <StatusText tone="warning">等待恢复</StatusText>
+  if (t.status === 'error') return <StatusText tone="danger">部分失败</StatusText>
+  return <StatusText tone="muted">已暂停</StatusText>
+}
+
+function shortFolder(path: string) {
+  const segs = (path || '').split('/').filter(Boolean)
+  return segs.length ? segs[segs.length - 1] : '根目录'
+}
+
+/* Compute balanced asymmetric 12-col spans:
+   - Running tasks always lead as full-width (12 cols) spotlight cards
+   - Remaining tasks pair cleanly per row as 7+5 / 5+7 based on step count
+   - Any lone trailing card expands to 12 cols so there are never ragged holes */
+function computeBentoSpans(items: TaskItem[]): Map<string, number> {
+  const spans = new Map<string, number>()
+  const running = items.filter(t => t.status === 'running')
+  const rest = items.filter(t => t.status !== 'running')
+
+  running.forEach(t => spans.set(t.id, 12))
+
+  let rowIdx = 0
+  for (let i = 0; i < rest.length; i += 2) {
+    const a = rest[i]
+    const b = rest[i + 1]
+    if (!b) {
+      spans.set(a.id, 12)
+      break
+    }
+    const aComplex = a.steps.length >= b.steps.length
+    if (a.steps.length === b.steps.length) {
+      // Alternate subtle asymmetry so the grid never looks like a rigid 2xN table
+      const [sa, sb] = rowIdx % 2 === 0 ? [7, 5] : [5, 7]
+      spans.set(a.id, sa)
+      spans.set(b.id, sb)
+    } else if (aComplex) {
+      spans.set(a.id, 7)
+      spans.set(b.id, 5)
+    } else {
+      spans.set(a.id, 5)
+      spans.set(b.id, 7)
+    }
+    rowIdx++
+  }
+  return spans
+}
+
+function StepChain({
+  steps,
+  activeStep,
+  isRunning,
+  compact,
+}: {
+  steps: TaskStep[]
+  activeStep?: TaskStep
+  isRunning?: boolean
+  compact?: boolean
+}) {
+  const activeIdx = activeStep ? steps.indexOf(activeStep) : -1
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {steps.map((step, idx) => {
+        const Icon = STEP_ICON[step]
+        const done = isRunning && activeIdx > idx
+        const current = isRunning && activeIdx === idx
+        return (
+          <React.Fragment key={step}>
+            <span
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition-colors',
+                current
+                  ? 'bg-primary-soft primary-text'
+                  : done
+                    ? 'bg-[hsl(var(--success-soft))] success-text'
+                    : 'bg-muted/80 text-muted-foreground',
+              )}
+            >
+              {done ? (
+                <Check className="h-3 w-3 shrink-0" weight="bold" />
+              ) : (
+                <Icon className="h-3 w-3 shrink-0" weight={current ? 'fill' : 'regular'} />
+              )}
+              <span>{compact ? TASK_STEPS[step].short : TASK_STEPS[step].label}</span>
+            </span>
+            {idx < steps.length - 1 && (
+              <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/45" />
+            )}
+          </React.Fragment>
+        )
+      })}
+    </div>
+  )
+}
+
+export function TasksView() {
+  const {
+    tasks,
+    setTasks,
+    storages,
+    storageName,
+    flowText,
+    liveLogs,
+    openNewTask,
+    openEditTask,
+    openNewStorage,
+    emptyDemo,
+    setEmptyDemo,
+  } = useApp()
+
+  const [filter, setFilter] = useState('all')
+  const [search, setSearch] = useState('')
+  const [rechecking, setRechecking] = useState(false)
+
+  // Centered detail dialog (replaces right-side drawer)
+  const [detailTaskId, setDetailTaskId] = useState<string | null>(null)
+  const [detailTab, setDetailTab] = useState('live')
+  const [inlineTool, setInlineTool] = useState<null | 'subdir' | 'replace'>(null)
+  const [subdirInput, setSubdirInput] = useState('2026冬季/葬送的芙莉莲')
+  const [findAddr, setFindAddr] = useState('http://old.nas:8086')
+  const [repAddr, setRepAddr] = useState('http://cirro.home.lan:8086')
+
+  const [confirmState, setConfirmState] = useState<null | {
+    title: string
+    desc: string
+    confirmText: string
+    danger?: boolean
+    action: () => void
+  }>(null)
+
+  const detailTask = tasks.find(t => t.id === detailTaskId) || null
+  const offlineStorage = storages.find(s => s.status === 'offline')
+
+  const openDetail = (id: string) => {
+    setDetailTaskId(id)
+    setDetailTab('live')
+    setInlineTool(null)
+  }
+
+  const toggleTask = (id: string) => {
+    setTasks(prev =>
+      prev.map(t => {
+        if (t.id !== id) return t
+        const next = !t.enabled
+        toast.success(next ? `已启用「${t.name}」` : `已暂停「${t.name}」`)
+        return { ...t, enabled: next, status: next ? 'idle' : 'paused', activeStep: undefined }
+      }),
+    )
+  }
+
+  const toggleRun = (id: string) => {
+    setTasks(prev =>
+      prev.map(t => {
+        if (t.id !== id) return t
+        if (t.status === 'running') {
+          toast(`已停止「${t.name}」`)
+          return { ...t, status: 'idle', speed: '', activeStep: undefined }
+        }
+        toast.success(`已开始运行「${t.name}」`)
+        return {
+          ...t,
+          enabled: true,
+          status: 'running',
+          activeStep: t.steps[0],
+          progress: 32,
+          done: 6,
+          total: 18,
+          speed: '28.4 MB/s',
+          currentFile: 'Sample.2026.2160p.mkv',
+        }
+      }),
+    )
+  }
+
+  if (emptyDemo) {
+    return (
+      <div className="soft-card mx-auto mt-8 max-w-2xl px-8 py-14 text-center">
+        <CloudArrowUp className="mx-auto mb-4 h-9 w-9 primary-text" weight="duotone" />
+        <h2 className="text-[18px] font-semibold tracking-tight text-foreground">开始你的第一条任务</h2>
+        <p className="mx-auto mt-2 max-w-md text-[13.5px] text-muted-foreground">
+          自由组合「备份」「STRM 生成」「元数据更新」「影库刷新」四个积木步骤。
+        </p>
+        <div className="mt-7 grid gap-3 text-left sm:grid-cols-2">
+          <div className="rounded-xl border border-border bg-subtle p-4">
+            <div className="text-[12px] font-medium primary-text">第 1 步</div>
+            <div className="mt-1 text-[14px] font-semibold text-foreground">连接存储源</div>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">本地挂载、WebDAV、OpenList 及多款网盘扫码。</p>
+            <div className="mt-3">
+              <KButton variant="primary" size="sm" onClick={openNewStorage}>
+                <Plus className="h-3.5 w-3.5" weight="bold" /> 添加存储
+              </KButton>
+            </div>
+          </div>
+          <div className="rounded-xl border border-border bg-subtle p-4">
+            <div className="text-[12px] font-medium primary-text">第 2 步</div>
+            <div className="mt-1 text-[14px] font-semibold text-foreground">组合步骤创建任务</div>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">按需勾选备份、STRM、刮削与刷新。</p>
+            <div className="mt-3">
+              <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
+                <Plus className="h-3.5 w-3.5" weight="bold" /> 新建任务
+              </KButton>
+            </div>
+          </div>
+        </div>
+        <div className="mt-6">
+          <KButton variant="ghost" size="sm" onClick={() => setEmptyDemo(false)}>返回示例任务</KButton>
+        </div>
+      </div>
+    )
+  }
+
+  const counts = {
+    all: tasks.length,
+    running: tasks.filter(t => t.status === 'running' || t.status === 'queued').length,
+    error: tasks.filter(t => t.status === 'error' || t.status === 'offline').length,
+    paused: tasks.filter(t => !t.enabled || t.status === 'paused').length,
+  }
+
+  const filtered = useMemo(() => {
+    const list = tasks.filter(t => {
+      if (filter === 'running' && !['running', 'queued'].includes(t.status)) return false
+      if (filter === 'error' && !['error', 'offline'].includes(t.status)) return false
+      if (filter === 'paused' && t.enabled && t.status !== 'paused') return false
+      if (search.trim()) {
+        const q = search.trim().toLowerCase()
+        return (
+          t.name.toLowerCase().includes(q) ||
+          t.srcPath.toLowerCase().includes(q) ||
+          t.dstPath.toLowerCase().includes(q) ||
+          t.steps.some(s => TASK_STEPS[s].label.toLowerCase().includes(q))
+        )
+      }
+      return true
+    })
+    // Keep running tasks first so the spotlight band anchors the page
+    return [...list].sort((a, b) => (a.status === 'running' ? -1 : b.status === 'running' ? 1 : 0))
+  }, [tasks, filter, search])
+
+  const spans = useMemo(() => computeBentoSpans(filtered), [filtered])
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 pt-1">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">任务</h1>
+          <p className="mt-0.5 text-[13px] text-muted-foreground num">
+            共 {counts.all} 条任务 · {counts.running} 条活跃{counts.error > 0 ? ` · ${counts.error} 条需留意` : ''}
+          </p>
+        </div>
+        <KButton variant="primary" onClick={() => openNewTask()}>
+          <Plus className="h-4 w-4" weight="bold" /> 新建任务
+        </KButton>
+      </div>
+
+      {/* Offline Mount Guard Alert */}
+      {offlineStorage && (
+        <motion.div
+          initial={{ opacity: 0, y: -4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+          className="flex flex-col gap-3 rounded-2xl border px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+          style={{
+            background: 'hsl(var(--warning-soft))',
+            borderColor: 'hsl(var(--warning) / 0.28)',
+            color: 'var(--warning-text)',
+          }}
+        >
+          <div className="flex items-start gap-2.5 text-[13px] leading-relaxed sm:items-center">
+            <Warning className="mt-0.5 h-4 w-4 shrink-0 sm:mt-0" weight="duotone" />
+            <span>
+              存储「{offlineStorage.name}」离线，已暂停关联任务，防止把文件写穿到本地空目录。
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <KButton
+              variant="outline"
+              size="sm"
+              disabled={rechecking}
+              onClick={() => {
+                setRechecking(true)
+                setTimeout(() => {
+                  setRechecking(false)
+                  toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
+                }, 480)
+              }}
+            >
+              <ArrowsClockwise className={cn('h-3.5 w-3.5', rechecking && 'animate-spin')} />
+              {rechecking ? '检测中' : '重新检测'}
+            </KButton>
+            <KButton variant="ghost" size="sm" onClick={() => setFilter('error')}>
+              查看任务
+            </KButton>
+          </div>
+        </motion.div>
+      )}
+
+      {/* Filter & Search */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="overflow-x-auto pb-0.5">
+          <KTabs
+            layoutId="task-filter-thumb"
+            value={filter}
+            onValueChange={setFilter}
+            items={[
+              { value: 'all', label: '全部', count: counts.all },
+              { value: 'running', label: '运行中', count: counts.running },
+              { value: 'error', label: '异常', count: counts.error },
+              { value: 'paused', label: '已暂停', count: counts.paused },
+            ]}
+          />
+        </div>
+        <div className="relative w-full sm:w-[236px]">
+          <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
+          <KInput
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="搜索任务、目录或步骤..."
+            className="pl-9"
+          />
+        </div>
+      </div>
+
+      {/* Asymmetric 12-Col Bento Task Grid (No bottom duplicate card, no ... button) */}
+      {filtered.length === 0 ? (
+        <div className="soft-card px-6 py-16 text-center">
+          <p className="text-[15px] font-medium text-foreground">没有找到匹配的任务</p>
+          <p className="mt-1 text-[13px] text-muted-foreground">尝试切换筛选或清空搜索词。</p>
+          <div className="mt-4">
+            <KButton variant="outline" size="sm" onClick={() => { setFilter('all'); setSearch('') }}>
+              重置筛选
+            </KButton>
+          </div>
+        </div>
+      ) : (
+        <motion.div layout className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <AnimatePresence mode="popLayout">
+            {filtered.map((t, index) => {
+              const span = spans.get(t.id) || 6
+              const isSpotlight = span === 12 && t.status === 'running'
+              const isRunning = t.status === 'running'
+              const isWarn = t.status === 'offline'
+              const isErr = t.status === 'error'
+              const hasBackup = t.steps.includes('backup')
+              const hasStrm = t.steps.includes('strm')
+              const spanClass =
+                span === 12 ? 'lg:col-span-12' : span === 7 ? 'lg:col-span-7' : span === 5 ? 'lg:col-span-5' : 'lg:col-span-6'
+
+              return (
+                <motion.article
+                  key={t.id}
+                  layout
+                  initial={{ opacity: 0, y: 8, scale: 0.985 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.97 }}
+                  transition={{
+                    duration: 0.24,
+                    ease: [0.23, 1, 0.32, 1],
+                    delay: Math.min(index * 0.032, 0.14),
+                  }}
+                  onClick={() => openDetail(t.id)}
+                  className={cn(
+                    'task-card task-card-pad flex cursor-pointer flex-col justify-between gap-4 p-5',
+                    spanClass,
+                  )}
+                >
+                  {isSpotlight ? (
+                    /* Spotlight Full-Width Running Card */
+                    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] lg:items-center">
+                      <div className="min-w-0 space-y-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          {renderStatus(t)}
+                          <span className="text-[12px] text-muted-foreground num">{t.scheduleText}</span>
+                          {t.mountCheck && (
+                            <span title="已启用防脱盘保护" className="inline-flex text-muted-foreground/75">
+                              <ShieldCheck className="h-[14px] w-[14px]" />
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="truncate text-[18px] font-semibold tracking-[-0.02em] text-foreground">
+                          {t.name}
+                        </h3>
+                        <StepChain steps={t.steps} activeStep={t.activeStep} isRunning />
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-foreground">
+                          <span className="inline-flex items-center gap-1">
+                            <HardDrives className="h-3.5 w-3.5" />
+                            {storageName(t.srcStorage)} / {shortFolder(t.srcPath)}
+                          </span>
+                          <ArrowRight className="h-3 w-3 opacity-50" />
+                          {hasBackup && hasStrm && (
+                            <>
+                              <span>{storageName(t.midStorage)} / {shortFolder(t.midPath)}</span>
+                              <ArrowRight className="h-3 w-3 opacity-50" />
+                            </>
+                          )}
+                          <span className="inline-flex items-center gap-1 text-foreground/85">
+                            {t.steps.includes('refresh') && t.mediaServer && <TelevisionSimple className="h-3.5 w-3.5" />}
+                            {t.steps.includes('refresh') && t.mediaServer ? `${t.mediaServer}（${shortFolder(t.dstPath)}）` : `${storageName(t.dstStorage)} / ${shortFolder(t.dstPath)}`}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Right live execution telemetry */}
+                      <div
+                        className="flex flex-col gap-3 rounded-xl p-4"
+                        style={{ background: 'var(--track-bg)' }}
+                      >
+                        <div className="flex items-center justify-between text-[12.5px] num">
+                          <span className="font-medium primary-text">
+                            当前步骤：{t.activeStep ? TASK_STEPS[t.activeStep].label : '执行中'}
+                          </span>
+                          <span className="font-semibold text-foreground">{t.progress}%</span>
+                        </div>
+                        <div className="flow-track h-[4px]">
+                          <div className="flow-beam" />
+                        </div>
+                        <KProgress value={t.progress} tone="primary" />
+                        <div className="flex items-center justify-between gap-2 text-[12px] text-muted-foreground num">
+                          <span className="truncate">{t.currentFile}</span>
+                          <span className="shrink-0">{t.done}/{t.total} · {t.speed}</span>
+                        </div>
+                        <div
+                          className="flex items-center justify-end gap-2 pt-0.5"
+                          onClick={e => e.stopPropagation()}
+                        >
+                          <KButton variant="outline" size="sm" onClick={() => toggleRun(t.id)} className="primary-text">
+                            <Stop className="h-3.5 w-3.5" weight="fill" /> 停止
+                          </KButton>
+                          <KSwitch
+                            checked={t.enabled}
+                            onCheckedChange={() => toggleTask(t.id)}
+                            aria-label={`启用或暂停 ${t.name}`}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    /* Asymmetric Bento Regular Card */
+                    <>
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <StepChain steps={t.steps} compact />
+                          <div className="shrink-0" onClick={e => e.stopPropagation()}>
+                            <KSwitch
+                              checked={t.enabled}
+                              onCheckedChange={() => toggleTask(t.id)}
+                              aria-label={`启用或暂停 ${t.name}`}
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <h3 className="truncate text-[16px] font-semibold tracking-[-0.015em] text-foreground">
+                            {t.name}
+                          </h3>
+                          {t.mountCheck && (
+                            <span title="已启用防脱盘保护" className="inline-flex shrink-0 text-muted-foreground/75">
+                              <ShieldCheck className="h-[14px] w-[14px]" />
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Clean compact path bar */}
+                      <div
+                        className="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[12.5px]"
+                        style={{ background: 'var(--track-bg)' }}
+                      >
+                        <div className="min-w-0 truncate text-muted-foreground">
+                          <span className="font-medium text-foreground">{storageName(t.srcStorage)}</span>
+                          <span className="opacity-65"> / {shortFolder(t.srcPath)}</span>
+                        </div>
+                        <div className="flex w-10 shrink-0 items-center">
+                          <div className="flow-track w-full">
+                            {(isErr || isWarn) && (
+                              <div
+                                className="h-full w-full opacity-60"
+                                style={{ background: isErr ? 'hsl(var(--destructive))' : 'hsl(var(--warning))' }}
+                              />
+                            )}
+                          </div>
+                        </div>
+                        <div className="min-w-0 truncate text-right text-muted-foreground">
+                          <span className="font-medium text-foreground">
+                            {t.steps.includes('refresh') && t.mediaServer ? t.mediaServer : storageName(t.dstStorage)}
+                          </span>
+                          <span className="opacity-65"> / {shortFolder(t.dstPath)}</span>
+                        </div>
+                      </div>
+
+                      {(isErr || isWarn) && (
+                        <div className={cn('truncate text-[12.5px]', isErr ? 'destructive-text' : 'warning-text')}>
+                          {t.currentFile}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-3 pt-0.5">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          {renderStatus(t)}
+                          <span className="truncate text-[12px] text-muted-foreground num">{t.scheduleText}</span>
+                        </div>
+                        <div className="shrink-0" onClick={e => e.stopPropagation()}>
+                          <KButton variant="ghost" size="sm" onClick={() => toggleRun(t.id)}>
+                            <Play className="h-3.5 w-3.5" weight="fill" /> 运行
+                          </KButton>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </motion.article>
+              )
+            })}
+          </AnimatePresence>
+        </motion.div>
+      )}
+
+      {/* Centered Task Detail Dialog (Replaces right-side drawer) */}
+      <KDialog
+        open={Boolean(detailTask)}
+        onOpenChange={v => {
+          if (!v) {
+            setDetailTaskId(null)
+            setInlineTool(null)
+          }
+        }}
+        title={detailTask?.name || ''}
+        className="!w-[min(640px,calc(100vw-24px))] !h-[min(540px,calc(100dvh-32px))]"
+        footer={
+          detailTask ? (
+            <>
+              <KButton
+                variant="outline"
+                onClick={() => {
+                  const target = detailTask
+                  setDetailTaskId(null)
+                  openEditTask(target)
+                }}
+              >
+                编辑配置
+              </KButton>
+              <div className="flex items-center gap-2">
+                <KButton variant="ghost" onClick={() => { setDetailTaskId(null); setInlineTool(null) }}>
+                  关闭
+                </KButton>
+                <KButton variant="primary" onClick={() => toggleRun(detailTask.id)}>
+                  {detailTask.status === 'running' ? (
+                    <>
+                      <Stop className="h-3.5 w-3.5" weight="fill" /> 停止运行
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" weight="fill" /> 立即运行
+                    </>
+                  )}
+                </KButton>
+              </div>
+            </>
+          ) : undefined
+        }
+      >
+        {detailTask && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="shrink-0 border-b border-border px-5 py-3">
+              <KTabs
+                layoutId="detail-dlg-thumb"
+                value={detailTab}
+                onValueChange={v => { setDetailTab(v); setInlineTool(null) }}
+                fullWidth
+                items={[
+                  { value: 'live', label: '动态' },
+                  { value: 'overview', label: '配置概览' },
+                  { value: 'maintain', label: '维护操作' },
+                ]}
+              />
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+              {detailTab === 'live' && (
+                <>
+                  <div className="space-y-3 rounded-xl border border-border bg-subtle p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <StepChain steps={detailTask.steps} activeStep={detailTask.activeStep} isRunning={detailTask.status === 'running'} />
+                      {renderStatus(detailTask)}
+                    </div>
+                    <KProgress
+                      value={detailTask.status === 'running' ? detailTask.progress : detailTask.status === 'idle' ? 100 : 28}
+                      tone={detailTask.status === 'error' ? 'danger' : detailTask.status === 'offline' ? 'warning' : 'primary'}
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted-foreground num">
+                      <span>已处理 {detailTask.done}/{detailTask.total} · 成功 {detailTask.ok} · 跳过 {detailTask.skip} · 失败 {detailTask.fail}</span>
+                      <span>{detailTask.status === 'running' ? detailTask.speed : `上次 ${detailTask.lastRun}`}</span>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="text-[12.5px] font-medium text-muted-foreground">最近执行动态</div>
+                    <div className="rounded-xl border border-border bg-subtle p-3.5 font-mono text-[12px] leading-relaxed text-foreground/85">
+                      {liveLogs.slice(0, 6).map((l, idx) => (
+                        <div key={idx} className="flex gap-2.5 py-0.5">
+                          <span className="shrink-0 text-muted-foreground num">{l.t}</span>
+                          <span className="break-words">{l.msg}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {detailTab === 'overview' && (
+                <div className="space-y-3 text-[13px]">
+                  <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
+                    <div className="text-[12px] font-medium text-muted-foreground">步骤组合</div>
+                    <StepChain steps={detailTask.steps} />
+                  </div>
+                  <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
+                    <div className="text-[12px] font-medium text-muted-foreground">目录路径</div>
+                    <div>来源：{flowText(detailTask.srcStorage, detailTask.srcPath)}</div>
+                    {detailTask.steps.includes('backup') && detailTask.steps.includes('strm') && (
+                      <div>中间云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
+                    )}
+                    <div>目标：{flowText(detailTask.dstStorage, detailTask.dstPath)}</div>
+                    {detailTask.steps.includes('refresh') && (
+                      <div>影院刷新：{detailTask.refresh.servers.join('、') || detailTask.mediaServer || '未指定'}</div>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="rounded-xl border border-border bg-subtle p-3.5">
+                      <div className="text-[12px] text-muted-foreground">运行周期</div>
+                      <div className="mt-0.5 font-medium">{detailTask.scheduleText}</div>
+                    </div>
+                    <div className="rounded-xl border border-border bg-subtle p-3.5">
+                      <div className="text-[12px] text-muted-foreground">防脱盘与防误删</div>
+                      <div className="mt-0.5 font-medium num">
+                        {detailTask.mountCheck ? '防脱盘已开' : '防脱盘未开'} · 上限 {detailTask.safety.maxDeletePct}%
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {detailTab === 'maintain' && !inlineTool && (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setInlineTool('subdir')}
+                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
+                  >
+                    <span>仅运行指定子目录</span>
+                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInlineTool('replace')}
+                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
+                  >
+                    <span>批量替换 STRM 链接内容</span>
+                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toast.success(`已触发「${detailTask.name}」忽略缓存全量覆写重跑`)}
+                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
+                  >
+                    <span>忽略缓存全量覆写重跑</span>
+                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                  </button>
+                  <div className="my-2 h-px bg-border" />
+                  <KButton
+                    variant="dangerSoft"
+                    className="w-full justify-between px-4"
+                    onClick={() =>
+                      setConfirmState({
+                        title: '清空任务输出目录',
+                        desc: '将移除该任务生成的全部输出文件，源盘文件不会受到影响。',
+                        confirmText: '确认清空',
+                        danger: true,
+                        action: () => toast.success('已清空任务输出目录'),
+                      })
+                    }
+                  >
+                    <span>清空任务输出目录</span>
+                    <Trash className="h-4 w-4" />
+                  </KButton>
+                  <KButton
+                    variant="ghost"
+                    className="w-full justify-between px-4 destructive-text"
+                    onClick={() =>
+                      setConfirmState({
+                        title: `删除任务「${detailTask.name}」`,
+                        desc: '仅删除任务配置，已同步的视频与 STRM 文件会安全保留。',
+                        confirmText: '删除任务',
+                        danger: true,
+                        action: () => {
+                          setTasks(prev => prev.filter(x => x.id !== detailTask.id))
+                          setDetailTaskId(null)
+                          toast.success('已删除任务配置')
+                        },
+                      })
+                    }
+                  >
+                    <span>删除此任务（保留已同步文件）</span>
+                    <Trash className="h-4 w-4" />
+                  </KButton>
+                </div>
+              )}
+
+              {detailTab === 'maintain' && inlineTool === 'subdir' && (
+                <div className="space-y-3">
+                  <KButton variant="outline" size="sm" onClick={() => setInlineTool(null)}>
+                    <ArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
+                  </KButton>
+                  <p className="text-[13px] text-muted-foreground">只扫描刚更新的某部剧或文件夹，避免全盘遍历。</p>
+                  <KInput className="font-mono text-[12.5px]" value={subdirInput} onChange={e => setSubdirInput(e.target.value)} />
+                  <div className="flex justify-end">
+                    <KButton
+                      variant="primary"
+                      onClick={() => {
+                        toast.success(`已针对子目录「${subdirInput}」启动增量运行`)
+                        setInlineTool(null)
+                      }}
+                    >
+                      立即运行此目录
+                    </KButton>
+                  </div>
+                </div>
+              )}
+
+              {detailTab === 'maintain' && inlineTool === 'replace' && (
+                <div className="space-y-3">
+                  <KButton variant="outline" size="sm" onClick={() => setInlineTool(null)}>
+                    <ArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
+                  </KButton>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">查找旧域名或前缀</label>
+                    <KInput className="font-mono text-[12.5px]" value={findAddr} onChange={e => setFindAddr(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">替换为新地址</label>
+                    <KInput className="font-mono text-[12.5px]" value={repAddr} onChange={e => setRepAddr(e.target.value)} />
+                  </div>
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px] text-muted-foreground">
+                    预计匹配 36 个 STRM 文件，执行后支持在审计账本中一键撤销。
+                  </div>
+                  <div className="flex justify-end">
+                    <KButton
+                      variant="primary"
+                      onClick={() => {
+                        toast.success('已替换 36 个 STRM 链接地址')
+                        setInlineTool(null)
+                      }}
+                    >
+                      确认替换 (36)
+                    </KButton>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </KDialog>
+
+      <ConfirmModal
+        open={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        desc={confirmState?.desc || ''}
+        confirmText={confirmState?.confirmText}
+        danger={confirmState?.danger}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          confirmState?.action()
+          setConfirmState(null)
+        }}
+      />
+    </div>
+  )
+}

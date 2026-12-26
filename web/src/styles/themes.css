@@ -1,0 +1,182 @@
+/* ============================================================================
+   Cirro — 4 Master Color Palettes (Pure shadcn/ui Semantic Tokens)
+   1. sky      — 晴空浅蓝（极净雾白 + 更轻盈清澈的浅天蓝 #55B7F5）
+   2. morandi  — 莫兰迪 · 雾杉（暖雾米白 + 雾蓝灰 / 鼠尾草绿 / 暖杏 / 灰陶）
+   3. chinese  — 中式 · 天青月白（宣纸月白 + 汝窑天青 / 青瓷石绿 / 藤黄 / 朱砂）
+   4. dark     — 深空墨砚（深墨灰蓝 + 透亮冰浅蓝）
+   ============================================================================ */
+
+:root,
+[data-palette='sky'] {
+  --radius: 0.75rem;
+
+  --background: 210 38% 98.5%;      /* #F9FCFF 清澈雾白 */
+  --foreground: 215 32% 14%;        /* #18222F 深石青墨 */
+  --card: 0 0% 100%;
+  --card-foreground: 215 32% 14%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 215 32% 14%;
+
+  /* Lighter airy sky blue primary (#55B7F5) */
+  --primary: 203 89% 65%;           /* #55B7F5 */
+  --primary-hover: 203 85% 58%;     /* #39A9F0 */
+  --primary-foreground: 0 0% 100%;
+  --primary-soft: 204 92% 95%;      /* #E7F5FE */
+  --primary-text: #1F7EC4;          /* High contrast on white/soft blue */
+
+  --secondary: 207 40% 95%;
+  --secondary-foreground: 215 26% 24%;
+  --muted: 208 32% 95%;
+  --muted-foreground: 214 15% 48%;
+  --accent: 204 82% 95%;
+  --accent-foreground: 203 74% 38%;
+
+  --destructive: 0 70% 58%;
+  --destructive-foreground: 0 0% 100%;
+  --destructive-soft: 0 82% 96%;
+  --destructive-text: #C43B3B;
+  --success: 160 56% 42%;
+  --success-soft: 158 58% 94%;
+  --success-text: #147E5E;
+  --warning: 37 86% 52%;
+  --warning-soft: 40 94% 94%;
+  --warning-text: #A6650E;
+
+  --border: 210 26% 90%;
+  --input: 210 22% 86%;
+  --ring: 203 89% 65%;
+  --subtle: 208 42% 97%;
+
+  --track-bg: #F3F8FD;
+  --track-line: #D4E4F2;
+  --track-beam: #55B7F5;
+}
+
+/* Morandi — 莫兰迪 · 雾杉 */
+[data-palette='morandi'] {
+  --background: 38 22% 95%;
+  --foreground: 24 10% 19%;
+  --card: 40 24% 98%;
+  --card-foreground: 24 10% 19%;
+  --popover: 40 24% 98%;
+  --popover-foreground: 24 10% 19%;
+
+  --primary: 201 23% 50%;
+  --primary-hover: 201 24% 44%;
+  --primary-foreground: 40 30% 98%;
+  --primary-soft: 201 26% 91%;
+  --primary-text: #456578;
+
+  --secondary: 36 18% 91%;
+  --secondary-foreground: 24 10% 24%;
+  --muted: 36 16% 91%;
+  --muted-foreground: 28 8% 46%;
+  --accent: 201 22% 91%;
+  --accent-foreground: 201 26% 36%;
+
+  --destructive: 0 31% 56%;
+  --destructive-foreground: 0 0% 100%;
+  --destructive-soft: 0 36% 93%;
+  --destructive-text: #8F4F4F;
+  --success: 136 15% 47%;
+  --success-soft: 132 18% 91%;
+  --success-text: #486950;
+  --warning: 32 42% 54%;
+  --warning-soft: 34 42% 92%;
+  --warning-text: #8A6132;
+
+  --border: 34 15% 86%;
+  --input: 34 14% 82%;
+  --ring: 201 23% 50%;
+  --subtle: 36 19% 93%;
+
+  --track-bg: #F3F0EA;
+  --track-line: #D7D1C6;
+  --track-beam: #68879A;
+}
+
+/* Chinese Traditional — 中式 · 天青月白 */
+[data-palette='chinese'] {
+  --background: 75 18% 95%;
+  --foreground: 188 18% 15%;
+  --card: 70 25% 99%;
+  --card-foreground: 188 18% 15%;
+  --popover: 70 25% 99%;
+  --popover-foreground: 188 18% 15%;
+
+  --primary: 193 39% 46%;
+  --primary-hover: 193 40% 40%;
+  --primary-foreground: 0 0% 100%;
+  --primary-soft: 190 36% 91%;
+  --primary-text: #2F687B;
+
+  --secondary: 78 16% 91%;
+  --secondary-foreground: 188 15% 22%;
+  --muted: 78 14% 91%;
+  --muted-foreground: 184 9% 43%;
+  --accent: 190 30% 91%;
+  --accent-foreground: 193 44% 32%;
+
+  --destructive: 5 50% 51%;
+  --destructive-foreground: 0 0% 100%;
+  --destructive-soft: 6 58% 94%;
+  --destructive-text: #9E3B33;
+  --success: 158 31% 41%;
+  --success-soft: 154 28% 91%;
+  --success-text: #346B57;
+  --warning: 37 56% 48%;
+  --warning-soft: 40 60% 92%;
+  --warning-text: #8F601E;
+
+  --border: 80 12% 85%;
+  --input: 80 12% 81%;
+  --ring: 193 39% 46%;
+  --subtle: 76 15% 93%;
+
+  --track-bg: #F2F4EE;
+  --track-line: #CFD7CD;
+  --track-beam: #4A8EA6;
+}
+
+/* Dark — 深空墨砚 */
+[data-palette='dark'] {
+  --background: 218 28% 7%;
+  --foreground: 210 25% 94%;
+  --card: 218 25% 11%;
+  --card-foreground: 210 25% 94%;
+  --popover: 218 25% 12%;
+  --popover-foreground: 210 25% 94%;
+
+  --primary: 204 92% 70%;
+  --primary-hover: 204 95% 75%;
+  --primary-foreground: 214 68% 11%;
+  --primary-soft: 207 48% 18%;
+  --primary-text: #7EC7FF;
+
+  --secondary: 218 20% 16%;
+  --secondary-foreground: 210 20% 88%;
+  --muted: 218 20% 15%;
+  --muted-foreground: 215 16% 62%;
+  --accent: 218 22% 18%;
+  --accent-foreground: 204 90% 76%;
+
+  --destructive: 0 74% 64%;
+  --destructive-foreground: 0 0% 100%;
+  --destructive-soft: 0 42% 18%;
+  --destructive-text: #F88B8B;
+  --success: 158 58% 52%;
+  --success-soft: 158 38% 15%;
+  --success-text: #65D9AC;
+  --warning: 38 88% 58%;
+  --warning-soft: 38 45% 17%;
+  --warning-text: #F4BE5E;
+
+  --border: 216 20% 19%;
+  --input: 216 18% 22%;
+  --ring: 204 92% 70%;
+  --subtle: 218 24% 9%;
+
+  --track-bg: #111824;
+  --track-line: #273449;
+  --track-beam: #6EC1FF;
+}

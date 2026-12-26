@@ -1,0 +1,659 @@
+import React, { useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import {
+  ArrowLeft,
+  ClosedCaptioning,
+  FilmStrip,
+  FolderSimple,
+  LinkSimple,
+  MagicWand,
+  MagnifyingGlass,
+  Plus,
+  X,
+} from '@phosphor-icons/react'
+import { toast } from 'sonner'
+import { useApp, type FileEntry } from '@/data/store'
+import {
+  ConfirmModal,
+  KButton,
+  KCheckbox,
+  KDialog,
+  KInput,
+  KSelect,
+  KSwitch,
+  KTabs,
+  SwitchRow,
+} from '@/components/kit/KitPrimitives'
+import { cn } from '@/lib/utils'
+
+export function FilesView() {
+  const {
+    storages,
+    filesTree,
+    setFilesTree,
+    addAudit,
+    openNewTask,
+    playback,
+    setRoute,
+    setSettingsTab,
+  } = useApp()
+
+  const [storageId, setStorageId] = useState('st_quark')
+  const [pathSegs, setPathSegs] = useState<string[]>(['追番', '2026冬季'])
+  const [search, setSearch] = useState('')
+  const [sortBy, setSortBy] = useState('name')
+  const [typeFilter, setTypeFilter] = useState('all')
+  const [viewMode, setViewMode] = useState('list')
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [mkdirOpen, setMkdirOpen] = useState(false)
+  const [mkdirName, setMkdirName] = useState('')
+  const [moveOpen, setMoveOpen] = useState(false)
+  const [moveTargetStorage, setMoveTargetStorage] = useState('st_123')
+  const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
+  const [delConfirm, setDelConfirm] = useState(false)
+
+  // Batch Rename Workbench
+  const [renameOpen, setRenameOpen] = useState(false)
+  const [rnMode, setRnMode] = useState('meta')
+  const [rnSource, setRnSource] = useState('tmdb')
+  const [rnLang, setRnLang] = useState('zh-CN')
+  const [rnHideAdult, setRnHideAdult] = useState(true)
+  const [rnProxy, setRnProxy] = useState(true)
+  const [rnTemplate, setRnTemplate] = useState('{title} ({year}) - S{season:2}E{episode:2}{ - ,ep_title}')
+  const [rnRegexFind, setRnRegexFind] = useState('\\[.*?\\]\\s*')
+  const [rnRegexRep, setRnRegexRep] = useState('')
+  const [rnPrefix, setRnPrefix] = useState('葬送的芙莉莲 S01E')
+  const [rnStart, setRnStart] = useState(1)
+  const [rnStep, setRnStep] = useState(1)
+  const [rnPad, setRnPad] = useState(2)
+  const [rnSkipped, setRnSkipped] = useState<Set<string>>(new Set())
+
+  const dirKey = `${storageId}:/${pathSegs.join('/')}`
+  const rawItems: FileEntry[] = filesTree[dirKey] || [
+    { id: 'fx1', name: '示例影片.2025.2160p.mkv', isDir: false, size: '18.4 GB', mtime: '今天 10:12', kind: 'video' },
+    { id: 'fx2', name: '示例影片.zh-Hans.srt', isDir: false, size: '94 KB', mtime: '今天 10:14', kind: 'sub' },
+  ]
+
+  const curStorageName = storages.find(s => s.id === storageId)?.name || '存储'
+
+  const computeRename = () => {
+    const videos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    const seen = new Map<string, number>()
+    let seq = Number(rnStart) || 1
+    const rows = videos.map(f => {
+      const idx = f.name.lastIndexOf('.')
+      const ext = idx > -1 ? f.name.slice(idx) : ''
+      const stem = idx > -1 ? f.name.slice(0, idx) : f.name
+      const title = f.title || '葬送的芙莉莲'
+      const year = f.year || '2023'
+      const ep = f.ep || seq
+      const epTitle = f.epTitle || ''
+      const quality = f.quality || '1080p'
+      let next = f.name
+      if (rnMode === 'meta') {
+        next = `${title} (${year}) - S01E${String(ep).padStart(2, '0')}${epTitle ? ' - ' + epTitle : ''} [${quality}]${ext}`
+      } else if (rnMode === 'template') {
+        next =
+          rnTemplate
+            .replace(/\{title\}/g, title)
+            .replace(/\{orig\}/g, stem)
+            .replace(/\{year\}/g, year)
+            .replace(/\{season:(\d+)\}/g, (_, n) => '1'.padStart(Number(n), '0'))
+            .replace(/\{episode:(\d+)\}/g, (_, n) => String(ep).padStart(Number(n), '0'))
+            .replace(/\{quality\}/g, quality)
+            .replace(/\{([^},]*),\s*ep_title\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
+            .trim() + ext
+      } else if (rnMode === 'regex') {
+        try {
+          next = stem.replace(new RegExp(rnRegexFind, 'g'), rnRegexRep).trim() + ext
+        } catch {
+          next = f.name
+        }
+      } else {
+        const cur = seq
+        seq += Math.max(1, Number(rnStep) || 1)
+        next = `${rnPrefix}${String(cur).padStart(Math.max(1, Number(rnPad) || 2), '0')}${ext}`
+      }
+      seen.set(next, (seen.get(next) || 0) + 1)
+      return { id: f.id, oldName: f.name, newName: next }
+    })
+    return rows.map(r => ({ ...r, conflict: (seen.get(r.newName) || 0) > 1 }))
+  }
+
+  if (renameOpen) {
+    const preview = computeRename()
+    const conflicts = preview.filter(p => p.conflict).length
+    const applyList = preview.filter(p => !p.conflict && !rnSkipped.has(p.id) && p.oldName !== p.newName)
+
+    const applyRename = () => {
+      const snap = rawItems.map(x => ({ ...x }))
+      const map = new Map(applyList.map(p => [p.id, p.newName]))
+      setFilesTree(prev => ({
+        ...prev,
+        [dirKey]: (prev[dirKey] || rawItems).map(f => (map.has(f.id) ? { ...f, name: map.get(f.id)! } : f)),
+      }))
+      const undo = () => {
+        setFilesTree(prev => ({ ...prev, [dirKey]: snap }))
+        toast.success('已撤销批量重命名')
+      }
+      addAudit(`批量重命名「${pathSegs[pathSegs.length - 1] || '当前目录'}」（${applyList.length} 项）`, curStorageName, true, undo)
+      setRenameOpen(false)
+      toast.success(`已重命名 ${applyList.length} 个文件`, {
+        action: { label: '一键撤销', onClick: undo },
+      })
+    }
+
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <KButton variant="outline" size="sm" onClick={() => setRenameOpen(false)}>
+              <ArrowLeft className="h-3.5 w-3.5" /> 返回文件
+            </KButton>
+            <h1 className="truncate text-[17px] font-semibold text-foreground">
+              批量重命名 · {curStorageName} / {pathSegs.join(' / ') || '根目录'}
+            </h1>
+          </div>
+          <KTabs
+            value={rnMode}
+            onValueChange={setRnMode}
+            items={[
+              { value: 'meta', label: '影视识别' },
+              { value: 'template', label: '模板' },
+              { value: 'regex', label: '替换' },
+              { value: 'seq', label: '重排' },
+            ]}
+          />
+        </div>
+
+        <div className="soft-card grid overflow-hidden md:grid-cols-[310px_minmax(0,1fr)]">
+          <div className="space-y-4 border-b border-border bg-subtle p-5 md:border-b-0 md:border-r">
+            {rnMode === 'meta' && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">识别来源</label>
+                  <KSelect
+                    value={rnSource}
+                    onValueChange={setRnSource}
+                    options={[
+                      { value: 'tmdb', label: 'TMDB 影视库' },
+                      { value: 'bangumi', label: 'Bangumi 番剧库' },
+                    ]}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">匹配语言</label>
+                  <KSelect
+                    value={rnLang}
+                    onValueChange={setRnLang}
+                    options={[
+                      { value: 'zh-CN', label: '简体中文' },
+                      { value: 'zh-TW', label: '繁体中文' },
+                      { value: 'ja-JP', label: '日文原名' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <SwitchRow title="过滤成人内容" checked={rnHideAdult} onCheckedChange={setRnHideAdult} />
+                  <SwitchRow title="使用网络代理" checked={rnProxy} onCheckedChange={setRnProxy} />
+                </div>
+              </>
+            )}
+            {rnMode === 'template' && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">命名模板</label>
+                  <textarea
+                    value={rnTemplate}
+                    onChange={e => setRnTemplate(e.target.value)}
+                    className="min-h-[84px] w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    ['片名', '{title}'],
+                    ['年份', '{year}'],
+                    ['季号', '{season:2}'],
+                    ['集号', '{episode:2}'],
+                    ['集标题', '{ - ,ep_title}'],
+                    ['画质', '{quality}'],
+                  ].map(([lbl, tok]) => (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => setRnTemplate(t => t + tok)}
+                      className="rounded-md border border-border bg-card px-2 py-1 text-[12px] text-muted-foreground hover:border-primary hover:text-foreground"
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="rounded-lg border border-border bg-card p-2.5 font-mono text-[12px] text-muted-foreground break-all">
+                  {preview[0]?.newName || '无视频文件'}
+                </div>
+              </>
+            )}
+            {rnMode === 'regex' && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">查找表达式</label>
+                  <KInput className="font-mono text-[12px]" value={rnRegexFind} onChange={e => setRnRegexFind(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">替换为</label>
+                  <KInput className="font-mono text-[12px]" placeholder="留空表示删除" value={rnRegexRep} onChange={e => setRnRegexRep(e.target.value)} />
+                </div>
+              </>
+            )}
+            {rnMode === 'seq' && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">前缀</label>
+                  <KInput value={rnPrefix} onChange={e => setRnPrefix(e.target.value)} />
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[12px] text-muted-foreground">起始</label>
+                    <KInput type="number" className="num" value={rnStart} onChange={e => setRnStart(Number(e.target.value))} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12px] text-muted-foreground">步长</label>
+                    <KInput type="number" className="num" value={rnStep} onChange={e => setRnStep(Number(e.target.value))} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12px] text-muted-foreground">补零</label>
+                    <KInput type="number" className="num" value={rnPad} onChange={e => setRnPad(Number(e.target.value))} />
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex min-w-0 flex-col">
+            <div className="flex items-center justify-between border-b border-border px-5 py-3 text-[13px]">
+              <span className="font-medium text-foreground">前后对比预览（{preview.length} 项）</span>
+              <span className={cn('text-[12.5px] font-medium', conflicts ? 'warning-text' : 'success-text')}>
+                {conflicts ? `${conflicts} 处重名冲突` : '无冲突'}
+              </span>
+            </div>
+            <div className="flex-1 divide-y divide-border/70">
+              {preview.map(p => {
+                const checked = !rnSkipped.has(p.id) && !p.conflict
+                return (
+                  <div
+                    key={p.id}
+                    className={cn('flex items-start gap-3 px-5 py-3', p.conflict && 'bg-[hsl(var(--warning-soft))]')}
+                  >
+                    <div className="pt-1">
+                      <KCheckbox
+                        checked={checked}
+                        disabled={p.conflict}
+                        onCheckedChange={() =>
+                          setRnSkipped(prev => {
+                            const n = new Set(prev)
+                            if (n.has(p.id)) n.delete(p.id)
+                            else n.add(p.id)
+                            return n
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-mono text-[12px] text-muted-foreground">{p.oldName}</div>
+                      <div className={cn('mt-0.5 truncate font-mono text-[12.5px]', p.conflict ? 'warning-text' : 'text-foreground')}>
+                        ↳ {p.newName}
+                        {p.conflict ? '（重名）' : ''}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-3">
+              <span className="text-[12px] text-muted-foreground">失败自动回滚 · 执行后支持一键撤销</span>
+              <div className="flex items-center gap-2">
+                <KButton variant="outline" onClick={() => setRenameOpen(false)}>取消</KButton>
+                <KButton variant="primary" disabled={applyList.length === 0} onClick={applyRename}>
+                  应用重命名 ({applyList.length})
+                </KButton>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  let items = [...rawItems]
+  if (typeFilter !== 'all') items = items.filter(i => (typeFilter === 'folder' ? i.isDir : i.kind === typeFilter))
+  if (search.trim()) items = items.filter(i => i.name.toLowerCase().includes(search.trim().toLowerCase()))
+  items.sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+    if (sortBy === 'size') return a.size.localeCompare(b.size)
+    if (sortBy === 'mtime') return a.mtime.localeCompare(b.mtime)
+    return a.name.localeCompare(b.name)
+  })
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-3 pt-2">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">文件</h1>
+          <div className="mt-1 flex flex-wrap items-center gap-1 text-[13px] text-muted-foreground">
+            <button
+              type="button"
+              onClick={() => { setPathSegs([]); setSelected(new Set()) }}
+              className="hover:text-foreground"
+            >
+              根目录
+            </button>
+            {pathSegs.map((seg, i) => (
+              <React.Fragment key={seg + i}>
+                <span className="opacity-50">/</span>
+                <button
+                  type="button"
+                  onClick={() => { setPathSegs(pathSegs.slice(0, i + 1)); setSelected(new Set()) }}
+                  className={cn(i === pathSegs.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground')}
+                >
+                  {seg}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <KButton variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
+            <Plus className="h-3.5 w-3.5" /> 新建文件夹
+          </KButton>
+          <KButton variant="outline" size="sm" onClick={() => setRenameOpen(true)}>
+            <MagicWand className="h-3.5 w-3.5" /> 批量重命名
+          </KButton>
+          <KButton
+            variant="primary"
+            size="sm"
+            onClick={() =>
+              openNewTask({
+                name: `${pathSegs[pathSegs.length - 1] || '目录'} 入库`,
+                srcStorage: storageId,
+                srcPath: '/' + pathSegs.join('/'),
+              })
+            }
+          >
+            设为任务
+          </KButton>
+        </div>
+      </div>
+
+      {/* Controls */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="w-40">
+          <KSelect
+            value={storageId}
+            onValueChange={v => { setStorageId(v); setPathSegs([]); setSelected(new Set()) }}
+            options={storages.map(s => ({ value: s.id, label: s.name }))}
+            footerAction={{ label: '管理存储连接...', onClick: () => { setRoute('settings'); setSettingsTab('storage') } }}
+          />
+        </div>
+        <div className="relative min-w-[160px] flex-1 max-w-xs">
+          <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
+          <KInput value={search} onChange={e => setSearch(e.target.value)} placeholder="筛选文件..." className="pl-9" />
+        </div>
+        <div className="w-24">
+          <KSelect
+            value={sortBy}
+            onValueChange={setSortBy}
+            options={[
+              { value: 'name', label: '名称' },
+              { value: 'size', label: '大小' },
+              { value: 'mtime', label: '时间' },
+            ]}
+          />
+        </div>
+        <div className="w-24">
+          <KSelect
+            value={typeFilter}
+            onValueChange={setTypeFilter}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'folder', label: '文件夹' },
+              { value: 'video', label: '视频' },
+              { value: 'sub', label: '字幕' },
+            ]}
+          />
+        </div>
+        <KTabs
+          value={viewMode}
+          onValueChange={setViewMode}
+          items={[
+            { value: 'list', label: '列表' },
+            { value: 'grid', label: '封面' },
+          ]}
+          className="ml-auto"
+        />
+      </div>
+
+      {/* File List / Grid */}
+      <div className="soft-card overflow-hidden">
+        {items.length === 0 ? (
+          <div className="py-14 text-center text-[13.5px] text-muted-foreground">当前目录暂无匹配项</div>
+        ) : viewMode === 'list' ? (
+          <div className="divide-y divide-border/75">
+            {items.map(f => {
+              const checked = selected.has(f.id)
+              return (
+                <div
+                  key={f.id}
+                  className="grid grid-cols-[24px_32px_minmax(0,1fr)_36px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_36px]"
+                >
+                  <KCheckbox
+                    checked={checked}
+                    onCheckedChange={() =>
+                      setSelected(prev => {
+                        const n = new Set(prev)
+                        if (n.has(f.id)) n.delete(f.id)
+                        else n.add(f.id)
+                        return n
+                      })
+                    }
+                  />
+                  <div className="grid h-8 w-8 place-items-center text-muted-foreground">
+                    {f.isDir ? <FolderSimple className="h-[19px] w-[19px] primary-text" weight="duotone" /> : f.kind === 'video' ? <FilmStrip className="h-[18px] w-[18px]" weight="duotone" /> : <ClosedCaptioning className="h-[18px] w-[18px]" />}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (f.isDir) {
+                        setPathSegs(p => [...p, f.name])
+                        setSelected(new Set())
+                      } else {
+                        setSelected(prev => {
+                          const n = new Set(prev)
+                          if (n.has(f.id)) n.delete(f.id)
+                          else n.add(f.id)
+                          return n
+                        })
+                      }
+                    }}
+                    className={cn('truncate text-left text-[13.5px] text-foreground', f.isDir ? 'font-medium hover:underline' : 'hover:text-[var(--primary-text)]')}
+                  >
+                    {f.name}
+                  </button>
+                  <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.size}</span>
+                  <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.mtime}</span>
+                  <div className="flex justify-end">
+                    {!f.isDir && (
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        title="复制播放直链"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(`${playback.baseUrl}/play/path/${encodeURIComponent(f.name)}`).catch(() => {})
+                          toast.success('已复制播放直链')
+                        }}
+                      >
+                        <LinkSimple className="h-3.5 w-3.5" />
+                      </KButton>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
+            {items.map(f => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => f.isDir && setPathSegs(p => [...p, f.name])}
+                className="flex flex-col gap-2 rounded-xl border border-border bg-subtle p-3 text-left transition-colors hover:border-primary/40"
+              >
+                <div className="grid h-20 place-items-center rounded-lg bg-card text-muted-foreground">
+                  {f.isDir ? <FolderSimple className="h-6 w-6 primary-text" weight="duotone" /> : f.kind === 'video' ? <FilmStrip className="h-6 w-6" weight="duotone" /> : <ClosedCaptioning className="h-6 w-6" />}
+                </div>
+                <span className="truncate text-[13px] font-medium text-foreground">{f.name}</span>
+                <span className="text-[11.5px] text-muted-foreground num">{f.size} · {f.mtime}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Bulk Action Bar with smooth entrance/exit */}
+      <AnimatePresence>
+        {selected.size > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+            className="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-card px-4 py-1.5 shadow-xl sm:bottom-6"
+          >
+            <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
+            <KButton variant="ghost" size="sm" onClick={() => setRenameOpen(true)}>批量整理</KButton>
+            <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
+            <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
+            <KButton variant="ghost" size="icon" onClick={() => setSelected(new Set())}>
+              <X className="h-3.5 w-3.5" />
+            </KButton>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Move to Folder Dialog */}
+      <KDialog
+        open={moveOpen}
+        onOpenChange={setMoveOpen}
+        title={`移动 ${selected.size} 个项目`}
+        className="!w-[min(440px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span />
+            <div className="flex gap-2">
+              <KButton variant="outline" onClick={() => setMoveOpen(false)}>取消</KButton>
+              <KButton
+                variant="primary"
+                onClick={() => {
+                  const snap = [...rawItems]
+                  const movingCount = selected.size
+                  const destName = storages.find(s => s.id === moveTargetStorage)?.name || '目标存储'
+                  setFilesTree(prev => ({
+                    ...prev,
+                    [dirKey]: (prev[dirKey] || rawItems).filter(f => !selected.has(f.id)),
+                  }))
+                  const undo = () => {
+                    setFilesTree(prev => ({ ...prev, [dirKey]: snap }))
+                    toast.success('已撤销文件移动')
+                  }
+                  addAudit(`移动了 ${movingCount} 项至 ${destName} ${moveTargetPath}`, curStorageName, true, undo)
+                  setSelected(new Set())
+                  setMoveOpen(false)
+                  toast.success(`已移动 ${movingCount} 项至 ${destName}`, {
+                    action: { label: '一键撤销', onClick: undo },
+                  })
+                }}
+              >
+                确认移动
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3 p-5">
+          <div className="space-y-1">
+            <label className="text-[12.5px] font-medium text-muted-foreground">目标存储</label>
+            <KSelect
+              value={moveTargetStorage}
+              onValueChange={setMoveTargetStorage}
+              options={storages.map(s => ({ value: s.id, label: s.name }))}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[12.5px] font-medium text-muted-foreground">目标目录路径</label>
+            <KInput
+              className="font-mono text-[12.5px]"
+              value={moveTargetPath}
+              onChange={e => setMoveTargetPath(e.target.value)}
+            />
+          </div>
+        </div>
+      </KDialog>
+
+      <KDialog
+        open={mkdirOpen}
+        onOpenChange={setMkdirOpen}
+        title="新建文件夹"
+        className="!w-[min(400px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span />
+            <div className="flex gap-2">
+              <KButton variant="outline" onClick={() => setMkdirOpen(false)}>取消</KButton>
+              <KButton
+                variant="primary"
+                onClick={() => {
+                  const v = mkdirName.trim()
+                  if (v) {
+                    setFilesTree(prev => ({
+                      ...prev,
+                      [dirKey]: [{ id: 'f_' + Date.now(), name: v, isDir: true, size: '0 项', mtime: '刚刚', kind: 'folder' }, ...(prev[dirKey] || rawItems)],
+                    }))
+                    toast.success(`已创建「${v}」`)
+                  }
+                  setMkdirName('')
+                  setMkdirOpen(false)
+                }}
+              >
+                创建
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="px-5 py-5">
+          <KInput value={mkdirName} onChange={e => setMkdirName(e.target.value)} placeholder="输入文件夹名称" />
+        </div>
+      </KDialog>
+
+      <ConfirmModal
+        open={delConfirm}
+        title="确认安全删除"
+        desc={`将删除选中的 ${selected.size} 个文件/文件夹。请确认影响范围后再执行。`}
+        confirmText={`删除 ${selected.size} 项`}
+        danger
+        onCancel={() => setDelConfirm(false)}
+        onConfirm={() => {
+          const n = selected.size
+          setFilesTree(prev => ({
+            ...prev,
+            [dirKey]: (prev[dirKey] || rawItems).filter(f => !selected.has(f.id)),
+          }))
+          setSelected(new Set())
+          setDelConfirm(false)
+          addAudit(`删除了 ${n} 个文件项`, curStorageName)
+          toast.success(`已删除 ${n} 项`)
+        }}
+      />
+    </div>
+  )
+}

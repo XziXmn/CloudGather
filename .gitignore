@@ -48,3 +48,17 @@ logs/
 htmlcov/
 AGENTS.md
 start.bat
+
+# Frontend V2
+node_modules/
+web/dist/
+web/node_modules/
+
+# Go V2 binary & runtime data
+bin/
+*.exe
+data/
+v2-data/
+*.db
+*.db-wal
+*.db-shm
