@@ -1,0 +1,75 @@
+.views{display:flex;align-items:center;background:var(--fill);padding:4px;gap:2px;border-radius:14px;margin-right:10px}
+.views button{height:31px;gap:6px;padding:0 10px;color:var(--sub);font-weight:500}
+.views button[aria-pressed=true]{background:var(--bg);box-shadow:0 1px 5px #15365212;color:var(--blue);text-shadow:.016em 0 0 currentColor,-.016em 0 0 currentColor}
+.peach .views{border-radius:22px}
+.ink .views{border-radius:6px}
+body.cards #list,body.desk #list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;margin-top:10px}
+#list>.empty{grid-column:1/-1}
+.cards .bar,.desk .bar{border-bottom-color:transparent}
+.transfer,.pane{border:1px solid var(--line);border-radius:21px;background:var(--bg);padding:24px 26px;min-width:0}
+.peach .transfer,.peach .pane{background:white;border-radius:26px}
+.orbit .transfer,.orbit .pane{background:#151b30}
+.ink .transfer,.ink .pane{border-radius:4px}
+.transfer{cursor:pointer;transition:border-color .22s,transform .22s,box-shadow .22s}
+.transfer:hover,.transfer:focus-visible{border-color:color-mix(in srgb,var(--blue) 40%,var(--line));transform:translateY(-2px);box-shadow:0 9px 24px #15183d08;z-index:1}
+.transfer:has(.menu){z-index:4;position:relative}
+.cardhead,.bottom,.route,.dest,.detailButtons,.measure,.when,.rail button,.history div{display:flex;align-items:center}
+.cardhead{gap:14px}.cardhead .info,.rail .info{flex:1;padding:0}
+.cardhead small,.dest small,.rail h3{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cardhead small{margin-top:3px}
+.route{gap:15px;margin:25px 0;justify-content:space-between}
+.dest{gap:10px;flex:1;min-width:0}
+.dest>div{min-width:0}
+.dest svg{color:var(--sub)}
+.dest b{font-size:14px;font-weight:500}
+.dest small{margin-top:3px}
+.dest:last-child{text-align:right;justify-content:flex-end;flex-direction:row-reverse}
+.dest:last-child>div{margin-left:auto}
+.wire{position:relative;width:20%;color:var(--sub)}
+.wire svg{width:100%;height:22px}.wire.w0{color:var(--blue)}.wire.w1{color:var(--suc,#39ad91)}.wire.w4{color:#dc5361}
+.w0 i{width:7px;height:7px;border-radius:50%;background:currentColor;position:absolute;top:calc(50% - 3.5px);left:0;box-shadow:0 0 0 4px color-mix(in srgb,currentColor 14%,var(--bg));animation:moveDot 2.2s ease-in-out infinite}
+@keyframes moveDot{0%{left:0;opacity:0}15%,80%{opacity:1}100%{left:92%;opacity:0}}
+.bottom{gap:16px;justify-content:space-between;border-top:1px solid var(--line);padding-top:16px}
+.bottom .track{flex:1;margin:0;height:4px}
+.bottom small{font-size:14px}
+.compact .transfer{padding:16px 20px}.compact .transfer .route{margin:14px 0}
+body.desk #list{grid-template-columns:minmax(245px,32%) 1fr;gap:28px}
+.desk .hero{margin:25px 0 30px;display:flex;align-items:center;gap:20px;padding:20px 28px;border-radius:18px}
+.desk .hero .speed{margin:0;font-size:15px;gap:6px}
+.desk .speed b{font:600 29px/1.3 Arial;letter-spacing:-1px}
+.desk .hero .scene,.desk .hero .art{display:none}
+.desk .stat{margin-left:auto}
+.desk.mountain .hero{background:var(--hi)}
+.desk.mountain .hero *{color:var(--ink)}
+.rail{display:flex;flex-direction:column;gap:7px;align-self:start}
+.rail button{width:100%;text-align:left;justify-content:flex-start;height:83px;gap:14px;padding:14px;border-radius:15px}
+.rail button.picked{background:var(--hi);color:var(--ink)}
+.rail .state{font-size:13px;margin-top:4px}
+.rail .folder{width:40px;height:40px}
+.rail .picked .folder{background:var(--bg)}
+.pane{padding:30px clamp(20px,3vw,48px)}
+.measure{gap:30px;justify-content:center;margin:25px 0}
+.dial{position:relative;width:134px;display:grid;place-items:center}
+.dial svg{width:100%;transform:rotate(-90deg)}
+.dial strong{position:absolute;font-size:30px;color:var(--ink);letter-spacing:-1px}
+.dial strong small{margin-left:3px}
+.arc{transition:stroke-dashoffset .7s}
+.dial strong.dial-scan{font-size:17px;letter-spacing:0;font-weight:600}
+.dial.scanning svg{animation:spinDial 1.6s linear infinite}
+@keyframes spinDial{from{transform:rotate(-90deg)}to{transform:rotate(270deg)}}
+.when{gap:8px;font-size:14px;color:var(--sub);margin-top:10px;overflow-wrap:anywhere}
+.inspector .route{background:var(--fill);padding:18px;border-radius:14px}
+.detailButtons{gap:12px;margin:22px 0 29px}
+.detailButtons button{flex:1;height:42px}
+.detailButtons button+button{border:1px solid var(--line)}
+.history{margin-top:12px}.history div{font-size:14px;gap:22px;padding:9px 0;border-top:1px solid var(--line)}
+dialog.detail-card{width:min(560px,92vw);padding:26px 28px}
+dialog.detail-card .inspector{margin-top:20px}
+dialog.detail-card .measure{margin:20px 0}
+dialog.detail-card .route{margin:20px 0}
+#cmd{margin:15px 0 10px}#results{max-height:45vh;overflow:auto}#results button{display:flex;justify-content:flex-start;width:100%;height:43px;overflow:hidden;text-align:left}#results .current{color:var(--blue);background:var(--hi)}
+@media(max-width:1080px){.views span{display:none}.transfer{padding:19px}.route{gap:9px}.dest{gap:7px}.desk .stat{gap:12px}.desk .hero{gap:10px}.desk .stat strong{display:block;margin:0}.desk .hero .stat span{padding:0;border:0}.desk .stat span+span{padding:0}}
+@media(max-width:900px){body.cards #list{grid-template-columns:1fr}.desk .hero{padding:16px}.dest svg{display:none}body.desk #list{gap:14px;grid-template-columns:220px minmax(0,1fr)}.rail button{padding:10px;gap:8px}.rail .folder{width:34px;height:34px}.rail h3{font-size:14px}.rail small{display:none}}
+@media(max-width:680px){.views{margin:0;gap:0;padding:2px}.views button{width:30px;padding:0;height:29px}.bar{gap:2px}.bar .tabs button{padding:0 6px}.bar .tools .icon{width:29px}.bar .tools{gap:0}.ink .bar .tabs{gap:3px}.bar .tools svg{width:16px}.transfer{padding:17px}.cardhead{gap:9px}.transfer .route{margin:17px 0}.bottom{padding-top:12px;gap:11px}body.cards #list{gap:13px;margin-top:16px}.desk .hero{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:18px 0}.desk .speed{justify-self:end}.desk .stat{grid-column:1/-1;margin:0;justify-content:space-between}.desk .hero .label{font-size:13px}.desk .hero .speed b{font-size:24px}body.desk #list{display:block;margin-top:14px}.rail{flex-direction:row;overflow-x:auto;scrollbar-width:thin;margin-bottom:14px}.rail button{max-width:180px;width:auto;min-width:135px;height:65px;flex-shrink:0}.pane{padding:18px}.dial{width:99px}.dial strong{font-size:24px}.measure{margin:17px 0;gap:18px}.inspector .route{padding:12px}dialog.detail-card{padding:20px}dialog.detail-card .inspector{margin-top:14px}.info small{font-size:12px}.cardhead .act{gap:2px}.wire{width:18%}.dest small{font-size:12px}.commandKey{display:none}}
+@media(max-width:375px){.bar .tabs button{font-size:12px;padding:0 4px}.bar .tabs{gap:0}.views button{width:26px}.bar .tools .icon{width:26px}.skinBtn{gap:3px}#tools{gap:1px}}
+@media(max-width:680px){.rail{scrollbar-width:none;scroll-snap-type:x proximity}.rail button{scroll-snap-align:start}.peach .hero .scene{overflow:hidden;mask-image:linear-gradient(black 62%,transparent 98%)}}

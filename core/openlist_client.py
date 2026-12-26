@@ -5,8 +5,11 @@ OpenList (原 AList) 客户端
 
 import logging
 import os
+import posixpath
+import time
 import uuid
 import requests
+from datetime import datetime
 from typing import Optional, Dict, Any, List, AsyncIterator, Tuple
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +38,10 @@ class OpenListFile:
     def stem(self) -> str:
         """获取文件名（不含扩展名）"""
         return Path(self.name).stem
+
+
+class OpenListUncertainCommitError(IOError):
+    """OpenList 上传响应丢失且无法判定正式对象是否已落地。"""
 
 
 class OpenListClient:
@@ -168,14 +175,303 @@ class OpenListClient:
             logging.error(f"❌ OpenList 登录异常: {e}")
             return False
     
-    def _get_headers(self) -> Dict[str, str]:
-        """获取请求头"""
-        headers = {
-            'Content-Type': 'application/json'
-        }
-        if self.token:
-            headers['Authorization'] = f'Bearer {self.token}'
+    @staticmethod
+    def _clean_token(token: Optional[str]) -> str:
+        """规范化 OpenList Token：去空白并兼容误填的 Bearer 前缀。"""
+        raw = str(token or '').strip()
+        if raw.lower().startswith('bearer '):
+            raw = raw[7:].strip()
+        return raw
+
+    @staticmethod
+    def _normalize_path(path: str) -> str:
+        """规范化远端路径并拒绝 .. 越界。"""
+        raw = str(path or '/').replace('\\', '/')
+        for part in raw.split('/'):
+            if part == '..':
+                raise ValueError(f"OpenList 路径不允许越界: {path}")
+        normalized = posixpath.normpath('/' + raw.strip('/'))
+        return '/' if normalized == '/.' else normalized
+
+    @staticmethod
+    def _parse_modified_ts(value: Any) -> Optional[float]:
+        """将 ISO8601 时间字符串或数字转换为 Unix 秒级时间戳。"""
+        if value is None or value == '':
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            if text.endswith('Z'):
+                text = text[:-1] + '+00:00'
+            return datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _is_not_found_message(message: Optional[str]) -> bool:
+        """判断 OpenList 业务错误消息是否代表目标不存在。"""
+        if not message:
+            return False
+        low = str(message).lower()
+        return any(
+            token in low
+            for token in (
+                'object not found',
+                'not found',
+                'no such file',
+                'file not found',
+                'does not exist',
+                '不存在',
+            )
+        )
+
+    def _auth_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        """构造不含 JSON Content-Type 的认证请求头（适用于 PUT 流式上传）。"""
+        headers: Dict[str, str] = {}
+        token = self._clean_token(self.token)
+        if token:
+            headers['Authorization'] = token
+        if extra:
+            headers.update(extra)
         return headers
+
+    def _get_headers(self) -> Dict[str, str]:
+        """获取 JSON 请求头（OpenList Auth 中间件直接比对原始 Token）。"""
+        return self._auth_headers({'Content-Type': 'application/json'})
+
+    def info(self, path: str, refresh: bool = False) -> Optional[Dict[str, Any]]:
+        """精确查询文件或目录信息；不存在返回 None，其他错误抛出 IOError。"""
+        normalized = self._normalize_path(path)
+        try:
+            response = self._session.post(
+                f"{self.url}/api/fs/get",
+                json={"path": normalized, "refresh": bool(refresh)},
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            raise IOError(f"OpenList 查询异常: {normalized} - {exc}") from exc
+
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise IOError(f"OpenList 查询失败: {normalized} (HTTP {response.status_code})")
+
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise IOError(f"OpenList 查询响应解析失败: {normalized} - {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise IOError(f"OpenList 查询响应格式无效: {normalized}")
+
+        code = data.get('code')
+        if code == 200:
+            item = data.get('data') or {}
+            if not isinstance(item, dict):
+                return None
+            return {
+                "name": item.get("name", ""),
+                "is_dir": bool(item.get("is_dir", False)),
+                "size": int(item.get("size") or 0),
+                "modified": self._parse_modified_ts(item.get("modified")),
+                "modified_raw": item.get("modified") or "",
+            }
+
+        message = str(data.get('message') or '未知错误')
+        if code == 404 or self._is_not_found_message(message):
+            return None
+        raise IOError(f"OpenList 查询失败: {normalized} - {message}")
+
+    def _safe_info(self, path: str, refresh: bool = True) -> Optional[Dict[str, Any]]:
+        try:
+            return self.info(path, refresh=refresh)
+        except Exception:
+            return None
+
+    def list_dir_entries(
+        self,
+        path: str = "/",
+        refresh: bool = False,
+        max_entries: int = 10000,
+    ) -> Optional[Dict[str, Dict[str, Any]]]:
+        """分页列出目录下的全部直接子项；超过 max_entries 返回 None 交由上层回退 info()。"""
+        normalized = self._normalize_path(path)
+        entries: Dict[str, Dict[str, Any]] = {}
+        page = 1
+        per_page = 200
+
+        while True:
+            payload, error = self.list_dir_strict(
+                normalized, page=page, per_page=per_page, refresh=refresh
+            )
+            if error is not None or payload is None:
+                if page == 1 and self._is_not_found_message(error):
+                    return {}
+                raise IOError(f"OpenList 列目录失败: {normalized} - {error}")
+
+            content = payload.get('content') or []
+            try:
+                total = int(payload.get('total') or 0)
+            except (TypeError, ValueError):
+                total = 0
+
+            if isinstance(content, list):
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get('name', '')
+                    if not name:
+                        continue
+                    entries[name] = {
+                        "is_dir": bool(item.get("is_dir", False)),
+                        "size": int(item.get("size") or 0),
+                        "modified": self._parse_modified_ts(item.get("modified")),
+                    }
+                    if len(entries) > max_entries:
+                        return None
+
+            if not content:
+                break
+            if total and len(entries) >= total:
+                break
+            if not total and len(content) < per_page:
+                break
+            page += 1
+            if page > 500:
+                raise IOError(f"OpenList 列目录分页超出上限: {normalized}")
+
+        return entries
+
+    def ensure_dir(self, path: str):
+        """逐级确保远端目录存在；遇到同名文件立即报错。"""
+        normalized = self._normalize_path(path)
+        if normalized == "/":
+            return
+
+        existing = self.info(normalized)
+        if existing is not None:
+            if existing.get("is_dir"):
+                return
+            raise IOError(f"OpenList 路径不是目录: {normalized}")
+
+        current = ""
+        for part in normalized.strip("/").split("/"):
+            current = f"{current}/{part}"
+            cur_info = self.info(current)
+            if cur_info is not None:
+                if cur_info.get("is_dir"):
+                    continue
+                raise IOError(f"OpenList 路径不是目录: {current}")
+
+            response = self._session.post(
+                f"{self.url}/api/fs/mkdir",
+                json={"path": current},
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            ok = False
+            message = f"HTTP {response.status_code}"
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except Exception:
+                    data = {}
+                if isinstance(data, dict) and data.get('code') == 200:
+                    ok = True
+                elif isinstance(data, dict):
+                    message = str(data.get('message') or '未知错误')
+
+            if not ok:
+                low_msg = message.lower()
+                if 'exist' in low_msg or '已存在' in message:
+                    recheck = self.info(current, refresh=True)
+                    if recheck is not None and recheck.get("is_dir"):
+                        continue
+                raise IOError(f"OpenList 创建目录失败: {current} - {message}")
+
+    def upload_file(
+        self,
+        local_file: Path,
+        remote_path: str,
+        overwrite: bool = False,
+        as_task: bool = False,
+    ) -> Dict[str, Any]:
+        """流式上传文件至 OpenList（PUT /api/fs/put）并刷新校验。"""
+        remote_path = self._normalize_path(remote_path)
+        local_file = Path(local_file)
+        if not local_file.is_file():
+            raise FileNotFoundError(f"本地文件不存在: {local_file}")
+        local_size = local_file.stat().st_size
+
+        self.ensure_dir(posixpath.dirname(remote_path))
+
+        existing = self.info(remote_path, refresh=True)
+        if existing is not None:
+            if existing.get("is_dir"):
+                raise IOError(f"OpenList 目标路径是目录: {remote_path}")
+            if not overwrite:
+                raise FileExistsError(f"OpenList 目标已存在且禁止覆盖: {remote_path}")
+
+        token = self._clean_token(self.token)
+        if not token:
+            raise IOError("OpenList 缺少有效认证凭据")
+
+        headers = self._auth_headers({
+            "File-Path": quote(remote_path, safe="/"),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(local_size),
+            "As-Task": "true" if as_task else "false",
+            "Overwrite": "true" if overwrite else "false",
+        })
+        read_timeout = max(300, int(self.timeout) * 10)
+
+        try:
+            with open(local_file, "rb") as file_obj:
+                response = self._session.put(
+                    f"{self.url}/api/fs/put",
+                    headers=headers,
+                    data=file_obj,
+                    timeout=(self.timeout, read_timeout),
+                    allow_redirects=False,
+                )
+        except (requests.RequestException, OSError) as exc:
+            after = self._safe_info(remote_path, refresh=True)
+            if (
+                not overwrite
+                and after is not None
+                and not after.get("is_dir")
+                and after.get("size") == local_size
+            ):
+                return {"status": "reconciled", "size": local_size}
+            raise OpenListUncertainCommitError(
+                f"OpenList 上传响应丢失且结果不确定: {remote_path}"
+            ) from exc
+
+        if response.status_code != 200:
+            raise IOError(f"OpenList 上传失败: {remote_path} (HTTP {response.status_code})")
+
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise IOError(f"OpenList 上传响应解析失败: {remote_path} - {exc}") from exc
+
+        if not isinstance(data, dict) or data.get('code') != 200:
+            message = data.get('message', '未知错误') if isinstance(data, dict) else '未知错误'
+            raise IOError(f"OpenList 上传失败: {remote_path} - {message}")
+
+        if not as_task:
+            verified = self.info(remote_path, refresh=True)
+            if not verified or verified.get("is_dir") or verified.get("size") != local_size:
+                time.sleep(0.4)
+                verified = self.info(remote_path, refresh=True)
+            if not verified or verified.get("is_dir") or verified.get("size") != local_size:
+                raise IOError(f"OpenList 上传校验失败: {remote_path}")
+
+        return {"status": "uploaded", "size": local_size}
     
     def list_dir_strict(
         self,
@@ -558,41 +854,46 @@ class OpenListClient:
             return False
 
     def remove_files(self, paths: List[str]) -> bool:
-        """
-        删除 OpenList 上的文件或目录
-        
-        Args:
-            paths: 要删除的路径列表
-            
-        Returns:
-            是否删除成功
-        """
+        """按父目录分组删除 OpenList 上的文件或目录（兼容 OpenList v3 {dir, names} 格式）。"""
         if not paths:
             return True
-            
-        try:
-            response = self._session.post(
-                f"{self.url}/api/fs/remove",
-                json={"paths": paths},
-                headers=self._get_headers(),
-                timeout=self.timeout
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('code') == 200:
-                    logging.info(f"✅ OpenList 删除成功: {len(paths)} 个文件")
-                    return True
-                else:
-                    logging.warning(f"⚠️ OpenList 删除失败: {data.get('message', '未知错误')}")
-                    return False
-            else:
-                logging.warning(f"⚠️ OpenList 删除失败: HTTP {response.status_code}")
+
+        grouped: Dict[str, List[str]] = {}
+        for raw_path in paths:
+            normalized = self._normalize_path(raw_path)
+            if normalized == "/":
+                logging.warning("⚠️ 拒绝删除 OpenList 根目录")
                 return False
-                
-        except Exception as e:
-            logging.error(f"❌ OpenList 删除异常: {e}")
-            return False
+            parent_dir = posixpath.dirname(normalized) or "/"
+            name = posixpath.basename(normalized)
+            if not name:
+                continue
+            grouped.setdefault(parent_dir, []).append(name)
+
+        all_ok = True
+        for parent_dir, names in grouped.items():
+            try:
+                response = self._session.post(
+                    f"{self.url}/api/fs/remove",
+                    json={"dir": parent_dir, "names": names},
+                    headers=self._get_headers(),
+                    timeout=self.timeout,
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    if isinstance(data, dict) and data.get('code') == 200:
+                        logging.info(f"✅ OpenList 删除成功: {parent_dir} ({len(names)} 项)")
+                    else:
+                        msg = data.get('message', '未知错误') if isinstance(data, dict) else '未知错误'
+                        logging.warning(f"⚠️ OpenList 删除失败: {parent_dir} - {msg}")
+                        all_ok = False
+                else:
+                    logging.warning(f"⚠️ OpenList 删除失败: {parent_dir} - HTTP {response.status_code}")
+                    all_ok = False
+            except Exception as e:
+                logging.error(f"❌ OpenList 删除异常: {parent_dir} - {e}")
+                all_ok = False
+        return all_ok
     
     def close(self):
         """关闭会话"""

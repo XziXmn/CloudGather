@@ -539,7 +539,7 @@ class Database:
         cursor.execute("""
             SELECT id, status, count FROM sync_history 
             WHERE task_id = ? AND path = ? 
-            ORDER BY timestamp DESC LIMIT 1
+            ORDER BY timestamp DESC, id DESC LIMIT 1
         """, (task_id, path))
         last_record = cursor.fetchone()
 
@@ -603,13 +603,13 @@ class Database:
                 cursor.execute("""
                     SELECT * FROM sync_history 
                     WHERE task_id = ? 
-                    ORDER BY timestamp DESC 
+                    ORDER BY timestamp DESC, id DESC
                     LIMIT ? OFFSET ?
                 """, (task_id, limit, offset))
             else:
                 cursor.execute("""
                     SELECT * FROM sync_history 
-                    ORDER BY timestamp DESC 
+                    ORDER BY timestamp DESC, id DESC
                     LIMIT ? OFFSET ?
                 """, (limit, offset))
             
@@ -623,7 +623,7 @@ class Database:
             cursor.execute("""
                 SELECT * FROM sync_history 
                 WHERE task_id = ? AND path = ? 
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
             """, (task_id, path))
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
@@ -699,6 +699,23 @@ class Database:
                     
                     if cursor.rowcount > 0:
                         migrated_count += 1
+
+                    # 同步写入 delete_queue_v2 并冻结为 FROZEN_LEGACY，绝不自动删除
+                    has_v2 = cursor.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delete_queue_v2'"
+                    ).fetchone()
+                    if has_v2:
+                        cursor.execute("""
+                            INSERT OR IGNORE INTO delete_queue_v2
+                            (task_id, run_id, source_path, source_size, source_mtime_ns, source_inode,
+                             source_hash, target_path, target_identity, target_hash, delete_at,
+                             delete_parent, time_base, state, reason, created_at, updated_at)
+                            VALUES (?, NULL, ?, NULL, NULL, NULL,
+                                    NULL, NULL, NULL, NULL, ?,
+                                    ?, ?, 'FROZEN_LEGACY',
+                                    '旧版 JSON 删除队列遗留记录缺少目标校验信息',
+                                    datetime('now'), datetime('now'))
+                        """, (task_id, source_path, delete_at, int(delete_parent), time_base))
                 
                 except Exception as e:
                     print(f"迁移记录失败: {record.get('source_path')} - {e}")

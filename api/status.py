@@ -147,6 +147,9 @@ def api_status():
         # 任务统计
         'task_stats': task_stats,
 
+        # 配置自动迁移摘要
+        'config_migration': getattr(scheduler, 'config_migration_result', None),
+
         # 存储健康快照（挂载探测结果）
         'storage_health': _storage_health_snapshot(scheduler),
 

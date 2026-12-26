@@ -35,6 +35,7 @@ from core.execution_pool import ExecutionPool
 from core.subprocess_worker import WorkerStuckError, run_sync_in_subprocess
 from core.worker import (
     FileSyncer,
+    OpenListSyncer,
     WebDavSyncer,
     record_file_result,
     validate_source_target_relation,
@@ -46,14 +47,12 @@ from core.delete_verifier import (
     preview_deletions,
     sha256_file,
 )
+from core.config_migration import CONFIG_SCHEMA_VERSION, migrate_config_dir
 from core.storage_health import (
     ErrorCode,
     StorageHealthManager,
     classify_os_error,
 )
-
-# 配置文件 Schema 版本号，用于兼容旧版配置并做迁移
-CONFIG_SCHEMA_VERSION = 1
 
 
 class TaskScheduler:
@@ -92,6 +91,11 @@ class TaskScheduler:
         # 初始化数据库（SQLite）
         db_path = self.config_path.parent / "cloudgather.db"
         self.db = Database(str(db_path))
+
+        # 自动兼容并迁移旧版 JSON 配置文件（幂等，无变更不写盘、不冗余备份）
+        self.config_migration_result = migrate_config_dir(
+            self.config_path.parent, log_callback=self._log
+        )
 
         # 挂载感知与离线自动恢复
         self.storage_health = StorageHealthManager()
@@ -638,8 +642,8 @@ class TaskScheduler:
             if getattr(task, "copy_mode", "COPY") == "SYMLINK" and getattr(task, "delete_source", False):
                 self._log("✗ 软链接模式不能同时删除源文件，否则目标链接会失效")
                 return False
-            if getattr(task, "target_type", "LOCAL") == "WEBDAV" and getattr(task, "copy_mode", "COPY") != "COPY":
-                self._log("✗ WebDAV 目标只支持复制文件")
+            if getattr(task, "target_type", "LOCAL") in ("WEBDAV", "OPENLIST") and getattr(task, "copy_mode", "COPY") != "COPY":
+                self._log(f"✗ {getattr(task, 'target_type', 'LOCAL')} 目标只支持复制文件")
                 return False
 
             source = Path(task.source_path)
@@ -662,6 +666,15 @@ class TaskScheduler:
                     self._log("✗ 未配置 WebDAV 服务器")
                     return False
                 client = create_webdav_client(config)
+                client.ensure_dir(task.target_path)
+                return True
+            if getattr(task, "target_type", "LOCAL") == "OPENLIST":
+                from api.settings import create_openlist_client, load_openlist_config
+                config = load_openlist_config()
+                if not config.get("url"):
+                    self._log("✗ 未配置 OpenList 服务器")
+                    return False
+                client = create_openlist_client(config)
                 client.ensure_dir(task.target_path)
                 return True
             
@@ -1392,7 +1405,7 @@ class TaskScheduler:
         """计算派发所需的存储键、写入路径、读取路径与是否远端。"""
         task = item["task"]
         if item["system_key"] == 'sync':
-            is_remote = getattr(task, "target_type", "LOCAL") == "WEBDAV"
+            is_remote = getattr(task, "target_type", "LOCAL") in ("WEBDAV", "OPENLIST")
             storage_id = self._storage_key_for(task)
             write_paths = [getattr(task, "target_path", "")]
             if getattr(task, "delete_source", False):
@@ -1766,6 +1779,31 @@ class TaskScheduler:
                     task_id=task_id,
                 )
                 # WebDavSyncer 不支持 is_slow_storage / copy_mode 参数
+                stats = syncer.sync_directory(
+                    overwrite_existing=run_overwrite,
+                    rule_not_exists=task.rule_not_exists,
+                    rule_size_diff=task.rule_size_diff,
+                    rule_mtime_newer=task.rule_mtime_newer,
+                    thread_count=1,
+                    log_callback=self._log,
+                    progress_callback=lambda s: self._update_progress(task_id, s),
+                    size_min_bytes=task.size_min_bytes,
+                    size_max_bytes=task.size_max_bytes,
+                    suffix_mode=task.suffix_mode,
+                    suffix_list=task.suffix_list,
+                    file_result_callback=lambda src, dst, result: self._on_file_synced_fast(task, src, result),
+                    retry_count=retry_count
+                )
+            elif getattr(task, "target_type", "LOCAL") == "OPENLIST":
+                from api.settings import create_openlist_client, load_openlist_config
+                openlist_config = load_openlist_config()
+                syncer = OpenListSyncer(
+                    source_dir=task.source_path,
+                    target_dir=task.target_path,
+                    client=create_openlist_client(openlist_config),
+                    db=self.db,
+                    task_id=task_id,
+                )
                 stats = syncer.sync_directory(
                     overwrite_existing=run_overwrite,
                     rule_not_exists=task.rule_not_exists,
@@ -2197,7 +2235,9 @@ class TaskScheduler:
                 self._log("🛡 已暂停写回同步任务配置，避免覆盖损坏文件；请修复或删除该文件后重启")
                 return
             self._config_corrupted = False
-            if not isinstance(data, dict):
+            if isinstance(data, list):
+                data = {"tasks": data}
+            elif not isinstance(data, dict):
                 self._log("⚠ 同步任务配置结构异常，已按空配置处理")
                 data = {}
 
@@ -2205,19 +2245,30 @@ class TaskScheduler:
             data = self._migrate_config(data)
 
             # 迁移删除队列从 JSON 到 SQLite（一次性迁移）
+            json_delete_queue = data.get("delete_queue", [])
+            migrated_json_dq = False
             if self.db.get_config("delete_queue_migrated") != "true":
-                json_delete_queue = data.get("delete_queue", [])
                 if json_delete_queue:
                     try:
                         migrated_count = self.db.migrate_from_json(json_delete_queue)
                         self._log(f"✓ 已迁移 {migrated_count} 条删除记录到数据库")
                         self.db.set_config("delete_queue_migrated", "true")
                         self.db.set_config("migration_time", datetime.now().isoformat())
+                        migrated_json_dq = True
                     except Exception as e:
                         self._log(f"⚠ 迁移删除队列失败: {e}")
                 else:
                     # 没有旧数据需要迁移，直接标记为已迁移
                     self.db.set_config("delete_queue_migrated", "true")
+            elif json_delete_queue:
+                # 兼容跨版本升级后 JSON 中仍残留旧 delete_queue 的情况
+                try:
+                    migrated_count = self.db.migrate_from_json(json_delete_queue)
+                    if migrated_count:
+                        self._log(f"✓ 已补充迁移 {migrated_count} 条旧 JSON 删除记录到数据库")
+                    migrated_json_dq = True
+                except Exception as e:
+                    self._log(f"⚠ 迁移残留删除队列失败: {e}")
 
             # 加载待删除文件队列（已废弃，保留用于向后兼容）
             with self._delete_queue_lock:
@@ -2244,6 +2295,9 @@ class TaskScheduler:
             # 提示加载结果
             if failed_count > 0:
                 self._log(f"⚠️ 有 {failed_count} 个任务加载失败")
+
+            if migrated_json_dq and not self._config_corrupted:
+                self.save_tasks()
             
             self._log(f"✓ 已加载 {loaded_count} 个同步任务")
             
@@ -2266,7 +2320,9 @@ class TaskScheduler:
                 self._log("🛡 已暂停写回 STRM 任务配置，避免覆盖损坏文件；请修复或删除该文件后重启")
                 return
             self._strm_config_corrupted = False
-            if not isinstance(data, dict):
+            if isinstance(data, list):
+                data = {"tasks": data}
+            elif not isinstance(data, dict):
                 self._log("⚠ STRM 任务配置结构异常，已按空配置处理")
                 data = {}
 

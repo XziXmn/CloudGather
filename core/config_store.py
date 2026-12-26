@@ -39,7 +39,7 @@ def safe_load_json(path: Path, default: Optional[Any] = None) -> Tuple[Any, Opti
         return (default if default is not None else {}), None
 
     try:
-        with open(path, "r", encoding="utf-8") as file_obj:
+        with open(path, "r", encoding="utf-8-sig") as file_obj:
             return json.load(file_obj), None
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         # 只备份、不覆盖：损坏文件保留原样，另存一份带时间戳的副本

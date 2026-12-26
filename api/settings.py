@@ -6,6 +6,7 @@
 import logging
 import posixpath
 import re
+import time
 from pathlib import Path
 from typing import Optional
 from flask import Blueprint, jsonify, request
@@ -18,6 +19,13 @@ from core.backup import (
     list_backups,
     restore_backup,
     verify_backup,
+)
+from core.config_migration import (
+    DEFAULT_SYSTEM_CONFIG,
+    normalize_extensions_config,
+    normalize_openlist_config,
+    normalize_system_config,
+    normalize_webdav_config,
 )
 from core.config_store import atomic_write_json, safe_load_json
 from core.webdav_client import WebDavClient
@@ -90,11 +98,19 @@ def _sanitize_public_config(config: dict, secret_keys: tuple[str, ...]) -> dict:
 
 
 def load_openlist_config() -> dict:
-    """加载 OpenList 配置（损坏文件会被备份并返回空配置）"""
-    data, error = safe_load_json(OPENLIST_CONFIG_PATH, default={})
-    if error:
-        logging.error(error)
-    return data if isinstance(data, dict) else {}
+    """加载 OpenList 配置（兼容旧 alist.json 与别名字段，损坏文件会被备份）"""
+    if OPENLIST_CONFIG_PATH.exists():
+        data, error = safe_load_json(OPENLIST_CONFIG_PATH, default={})
+        if error:
+            logging.error(error)
+        return normalize_openlist_config(data)
+    legacy_path = OPENLIST_CONFIG_PATH.with_name('alist.json')
+    if legacy_path.exists():
+        data, error = safe_load_json(legacy_path, default={})
+        if error:
+            logging.error(error)
+        return normalize_openlist_config(data)
+    return {}
 
 
 def save_openlist_config(config: dict) -> bool:
@@ -106,11 +122,11 @@ def save_openlist_config(config: dict) -> bool:
 
 
 def load_webdav_config() -> dict:
-    """加载 WebDAV 配置（损坏文件会被备份并返回空配置）"""
+    """加载 WebDAV 配置（兼容旧键名，损坏文件会被备份并返回空配置）"""
     data, error = safe_load_json(WEBDAV_CONFIG_PATH, default={})
     if error:
         logging.error(error)
-    return data if isinstance(data, dict) else {}
+    return normalize_webdav_config(data)
 
 
 def save_webdav_config(config: dict) -> bool:
@@ -222,7 +238,14 @@ def test_openlist_connection():
         if token:
             test_result = _test_with_token(url, token)
             if test_result['success']:
-                return jsonify({'success': True, 'message': 'Token 验证成功'})
+                payload = {
+                    'success': True,
+                    'message': 'Token 验证成功',
+                    'latency_ms': test_result.get('latency_ms'),
+                }
+                if test_result.get('user'):
+                    payload['user'] = test_result['user']
+                return jsonify(payload)
             else:
                 return jsonify({'success': False, 'error': test_result.get('error', 'Token 验证失败')})
         
@@ -230,7 +253,14 @@ def test_openlist_connection():
         elif username and password:
             login_result = _login_openlist(url, username, password)
             if login_result['success']:
-                return jsonify({'success': True, 'message': '用户名密码验证成功'})
+                payload = {
+                    'success': True,
+                    'message': '用户名密码验证成功',
+                    'latency_ms': login_result.get('latency_ms'),
+                }
+                if login_result.get('user'):
+                    payload['user'] = login_result['user']
+                return jsonify(payload)
             else:
                 return jsonify({'success': False, 'error': login_result.get('error', '登录失败')})
         
@@ -333,17 +363,58 @@ def api_webdav_directories():
         return jsonify({'success': False, 'error': _safe_error(e), 'current_path': path, 'directories': []})
 
 
+def create_openlist_client(config: dict):
+    """根据配置字典构建 OpenListClient。"""
+    from core.openlist_client import OpenListClient
+
+    return OpenListClient(
+        url=(config.get('url') or '').strip(),
+        username=(config.get('username') or '').strip() or None,
+        password=config.get('password') or None,
+        token=(config.get('token') or '').strip() or None,
+        public_url=(config.get('public_url') or '').strip() or None,
+        timeout=15,
+    )
+
+
+def _clean_openlist_token(token: str) -> str:
+    raw = str(token or '').strip()
+    if raw.lower().startswith('bearer '):
+        raw = raw[7:].strip()
+    return raw
+
+
+def _extract_openlist_user(data: dict) -> dict:
+    user = data.get('data') if isinstance(data, dict) else {}
+    if not isinstance(user, dict):
+        user = {}
+    return {
+        'username': user.get('username') or '',
+        'base_path': user.get('base_path') or '/',
+        'permission': user.get('permission'),
+        'role': user.get('role'),
+    }
+
+
 def _test_with_token(url: str, token: str) -> dict:
-    """使用 token 测试连接"""
+    """使用原始 Token 测试连接（不带 Bearer 前缀，并拦截 guest 回落）。"""
     try:
-        # 测试 /api/me 接口
-        headers = {'Authorization': f'Bearer {token}'}
+        cleaned = _clean_openlist_token(token)
+        headers = {'Authorization': cleaned}
+        started = time.monotonic()
         response = requests.get(f"{url}/api/me", headers=headers, timeout=10)
+        latency_ms = int((time.monotonic() - started) * 1000)
         
         if response.status_code == 200:
             data = response.json()
             if data.get('code') == 200:
-                return {'success': True}
+                user = _extract_openlist_user(data)
+                if user.get('username') == 'guest':
+                    return {
+                        'success': False,
+                        'error': '当前回落为游客身份，Token 无效或未生效（请填写 OpenList 后台「设置 → 其他」中的令牌）',
+                    }
+                return {'success': True, 'user': user, 'latency_ms': latency_ms}
             else:
                 return {'success': False, 'error': data.get('message', '未知错误')}
         else:
@@ -357,6 +428,79 @@ def _test_with_token(url: str, token: str) -> dict:
         return {'success': False, 'error': _safe_error(e)}
 
 
+@settings_bp.route('/openlist/browse', methods=['GET'])
+def api_openlist_browse():
+    """浏览已配置 OpenList 实例的目录与挂载存储（只读）。"""
+    raw_path = (request.args.get('path') or '/').strip() or '/'
+    parts = [part for part in raw_path.split('/') if part and part != '.']
+    if '..' in parts:
+        return jsonify({'success': False, 'error': '路径不允许包含 ..'}), 400
+    norm_path = '/' + '/'.join(parts)
+    refresh = str(request.args.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
+
+    config = load_openlist_config()
+    url = (config.get('url') or '').strip()
+    if not url:
+        return jsonify({
+            'success': True,
+            'configured': False,
+            'connected': False,
+            'current_path': '/',
+            'parent_path': None,
+            'total': 0,
+            'items': [],
+        })
+
+    client = create_openlist_client(config)
+    started = time.monotonic()
+    payload, err = client.list_dir_strict(norm_path, page=1, per_page=200, refresh=refresh)
+    latency_ms = int((time.monotonic() - started) * 1000)
+
+    if err is not None or payload is None:
+        return jsonify({
+            'success': False,
+            'configured': True,
+            'connected': False,
+            'url': url,
+            'current_path': norm_path,
+            'latency_ms': latency_ms,
+            'items': [],
+            'error': err or '读取目录失败',
+        })
+
+    raw_items = payload.get('content') or []
+    items = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get('name') or ''
+        if not name:
+            continue
+        is_dir = bool(entry.get('is_dir'))
+        full_path = f"{norm_path.rstrip('/')}/{name}" if norm_path != '/' else f"/{name}"
+        items.append({
+            'name': name,
+            'is_dir': is_dir,
+            'size': int(entry.get('size') or 0) if not is_dir else 0,
+            'modified': entry.get('modified') or '',
+            'path': full_path,
+        })
+    items.sort(key=lambda item: (0 if item['is_dir'] else 1, item['name'].lower()))
+
+    parent_path = posixpath.dirname(norm_path.rstrip('/')) or '/' if norm_path != '/' else None
+    return jsonify({
+        'success': True,
+        'configured': True,
+        'connected': True,
+        'url': url,
+        'current_path': norm_path,
+        'parent_path': parent_path,
+        'total': int(payload.get('total') or len(items)),
+        'latency_ms': latency_ms,
+        'items': items,
+    })
+
+
 def _login_openlist(url: str, username: str, password: str) -> dict:
     """登录 OpenList"""
     try:
@@ -366,15 +510,29 @@ def _login_openlist(url: str, username: str, password: str) -> dict:
             'username': username,
             'password': password
         }
-        
+        started = time.monotonic()
         response = requests.post(login_url, json=payload, timeout=10)
+        latency_ms = int((time.monotonic() - started) * 1000)
         
         if response.status_code == 200:
             data = response.json()
             if data.get('code') == 200:
                 token = data.get('data', {}).get('token')
                 if token:
-                    return {'success': True, 'token': token}
+                    result = {'success': True, 'token': token, 'latency_ms': latency_ms}
+                    try:
+                        me_resp = requests.get(
+                            f"{url}/api/me",
+                            headers={'Authorization': _clean_openlist_token(token)},
+                            timeout=5,
+                        )
+                        if me_resp.status_code == 200:
+                            me_data = me_resp.json()
+                            if me_data.get('code') == 200:
+                                result['user'] = _extract_openlist_user(me_data)
+                    except Exception:
+                        pass
+                    return result
                 else:
                     return {'success': False, 'error': '未返回 Token'}
             else:
@@ -393,19 +551,11 @@ def _login_openlist(url: str, username: str, password: str) -> dict:
 # ========== 文件扩展名设置 ==========
 
 def load_extensions_config() -> dict:
-    """加载文件扩展名配置"""
+    """加载文件扩展名配置（兼容列表与无点后缀）"""
     data, error = safe_load_json(EXTENSIONS_CONFIG_PATH, default=None)
     if error:
         logging.error(error)
-    if isinstance(data, dict):
-        return data
-    # 返回默认配置
-    return {
-        'subtitle': '.srt,.ass,.ssa,.sub,.vtt',
-        'image': '.jpg,.jpeg,.png,.bmp,.gif,.webp',
-        'nfo': '.nfo',
-        'other': ''
-    }
+    return normalize_extensions_config(data)
 
 
 def save_extensions_config(config: dict) -> bool:
@@ -464,24 +614,15 @@ def save_extensions_config_api():
 
 # ========== 系统通用设置 ==========
 
-SYSTEM_CONFIG_DEFAULTS = {
-    'sync_retry_count': 3,
-    'max_concurrent_storages': 2,
-    'isolate_worker_process': False,
-    'worker_heartbeat_timeout': 60.0,
-    'enable_verified_delete': False,
-}
+SYSTEM_CONFIG_DEFAULTS = dict(DEFAULT_SYSTEM_CONFIG)
 
 
 def load_system_config() -> dict:
-    """加载系统通用配置，缺失字段用默认值补齐。"""
+    """加载系统通用配置，兼容旧键名并补齐安全默认值。"""
     data, error = safe_load_json(SYSTEM_CONFIG_PATH, default=None)
     if error:
         logging.error(error)
-    config = dict(SYSTEM_CONFIG_DEFAULTS)
-    if isinstance(data, dict):
-        config.update(data)
-    return config
+    return normalize_system_config(data)
 
 
 def save_system_config(config: dict) -> bool:

@@ -88,7 +88,7 @@ def check_cross_task_conflict(source_path: Path, current_task_id: str,
             continue
         if not getattr(task, 'enabled', True):
             continue
-        if getattr(task, 'target_type', 'LOCAL') == 'WEBDAV':
+        if getattr(task, 'target_type', 'LOCAL') != 'LOCAL':
             continue
         other_source = getattr(task, 'source_path', '') or ''
         if not other_source:

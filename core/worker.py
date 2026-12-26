@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from core.database import BufferedDbWriter
 from core.models import COPY_MODES
+from core.openlist_client import OpenListClient, OpenListUncertainCommitError
 from core.webdav_client import WebDavClient, WebDavUncertainCommitError
 
 
@@ -1132,6 +1133,8 @@ class FileSyncer:
 class WebDavSyncer:
     """WebDAV 目录同步器"""
 
+    PROTOCOL_NAME = "WebDAV"
+    UNCERTAIN_ERRORS = (WebDavUncertainCommitError,)
     IGNORE_LIST = FileSyncer.IGNORE_LIST
     STABILITY_CHECK_DELAY = FileSyncer.STABILITY_CHECK_DELAY
 
@@ -1202,9 +1205,9 @@ class WebDavSyncer:
                 progress_callback(stats)
 
         if log_callback:
-            log_callback(f"开始 WebDAV 同步: {self.source_dir} -> {self.target_dir}")
+            log_callback(f"开始 {self.PROTOCOL_NAME} 同步: {self.source_dir} -> {self.target_dir}")
             if thread_count > 1:
-                log_callback("WebDAV MVP 使用单线程上传")
+                log_callback(f"{self.PROTOCOL_NAME} 直传使用单线程上传")
 
         batch = []
         try:
@@ -1460,7 +1463,7 @@ class WebDavSyncer:
         for attempt in range(max_attempts):
             try:
                 if attempt > 0 and log_callback:
-                    log_callback(f"正在重试 WebDAV 上传 ({attempt}/{retry_count}): {source_file.name}")
+                    log_callback(f"正在重试 {self.PROTOCOL_NAME} 上传 ({attempt}/{retry_count}): {source_file.name}")
 
                 filtered = self._filter_source(
                     source_file,
@@ -1501,7 +1504,7 @@ class WebDavSyncer:
                         return "Skipped (Active)"
 
                 if log_callback:
-                    log_callback(f"开始 WebDAV 上传: {source_file.name} ({FileSyncer._format_size(file_size)})")
+                    log_callback(f"开始 {self.PROTOCOL_NAME} 上传: {source_file.name} ({FileSyncer._format_size(file_size)})")
 
                 if allow_overwrite is not None:
                     overwrite_flag = bool(allow_overwrite)
@@ -1512,29 +1515,29 @@ class WebDavSyncer:
                 )
 
                 if log_callback:
-                    log_callback(f"✓ WebDAV 上传成功: {source_file.name}")
+                    log_callback(f"✓ {self.PROTOCOL_NAME} 上传成功: {source_file.name}")
                 return "Success"
 
             except FileExistsError as e:
                 # 目标已存在且本次按新增处理：保留远端文件，绝不覆盖
                 if log_callback:
-                    log_callback(f"⚠ WebDAV 目标已存在，停止重试: {source_file.name} - {e}")
+                    log_callback(f"⚠ {self.PROTOCOL_NAME} 目标已存在，停止重试: {source_file.name} - {e}")
                 return "Failed"
 
-            except WebDavUncertainCommitError as e:
+            except self.UNCERTAIN_ERRORS as e:
                 # 结果未知：禁止重传、禁止安排清源，等待人工/重启核对
                 if log_callback:
-                    log_callback(f"⚠ WebDAV 提交结果不确定，需人工核对: {source_file.name} - {e}")
+                    log_callback(f"⚠ {self.PROTOCOL_NAME} 提交结果不确定，需人工核对: {source_file.name} - {e}")
                 return "Uncertain"
 
             except Exception as e:
                 if log_callback:
-                    log_callback(f"✗ WebDAV 上传出错 (第 {attempt + 1} 次尝试): {source_file.name} - {e}")
+                    log_callback(f"✗ {self.PROTOCOL_NAME} 上传出错 (第 {attempt + 1} 次尝试): {source_file.name} - {e}")
                 if attempt < retry_count:
                     time.sleep(2)
 
         if log_callback:
-            log_callback(f"✗ WebDAV 上传最终失败: {source_file.name} - 已重试 {retry_count} 次")
+            log_callback(f"✗ {self.PROTOCOL_NAME} 上传最终失败: {source_file.name} - 已重试 {retry_count} 次")
         return "Failed"
 
     def should_sync_file(
@@ -1625,3 +1628,10 @@ class WebDavSyncer:
     @staticmethod
     def _format_size(size_bytes: int) -> str:
         return FileSyncer._format_size(size_bytes)
+
+
+class OpenListSyncer(WebDavSyncer):
+    """OpenList API 直传目录同步器（流式扫描 + 批量静默采样 + OpenList /api/fs/put）"""
+
+    PROTOCOL_NAME = "OpenList"
+    UNCERTAIN_ERRORS = (OpenListUncertainCommitError,)

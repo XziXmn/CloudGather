@@ -443,10 +443,14 @@ def restore_backup(backup_id: str, config_dir, db_path=None, backups_dir=None,
     reloaded = False
     if scheduler is not None:
         try:
+            from core.config_migration import migrate_config_dir
             from core.database import Database
 
             if getattr(scheduler, "db", None) is not None:
                 scheduler.db = Database(str(db_path))
+            migration_result = migrate_config_dir(config_dir)
+            if hasattr(scheduler, "config_migration_result"):
+                scheduler.config_migration_result = migration_result
             # 恢复是「整库替换」语义：先清空内存注册表，避免已删除任务残留
             for registry in ("tasks", "strm_tasks"):
                 registry_map = getattr(scheduler, registry, None)

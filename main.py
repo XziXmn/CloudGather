@@ -387,22 +387,32 @@ if __name__ == '__main__':
     # 获取一言
     hitokoto = fetch_hitokoto()
 
-    debug_mode = not IS_DOCKER
+    debug_env = os.getenv('FLASK_DEBUG')
+    debug_mode = (not IS_DOCKER) if debug_env is None else (debug_env.lower() in ('1', 'true', 'yes'))
+    host = os.getenv('HOST', '0.0.0.0' if IS_DOCKER else '127.0.0.1')
+    port = int(os.getenv('PORT', '3602'))
+    config_dir = os.getenv('CONFIG_DIR') or None
+    log_dir = os.getenv('LOG_DIR') or None
+
     is_reloader_child = os.environ.get('WERKZEUG_RUN_MAIN') == 'true'
     should_start_scheduler = (not debug_mode) or is_reloader_child
 
-    app = create_app(start_scheduler=should_start_scheduler)
+    app = create_app(
+        start_scheduler=should_start_scheduler,
+        config_dir=config_dir,
+        log_dir=log_dir,
+    )
     atexit.register(app.extensions['cloudgather']['cleanup'])
 
-    if IS_DOCKER or is_reloader_child:
+    if IS_DOCKER or (not debug_mode) or is_reloader_child:
         print(f'\n✅ CloudGather v{VERSION} 启动成功')
         print(f'⏰ 时区: {os.getenv("TZ", "UTC")}')
-        print(f'🌐 访问地址: http://127.0.0.1:3602')
+        print(f'🌐 访问地址: http://{host}:{port}')
         print(f'💬 一言: {hitokoto}')
         print('▶️  服务运行中... (按 CTRL+C 停止)\n')
 
     app.run(
-        host='0.0.0.0' if IS_DOCKER else '127.0.0.1',
-        port=3602,
+        host=host,
+        port=port,
         debug=debug_mode,
     )

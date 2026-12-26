@@ -122,9 +122,12 @@ def _validate_paths_for_request(source_path: str, target_path: str, target_type:
         if not os.access(source, os.R_OK):
             return False, f"没有读取源目录的权限: {source}"
 
-    if target_type == "WEBDAV":
-        if not target_path or not str(target_path).strip():
-            return False, "WebDAV 远端目录不能为空"
+    if target_type in ("WEBDAV", "OPENLIST"):
+        raw_target = str(target_path or "").strip()
+        if not raw_target:
+            return False, f"{'OpenList' if target_type == 'OPENLIST' else 'WebDAV'} 远端目录不能为空"
+        if ".." in raw_target.replace("\\", "/").split("/"):
+            return False, "远端目录路径不允许包含 .."
         return True, None
 
     target = Path(target_path)
@@ -227,8 +230,9 @@ def api_tasks():
     copy_mode = _parse_copy_mode(data.get('copy_mode', 'COPY'))
     if not copy_mode:
         return jsonify({'success': False, 'error': '复制方式无效'}), 400
-    if target_type == 'WEBDAV' and copy_mode != 'COPY':
-        return jsonify({'success': False, 'error': 'WebDAV 目标只支持复制文件'}), 400
+    if target_type in ('WEBDAV', 'OPENLIST') and copy_mode != 'COPY':
+        label = 'OpenList' if target_type == 'OPENLIST' else 'WebDAV'
+        return jsonify({'success': False, 'error': f'{label} 目标只支持复制文件'}), 400
     if copy_mode == 'SYMLINK' and delete_source:
         return jsonify({'success': False, 'error': '软链接模式不能同时删除源文件'}), 400
     
@@ -349,6 +353,23 @@ def api_task_detail(task_id: str):
         if not target_type:
             return jsonify({'success': False, 'error': '目标类型无效'}), 400
         updates['target_type'] = target_type
+    if 'schedule_type' in data:
+        stype = str(data.get('schedule_type') or '').strip().upper()
+        if stype not in ('CRON', 'INTERVAL'):
+            return jsonify({'success': False, 'error': '调度类型仅支持 CRON 或 INTERVAL'}), 400
+        updates['schedule_type'] = stype
+    effective_schedule_type = updates.get(
+        'schedule_type',
+        getattr(getattr(task, 'schedule_type', None), 'value', getattr(task, 'schedule_type', 'INTERVAL'))
+    )
+    if 'cron_expression' in data:
+        cron_expr = str(data.get('cron_expression') or '').strip()
+        if effective_schedule_type == 'CRON':
+            if not cron_expr:
+                return jsonify({'success': False, 'error': 'Cron 表达式不能为空'}), 400
+            if len(cron_expr.split()) != 5:
+                return jsonify({'success': False, 'error': 'Cron 表达式格式错误，应为 5 个字段：分 时 日 月 星期'}), 400
+        updates['cron_expression'] = cron_expr or None
     if 'interval' in data:
         try:
             updates['interval'] = int(data['interval'])
@@ -423,8 +444,9 @@ def api_task_detail(task_id: str):
     effective_copy_mode = updates.get('copy_mode', getattr(task, 'copy_mode', 'COPY'))
     effective_delete_source = updates.get('delete_source', getattr(task, 'delete_source', False))
     effective_target_type = updates.get('target_type', getattr(task, 'target_type', 'LOCAL'))
-    if effective_target_type == 'WEBDAV' and effective_copy_mode != 'COPY':
-        return jsonify({'success': False, 'error': 'WebDAV 目标只支持复制文件'}), 400
+    if effective_target_type in ('WEBDAV', 'OPENLIST') and effective_copy_mode != 'COPY':
+        label = 'OpenList' if effective_target_type == 'OPENLIST' else 'WebDAV'
+        return jsonify({'success': False, 'error': f'{label} 目标只支持复制文件'}), 400
     if effective_copy_mode == 'SYMLINK' and effective_delete_source:
         return jsonify({'success': False, 'error': '软链接模式不能同时删除源文件'}), 400
 
@@ -767,8 +789,9 @@ def api_reconstruct_task(task_id: str):
     
     if task.status.value != 'IDLE':
         return jsonify({'success': False, 'error': '任务状态非空闲，无法执行'}), 400
-    if getattr(task, 'target_type', 'LOCAL') == 'WEBDAV':
-        return jsonify({'success': False, 'error': 'WebDAV 任务暂不支持缓存重构'}), 400
+    if getattr(task, 'target_type', 'LOCAL') in ('WEBDAV', 'OPENLIST'):
+        label = 'OpenList' if getattr(task, 'target_type', 'LOCAL') == 'OPENLIST' else 'WebDAV'
+        return jsonify({'success': False, 'error': f'{label} 任务暂不支持缓存重构'}), 400
     
     def run_reconstruction():
         try:

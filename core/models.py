@@ -4,12 +4,143 @@
 
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Optional, Dict, Any
 from enum import Enum
 
 COPY_MODES = {"COPY", "HARDLINK", "SYMLINK"}
-TARGET_TYPES = {"LOCAL", "WEBDAV"}
+TARGET_TYPES = {"LOCAL", "WEBDAV", "OPENLIST"}
+REMOTE_TARGET_TYPES = {"WEBDAV", "OPENLIST"}
 MOUNT_CHECK_TARGETS = {"TARGET", "SOURCE", "BOTH"}
+
+
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def _coerce_int(value: Any, default: int, minimum: Optional[int] = None) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    if minimum is not None and parsed < minimum:
+        parsed = minimum
+    return parsed
+
+
+def _coerce_optional_int(value: Any, minimum: Optional[int] = None) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    if minimum is not None and parsed < minimum:
+        return minimum
+    return parsed
+
+
+def _coerce_float(value: Any, default: float, minimum: Optional[float] = None) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        parsed = default
+    if minimum is not None and parsed < minimum:
+        parsed = minimum
+    return parsed
+
+
+def _parse_schedule_type(value: Any, cron_expression: Optional[str] = None) -> 'ScheduleType':
+    if isinstance(value, ScheduleType):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper()
+        if key in ScheduleType.__members__:
+            return ScheduleType[key]
+    if cron_expression and str(cron_expression).strip():
+        return ScheduleType.CRON
+    return ScheduleType.INTERVAL
+
+
+def _parse_task_status(value: Any) -> 'TaskStatus':
+    if isinstance(value, TaskStatus):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper()
+        if key in TaskStatus.__members__:
+            return TaskStatus[key]
+    return TaskStatus.IDLE
+
+
+def _parse_strm_mode(value: Any) -> 'StrmMode':
+    if isinstance(value, StrmMode):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        low = raw.lower()
+        for mode in StrmMode:
+            if low == mode.value.lower():
+                return mode
+        aliases = {
+            "alist_url": StrmMode.ALIST_URL,
+            "openlisturl": StrmMode.ALIST_URL,
+            "openlist_url": StrmMode.ALIST_URL,
+            "raw_url": StrmMode.RAW_URL,
+            "raw": StrmMode.RAW_URL,
+            "alist_path": StrmMode.ALIST_PATH,
+            "openlistpath": StrmMode.ALIST_PATH,
+            "openlist_path": StrmMode.ALIST_PATH,
+        }
+        if low in aliases:
+            return aliases[low]
+    return StrmMode.ALIST_URL
+
+
+def _normalize_suffix_list(value: Any, empty_as_none: bool = True):
+    items = []
+    if isinstance(value, str):
+        raw_parts = value.replace(";", ",").split(",")
+        items = [part.strip().lower().lstrip(".") for part in raw_parts if part.strip()]
+    elif isinstance(value, (list, tuple, set)):
+        items = [str(part).strip().lower().lstrip(".") for part in value if str(part).strip()]
+    # 保序去重
+    deduped = list(dict.fromkeys(items))
+    if not deduped:
+        return None if empty_as_none else []
+    return deduped
+
+
+def _normalize_smart_protection(value: Any) -> Dict[str, Any]:
+    raw = value if isinstance(value, dict) else {}
+    threshold = _coerce_int(raw.get("threshold", 100), 100, minimum=0)
+    grace_scans = _coerce_int(raw.get("grace_scans", 3), 3, minimum=1)
+    ratio = _coerce_float(raw.get("max_delete_ratio", 0.3), 0.3)
+    if not (0.0 < ratio <= 1.0):
+        ratio = 0.3
+    return {
+        "threshold": threshold,
+        "grace_scans": grace_scans,
+        "max_delete_ratio": ratio,
+    }
+
+
+def _strip_bearer(token: Optional[str]) -> Optional[str]:
+    if token is None:
+        return None
+    cleaned = str(token).strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    return cleaned or None
 
 
 class ScheduleType(Enum):
@@ -95,7 +226,7 @@ class SyncTask:
         delete_parent_levels: int = 0,  # 从文件所在目录向上最多尝试删除的层级数（0 表示不删目录）
         delete_parent_force: bool = False,  # 是否强制删除非空目录，就算目录下有未同步的元数据或者其他文件也删除
         copy_mode: str = "COPY",  # 写入方式：COPY/HARDLINK/SYMLINK
-        target_type: str = "LOCAL",  # 目标类型：LOCAL/WEBDAV
+        target_type: str = "LOCAL",  # 目标类型：LOCAL/WEBDAV/OPENLIST
         require_mount_check: bool = False,  # 是否启用挂载身份检查
         mount_check_target: str = "TARGET",  # 检查哪一侧：TARGET/SOURCE/BOTH
         expected_mount_marker: Optional[str] = None,  # 管理员预置的挂载标识（相对路径）
@@ -130,68 +261,65 @@ class SyncTask:
             suffix_mode: 后缀过滤模式：NONE（默认）/INCLUDE/EXCLUDE
             suffix_list: 后缀列表（字符串数组），例如 ["mp4", "mkv"]
         """
-        self.id = task_id if task_id else str(uuid.uuid4())
+        self.id = str(task_id).strip() if task_id and str(task_id).strip() else str(uuid.uuid4())
         self.name = name
         self.source_path = source_path
         self.target_path = target_path
-        self.interval = interval
-        self.schedule_type = ScheduleType[schedule_type] if isinstance(schedule_type, str) else schedule_type
-        self.cron_expression = cron_expression
-        self.status = TaskStatus[status] if isinstance(status, str) else status
+        parsed_interval = _coerce_int(interval, 300)
+        self.interval = parsed_interval if parsed_interval > 0 else 300
+        self.cron_expression = (cron_expression or "").strip() or None if cron_expression is not None else None
+        self.schedule_type = _parse_schedule_type(schedule_type, self.cron_expression)
+        self.status = _parse_task_status(status)
         self.last_run_time = last_run_time
-        self.enabled = enabled
+        self.enabled = _coerce_bool(enabled, True)
         self.recursive = True  # 固定为递归模式
-        self.overwrite_existing = overwrite_existing
-        self.is_slow_storage = is_slow_storage
+        self.overwrite_existing = _coerce_bool(overwrite_existing, False)
+        self.is_slow_storage = _coerce_bool(is_slow_storage, False)
+        parsed_threads = _coerce_int(thread_count, 1, minimum=1)
         # 根据存储类型自动调整线程数
-        if is_slow_storage:
-            self.thread_count = min(max(1, thread_count), 2)  # 慢速存储限制最多2线程
+        if self.is_slow_storage:
+            self.thread_count = min(parsed_threads, 2)  # 慢速存储限制最多2线程
         else:
-            self.thread_count = max(1, thread_count)  # 确保至少1个线程
-        self.rule_not_exists = rule_not_exists
-        self.rule_size_diff = rule_size_diff
-        self.rule_mtime_newer = rule_mtime_newer
-        self.size_min_bytes = size_min_bytes
-        self.size_max_bytes = size_max_bytes
+            self.thread_count = parsed_threads  # 确保至少1个线程
+        self.rule_not_exists = _coerce_bool(rule_not_exists, False)
+        self.rule_size_diff = _coerce_bool(rule_size_diff, False)
+        self.rule_mtime_newer = _coerce_bool(rule_mtime_newer, False)
+        self.size_min_bytes = _coerce_optional_int(size_min_bytes, minimum=0)
+        self.size_max_bytes = _coerce_optional_int(size_max_bytes, minimum=0)
         # 规范化后缀过滤配置
-        self.suffix_mode = (suffix_mode or "NONE").upper()
-        self.suffix_list = [s.lower().lstrip(".") for s in suffix_list] if suffix_list else None
+        self.suffix_mode = str(suffix_mode or "NONE").strip().upper()
+        if self.suffix_mode not in {"NONE", "INCLUDE", "EXCLUDE"}:
+            self.suffix_mode = "NONE"
+        self.suffix_list = _normalize_suffix_list(suffix_list, empty_as_none=True)
         # 删除源文件配置
-        self.delete_source = delete_source
-        self.delete_delay_days = delete_delay_days
-        self.delete_time_base = (delete_time_base or "SYNC_COMPLETE").upper()
-        self.delete_parent = delete_parent
+        self.delete_source = _coerce_bool(delete_source, False)
+        self.delete_delay_days = _coerce_optional_int(delete_delay_days, minimum=0)
+        self.delete_time_base = str(delete_time_base or "SYNC_COMPLETE").strip().upper()
+        if self.delete_time_base not in {"SYNC_COMPLETE", "FILE_CREATE"}:
+            self.delete_time_base = "SYNC_COMPLETE"
+        self.delete_parent = _coerce_bool(delete_parent, False)
         # 目录删除层级（非负整数）
-        try:
-            levels = int(delete_parent_levels)
-        except (TypeError, ValueError):
-            levels = 0
-        if levels < 0:
-            levels = 0
-        self.delete_parent_levels = levels
+        self.delete_parent_levels = _coerce_int(delete_parent_levels, 0, minimum=0)
         # 是否强制删除非空目录
-        self.delete_parent_force = bool(delete_parent_force)
-        self.copy_mode = (copy_mode or "COPY").upper()
+        self.delete_parent_force = _coerce_bool(delete_parent_force, False)
+        self.copy_mode = str(copy_mode or "COPY").strip().upper()
         if self.copy_mode not in COPY_MODES:
             self.copy_mode = "COPY"
-        self.target_type = (target_type or "LOCAL").upper()
+        self.target_type = str(target_type or "LOCAL").strip().upper()
         if self.target_type not in TARGET_TYPES:
             self.target_type = "LOCAL"
 
         # 挂载感知与离线自动恢复
-        self.require_mount_check = bool(require_mount_check)
-        check_target = (mount_check_target or "TARGET").strip().upper()
+        self.require_mount_check = _coerce_bool(require_mount_check, False)
+        check_target = str(mount_check_target or "TARGET").strip().upper()
         self.mount_check_target = check_target if check_target in MOUNT_CHECK_TARGETS else "TARGET"
-        self.expected_mount_marker = (expected_mount_marker or "").strip() or None
-        self.expected_mount_source = (expected_mount_source or "").strip() or None
-        self.storage_id = (storage_id or "").strip() or None
+        self.expected_mount_marker = (str(expected_mount_marker).strip() if expected_mount_marker is not None else "") or None
+        self.expected_mount_source = (str(expected_mount_source).strip() if expected_mount_source is not None else "") or None
+        self.storage_id = (str(storage_id).strip() if storage_id is not None else "") or None
         self.last_error = last_error
         self.next_retry_at = next_retry_at
 
-        try:
-            self.revision = max(1, int(revision))
-        except (TypeError, ValueError):
-            self.revision = 1
+        self.revision = _coerce_int(revision, 1, minimum=1)
     
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -243,30 +371,46 @@ class SyncTask:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'SyncTask':
         """
-        从字典创建任务对象，用于 JSON 反序列化
-        
-        Args:
-            data: 包含任务字段的字典
-            
-        Returns:
-            SyncTask 实例
+        从字典创建任务对象，用于 JSON 反序列化（兼容 v0.1~v0.6.x 历史字段与别名）
         """
+        source_path = data.get("source_path") or data.get("source_dir")
+        if not source_path:
+            raise KeyError("source_path")
+        target_path = data.get("target_path") or data.get("target_dir")
+        if not target_path:
+            raise KeyError("target_path")
+
+        name = data.get("name") or Path(str(source_path)).name or "未命名任务"
+        interval = data.get("interval") if data.get("interval") is not None else data.get("interval_seconds", 300)
+        overwrite = _coerce_bool(data.get("overwrite_existing", False), False)
+
+        # v0.1~v0.4.x 尚无 rule_* 子规则：若三键均缺失且未开启覆盖，自动补 rule_not_exists=True
+        has_any_rule_key = any(k in data for k in ("rule_not_exists", "rule_size_diff", "rule_mtime_newer"))
+        if has_any_rule_key:
+            rule_not_exists = data.get("rule_not_exists", False)
+            rule_size_diff = data.get("rule_size_diff", False)
+            rule_mtime_newer = data.get("rule_mtime_newer", False)
+        else:
+            rule_not_exists = not overwrite
+            rule_size_diff = False
+            rule_mtime_newer = False
+
         return cls(
             task_id=data.get("id"),
-            name=data["name"],
-            source_path=data["source_path"],
-            target_path=data["target_path"],
-            interval=data.get("interval", 300),
+            name=name,
+            source_path=source_path,
+            target_path=target_path,
+            interval=interval,
             schedule_type=data.get("schedule_type", "INTERVAL"),
             cron_expression=data.get("cron_expression"),
             status=data.get("status", "IDLE"),
             last_run_time=data.get("last_run_time"),
             enabled=data.get("enabled", True),
-            overwrite_existing=data.get("overwrite_existing", False),
+            overwrite_existing=overwrite,
             thread_count=data.get("thread_count", 1),
-            rule_not_exists=data.get("rule_not_exists", False),
-            rule_size_diff=data.get("rule_size_diff", False),
-            rule_mtime_newer=data.get("rule_mtime_newer", False),
+            rule_not_exists=rule_not_exists,
+            rule_size_diff=rule_size_diff,
+            rule_mtime_newer=rule_mtime_newer,
             is_slow_storage=data.get("is_slow_storage", False),
             size_min_bytes=data.get("size_min_bytes"),
             size_max_bytes=data.get("size_max_bytes"),
@@ -391,54 +535,54 @@ class StrmTask:
             sync_ignore: 忽略同步的路径（正则表达式）
             smart_protection: 智能删除保护配置，格式如 {"threshold": 100, "grace_scans": 3}
         """
-        self.id = task_id if task_id else str(uuid.uuid4())
+        self.id = str(task_id).strip() if task_id and str(task_id).strip() else str(uuid.uuid4())
         self.name = name
         self.source_dir = source_dir
         self.target_dir = target_dir
-        self.interval = interval
-        self.schedule_type = ScheduleType[schedule_type] if isinstance(schedule_type, str) else schedule_type
-        self.cron_expression = cron_expression
-        self.status = TaskStatus[status] if isinstance(status, str) else status
+        parsed_interval = _coerce_int(interval, 3600)
+        self.interval = parsed_interval if parsed_interval > 0 else 3600
+        self.cron_expression = (cron_expression or "").strip() or None if cron_expression is not None else None
+        self.schedule_type = _parse_schedule_type(schedule_type, self.cron_expression)
+        self.status = _parse_task_status(status)
         self.last_run_time = last_run_time
-        self.enabled = enabled
+        self.enabled = _coerce_bool(enabled, True)
         
         # OpenList 服务器配置
-        self.openlist_url = openlist_url
-        self.openlist_username = openlist_username
-        self.openlist_password = openlist_password
-        self.openlist_token = openlist_token
-        self.openlist_public_url = openlist_public_url
+        self.openlist_url = (str(openlist_url).strip() if openlist_url is not None else "") or None
+        self.openlist_username = (str(openlist_username).strip() if openlist_username is not None else "") or None
+        self.openlist_password = openlist_password if openlist_password else None
+        self.openlist_token = _strip_bearer(openlist_token)
+        self.openlist_public_url = (str(openlist_public_url).strip() if openlist_public_url is not None else "") or None
         
-        # STRM 生成配置
-        self.mode = StrmMode[mode.upper().replace("ALIST", "ALIST_")] if isinstance(mode, str) else mode
-        self.flatten_mode = flatten_mode
-        self.subtitle = subtitle
-        self.image = image
-        self.nfo = nfo
-        self.overwrite = overwrite
+        # STRM 生成配置（修复 RawURL 字符串转枚举 KeyError）
+        self.mode = _parse_strm_mode(mode)
+        self.flatten_mode = _coerce_bool(flatten_mode, False)
+        self.subtitle = _coerce_bool(subtitle, False)
+        self.image = _coerce_bool(image, False)
+        self.nfo = _coerce_bool(nfo, False)
+        self.overwrite = _coerce_bool(overwrite, False)
         self.other_ext = other_ext
         
         # 性能配置
-        self.max_workers = max(1, max_workers)
-        self.max_downloaders = max(1, max_downloaders)
-        self.wait_time = max(0, wait_time)
+        self.max_workers = _coerce_int(max_workers, 50, minimum=1)
+        self.max_downloaders = _coerce_int(max_downloaders, 5, minimum=1)
+        self.wait_time = _coerce_float(wait_time, 0.0, minimum=0.0)
         
         # 同步配置
-        self.sync_server = sync_server
-        self.sync_local_delete = sync_local_delete
+        self.sync_server = _coerce_bool(sync_server, False)
+        self.sync_local_delete = _coerce_bool(sync_local_delete, False)
         self.sync_ignore = sync_ignore
         
         # 兼容同步任务的过滤配置
-        self.suffix_mode = (suffix_mode or "NONE").upper()
-        self.suffix_list = [s.lower().lstrip(".") for s in suffix_list] if suffix_list else []
+        self.suffix_mode = str(suffix_mode or "NONE").strip().upper()
+        if self.suffix_mode not in {"NONE", "INCLUDE", "EXCLUDE"}:
+            self.suffix_mode = "NONE"
+        self.suffix_list = _normalize_suffix_list(suffix_list, empty_as_none=False)
         
         # 智能保护配置
-        self.smart_protection = smart_protection or {"threshold": 100, "grace_scans": 3}
+        self.smart_protection = _normalize_smart_protection(smart_protection)
 
-        try:
-            self.revision = max(1, int(revision))
-        except (TypeError, ValueError):
-            self.revision = 1
+        self.revision = _coerce_int(revision, 1, minimum=1)
     
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -485,30 +629,34 @@ class StrmTask:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'StrmTask':
         """
-        从字典创建任务对象，用于 JSON 反序列化
-        
-        Args:
-            data: 包含任务字段的字典
-            
-        Returns:
-            StrmTask 实例
+        从字典创建任务对象，用于 JSON 反序列化（兼容旧 Alist 键名与路径别名）
         """
+        source_dir = data.get("source_dir") or data.get("source_path")
+        if not source_dir:
+            raise KeyError("source_dir")
+        target_dir = data.get("target_dir") or data.get("target_path")
+        if not target_dir:
+            raise KeyError("target_dir")
+
+        name = data.get("name") or Path(str(source_dir)).name or "未命名 STRM 任务"
+        interval = data.get("interval") if data.get("interval") is not None else data.get("interval_seconds", 3600)
+
         return cls(
             task_id=data.get("id"),
-            name=data["name"],
-            source_dir=data["source_dir"],
-            target_dir=data["target_dir"],
-            interval=data.get("interval", 3600),
+            name=name,
+            source_dir=source_dir,
+            target_dir=target_dir,
+            interval=interval,
             schedule_type=data.get("schedule_type", "INTERVAL"),
             cron_expression=data.get("cron_expression"),
             status=data.get("status", "IDLE"),
             last_run_time=data.get("last_run_time"),
             enabled=data.get("enabled", True),
-            openlist_url=data.get("openlist_url"),
-            openlist_username=data.get("openlist_username"),
-            openlist_password=data.get("openlist_password"),
-            openlist_token=data.get("openlist_token"),
-            openlist_public_url=data.get("openlist_public_url"),
+            openlist_url=data.get("openlist_url") or data.get("alist_url"),
+            openlist_username=data.get("openlist_username") or data.get("alist_username"),
+            openlist_password=data.get("openlist_password") or data.get("alist_password"),
+            openlist_token=data.get("openlist_token") or data.get("alist_token"),
+            openlist_public_url=data.get("openlist_public_url") or data.get("alist_public_url"),
             mode=data.get("mode", "AlistURL"),
             flatten_mode=data.get("flatten_mode", False),
             subtitle=data.get("subtitle", False),
