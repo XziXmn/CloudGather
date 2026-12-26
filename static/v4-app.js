@@ -172,7 +172,7 @@ const viewNames = ['列表', '流向卡片', '分栏工作台'];
 const states = ['同步中', '已完成', '已暂停', '等待中', '异常', '待核对'];
 const iconNames = ['film', 'tv', 'layers', 'music', 'archive', 'cloud'];
 const types = ['网盘备份', 'STRM'];
-const pages = ['概览', 'OpenList', '工具箱', '日志', '设置'];
+const pages = ['概览', '工具箱', '日志', '设置'];
 
 // ==================== 本地偏好（schema v3：默认雾蓝山川，可选黑白留白） ====================
 let pref = { schema: 3, skin: 0, view: 1, compact: false, icons: {} };
@@ -525,7 +525,6 @@ async function refreshOpenListMeta(opts = {}) {
         olState.connected = false;
         olState.user = null;
         olState.error = '';
-        if (typeof olBrowseItems !== 'undefined') olBrowseItems = [];
         return;
     }
     if (!doBrowse) return;
@@ -533,13 +532,10 @@ async function refreshOpenListMeta(opts = {}) {
     olState.connected = !!br.connected;
     olState.latency_ms = br.latency_ms;
     olState.error = br.error || '';
-    if (br.connected && typeof olBrowsePath !== 'undefined' && olBrowsePath === '/') {
-        olBrowseItems = br.items || [];
-    }
 }
 
 function go(n) {
-    if (n !== 3 && logPageTimer) {
+    if (n !== 2 && logPageTimer) {
         clearInterval(logPageTimer);
         logPageTimer = null;
     }
@@ -551,8 +547,8 @@ function go(n) {
 function syncHeader() {
     const navEl = $('nav');
     if (navEl && !navEl.children.length) {
-        const navIcons = ['home', 'cloud', 'layers', 'log', 'gear'];
-        navEl.innerHTML = [0, 1, 2, 3, 4]
+        const navIcons = ['home', 'layers', 'log', 'gear'];
+        navEl.innerHTML = [0, 1, 2, 3]
             .map((i) => '<button type="button" onclick="go(' + i + ')">' + ic(navIcons[i]) + pages[i] + '</button>')
             .join('');
     }
@@ -590,10 +586,9 @@ function render() {
 
     syncHeader();
 
-    if (page === 1) { renderOpenListPage(); syncOfflineBanner(); return; }
-    if (page === 2) { renderToolboxPage(); syncOfflineBanner(); return; }
-    if (page === 3) { renderLogsPage(); syncOfflineBanner(); return; }
-    if (page === 4) { renderSettingsPage(); syncOfflineBanner(); return; }
+    if (page === 1) { renderToolboxPage(); syncOfflineBanner(); return; }
+    if (page === 2) { renderLogsPage(); syncOfflineBanner(); return; }
+    if (page === 3) { renderSettingsPage(); syncOfflineBanner(); return; }
 
     const activeCount = allTasks.filter((t) => t.stateCode === 0).length;
     const issueCount = allTasks.filter((t) => t.enabled && (t.stateCode === 4 || t.stateCode === 5)).length;
@@ -617,7 +612,7 @@ function render() {
             '<div class="speed">' + heroMain + '</div>' +
             '<div class="stat">' +
                 '<span><button type="button" class="stat-btn" onclick="openQueueDialog()">等待队列<strong>' + Number(statusData.queue_size || 0) + '</strong></button></span>' +
-                '<span><button type="button" class="stat-btn" onclick="go(1)">OpenList<strong>' + olText + '</strong></button></span>' +
+                '<span><button type="button" class="stat-btn" onclick="openOpenListDialog()">OpenList<strong>' + olText + '</strong></button></span>' +
                 '<span>CPU / 内存<strong>' + Math.round(sys.cpu_percent || 0) + '% · ' + Math.round(sys.memory_percent || 0) + '%</strong></span>' +
                 '<span>磁盘可用<strong>' + diskFreeText + '</strong></span>' +
             '</div>' +
@@ -1582,7 +1577,7 @@ async function openDirPicker(mode, initialPath, onPick) {
 
         let treeHtml;
         if (mode === 'openlist' && res.configured === false) {
-            treeHtml = '<div class="empty">尚未配置 OpenList，请先前往 OpenList 页面完成配置</div>';
+            treeHtml = emptyNote('尚未配置 OpenList 连接', '<button type="button" onclick="panel.close();openOpenListDialog()">立即配置</button>');
         } else if (res.error) {
             treeHtml = '<div class="empty">' + esc(res.error) + '</div>';
         } else if (dirs.length) {
@@ -1625,10 +1620,10 @@ function commands() {
     const nextIdx = pref.skin === 1 ? 0 : 1;
     const rows = [
         ['plus', '新建任务', () => { go(0); openTaskEditor(null); }],
-        ['cloud', 'OpenList 连接中心', () => go(1)],
-        ['layers', '打开工具箱', () => go(2)],
-        ['log', '运行日志与记录', () => go(3)],
-        ['gear', '系统设置', () => go(4)],
+        ['cloud', '配置 OpenList 连接', () => openOpenListDialog()],
+        ['layers', '打开工具箱', () => go(1)],
+        ['log', '运行日志与记录', () => go(2)],
+        ['gear', '系统设置', () => go(3)],
         ['sync', '切换主题：' + skinNames[nextIdx], toggleSkin],
         ...viewNames.map((n, i) => [['lines', 'home', 'split'][i], '切换布局：' + n, () => { page = 0; chooseView(i); }]),
         ...allTasks.map((t) => ['dir', t.name, () => { page = 0; selectedTaskKey = t.key; pref.view = 2; savePref(); render(); }]),

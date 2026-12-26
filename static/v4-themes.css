@@ -13,7 +13,7 @@
 .ink .art{filter:none}
 .ink .hero{border-radius:4px;background:var(--bg);border:1px solid var(--ink);color:var(--ink)}
 .ink .hero .scene{width:48%}
-.ink button,.ink input:not([type=checkbox]):not([type=radio]),.ink select,.ink dialog,.ink .menu,.ink .panel-box,.ink .mount-card,.ink .kv-item,.ink .log-box,.ink .hint,.ink .banner-warn,.ink .banner-err,.ink .banner-offline,.ink .chk-row,.ink .chk-box,.ink .auth-tip,.ink .folder,.ink .pill-tag,.ink #toast,.ink .rail button,.ink .views,.ink .tabs,.ink .choose,.ink .sub-tabs,.ink .pill-toggle,.ink .btn-warn,.ink .icon-picker button,.ink .set-path,.ink .tree,.ink .transfer,.ink .pane{border-radius:4px}
+.ink button,.ink input:not([type=checkbox]):not([type=radio]),.ink select,.ink dialog,.ink .menu,.ink .panel-box,.ink .kv-item,.ink .log-box,.ink .hint,.ink .banner-warn,.ink .banner-err,.ink .banner-offline,.ink .chk-row,.ink .chk-box,.ink .auth-tip,.ink .folder,.ink .pill-tag,.ink #toast,.ink .rail button,.ink .views,.ink .tabs,.ink .choose,.ink .sub-tabs,.ink .pill-toggle,.ink .btn-warn,.ink .icon-picker button,.ink .set-path,.ink .tree,.ink .transfer,.ink .pane{border-radius:4px}
 .ink .tabs button,.ink .views button,.ink .choose button,.ink .sub-tabs button{border-radius:3px}
 .ink .tabs .on,.ink .views button[aria-pressed="true"],.ink .choose .on,.ink .sub-tabs button.on{background:var(--ink);color:var(--bg);box-shadow:none;text-shadow:none;text-decoration:none}
 .ink .tabs .on:hover:not(:disabled),.ink .views button[aria-pressed="true"]:hover:not(:disabled),.ink .choose .on:hover:not(:disabled),.ink .sub-tabs button.on:hover:not(:disabled){background:var(--ink);color:var(--bg)}

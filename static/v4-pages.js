@@ -1,10 +1,6 @@
-// CloudGather V4 · OpenList 连接中心、工具箱、运行日志与系统设置页
+// CloudGather V4 · OpenList 设置弹窗、工具箱、运行日志与系统设置页
 
-let olBrowsePath = '/';
-let olBrowseItems = [];
 let olAuthMode = 'token';
-let olFilterText = '';
-let olReqSeq = 0;
 
 let logSubTab = 'runs'; // runs | logs | history
 let logTaskFilter = 'general';
@@ -25,7 +21,7 @@ let backupsCache = [];
 let lastSysConfig = {};
 let lastLogError = '';
 
-// ==================== 页面 1：OpenList 专属连接中心 ====================
+// ==================== OpenList 连接配置弹窗 ====================
 function olStatusBadgeMeta() {
     const cls = olState.connected ? 'ok' : (olState.error ? 'err' : '');
     const text = olState.connected
@@ -34,22 +30,8 @@ function olStatusBadgeMeta() {
     return { cls, text };
 }
 
-function syncOlStatusUi() {
-    const badge = $('#ol-status-badge');
-    if (badge) {
-        const m = olStatusBadgeMeta();
-        badge.className = 'pill-tag' + (m.cls ? ' ' + m.cls : '');
-        badge.textContent = m.text;
-    }
-    const refreshBtn = $('#ol-refresh-btn');
-    if (refreshBtn) refreshBtn.disabled = !olState.configured;
-    const upBtn = $('#ol-up-btn');
-    if (upBtn) upBtn.disabled = !olBrowsePath || olBrowsePath === '/';
-    const mkBtn = $('#ol-mkdir-btn');
-    if (mkBtn) mkBtn.disabled = !olState.connected || !olBrowsePath || olBrowsePath === '/';
-}
-
-function renderOpenListPage() {
+async function openOpenListDialog() {
+    await refreshOpenListMeta({ browse: false });
     const m = olStatusBadgeMeta();
     const urlVal = olState.url || '';
     const tokenPh = olState.has_token ? '已保存，留空保持不变' : '粘贴原始令牌，无需加 Bearer';
@@ -57,63 +39,31 @@ function renderOpenListPage() {
     const hintText = olState.user && olState.user.username
         ? '当前用户：' + esc(olState.user.username)
         : (olState.error ? esc(olState.error) : '填好地址与令牌后先测试或直接保存');
-    const atRoot = !olBrowsePath || olBrowsePath === '/';
 
-    main.innerHTML =
-        '<section class="page focus">' +
-            '<div class="sec-head">' +
-                '<div class="row-inline"><h1>OpenList</h1><span id="ol-status-badge" class="pill-tag' + (m.cls ? ' ' + m.cls : '') + '">' + esc(m.text) + '</span></div>' +
-                '<div class="tools">' +
-                    '<button type="button" id="ol-refresh-btn"' + (!olState.configured ? ' disabled' : '') + ' onclick="browseOpenList(olBrowsePath, true)">' + ic('sync', 15) + '刷新目录</button>' +
-                    '<button type="button" onclick="openTaskEditor(null, false, 0, { target_type: \'OPENLIST\', target_path: \'' + escJs(atRoot ? '' : olBrowsePath) + '\' })">' + ic('cloud', 15) + '新建直传备份</button>' +
-                    '<button type="button" class="primary" onclick="openTaskEditor(null, false, 1, { source_dir: olBrowsePath || \'/\' })">' + ic('plus', 16) + '新建 STRM</button>' +
-                '</div>' +
+    dialog(
+        'OpenList 连接配置',
+        '<div class="flex" style="margin-bottom:10px;">' +
+            '<span class="row-inline"><span class="muted">当前状态</span><span id="ol-status-badge" class="pill-tag' + (m.cls ? ' ' + m.cls : '') + '">' + esc(m.text) + '</span></span>' +
+            '<div class="choose" style="width:172px;">' +
+                '<button type="button" id="ol-auth-token" class="' + (olAuthMode === 'token' ? 'on' : '') + '" onclick="switchOlAuth(\'token\')">令牌</button>' +
+                '<button type="button" id="ol-auth-pwd" class="' + (olAuthMode === 'password' ? 'on' : '') + '" onclick="switchOlAuth(\'password\')">账号密码</button>' +
             '</div>' +
-            '<div class="ol-grid">' +
-                '<div class="panel-box">' +
-                    '<div class="flex" style="margin-bottom:10px;">' +
-                        '<h3>连接设置</h3>' +
-                        '<div class="choose" style="width:168px;">' +
-                            '<button type="button" id="ol-auth-token" class="' + (olAuthMode === 'token' ? 'on' : '') + '" onclick="switchOlAuth(\'token\')">令牌</button>' +
-                            '<button type="button" id="ol-auth-pwd" class="' + (olAuthMode === 'password' ? 'on' : '') + '" onclick="switchOlAuth(\'password\')">账号密码</button>' +
-                        '</div>' +
-                    '</div>' +
-                    '<label>服务器地址 *<input id="ol-url" value="' + esc(urlVal) + '" placeholder="http://192.168.1.100:5244"></label>' +
-                    '<div id="ol-token-box" class="ol-auth-box" style="' + (olAuthMode === 'token' ? '' : 'display:none') + '">' +
-                        '<label>访问令牌（设置 → 其他）<div class="picker"><input id="ol-token" type="password" placeholder="' + esc(tokenPh) + '"><button type="button" class="icon-addon" onclick="toggleOlSecret()" title="显示/隐藏" aria-label="显示或隐藏令牌">' + ic('eye', 16) + '</button></div></label>' +
-                        '<div class="auth-tip">' + ic('shield', 15) + '<span>推荐使用 OpenList 后台「设置 → 其他」中的永久令牌，保存后留空即保持不变。</span></div>' +
-                    '</div>' +
-                    '<div id="ol-pwd-box" class="ol-auth-box" style="' + (olAuthMode === 'password' ? '' : 'display:none') + '">' +
-                        '<label>用户名<input id="ol-user" value="' + esc(olState.username || '') + '" placeholder="admin"></label>' +
-                        '<label>密码<input id="ol-pwd" type="password" placeholder="' + esc(pwdPh) + '"></label>' +
-                    '</div>' +
-                    '<details><summary>高级选项（STRM 公共地址）</summary>' +
-                        '<label>公共访问地址<input id="ol-pub" value="' + esc(olState.public_url || '') + '" placeholder="https://pan.example.com"></label>' +
-                    '</details>' +
-                    '<div id="ol-test-hint" class="muted" style="margin-top:14px;">' + hintText + '</div>' +
-                    '<div class="foot" style="margin-top:18px;">' +
-                        '<button type="button" id="ol-test-btn" onclick="testOpenListForm()">测试连接</button>' +
-                        '<button type="button" id="ol-save-btn" class="primary" onclick="saveOpenListForm()">保存并连接</button>' +
-                    '</div>' +
-                '</div>' +
-                '<div class="panel-box">' +
-                    '<div class="flex" style="gap:10px; flex-wrap:wrap; margin-bottom:14px;">' +
-                        '<div id="ol-crumb-bar" class="crumb" style="margin:0; border:0; padding:0; flex:1; min-width:140px;"></div>' +
-                        '<div class="tools" style="flex-wrap:wrap;">' +
-                            '<button type="button" id="ol-up-btn"' + (atRoot ? ' disabled' : '') + ' onclick="olGoParent()" title="返回上一级">上一级</button>' +
-                            '<button type="button" id="ol-mkdir-btn"' + (!olState.connected || atRoot ? ' disabled' : '') + ' onclick="olMkdirPrompt()" title="新建文件夹">' + ic('folderPlus', 15) + '新建</button>' +
-                            '<input id="ol-filter-input" value="' + esc(olFilterText) + '" placeholder="筛选目录" style="width:148px;" oninput="olFilterText=this.value; renderOpenListEntries()">' +
-                            '<button type="button" class="icon" onclick="copyText(olBrowsePath)" title="复制当前路径" aria-label="复制当前路径">' + ic('copy', 16) + '</button>' +
-                        '</div>' +
-                    '</div>' +
-                    '<div id="ol-entries-meta" class="muted" style="font-size:12.5px;margin-bottom:10px;"></div>' +
-                    '<div id="ol-entries-box"></div>' +
-                '</div>' +
-            '</div>' +
-        '</section>';
-
-    renderOpenListCrumb();
-    renderOpenListEntries();
+        '</div>' +
+        '<label>服务器地址 *<input id="ol-url" value="' + esc(urlVal) + '" placeholder="http://192.168.1.100:5244"></label>' +
+        '<div id="ol-token-box" class="ol-auth-box" style="' + (olAuthMode === 'token' ? '' : 'display:none') + '">' +
+            '<label>访问令牌（设置 → 其他）<div class="picker"><input id="ol-token" type="password" placeholder="' + esc(tokenPh) + '"><button type="button" class="icon-addon" onclick="toggleOlSecret()" title="显示/隐藏" aria-label="显示或隐藏令牌">' + ic('eye', 16) + '</button></div></label>' +
+            '<div class="auth-tip">' + ic('shield', 15) + '<span>推荐使用 OpenList 后台「设置 → 其他」中的永久令牌，保存后留空即保持不变。</span></div>' +
+        '</div>' +
+        '<div id="ol-pwd-box" class="ol-auth-box" style="' + (olAuthMode === 'password' ? '' : 'display:none') + '">' +
+            '<label>用户名<input id="ol-user" value="' + esc(olState.username || '') + '" placeholder="admin"></label>' +
+            '<label>密码<input id="ol-pwd" type="password" placeholder="' + esc(pwdPh) + '"></label>' +
+        '</div>' +
+        '<label>公共访问地址（可选，STRM 外部播放地址）<input id="ol-pub" value="' + esc(olState.public_url || '') + '" placeholder="留空则使用上方服务器地址"></label>' +
+        '<div id="ol-test-hint" class="muted" style="margin-top:10px;min-height:20px;">' + hintText + '</div>',
+        '<button type="button" onclick="modal.close()">取消</button>' +
+        '<button type="button" id="ol-test-btn" onclick="testOpenListForm()">测试连接</button>' +
+        '<button type="button" id="ol-save-btn" class="primary" onclick="saveOpenListForm()">保存配置</button>'
+    );
 }
 
 function switchOlAuth(mode) {
@@ -160,9 +110,19 @@ async function testOpenListForm() {
             const who = res.user && res.user.username ? ' · ' + res.user.username : '';
             const ms = typeof res.latency_ms === 'number' ? ' · ' + res.latency_ms + 'ms' : '';
             if (hint) hint.textContent = '连接成功' + who + ms;
+            const badge = $('#ol-status-badge');
+            if (badge) {
+                badge.className = 'pill-tag ok';
+                badge.textContent = '已连接' + ms;
+            }
             toast('OpenList 连接成功' + who);
         } else {
             if (hint) hint.textContent = '失败：' + (res.error || '未知错误');
+            const badge = $('#ol-status-badge');
+            if (badge) {
+                badge.className = 'pill-tag err';
+                badge.textContent = '连接异常';
+            }
             toast(res.error || '连接失败');
         }
     } finally {
@@ -183,149 +143,17 @@ async function saveOpenListForm() {
         });
         if (!res.success) { toast(res.error || '保存失败'); return; }
         olState.user = null;
+        await refreshOpenListMeta({ browse: true });
+        modal.close();
         toast('OpenList 配置已保存');
-        await refreshOpenListMeta({ browse: false });
-        await browseOpenList('/', true);
+        if (page === 3) renderSettingsPage();
+        else if (page === 0) render();
     } finally {
         if (btnEl) btnEl.disabled = false;
     }
 }
 
-async function browseOpenList(path = '/', refresh = false) {
-    const seq = ++olReqSeq;
-    olBrowsePath = path || '/';
-    olFilterText = '';
-    const fi = $('#ol-filter-input');
-    if (fi) fi.value = '';
-    const box = $('#ol-entries-box');
-    if (box) box.innerHTML = emptyNote('正在读取目录...');
-    renderOpenListCrumb();
-    syncOlStatusUi();
-
-    const res = await api('/api/openlist/browse?path=' + encodeURIComponent(olBrowsePath) + (refresh ? '&refresh=true' : ''));
-    if (seq !== olReqSeq) return;
-    if (res.configured === false) {
-        olBrowseItems = [];
-        olState.configured = false;
-        olState.connected = false;
-        olState.error = '';
-    } else if (res.connected) {
-        olBrowseItems = res.items || [];
-        olState.configured = true;
-        olState.connected = true;
-        olState.latency_ms = res.latency_ms;
-        olState.error = '';
-    } else {
-        olBrowseItems = [];
-        olState.configured = true;
-        olState.connected = false;
-        olState.error = res.error || '读取失败';
-    }
-    if (page === 1) {
-        syncOlStatusUi();
-        renderOpenListCrumb();
-        renderOpenListEntries();
-    }
-}
-
-function renderOpenListCrumb() {
-    const bar = $('#ol-crumb-bar');
-    if (!bar) return;
-    const parts = (olBrowsePath || '/').split('/').filter(Boolean);
-    const segs = ['<button type="button" onclick="browseOpenList(\'/\')">根目录</button>'];
-    let acc = '';
-    parts.forEach((p) => {
-        acc += '/' + p;
-        segs.push('/<button type="button" onclick="browseOpenList(\'' + escJs(acc) + '\')">' + esc(p) + '</button>');
-    });
-    bar.innerHTML = segs.join('');
-}
-
-function olGoParent() {
-    const parts = (olBrowsePath || '/').split('/').filter(Boolean);
-    parts.pop();
-    browseOpenList(parts.length ? '/' + parts.join('/') : '/');
-}
-
-function olMkdirPrompt() {
-    return mkDirWithPrompt(olBrowsePath, 'openlist', () => browseOpenList(olBrowsePath, true));
-}
-
-function clearOlFilter() {
-    olFilterText = '';
-    const fi = $('#ol-filter-input');
-    if (fi) fi.value = '';
-    renderOpenListEntries();
-}
-
-function renderOpenListEntries() {
-    const box = $('#ol-entries-box');
-    const meta = $('#ol-entries-meta');
-    if (!box) return;
-    if (!olState.configured) {
-        if (meta) meta.textContent = '';
-        box.innerHTML = emptyNote('尚未配置 OpenList，请在左侧填入服务器地址与令牌后保存。');
-        return;
-    }
-    if (!olState.connected) {
-        if (meta) meta.textContent = '';
-        box.innerHTML = emptyNote('无法读取目录：' + (olState.error || '请检查地址或令牌'), '<button type="button" onclick="browseOpenList(olBrowsePath, true)">重试</button>');
-        return;
-    }
-    const kw = (olFilterText || '').trim().toLowerCase();
-    const list = olBrowseItems.filter((it) => !kw || (it.name || '').toLowerCase().includes(kw));
-    const dirCount = list.filter((i) => i.is_dir).length;
-    const fileCount = list.length - dirCount;
-    if (meta) {
-        meta.textContent = '共 ' + dirCount + ' 个目录 · ' + fileCount + ' 个文件' + (kw ? '（已筛选）' : '');
-    }
-    if (!list.length) {
-        box.innerHTML = kw
-            ? emptyNote('没有匹配「' + olFilterText + '」的目录或文件', '<button type="button" onclick="clearOlFilter()">清空筛选</button>')
-            : emptyNote('当前目录为空');
-        return;
-    }
-    if (olBrowsePath === '/' && list.every((i) => i.is_dir)) {
-        box.innerHTML =
-            '<div class="mount-grid">' +
-            list
-                .map((it, idx) => {
-                    const safe = escJs(it.path);
-                    return (
-                        '<div class="mount-card">' +
-                            '<div class="mc-top" role="button" tabindex="0" onclick="browseOpenList(\'' + safe + '\')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();browseOpenList(\'' + safe + '\')}">' +
-                                '<span class="folder tone' + (idx % 4) + '" style="width:40px;height:40px">' + ic('cloud', 20) + '</span>' +
-                                '<div class="info"><strong title="' + esc(it.name) + '">' + esc(it.name) + '</strong><small title="' + esc(it.path) + '">' + esc(it.path) + '</small></div>' +
-                            '</div>' +
-                            '<div class="mc-foot">' +
-                                '<button type="button" onclick="openTaskEditor(null, false, 0, { target_type: \'OPENLIST\', target_path: \'' + safe + '\' })">设为备份目标</button>' +
-                            '</div>' +
-                        '</div>'
-                    );
-                })
-                .join('') +
-            '</div>';
-        return;
-    }
-    box.innerHTML = list
-        .map((it) => {
-            const safe = escJs(it.path);
-            return (
-                '<div class="toolRow">' +
-                    '<span class="folder tone' + (it.is_dir ? 0 : 2) + '" style="width:38px;height:38px">' + ic(it.is_dir ? 'dir' : 'film', 18) + '</span>' +
-                    '<div>' +
-                        (it.is_dir ? '<h3 style="cursor:pointer" onclick="browseOpenList(\'' + safe + '\')">' + esc(it.name) + '</h3>' : '<h3>' + esc(it.name) + '</h3>') +
-                        '<small>' + (it.is_dir ? '目录' : fmtBytes(it.size)) + (it.modified ? ' · ' + fmtTime(it.modified) : '') + '</small>' +
-                    '</div>' +
-                    (it.is_dir ? '<button type="button" onclick="openTaskEditor(null, false, 0, { target_type: \'OPENLIST\', target_path: \'' + safe + '\' })">设为备份目标</button>' : '') +
-                    '<button type="button" onclick="copyText(\'' + safe + '\')">复制路径</button>' +
-                '</div>'
-            );
-        })
-        .join('');
-}
-
-// ==================== 页面 2：工具箱（清理复核、Bot、备份、健康） ====================
+// ==================== 页面 1：工具箱（清理复核、Bot、备份、健康） ====================
 async function renderToolboxPage() {
     main.innerHTML =
         '<section class="page focus">' +
@@ -466,7 +294,7 @@ async function confirmRestore(id) {
         modal.close();
         toast('恢复成功，已重载配置');
         await refreshAll();
-        if (page === 2) loadBackupsList();
+        if (page === 1) loadBackupsList();
     } finally {
         if (btnEl) btnEl.disabled = false;
     }
@@ -791,9 +619,9 @@ function buildLogToolbarHtml() {
 function syncLogTimer(seqSnap) {
     clearInterval(logPageTimer);
     logPageTimer = null;
-    if (seqSnap === logPageSeq && logSubTab === 'logs' && logAutoRefresh && page === 3) {
+    if (seqSnap === logPageSeq && logSubTab === 'logs' && logAutoRefresh && page === 2) {
         logPageTimer = setInterval(() => {
-            if (page !== 3 || logSubTab !== 'logs') { clearInterval(logPageTimer); logPageTimer = null; return; }
+            if (page !== 2 || logSubTab !== 'logs') { clearInterval(logPageTimer); logPageTimer = null; return; }
             loadLogsContent(true);
         }, 2500);
     }
@@ -1033,17 +861,20 @@ async function cancelRunById(runId) {
     else toast(res.error || '取消失败');
 }
 
-// ==================== 页面 4：系统设置（对称 2 卡） ====================
+// ==================== 页面 3：系统设置（对称 2 卡） ====================
 async function renderSettingsPage() {
     const [sysRes, wdRes] = await Promise.all([api('/api/settings/system'), api('/api/settings/webdav')]);
     const sys = sysRes.config || {};
     lastSysConfig = Object.assign({}, sys);
     const wd = wdRes.config || {};
     const schedRunning = !!statusData.running;
+    const olDesc = olState.connected
+        ? (olState.url + (typeof olState.latency_ms === 'number' ? ' · ' + olState.latency_ms + 'ms' : ''))
+        : (olState.url ? '连接异常 · ' + olState.url : '未配置');
 
     main.innerHTML =
         '<section class="page focus">' +
-            '<div class="sec-head"><h1>系统设置</h1><small>引擎参数、本地偏好、辅助协议与诊断信息</small></div>' +
+            '<div class="sec-head"><h1>系统设置</h1><small>引擎参数、本地偏好、连接协议与诊断信息</small></div>' +
             '<div class="settings-grid">' +
                 '<div class="panel-box">' +
                     '<h3>同步引擎与偏好</h3><small>调度策略、安全清源与本机显示偏好</small>' +
@@ -1055,11 +886,11 @@ async function renderSettingsPage() {
                     '<div class="log flex"><span>紧凑列表模式</span>' + switchBtnHtml('pref-compact', pref.compact, 'pref.compact=!pref.compact;savePref();render()', '紧凑列表模式') + '</div>' +
                 '</div>' +
                 '<div class="panel-box">' +
-                    '<h3>辅助协议与系统信息</h3><small>WebDAV 直传、扩展名配置与运行环境</small>' +
-                    '<div class="log flex"><span class="row-inline">' + ic('cloud', 17) + '<span>WebDAV 直传 <small>' + esc(wd.url || '未配置') + '</small></span></span><button type="button" onclick="openWebDavDialog()">配置</button></div>' +
+                    '<h3>连接协议与系统信息</h3><small>OpenList、WebDAV 直传、扩展名与运行环境</small>' +
+                    '<div class="log flex"><span class="row-inline">' + ic('cloud', 17) + '<span title="' + esc(olDesc) + '">OpenList 连接 <small>' + esc(olDesc) + '</small></span></span><button type="button" onclick="openOpenListDialog()">配置</button></div>' +
+                    '<div class="log flex"><span class="row-inline">' + ic('disk', 17) + '<span title="' + esc(wd.url || '未配置') + '">WebDAV 直传 <small>' + esc(wd.url || '未配置') + '</small></span></span><button type="button" onclick="openWebDavDialog()">配置</button></div>' +
                     '<div class="log flex"><span>STRM 额外扩展名</span><button type="button" onclick="openExtDialog()">编辑</button></div>' +
-                    '<div class="log flex"><span>版本</span><strong class="mono">v' + esc(statusData.version || '-') + '</strong></div>' +
-                    '<div class="log flex"><span>运行环境</span><strong>' + (statusData.is_docker ? 'Docker 容器' : '本地进程') + '</strong></div>' +
+                    '<div class="log flex"><span>版本与运行环境</span><span class="row-inline"><strong class="mono">v' + esc(statusData.version || '-') + '</strong>' + pillTag('', statusData.is_docker ? 'Docker 容器' : '本地进程') + '</span></div>' +
                     '<div class="log flex"><span>配置路径</span><code class="set-path mono" title="点击复制：' + esc(statusData.config_path || '-') + '" onclick="copyText(\'' + escJs(statusData.config_path || '') + '\')">' + esc(statusData.config_path || '-') + '</code></div>' +
                     '<div class="log flex"><span>脱敏诊断信息</span><button type="button" onclick="exportDiagnostics()">' + ic('download', 15) + '导出 JSON</button></div>' +
                 '</div>' +
@@ -1127,7 +958,7 @@ async function openWebDavDialog() {
         if (btnEl) btnEl.disabled = true;
         try {
             const r = await api('/api/settings/webdav', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(readWebDavForm(e.target)) });
-            if (r.success) { modal.close(); toast('WebDAV 配置已保存'); if (page === 4) renderSettingsPage(); }
+            if (r.success) { modal.close(); toast('WebDAV 配置已保存'); if (page === 3) renderSettingsPage(); }
             else toast(r.error || '保存失败');
         } finally {
             if (btnEl) btnEl.disabled = false;
