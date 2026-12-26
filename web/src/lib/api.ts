@@ -1,0 +1,141 @@
+/* Cirro V2 REST & SSE Client (gracefully optional when running frontend standalone) */
+
+export interface MediaWarpConfig {
+  enabled: boolean
+  signEnabled: boolean
+  ttl: string
+  lanBypass: boolean
+  linkMode: string
+  baseUrl: string
+  proxyEnabled: boolean
+  proxyPort: number
+  proxyUpstream: string
+  disableTranscode: boolean
+  forceDirectPlay: boolean
+  prewarm: boolean
+  infuseIsoFix: boolean
+  pathMappings: Array<{ serverPrefix: string; storageId: string; storagePrefix: string }>
+  clientFilterMode: 'off' | 'whitelist' | 'blacklist'
+  clientFilterList: string[]
+  webEnhanceEnabled: boolean
+  extPlayerScript: boolean
+  actorPlus: boolean
+  fanartShow: boolean
+  beautifyCss: boolean
+  hideTips: boolean
+  danmakuEnabled: boolean
+  danmakuUrl: string
+}
+
+export interface MediaWarpStats {
+  totalRequests: number
+  cacheHits: number
+  cacheMisses: number
+  cacheHitRate: string
+  redirected302: number
+  blockedClients: number
+  proxyRunning: boolean
+  proxyListenAddr: string
+  proxyUpstream: string
+  savedApiCalls: number
+}
+
+export interface LibraryAuditStats {
+  total: number
+  ok: number
+  duplicate: number
+  deadLink: number
+  unmatched: number
+  missing: number
+}
+
+export interface MediaAssetRow {
+  id: string
+  mediaType: string
+  title: string
+  year?: number
+  seasonNum?: number
+  episodeNum?: number
+  quality?: string
+  localPath: string
+  strmTarget?: string
+  state: 'OK' | 'UNMATCHED' | 'DUPLICATE' | 'DEAD_LINK' | 'MISSING'
+  detail?: string
+}
+
+async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  })
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`
+    try {
+      const err = await resp.json()
+      if (err?.error) msg = err.error
+    } catch {
+      /* ignore */
+    }
+    throw new Error(msg)
+  }
+  return resp.json() as Promise<T>
+}
+
+export const api = {
+  bootstrap: () => reqJSON<Record<string, any>>('/api/v2/bootstrap'),
+  savePipeline: (p: any) => reqJSON<any>('/api/v2/pipelines', { method: 'POST', body: JSON.stringify(p) }),
+  deletePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}`, { method: 'DELETE' }),
+  runPipeline: (id: string, body?: { subpath?: string; forceOverwrite?: boolean }) =>
+    reqJSON<any>(`/api/v2/pipelines/${id}/run`, { method: 'POST', body: JSON.stringify(body || {}) }),
+  stopPipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/stop`, { method: 'POST' }),
+  togglePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/toggle`, { method: 'POST' }),
+  replaceStrm: (id: string, find: string, replace: string) =>
+    reqJSON<any>(`/api/v2/pipelines/${id}/replace-strm`, { method: 'POST', body: JSON.stringify({ find, replace }) }),
+  clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/clear-output`, { method: 'POST' }),
+
+  saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
+  deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}`, { method: 'DELETE' }),
+  testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}/test`, { method: 'POST' }),
+
+  listFiles: (storageId: string, path: string) =>
+    reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}`),
+  mkdir: (storageId: string, path: string) =>
+    reqJSON<any>('/api/v2/fs/mkdir', { method: 'POST', body: JSON.stringify({ storageId, path }) }),
+  moveFiles: (storageId: string, paths: string[], dstDir: string) =>
+    reqJSON<any>('/api/v2/fs/move', { method: 'POST', body: JSON.stringify({ storageId, paths, dstDir }) }),
+  removeFiles: (storageId: string, paths: string[]) =>
+    reqJSON<any>('/api/v2/fs/remove', { method: 'POST', body: JSON.stringify({ storageId, paths }) }),
+
+  savePlugin: (id: string, enabled: boolean, config: Record<string, any>) =>
+    reqJSON<any>(`/api/v2/plugins/${id}`, { method: 'PUT', body: JSON.stringify({ enabled, config }) }),
+
+  saveMediaWarp: (cfg: MediaWarpConfig) =>
+    reqJSON<{ settings: MediaWarpConfig; stats: MediaWarpStats; sampleUrl: string; warning?: string }>('/api/v2/mediawarp', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  runLibraryAudit: (dir?: string) =>
+    reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[] }>(
+      `/api/v2/library/audit${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,
+    ),
+
+  createMcpClient: (name: string, perms: string[]) =>
+    reqJSON<{ client: any; rawKey: string }>('/api/v2/mcp/clients', { method: 'POST', body: JSON.stringify({ name, perms }) }),
+  revokeMcpClient: (id: string) => reqJSON<any>(`/api/v2/mcp/clients/${id}`, { method: 'DELETE' }),
+
+  undoAudit: (id: string) => reqJSON<any>('/api/v2/audit/undo', { method: 'POST', body: JSON.stringify({ id }) }),
+  executeCleanup: (ids: number[]) => reqJSON<any>('/api/v2/cleanup/execute', { method: 'POST', body: JSON.stringify({ ids }) }),
+  dismissCleanup: (id: number) => reqJSON<any>('/api/v2/cleanup/dismiss', { method: 'POST', body: JSON.stringify({ id }) }),
+  clearLogs: () => reqJSON<any>('/api/v2/logs', { method: 'DELETE' }),
+
+  createBackup: (note: string) => reqJSON<any>('/api/v2/backups', { method: 'POST', body: JSON.stringify({ note }) }),
+  verifyBackup: (id: string) => reqJSON<{ ok: boolean; sha256: string }>(`/api/v2/backups/verify?id=${encodeURIComponent(id)}`),
+  previewMigrate: (from = 'config') => reqJSON<any>(`/api/v2/migrate/preview?from=${encodeURIComponent(from)}`),
+  applyMigrate: (from = 'config') => reqJSON<any>('/api/v2/migrate/apply', { method: 'POST', body: JSON.stringify({ from }) }),
+  resetWebhook: () => reqJSON<{ webhookToken: string }>('/api/v2/webhook/reset', { method: 'POST' }),
+  saveSettings: (s: any) => reqJSON<any>('/api/v2/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  saveMediaServers: (list: any[]) => reqJSON<any[]>('/api/v2/media-servers', { method: 'POST', body: JSON.stringify(list) }),
+  refreshMediaServer: (srv: any) => reqJSON<any>('/api/v2/media-servers/refresh', { method: 'POST', body: JSON.stringify(srv) }),
+  renamePreview: (req: any) => reqJSON<any[]>('/api/v2/fs/rename-preview', { method: 'POST', body: JSON.stringify(req) }),
+  renameApply: (req: any) => reqJSON<any>('/api/v2/fs/rename-apply', { method: 'POST', body: JSON.stringify(req) }),
+}

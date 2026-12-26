@@ -9,7 +9,7 @@ import {
   type Icon as PhosphorIcon,
 } from '@phosphor-icons/react'
 import { motion } from 'framer-motion'
-import { Toaster, toast } from 'sonner'
+import { Toaster } from 'sonner'
 import { PALETTES, useApp, type RouteId } from '@/data/store'
 import { TasksView } from '@/views/TasksView'
 import { FilesView } from '@/views/FilesView'
@@ -39,7 +39,6 @@ export function App() {
     route,
     setRoute,
     schedulerRunning,
-    setSchedulerRunning,
     cleanupQueue,
   } = useApp()
 
@@ -60,14 +59,9 @@ export function App() {
               <CloudFog className="h-6 w-6 primary-text" weight="duotone" />
               <span>Cirro</span>
             </button>
-            <button
-              type="button"
-              title={schedulerRunning ? '后台调度运行中（点击暂停）' : '后台调度已暂停（点击恢复）'}
-              onClick={() => {
-                setSchedulerRunning(!schedulerRunning)
-                toast(schedulerRunning ? '已暂停全部计划调度' : '已恢复后台计划调度')
-              }}
-              className="pressable grid h-6 w-6 place-items-center rounded-full hover:bg-muted"
+            <span
+              title={schedulerRunning ? '后台调度运行中' : '后台调度已暂停（可在设置 → 常规切换）'}
+              className="grid h-5 w-5 place-items-center rounded-full"
             >
               <span
                 className={cn(
@@ -75,7 +69,7 @@ export function App() {
                   schedulerRunning ? 'bg-[hsl(var(--success))]' : 'bg-[hsl(var(--warning))]',
                 )}
               />
-            </button>
+            </span>
           </div>
 
           {/* Center: 5 Minimalist Nav Tabs with Spring Sliding Indicator */}
@@ -156,10 +150,10 @@ export function App() {
         </motion.div>
       </main>
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Bottom Navigation with safe-area padding */}
       <nav
         aria-label="移动端导航"
-        className="fixed bottom-0 left-0 right-0 z-40 grid h-14 grid-cols-5 border-t border-border bg-card md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 grid grid-cols-5 border-t border-border bg-card pb-[env(safe-area-inset-bottom)] md:hidden"
       >
         {NAV_ITEMS.map(({ id, label, Icon }) => {
           const active = route === id
@@ -170,15 +164,17 @@ export function App() {
               data-mnav={id}
               onClick={() => setRoute(id)}
               className={cn(
-                'pressable relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium',
+                'pressable flex h-14 flex-col items-center justify-center gap-0.5 text-[11px] font-medium',
                 active ? 'primary-text' : 'text-muted-foreground',
               )}
             >
-              <Icon className="h-[19px] w-[19px]" weight={active ? 'duotone' : 'regular'} />
+              <span className="relative inline-flex">
+                <Icon className="h-[19px] w-[19px]" weight={active ? 'duotone' : 'regular'} />
+                {id === 'logs' && hasCleanupDot && (
+                  <span className="absolute -right-1 -top-0.5 h-1.5 w-1.5 rounded-full bg-[hsl(var(--warning))]" />
+                )}
+              </span>
               <span>{label}</span>
-              {id === 'logs' && hasCleanupDot && (
-                <span className="absolute right-5 top-2 h-1.5 w-1.5 rounded-full bg-[hsl(var(--warning))]" />
-              )}
             </button>
           )
         })}

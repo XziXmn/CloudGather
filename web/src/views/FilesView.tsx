@@ -13,6 +13,8 @@ import {
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useApp, type FileEntry } from '@/data/store'
+import { api } from '@/lib/api'
+import { copyText } from '@/lib/utils'
 import {
   ConfirmModal,
   KButton,
@@ -33,13 +35,15 @@ export function FilesView() {
     setFilesTree,
     addAudit,
     openNewTask,
-    playback,
+    mediaWarp,
+    backendOnline,
     setRoute,
     setSettingsTab,
   } = useApp()
 
   const [storageId, setStorageId] = useState('st_quark')
   const [pathSegs, setPathSegs] = useState<string[]>(['追番', '2026冬季'])
+  const [liveEntries, setLiveEntries] = useState<FileEntry[] | null>(null)
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState('name')
   const [typeFilter, setTypeFilter] = useState('all')
@@ -48,9 +52,28 @@ export function FilesView() {
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [mkdirName, setMkdirName] = useState('')
   const [moveOpen, setMoveOpen] = useState(false)
-  const [moveTargetStorage, setMoveTargetStorage] = useState('st_123')
+  const [moveTargetStorage, setMoveTargetStorage] = useState('local-default')
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
+
+  // Keep storageId valid when connected to real backend
+  React.useEffect(() => {
+    if (storages.length > 0 && !storages.some(s => s.id === storageId)) {
+      setStorageId(storages[0].id)
+      setPathSegs([])
+      setMoveTargetStorage(storages[0].id)
+    }
+  }, [storages, storageId])
+
+  const reloadLiveDir = React.useCallback(() => {
+    if (!backendOnline || !storageId || !storages.some(s => s.id === storageId)) return
+    const p = '/' + pathSegs.join('/')
+    api.listFiles(storageId, p).then(list => setLiveEntries(list || [])).catch(() => setLiveEntries([]))
+  }, [backendOnline, storageId, storages, pathSegs])
+
+  React.useEffect(() => {
+    reloadLiveDir()
+  }, [reloadLiveDir])
 
   // Batch Rename Workbench
   const [renameOpen, setRenameOpen] = useState(false)
@@ -69,12 +92,19 @@ export function FilesView() {
   const [rnSkipped, setRnSkipped] = useState<Set<string>>(new Set())
 
   const dirKey = `${storageId}:/${pathSegs.join('/')}`
-  const rawItems: FileEntry[] = filesTree[dirKey] || [
-    { id: 'fx1', name: '示例影片.2025.2160p.mkv', isDir: false, size: '18.4 GB', mtime: '今天 10:12', kind: 'video' },
-    { id: 'fx2', name: '示例影片.zh-Hans.srt', isDir: false, size: '94 KB', mtime: '今天 10:14', kind: 'sub' },
-  ]
+  const rawItems: FileEntry[] = backendOnline
+    ? (liveEntries || [])
+    : filesTree[dirKey] || [
+        { id: 'fx1', name: '示例影片.2025.2160p.mkv', isDir: false, size: '18.4 GB', mtime: '今天 10:12', kind: 'video' },
+        { id: 'fx2', name: '示例影片.zh-Hans.srt', isDir: false, size: '94 KB', mtime: '今天 10:14', kind: 'sub' },
+      ]
 
   const curStorageName = storages.find(s => s.id === storageId)?.name || '存储'
+
+  let regexError = ''
+  if (rnMode === 'regex' && rnRegexFind) {
+    try { new RegExp(rnRegexFind, 'g') } catch { regexError = '查找规则格式有误，请检查括号或转义符' }
+  }
 
   const computeRename = () => {
     const videos = rawItems.filter(f => !f.isDir && f.kind === 'video')
@@ -104,10 +134,8 @@ export function FilesView() {
             .replace(/\{([^},]*),\s*ep_title\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
             .trim() + ext
       } else if (rnMode === 'regex') {
-        try {
+        if (!regexError && rnRegexFind) {
           next = stem.replace(new RegExp(rnRegexFind, 'g'), rnRegexRep).trim() + ext
-        } catch {
-          next = f.name
         }
       } else {
         const cur = seq
@@ -238,6 +266,7 @@ export function FilesView() {
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">查找表达式</label>
                   <KInput className="font-mono text-[12px]" value={rnRegexFind} onChange={e => setRnRegexFind(e.target.value)} />
+                  {regexError && <p className="text-[12px] destructive-text">{regexError}</p>}
                 </div>
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">替换为</label>
@@ -313,7 +342,7 @@ export function FilesView() {
               <span className="text-[12px] text-muted-foreground">失败自动回滚 · 执行后支持一键撤销</span>
               <div className="flex items-center gap-2">
                 <KButton variant="outline" onClick={() => setRenameOpen(false)}>取消</KButton>
-                <KButton variant="primary" disabled={applyList.length === 0} onClick={applyRename}>
+                <KButton variant="primary" disabled={applyList.length === 0 || Boolean(regexError)} onClick={applyRename}>
                   应用重命名 ({applyList.length})
                 </KButton>
               </div>
@@ -487,8 +516,7 @@ export function FilesView() {
                         size="icon"
                         title="复制播放直链"
                         onClick={() => {
-                          navigator.clipboard?.writeText(`${playback.baseUrl}/play/path/${encodeURIComponent(f.name)}`).catch(() => {})
-                          toast.success('已复制播放直链')
+                          void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}/${encodeURIComponent(f.name)}`, '已复制播放直链')
                         }}
                       >
                         <LinkSimple className="h-3.5 w-3.5" />
@@ -527,7 +555,7 @@ export function FilesView() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
             transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-            className="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-card px-4 py-1.5 shadow-xl sm:bottom-6"
+            className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
             <KButton variant="ghost" size="sm" onClick={() => setRenameOpen(true)}>批量整理</KButton>
@@ -611,9 +639,16 @@ export function FilesView() {
               <KButton variant="outline" onClick={() => setMkdirOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
-                onClick={() => {
+                onClick={async () => {
                   const v = mkdirName.trim()
-                  if (v) {
+                  if (!v) { toast.error('请输入文件夹名称'); return }
+                  if (backendOnline) {
+                    try {
+                      await api.mkdir(storageId, '/' + [...pathSegs, v].join('/'))
+                      reloadLiveDir()
+                      toast.success(`已创建「${v}」`)
+                    } catch (e: any) { toast.error(e.message); return }
+                  } else {
                     setFilesTree(prev => ({
                       ...prev,
                       [dirKey]: [{ id: 'f_' + Date.now(), name: v, isDir: true, size: '0 项', mtime: '刚刚', kind: 'folder' }, ...(prev[dirKey] || rawItems)],

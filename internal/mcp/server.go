@@ -1,0 +1,237 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// Server exposes the unified capability bus over MCP JSON-RPC 2.0 (stdio & Streamable HTTP).
+type Server struct {
+	bus *bus.Registry
+	db  *store.DB
+}
+
+func NewServer(reg *bus.Registry, db *store.DB) *Server {
+	return &Server{bus: reg, db: db}
+}
+
+type rpcReq struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcResp struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []byte {
+	var req rpcReq
+	if err := json.Unmarshal(raw, &req); err != nil {
+		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+		return out
+	}
+	res, err := s.dispatch(ctx, p, req)
+	resp := rpcResp{JSONRPC: "2.0", ID: req.ID}
+	if err != nil {
+		resp.Error = &rpcError{Code: -32000, Message: err.Error()}
+	} else {
+		resp.Result = res
+	}
+	out, _ := json.Marshal(resp)
+	return out
+}
+
+func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any, error) {
+	switch req.Method {
+	case "initialize":
+		return map[string]any{
+			"protocolVersion": "2025-03-26",
+			"serverInfo":      map[string]string{"name": "cirro", "version": "2.0.0"},
+			"capabilities": map[string]any{
+				"tools":     map[string]any{},
+				"resources": map[string]any{},
+				"prompts":   map[string]any{},
+			},
+		}, nil
+	case "notifications/initialized":
+		return map[string]any{}, nil
+	case "tools/list":
+		ops := s.bus.List()
+		tools := make([]map[string]any, 0, len(ops))
+		for _, op := range ops {
+			if !p.HasPerm(op.Perm) {
+				continue
+			}
+			tools = append(tools, map[string]any{
+				"name":        strings.ReplaceAll(op.ID, ".", "_"),
+				"description": fmt.Sprintf("[%s] %s", op.Perm, op.Summary),
+				"inputSchema": op.InputSchema,
+			})
+		}
+		return map[string]any{"tools": tools}, nil
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return nil, err
+		}
+		opID := params.Name
+		if _, ok := s.bus.Get(opID); !ok {
+			for _, op := range s.bus.List() {
+				if strings.ReplaceAll(op.ID, ".", "_") == params.Name {
+					opID = op.ID
+					break
+				}
+			}
+		}
+		data, err := s.bus.Call(ctx, p, opID, params.Arguments)
+		if err != nil {
+			return map[string]any{
+				"isError": true,
+				"content": []map[string]string{{"type": "text", "text": err.Error()}},
+			}, nil
+		}
+		txt, _ := json.MarshalIndent(data, "", "  ")
+		return map[string]any{
+			"content": []map[string]string{{"type": "text", "text": string(txt)}},
+		}, nil
+	case "resources/list":
+		return map[string]any{
+			"resources": []map[string]string{
+				{"uri": "cirro://overview/pulse", "name": "运行概览", "description": "任务活跃数、存储健康与 MediaWarp 状态"},
+				{"uri": "cirro://storages/pool", "name": "存储连接池", "description": "已连接存储状态与延时"},
+				{"uri": "cirro://pipelines/issues", "name": "异常任务", "description": "离线与失败任务摘要"},
+				{"uri": "cirro://library/audit", "name": "媒体库巡检", "description": "缺集、重片与死链 STRM 摘要"},
+				{"uri": "cirro://mediawarp/stats", "name": "MediaWarp 状态", "description": "302 缓存命中率与反代运行态"},
+			},
+		}, nil
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		_ = json.Unmarshal(req.Params, &params)
+		payload, err := s.readResource(params.URI)
+		if err != nil {
+			return nil, err
+		}
+		txt, _ := json.Marshal(payload)
+		return map[string]any{
+			"contents": []map[string]string{{"uri": params.URI, "mimeType": "application/json", "text": string(txt)}},
+		}, nil
+	case "prompts/list":
+		return map[string]any{
+			"prompts": []map[string]string{
+				{"name": "diagnose_failed_runs", "description": "分析失败或离线任务并给出修复建议"},
+				{"name": "organize_messy_directory", "description": "识别乱名影视目录并预览批量重命名方案"},
+				{"name": "audit_media_library", "description": "巡检本地媒体库缺集、重片与死链 STRM"},
+			},
+		}, nil
+	default:
+		return nil, fmt.Errorf("method not found: %s", req.Method)
+	}
+}
+
+func (s *Server) readResource(uri string) (any, error) {
+	switch uri {
+	case "cirro://overview/pulse":
+		ps, _ := s.db.ListPipelines()
+		st, _ := s.db.ListStorages(false)
+		return map[string]any{"tasks": len(ps), "storages": len(st)}, nil
+	case "cirro://storages/pool":
+		return s.db.ListStorages(false)
+	case "cirro://pipelines/issues":
+		ps, _ := s.db.ListPipelines()
+		out := make([]store.Pipeline, 0)
+		for _, p := range ps {
+			if p.Status == "error" || p.Status == "offline" {
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	case "cirro://library/audit":
+		return s.db.ListMediaAssets("", "")
+	case "cirro://mediawarp/stats":
+		mw, err := s.db.GetMediaWarpSettings()
+		if err != nil {
+			return nil, err
+		}
+		mw.SignSecret = ""
+		return mw, nil
+	default:
+		return nil, fmt.Errorf("unknown resource: %s", uri)
+	}
+}
+
+// ServeStdio runs the MCP server over stdin/stdout JSON-RPC lines.
+func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		resp := s.HandleRPC(ctx, bus.AdminPrincipal(), []byte(line))
+		if _, err := fmt.Fprintf(w, "%s\n", resp); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+// ServeHTTP exposes Streamable HTTP /mcp with Bearer token -> 4-level permission auth.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sys, _ := s.db.GetSystemSettings()
+	if !sys.McpEnabled {
+		http.Error(w, "MCP service is disabled", http.StatusForbidden)
+		return
+	}
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
+		http.Error(w, "unauthorized MCP token", http.StatusUnauthorized)
+		return
+	}
+	token := strings.TrimSpace(authHeader[7:])
+	if token == "" {
+		http.Error(w, "unauthorized MCP token", http.StatusUnauthorized)
+		return
+	}
+	client, ok := s.db.AuthenticateMcpToken(token)
+	if !ok {
+		http.Error(w, "unauthorized MCP token", http.StatusUnauthorized)
+		return
+	}
+	p := bus.Principal{ID: client.ID, Name: client.Name, Kind: "ai", Perms: client.Perms}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return
+	}
+	resp := s.HandleRPC(r.Context(), p, body)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(resp)
+}

@@ -64,6 +64,7 @@ export function KCheckbox(props: {
   checked: boolean
   onCheckedChange: (v: boolean) => void
   disabled?: boolean
+  'aria-label'?: string
 }) {
   return <ShCheckbox {...props} />
 }

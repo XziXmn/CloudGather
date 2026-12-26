@@ -20,7 +20,8 @@ import {
 } from '@phosphor-icons/react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { toast } from 'sonner'
-import { TASK_STEPS, useApp, type TaskItem, type TaskStep } from '@/data/store'
+import { TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskStep } from '@/data/store'
+import { api } from '@/lib/api'
 import {
   ConfirmModal,
   KButton,
@@ -151,6 +152,7 @@ export function TasksView() {
     openNewStorage,
     emptyDemo,
     setEmptyDemo,
+    backendOnline,
   } = useApp()
 
   const [filter, setFilter] = useState('all')
@@ -182,7 +184,15 @@ export function TasksView() {
     setInlineTool(null)
   }
 
-  const toggleTask = (id: string) => {
+  const toggleTask = async (id: string) => {
+    if (backendOnline) {
+      try {
+        const saved = normalizePipeline(await api.togglePipeline(id))
+        setTasks(prev => prev.map(t => (t.id === id ? saved : t)))
+        toast.success(saved.enabled ? `已启用「${saved.name}」` : `已暂停「${saved.name}」`)
+      } catch (e: any) { toast.error(`切换失败：${e.message}`) }
+      return
+    }
     setTasks(prev =>
       prev.map(t => {
         if (t.id !== id) return t
@@ -193,7 +203,22 @@ export function TasksView() {
     )
   }
 
-  const toggleRun = (id: string) => {
+  const toggleRun = async (id: string) => {
+    const target = tasks.find(t => t.id === id)
+    if (!target) return
+    if (backendOnline) {
+      try {
+        if (target.status === 'running') {
+          await api.stopPipeline(id)
+          toast(`已请求停止「${target.name}」`)
+        } else {
+          await api.runPipeline(id)
+          setTasks(prev => prev.map(t => (t.id === id ? { ...t, status: 'running', activeStep: t.steps[0] } : t)))
+          toast.success(`已开始运行「${target.name}」`)
+        }
+      } catch (e: any) { toast.error(`操作失败：${e.message}`) }
+      return
+    }
     setTasks(prev =>
       prev.map(t => {
         if (t.id !== id) return t
@@ -322,12 +347,19 @@ export function TasksView() {
               variant="outline"
               size="sm"
               disabled={rechecking}
-              onClick={() => {
+              onClick={async () => {
                 setRechecking(true)
-                setTimeout(() => {
-                  setRechecking(false)
-                  toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
-                }, 480)
+                try {
+                  if (backendOnline) {
+                    const res = await api.testStorage(offlineStorage.id)
+                    if (res.status === 'online') toast.success(`「${offlineStorage.name}」已恢复连接`)
+                    else toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
+                  } else {
+                    await new Promise(r => setTimeout(r, 420))
+                    toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
+                  }
+                } catch (e: any) { toast.error(e.message) }
+                finally { setRechecking(false) }
               }}
             >
               <ArrowsClockwise className={cn('h-3.5 w-3.5', rechecking && 'animate-spin')} />
@@ -456,9 +488,6 @@ export function TasksView() {
                           </span>
                           <span className="font-semibold text-foreground">{t.progress}%</span>
                         </div>
-                        <div className="flow-track h-[4px]">
-                          <div className="flow-beam" />
-                        </div>
                         <KProgress value={t.progress} tone="primary" />
                         <div className="flex items-center justify-between gap-2 text-[12px] text-muted-foreground num">
                           <span className="truncate">{t.currentFile}</span>
@@ -582,22 +611,17 @@ export function TasksView() {
               >
                 编辑配置
               </KButton>
-              <div className="flex items-center gap-2">
-                <KButton variant="ghost" onClick={() => { setDetailTaskId(null); setInlineTool(null) }}>
-                  关闭
-                </KButton>
-                <KButton variant="primary" onClick={() => toggleRun(detailTask.id)}>
-                  {detailTask.status === 'running' ? (
-                    <>
-                      <Stop className="h-3.5 w-3.5" weight="fill" /> 停止运行
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3.5 w-3.5" weight="fill" /> 立即运行
-                    </>
-                  )}
-                </KButton>
-              </div>
+              <KButton variant="primary" onClick={() => toggleRun(detailTask.id)}>
+                {detailTask.status === 'running' ? (
+                  <>
+                    <Stop className="h-3.5 w-3.5" weight="fill" /> 停止运行
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" weight="fill" /> 立即运行
+                  </>
+                )}
+              </KButton>
             </>
           ) : undefined
         }
@@ -638,12 +662,15 @@ export function TasksView() {
                   <div className="space-y-1.5">
                     <div className="text-[12.5px] font-medium text-muted-foreground">最近执行动态</div>
                     <div className="rounded-xl border border-border bg-subtle p-3.5 font-mono text-[12px] leading-relaxed text-foreground/85">
-                      {liveLogs.slice(0, 6).map((l, idx) => (
+                      {liveLogs.filter(l => l.task === detailTask.name).slice(0, 6).map((l, idx) => (
                         <div key={idx} className="flex gap-2.5 py-0.5">
                           <span className="shrink-0 text-muted-foreground num">{l.t}</span>
                           <span className="break-words">{l.msg}</span>
                         </div>
                       ))}
+                      {liveLogs.filter(l => l.task === detailTask.name).length === 0 && (
+                        <div className="py-3 text-center font-sans text-[12.5px] text-muted-foreground">暂无该任务的近期执行日志</div>
+                      )}
                     </div>
                   </div>
                 </>
@@ -701,10 +728,15 @@ export function TasksView() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => toast.success(`已触发「${detailTask.name}」忽略缓存全量覆写重跑`)}
+                    onClick={async () => {
+                      if (backendOnline) {
+                        try { await api.runPipeline(detailTask.id, { forceOverwrite: true }) } catch (e: any) { toast.error(e.message); return }
+                      }
+                      toast.success(`已触发「${detailTask.name}」忽略缓存全量重跑`)
+                    }}
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
-                    <span>忽略缓存全量覆写重跑</span>
+                    <span>忽略缓存全量重跑</span>
                     <CaretRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <div className="my-2 h-px bg-border" />
@@ -717,7 +749,16 @@ export function TasksView() {
                         desc: '将移除该任务生成的全部输出文件，源盘文件不会受到影响。',
                         confirmText: '确认清空',
                         danger: true,
-                        action: () => toast.success('已清空任务输出目录'),
+                        action: async () => {
+                          if (backendOnline) {
+                            try {
+                              const res = await api.clearOutput(detailTask.id)
+                              toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
+                            } catch (e: any) { toast.error(e.message) }
+                          } else {
+                            toast.success('已清空任务输出目录')
+                          }
+                        },
                       })
                     }
                   >
@@ -733,7 +774,10 @@ export function TasksView() {
                         desc: '仅删除任务配置，已同步的视频与 STRM 文件会安全保留。',
                         confirmText: '删除任务',
                         danger: true,
-                        action: () => {
+                        action: async () => {
+                          if (backendOnline) {
+                            try { await api.deletePipeline(detailTask.id) } catch (e: any) { toast.error(e.message); return }
+                          }
                           setTasks(prev => prev.filter(x => x.id !== detailTask.id))
                           setDetailTaskId(null)
                           toast.success('已删除任务配置')
@@ -757,7 +801,10 @@ export function TasksView() {
                   <div className="flex justify-end">
                     <KButton
                       variant="primary"
-                      onClick={() => {
+                      onClick={async () => {
+                        if (backendOnline) {
+                          try { await api.runPipeline(detailTask.id, { subpath: subdirInput }) } catch (e: any) { toast.error(e.message); return }
+                        }
                         toast.success(`已针对子目录「${subdirInput}」启动增量运行`)
                         setInlineTool(null)
                       }}
@@ -787,12 +834,19 @@ export function TasksView() {
                   <div className="flex justify-end">
                     <KButton
                       variant="primary"
-                      onClick={() => {
-                        toast.success('已替换 36 个 STRM 链接地址')
+                      onClick={async () => {
+                        if (backendOnline) {
+                          try {
+                            const res = await api.replaceStrm(detailTask.id, findAddr, repAddr)
+                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接地址`)
+                          } catch (e: any) { toast.error(e.message); return }
+                        } else {
+                          toast.success('已替换 36 个 STRM 链接地址')
+                        }
                         setInlineTool(null)
                       }}
                     >
-                      确认替换 (36)
+                      确认替换
                     </KButton>
                   </div>
                 </div>

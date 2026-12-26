@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, ArrowsClockwise } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { STORAGE_DRIVERS, useApp } from '@/data/store'
+import { api } from '@/lib/api'
 import { KButton, KDialog, KInput, KTabs, SwitchRow } from '@/components/kit/KitPrimitives'
 import { cn } from '@/lib/utils'
 
@@ -46,7 +47,7 @@ function QrSvg({ seed }: { seed: number }) {
 }
 
 export function StorageModal() {
-  const { storageModal, closeStorageModal, setStorages } = useApp()
+  const { storageModal, closeStorageModal, setStorages, backendOnline } = useApp()
   const [step, setStep] = useState<'pick' | 'config'>('pick')
   const [driver, setDriver] = useState('quark')
   const [authMode, setAuthMode] = useState<'form' | 'oauth' | 'qr'>('qr')
@@ -54,7 +55,10 @@ export function StorageModal() {
   const [rootPath, setRootPath] = useState('/')
   const [host, setHost] = useState('')
   const [user, setUser] = useState('')
+  const [password, setPassword] = useState('')
+  const [mountFile, setMountFile] = useState('.mount_ok')
   const [mountGuard, setMountGuard] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [qrSec, setQrSec] = useState(120)
   const [qrSeed, setQrSeed] = useState(42)
 
@@ -68,6 +72,8 @@ export function StorageModal() {
       setRootPath(ed?.rootPath || '/')
       setHost(ed?.host || '')
       setUser('')
+      setPassword('')
+      setMountFile('.mount_ok')
       setMountGuard(ed?.mountGuard || false)
       setQrSec(120)
     }
@@ -81,14 +87,45 @@ export function StorageModal() {
 
   const drv = STORAGE_DRIVERS.find(d => d.id === driver) || STORAGE_DRIVERS[0]
 
-  const save = () => {
+  const save = async () => {
+    const finalName = name.trim() || drv.name
+    if (backendOnline) {
+      setSaving(true)
+      try {
+        const payload = {
+          id: storageModal.editing?.id || '',
+          name: finalName,
+          type: driver,
+          enabled: true,
+          status: 'online',
+          mountGuard,
+          rootPath: rootPath || '/',
+          host: host || (authMode === 'qr' ? '扫码授权' : ''),
+          config: {
+            root_path: rootPath || '/',
+            host: host.trim(),
+            username: user.trim(),
+            password: driver === 'webdav' ? password : '',
+            token: driver !== 'webdav' ? password : '',
+            mount_file: mountGuard ? mountFile.trim() : '',
+          },
+        }
+        const saved = await api.saveStorage(payload)
+        setStorages(prev => (storageModal.editing ? prev.map(s => (s.id === saved.id ? saved : s)) : [...prev, saved]))
+        toast.success('存储连接已保存')
+        closeStorageModal()
+      } catch (e: any) {
+        toast.error(`保存失败：${e.message}`)
+      } finally {
+        setSaving(false)
+      }
+      return
+    }
     if (storageModal.editing) {
       const eid = storageModal.editing.id
       setStorages(prev =>
         prev.map(s =>
-          s.id === eid
-            ? { ...s, name: name || s.name, rootPath, host: host || s.host, mountGuard }
-            : s,
+          s.id === eid ? { ...s, name: finalName, rootPath, host: host || s.host, mountGuard } : s,
         ),
       )
     } else {
@@ -96,7 +133,7 @@ export function StorageModal() {
         ...prev,
         {
           id: 'st_' + Date.now(),
-          name: name || drv.name,
+          name: finalName,
           type: driver,
           typeLabel: drv.name,
           status: 'online',
@@ -129,7 +166,7 @@ export function StorageModal() {
             {step === 'pick' ? (
               <KButton variant="primary" onClick={() => setStep('config')}>下一步</KButton>
             ) : (
-              <KButton variant="primary" onClick={save}>保存连接</KButton>
+              <KButton variant="primary" disabled={saving} onClick={save}>{saving ? '保存中...' : '保存连接'}</KButton>
             )}
           </div>
         </>
@@ -242,7 +279,12 @@ export function StorageModal() {
                   </div>
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">密码 / 访问令牌</label>
-                    <KInput type="password" placeholder={storageModal.editing ? '留空保持不变' : '请输入'} />
+                    <KInput
+                      type="password"
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      placeholder={storageModal.editing ? '留空保持不变' : '请输入'}
+                    />
                   </div>
                 </div>
                 <div className="pt-1">
@@ -251,6 +293,12 @@ export function StorageModal() {
                     checked={mountGuard}
                     onCheckedChange={setMountGuard}
                   />
+                  {mountGuard && driver === 'local' && (
+                    <div className="mt-2 space-y-1">
+                      <label className="text-[12px] font-medium text-muted-foreground">挂载标识文件名</label>
+                      <KInput className="font-mono text-[12px]" value={mountFile} onChange={e => setMountFile(e.target.value)} />
+                    </div>
+                  )}
                 </div>
               </div>
             )}

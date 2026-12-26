@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { ArrowCounterClockwise, MagnifyingGlass } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useApp } from '@/data/store'
+import { api } from '@/lib/api'
 import {
   ConfirmModal,
   KButton,
@@ -27,6 +28,7 @@ export function LogsView() {
     auditLog,
     addAudit,
     undoAudit,
+    backendOnline,
   } = useApp()
 
   const [runTaskFilter, setRunTaskFilter] = useState('all')
@@ -36,8 +38,15 @@ export function LogsView() {
   const [liveFilter, setLiveFilter] = useState('all')
   const [liveSearch, setLiveSearch] = useState('')
   const [autoScroll, setAutoScroll] = useState(true)
-  const [cleanSel, setCleanSel] = useState<Set<string>>(new Set())
+  const [cleanSel, setCleanSel] = useState<Set<number>>(new Set())
   const [cleanConfirm, setCleanConfirm] = useState(false)
+  const logBoxRef = React.useRef<HTMLDivElement | null>(null)
+
+  React.useEffect(() => {
+    if (autoScroll && logTab === 'live' && logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight
+    }
+  }, [liveLogs.length, autoScroll, logTab])
 
   const readyClean = cleanupQueue.filter(c => c.status === 'ready').length
 
@@ -131,7 +140,10 @@ export function LogsView() {
                           <KButton
                             variant="dangerSoft"
                             size="sm"
-                            onClick={() => {
+                            onClick={async () => {
+                              if (backendOnline) {
+                                try { await api.stopPipeline(r.taskId) } catch (e: any) { toast.error(e.message); return }
+                              }
                               setRuns(prev => prev.map(x => (x.id === r.id ? { ...x, status: 'ok', duration: '已取消' } : x)))
                               toast.success('已取消运行批次')
                             }}
@@ -174,13 +186,23 @@ export function LogsView() {
                 <KCheckbox checked={autoScroll} onCheckedChange={setAutoScroll} />
                 <span>自动滚动</span>
               </label>
-              <KButton variant="ghost" size="sm" onClick={() => { setLiveLogs([]); toast.success('已清空显示（历史记录不受影响）') }}>
+              <KButton
+                variant="ghost"
+                size="sm"
+                onClick={async () => {
+                  if (backendOnline) {
+                    try { await api.clearLogs() } catch (e: any) { toast.error(e.message); return }
+                  }
+                  setLiveLogs([])
+                  toast.success('已清空显示（历史记录不受影响）')
+                }}
+              >
                 清空显示
               </KButton>
             </div>
           </div>
           <div className="soft-card p-4">
-            <div className="max-h-[420px] space-y-1 overflow-y-auto font-mono text-[12px] leading-relaxed">
+            <div ref={logBoxRef} className="max-h-[420px] space-y-1 overflow-y-auto font-mono text-[12px] leading-relaxed">
               {liveLogs
                 .filter(l => (liveFilter === 'all' || l.task === liveFilter) && (!liveSearch.trim() || l.msg.toLowerCase().includes(liveSearch.trim().toLowerCase())))
                 .map((l, i) => (
@@ -249,7 +271,10 @@ export function LogsView() {
                   <KButton
                     variant="ghost"
                     size="sm"
-                    onClick={() => {
+                    onClick={async () => {
+                      if (backendOnline) {
+                        try { await api.dismissCleanup(c.id) } catch (e: any) { toast.error(e.message); return }
+                      }
                       setCleanupQueue(p => p.filter(x => x.id !== c.id))
                       setCleanSel(p => { const n = new Set(p); n.delete(c.id); return n })
                       toast('已忽略该待清理项')
@@ -284,7 +309,22 @@ export function LogsView() {
                   <div className="mt-0.5 text-[12px] text-muted-foreground num">{au.time} · {au.scope}</div>
                 </div>
                 {au.reversible && !au.undone ? (
-                  <KButton variant="outline" size="sm" onClick={() => undoAudit(au.id)}>
+                  <KButton
+                    variant="outline"
+                    size="sm"
+                    onClick={async () => {
+                      if (backendOnline) {
+                        try {
+                          await api.undoAudit(au.id)
+                          undoAudit(au.id)
+                        } catch (e: any) {
+                          toast.error(`撤销失败：${e.message}`)
+                        }
+                        return
+                      }
+                      undoAudit(au.id)
+                    }}
+                  >
                     <ArrowCounterClockwise className="h-3.5 w-3.5" /> 撤销
                   </KButton>
                 ) : (
@@ -303,7 +343,20 @@ export function LogsView() {
         confirmText="复核并清理"
         danger
         onCancel={() => setCleanConfirm(false)}
-        onConfirm={() => {
+        onConfirm={async () => {
+          const ids = [...cleanSel]
+          if (backendOnline) {
+            try {
+              const res = await api.executeCleanup(ids)
+              setCleanupQueue(p => p.filter(c => !cleanSel.has(c.id)))
+              setCleanSel(new Set())
+              setCleanConfirm(false)
+              toast.success(`已清理 ${res.deleted ?? 0} 个文件${res.blocked ? `，拦截 ${res.blocked} 个` : ''}`)
+            } catch (e: any) {
+              toast.error(`清理失败：${e.message}`)
+            }
+            return
+          }
           const n = cleanSel.size
           setCleanupQueue(p => p.filter(c => !cleanSel.has(c.id)))
           setCleanSel(new Set())

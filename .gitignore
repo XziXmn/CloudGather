@@ -10,8 +10,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+/lib/
+/lib64/
 parts/
 sdist/
 var/
@@ -55,10 +55,10 @@ web/dist/
 web/node_modules/
 
 # Go V2 binary & runtime data
-bin/
+/bin/
 *.exe
-data/
-v2-data/
+/data/
+/v2-data/
 *.db
 *.db-wal
 *.db-shm

@@ -1,0 +1,421 @@
+package store
+
+// StorageConfig holds connection metadata for any storage driver.
+type StorageConfig struct {
+	RootPath   string `json:"root_path"`
+	Host       string `json:"host,omitempty"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	Token      string `json:"token,omitempty"`
+	MountFile  string `json:"mount_file,omitempty"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	PublicURL  string `json:"public_url,omitempty"`
+	Extra      map[string]any `json:"extra,omitempty"`
+}
+
+// Storage mirrors the storages table for API/MCP responses (secret fields masked on output).
+type Storage struct {
+	ID          string        `json:"id"`
+	Name        string        `json:"name"`
+	DriverType  string        `json:"type"`
+	TypeLabel   string        `json:"typeLabel"`
+	Config      StorageConfig `json:"config"`
+	Enabled     bool          `json:"enabled"`
+	Status      string        `json:"status"` // online|limited|offline
+	LatencyMs   int64         `json:"latencyMs"`
+	Latency     string        `json:"latency"`
+	UsedPct     int           `json:"usedPct"`
+	UsedLabel   string        `json:"usedLabel"`
+	MountGuard  bool          `json:"mountGuard"`
+	RootPath    string        `json:"rootPath"`
+	Host        string        `json:"host"`
+	LastError   string        `json:"lastError,omitempty"`
+	UpdatedAt   string        `json:"updatedAt"`
+}
+
+// BackupOptions configures the backup building block.
+type BackupOptions struct {
+	WriteMode           string `json:"writeMode"` // copy|hardlink|symlink
+	IfMissing           bool   `json:"ifMissing"`
+	IfSizeDiff          bool   `json:"ifSizeDiff"`
+	IfNewer             bool   `json:"ifNewer"`
+	ForceOverwrite      bool   `json:"forceOverwrite"`
+	SlowMode            bool   `json:"slowMode"`
+	Threads             int    `json:"threads"`
+	CleanEnabled        bool   `json:"cleanEnabled"`
+	CleanDays           int    `json:"cleanDays"`
+	CleanBase           string `json:"cleanBase"` // synced|created
+	RemoveEmptyParent   bool   `json:"removeEmptyParent"`
+	MaxParentDepth      int    `json:"maxParentDepth"`
+	ForceRemoveNonEmpty bool   `json:"forceRemoveNonEmpty"`
+}
+
+// StrmOptions configures the STRM generation building block.
+type StrmOptions struct {
+	OverrideServer  string `json:"overrideServer"`
+	Format          string `json:"format"` // fileid|path|direct|custom
+	CustomBase      string `json:"customBase"`
+	Structure       string `json:"structure"` // tree|flat
+	Overwrite       bool   `json:"overwrite"`
+	Sub             bool   `json:"sub"`
+	Img             bool   `json:"img"`
+	Nfo             bool   `json:"nfo"`
+	Other           bool   `json:"other"`
+	KeepLocal       bool   `json:"keepLocal"`
+	SyncDeleteCloud bool   `json:"syncDeleteCloud"`
+	SyncDeleteLocal bool   `json:"syncDeleteLocal"`
+}
+
+// MetadataOptions configures NFO/poster scraping.
+type MetadataOptions struct {
+	Source         string `json:"source"` // tmdb|bangumi
+	Lang           string `json:"lang"`
+	WriteNfo       bool   `json:"writeNfo"`
+	DownloadPoster bool   `json:"downloadPoster"`
+	KeepExisting   bool   `json:"keepExisting"`
+}
+
+// RefreshOptions configures media server targeted refresh.
+type RefreshOptions struct {
+	Servers []string `json:"servers"`
+	Mode    string   `json:"mode"` // targeted|library
+}
+
+// FilterOptions configures scan filtering & anti-rate-limit pacing.
+type FilterOptions struct {
+	MinSize      string   `json:"minSize"`
+	MinUnit      string   `json:"minUnit"`
+	MaxSize      string   `json:"maxSize"`
+	MaxUnit      string   `json:"maxUnit"`
+	ExtMode      string   `json:"extMode"` // all|include|exclude
+	Exts         []string `json:"exts"`
+	IgnoreRegex  string   `json:"ignoreRegex"`
+	SkipKeywords []string `json:"skipKeywords"`
+	ScanConc     int      `json:"scanConc"`
+	SubConc      int      `json:"subConc"`
+	DelayMs      int      `json:"delayMs"`
+	Jitter       bool     `json:"jitter"`
+}
+
+// SafetyOptions configures five-fold anti-accidental-deletion guardrails.
+type SafetyOptions struct {
+	BlockOnError      bool `json:"blockOnError"`
+	BlockFlatConflict bool `json:"blockFlatConflict"`
+	MaxDeletePct      int  `json:"maxDeletePct"`
+	MinFileCount      int  `json:"minFileCount"`
+	GraceRuns         int  `json:"graceRuns"`
+}
+
+// PipelineOptions bundles per-step options in pipelines.options_json.
+type PipelineOptions struct {
+	MountCheck  bool            `json:"mountCheck"`
+	MountFile   string          `json:"mountFile"`
+	MediaServer string          `json:"mediaServer"`
+	Backup      BackupOptions   `json:"backup"`
+	Strm        StrmOptions     `json:"strm"`
+	Metadata    MetadataOptions `json:"metadata"`
+	Refresh     RefreshOptions  `json:"refresh"`
+	Filter      FilterOptions   `json:"filter"`
+	Safety      SafetyOptions   `json:"safety"`
+}
+
+// Pipeline represents a composable multi-step task.
+type Pipeline struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Steps        []string        `json:"steps"` // backup|strm|metadata|refresh
+	ActiveStep   string          `json:"activeStep,omitempty"`
+	Enabled      bool            `json:"enabled"`
+	Status       string          `json:"status"` // running|idle|queued|offline|error|paused
+	ScheduleMode string          `json:"scheduleMode"`
+	ScheduleText string          `json:"scheduleText"`
+	CronExpr     string          `json:"cronExpr"`
+	SrcStorage   string          `json:"srcStorage"`
+	SrcPath      string          `json:"srcPath"`
+	MidStorage   string          `json:"midStorage"`
+	MidPath      string          `json:"midPath"`
+	DstStorage   string          `json:"dstStorage"`
+	DstPath      string          `json:"dstPath"`
+	MediaServer  string          `json:"mediaServer"`
+	MountCheck   bool            `json:"mountCheck"`
+	MountFile    string          `json:"mountFile"`
+	Backup       BackupOptions   `json:"backup"`
+	Strm         StrmOptions     `json:"strm"`
+	Metadata     MetadataOptions `json:"metadata"`
+	Refresh      RefreshOptions  `json:"refresh"`
+	Filter       FilterOptions   `json:"filter"`
+	Safety       SafetyOptions   `json:"safety"`
+	LastRun      string          `json:"lastRun"`
+	NextRun      string          `json:"nextRun"`
+	UpdatedAt    string          `json:"updatedAt"`
+}
+
+// RunRecord captures one pipeline execution batch.
+type RunRecord struct {
+	ID            string `json:"id"`
+	TaskID        string `json:"taskId"`
+	TaskName      string `json:"taskName"`
+	TriggerSource string `json:"triggerSource"`
+	Subpath       string `json:"subpath,omitempty"`
+	Status        string `json:"status"`
+	OK            int    `json:"ok"`
+	Skip          int    `json:"skip"`
+	Fail          int    `json:"fail"`
+	BytesTotal    int64  `json:"bytesTotal"`
+	Bytes         string `json:"bytes"`
+	Empty         bool   `json:"empty"`
+	Detail        string `json:"detail"`
+	ErrorMessage  string `json:"errorMessage,omitempty"`
+	Start         string `json:"start"`
+	FinishedAt    string `json:"finishedAt,omitempty"`
+	Duration      string `json:"duration"`
+}
+
+// LiveLogLine is a structured execution log row.
+type LiveLogLine struct {
+	ID       int64  `json:"id"`
+	RunID    string `json:"runId,omitempty"`
+	TaskID   string `json:"taskId,omitempty"`
+	Task     string `json:"task"`
+	Level    string `json:"lvl"`
+	Msg      string `json:"msg"`
+	Time     string `json:"t"`
+	FullTime string `json:"fullTime"`
+}
+
+// CleanupItem is a delayed source cleanup candidate awaiting verification.
+type CleanupItem struct {
+	ID           int64  `json:"id"`
+	TaskID       string `json:"taskId"`
+	Task         string `json:"task"`
+	File         string `json:"file"`
+	TargetRef    string `json:"targetRef"`
+	ExpectedSize int64  `json:"expectedSize"`
+	ExpectedHash string `json:"expectedHash,omitempty"`
+	Size         string `json:"size"`
+	Due          string `json:"due"`
+	Status       string `json:"status"` // ready|blocked|deleted|dismissed
+	Reason       string `json:"reason"`
+	Origin       string `json:"origin"`
+}
+
+// PluginField defines a dynamic schema-driven config field.
+type PluginField struct {
+	Key   string `json:"k"`
+	Label string `json:"label"`
+	Type  string `json:"type,omitempty"` // text|bool|number
+	Val   any    `json:"val"`
+}
+
+// PluginItem represents a pipeline middleware extension.
+type PluginItem struct {
+	ID      string        `json:"id"`
+	Name    string        `json:"name"`
+	Desc    string        `json:"desc"`
+	Enabled bool          `json:"enabled"`
+	Fields  []PluginField `json:"fields"`
+	Config  map[string]any `json:"config,omitempty"`
+}
+
+// MediaAsset captures one scanned media or STRM item in MediaAssetGraph.
+type MediaAsset struct {
+	ID            string `json:"id"`
+	MediaType     string `json:"mediaType"`
+	Title         string `json:"title"`
+	OriginalTitle string `json:"originalTitle,omitempty"`
+	Year          int    `json:"year,omitempty"`
+	SeasonNum     int    `json:"seasonNum,omitempty"`
+	EpisodeNum    int    `json:"episodeNum,omitempty"`
+	Quality       string `json:"quality,omitempty"`
+	LocalPath     string `json:"localPath"`
+	StrmTarget    string `json:"strmTarget,omitempty"`
+	State         string `json:"state"` // OK|UNMATCHED|DUPLICATE|DEAD_LINK|MISSING
+	Detail        string `json:"detail,omitempty"`
+	UpdatedAt     string `json:"updatedAt"`
+}
+
+// McpClient is an external AI client credential with 4-level permissions.
+type McpClient struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	TokenHash string   `json:"-"`
+	Mask      string   `json:"mask"`
+	Perms     []string `json:"perms"` // read|run|config|clean
+	LastUsed  string   `json:"lastUsed"`
+	Calls     int      `json:"calls"`
+	CreatedAt string   `json:"createdAt"`
+}
+
+// UndoEntry persists reversal metadata for one mutating operation.
+type UndoEntry struct {
+	ID          string `json:"id"`
+	OperationID string `json:"operationId"`
+	Actor       string `json:"actor"`
+	PayloadJSON string `json:"payloadJson"`
+	UndoneAt    string `json:"undoneAt,omitempty"`
+	CreatedAt   string `json:"createdAt"`
+}
+
+// AuditEntry is a unified human/AI audit record.
+type AuditEntry struct {
+	ID         string `json:"id"`
+	Actor      string `json:"actor"`
+	Kind       string `json:"kind"` // human|ai|system
+	Time       string `json:"time"`
+	Action     string `json:"action"`
+	Scope      string `json:"scope"`
+	UndoID     string `json:"undoId,omitempty"`
+	Reversible bool   `json:"reversible"`
+	Undone     bool   `json:"undone"`
+}
+
+// BackupSnapshot represents a verified SQLite hot backup file.
+type BackupSnapshot struct {
+	ID       string `json:"id"`
+	Path     string `json:"-"`
+	Time     string `json:"time"`
+	Ver      string `json:"ver"`
+	Size     string `json:"size"`
+	SizeByte int64  `json:"sizeBytes"`
+	SHA256   string `json:"sha256"`
+	Note     string `json:"note"`
+	Verified bool   `json:"verified"`
+}
+
+// MediaServer describes a connected Emby/Jellyfin/fnOS/Plex endpoint.
+type MediaServer struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Type        string `json:"type"` // fnos|emby|jellyfin|plex
+	Host        string `json:"host"`
+	APIKey      string `json:"apiKey,omitempty"`
+	AutoRefresh bool   `json:"autoRefresh"`
+	Status      string `json:"status"` // online|idle|error
+}
+
+// PathMapping maps a media server path prefix to a Cirro storage prefix.
+type PathMapping struct {
+	ServerPrefix  string `json:"serverPrefix"`
+	StorageID     string `json:"storageId"`
+	StoragePrefix string `json:"storagePrefix"`
+}
+
+// MediaWarpSettings holds full 302 gateway + reverse proxy + enhancement settings.
+type MediaWarpSettings struct {
+	// 302 direct-link gateway
+	Enabled     bool   `json:"enabled"`
+	SignEnabled bool   `json:"signEnabled"`
+	SignSecret  string `json:"signSecret,omitempty"`
+	TTL         string `json:"ttl"` // 1h|6h|24h|7d
+	LanBypass   bool   `json:"lanBypass"`
+	LinkMode    string `json:"linkMode"` // fileid|path
+	BaseURL     string `json:"baseUrl"`
+
+	// MediaWarp reverse proxy
+	ProxyEnabled     bool          `json:"proxyEnabled"`
+	ProxyPort        int           `json:"proxyPort"`
+	ProxyUpstream    string        `json:"proxyUpstream"`
+	DisableTranscode bool          `json:"disableTranscode"`
+	ForceDirectPlay  bool          `json:"forceDirectPlay"`
+	Prewarm          bool          `json:"prewarm"`
+	InfuseIsoFix     bool          `json:"infuseIsoFix"`
+	PathMappings     []PathMapping `json:"pathMappings"`
+
+	// Client filter
+	ClientFilterMode string   `json:"clientFilterMode"` // off|whitelist|blacklist
+	ClientFilterList []string `json:"clientFilterList"`
+
+	// Web frontend enhancement modules
+	WebEnhanceEnabled bool `json:"webEnhanceEnabled"`
+	ExtPlayerScript   bool `json:"extPlayerScript"`
+	ActorPlus         bool `json:"actorPlus"`
+	FanartShow        bool `json:"fanartShow"`
+	BeautifyCSS       bool `json:"beautifyCss"`
+	HideTips          bool `json:"hideTips"`
+	DanmakuEnabled    bool `json:"danmakuEnabled"`
+	DanmakuURL        string `json:"danmakuUrl"`
+}
+
+// SystemSettings stores global scheduler, concurrency, proxy and appearance prefs.
+type SystemSettings struct {
+	SchedulerRunning bool     `json:"schedulerRunning"`
+	MaxRetries       int      `json:"maxRetries"`
+	MaxStorages      int      `json:"maxStorages"`
+	MaxTasks         int      `json:"maxTasks"`
+	HeartbeatGuard   bool     `json:"heartbeatGuard"`
+	GlobalCleanup    bool     `json:"globalCleanup"`
+	ProxyURL         string   `json:"proxyUrl"`
+	SubExts          []string `json:"subExts"`
+	ImgExts          []string `json:"imgExts"`
+	NfoExts          []string `json:"nfoExts"`
+	OtherExts        []string `json:"otherExts"`
+	AuthEnabled      bool     `json:"authEnabled"`
+	AdminPassword    string   `json:"adminPassword,omitempty"`
+	McpEnabled       bool     `json:"mcpEnabled"`
+	WebhookToken     string   `json:"webhookToken"`
+	Cd2Enabled       bool     `json:"cd2Enabled"`
+	Cd2Mappings      []PathMapping `json:"cd2Mappings"`
+	MpEnabled        bool     `json:"mpEnabled"`
+	MpMappings       []PathMapping `json:"mpMappings"`
+	EmbyDeleteSync   bool     `json:"embyDeleteSync"`
+	EmbyDeletePrefix string   `json:"embyDeletePrefix"`
+}
+
+// DefaultMediaWarpSettings returns sane defaults for MediaWarp.
+func DefaultMediaWarpSettings() MediaWarpSettings {
+	return MediaWarpSettings{
+		Enabled:          true,
+		SignEnabled:      true,
+		SignSecret:       "change-me-on-first-boot",
+		TTL:              "6h",
+		LanBypass:        true,
+		LinkMode:         "fileid",
+		BaseURL:          "http://127.0.0.1:8086",
+		ProxyEnabled:     false,
+		ProxyPort:        8097,
+		ProxyUpstream:    "http://127.0.0.1:8096",
+		DisableTranscode: true,
+		ForceDirectPlay:  true,
+		Prewarm:          true,
+		InfuseIsoFix:     true,
+		PathMappings: []PathMapping{
+			{ServerPrefix: "/media", StorageID: "local-default", StoragePrefix: "/"},
+		},
+		ClientFilterMode: "off",
+		ClientFilterList: []string{"Infuse", "VidHub", "SenPlayer", "Fileball", "PotPlayer"},
+		WebEnhanceEnabled: true,
+		ExtPlayerScript:  true,
+		ActorPlus:        true,
+		FanartShow:       false,
+		BeautifyCSS:      true,
+		HideTips:         true,
+		DanmakuEnabled:   false,
+		DanmakuURL:       "",
+	}
+}
+
+// DefaultSystemSettings returns sane defaults for global settings.
+func DefaultSystemSettings() SystemSettings {
+	return SystemSettings{
+		SchedulerRunning: true,
+		MaxRetries:       3,
+		MaxStorages:      2,
+		MaxTasks:         4,
+		HeartbeatGuard:   true,
+		GlobalCleanup:    true,
+		ProxyURL:         "",
+		SubExts:          []string{"srt", "ass", "ssa", "vtt"},
+		ImgExts:          []string{"jpg", "jpeg", "png", "webp"},
+		NfoExts:          []string{"nfo"},
+		OtherExts:        []string{"xml"},
+		AuthEnabled:      false,
+		McpEnabled:       true,
+		WebhookToken:     "wh_cirro_default",
+		Cd2Enabled:       false,
+		Cd2Mappings:      []PathMapping{},
+		MpEnabled:        false,
+		MpMappings:       []PathMapping{},
+		EmbyDeleteSync:   false,
+		EmbyDeletePrefix: "/影院链接/",
+	}
+}

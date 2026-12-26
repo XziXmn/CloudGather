@@ -1,0 +1,808 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+/* ---------------- Storages ---------------- */
+
+func (d *DB) ListStorages(includeSecrets bool) ([]Storage, error) {
+	rows, err := d.sql.Query(`SELECT id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at FROM storages ORDER BY rowid ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Storage, 0)
+	for rows.Next() {
+		var s Storage
+		var cfgRaw string
+		var en, mg int
+		if err := rows.Scan(&s.ID, &s.Name, &s.DriverType, &cfgRaw, &en, &s.Status, &s.LatencyMs, &s.UsedPct, &s.UsedLabel, &mg, &s.LastError, &s.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(cfgRaw), &s.Config)
+		s.Enabled = en != 0
+		s.MountGuard = mg != 0
+		s.TypeLabel = DriverLabel(s.DriverType)
+		s.RootPath = s.Config.RootPath
+		if s.Config.Host != "" {
+			s.Host = s.Config.Host
+		} else {
+			s.Host = s.TypeLabel
+		}
+		if s.Status == "offline" {
+			s.Latency = "超时"
+		} else if s.LatencyMs > 0 {
+			s.Latency = fmt.Sprintf("%d ms", s.LatencyMs)
+		} else {
+			s.Latency = "-"
+		}
+		if !includeSecrets {
+			s.Config.Password = ""
+			s.Config.Token = ""
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetStorage(id string, includeSecrets bool) (Storage, error) {
+	list, err := d.ListStorages(includeSecrets)
+	if err != nil {
+		return Storage{}, err
+	}
+	for _, s := range list {
+		if s.ID == id {
+			return s, nil
+		}
+	}
+	return Storage{}, sql.ErrNoRows
+}
+
+func (d *DB) SaveStorage(s Storage) (Storage, error) {
+	if s.ID == "" {
+		s.ID = "st_" + randomHex(5)
+	}
+	if s.Name == "" {
+		s.Name = DriverLabel(s.DriverType)
+	}
+	if s.Status == "" {
+		s.Status = "online"
+	}
+	if prev, err := d.GetStorage(s.ID, true); err == nil {
+		if s.Config.Password == "" {
+			s.Config.Password = prev.Config.Password
+		}
+		if s.Config.Token == "" {
+			s.Config.Token = prev.Config.Token
+		}
+	}
+	if s.Config.RootPath == "" {
+		s.Config.RootPath = "/"
+	}
+	raw, err := json.Marshal(s.Config)
+	if err != nil {
+		return s, err
+	}
+	now := nowISO()
+	_, err = d.sql.Exec(
+		`INSERT INTO storages(id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   name=excluded.name, driver_type=excluded.driver_type, config_json=excluded.config_json,
+		   enabled=excluded.enabled, health_state=excluded.health_state, last_ping_ms=excluded.last_ping_ms,
+		   used_pct=excluded.used_pct, used_label=excluded.used_label, mount_guard=excluded.mount_guard,
+		   last_error=excluded.last_error, updated_at=excluded.updated_at`,
+		s.ID, s.Name, s.DriverType, string(raw), boolInt(s.Enabled), s.Status, s.LatencyMs, s.UsedPct, s.UsedLabel, boolInt(s.MountGuard), s.LastError, now,
+	)
+	if err != nil {
+		return s, err
+	}
+	return d.GetStorage(s.ID, false)
+}
+
+func (d *DB) UpdateStorageHealth(id, status string, latencyMs int64, lastErr string) error {
+	_, err := d.sql.Exec(
+		`UPDATE storages SET health_state=?, last_ping_ms=?, last_error=?, updated_at=? WHERE id=?`,
+		status, latencyMs, lastErr, nowISO(), id,
+	)
+	return err
+}
+
+func (d *DB) DeleteStorage(id string) error {
+	_, err := d.sql.Exec(`DELETE FROM storages WHERE id=?`, id)
+	return err
+}
+
+/* ---------------- Pipelines (Composable Steps) ---------------- */
+
+func (d *DB) ListPipelines() ([]Pipeline, error) {
+	rows, err := d.sql.Query(`SELECT id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at FROM pipelines ORDER BY rowid DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Pipeline, 0)
+	for rows.Next() {
+		var p Pipeline
+		var stepsRaw, optRaw string
+		var en int
+		if err := rows.Scan(&p.ID, &p.Name, &stepsRaw, &en, &p.Status, &p.ActiveStep, &p.ScheduleMode, &p.ScheduleText, &p.CronExpr, &p.SrcStorage, &p.SrcPath, &p.MidStorage, &p.MidPath, &p.DstStorage, &p.DstPath, &optRaw, &p.LastRun, &p.NextRun, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.Enabled = en != 0
+		_ = json.Unmarshal([]byte(stepsRaw), &p.Steps)
+		var opts PipelineOptions
+		_ = json.Unmarshal([]byte(optRaw), &opts)
+		p.MountCheck = opts.MountCheck
+		p.MountFile = opts.MountFile
+		p.MediaServer = opts.MediaServer
+		p.Backup = opts.Backup
+		p.Strm = opts.Strm
+		p.Metadata = opts.Metadata
+		p.Refresh = opts.Refresh
+		p.Filter = opts.Filter
+		p.Safety = opts.Safety
+		if len(p.Steps) == 0 {
+			p.Steps = []string{"backup"}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetPipeline(id string) (Pipeline, error) {
+	list, err := d.ListPipelines()
+	if err != nil {
+		return Pipeline{}, err
+	}
+	for _, p := range list {
+		if p.ID == id {
+			return p, nil
+		}
+	}
+	return Pipeline{}, sql.ErrNoRows
+}
+
+func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
+	if p.ID == "" {
+		p.ID = "t_" + randomHex(5)
+	}
+	if strings.TrimSpace(p.Name) == "" {
+		p.Name = "未命名任务"
+	}
+	if len(p.Steps) == 0 {
+		p.Steps = []string{"backup"}
+	}
+	if p.Status == "" {
+		if p.Enabled {
+			p.Status = "idle"
+		} else {
+			p.Status = "paused"
+		}
+	}
+	if p.Safety.MaxDeletePct <= 0 {
+		p.Safety.MaxDeletePct = 30
+	}
+	if p.Safety.MinFileCount <= 0 {
+		p.Safety.MinFileCount = 100
+	}
+	if p.Safety.GraceRuns <= 0 {
+		p.Safety.GraceRuns = 3
+	}
+	if p.Backup.Threads <= 0 {
+		p.Backup.Threads = 2
+	}
+	if p.Backup.WriteMode == "" {
+		p.Backup.WriteMode = "copy"
+	}
+	if p.Strm.Format == "" {
+		p.Strm.Format = "fileid"
+	}
+	if p.Strm.Structure == "" {
+		p.Strm.Structure = "tree"
+	}
+	if p.Metadata.Source == "" {
+		p.Metadata.Source = "tmdb"
+	}
+	if p.Metadata.Lang == "" {
+		p.Metadata.Lang = "zh-CN"
+	}
+	if p.Refresh.Mode == "" {
+		p.Refresh.Mode = "targeted"
+	}
+	stepsRaw, _ := json.Marshal(p.Steps)
+	opts := PipelineOptions{
+		MountCheck:  p.MountCheck,
+		MountFile:   p.MountFile,
+		MediaServer: p.MediaServer,
+		Backup:      p.Backup,
+		Strm:        p.Strm,
+		Metadata:    p.Metadata,
+		Refresh:     p.Refresh,
+		Filter:      p.Filter,
+		Safety:      p.Safety,
+	}
+	optRaw, _ := json.Marshal(opts)
+	now := nowISO()
+	_, err := d.sql.Exec(
+		`INSERT INTO pipelines(id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   name=excluded.name, steps_json=excluded.steps_json, enabled=excluded.enabled, status=excluded.status,
+		   active_step=excluded.active_step, schedule_mode=excluded.schedule_mode, schedule_text=excluded.schedule_text,
+		   cron_expr=excluded.cron_expr, src_storage_id=excluded.src_storage_id, src_path=excluded.src_path,
+		   mid_storage_id=excluded.mid_storage_id, mid_path=excluded.mid_path, dst_storage_id=excluded.dst_storage_id,
+		   dst_path=excluded.dst_path, options_json=excluded.options_json, last_run=excluded.last_run,
+		   next_run=excluded.next_run, updated_at=excluded.updated_at`,
+		p.ID, p.Name, string(stepsRaw), boolInt(p.Enabled), p.Status, p.ActiveStep,
+		p.ScheduleMode, p.ScheduleText, p.CronExpr, p.SrcStorage, p.SrcPath,
+		p.MidStorage, p.MidPath, p.DstStorage, p.DstPath, string(optRaw),
+		p.LastRun, p.NextRun, now,
+	)
+	if err != nil {
+		return p, err
+	}
+	return d.GetPipeline(p.ID)
+}
+
+func (d *DB) UpdatePipelineStatus(id, status, activeStep, lastRun, nextRun string) error {
+	_, err := d.sql.Exec(
+		`UPDATE pipelines SET status=?, active_step=?, last_run=CASE WHEN ?<>'' THEN ? ELSE last_run END, next_run=CASE WHEN ?<>'' THEN ? ELSE next_run END, updated_at=? WHERE id=?`,
+		status, activeStep, lastRun, lastRun, nextRun, nextRun, nowISO(), id,
+	)
+	return err
+}
+
+func (d *DB) DeletePipeline(id string) error {
+	_, err := d.sql.Exec(`DELETE FROM pipelines WHERE id=?`, id)
+	return err
+}
+
+/* ---------------- Runs & Logs ---------------- */
+
+func (d *DB) CreateRun(r RunRecord) error {
+	if r.ID == "" {
+		r.ID = "r_" + randomHex(5)
+	}
+	if r.Start == "" {
+		r.Start = nowISO()
+	}
+	_, err := d.sql.Exec(
+		`INSERT INTO runs(id,pipeline_id,pipeline_name,trigger_source,subpath,status,ok_count,skip_count,fail_count,bytes_total,empty_run,detail,error_message,started_at,finished_at,duration_text)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.TaskID, r.TaskName, r.TriggerSource, r.Subpath, r.Status,
+		r.OK, r.Skip, r.Fail, r.BytesTotal, boolInt(r.Empty), r.Detail, r.ErrorMessage,
+		r.Start, r.FinishedAt, r.Duration,
+	)
+	return err
+}
+
+func (d *DB) FinishRun(r RunRecord) error {
+	empty := r.OK == 0 && r.Fail == 0 && r.BytesTotal == 0
+	_, err := d.sql.Exec(
+		`UPDATE runs SET status=?, ok_count=?, skip_count=?, fail_count=?, bytes_total=?, empty_run=?, detail=?, error_message=?, finished_at=?, duration_text=? WHERE id=?`,
+		r.Status, r.OK, r.Skip, r.Fail, r.BytesTotal, boolInt(empty), r.Detail, r.ErrorMessage, nowISO(), r.Duration, r.ID,
+	)
+	return err
+}
+
+func (d *DB) ListRuns(limit int) ([]RunRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := d.sql.Query(`SELECT id,pipeline_id,pipeline_name,trigger_source,subpath,status,ok_count,skip_count,fail_count,bytes_total,empty_run,detail,error_message,started_at,finished_at,duration_text FROM runs ORDER BY started_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RunRecord, 0)
+	for rows.Next() {
+		var r RunRecord
+		var empty int
+		var started string
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskName, &r.TriggerSource, &r.Subpath, &r.Status, &r.OK, &r.Skip, &r.Fail, &r.BytesTotal, &empty, &r.Detail, &r.ErrorMessage, &started, &r.FinishedAt, &r.Duration); err != nil {
+			return nil, err
+		}
+		r.Empty = empty != 0
+		r.Start = shortTime(started)
+		r.Bytes = FormatBytes(r.BytesTotal)
+		if r.Duration == "" && r.Status == "running" {
+			r.Duration = "进行中"
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) AppendLog(runID, pipelineID, taskLabel, level, msg string) (LiveLogLine, error) {
+	now := nowISO()
+	res, err := d.sql.Exec(
+		`INSERT INTO run_logs(run_id,pipeline_id,task_label,level,message,created_at) VALUES(?,?,?,?,?,?)`,
+		runID, pipelineID, taskLabel, level, msg, now,
+	)
+	if err != nil {
+		return LiveLogLine{}, err
+	}
+	id, _ := res.LastInsertId()
+	st := shortTime(now)
+	if len(st) >= 5 {
+		st = st[len(st)-5:]
+	}
+	return LiveLogLine{
+		ID:       id,
+		RunID:    runID,
+		TaskID:   pipelineID,
+		Task:     taskLabel,
+		Level:    level,
+		Msg:      msg,
+		Time:     st,
+		FullTime: now,
+	}, nil
+}
+
+func (d *DB) ListLogs(limit int) ([]LiveLogLine, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := d.sql.Query(`SELECT id,run_id,pipeline_id,task_label,level,message,created_at FROM run_logs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]LiveLogLine, 0)
+	for rows.Next() {
+		var l LiveLogLine
+		if err := rows.Scan(&l.ID, &l.RunID, &l.TaskID, &l.Task, &l.Level, &l.Msg, &l.FullTime); err != nil {
+			return nil, err
+		}
+		st := shortTime(l.FullTime)
+		if len(st) >= 5 {
+			l.Time = st[len(st)-5:]
+		} else {
+			l.Time = st
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) ClearLogs() error {
+	_, err := d.sql.Exec(`DELETE FROM run_logs`)
+	return err
+}
+
+/* ---------------- File States & Deletion Queue ---------------- */
+
+func (d *DB) UpsertFileState(pipelineID, relPath, remoteFID string, size, mtimeNs int64, hash, status string) error {
+	_, err := d.sql.Exec(
+		`INSERT INTO file_states(pipeline_id,rel_path,remote_fid,size,mtime_ns,content_hash,status,updated_at)
+		 VALUES(?,?,?,?,?,?,?,?)
+		 ON CONFLICT(pipeline_id,rel_path) DO UPDATE SET
+		   remote_fid=excluded.remote_fid, size=excluded.size, mtime_ns=excluded.mtime_ns,
+		   content_hash=excluded.content_hash, status=excluded.status, updated_at=excluded.updated_at`,
+		pipelineID, relPath, remoteFID, size, mtimeNs, hash, status, nowISO(),
+	)
+	return err
+}
+
+func (d *DB) GetFileState(pipelineID, relPath string) (size, mtimeNs int64, ok bool) {
+	err := d.sql.QueryRow(`SELECT size, mtime_ns FROM file_states WHERE pipeline_id=? AND rel_path=?`, pipelineID, relPath).Scan(&size, &mtimeNs)
+	return size, mtimeNs, err == nil
+}
+
+func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
+	if item.Status == "" {
+		item.Status = "ready"
+	}
+	if item.Origin == "" {
+		item.Origin = "v2_verified"
+	}
+	res, err := d.sql.Exec(
+		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		item.TaskID, item.Task, item.File, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (d *DB) ListCleanupQueue() ([]CleanupItem, error) {
+	rows, err := d.sql.Query(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE status IN ('ready','blocked') ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CleanupItem, 0)
+	for rows.Next() {
+		var c CleanupItem
+		if err := rows.Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &c.Due, &c.Status, &c.Reason, &c.Origin); err != nil {
+			return nil, err
+		}
+		c.Size = FormatBytes(c.ExpectedSize)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) UpdateCleanupStatus(id int64, status, reason string) error {
+	_, err := d.sql.Exec(`UPDATE deletion_queue SET status=?, reason=?, updated_at=? WHERE id=?`, status, reason, nowISO(), id)
+	return err
+}
+
+func (d *DB) GetCleanupItem(id int64) (CleanupItem, error) {
+	var c CleanupItem
+	err := d.sql.QueryRow(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE id=?`, id).
+		Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &c.Due, &c.Status, &c.Reason, &c.Origin)
+	if err != nil {
+		return c, err
+	}
+	c.Size = FormatBytes(c.ExpectedSize)
+	return c, nil
+}
+
+/* ---------------- Plugins ---------------- */
+
+func (d *DB) ListPlugins() ([]PluginItem, error) {
+	rows, err := d.sql.Query(`SELECT id,name,description,enabled,config_json FROM plugins ORDER BY rowid ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]PluginItem, 0)
+	for rows.Next() {
+		var p PluginItem
+		var cfgRaw string
+		var en int
+		if err := rows.Scan(&p.ID, &p.Name, &p.Desc, &en, &cfgRaw); err != nil {
+			return nil, err
+		}
+		p.Enabled = en != 0
+		_ = json.Unmarshal([]byte(cfgRaw), &p.Config)
+		p.Fields = buildPluginFields(p.ID, p.Config)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func buildPluginFields(id string, cfg map[string]any) []PluginField {
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	switch id {
+	case "ext_name":
+		return []PluginField{{Key: "pattern", Label: "命名表达式", Val: strDefault(cfg["pattern"], "{stem}")}}
+	case "ext_clean":
+		return []PluginField{
+			{Key: "replace", Label: "替代字符", Val: strDefault(cfg["replace"], "_")},
+			{Key: "trim", Label: "移除首尾空格", Type: "bool", Val: boolDefault(cfg["trim"], true)},
+		}
+	case "ext_thumb":
+		return []PluginField{
+			{Key: "sec", Label: "截取时间点（秒）", Val: strDefault(cfg["sec"], "12")},
+			{Key: "width", Label: "输出宽度", Val: strDefault(cfg["width"], "640")},
+		}
+	case "ext_skip":
+		return []PluginField{{Key: "words", Label: "关键词列表", Val: strDefault(cfg["words"], "预告片, 花絮, Sample")}}
+	case "ext_scan":
+		return []PluginField{{Key: "regex", Label: "忽略路径规则", Val: strDefault(cfg["regex"], "(^|/)@eaDir($|/)")}}
+	case "ext_rewrite":
+		return []PluginField{
+			{Key: "from", Label: "查找内容", Val: strDefault(cfg["from"], "")},
+			{Key: "to", Label: "替换为", Val: strDefault(cfg["to"], "")},
+		}
+	case "ext_iso":
+		return []PluginField{{Key: "mode", Label: "处理方式", Val: strDefault(cfg["mode"], "保留目录结构并补充标头")}}
+	case "ext_delay":
+		return []PluginField{
+			{Key: "minMs", Label: "最小间隔（毫秒）", Val: strDefault(cfg["minMs"], "180")},
+			{Key: "maxMs", Label: "最大间隔（毫秒）", Val: strDefault(cfg["maxMs"], "420")},
+		}
+	case "ext_fnos":
+		return []PluginField{{Key: "debounce", Label: "合并等待（秒）", Val: strDefault(cfg["debounce"], "8")}}
+	default:
+		out := make([]PluginField, 0, len(cfg))
+		for k, v := range cfg {
+			out = append(out, PluginField{Key: k, Label: k, Val: v})
+		}
+		return out
+	}
+}
+
+func strDefault(v any, def string) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return def
+}
+func boolDefault(v any, def bool) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return def
+}
+
+func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
+	if cfg == nil {
+		cfg = map[string]any{}
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = d.sql.Exec(`UPDATE plugins SET enabled=?, config_json=?, updated_at=? WHERE id=?`, boolInt(enabled), string(raw), nowISO(), id)
+	return err
+}
+
+/* ---------------- MediaAssetGraph + FTS5 ---------------- */
+
+func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
+		return err
+	}
+	now := nowISO()
+	for _, a := range assets {
+		if a.ID == "" {
+			a.ID = "ma_" + randomHex(5)
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO media_assets(id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			a.ID, a.MediaType, a.Title, a.OriginalTitle, a.Year, a.SeasonNum, a.EpisodeNum, a.Quality, a.LocalPath, a.StrmTarget, a.State, a.Detail, now,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) ListMediaAssets(stateFilter, query string) ([]MediaAsset, error) {
+	var rows *sql.Rows
+	var err error
+	q := strings.TrimSpace(query)
+	if q != "" {
+		safeQ := `"` + strings.ReplaceAll(q, `"`, `""`) + `"*`
+		rows, err = d.sql.Query(
+			`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
+			 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
+			 WHERE media_assets_fts MATCH ? ORDER BY m.state DESC, m.title ASC LIMIT 200`,
+			safeQ,
+		)
+	} else if stateFilter != "" && stateFilter != "ALL" {
+		rows, err = d.sql.Query(
+			`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
+			 FROM media_assets WHERE state=? ORDER BY title ASC LIMIT 200`,
+			stateFilter,
+		)
+	} else {
+		rows, err = d.sql.Query(
+			`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
+			 FROM media_assets ORDER BY state DESC, title ASC LIMIT 200`,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MediaAsset, 0)
+	for rows.Next() {
+		var a MediaAsset
+		if err := rows.Scan(&a.ID, &a.MediaType, &a.Title, &a.OriginalTitle, &a.Year, &a.SeasonNum, &a.EpisodeNum, &a.Quality, &a.LocalPath, &a.StrmTarget, &a.State, &a.Detail, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+/* ---------------- MCP Clients ---------------- */
+
+func (d *DB) ListMcpClients() ([]McpClient, error) {
+	rows, err := d.sql.Query(`SELECT id,name,token_hash,token_mask,perms_json,last_used,calls,created_at FROM mcp_clients ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]McpClient, 0)
+	for rows.Next() {
+		var c McpClient
+		var pr string
+		if err := rows.Scan(&c.ID, &c.Name, &c.TokenHash, &c.Mask, &pr, &c.LastUsed, &c.Calls, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(pr), &c.Perms)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) CreateMcpClient(name string, perms []string) (McpClient, string, error) {
+	if strings.TrimSpace(name) == "" {
+		name = "外部 AI 客户端"
+	}
+	if len(perms) == 0 {
+		perms = []string{"read"}
+	}
+	rawKey := "mcp_ck_" + randomHex(20)
+	mask := rawKey[:10] + "••••••" + rawKey[len(rawKey)-4:]
+	id := "mc_" + randomHex(5)
+	pr, _ := json.Marshal(perms)
+	now := nowISO()
+	_, err := d.sql.Exec(
+		`INSERT INTO mcp_clients(id,name,token_hash,token_mask,perms_json,last_used,calls,created_at) VALUES(?,?,?,?,?,'未使用',0,?)`,
+		id, name, HashToken(rawKey), mask, string(pr), now,
+	)
+	if err != nil {
+		return McpClient{}, "", err
+	}
+	return McpClient{ID: id, Name: name, Mask: mask, Perms: perms, LastUsed: "未使用", Calls: 0, CreatedAt: now}, rawKey, nil
+}
+
+func (d *DB) AuthenticateMcpToken(rawKey string) (McpClient, bool) {
+	hash := HashToken(strings.TrimSpace(rawKey))
+	var c McpClient
+	var pr string
+	err := d.sql.QueryRow(`SELECT id,name,token_hash,token_mask,perms_json,last_used,calls,created_at FROM mcp_clients WHERE token_hash=?`, hash).
+		Scan(&c.ID, &c.Name, &c.TokenHash, &c.Mask, &pr, &c.LastUsed, &c.Calls, &c.CreatedAt)
+	if err != nil {
+		return McpClient{}, false
+	}
+	_ = json.Unmarshal([]byte(pr), &c.Perms)
+	_, _ = d.sql.Exec(`UPDATE mcp_clients SET calls=calls+1, last_used=? WHERE id=?`, shortTime(nowISO()), c.ID)
+	return c, true
+}
+
+func (d *DB) RevokeMcpClient(id string) error {
+	_, err := d.sql.Exec(`DELETE FROM mcp_clients WHERE id=?`, id)
+	return err
+}
+
+/* ---------------- Audit & UndoJournal (No Approval Queue) ---------------- */
+
+func (d *DB) RecordAuditAndUndo(actor, actorKind, scope, action, opID string, undoPayload any) (string, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := nowISO()
+	undoID := ""
+	if undoPayload != nil {
+		undoID = "un_" + randomHex(5)
+		raw, err := json.Marshal(undoPayload)
+		if err != nil {
+			return "", err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO undo_journal(id,operation_id,actor,payload_json,undone_at,created_at) VALUES(?,?,?,?,'',?)`,
+			undoID, opID, actor, string(raw), now,
+		); err != nil {
+			return "", err
+		}
+	}
+	aid := "au_" + randomHex(5)
+	if _, err := tx.Exec(
+		`INSERT INTO audit_logs(id,actor,actor_kind,scope,action,undo_id,undone,created_at) VALUES(?,?,?,?,?,?,0,?)`,
+		aid, actor, actorKind, scope, action, undoID, now,
+	); err != nil {
+		return "", err
+	}
+	return aid, tx.Commit()
+}
+
+func (d *DB) ListAuditLogs(limit int) ([]AuditEntry, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := d.sql.Query(`SELECT id,actor,actor_kind,scope,action,undo_id,undone,created_at FROM audit_logs ORDER BY created_at DESC, rowid DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AuditEntry, 0)
+	for rows.Next() {
+		var a AuditEntry
+		var undone int
+		var created string
+		if err := rows.Scan(&a.ID, &a.Actor, &a.Kind, &a.Scope, &a.Action, &a.UndoID, &undone, &created); err != nil {
+			return nil, err
+		}
+		a.Time = shortTime(created)
+		a.Reversible = a.UndoID != ""
+		a.Undone = undone != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetUndoByAuditID(auditID string) (UndoEntry, error) {
+	var undoID string
+	if err := d.sql.QueryRow(`SELECT undo_id FROM audit_logs WHERE id=?`, auditID).Scan(&undoID); err != nil {
+		return UndoEntry{}, err
+	}
+	if undoID == "" {
+		return UndoEntry{}, sql.ErrNoRows
+	}
+	var u UndoEntry
+	err := d.sql.QueryRow(`SELECT id,operation_id,actor,payload_json,undone_at,created_at FROM undo_journal WHERE id=?`, undoID).
+		Scan(&u.ID, &u.OperationID, &u.Actor, &u.PayloadJSON, &u.UndoneAt, &u.CreatedAt)
+	return u, err
+}
+
+func (d *DB) MarkAuditUndone(auditID, undoID string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := nowISO()
+	if _, err := tx.Exec(`UPDATE audit_logs SET undone=1 WHERE id=?`, auditID); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`UPDATE undo_journal SET undone_at=? WHERE id=? AND undone_at=''`, now, undoID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("undo entry already consumed")
+	}
+	return tx.Commit()
+}
+
+/* ---------------- Backups ---------------- */
+
+func (d *DB) SaveBackupMeta(b BackupSnapshot) error {
+	_, err := d.sql.Exec(
+		`INSERT INTO backups(id,path,version,size_bytes,sha256,note,verified,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+		b.ID, b.Path, b.Ver, b.SizeByte, b.SHA256, b.Note, boolInt(b.Verified), nowISO(),
+	)
+	return err
+}
+
+func (d *DB) ListBackups() ([]BackupSnapshot, error) {
+	rows, err := d.sql.Query(`SELECT id,path,version,size_bytes,sha256,note,verified,created_at FROM backups ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]BackupSnapshot, 0)
+	for rows.Next() {
+		var b BackupSnapshot
+		var v int
+		var created string
+		if err := rows.Scan(&b.ID, &b.Path, &b.Ver, &b.SizeByte, &b.SHA256, &b.Note, &v, &created); err != nil {
+			return nil, err
+		}
+		b.Verified = v != 0
+		b.Time = shortTime(created)
+		b.Size = FormatBytes(b.SizeByte)
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetBackupByID(id string) (BackupSnapshot, error) {
+	var b BackupSnapshot
+	var v int
+	err := d.sql.QueryRow(`SELECT id,path,version,size_bytes,sha256,note,verified,created_at FROM backups WHERE id=?`, id).
+		Scan(&b.ID, &b.Path, &b.Ver, &b.SizeByte, &b.SHA256, &b.Note, &v, &b.Time)
+	b.Verified = v != 0
+	b.Size = FormatBytes(b.SizeByte)
+	return b, err
+}

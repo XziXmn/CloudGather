@@ -85,34 +85,46 @@
   transform: scale(0.992);
 }
 
-/* Fixed task & storage modal geometry on desktop (0px jump) */
+/* Fixed task & storage modal geometry on desktop (0px jump), flexible on mobile */
 .modal-task-frame {
   width: min(760px, calc(100vw - 24px)) !important;
   max-width: min(760px, calc(100vw - 24px)) !important;
-  height: min(676px, calc(100dvh - 28px)) !important;
+  height: auto !important;
+  max-height: calc(100dvh - 28px) !important;
 }
 .modal-storage-frame {
   width: min(660px, calc(100vw - 24px)) !important;
   max-width: min(660px, calc(100vw - 24px)) !important;
-  height: min(532px, calc(100dvh - 32px)) !important;
+  height: auto !important;
+  max-height: calc(100dvh - 28px) !important;
+}
+@media (min-width: 640px) {
+  .modal-task-frame {
+    height: min(676px, calc(100dvh - 28px)) !important;
+  }
+  .modal-storage-frame {
+    height: min(532px, calc(100dvh - 32px)) !important;
+  }
 }
 
-/* GPU-only animated flow rail beam for active running tasks */
-.flow-track {
-  position: relative;
-  height: 2px;
-  overflow: hidden;
-  border-radius: 99px;
-  background: var(--track-line);
-}
-.flow-beam {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 38%;
-  border-radius: 99px;
-  background: linear-gradient(90deg, transparent, var(--track-beam), transparent);
-  animation: flowBeam 1.65s linear infinite;
-  will-change: transform;
+@layer components {
+  /* GPU-only animated flow rail beam for active running tasks */
+  .flow-track {
+    position: relative;
+    height: 2px;
+    overflow: hidden;
+    border-radius: 99px;
+    background: var(--track-line);
+  }
+  .flow-beam {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 38%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, transparent, var(--track-beam), transparent);
+    animation: flowBeam 1.65s linear infinite;
+    will-change: transform;
+  }
 }
 @keyframes flowBeam {
   from { transform: translateX(-110%); }

@@ -1,0 +1,1163 @@
+package api
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
+	"github.com/XziXmn/CloudGather/v2/internal/mcp"
+	"github.com/XziXmn/CloudGather/v2/internal/mediawarp"
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+const AppVersion = "v2.0.0-beta.5"
+
+// Server coordinates DB, Bus, Runner, Scheduler, MediaWarp, MCP and embedded Web UI.
+type Server struct {
+	DB        *store.DB
+	Bus       *bus.Registry
+	Runner    *engine.Runner
+	Scheduler *engine.Scheduler
+	MediaWarp *mediawarp.Service
+	MCP       *mcp.Server
+	DataDir   string
+	WebFS     fs.FS
+
+	sseMu   sync.Mutex
+	sseSubs map[chan string]struct{}
+}
+
+// NewServer wires every subsystem together cleanly.
+func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
+	s := &Server{
+		DB:        db,
+		Bus:       bus.NewRegistry(db),
+		MediaWarp: mediawarp.NewService(db),
+		DataDir:   dataDir,
+		WebFS:     webFS,
+		sseSubs:   make(map[chan string]struct{}),
+	}
+	s.Runner = engine.NewRunner(db, s.Broadcast)
+	s.Scheduler = engine.NewScheduler(db, s.Runner)
+	s.MCP = mcp.NewServer(s.Bus, db)
+	s.registerBusOps()
+	return s
+}
+
+// Broadcast pushes an SSE JSON event to all connected browsers.
+func (s *Server) Broadcast(eventType string, payload any) {
+	raw, err := json.Marshal(map[string]any{"type": eventType, "data": payload, "ts": time.Now().Unix()})
+	if err != nil {
+		return
+	}
+	msg := fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, raw)
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	for ch := range s.sseSubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Server) registerBusOps() {
+	// Register core operations exposed identically to MCP & REST/CLI.
+	s.Bus.Register(bus.Operation{
+		ID: "system.health", Domain: "system", Summary: "查看服务健康状态、任务数与 MediaWarp 统计", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			ps, _ := s.DB.ListPipelines()
+			st, _ := s.DB.ListStorages(false)
+			sys, _ := s.DB.GetSystemSettings()
+			return map[string]any{
+				"version": AppVersion, "tasks": len(ps), "storages": len(st),
+				"schedulerRunning": sys.SchedulerRunning, "mediawarp": s.MediaWarp.Stats(),
+			}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "storage.list", Domain: "storage", Summary: "列出已配置的存储连接", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListStorages(false)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "storage.drivers", Domain: "storage", Summary: "列出全部 12 类存储驱动与表单定义", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return storage.ListDrivers(), nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.list", Domain: "pipeline", Summary: "列出全部积木组合任务", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListPipelines()
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.run", Domain: "pipeline", Summary: "手动触发任务运行（支持指定子目录 subpath）", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"subpath":{"type":"string"},"forceOverwrite":{"type":"boolean"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID             string `json:"id"`
+				Subpath        string `json:"subpath"`
+				ForceOverwrite bool   `json:"forceOverwrite"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return s.Runner.Run(context.Background(), in.ID, p.Kind, in.Subpath, in.ForceOverwrite, false)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.create", Domain: "pipeline", Summary: "创建或更新一条积木步骤组合任务", Perm: bus.PermConfig,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in store.Pipeline
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			saved, err := s.DB.SavePipeline(in)
+			if err != nil {
+				return nil, err
+			}
+			_ = s.Scheduler.Reload()
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "保存了任务「"+saved.Name+"」", "pipeline.create", nil)
+			return saved, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.delete", Domain: "pipeline", Summary: "删除任务配置（保留已同步文件，支持一键撤销）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			prev, err := s.DB.GetPipeline(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.DB.DeletePipeline(in.ID); err != nil {
+				return nil, err
+			}
+			_ = s.Scheduler.Reload()
+			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "删除了任务「"+prev.Name+"」", "pipeline.delete", prev)
+			return map[string]any{"deleted": in.ID, "auditId": aid}, nil
+		},
+	})
+	s.Bus.RegisterRollback("pipeline.delete", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		var prev store.Pipeline
+		if err := json.Unmarshal([]byte(entry.PayloadJSON), &prev); err != nil {
+			return err
+		}
+		_, err := s.DB.SavePipeline(prev)
+		_ = s.Scheduler.Reload()
+		return err
+	})
+	s.Bus.RegisterRollback("storage.delete", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		var prev store.Storage
+		if err := json.Unmarshal([]byte(entry.PayloadJSON), &prev); err != nil {
+			return err
+		}
+		_, err := s.DB.SaveStorage(prev)
+		return err
+	})
+	s.Bus.RegisterRollback("fs.rename_batch", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		var payload struct {
+			StorageID string            `json:"storageId"`
+			Changes   []struct{ Dir, OldName, NewName string } `json:"changes"`
+		}
+		if err := json.Unmarshal([]byte(entry.PayloadJSON), &payload); err != nil {
+			return err
+		}
+		st, err := s.DB.GetStorage(payload.StorageID, true)
+		if err != nil {
+			return err
+		}
+		drv, err := storage.OpenDriver(st)
+		if err != nil {
+			return err
+		}
+		for i := len(payload.Changes) - 1; i >= 0; i-- {
+			ch := payload.Changes[i]
+			rel := filepath.ToSlash(filepath.Join(ch.Dir, ch.NewName))
+			_ = drv.Rename(ctx, rel, ch.OldName)
+		}
+		return nil
+	})
+	s.Bus.RegisterRollback("pipeline.rewrite_strm", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		var undoMap map[string]string
+		if err := json.Unmarshal([]byte(entry.PayloadJSON), &undoMap); err != nil {
+			return err
+		}
+		for path, content := range undoMap {
+			_ = os.WriteFile(path, []byte(content), 0o644)
+		}
+		return nil
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "runs.list", Domain: "run", Summary: "查看历史运行记录", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListRuns(100)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "cleanup.list", Domain: "cleanup", Summary: "查看待复核延迟清源队列", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListCleanupQueue()
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "cleanup.execute", Domain: "cleanup", Summary: "校验并执行选定的本地源文件清理", Perm: bus.PermClean,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ IDs []int64 `json:"ids"` }
+			_ = json.Unmarshal(raw, &in)
+			del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "安全清源", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
+			return map[string]int{"deleted": del, "blocked": blk}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "mediawarp.stats", Domain: "mediawarp", Summary: "查询 MediaWarp 302 命中率与反代状态", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			mw, _ := s.DB.GetMediaWarpSettings()
+			return map[string]any{"stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "library.audit", Domain: "library", Summary: "巡检本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"dir":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ Dir string `json:"dir"` }
+			_ = json.Unmarshal(raw, &in)
+			dir := in.Dir
+			if dir == "" {
+				if st, err := s.DB.GetStorage("local-default", true); err == nil {
+					dir = st.Config.RootPath
+				}
+			}
+			assets, stats, err := engine.AuditLocalLibrary(s.DB, dir)
+			return map[string]any{"stats": stats, "assets": assets}, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "plugins.list", Domain: "plugin", Summary: "列出全部 9 款扩展插件与配置", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListPlugins()
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "audit.list", Domain: "audit", Summary: "查询操作账本", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListAuditLogs(100)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "audit.undo", Domain: "audit", Summary: "按操作账本 ID 一键撤销变更", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"ok": true}, s.Bus.Undo(ctx, p, in.ID)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "backup.create", Domain: "backup", Summary: "创建在线 SQLite 热备份快照", Perm: bus.PermConfig,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ Note string `json:"note"` }
+			_ = json.Unmarshal(raw, &in)
+			return engine.CreateBackup(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note)
+		},
+	})
+}
+
+// Handler builds the complete HTTP router for Cirro V2.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// MCP Streamable HTTP endpoint
+	mux.Handle("/mcp", s.MCP)
+
+	// 302 Direct-link streaming gateway
+	mux.HandleFunc("/play/", s.MediaWarp.HandlePlay)
+
+	// Unified external Webhook endpoint
+	mux.HandleFunc("/webhook/", s.handleWebhook)
+
+	// Real-time SSE events
+	mux.HandleFunc("/api/v2/events", s.handleSSE)
+
+	// Bootstrap snapshot for instant frontend load
+	mux.HandleFunc("/api/v2/bootstrap", s.handleBootstrap)
+	mux.HandleFunc("/api/v2/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "version": AppVersion, "mediawarp": s.MediaWarp.Stats()})
+	})
+
+	// Storages
+	mux.HandleFunc("/api/v2/storages/drivers", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, storage.ListDrivers())
+	})
+	mux.HandleFunc("/api/v2/storages", s.handleStorages)
+	mux.HandleFunc("/api/v2/storages/", s.handleStorageByID)
+
+	// Files & Batch Rename
+	mux.HandleFunc("/api/v2/fs/list", s.handleFSList)
+	mux.HandleFunc("/api/v2/fs/mkdir", s.handleFSMkdir)
+	mux.HandleFunc("/api/v2/fs/rename", s.handleFSRename)
+	mux.HandleFunc("/api/v2/fs/move", s.handleFSMove)
+	mux.HandleFunc("/api/v2/fs/remove", s.handleFSRemove)
+	mux.HandleFunc("/api/v2/fs/rename-preview", s.handleRenamePreview)
+	mux.HandleFunc("/api/v2/fs/rename-apply", s.handleRenameApply)
+
+	// Pipelines
+	mux.HandleFunc("/api/v2/pipelines", s.handlePipelines)
+	mux.HandleFunc("/api/v2/pipelines/", s.handlePipelineByID)
+
+	// Runs & Logs & Cleanup & Audit
+	mux.HandleFunc("/api/v2/runs", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.DB.ListRuns(100)
+		writeResult(w, list, err)
+	})
+	mux.HandleFunc("/api/v2/logs", s.handleLogs)
+	mux.HandleFunc("/api/v2/cleanup", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.DB.ListCleanupQueue()
+		writeResult(w, list, err)
+	})
+	mux.HandleFunc("/api/v2/cleanup/dismiss", s.handleCleanupDismiss)
+	mux.HandleFunc("/api/v2/cleanup/execute", s.handleCleanupExecute)
+	mux.HandleFunc("/api/v2/audit", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.DB.ListAuditLogs(100)
+		writeResult(w, list, err)
+	})
+	mux.HandleFunc("/api/v2/audit/undo", s.handleAuditUndo)
+
+	// Plugins
+	mux.HandleFunc("/api/v2/plugins", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.DB.ListPlugins()
+		writeResult(w, list, err)
+	})
+	mux.HandleFunc("/api/v2/plugins/", s.handlePluginUpdate)
+
+	// Playback / MediaWarp / Media Servers / Library Audit
+	mux.HandleFunc("/api/v2/mediawarp", s.handleMediaWarp)
+	mux.HandleFunc("/api/v2/media-servers", s.handleMediaServers)
+	mux.HandleFunc("/api/v2/media-servers/refresh", s.handleMediaServerRefresh)
+	mux.HandleFunc("/api/v2/library/audit", s.handleLibraryAudit)
+
+	// MCP management
+	mux.HandleFunc("/api/v2/mcp/clients", s.handleMcpClients)
+	mux.HandleFunc("/api/v2/mcp/clients/", s.handleMcpClientDelete)
+	mux.HandleFunc("/api/v2/mcp/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, s.Bus.List())
+	})
+
+	// System settings, backups, migration & diagnostics
+	mux.HandleFunc("/api/v2/settings", s.handleSettings)
+	mux.HandleFunc("/api/v2/webhook/reset", s.handleWebhookReset)
+	mux.HandleFunc("/api/v2/backups", s.handleBackups)
+	mux.HandleFunc("/api/v2/backups/verify", s.handleBackupVerify)
+	mux.HandleFunc("/api/v2/migrate/preview", s.handleMigratePreview)
+	mux.HandleFunc("/api/v2/migrate/apply", s.handleMigrateApply)
+	mux.HandleFunc("/api/v2/diagnostics", s.handleDiagnostics)
+
+	// Embedded Web SPA fallback
+	if s.WebFS != nil {
+		fileSrv := http.FileServer(http.FS(s.WebFS))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSON(w, 404, map[string]string{"error": "not found"})
+				return
+			}
+			clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
+			if clean == "" {
+				clean = "index.html"
+			}
+			if _, err := fs.Stat(s.WebFS, clean); err != nil {
+				r.URL.Path = "/"
+			}
+			fileSrv.ServeHTTP(w, r)
+		})
+	}
+
+	return withCORS(mux)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && !strings.HasPrefix(r.URL.Path, "/mcp") && !strings.HasPrefix(r.URL.Path, "/webhook/") {
+			if strings.HasPrefix(origin, "http://127.0.0.1") || strings.HasPrefix(origin, "http://localhost") {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeResult(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, v)
+}
+
+func readJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(dst)
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	ch := make(chan string, 32)
+	s.sseMu.Lock()
+	s.sseSubs[ch] = struct{}{}
+	s.sseMu.Unlock()
+	defer func() {
+		s.sseMu.Lock()
+		delete(s.sseSubs, ch)
+		s.sseMu.Unlock()
+	}()
+	_, _ = fmt.Fprintf(w, "event: ready\ndata: {\"ok\":true}\n\n")
+	fl.Flush()
+	ping := time.NewTicker(20 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg := <-ch:
+			_, _ = w.Write([]byte(msg))
+			fl.Flush()
+		case <-ping.C:
+			_, _ = w.Write([]byte(": ping\n\n"))
+			fl.Flush()
+		}
+	}
+}
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	storages, _ := s.DB.ListStorages(false)
+	pipelines, _ := s.DB.ListPipelines()
+	plugins, _ := s.DB.ListPlugins()
+	runs, _ := s.DB.ListRuns(60)
+	logs, _ := s.DB.ListLogs(120)
+	cleanup, _ := s.DB.ListCleanupQueue()
+	audit, _ := s.DB.ListAuditLogs(80)
+	mcpClients, _ := s.DB.ListMcpClients()
+	backups, _ := s.DB.ListBackups()
+	servers, _ := s.DB.ListMediaServers()
+	sys, _ := s.DB.GetSystemSettings()
+	sys.AdminPassword = ""
+	mw, _ := s.DB.GetMediaWarpSettings()
+	mwPublic := mw
+	mwPublic.SignSecret = ""
+	assets, _ := s.DB.ListMediaAssets("", "")
+
+	writeJSON(w, 200, map[string]any{
+		"version":      AppVersion,
+		"configPath":   s.DataDir,
+		"storages":     storages,
+		"pipelines":    pipelines,
+		"plugins":      plugins,
+		"runs":         runs,
+		"logs":         logs,
+		"cleanup":      cleanup,
+		"audit":        audit,
+		"mcpClients":   mcpClients,
+		"backups":      backups,
+		"mediaServers": servers,
+		"settings":     sys,
+		"mediawarp":    mwPublic,
+		"mediawarpStats": s.MediaWarp.Stats(),
+		"sampleUrl":    s.MediaWarp.BuildSampleURL(mw),
+		"drivers":      storage.ListDrivers(),
+		"capabilities": len(s.Bus.List()),
+		"assets":       assets,
+	})
+}
+
+func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		list, err := s.DB.ListStorages(false)
+		writeResult(w, list, err)
+	case http.MethodPost, http.MethodPut:
+		var in store.Storage
+		if err := readJSON(r, &in); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		if in.Config.RootPath == "" && in.RootPath != "" {
+			in.Config.RootPath = in.RootPath
+		}
+		if in.Config.Host == "" && in.Host != "" {
+			in.Config.Host = in.Host
+		}
+		saved, err := s.DB.SaveStorage(in)
+		if err == nil {
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "保存了存储「"+saved.Name+"」", "storage.save", nil)
+		}
+		writeResult(w, saved, err)
+	default:
+		w.WriteHeader(405)
+	}
+}
+
+func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v2/storages/")
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
+		st, err := s.DB.GetStorage(id, true)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		drv, err := storage.OpenDriver(st)
+		if err != nil {
+			_ = s.DB.UpdateStorageHealth(id, "offline", 0, err.Error())
+			writeJSON(w, 200, map[string]any{"status": "offline", "latencyMs": 0, "error": err.Error()})
+			return
+		}
+		ms, err := drv.Ping(r.Context())
+		if err != nil {
+			_ = s.DB.UpdateStorageHealth(id, "offline", 0, err.Error())
+			writeJSON(w, 200, map[string]any{"status": "offline", "latencyMs": 0, "error": err.Error()})
+			return
+		}
+		_ = s.DB.UpdateStorageHealth(id, "online", ms, "")
+		s.MediaWarp.InvalidateStorage(id)
+		writeJSON(w, 200, map[string]any{"status": "online", "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)})
+		return
+	}
+	if r.Method == http.MethodDelete {
+		prev, err := s.DB.GetStorage(id, true)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		if err := s.DB.DeleteStorage(id); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		s.MediaWarp.InvalidateStorage(id)
+		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "存储连接", "移除了存储「"+prev.Name+"」", "storage.delete", prev)
+		writeJSON(w, 200, map[string]any{"deleted": id, "auditId": aid})
+		return
+	}
+	w.WriteHeader(405)
+}
+
+func (s *Server) openDriverByID(id string) (storage.Driver, error) {
+	st, err := s.DB.GetStorage(id, true)
+	if err != nil {
+		return nil, err
+	}
+	return storage.OpenDriver(st)
+}
+
+func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
+	sid := r.URL.Query().Get("storageId")
+	p := r.URL.Query().Get("path")
+	if p == "" {
+		p = "/"
+	}
+	drv, err := s.openDriverByID(sid)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	items, err := drv.List(r.Context(), p)
+	writeResult(w, items, err)
+}
+
+func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
+	var in struct{ StorageID, Path string }
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	drv, err := s.openDriverByID(in.StorageID)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, drv.Mkdir(r.Context(), in.Path))
+}
+
+func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
+	var in struct{ StorageID, Path, NewName string }
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	drv, err := s.openDriverByID(in.StorageID)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, drv.Rename(r.Context(), in.Path, in.NewName))
+}
+
+func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		StorageID string   `json:"storageId"`
+		Paths     []string `json:"paths"`
+		DstDir    string   `json:"dstDir"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	drv, err := s.openDriverByID(in.StorageID)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	for _, p := range in.Paths {
+		if err := drv.Move(r.Context(), p, in.DstDir); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(in.Paths), in.DstDir), "fs.move", nil)
+	writeJSON(w, 200, map[string]any{"moved": len(in.Paths)})
+}
+
+func (s *Server) handleFSRemove(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		StorageID string   `json:"storageId"`
+		Paths     []string `json:"paths"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	drv, err := s.openDriverByID(in.StorageID)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	if err := drv.Remove(r.Context(), in.Paths); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("删除了 %d 项", len(in.Paths)), "fs.remove", nil)
+	writeJSON(w, 200, map[string]any{"removed": len(in.Paths)})
+}
+
+func (s *Server) handleRenamePreview(w http.ResponseWriter, r *http.Request) {
+	var req engine.RenameRequest
+	if err := readJSON(r, &req); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, 200, engine.ComputeRenamePreview(req))
+}
+
+func (s *Server) handleRenameApply(w http.ResponseWriter, r *http.Request) {
+	var req engine.RenameRequest
+	if err := readJSON(r, &req); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	preview := engine.ComputeRenamePreview(req)
+	drv, err := s.openDriverByID(req.StorageID)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	skip := make(map[string]bool)
+	for _, id := range req.SkipIDs {
+		skip[id] = true
+	}
+	type ch struct{ Dir, OldName, NewName string }
+	applied := make([]ch, 0)
+	for _, row := range preview {
+		if row.Conflict || skip[row.ID] || row.OldName == row.NewName {
+			continue
+		}
+		if err := drv.Rename(r.Context(), row.Path, row.NewName); err != nil {
+			// Roll back previously applied renames in this batch.
+			for i := len(applied) - 1; i >= 0; i-- {
+				_ = drv.Rename(r.Context(), filepath.ToSlash(filepath.Join(applied[i].Dir, applied[i].NewName)), applied[i].OldName)
+			}
+			writeResult(w, nil, fmt.Errorf("重命名失败并已回滚: %w", err))
+			return
+		}
+		applied = append(applied, ch{Dir: filepath.ToSlash(filepath.Dir(row.Path)), OldName: row.OldName, NewName: row.NewName})
+	}
+	aid, _ := s.DB.RecordAuditAndUndo(
+		"我", "human", "批量重命名",
+		fmt.Sprintf("批量重命名 %d 个文件", len(applied)),
+		"fs.rename_batch",
+		map[string]any{"storageId": req.StorageID, "changes": applied},
+	)
+	writeJSON(w, 200, map[string]any{"applied": len(applied), "auditId": aid})
+}
+
+func (s *Server) handlePipelines(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		list, err := s.DB.ListPipelines()
+		writeResult(w, list, err)
+	case http.MethodPost, http.MethodPut:
+		var in store.Pipeline
+		if err := readJSON(r, &in); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		saved, err := s.DB.SavePipeline(in)
+		if err == nil {
+			_ = s.Scheduler.Reload()
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务调度", "保存了任务「"+saved.Name+"」", "pipeline.save", nil)
+			s.Broadcast("pipeline", saved)
+		}
+		writeResult(w, saved, err)
+	default:
+		w.WriteHeader(405)
+	}
+}
+
+func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v2/pipelines/")
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	if len(parts) == 2 {
+		switch parts[1] {
+		case "run":
+			var in struct {
+				Subpath        string `json:"subpath"`
+				ForceOverwrite bool   `json:"forceOverwrite"`
+			}
+			_ = readJSON(r, &in)
+			rec, err := s.Runner.Run(context.Background(), id, "manual", in.Subpath, in.ForceOverwrite, false)
+			writeResult(w, rec, err)
+			return
+		case "stop":
+			writeJSON(w, 200, map[string]bool{"stopped": s.Runner.Cancel(id)})
+			return
+		case "toggle":
+			p, err := s.DB.GetPipeline(id)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			p.Enabled = !p.Enabled
+			if p.Enabled {
+				p.Status = "idle"
+			} else {
+				p.Status = "paused"
+			}
+			saved, err := s.DB.SavePipeline(p)
+			_ = s.Scheduler.Reload()
+			writeResult(w, saved, err)
+			return
+		case "replace-strm":
+			var in struct{ Find, Replace string }
+			if err := readJSON(r, &in); err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			p, err := s.DB.GetPipeline(id)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			st, err := s.DB.GetStorage(p.DstStorage, true)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			fullDir, err := storage.SafeJoin(st.Config.RootPath, p.DstPath)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			n, undoMap, err := engine.RewriteStrmContents(fullDir, in.Find, in.Replace)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			aid, _ := s.DB.RecordAuditAndUndo("我", "human", "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", n), "pipeline.rewrite_strm", undoMap)
+			writeJSON(w, 200, map[string]any{"replaced": n, "auditId": aid})
+			return
+		case "clear-output":
+			p, err := s.DB.GetPipeline(id)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			drv, err := s.openDriverByID(p.DstStorage)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			items, _ := drv.List(r.Context(), p.DstPath)
+			paths := make([]string, 0, len(items))
+			for _, it := range items {
+				paths = append(paths, it.Path)
+			}
+			if len(paths) > 0 {
+				if err := drv.Remove(r.Context(), paths); err != nil {
+					writeResult(w, nil, err)
+					return
+				}
+			}
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务维护", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, len(paths)), "pipeline.clear_output", nil)
+			writeJSON(w, 200, map[string]any{"cleared": len(paths)})
+			return
+		}
+	}
+	if r.Method == http.MethodDelete {
+		prev, err := s.DB.GetPipeline(id)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		if err := s.DB.DeletePipeline(id); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		_ = s.Scheduler.Reload()
+		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "任务调度", "删除了任务「"+prev.Name+"」", "pipeline.delete", prev)
+		writeJSON(w, 200, map[string]any{"deleted": id, "auditId": aid})
+		return
+	}
+	w.WriteHeader(405)
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		writeResult(w, map[string]bool{"ok": true}, s.DB.ClearLogs())
+		return
+	}
+	list, err := s.DB.ListLogs(200)
+	writeResult(w, list, err)
+}
+
+func (s *Server) handleCleanupDismiss(w http.ResponseWriter, r *http.Request) {
+	var in struct{ ID int64 `json:"id"` }
+	_ = readJSON(r, &in)
+	writeResult(w, map[string]bool{"ok": true}, s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"))
+}
+
+func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
+	var in struct{ IDs []int64 `json:"ids"` }
+	_ = readJSON(r, &in)
+	del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "安全清源", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
+	writeJSON(w, 200, map[string]int{"deleted": del, "blocked": blk})
+}
+
+func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
+	var in struct{ ID string `json:"id"` }
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, s.Bus.Undo(r.Context(), bus.AdminPrincipal(), in.ID))
+}
+
+func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/v2/plugins/")
+	var in struct {
+		Enabled bool           `json:"enabled"`
+		Config  map[string]any `json:"config"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, s.DB.SavePlugin(id, in.Enabled, in.Config))
+}
+
+func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		mw, _ := s.DB.GetMediaWarpSettings()
+		mwPublic := mw
+		mwPublic.SignSecret = ""
+		writeJSON(w, 200, map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)})
+		return
+	}
+	var in store.MediaWarpSettings
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	if err := s.DB.SaveMediaWarpSettings(in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	proxyErr := s.MediaWarp.SyncProxy()
+	mw, _ := s.DB.GetMediaWarpSettings()
+	mwPublic := mw
+	mwPublic.SignSecret = ""
+	res := map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}
+	if proxyErr != nil {
+		res["warning"] = proxyErr.Error()
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		list, err := s.DB.ListMediaServers()
+		writeResult(w, list, err)
+		return
+	}
+	var list []store.MediaServer
+	if err := readJSON(r, &list); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, list, s.DB.SaveMediaServers(list))
+}
+
+func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request) {
+	var in store.MediaServer
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, engine.TriggerMediaServerRefresh(r.Context(), in, "/"))
+}
+
+func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
+	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	localSt, err := s.DB.GetStorage("local-default", true)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	targetDir := localSt.Config.RootPath
+	if dir != "" {
+		resolved, serr := storage.SafeJoin(localSt.Config.RootPath, dir)
+		if serr != nil {
+			writeJSON(w, 403, map[string]string{"error": "巡检目录必须在本地存储根路径之内"})
+			return
+		}
+		targetDir = resolved
+	}
+	assets, stats, err := engine.AuditLocalLibrary(s.DB, targetDir)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"dir": dir, "stats": stats, "assets": assets})
+}
+
+func (s *Server) handleMcpClients(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		list, err := s.DB.ListMcpClients()
+		writeResult(w, list, err)
+		return
+	}
+	var in struct {
+		Name  string   `json:"name"`
+		Perms []string `json:"perms"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	allowed := map[string]bool{bus.PermRead: true, bus.PermRun: true, bus.PermConfig: true, bus.PermClean: true}
+	filteredPerms := make([]string, 0, len(in.Perms))
+	for _, perm := range in.Perms {
+		if allowed[perm] {
+			filteredPerms = append(filteredPerms, perm)
+		}
+	}
+	if len(filteredPerms) == 0 {
+		filteredPerms = []string{bus.PermRead}
+	}
+	c, rawKey, err := s.DB.CreateMcpClient(in.Name, filteredPerms)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "MCP", "签发了外部客户端密钥「"+c.Name+"」", "mcp.create", nil)
+	writeJSON(w, 200, map[string]any{"client": c, "rawKey": rawKey})
+}
+
+func (s *Server) handleMcpClientDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(405)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/v2/mcp/clients/")
+	if err := s.DB.RevokeMcpClient(id); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "MCP", "吊销了外部客户端密钥 "+id, "mcp.revoke", nil)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		sys, err := s.DB.GetSystemSettings()
+		sys.AdminPassword = ""
+		writeResult(w, sys, err)
+		return
+	}
+	var patch map[string]json.RawMessage
+	if err := readJSON(r, &patch); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	prev, _ := s.DB.GetSystemSettings()
+	baseRaw, _ := json.Marshal(prev)
+	var merged map[string]json.RawMessage
+	_ = json.Unmarshal(baseRaw, &merged)
+	for k, v := range patch {
+		if k == "adminPassword" && string(v) == `""` {
+			continue
+		}
+		merged[k] = v
+	}
+	mergedRaw, _ := json.Marshal(merged)
+	var in store.SystemSettings
+	if err := json.Unmarshal(mergedRaw, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	if err := s.DB.SaveSystemSettings(in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_ = s.Scheduler.Reload()
+	in.AdminPassword = ""
+	writeJSON(w, 200, in)
+}
+
+func (s *Server) handleWebhookReset(w http.ResponseWriter, r *http.Request) {
+	sys, _ := s.DB.GetSystemSettings()
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	sys.WebhookToken = "wh_" + hex.EncodeToString(b)
+	_ = s.DB.SaveSystemSettings(sys)
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "外部回调", "重置了回调安全密钥", "webhook.reset", nil)
+	writeJSON(w, 200, map[string]string{"webhookToken": sys.WebhookToken})
+}
+
+func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	sys, _ := s.DB.GetSystemSettings()
+	rest := strings.TrimPrefix(r.URL.Path, "/webhook/")
+	parts := strings.Split(rest, "/")
+	if sys.WebhookToken == "" || len(parts) == 0 || !hmac.Equal([]byte(parts[0]), []byte(sys.WebhookToken)) {
+		http.Error(w, "invalid webhook token", http.StatusForbidden)
+		return
+	}
+	var in struct {
+		PipelineID string `json:"pipelineId"`
+		Subpath    string `json:"subpath"`
+	}
+	_ = readJSON(r, &in)
+	if in.PipelineID != "" {
+		rec, err := s.Runner.Run(context.Background(), in.PipelineID, "webhook", in.Subpath, false, false)
+		writeResult(w, rec, err)
+		return
+	}
+	adapter := "generic"
+	if len(parts) > 1 && parts[1] != "" {
+		adapter = parts[1]
+	}
+	_, _ = s.DB.AppendLog("", "", "Webhook", "info", "收到外部回调通知："+adapter)
+	writeJSON(w, 200, map[string]bool{"accepted": true})
+}
+
+func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		list, err := s.DB.ListBackups()
+		writeResult(w, list, err)
+		return
+	}
+	var in struct{ Note string `json:"note"` }
+	_ = readJSON(r, &in)
+	snap, err := engine.CreateBackup(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note)
+	writeResult(w, snap, err)
+}
+
+func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	ok, hash, err := engine.VerifyBackup(s.DB, id)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": ok, "sha256": hash})
+}
+
+func (s *Server) handleMigratePreview(w http.ResponseWriter, r *http.Request) {
+	from := r.URL.Query().Get("from")
+	if from == "" {
+		from = "config"
+	}
+	rep, err := s.DB.MigrateV1Config(from, true)
+	writeResult(w, rep, err)
+}
+
+func (s *Server) handleMigrateApply(w http.ResponseWriter, r *http.Request) {
+	var in struct{ From string `json:"from"` }
+	_ = readJSON(r, &in)
+	if in.From == "" {
+		in.From = "config"
+	}
+	rep, err := s.DB.MigrateV1Config(in.From, false)
+	writeResult(w, rep, err)
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	raw, err := engine.ExportDiagnostics(s.DB, AppVersion, s.DataDir)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="cirro-diagnostics.json"`)
+	_, _ = w.Write(raw)
+}
+
+// unused guard helper
+var _ = strconv.Itoa

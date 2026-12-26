@@ -1,0 +1,144 @@
+package mediawarp
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+func TestGateway302SigningAndSingleflightCache(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var hits atomic.Int32
+	mockOL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 200,
+			"data": map[string]any{"raw_url": "https://cdn.example/video.mkv"},
+		})
+	}))
+	defer mockOL.Close()
+
+	_, _ = db.SaveStorage(store.Storage{
+		ID: "ol1", Name: "OL", DriverType: "openlist", Enabled: true,
+		Config: store.StorageConfig{Host: mockOL.URL, Token: "t", RootPath: "/"},
+	})
+	mw, _ := db.GetMediaWarpSettings()
+	mw.Enabled = true
+	mw.SignEnabled = true
+	mw.LanBypass = false
+	mw.SignSecret = "unit_secret"
+	_ = db.SaveMediaWarpSettings(mw)
+
+	svc := NewService(db)
+
+	// Unsigned request rejected
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/play/path/ol1/movies/a.mkv", nil)
+	req.RemoteAddr = "203.0.113.10:1234"
+	svc.HandlePlay(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unsigned public request, got %d", rec.Code)
+	}
+
+	// Signed concurrent requests coalesce via singleflight
+	route := "/play/path/ol1/movies/a.mkv"
+	exp := time.Now().Add(time.Hour).Unix()
+	sig := SignPlayPath("unit_secret", route, exp)
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest(http.MethodGet, fmt.Sprintf("%s?exp=%d&sig=%s", route, exp, sig), nil)
+			r.RemoteAddr = "203.0.113.10:1234"
+			w := httptest.NewRecorder()
+			svc.HandlePlay(w, r)
+			if w.Code != http.StatusFound || w.Header().Get("Location") != "https://cdn.example/video.mkv" {
+				t.Errorf("unexpected 302 response: %d %s", w.Code, w.Header().Get("Location"))
+			}
+		}()
+	}
+	wg.Wait()
+	if hits.Load() != 1 {
+		t.Fatalf("singleflight should collapse 6 concurrent calls to 1, got %d", hits.Load())
+	}
+}
+
+func TestMediaWarpClientFilterRewriteAndInject(t *testing.T) {
+	if ClientAllowed("Fileball/1.0", "", "blacklist", []string{"Fileball"}) {
+		t.Fatalf("blacklist should block Fileball")
+	}
+	if !ClientAllowed("Infuse/8.0", "", "whitelist", []string{"Infuse"}) {
+		t.Fatalf("whitelist should allow Infuse")
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "PlaybackInfo") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"MediaSources":[{"SupportsTranscoding":true,"Path":"/a.iso"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>Emby</title></head><body>hi</body></html>`))
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(t.TempDir(), "mw2.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.ClientFilterMode = "blacklist"
+	mw.ClientFilterList = []string{"BlockedPlayer"}
+	u, _ := url.Parse(upstream.URL)
+	proxySrv := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxySrv.Close()
+
+	// Blocked client gets 403
+	req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/web/index.html", nil)
+	req.Header.Set("User-Agent", "BlockedPlayer/2.0")
+	resp, _ := http.DefaultClient.Do(req)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for blocked client, got %d", resp.StatusCode)
+	}
+
+	// PlaybackInfo rewritten
+	r2, err := http.Get(proxySrv.URL + "/Items/1/PlaybackInfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Body.Close()
+	var pb map[string]any
+	_ = json.NewDecoder(r2.Body).Decode(&pb)
+	ms := pb["MediaSources"].([]any)[0].(map[string]any)
+	if ms["SupportsTranscoding"] != false || ms["Container"] != "iso" {
+		t.Fatalf("expected transcode disabled & iso fix, got %+v", ms)
+	}
+
+	// HTML enhanced
+	r3, _ := http.Get(proxySrv.URL + "/web/index.html")
+	defer r3.Body.Close()
+	buf := new(strings.Builder)
+	_, _ = buf.Write([]byte{})
+	raw := make([]byte, 2048)
+	n, _ := r3.Body.Read(raw)
+	if !strings.Contains(string(raw[:n]), "__CIRRO_MEDIAWARP__") {
+		t.Fatalf("expected MediaWarp script injection, got %s", string(raw[:n]))
+	}
+}

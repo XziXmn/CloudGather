@@ -15,6 +15,7 @@ import {
 import { toast } from 'sonner'
 import {
   makeDefaultTask,
+  normalizePipeline,
   sortSteps,
   TASK_STEPS,
   useApp,
@@ -22,6 +23,7 @@ import {
   type TaskItem,
   type TaskStep,
 } from '@/data/store'
+import { api } from '@/lib/api'
 import {
   KButton,
   KCheckbox,
@@ -53,26 +55,42 @@ const SECTIONS = [
 const SERVER_OPTIONS = ['飞牛影视', 'Emby', 'Jellyfin', 'Plex']
 
 export function TaskModal() {
-  const { taskModal, closeTaskModal, storages, setTasks, addAudit, setRoute } = useApp()
+  const { taskModal, closeTaskModal, storages, setTasks, addAudit, setRoute, backendOnline } = useApp()
   const [tab, setTab] = useState('basic')
   const [draft, setDraft] = useState<TaskItem>(() => makeDefaultTask())
   const [advCron, setAdvCron] = useState(false)
+  const [cronDay, setCronDay] = useState('每天')
   const [picker, setPicker] = useState<null | { field: 'src' | 'mid' | 'dst'; storageId: string; path: string }>(null)
   const [pickerDirs, setPickerDirs] = useState<Record<string, string[]>>({})
   const [newDirName, setNewDirName] = useState('')
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     if (taskModal.open) {
       setTab('basic')
       setAdvCron(false)
       setPicker(null)
-      setDraft(
-        taskModal.editing
-          ? JSON.parse(JSON.stringify(taskModal.editing))
-          : makeDefaultTask(taskModal.preset),
-      )
+      const defId = storages[0]?.id
+      const next = taskModal.editing
+        ? normalizePipeline(JSON.parse(JSON.stringify(taskModal.editing)))
+        : makeDefaultTask(taskModal.preset, defId)
+      setDraft(next)
+      if (next.scheduleText.startsWith('每周一')) setCronDay('每周一')
+      else if (next.scheduleText.startsWith('每周五')) setCronDay('每周五')
+      else setCronDay('每天')
     }
   }, [taskModal.open, taskModal.editing, taskModal.preset])
+
+  useEffect(() => {
+    if (!picker || !backendOnline) return
+    api
+      .listFiles(picker.storageId, picker.path)
+      .then(items => {
+        const dirs = items.filter(x => x.isDir).map(x => x.name)
+        setPickerDirs(prev => ({ ...prev, [picker.path]: dirs }))
+      })
+      .catch(() => {})
+  }, [picker?.storageId, picker?.path, backendOnline])
 
   const hasBackup = draft.steps.includes('backup')
   const hasStrm = draft.steps.includes('strm')
@@ -105,12 +123,39 @@ export function TaskModal() {
           ? 'https://cdn.123pan.cn/v1/direct/89421740?auth=71c9'
           : `${draft.strm.customBase || 'https://media.yourdomain.com'}/play/Dune.mkv`
 
-  const save = () => {
-    const finalName = draft.name.trim() || '新建任务'
+  const save = async () => {
+    const finalName = draft.name.trim()
+    if (!finalName) {
+      setTab('basic')
+      toast.error('请填写任务名称')
+      return
+    }
+    if (draft.filter.ignoreRegex.trim()) {
+      try { new RegExp(draft.filter.ignoreRegex) } catch {
+        setTab('filter')
+        toast.error('忽略路径规则格式有误，请检查括号或特殊字符')
+        return
+      }
+    }
     const nextTask: TaskItem = {
       ...draft,
       name: finalName,
       mediaServer: hasRefresh ? draft.refresh.servers[0] || '' : '',
+    }
+    if (backendOnline) {
+      setSaving(true)
+      try {
+        const saved = normalizePipeline(await api.savePipeline(nextTask))
+        setTasks(prev => (taskModal.editing ? prev.map(t => (t.id === saved.id ? saved : t)) : [saved, ...prev]))
+        toast.success(`已保存任务「${saved.name}」`)
+        setRoute('tasks')
+        closeTaskModal()
+      } catch (e: any) {
+        toast.error(`保存失败：${e.message}`)
+      } finally {
+        setSaving(false)
+      }
+      return
     }
     if (taskModal.editing) {
       setTasks(prev => prev.map(t => (t.id === nextTask.id ? nextTask : t)))
@@ -142,7 +187,9 @@ export function TaskModal() {
           </div>
           <div className="flex items-center gap-2">
             <KButton variant="outline" onClick={closeTaskModal}>取消</KButton>
-            <KButton variant="primary" onClick={save}>保存任务</KButton>
+            <KButton variant="primary" disabled={saving} onClick={save}>
+              {saving ? '保存中...' : '保存任务'}
+            </KButton>
           </div>
         </>
       }
@@ -229,12 +276,21 @@ export function TaskModal() {
                 />
                 <KButton
                   variant="outline"
-                  onClick={() => {
+                  onClick={async () => {
                     const v = newDirName.trim()
                     if (!v) return
+                    const full = (picker.path === '/' ? '' : picker.path) + '/' + v
+                    if (backendOnline) {
+                      try {
+                        await api.mkdir(picker.storageId, full)
+                      } catch (e: any) {
+                        toast.error(`新建失败：${e.message}`)
+                        return
+                      }
+                    }
                     setPickerDirs(prev => ({
                       ...prev,
-                      [picker.path]: [v, ...(prev[picker.path] || ['电影', '剧集', '番剧', '纪录片', '综艺'])],
+                      [picker.path]: [v, ...(prev[picker.path] || (backendOnline ? [] : ['电影', '剧集', '番剧', '纪录片', '综艺']))],
                     }))
                     setNewDirName('')
                     toast.success(`已新建文件夹「${v}」`)
@@ -329,7 +385,7 @@ export function TaskModal() {
               <div className="space-y-2">
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">来源目录</label>
-                  <div className="grid grid-cols-[126px_minmax(0,1fr)_auto] gap-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-[126px_minmax(0,1fr)_auto]">
                     <KSelect value={draft.srcStorage} onValueChange={v => setDraft(d => ({ ...d, srcStorage: v }))} options={storageOpts} />
                     <KInput className="font-mono text-[12px]" value={draft.srcPath} onChange={e => setDraft(d => ({ ...d, srcPath: e.target.value }))} />
                     <KButton variant="outline" onClick={() => setPicker({ field: 'src', storageId: draft.srcStorage, path: draft.srcPath || '/' })}>浏览</KButton>
@@ -338,7 +394,7 @@ export function TaskModal() {
                 {hasBackup && hasStrm && (
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">备份云盘目录</label>
-                    <div className="grid grid-cols-[126px_minmax(0,1fr)_auto] gap-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[126px_minmax(0,1fr)_auto]">
                       <KSelect value={draft.midStorage} onValueChange={v => setDraft(d => ({ ...d, midStorage: v }))} options={storageOpts} />
                       <KInput className="font-mono text-[12px]" value={draft.midPath} onChange={e => setDraft(d => ({ ...d, midPath: e.target.value }))} />
                       <KButton variant="outline" onClick={() => setPicker({ field: 'mid', storageId: draft.midStorage, path: draft.midPath || '/' })}>浏览</KButton>
@@ -349,7 +405,7 @@ export function TaskModal() {
                   <label className="text-[12.5px] font-medium text-muted-foreground">
                     {hasStrm ? 'STRM 输出目录' : '目标备份目录'}
                   </label>
-                  <div className="grid grid-cols-[126px_minmax(0,1fr)_auto] gap-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-[126px_minmax(0,1fr)_auto]">
                     <KSelect value={draft.dstStorage} onValueChange={v => setDraft(d => ({ ...d, dstStorage: v }))} options={storageOpts} />
                     <KInput className="font-mono text-[12px]" value={draft.dstPath} onChange={e => setDraft(d => ({ ...d, dstPath: e.target.value }))} />
                     <KButton variant="outline" onClick={() => setPicker({ field: 'dst', storageId: draft.dstStorage, path: draft.dstPath || '/' })}>浏览</KButton>
@@ -397,8 +453,18 @@ export function TaskModal() {
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="w-32">
                       <KSelect
-                        value="每天"
-                        onValueChange={() => {}}
+                        value={cronDay}
+                        onValueChange={day => {
+                          setCronDay(day)
+                          const timePart = (draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]
+                          const [hh, mm] = timePart.split(':').map(Number)
+                          const dow = day === '每周一' ? '1' : day === '每周五' ? '5' : '*'
+                          setDraft(d => ({
+                            ...d,
+                            scheduleText: `${day} ${timePart}`,
+                            cronExpr: `${mm || 0} ${hh || 3} * * ${dow}`,
+                          }))
+                        }}
                         options={[
                           { value: '每天', label: '每天执行' },
                           { value: '每周一', label: '每周一' },
@@ -409,7 +475,7 @@ export function TaskModal() {
                     <KInput
                       className="w-24 num"
                       value={(draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]}
-                      onChange={e => setDraft(d => ({ ...d, scheduleText: `每天 ${e.target.value}` }))}
+                      onChange={e => setDraft(d => ({ ...d, scheduleText: `${cronDay} ${e.target.value}` }))}
                     />
                     <KButton
                       variant="outline"
@@ -452,7 +518,7 @@ export function TaskModal() {
             </div>
           ) : tab === 'backup' ? (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">写入方式</label>
                   <KSelect
@@ -513,7 +579,7 @@ export function TaskModal() {
               />
               {draft.backup.cleanEnabled && (
                 <div className="space-y-3 rounded-xl border border-border bg-subtle p-3.5">
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
                       <label className="text-[12px] font-medium text-muted-foreground">延迟天数（0 为立即）</label>
                       <KInput
@@ -553,7 +619,7 @@ export function TaskModal() {
             </div>
           ) : tab === 'strm' ? (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">覆盖默认服务（留空继承）</label>
                   <KInput
@@ -588,7 +654,7 @@ export function TaskModal() {
               <div className="truncate rounded-lg border border-border bg-subtle px-3 py-2 font-mono text-[12px] text-muted-foreground">
                 {strmPreview}
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">输出目录结构</label>
                   <KTabs
@@ -650,7 +716,7 @@ export function TaskModal() {
               {hasMeta && (
                 <div className="space-y-3 rounded-xl border border-border bg-subtle p-4">
                   <div className="text-[13.5px] font-semibold text-foreground">元数据更新</div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
                       <label className="text-[12px] font-medium text-muted-foreground">刮削来源</label>
                       <KSelect
@@ -724,7 +790,7 @@ export function TaskModal() {
             </div>
           ) : tab === 'filter' ? (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">最小文件大小</label>
                   <div className="grid grid-cols-[1fr_76px] gap-1.5">
@@ -787,7 +853,7 @@ export function TaskModal() {
                   />
                 )}
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">忽略路径规则</label>
                   <KInput
@@ -806,7 +872,7 @@ export function TaskModal() {
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-2.5 pt-1">
+              <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
                 <div className="space-y-1">
                   <label className="text-[12px] font-medium text-muted-foreground">扫描并发</label>
                   <KInput type="number" className="num" value={draft.filter.scanConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: Number(e.target.value) } }))} />
@@ -856,7 +922,7 @@ export function TaskModal() {
                 checked={draft.safety.blockFlatConflict}
                 onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockFlatConflict: v } }))}
               />
-              <div className="grid grid-cols-3 gap-2.5 pt-1">
+              <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
                 <div className="space-y-1">
                   <label className="text-[12px] font-medium text-muted-foreground">删比例上限 (%)</label>
                   <KInput type="number" className="num" value={draft.safety.maxDeletePct} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Number(e.target.value) } }))} />

@@ -17,8 +17,8 @@ const buttonVariants = cva(
         primary: 'bg-primary text-primary-foreground hover:bg-[hsl(var(--primary-hover))] shadow-[0_1px_2px_rgba(15,23,42,0.06)]',
         outline: 'border border-border bg-card text-foreground hover:bg-muted/70 hover:border-foreground/15',
         ghost: 'text-muted-foreground hover:bg-muted hover:text-foreground',
-        danger: 'bg-destructive text-destructive-foreground hover:opacity-92',
-        dangerSoft: 'bg-[var(--destructive-soft)] text-[var(--destructive-text)] border border-[hsl(var(--destructive)/0.22)] hover:opacity-90',
+        danger: 'bg-destructive text-destructive-foreground hover:opacity-90',
+        dangerSoft: 'bg-[hsl(var(--destructive-soft))] text-[var(--destructive-text)] border border-[hsl(var(--destructive)/0.25)] hover:opacity-90',
       },
       size: {
         default: 'h-9 px-3.5',
@@ -47,7 +47,7 @@ export const ShInput = React.forwardRef<HTMLInputElement, React.InputHTMLAttribu
     <input
       ref={ref}
       className={cn(
-        'flex h-9 w-full rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground placeholder:text-muted-foreground/65 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
+        'flex h-9 w-full rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground placeholder:text-muted-foreground/80 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
         className,
       )}
       {...props}
@@ -94,16 +94,19 @@ export function ShCheckbox({
   checked,
   onCheckedChange,
   disabled,
+  'aria-label': ariaLabel,
 }: {
   checked: boolean
   onCheckedChange: (v: boolean) => void
   disabled?: boolean
+  'aria-label'?: string
 }) {
   return (
     <CheckboxPrimitive.Root
       checked={checked}
       onCheckedChange={v => onCheckedChange(Boolean(v))}
       disabled={disabled}
+      aria-label={ariaLabel}
       className={cn(
         'pressable grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border border-input bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:opacity-45',
         checked && 'border-primary bg-primary text-primary-foreground',

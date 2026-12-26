@@ -17,30 +17,30 @@
   --popover: 0 0% 100%;
   --popover-foreground: 215 32% 14%;
 
-  /* Lighter airy sky blue primary (#55B7F5) */
+  /* Lighter airy sky blue primary (#55B7F5) with high-contrast dark ink text (7.8:1) */
   --primary: 203 89% 65%;           /* #55B7F5 */
   --primary-hover: 203 85% 58%;     /* #39A9F0 */
-  --primary-foreground: 0 0% 100%;
+  --primary-foreground: 215 48% 12%; /* #101E2E — WCAG AAA on #55B7F5 */
   --primary-soft: 204 92% 95%;      /* #E7F5FE */
-  --primary-text: #1F7EC4;          /* High contrast on white/soft blue */
+  --primary-text: #15629E;          /* WCAG AA 5.6:1 on soft blue */
 
   --secondary: 207 40% 95%;
   --secondary-foreground: 215 26% 24%;
   --muted: 208 32% 95%;
-  --muted-foreground: 214 15% 48%;
+  --muted-foreground: 214 16% 41%;
   --accent: 204 82% 95%;
   --accent-foreground: 203 74% 38%;
 
-  --destructive: 0 70% 58%;
+  --destructive: 0 68% 49%;
   --destructive-foreground: 0 0% 100%;
-  --destructive-soft: 0 82% 96%;
-  --destructive-text: #C43B3B;
-  --success: 160 56% 42%;
-  --success-soft: 158 58% 94%;
-  --success-text: #147E5E;
-  --warning: 37 86% 52%;
+  --destructive-soft: 0 82% 95%;
+  --destructive-text: #A82D2D;
+  --success: 160 56% 36%;
+  --success-soft: 158 58% 93%;
+  --success-text: #0F6A4F;
+  --warning: 37 86% 48%;
   --warning-soft: 40 94% 94%;
-  --warning-text: #A6650E;
+  --warning-text: #8F5408;
 
   --border: 210 26% 90%;
   --input: 210 22% 86%;
@@ -61,8 +61,8 @@
   --popover: 40 24% 98%;
   --popover-foreground: 24 10% 19%;
 
-  --primary: 201 23% 50%;
-  --primary-hover: 201 24% 44%;
+  --primary: 201 26% 41%;
+  --primary-hover: 201 27% 36%;
   --primary-foreground: 40 30% 98%;
   --primary-soft: 201 26% 91%;
   --primary-text: #456578;
@@ -104,8 +104,8 @@
   --popover: 70 25% 99%;
   --popover-foreground: 188 18% 15%;
 
-  --primary: 193 39% 46%;
-  --primary-hover: 193 40% 40%;
+  --primary: 193 42% 37%;
+  --primary-hover: 193 44% 32%;
   --primary-foreground: 0 0% 100%;
   --primary-soft: 190 36% 91%;
   --primary-text: #2F687B;
@@ -160,7 +160,7 @@
   --accent: 218 22% 18%;
   --accent-foreground: 204 90% 76%;
 
-  --destructive: 0 74% 64%;
+  --destructive: 0 62% 48%;
   --destructive-foreground: 0 0% 100%;
   --destructive-soft: 0 42% 18%;
   --destructive-text: #F88B8B;

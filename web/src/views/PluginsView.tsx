@@ -2,6 +2,8 @@ import React, { useState } from 'react'
 import { CaretDown, CaretRight, Copy, DownloadSimple, PlugsConnected } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useApp } from '@/data/store'
+import { api } from '@/lib/api'
+import { copyText, cn } from '@/lib/utils'
 import {
   ConfirmModal,
   KButton,
@@ -12,22 +14,26 @@ import {
   StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
-import { cn } from '@/lib/utils'
+
 
 export function PluginsView() {
-  const { extensions, setExtensions, webhookToken, setWebhookToken, playback, addAudit } = useApp()
+  const { extensions, setExtensions, webhookToken, setWebhookToken, mediaWarp, addAudit, backendOnline } = useApp()
   const [tab, setTab] = useState('ext')
   const [activeExtId, setActiveExtId] = useState<string | null>(null)
   const [openAcc, setOpenAcc] = useState<Record<string, boolean>>({ cd2: true })
   const [cd2On, setCd2On] = useState(true)
+  const [cd2Local, setCd2Local] = useState('/CloudNAS/123pan')
+  const [cd2Remote, setCd2Remote] = useState('/影视库')
   const [mpOn, setMpOn] = useState(true)
+  const [mpLocal, setMpLocal] = useState('/media/link')
+  const [mpRemote, setMpRemote] = useState('/影视库/4K电影')
   const [embyDelOn, setEmbyDelOn] = useState(false)
   const [embyPrefix, setEmbyPrefix] = useState('/影院链接/')
   const [resetConfirm, setResetConfirm] = useState(false)
   const [codeModal, setCodeModal] = useState<string | null>(null)
 
   const activeExt = extensions.find(e => e.id === activeExtId) || null
-  const webhookUrl = `${playback.baseUrl}/webhook/${webhookToken}`
+  const webhookUrl = `${mediaWarp.baseUrl.replace(/\/$/, '')}/webhook/${webhookToken}`
 
   return (
     <div className="space-y-5">
@@ -35,7 +41,7 @@ export function PluginsView() {
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">插件</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground">
-            {tab === 'ext' ? '可插拔处理扩展，支持按描述动态渲染配置表单' : '外部工具事件回调与目录映射'}
+            {tab === 'ext' ? '按需启用的小工具，扩展同步与播放体验（可被单任务覆盖）' : '外部工具事件回调与目录映射'}
           </p>
         </div>
         <KTabs
@@ -68,7 +74,11 @@ export function PluginsView() {
               <div className="flex shrink-0 items-center gap-3" onClick={e => e.stopPropagation()}>
                 <KSwitch
                   checked={ext.enabled}
-                  onCheckedChange={v => {
+                  onCheckedChange={async v => {
+                    const cfg = Object.fromEntries(ext.fields.map(f => [f.k, f.val]))
+                    if (backendOnline) {
+                      try { await api.savePlugin(ext.id, v, cfg) } catch (e: any) { toast.error(e.message); return }
+                    }
                     setExtensions(prev => prev.map(x => (x.id === ext.id ? { ...x, enabled: v } : x)))
                     toast.success(`${v ? '已启用' : '已停用'}「${ext.name}」`)
                   }}
@@ -102,10 +112,7 @@ export function PluginsView() {
               <KButton
                 variant="outline"
                 size="sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(webhookUrl).catch(() => {})
-                  toast.success('已复制回调地址')
-                }}
+                onClick={() => void copyText(webhookUrl, '已复制回调地址')}
               >
                 <Copy className="h-3.5 w-3.5" /> 复制
               </KButton>
@@ -140,8 +147,8 @@ export function PluginsView() {
                       </KButton>
                     </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <KInput className="font-mono text-[12px]" defaultValue="/CloudNAS/123pan" />
-                      <KInput className="font-mono text-[12px]" defaultValue="/影视库" />
+                      <KInput className="font-mono text-[12px]" value={cd2Local} onChange={e => setCd2Local(e.target.value)} />
+                      <KInput className="font-mono text-[12px]" value={cd2Remote} onChange={e => setCd2Remote(e.target.value)} />
                     </div>
                   </div>
                 ),
@@ -154,8 +161,8 @@ export function PluginsView() {
                   <div className="space-y-3">
                     <SwitchRow title="接收整理完成回调" checked={mpOn} onCheckedChange={setMpOn} />
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <KInput className="font-mono text-[12px]" defaultValue="/media/link" />
-                      <KInput className="font-mono text-[12px]" defaultValue="/影视库/4K电影" />
+                      <KInput className="font-mono text-[12px]" value={mpLocal} onChange={e => setMpLocal(e.target.value)} />
+                      <KInput className="font-mono text-[12px]" value={mpRemote} onChange={e => setMpRemote(e.target.value)} />
                     </div>
                   </div>
                 ),
@@ -166,22 +173,10 @@ export function PluginsView() {
                 status: <span className="text-[12px] text-muted-foreground">Quark-Auto-Save / CloudSaver</span>,
                 body: (
                   <div className="space-y-3">
-                    <p className="text-[12.5px] text-muted-foreground">安装浏览器脚本后，网盘转存完成即可自动触发增量入库。</p>
-                    <div className="flex flex-wrap gap-2">
-                      <KButton variant="primary" size="sm" onClick={() => toast.success('已准备油猴脚本下载')}>
-                        <DownloadSimple className="h-3.5 w-3.5" /> 下载油猴脚本
-                      </KButton>
-                      <KButton
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(webhookUrl).catch(() => {})
-                          toast.success('已复制回调地址')
-                        }}
-                      >
-                        复制回调地址
-                      </KButton>
-                    </div>
+                    <p className="text-[12.5px] text-muted-foreground">安装浏览器脚本后，网盘转存完成即可自动触发增量入库（回调地址请复制上方统一入口）。</p>
+                    <KButton variant="primary" size="sm" onClick={() => toast.success('已准备油猴脚本下载')}>
+                      <DownloadSimple className="h-3.5 w-3.5" /> 下载油猴脚本
+                    </KButton>
                   </div>
                 ),
               },
@@ -239,15 +234,19 @@ export function PluginsView() {
                 />
                 <span>{activeExt.enabled ? '已启用' : '已停用'}</span>
               </div>
-              <div className="flex gap-2">
-                <KButton variant="outline" onClick={() => setActiveExtId(null)}>关闭</KButton>
-                <KButton
-                  variant="primary"
-                  onClick={() => { setActiveExtId(null); toast.success('扩展配置已保存') }}
-                >
-                  保存配置
-                </KButton>
-              </div>
+              <KButton
+                variant="primary"
+                onClick={async () => {
+                  const cfg = Object.fromEntries(activeExt.fields.map(f => [f.k, f.val]))
+                  if (backendOnline) {
+                    try { await api.savePlugin(activeExt.id, activeExt.enabled, cfg) } catch (e: any) { toast.error(e.message); return }
+                  }
+                  setActiveExtId(null)
+                  toast.success('扩展配置已保存')
+                }}
+              >
+                保存配置
+              </KButton>
             </>
           ) : undefined
         }
@@ -302,9 +301,16 @@ export function PluginsView() {
         confirmText="确认重置"
         danger
         onCancel={() => setResetConfirm(false)}
-        onConfirm={() => {
-          setWebhookToken('wh_' + Math.random().toString(16).slice(2, 18))
-          addAudit('重置了回调安全密钥', '外部回调')
+        onConfirm={async () => {
+          if (backendOnline) {
+            try {
+              const res = await api.resetWebhook()
+              setWebhookToken(res.webhookToken)
+            } catch (e: any) { toast.error(e.message); return }
+          } else {
+            setWebhookToken('wh_' + Math.random().toString(16).slice(2, 18))
+            addAudit('重置了回调安全密钥', '外部回调')
+          }
           setResetConfirm(false)
           toast.success('已生成新的回调安全密钥')
         }}
@@ -318,18 +324,12 @@ export function PluginsView() {
         footer={
           <>
             <span />
-            <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => setCodeModal(null)}>关闭</KButton>
-              <KButton
-                variant="primary"
-                onClick={() => {
-                  navigator.clipboard?.writeText(codeModal || '').catch(() => {})
-                  toast.success('已复制配置代码')
-                }}
-              >
-                <Copy className="h-3.5 w-3.5" /> 复制代码
-              </KButton>
-            </div>
+            <KButton
+              variant="primary"
+              onClick={() => void copyText(codeModal || '', '已复制配置代码')}
+            >
+              <Copy className="h-3.5 w-3.5" /> 复制代码
+            </KButton>
           </>
         }
       >
