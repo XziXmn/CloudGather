@@ -174,18 +174,15 @@ const iconNames = ['film', 'tv', 'layers', 'music', 'archive', 'cloud'];
 const types = ['网盘备份', 'STRM'];
 const pages = ['概览', 'OpenList', '工具箱', '日志', '设置'];
 
-// ==================== 本地偏好（schema v2：仅雾蓝/黑白） ====================
-let pref = { schema: 2, skin: 0, view: 1, compact: false, icons: {} };
+// ==================== 本地偏好（schema v3：默认雾蓝山川，可选黑白留白） ====================
+let pref = { schema: 3, skin: 0, view: 1, compact: false, icons: {} };
 try {
     const rawPref = JSON.parse(localStorage.cg_ui || 'null');
     if (rawPref && typeof rawPref === 'object') {
-        let skin = rawPref.skin;
-        if (rawPref.schema !== 2) {
-            skin = skin === 2 ? 1 : 0;
-        }
+        const skin = rawPref.schema === 3 && rawPref.skin === 1 ? 1 : 0;
         pref = {
-            schema: 2,
-            skin: skin === 1 ? 1 : 0,
+            schema: 3,
+            skin,
             view: [0, 1, 2].includes(rawPref.view) ? rawPref.view : 1,
             compact: Boolean(rawPref.compact),
             icons: rawPref.icons && typeof rawPref.icons === 'object' && !Array.isArray(rawPref.icons) ? rawPref.icons : {},
@@ -193,7 +190,7 @@ try {
         try { localStorage.cg_ui = JSON.stringify(pref); } catch (_e) {}
     }
 } catch (_err) {
-    pref = { schema: 2, skin: 0, view: 1, compact: false, icons: {} };
+    pref = { schema: 3, skin: 0, view: 1, compact: false, icons: {} };
 }
 const savePref = () => {
     try { localStorage.cg_ui = JSON.stringify(pref); } catch (_err) {}
