@@ -664,6 +664,7 @@ class FileSyncer:
             "retry_count": retry_count,
             "copy_mode": copy_mode,
         }
+        started_mono = time.monotonic()
         stats = {
             "success": 0,
             "skipped_ignored": 0,
@@ -679,6 +680,10 @@ class FileSyncer:
             "db_write_failed": False,
             "uncertain": 0,
             "needs_reconcile": False,
+            "current_file": "",
+            "current_size": 0,
+            "bytes_done": 0,
+            "elapsed_sec": 0.0,
         }
         scan_state = {"scan_incomplete": False, "errors": [], "discovered": 0}
         writer = None
@@ -691,9 +696,11 @@ class FileSyncer:
                 log_callback(f"多线程模式: {options['thread_count']} 个线程")
 
         def emit_progress():
+            stats["elapsed_sec"] = round(max(0.0, time.monotonic() - started_mono), 1)
             if progress_callback:
                 progress_callback(stats)
 
+        stats["_started_mono"] = started_mono
         batch = []
         try:
             emit_progress()
@@ -718,6 +725,10 @@ class FileSyncer:
                 batch = []
         finally:
             stats["scanning"] = False
+            stats["current_file"] = ""
+            stats["current_size"] = 0
+            stats["elapsed_sec"] = round(max(0.0, time.monotonic() - started_mono), 1)
+            stats.pop("_started_mono", None)
             stats["scan_incomplete"] = bool(scan_state.get("scan_incomplete"))
             stats["discovered"] = int(scan_state.get("discovered", stats["total"]))
             stats["scanned"] = stats["discovered"]
@@ -801,6 +812,16 @@ class FileSyncer:
 
         if options["thread_count"] <= 1:
             for source_file, target_file in stable:
+                try:
+                    fsize = int(source_file.stat().st_size)
+                except OSError:
+                    fsize = 0
+                stats["current_file"] = source_file.name
+                stats["current_size"] = fsize
+                if "_started_mono" in stats:
+                    stats["elapsed_sec"] = round(max(0.0, time.monotonic() - stats["_started_mono"]), 1)
+                if progress_callback:
+                    progress_callback(stats)
                 result = self.sync_file(
                     source_file, target_file,
                     options["overwrite_existing"],
@@ -817,10 +838,14 @@ class FileSyncer:
                     skip_stability_check=True,
                     db_writer=writer,
                 )
+                if result == "Success":
+                    stats["bytes_done"] = int(stats.get("bytes_done", 0) or 0) + fsize
                 self._finish_file(
                     source_file, target_file, result, stats,
                     file_result_callback, writer, log_callback,
                 )
+                if "_started_mono" in stats:
+                    stats["elapsed_sec"] = round(max(0.0, time.monotonic() - stats["_started_mono"]), 1)
                 if progress_callback:
                     progress_callback(stats)
             return
@@ -857,6 +882,14 @@ class FileSyncer:
                     if log_callback:
                         log_callback(f"线程处理失败: {source_file.name} - {exc}")
                     result = "Failed"
+                if result == "Success":
+                    try:
+                        stats["bytes_done"] = int(stats.get("bytes_done", 0) or 0) + int(source_file.stat().st_size)
+                    except OSError:
+                        pass
+                stats["current_file"] = source_file.name
+                if "_started_mono" in stats:
+                    stats["elapsed_sec"] = round(max(0.0, time.monotonic() - stats["_started_mono"]), 1)
                 self._finish_file(
                     source_file, target_file, result, stats,
                     file_result_callback, writer, log_callback,
@@ -1177,6 +1210,7 @@ class WebDavSyncer:
             "suffix_list": suffix_list,
             "retry_count": retry_count,
         }
+        started_mono = time.monotonic()
         stats = {
             "success": 0,
             "skipped_ignored": 0,
@@ -1192,6 +1226,10 @@ class WebDavSyncer:
             "db_write_failed": False,
             "uncertain": 0,
             "needs_reconcile": False,
+            "current_file": "",
+            "current_size": 0,
+            "bytes_done": 0,
+            "elapsed_sec": 0.0,
         }
         scan_state = {"scan_incomplete": False, "errors": [], "discovered": 0}
         writer = None
@@ -1201,8 +1239,11 @@ class WebDavSyncer:
         remote_cache = {}
 
         def emit_progress():
+            stats["elapsed_sec"] = round(max(0.0, time.monotonic() - started_mono), 1)
             if progress_callback:
                 progress_callback(stats)
+
+        stats["_started_mono"] = started_mono
 
         if log_callback:
             log_callback(f"开始 {self.PROTOCOL_NAME} 同步: {self.source_dir} -> {self.target_dir}")
@@ -1233,6 +1274,10 @@ class WebDavSyncer:
                 batch = []
         finally:
             stats["scanning"] = False
+            stats["current_file"] = ""
+            stats["current_size"] = 0
+            stats["elapsed_sec"] = round(max(0.0, time.monotonic() - started_mono), 1)
+            stats.pop("_started_mono", None)
             stats["scan_incomplete"] = bool(scan_state.get("scan_incomplete"))
             stats["discovered"] = int(scan_state.get("discovered", stats["total"]))
             stats["scanned"] = stats["discovered"]
@@ -1398,6 +1443,16 @@ class WebDavSyncer:
                     progress_callback(stats)
 
         for source_file, remote_path, target_exists in stable:
+            try:
+                fsize = int(source_file.stat().st_size)
+            except OSError:
+                fsize = 0
+            stats["current_file"] = source_file.name
+            stats["current_size"] = fsize
+            if "_started_mono" in stats:
+                stats["elapsed_sec"] = round(max(0.0, time.monotonic() - stats["_started_mono"]), 1)
+            if progress_callback:
+                progress_callback(stats)
             result = self.sync_file(
                 source_file=source_file,
                 remote_path=remote_path,
@@ -1415,10 +1470,14 @@ class WebDavSyncer:
                 skip_remote_check=True,
                 allow_overwrite=target_exists,
             )
+            if result == "Success":
+                stats["bytes_done"] = int(stats.get("bytes_done", 0) or 0) + fsize
             self._finish_file(
                 source_file, remote_path, result, stats,
                 file_result_callback, writer, log_callback,
             )
+            if "_started_mono" in stats:
+                stats["elapsed_sec"] = round(max(0.0, time.monotonic() - stats["_started_mono"]), 1)
             if progress_callback:
                 progress_callback(stats)
 
@@ -1429,7 +1488,7 @@ class WebDavSyncer:
         record_file_result(self.db, self.task_id, source_file, result, writer=writer)
         if file_result_callback:
             try:
-                file_result_callback(source_file, Path(remote_path), result)
+                file_result_callback(source_file, remote_path, result)
             except Exception as exc:
                 if log_callback:
                     log_callback(f"⚠ 文件结果回调失败: {source_file.name} - {exc}")

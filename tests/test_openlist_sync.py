@@ -370,6 +370,123 @@ class OpenListDirectUploadTests(unittest.TestCase):
         finally:
             app.extensions["cloudgather"]["cleanup"]()
 
+    def test_large_file_timeout_and_retry_when_not_landed(self):
+        local = self.src_dir / "retry.bin"
+        local.write_bytes(b"retry-me-content")
+
+        # 1) 模拟 20GB 文件应给出 > 3000s 动态读超时
+        captured = {}
+
+        def fake_put(url, headers, data, timeout, allow_redirects=False):
+            captured["timeout"] = timeout
+            resp = mock.MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"code": 200, "data": {}}
+            return resp
+
+        import stat as _stat
+        fake_stat = mock.MagicMock()
+        fake_stat.st_mode = _stat.S_IFREG | 0o644
+        fake_stat.st_size = 20 * 1024 * 1024 * 1024
+        with mock.patch.object(Path, "stat", return_value=fake_stat), \
+             mock.patch.object(self.client, "ensure_dir"), \
+             mock.patch.object(self.client, "info", side_effect=[None, {"is_dir": False, "size": fake_stat.st_size}]), \
+             mock.patch.object(self.client._session, "put", side_effect=fake_put):
+            self.client.upload_file(local, "/123网盘/big20g.mkv", overwrite=False)
+        self.assertGreater(captured["timeout"][1], 3000)
+
+        # 2) 新增文件网络断连且远端确证未落地 -> 抛普通异常并被 OpenListSyncer 自动重试成功
+        import requests as _req
+        calls = {"n": 0}
+        real_put = self.client._session.put
+
+        def flaky_put(url, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise _req.ConnectionError("transient drop")
+            return real_put(url, *args, **kwargs)
+
+        syncer = OpenListSyncer(str(self.src_dir), "/123网盘/retry_dir", self.client)
+        with mock.patch.object(self.client._session, "put", side_effect=flaky_put), \
+             mock.patch.object(OpenListSyncer, "STABILITY_CHECK_DELAY", 0.01):
+            result = syncer.sync_file(local, "/123网盘/retry_dir/retry.bin", rule_not_exists=True, retry_count=1)
+        self.assertEqual(result, "Success")
+        self.assertEqual(calls["n"], 2)
+
+    def test_openlist_mkdir_and_remote_verified_delete_lifecycle(self):
+        from core.delete_verifier import execute_verified_deletions, preview_deletions
+        from datetime import datetime, timedelta
+
+        app = create_app(
+            config_dir=str(self.temp_dir / "config2"),
+            log_dir=str(self.temp_dir / "logs2"),
+            start_scheduler=True,
+            enable_scheduler_lock=False,
+        )
+        client = app.test_client()
+        try:
+            # Bot Token 禁止调用 mkdir
+            self.assertEqual(
+                client.post("/api/openlist/mkdir", json={"path": "/123网盘/a"}, headers={"Authorization": "Bearer cgbot_x"}).status_code,
+                403,
+            )
+            client.post("/api/settings/openlist", json={"url": self.ol_url, "token": "raw-ol-token"})
+            bad = client.post("/api/openlist/mkdir", json={"path": "/123网盘/../bad"})
+            self.assertEqual(bad.status_code, 400)
+            ok = client.post("/api/openlist/mkdir", json={"path": "/123网盘/新建测试目录"})
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue((self.ol_root / "123网盘" / "新建测试目录").is_dir())
+
+            # 远端目标延迟清源闭环
+            f_keep = self.src_dir / "keep_if_missing.mkv"
+            f_del = self.src_dir / "del_when_verified.mkv"
+            f_keep.write_bytes(b"remote-keep-bytes-111")
+            f_del.write_bytes(b"remote-del-bytes-222")
+
+            cr = client.post("/api/tasks", json={
+                "name": "OpenList清源闭环",
+                "source_path": str(self.src_dir),
+                "target_path": "/123网盘/cleanup_test",
+                "target_type": "OPENLIST",
+                "copy_mode": "COPY",
+                "schedule_type": "INTERVAL",
+                "interval": 3600,
+                "rule_not_exists": True,
+                "delete_source": True,
+                "delete_delay_days": 0,
+            })
+            self.assertEqual(cr.status_code, 200)
+            tid = cr.get_json()["task"]["id"]
+
+            with mock.patch.object(OpenListSyncer, "STABILITY_CHECK_DELAY", 0.01):
+                trig = client.post(f"/api/tasks/{tid}/trigger")
+                run = self._wait_run(client, trig.get_json()["run_id"])
+                self.assertEqual(run["state"], "SUCCEEDED")
+                self.assertEqual(run["stats"]["success"], 2)
+
+            sched = app.extensions["cloudgather"]["scheduler"]
+            recs = sched.db.list_delete_records_v2(task_id=tid, states=["PENDING_VERIFIED"])
+            self.assertEqual(len(recs), 2)
+            self.assertTrue(all(str(r["target_hash"]).startswith("remote_size:") for r in recs))
+
+            # 人为删掉远端其中一个文件 -> 必须保留本地源文件
+            (self.ol_root / "123网盘" / "cleanup_test" / "keep_if_missing.mkv").unlink()
+            task = sched.get_task(tid)
+            future_now = datetime.now() + timedelta(seconds=5)
+            prev = preview_deletions(sched.db, sched.tasks, task_id=tid, now=future_now)
+            by_name = {Path(it["source_path"]).name: it for it in prev["items"]}
+            self.assertEqual(by_name["keep_if_missing.mkv"]["decision"], "KEEP")
+            self.assertEqual(by_name["keep_if_missing.mkv"]["code"], "TARGET_VERIFY_FAILED")
+            self.assertEqual(by_name["del_when_verified.mkv"]["decision"], "ALLOW")
+
+            stats = execute_verified_deletions(sched.db, task, sched.tasks, now=future_now)
+            self.assertEqual(stats["deleted"], 1)
+            self.assertEqual(stats["kept"], 1)
+            self.assertTrue(f_keep.exists())
+            self.assertFalse(f_del.exists())
+        finally:
+            app.extensions["cloudgather"]["cleanup"]()
+
     @staticmethod
     def _wait_run(client, run_id: str, timeout: float = 15.0) -> dict:
         deadline = time.monotonic() + timeout

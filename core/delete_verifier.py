@@ -11,6 +11,7 @@
 
 import hashlib
 import os
+import posixpath
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -80,6 +81,49 @@ def compute_target_identity(target_root: Path, task=None) -> str:
     return "|".join(parts)
 
 
+def is_posix_within_root(root_path: str, candidate_path: str) -> bool:
+    """candidate_path 是否严格位于 POSIX root_path 子树内（不含 root 自身）。"""
+    if not root_path or not candidate_path:
+        return False
+    raw_root = str(root_path).replace('\\', '/')
+    raw_cand = str(candidate_path).replace('\\', '/')
+    if '..' in raw_root.split('/') or '..' in raw_cand.split('/'):
+        return False
+    norm_root = posixpath.normpath('/' + raw_root.strip('/'))
+    norm_cand = posixpath.normpath('/' + raw_cand.strip('/'))
+    if norm_root == norm_cand:
+        return False
+    if norm_root == '/':
+        return norm_cand.startswith('/')
+    return norm_cand.startswith(norm_root + '/')
+
+
+def compute_remote_target_identity(
+    task,
+    openlist_config: Optional[dict] = None,
+    webdav_config: Optional[dict] = None,
+) -> str:
+    """远端目标存储身份：协议 + 服务器 URL + 根目录，防配置更换后误删本地源。"""
+    target_type = str(getattr(task, 'target_type', 'LOCAL') or 'LOCAL').upper()
+    norm_target = posixpath.normpath('/' + str(getattr(task, 'target_path', '') or '/').replace('\\', '/').strip('/'))
+    if norm_target == '/.':
+        norm_target = '/'
+    if target_type == 'OPENLIST':
+        if openlist_config is None:
+            from api.settings import load_openlist_config
+            openlist_config = load_openlist_config()
+        url = (openlist_config.get('url') or '').strip().rstrip('/')
+        return f"openlist:{url}|{norm_target}"
+    if target_type == 'WEBDAV':
+        if webdav_config is None:
+            from api.settings import load_webdav_config
+            webdav_config = load_webdav_config()
+        url = (webdav_config.get('url') or '').strip().rstrip('/')
+        root_path = (webdav_config.get('root_path') or '/').strip() or '/'
+        return f"webdav:{url}|{root_path}|{norm_target}"
+    return compute_target_identity(Path(getattr(task, 'target_path', '') or ''), task)
+
+
 def check_cross_task_conflict(source_path: Path, current_task_id: str,
                               all_tasks: Dict[str, Any]) -> Optional[str]:
     """同一文件若仍属于其他已启用任务的源目录，则视为跨任务共享源。"""
@@ -87,8 +131,6 @@ def check_cross_task_conflict(source_path: Path, current_task_id: str,
         if task_id == current_task_id or task is None:
             continue
         if not getattr(task, 'enabled', True):
-            continue
-        if getattr(task, 'target_type', 'LOCAL') != 'LOCAL':
             continue
         other_source = getattr(task, 'source_path', '') or ''
         if not other_source:
@@ -129,27 +171,35 @@ def verify_record(record: Dict[str, Any], task, all_tasks: Dict[str, Any],
     if state == 'INVALIDATED':
         return _result(record, KEEP, 'ALREADY_INVALIDATED', '记录已失效')
 
-    source_hash = record.get('source_hash')
-    target_hash = record.get('target_hash')
-    if not source_hash or not target_hash or source_hash != target_hash:
-        return _result(record, KEEP, 'MISSING_EVIDENCE', '缺少可比的源/目标 SHA-256')
-
     if task is None:
         return _result(record, KEEP, 'POLICY_DISALLOWED', '任务不存在')
     if not getattr(task, 'delete_source', False):
         return _result(record, KEEP, 'POLICY_DISALLOWED', '任务未开启删除源文件')
     if getattr(task, 'copy_mode', 'COPY') != 'COPY':
         return _result(record, KEEP, 'POLICY_DISALLOWED', '非复制模式不允许清源')
-    if getattr(task, 'target_type', 'LOCAL') != 'LOCAL':
-        return _result(record, KEEP, 'POLICY_DISALLOWED', '非本地目标不允许清源')
+
+    target_type = str(getattr(task, 'target_type', 'LOCAL') or 'LOCAL').upper()
+    if target_type not in ('LOCAL', 'OPENLIST', 'WEBDAV'):
+        return _result(record, KEEP, 'POLICY_DISALLOWED', f'不支持的目标类型: {target_type}')
+
+    is_remote = target_type in ('OPENLIST', 'WEBDAV')
+    source_hash = record.get('source_hash')
+    target_hash = record.get('target_hash')
+    if is_remote:
+        expected_remote_tag = f"remote_size:{int(record.get('source_size') or 0)}"
+        if not source_hash or str(target_hash or '') != expected_remote_tag:
+            return _result(record, KEEP, 'MISSING_EVIDENCE', '缺少本地源 SHA-256 或远端大小凭证')
+    else:
+        if not source_hash or not target_hash or source_hash != target_hash:
+            return _result(record, KEEP, 'MISSING_EVIDENCE', '缺少可比的源/目标 SHA-256')
 
     delete_at = str(record.get('delete_at') or '')
     if delete_at and delete_at > now.isoformat():
         return _result(record, DEFER, 'NOT_DUE', f'尚未到期 ({delete_at})')
 
     source_path = Path(record.get('source_path') or '')
-    target_path = Path(record.get('target_path')) if record.get('target_path') else None
-    if target_path is None:
+    raw_target = str(record.get('target_path') or '')
+    if not raw_target:
         return _result(record, KEEP, 'MISSING_EVIDENCE', '缺少目标路径')
 
     if not os.path.lexists(str(source_path)):
@@ -164,7 +214,7 @@ def verify_record(record: Dict[str, Any], task, all_tasks: Dict[str, Any],
     if conflict:
         return _result(record, KEEP, 'CROSS_TASK_CONFLICT', conflict)
 
-    if storage_health is not None:
+    if storage_health is not None and not is_remote:
         probe = None
         try:
             probe = storage_health.probe_task(task)
@@ -175,7 +225,13 @@ def verify_record(record: Dict[str, Any], task, all_tasks: Dict[str, Any],
             return _result(record, KEEP, 'STORAGE_UNHEALTHY', message or '存储当前不可用')
 
     expected_identity = record.get('target_identity')
-    if expected_identity:
+    if is_remote:
+        if not expected_identity:
+            return _result(record, KEEP, 'MISSING_EVIDENCE', '缺少远端目标身份记录')
+        current_identity = compute_remote_target_identity(task)
+        if current_identity != expected_identity:
+            return _result(record, KEEP, 'MOUNT_IDENTITY_CHANGED', '远端目标配置已变化')
+    elif expected_identity:
         current_identity = compute_target_identity(Path(task.target_path), task)
         if current_identity != expected_identity:
             return _result(
@@ -204,6 +260,32 @@ def verify_record(record: Dict[str, Any], task, all_tasks: Dict[str, Any],
     if current_hash != source_hash:
         return _result(record, INVALIDATE, 'SOURCE_HASH_MISMATCH', '源文件内容已变化')
 
+    if is_remote:
+        if not is_posix_within_root(task.target_path, raw_target):
+            return _result(record, KEEP, 'TARGET_VERIFY_FAILED', '远端目标不在任务目标目录内')
+        try:
+            if target_type == 'OPENLIST':
+                from api.settings import create_openlist_client, load_openlist_config
+                client = create_openlist_client(load_openlist_config())
+                try:
+                    info = client.info(raw_target, refresh=True)
+                finally:
+                    client.close()
+            else:
+                from api.settings import create_webdav_client, load_webdav_config
+                client = create_webdav_client(load_webdav_config())
+                info = client.info(raw_target)
+        except Exception as exc:
+            return _result(record, KEEP, 'TARGET_VERIFY_FAILED', f'远端实时核查失败: {exc}')
+        if (
+            not isinstance(info, dict)
+            or info.get('is_dir')
+            or int(info.get('size') if info.get('size') is not None else -1) != int(record.get('source_size') or 0)
+        ):
+            return _result(record, KEEP, 'TARGET_VERIFY_FAILED', '远端文件不存在或大小不一致')
+        return _result(record, ALLOW, 'VERIFIED', '本地源哈希未变且远端文件大小已实时核实')
+
+    target_path = Path(raw_target)
     if not is_path_within_root(Path(task.target_path), target_path):
         return _result(record, KEEP, 'TARGET_VERIFY_FAILED', '目标文件不在任务目标目录内')
     if not os.path.lexists(str(target_path)) or os.path.islink(str(target_path)):

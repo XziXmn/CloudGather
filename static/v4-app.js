@@ -38,6 +38,11 @@ const paths = {
     robot: 'M4 8h16v11H4z M12 3v5 M9 13h.1 M15 13h.1 M8 16h8',
     database: 'M4 6c0 1.7 3.6 3 8 3s8-1.3 8-3-3.6-3-8-3-8 1.3-8 3z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6 M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
     eye: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z M12 12a2 2 0 1 0 0-.1',
+    folderPlus: 'M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z M12 11v6 M9 14h6',
+    archive: 'M3 5h18v4H3z M5 9v10q0 1 1 1h12q1 0 1-1V9 M10 13h4',
+    alert: 'M12 3l9.5 17h-19z M12 10v4 M12 17h.01',
+    sort: 'M7 4v16m0 0-3-3m3 3 3-3 M17 20V4m0 0-3 3m3-3 3 3',
+    download: 'M12 4v11m0 0-4-4m4 4 4-4 M4 19h16',
 };
 
 function ic(k, n = 18) {
@@ -62,7 +67,8 @@ const esc = (v) =>
 const escJs = (v) => String(v == null ? '' : v).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
 const viewNames = ['列表', '流向卡片', '分栏工作台'];
-const states = ['同步中', '已完成', '已暂停', '等待中', '异常'];
+const states = ['同步中', '已完成', '已暂停', '等待中', '异常', '待核对'];
+const iconNames = ['film', 'tv', 'layers', 'music', 'archive', 'cloud'];
 const types = ['网盘备份', 'STRM'];
 const pages = ['概览', 'OpenList', '工具箱', '日志', '设置'];
 
@@ -75,9 +81,12 @@ const savePref = () => { localStorage.cg_ui = JSON.stringify(pref); };
 let page = 0;
 let typeFilter = 0;
 let statusId = -1;
+let sortMode = 'default'; // default | recent | issue | name
 let searchQ = '';
 let searching = false;
 let toastTimer = null;
+let logModalTimer = null;
+let logPageTimer = null;
 
 let statusData = {};
 let syncTasksRaw = [];
@@ -94,6 +103,130 @@ function toast(s) {
     el.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+}
+
+async function copyText(text) {
+    const str = String(text == null ? '' : text);
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(str);
+            toast('已复制：' + (str.length > 36 ? str.slice(0, 36) + '...' : str));
+            return true;
+        }
+    } catch (_err) {
+        // 回退至 textarea 方案（兼容 HTTP 局域网 NAS 页面）
+    }
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = str;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        toast(ok ? ('已复制：' + (str.length > 36 ? str.slice(0, 36) + '...' : str)) : '复制失败，请手动选中');
+        return ok;
+    } catch (_err2) {
+        toast('复制失败，请手动选中');
+        return false;
+    }
+}
+
+function fmtRelative(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    const diff = Math.floor((Date.now() - d.getTime()) / 1000);
+    if (diff < 0) {
+        const ahead = -diff;
+        if (ahead < 60) return ahead + ' 秒后';
+        if (ahead < 3600) return Math.floor(ahead / 60) + ' 分钟后';
+        if (ahead < 86400) return Math.floor(ahead / 3600) + ' 小时后';
+        return d.toLocaleDateString('zh-CN') + ' ' + d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    }
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+    if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+    if (diff < 86400 * 7) return Math.floor(diff / 86400) + ' 天前';
+    return d.toLocaleDateString('zh-CN');
+}
+
+function fmtDuration(startIso, endIso) {
+    if (!startIso || !endIso) return '-';
+    const s = new Date(startIso).getTime();
+    const e = new Date(endIso).getTime();
+    if (isNaN(s) || isNaN(e) || e < s) return '-';
+    const sec = (e - s) / 1000;
+    if (sec < 60) return sec < 10 ? sec.toFixed(1) + 's' : Math.round(sec) + 's';
+    const m = Math.floor(sec / 60);
+    const rs = Math.round(sec % 60);
+    if (m < 60) return m + 'm ' + rs + 's';
+    const h = Math.floor(m / 60);
+    return h + 'h ' + (m % 60) + 'm';
+}
+
+function fmtSpeed(bps) {
+    const n = Number(bps || 0);
+    if (n <= 0) return '';
+    return fmtBytes(n) + '/s';
+}
+
+function humanCron(expr) {
+    const raw = String(expr || '').trim();
+    const p = raw.split(/\s+/);
+    if (p.length !== 5) return raw || 'Cron';
+    const [min, hour, dom, mon, dow] = p;
+    if (/^\*\/(\d+)$/.test(min) && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+        return '每 ' + RegExp.$1 + ' 分钟';
+    }
+    if (min === '0' && /^\*\/(\d+)$/.test(hour) && dom === '*' && mon === '*' && dow === '*') {
+        return '每 ' + RegExp.$1 + ' 小时';
+    }
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === '*' && mon === '*') {
+        const hhmm = String(hour).padStart(2, '0') + ':' + String(min).padStart(2, '0');
+        if (dow === '*') return '每天 ' + hhmm;
+        const wkMap = { '0': '日', '7': '日', '1': '一', '2': '二', '3': '三', '4': '四', '5': '五', '6': '六' };
+        if (dow in wkMap) return '每周' + wkMap[dow] + ' ' + hhmm;
+    }
+    return raw;
+}
+
+function formatLogLines(lines) {
+    if (!lines || !lines.length) return '暂无日志';
+    return lines
+        .map((line) => {
+            const text = String(line == null ? '' : line);
+            let cls = '';
+            if (/✗|❌|ERROR|CRITICAL|失败|异常/.test(text)) cls = 'err';
+            else if (/⚠|WARNING|警告|不确定|重试|跳过/.test(text)) cls = 'warn';
+            else if (/✓|✅|成功|完成/.test(text)) cls = 'ok';
+            return '<div class="log-line ' + cls + '">' + esc(text) + '</div>';
+        })
+        .join('');
+}
+
+function bytesToMbInput(bytes) {
+    if (bytes === null || bytes === undefined || bytes === '') return '';
+    const n = Number(bytes);
+    if (isNaN(n) || n <= 0) return '';
+    const mb = n / (1024 * 1024);
+    return Number.isInteger(mb) ? String(mb) : String(Number(mb.toFixed(2)));
+}
+
+function mbInputToBytes(val) {
+    const s = String(val == null ? '' : val).trim();
+    if (!s) return null;
+    const n = Number(s);
+    if (isNaN(n) || n < 0) return null;
+    return Math.round(n * 1024 * 1024);
+}
+
+function switchBtnHtml(id, checked, onclickExpr, labelText) {
+    return '<button type="button" ' + (id ? 'id="' + esc(id) + '" ' : '') +
+        'class="ui-switch" role="switch" aria-checked="' + (checked ? 'true' : 'false') +
+        '" aria-label="' + esc(labelText || '切换开关') + '" onclick="' + onclickExpr + '"></button>';
 }
 
 async function api(url, opts = {}) {
@@ -152,18 +285,21 @@ function normalizeTasks(syncList, strmList) {
         const isRunning = rawStatus === 'RUNNING' || rawStatus === 'QUEUED';
         let stateCode = 3;
         if (isRunning) stateCode = 0;
-        else if (rawStatus === 'ERROR' || (lr && ['FAILED', 'PARTIAL_FAILED', 'NEEDS_RECONCILE'].includes(lr.state))) stateCode = 4;
+        else if (rawStatus === 'ERROR' || (lr && lr.state === 'FAILED')) stateCode = 4;
+        else if (lr && ['PARTIAL_FAILED', 'NEEDS_RECONCILE'].includes(lr.state)) stateCode = 5;
         else if (!raw.enabled || rawStatus === 'WAITING_RECOVERY') stateCode = 2;
         else if (raw.stats || (lr && lr.state === 'SUCCEEDED') || raw.last_run_time) stateCode = 1;
 
         const prog = raw.progress || {};
         const scanning = isRunning && (Boolean(prog.scanning) || prog.percent === null || prog.percent === undefined);
+        const s = raw.stats || (lr && lr.stats) || null;
         let pct = 0;
         if (isRunning) pct = scanning ? 0 : Math.min(100, Math.max(0, Number(prog.percent || 0)));
         else if (stateCode === 1) pct = 100;
+        else if (stateCode === 5 && s && Number(s.total) > 0) pct = Math.min(99, Math.round((((s.success || 0) + calcSkipped(s)) / Number(s.total)) * 100));
 
-        const s = raw.stats || (lr && lr.stats) || null;
-        const schedText = raw.schedule_type === 'CRON' ? (raw.cron_expression || 'Cron') : ('每 ' + (raw.interval || 300) + ' 秒');
+        const schedRaw = raw.schedule_type === 'CRON' ? (raw.cron_expression || 'Cron') : ('每 ' + (raw.interval || 300) + ' 秒');
+        const schedText = raw.schedule_type === 'CRON' ? humanCron(raw.cron_expression) : schedRaw;
         const defaultIcon = isSync ? 0 : 2;
         const iconIdx = typeof pref.icons[key] === 'number' ? pref.icons[key] : defaultIcon;
 
@@ -172,10 +308,11 @@ function normalizeTasks(syncList, strmList) {
             src: isSync ? raw.source_path : raw.source_dir,
             dst: isSync ? raw.target_path : raw.target_dir,
             targetType: isSync ? (raw.target_type || 'LOCAL') : 'LOCAL',
-            schedText, stateCode, rawStatus, enabled: !!raw.enabled,
+            schedText, schedRaw, nextRunTime: raw.next_run_time || null,
+            stateCode, rawStatus, enabled: !!raw.enabled,
             pct, scanning, prog, stats: s, lastRun: lr,
             lastRunTime: (lr && (lr.finished_at || lr.started_at)) || raw.last_run_time,
-            lastError: raw.last_error || (lr && lr.error_code) || '',
+            lastError: raw.last_error || (lr && (lr.error_message || lr.error_code)) || '',
             iconIdx, raw,
         };
     };
@@ -223,6 +360,10 @@ async function refreshOpenListMeta() {
 }
 
 function go(n) {
+    if (n !== 3 && logPageTimer) {
+        clearInterval(logPageTimer);
+        logPageTimer = null;
+    }
     page = n;
     if (modal.open) modal.close();
     render();
@@ -268,25 +409,34 @@ function render() {
     if (page === 4) { renderSettingsPage(); return; }
 
     const activeCount = allTasks.filter((t) => t.stateCode === 0).length;
+    const issueCount = allTasks.filter((t) => t.enabled && (t.stateCode === 4 || t.stateCode === 5)).length;
     const schedRunning = !!statusData.running;
     const sys = statusData.system || {};
-    const heroLabel = activeCount > 0 ? '正在同步' : (schedRunning ? '调度器运行中' : '调度器未运行');
+    const heroLabel = activeCount > 0 ? '正在同步' : (schedRunning ? '调度器运行中' : '调度器已暂停');
     const heroMain = activeCount > 0 ? '<b>' + activeCount + '</b> 个任务运行中' : '<b>' + allTasks.length + '</b> 个已配置任务';
     const olText = olState.connected ? '已连接' : (olState.configured ? '异常' : '未配置');
+    const diskFreeText = sys.disk_free ? fmtBytes(sys.disk_free) : '-';
+    const resumeBtn = !schedRunning
+        ? '<button type="button" class="primary" style="margin-left:14px;height:34px;padding:0 14px;font-size:13px;" onclick="toggleScheduler(true)">恢复调度</button>'
+        : '';
+    const retryAllBtn = issueCount > 0
+        ? '<button type="button" class="btn-warn" onclick="retryAllIssues()">' + ic('sync', 14) + '重试异常 (' + issueCount + ')</button>'
+        : '';
 
     main.innerHTML =
         '<section class="hero">' +
             illustration(pref.skin) +
-            '<div class="label"><i class="pulse" style="' + ((activeCount > 0 || schedRunning) ? '' : 'background:#95a2b2;box-shadow:none') + '"></i>' + heroLabel + '</div>' +
+            '<div class="label"><i class="pulse" style="' + ((activeCount > 0 || schedRunning) ? '' : 'background:#95a2b2;box-shadow:none') + '"></i>' + heroLabel + resumeBtn + '</div>' +
             '<div class="speed">' + heroMain + '</div>' +
             '<div class="stat">' +
-                '<span>等待队列<strong>' + Number(statusData.queue_size || 0) + '</strong></span>' +
-                '<span>OpenList<strong>' + olText + '</strong></span>' +
+                '<span><button type="button" class="stat-btn" onclick="openQueueDialog()">等待队列<strong>' + Number(statusData.queue_size || 0) + '</strong></button></span>' +
+                '<span><button type="button" class="stat-btn" onclick="go(1)">OpenList<strong>' + olText + '</strong></button></span>' +
                 '<span>CPU / 内存<strong>' + Math.round(sys.cpu_percent || 0) + '% · ' + Math.round(sys.memory_percent || 0) + '%</strong></span>' +
+                '<span>磁盘可用<strong>' + diskFreeText + '</strong></span>' +
             '</div>' +
         '</section>' +
-        '<div class="flex"><h1>同步任务</h1><div class="tools">' + cloudBtn() + '<button class="primary" onclick="openTaskEditor(null)">' + ic('plus', 19) + '新建任务</button></div></div>' +
-        '<div class="bar flex"><div class="tabs"></div><div class="tools">' + viewbar() + btn('search', '搜索任务', 'toggleSearch()', searching ? 'on' : '') + '<div class="relative">' + btn('filter', '筛选状态', 'filterMenu(this)', statusId >= 0 ? 'on' : '') + '</div></div></div>' +
+        '<div class="flex" style="gap:10px;flex-wrap:wrap;"><h1>同步任务</h1><div class="tools">' + retryAllBtn + cloudBtn() + '<button class="primary" onclick="openTaskEditor(null)">' + ic('plus', 19) + '新建任务</button></div></div>' +
+        '<div class="bar flex"><div class="tabs"></div><div class="tools">' + viewbar() + btn('search', '搜索任务', 'toggleSearch()', searching ? 'on' : '') + '<div class="relative">' + btn('sort', '排序方式', 'sortMenu(this)', sortMode !== 'default' ? 'on' : '') + '</div><div class="relative">' + btn('filter', '筛选状态', 'filterMenu(this)', statusId >= 0 ? 'on' : '') + '</div></div></div>' +
         '<div id="searchbox"></div><div id="list"></div>';
 
     if (searching) renderSearchBox();
@@ -310,21 +460,41 @@ function chooseView(i) {
 }
 
 function folderIcon(t) {
-    return '<span class="folder tone' + (t.iconIdx % 4) + '">' + ic(['film', 'tv', 'layers', 'music'][t.iconIdx % 4], 23) + '</span>';
+    const idx = (t.iconIdx || 0) % iconNames.length;
+    return '<span class="folder tone' + idx + '">' + ic(iconNames[idx], 23) + '</span>';
 }
 
 function stateBadge(t) {
-    return '<span class="state s' + t.stateCode + '">' + ic(['sync', 'check', 'pause', 'clock', 'x'][t.stateCode], 15) + states[t.stateCode] + '</span>';
+    return '<span class="state s' + t.stateCode + '">' + ic(['sync', 'check', 'pause', 'clock', 'x', 'alert'][t.stateCode] || 'clock', 15) + states[t.stateCode] + '</span>';
 }
 
 function statsText(t) {
     if (t.stateCode === 0) {
-        if (t.scanning) return '发现 ' + (t.prog.discovered || 0) + ' · 处理 ' + (t.prog.done || 0);
-        return (t.prog.done || 0) + ' / ' + (t.prog.total || 0) + ' · ' + Math.floor(t.pct) + '%';
+        const sp = fmtSpeed(t.prog.speed_bps);
+        if (t.scanning) return '发现 ' + (t.prog.discovered || 0) + ' · 处理 ' + (t.prog.done || 0) + (sp ? ' · ' + sp : '');
+        return (t.prog.done || 0) + ' / ' + (t.prog.total || 0) + ' · ' + Math.floor(t.pct) + '%' + (sp ? ' · ' + sp : '');
     }
-    if (t.lastError) return t.lastError;
+    if (t.stateCode === 5 && t.stats) {
+        const u = Number(t.stats.uncertain || 0);
+        return '成功 ' + (t.stats.success || 0) + ' · 失败 ' + (t.stats.failed || 0) + (u ? ' · 待核对 ' + u : '');
+    }
+    if (t.lastError && t.stateCode === 4) return t.lastError;
     if (t.stats) return '成功 ' + (t.stats.success || 0) + ' · 跳过 ' + calcSkipped(t.stats) + ' · 失败 ' + (t.stats.failed || 0);
     return t.enabled ? '尚未运行' : '已停用';
+}
+
+function targetTagLabel(t) {
+    if (t.kind === 'strm') return 'STRM';
+    if (t.targetType === 'OPENLIST') return 'OpenList';
+    if (t.targetType === 'WEBDAV') return 'WebDAV';
+    return '本地';
+}
+
+function fmtShortNext(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
 }
 
 function endpointHtml(t, isDst) {
@@ -371,6 +541,15 @@ function renderTaskList() {
         return true;
     });
 
+    if (sortMode === 'recent') {
+        filtered.sort((a, b) => String(b.lastRunTime || '').localeCompare(String(a.lastRunTime || '')));
+    } else if (sortMode === 'issue') {
+        const rank = (sc) => ({ 4: 0, 5: 1, 0: 2, 3: 3, 1: 4, 2: 5 }[sc] ?? 6);
+        filtered.sort((a, b) => rank(a.stateCode) - rank(b.stateCode));
+    } else if (sortMode === 'name') {
+        filtered.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    }
+
     if (!filtered.length) {
         listBox.innerHTML = '<div class="empty">没有匹配的任务 <button onclick="resetFilters()">查看全部</button></div>';
         return;
@@ -381,10 +560,13 @@ function renderTaskList() {
             const bar = t.stateCode === 0
                 ? '<div class="track"><div class="' + (t.scanning ? 'indet' : '') + '" style="' + (t.scanning ? '' : 'width:' + t.pct + '%') + '"></div></div>'
                 : '';
+            const curLine = t.stateCode === 0 && t.prog.current_file
+                ? '<div class="live-line" title="' + esc(t.prog.current_file) + '">正在传输：' + esc(t.prog.current_file) + (t.prog.current_size ? ' (' + fmtBytes(t.prog.current_size) + ')' : '') + '</div>'
+                : '';
             return (
-                '<div class="row" tabindex="0" onclick="openEditByKey(\'' + escJs(t.key) + '\')">' +
-                    '<div class="name">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + (t.kind === 'strm' ? '<span class="tag">STRM</span>' : '') + '</h3><div class="path"><span>' + esc(t.src) + '</span>' + ic('arr', 14) + '<span>' + esc(t.dst) + '</span></div></div></div>' +
-                    '<div class="schedule">' + ic('clock', 16) + esc(t.schedText) + '</div>' +
+                '<div class="row" tabindex="0" onclick="openDetailDrawer(\'' + escJs(t.key) + '\')">' +
+                    '<div class="name">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + (t.kind === 'strm' ? '<span class="tag">STRM</span>' : '') + '</h3><div class="path"><span>' + esc(t.src) + '</span>' + ic('arr', 14) + '<span>' + esc(t.dst) + '</span></div>' + curLine + '</div></div>' +
+                    '<div class="schedule" title="' + esc(t.schedRaw) + '">' + ic('clock', 16) + esc(t.schedText) + '</div>' +
                     '<div class="progress">' + stateBadge(t) + (t.stateCode === 0 ? bar : '<div><small>' + esc(statsText(t)) + '</small></div>') + '</div>' +
                     '<div class="act" onclick="event.stopPropagation()">' + actionBtn(t) + '<div class="relative">' + btn('more', '更多操作', 'taskMenu(this,\'' + escJs(t.key) + '\')') + '</div></div>' +
                 '</div>'
@@ -398,11 +580,16 @@ function renderTaskList() {
             const bottomRight = t.stateCode === 0
                 ? '<div class="track"><div class="' + (t.scanning ? 'indet' : '') + '" style="' + (t.scanning ? '' : 'width:' + t.pct + '%') + '"></div></div><small>' + esc(statsText(t)) + '</small>'
                 : '<small title="' + esc(statsText(t)) + '">' + esc(statsText(t)) + '</small>';
+            const nextTxt = t.enabled && t.nextRunTime ? (' · 下次 ' + fmtShortNext(t.nextRunTime)) : '';
+            const curLine = t.stateCode === 0 && t.prog.current_file
+                ? '<div class="live-line" title="' + esc(t.prog.current_file) + '">正在传输：' + esc(t.prog.current_file) + (t.prog.current_size ? ' (' + fmtBytes(t.prog.current_size) + ')' : '') + '</div>'
+                : '';
             return (
                 '<article class="transfer" tabindex="0" onclick="openDetailDrawer(\'' + escJs(t.key) + '\')">' +
-                    '<div class="cardhead">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + '</h3><small>' + types[t.typeIdx] + ' · ' + esc(t.schedText) + '</small></div><div class="act" onclick="event.stopPropagation()">' + actionBtn(t) + '<div class="relative">' + btn('more', '更多操作', 'taskMenu(this,\'' + escJs(t.key) + '\')') + '</div></div></div>' +
+                    '<div class="cardhead">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + '</h3><small title="' + esc(t.schedRaw) + '">' + targetTagLabel(t) + ' · ' + esc(t.schedText) + nextTxt + '</small></div><div class="act" onclick="event.stopPropagation()">' + actionBtn(t) + '<div class="relative">' + btn('more', '更多操作', 'taskMenu(this,\'' + escJs(t.key) + '\')') + '</div></div></div>' +
                     routeHtml(t) +
                     '<div class="bottom">' + stateBadge(t) + bottomRight + '</div>' +
+                    curLine +
                 '</article>'
             );
         }).join('');
@@ -425,23 +612,64 @@ function moveRail(e, el) {
 }
 
 function inspectorHtml(t) {
-    const recent = allRunsCache.filter((r) => r.task_id === t.id).slice(0, 4);
-    const dialColor = t.stateCode === 4 ? '#dc5361' : 'var(--blue)';
+    const recent = allRunsCache.filter((r) => r.task_id === t.id).slice(0, 5);
+    const dialColor = t.stateCode === 4 ? '#dc5361' : (t.stateCode === 5 ? '#d4821c' : 'var(--blue)');
     const dialHtml = t.scanning
         ? '<div class="dial scanning" style="color:' + dialColor + '"><svg viewBox="0 0 110 110"><circle cx="55" cy="55" r="49" fill="none" stroke="var(--line)" stroke-width="6"/><circle class="arc" cx="55" cy="55" r="49" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="6" pathLength="100" stroke-dasharray="100" stroke-dashoffset="72"/></svg><strong class="dial-scan">扫描中</strong></div>'
         : '<div class="dial" style="color:' + dialColor + '"><svg viewBox="0 0 110 110"><circle cx="55" cy="55" r="49" fill="none" stroke="var(--line)" stroke-width="6"/><circle class="arc" cx="55" cy="55" r="49" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="6" pathLength="100" stroke-dasharray="100" stroke-dashoffset="' + (100 - Math.floor(t.pct)) + '"/></svg><strong>' + Math.floor(t.pct) + '<small>%</small></strong></div>';
+
+    let banner = '';
+    if (t.stateCode === 5) {
+        const u = Number((t.stats && t.stats.uncertain) || 0);
+        const ok = Number((t.stats && t.stats.success) || 0);
+        banner = '<div class="banner-warn">' + ic('alert', 18) + '<div>上轮有 <b>' + (u || Number((t.stats && t.stats.failed) || 0)) + '</b> 个文件响应超时待核对' + (ok ? '（已完成 ' + ok + ' 个）' : '') + '。再次运行将自动跳过已成功项并核对补齐。</div></div>';
+    } else if (t.stateCode === 4 && t.lastError) {
+        banner = '<div class="banner-err">' + ic('alert', 18) + '<div>' + esc(t.lastError) + '</div></div>';
+    }
+
+    const raw = t.raw || {};
+    const metaTags = [];
+    metaTags.push('目标：' + targetTagLabel(t));
+    if (t.kind === 'sync') {
+        const rules = [];
+        if (raw.rule_not_exists) rules.push('不存在');
+        if (raw.rule_size_diff) rules.push('大小不同');
+        if (raw.rule_mtime_newer) rules.push('较新');
+        if (raw.overwrite_existing) rules.push('始终覆盖');
+        if (rules.length) metaTags.push('规则：' + rules.join(' / '));
+        if (raw.delete_source) metaTags.push('清源：' + (raw.delete_delay_days ?? 0) + ' 天后复核');
+    }
+    if (t.enabled && t.nextRunTime) metaTags.push('下次：' + fmtTime(t.nextRunTime));
+
+    const liveRow = t.stateCode === 0 && t.prog.current_file
+        ? '<div class="live-line" style="margin:6px 0 0" title="' + esc(t.prog.current_file) + '">当前文件：' + esc(t.prog.current_file) + (t.prog.current_size ? ' (' + fmtBytes(t.prog.current_size) + ')' : '') + '</div>'
+        : '';
+
+    const runBtnText = t.stateCode === 5 ? '补跑核对' : (t.stateCode === 4 ? '立即重试' : '');
+    const primaryAct = t.stateCode === 0
+        ? actionBtn(t, true)
+        : '<button class="primary" onclick="triggerOne(\'' + escJs(t.key) + '\')">' + ic('play', 15) + (runBtnText || '立即运行') + '</button>';
+
     return (
         '<div class="inspector">' +
-            '<div class="cardhead">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + '</h3><small>' + types[t.typeIdx] + (t.lastRunTime ? ' · 上次 ' + fmtTime(t.lastRunTime) : '') + '</small></div><div class="relative">' + btn('more', '更多操作', 'taskMenu(this,\'' + escJs(t.key) + '\')') + '</div></div>' +
+            '<div class="cardhead">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + '</h3><small>' + targetTagLabel(t) + (t.lastRunTime ? ' · 上次 ' + fmtRelative(t.lastRunTime) : '') + '</small></div><div class="relative">' + btn('more', '更多操作', 'taskMenu(this,\'' + escJs(t.key) + '\')') + '</div></div>' +
+            banner +
             '<div class="measure">' +
                 dialHtml +
-                '<div>' + stateBadge(t) + '<div class="when">' + ic('clock', 15) + esc(t.schedText) + '</div><div class="when"><small>' + esc(statsText(t)) + '</small></div></div>' +
+                '<div>' + stateBadge(t) + '<div class="when" title="' + esc(t.schedRaw) + '">' + ic('clock', 15) + esc(t.schedText) + '</div><div class="when"><small>' + esc(statsText(t)) + '</small></div>' + liveRow + '</div>' +
             '</div>' +
             routeHtml(t) +
-            '<div class="detailButtons">' + actionBtn(t, true) + '<button onclick="openEditByKey(\'' + escJs(t.key) + '\')">' + ic('pencil', 16) + '编辑任务</button></div>' +
+            '<div class="meta-row">' + metaTags.map((m) => '<span>' + esc(m) + '</span>').join('') + '</div>' +
+            '<div class="detailButtons">' + primaryAct + '<button onclick="openEditByKey(\'' + escJs(t.key) + '\')">' + ic('pencil', 16) + '编辑任务</button></div>' +
             '<h3>最近运行</h3>' +
             '<div class="history">' +
-                (recent.length ? recent.map((r) => '<div><small>' + fmtTime(r.created_at) + '</small><span>' + esc(runStateLabel(r.state)) + '</span><small>' + esc(triggerLabel(r.trigger_source)) + '</small></div>').join('') : '<small>暂无运行记录</small>') +
+                (recent.length
+                    ? recent.map((r) => {
+                        const rs = r.stats || {};
+                        const brief = rs.total ? ('成 ' + (rs.success || 0) + ' / 跳 ' + calcSkipped(rs) + (rs.failed ? ' / 败 ' + rs.failed : '')) : '';
+                        return '<div><small style="flex:0 0 auto">' + fmtRelative(r.created_at) + '</small><span style="flex:1">' + esc(runStateLabel(r.state)) + (brief ? ' <small>' + brief + '</small>' : '') + '</span><small>' + fmtDuration(r.started_at, r.finished_at) + ' · ' + esc(triggerLabel(r.trigger_source)) + '</small></div>';
+                    }).join('')
+                    : '<small>暂无运行记录</small>') +
             '</div>' +
         '</div>'
     );
@@ -504,6 +732,54 @@ function filterMenu(el) {
     openMenu(el, ['全部状态', ...states].map((s, j) => '<button onclick="statusId=' + (j - 1) + ';renderTaskList()">' + s + (j - 1 === statusId ? ic('check', 15) : '') + '</button>').join(''));
 }
 
+function sortMenu(el) {
+    const opts = [
+        ['default', '默认顺序'],
+        ['issue', '异常 / 待核对优先'],
+        ['recent', '最近运行优先'],
+        ['name', '按名称排序'],
+    ];
+    openMenu(el, opts.map(([k, n]) => '<button onclick="sortMode=\'' + k + '\';renderTaskList()">' + n + (sortMode === k ? ic('check', 15) : '') + '</button>').join(''));
+}
+
+async function retryAllIssues() {
+    const list = allTasks.filter((t) => t.enabled && (t.stateCode === 4 || t.stateCode === 5));
+    if (!list.length) { toast('没有异常或待核对的任务'); return; }
+    let ok = 0;
+    for (const t of list) {
+        const url = t.kind === 'sync' ? '/api/tasks/' + encodeURIComponent(t.id) + '/trigger' : '/api/strm/tasks/' + encodeURIComponent(t.id) + '/trigger';
+        const res = await api(url, { method: 'POST' });
+        if (res.success) ok++;
+    }
+    toast('已将 ' + ok + ' / ' + list.length + ' 个任务加入重试队列');
+    await refreshAll();
+}
+
+async function toggleScheduler(start) {
+    const res = await api(start ? '/api/scheduler/start' : '/api/scheduler/stop', { method: 'POST' });
+    toast(res.success ? (start ? '调度器已启动' : '调度器已暂停') : (res.error || '操作失败'));
+    await refreshAll();
+}
+
+async function openQueueDialog() {
+    const pool = statusData.execution_pool || {};
+    const active = pool.active_tasks || [];
+    const q = await api('/api/runs?limit=12');
+    const queued = (q.runs || []).filter((r) => ['QUEUED', 'CHECKING', 'RUNNING', 'WAITING_RECOVERY'].includes(r.state));
+    const activeHtml = active.length
+        ? active.map((a) => '<div class="toolRow"><div><h3>' + esc(a.task_name || a.task_id) + '</h3><small>' + esc(a.storage_id || '-') + '</small></div><span class="pill-tag run">执行中</span></div>').join('')
+        : '';
+    const qHtml = queued.length
+        ? queued.map((r) => '<div class="toolRow"><div><h3>' + esc(r.task_name || r.task_id) + '</h3><small>' + fmtRelative(r.created_at) + ' · ' + esc(triggerLabel(r.trigger_source)) + '</small></div><span class="pill-tag run">' + esc(runStateLabel(r.state)) + '</span></div>').join('')
+        : (!active.length ? '<div class="empty-note">当前没有排队或执行中的任务</div>' : '');
+    dialog(
+        '执行队列与活动任务',
+        '<div class="kv-grid"><div class="kv-item"><small>等待队列</small><strong>' + Number(statusData.queue_size || 0) + '</strong></div><div class="kv-item"><small>活动槽位</small><strong>' + Number(pool.active_count || 0) + ' / ' + Number(pool.max_workers || 2) + '</strong></div></div>' +
+            activeHtml + qHtml +
+            '<div class="foot"><button class="primary" onclick="modal.close()">关闭</button></div>'
+    );
+}
+
 function taskMenu(el, key) {
     const t = allTasks.find((x) => x.key === key);
     if (!t) return;
@@ -552,16 +828,45 @@ async function fullOverwrite(key) {
     await refreshAll();
 }
 
-async function openTaskLogModal(key) {
+let logModalAuto = true;
+
+async function openTaskLogModal(key, preserveScroll = false) {
+    clearInterval(logModalTimer);
+    logModalTimer = null;
     const t = allTasks.find((x) => x.key === key);
     const id = t ? t.id : 'general';
     const res = await api('/api/logs?task_id=' + encodeURIComponent(id));
     const logs = res.logs || [];
-    dialog(
-        (t ? t.name : '全局') + ' · 日志',
-        '<div class="log-box">' + (logs.length ? logs.map((l) => esc(l)).join('\n') : '暂无日志') + '</div>' +
-            '<div class="foot"><button onclick="openTaskLogModal(\'' + escJs(key) + '\')">刷新</button><button class="primary" onclick="modal.close()">关闭</button></div>'
-    );
+    const oldBox = modal.querySelector('.log-box');
+    const prevTop = oldBox ? oldBox.scrollTop : 0;
+    const atBottom = oldBox ? (oldBox.scrollHeight - oldBox.scrollTop - oldBox.clientHeight < 40) : true;
+
+    if (preserveScroll && oldBox) {
+        oldBox.innerHTML = formatLogLines(logs);
+        oldBox.scrollTop = atBottom ? oldBox.scrollHeight : prevTop;
+    } else {
+        dialog(
+            (t ? t.name : '全局') + ' · 日志',
+            '<div class="flex" style="margin-top:10px;margin-bottom:10px;"><small>共 ' + logs.length + ' 行</small><div class="tools">' +
+                '<button type="button" class="pill-toggle ' + (logModalAuto ? 'on' : '') + '" onclick="logModalAuto=!logModalAuto;openTaskLogModal(\'' + escJs(key) + '\')">' + (logModalAuto ? '自动刷新：开' : '自动刷新：关') + '</button>' +
+                '<button type="button" onclick="openTaskLogModal(\'' + escJs(key) + '\')">刷新</button>' +
+            '</div></div>' +
+            '<div class="log-box">' + formatLogLines(logs) + '</div>' +
+            '<div class="foot"><button class="primary" onclick="modal.close()">关闭</button></div>'
+        );
+        const nb = modal.querySelector('.log-box');
+        if (nb) nb.scrollTop = nb.scrollHeight;
+    }
+    if (logModalAuto && modal.open) {
+        logModalTimer = setInterval(() => {
+            if (!modal.open || !modal.querySelector('.log-box')) {
+                clearInterval(logModalTimer);
+                logModalTimer = null;
+                return;
+            }
+            openTaskLogModal(key, true);
+        }, 2500);
+    }
 }
 
 function confirmDelete(key) {
@@ -606,6 +911,7 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
     const isEdit = Boolean(taskObj && !isCopy);
     let kindIdx = forceKindIdx !== null ? forceKindIdx : (taskObj ? taskObj.typeIdx : 0);
     const raw = Object.assign({}, (taskObj && taskObj.raw) || {}, preset || {});
+    let pickedIcon = taskObj ? taskObj.iconIdx : (kindIdx === 1 ? 2 : 0);
 
     function drawForm() {
         const isStrm = kindIdx === 1;
@@ -613,16 +919,23 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
         const cronVal = raw.cron_expression || '0 2 * * *';
         const intervalVal = raw.interval || (isStrm ? 3600 : 300);
         const curTargetType = raw.target_type || 'LOCAL';
+        const isLocalTarget = curTargetType === 'LOCAL';
         const srcMode = isStrm ? 'openlist' : 'local';
         const dstMode = isStrm ? 'local' : (curTargetType === 'OPENLIST' ? 'openlist' : (curTargetType === 'WEBDAV' ? 'webdav' : 'local'));
         const dstTitle = curTargetType === 'OPENLIST' ? 'OpenList 远端目录 *' : (curTargetType === 'WEBDAV' ? 'WebDAV 远端目录 *' : '目标目录 *');
         const dstPh = curTargetType === 'OPENLIST' ? '/123网盘/备份' : (curTargetType === 'WEBDAV' ? '/backup/电影' : '/CloudDrive/电影');
+        const suffixVal = Array.isArray(raw.suffix_list) ? raw.suffix_list.join(', ') : (raw.suffix_list || '');
+
+        const iconPickerHtml =
+            '<label>任务图标<div class="icon-picker">' +
+                iconNames.map((n, idx) => '<button type="button" class="tone' + idx + (pickedIcon === idx ? ' active' : '') + '" data-ic="' + idx + '" title="选择图标">' + ic(n, 20) + '</button>').join('') +
+            '</div></label>';
 
         const commonBottom =
             '<div class="form-row-2">' +
                 '<label>调度类型<div class="select"><select name="schedule_type" id="tf-stype"><option value="CRON" ' + (stype === 'CRON' ? 'selected' : '') + '>Cron 定时</option><option value="INTERVAL" ' + (stype === 'INTERVAL' ? 'selected' : '') + '>固定间隔</option></select>' + ic('down', 16) + '</div></label>' +
                 '<label id="tf-cron-wrap" style="' + (stype === 'CRON' ? '' : 'display:none') + '">Cron 表达式<div class="picker"><input name="cron_expression" id="tf-cron" value="' + esc(cronVal) + '"><button type="button" onclick="pickCronPreset()">预设</button></div></label>' +
-                '<label id="tf-int-wrap" style="' + (stype === 'INTERVAL' ? '' : 'display:none') + '">同步间隔 (秒)<input type="number" name="interval" value="' + Number(intervalVal) + '"></label>' +
+                '<label id="tf-int-wrap" style="' + (stype === 'INTERVAL' ? '' : 'display:none') + '">同步间隔 (秒)<input type="number" min="5" name="interval" value="' + Number(intervalVal) + '"></label>' +
             '</div>';
 
         const syncExtra =
@@ -634,28 +947,75 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
             '<label>源目录 *<div class="picker"><input required name="source_path" id="tf-src" value="' + esc(raw.source_path || '') + '" placeholder="/downloads/电影"><button type="button" onclick="openDirPicker(\'' + srcMode + '\', $(\'#tf-src\').value, v=>$(\'#tf-src\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
             '<label id="tf-dst-label"><span id="tf-dst-title">' + dstTitle + '</span><div class="picker"><input required name="target_path" id="tf-dst" value="' + esc(raw.target_path || '') + '" placeholder="' + esc(dstPh) + '"><button type="button" id="tf-dst-pick" onclick="openDirPicker(\'' + dstMode + '\', $(\'#tf-dst\').value, v=>$(\'#tf-dst\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
             commonBottom +
-            '<details><summary>更多选项（挂载保护、写入方式、过滤、删除策略）</summary>' +
-                '<div class="form-row-2">' +
-                    '<label>写入方式<div class="select"><select name="copy_mode"><option value="COPY" ' + ((raw.copy_mode || 'COPY') === 'COPY' ? 'selected' : '') + '>复制文件</option><option value="HARDLINK" ' + (raw.copy_mode === 'HARDLINK' ? 'selected' : '') + '>硬链接</option><option value="SYMLINK" ' + (raw.copy_mode === 'SYMLINK' ? 'selected' : '') + '>软链接</option></select>' + ic('down', 16) + '</div></label>' +
-                    '<label>线程数<div class="select"><select name="thread_count">' + [1, 2, 4, 8].map((n) => '<option value="' + n + '" ' + (Number(raw.thread_count || 1) === n ? 'selected' : '') + '>' + n + ' 线程</option>').join('') + '</select>' + ic('down', 16) + '</div></label>' +
+            '<details><summary>更多选项（规则、过滤、挂载保护、清源策略）</summary>' +
+                '<div id="tf-local-only" style="' + (isLocalTarget ? '' : 'display:none') + '">' +
+                    '<div class="form-row-2">' +
+                        '<label>写入方式<div class="select"><select name="copy_mode"><option value="COPY" ' + ((raw.copy_mode || 'COPY') === 'COPY' ? 'selected' : '') + '>复制文件</option><option value="HARDLINK" ' + (raw.copy_mode === 'HARDLINK' ? 'selected' : '') + '>硬链接</option><option value="SYMLINK" ' + (raw.copy_mode === 'SYMLINK' ? 'selected' : '') + '>软链接</option></select>' + ic('down', 16) + '</div></label>' +
+                        '<label>线程数<div class="select"><select name="thread_count">' + [1, 2, 4, 8].map((n) => '<option value="' + n + '" ' + (Number(raw.thread_count || 1) === n ? 'selected' : '') + '>' + n + ' 线程</option>').join('') + '</select>' + ic('down', 16) + '</div></label>' +
+                    '</div>' +
+                    '<label class="chk-row"><span>目标是网络云盘（限速与重试优化）</span><input type="checkbox" name="is_slow_storage" ' + (raw.is_slow_storage ? 'checked' : '') + '></label>' +
+                    '<label class="chk-row"><span>启用挂载身份检查（防断挂误写）</span><input type="checkbox" id="tf-mount-chk" name="require_mount_check" ' + (raw.require_mount_check ? 'checked' : '') + '></label>' +
+                    '<div id="tf-mount-extra" style="' + (raw.require_mount_check ? '' : 'display:none') + '">' +
+                        '<div class="form-row-2">' +
+                            '<label>检查侧<div class="select"><select name="mount_check_target"><option value="TARGET" ' + ((raw.mount_check_target || 'TARGET') === 'TARGET' ? 'selected' : '') + '>目标端</option><option value="SOURCE" ' + (raw.mount_check_target === 'SOURCE' ? 'selected' : '') + '>源端</option><option value="BOTH" ' + (raw.mount_check_target === 'BOTH' ? 'selected' : '') + '>两端</option></select>' + ic('down', 16) + '</div></label>' +
+                            '<label>挂载标识文件<input name="expected_mount_marker" value="' + esc(raw.expected_mount_marker || '') + '" placeholder=".mounted"></label>' +
+                        '</div>' +
+                        '<label>预期挂载源 (mountinfo)<input name="expected_mount_source" value="' + esc(raw.expected_mount_source || '') + '" placeholder="留空不校验"></label>' +
+                    '</div>' +
                 '</div>' +
-                '<label class="chk-row"><span>目标是网络云盘（限速与重试优化）</span><input type="checkbox" name="is_slow_storage" ' + (raw.is_slow_storage ? 'checked' : '') + '></label>' +
-                '<label class="chk-row"><span>启用挂载身份检查（防断挂误写）</span><input type="checkbox" name="require_mount_check" ' + (raw.require_mount_check ? 'checked' : '') + '></label>' +
-                '<div class="form-row-2"><label>规则：不存在时同步<input type="checkbox" name="rule_not_exists" style="width:18px;margin-left:8px;" ' + ((raw.rule_not_exists ?? true) ? 'checked' : '') + '></label><label>规则：大小不同时同步<input type="checkbox" name="rule_size_diff" style="width:18px;margin-left:8px;" ' + (raw.rule_size_diff ? 'checked' : '') + '></label></div>' +
-                '<label class="chk-row"><span>同步后延迟删除源文件</span><input type="checkbox" name="delete_source" ' + (raw.delete_source ? 'checked' : '') + '></label>' +
-                '<label>删除延迟天数<input type="number" min="0" name="delete_delay_days" value="' + (raw.delete_delay_days ?? '') + '" placeholder="0 表示立即"></label>' +
+                '<div class="form-row-2">' +
+                    '<label class="chk-row"><span>不存在时同步</span><input type="checkbox" name="rule_not_exists" ' + ((raw.rule_not_exists ?? true) ? 'checked' : '') + '></label>' +
+                    '<label class="chk-row"><span>大小不同时同步</span><input type="checkbox" name="rule_size_diff" ' + (raw.rule_size_diff ? 'checked' : '') + '></label>' +
+                '</div>' +
+                '<div class="form-row-2">' +
+                    '<label class="chk-row"><span>源文件较新时同步</span><input type="checkbox" name="rule_mtime_newer" ' + (raw.rule_mtime_newer ? 'checked' : '') + '></label>' +
+                    '<label class="chk-row"><span>始终覆盖已存在</span><input type="checkbox" name="overwrite_existing" ' + (raw.overwrite_existing ? 'checked' : '') + '></label>' +
+                '</div>' +
+                '<div class="form-row-2">' +
+                    '<label>后缀过滤<div class="select"><select name="suffix_mode"><option value="NONE" ' + ((raw.suffix_mode || 'NONE') === 'NONE' ? 'selected' : '') + '>不过滤</option><option value="INCLUDE" ' + (raw.suffix_mode === 'INCLUDE' ? 'selected' : '') + '>仅同步以下后缀</option><option value="EXCLUDE" ' + (raw.suffix_mode === 'EXCLUDE' ? 'selected' : '') + '>排除以下后缀</option></select>' + ic('down', 16) + '</div></label>' +
+                    '<label>后缀列表<input name="suffix_list" value="' + esc(suffixVal) + '" placeholder="mp4, mkv, srt"></label>' +
+                '</div>' +
+                '<div class="form-row-2">' +
+                    '<label>最小大小 (MB)<input type="number" step="any" min="0" name="size_min_mb" value="' + esc(bytesToMbInput(raw.size_min_bytes)) + '" placeholder="不限制"></label>' +
+                    '<label>最大大小 (MB)<input type="number" step="any" min="0" name="size_max_mb" value="' + esc(bytesToMbInput(raw.size_max_bytes)) + '" placeholder="不限制"></label>' +
+                '</div>' +
+                '<label class="chk-row"><span>同步后延迟删除源文件</span><input type="checkbox" id="tf-del-chk" name="delete_source" ' + (raw.delete_source ? 'checked' : '') + '></label>' +
+                '<div id="tf-del-extra" style="' + (raw.delete_source ? '' : 'display:none') + '">' +
+                    '<div id="tf-remote-del-hint" class="hint" style="margin-top:8px;font-size:12.5px;' + (isLocalTarget ? 'display:none' : '') + '">' + ic('shield', 16) + '远端目标到期后将实时校验本地哈希未变且远端文件存在且大小一致（需在设置中开启可复核自动清源总开关）。</div>' +
+                    '<div class="form-row-2">' +
+                        '<label>延迟天数<input type="number" min="0" name="delete_delay_days" value="' + (raw.delete_delay_days ?? '') + '" placeholder="0 表示立即"></label>' +
+                        '<label>计时基准<div class="select"><select name="delete_time_base"><option value="SYNC_COMPLETE" ' + ((raw.delete_time_base || 'SYNC_COMPLETE') === 'SYNC_COMPLETE' ? 'selected' : '') + '>同步完成后</option><option value="FILE_CREATE" ' + (raw.delete_time_base === 'FILE_CREATE' ? 'selected' : '') + '>文件创建时间</option></select>' + ic('down', 16) + '</div></label>' +
+                    '</div>' +
+                    '<div class="form-row-2">' +
+                        '<label class="chk-row"><span>清理空上级目录</span><input type="checkbox" name="delete_parent" ' + (raw.delete_parent ? 'checked' : '') + '></label>' +
+                        '<label>向上层级<input type="number" min="0" name="delete_parent_levels" value="' + Number(raw.delete_parent_levels || 0) + '"></label>' +
+                    '</div>' +
+                '</div>' +
             '</details>';
 
         const strmExtra =
             '<label>OpenList 远端目录 *<div class="picker"><input required name="source_dir" id="tf-src" value="' + esc(raw.source_dir || '') + '" placeholder="/123网盘/电影"><button type="button" onclick="openDirPicker(\'openlist\', $(\'#tf-src\').value, v=>$(\'#tf-src\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
             '<label>本地 STRM 输出目录 *<div class="picker"><input required name="target_dir" id="tf-dst" value="' + esc(raw.target_dir || '') + '" placeholder="/media/strm/电影"><button type="button" onclick="openDirPicker(\'local\', $(\'#tf-dst\').value, v=>$(\'#tf-dst\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
             commonBottom +
-            '<details><summary>更多选项（生成模式与智能保护）</summary>' +
-                '<label>STRM 模式<div class="select"><select name="mode"><option value="AlistURL" ' + ((raw.mode || 'AlistURL') === 'AlistURL' ? 'selected' : '') + '>OpenList URL</option><option value="RawURL" ' + (raw.mode === 'RawURL' ? 'selected' : '') + '>Raw URL</option><option value="AlistPath" ' + (raw.mode === 'AlistPath' ? 'selected' : '') + '>OpenList Path</option></select>' + ic('down', 16) + '</div></label>' +
-                '<label class="chk-row"><span>同步字幕</span><input type="checkbox" name="subtitle" ' + (raw.subtitle ? 'checked' : '') + '></label>' +
-                '<label class="chk-row"><span>同步图片</span><input type="checkbox" name="image" ' + (raw.image ? 'checked' : '') + '></label>' +
-                '<label class="chk-row"><span>同步 NFO</span><input type="checkbox" name="nfo" ' + (raw.nfo ? 'checked' : '') + '></label>' +
+            '<details><summary>更多选项（生成模式、元数据与保护）</summary>' +
+                '<div class="form-row-2">' +
+                    '<label>STRM 模式<div class="select"><select name="mode"><option value="AlistURL" ' + ((raw.mode || 'AlistURL') === 'AlistURL' ? 'selected' : '') + '>OpenList URL</option><option value="RawURL" ' + (raw.mode === 'RawURL' ? 'selected' : '') + '>Raw URL</option><option value="AlistPath" ' + (raw.mode === 'AlistPath' ? 'selected' : '') + '>OpenList Path</option></select>' + ic('down', 16) + '</div></label>' +
+                    '<label>其他扩展名<input name="other_ext" value="' + esc(raw.other_ext || '') + '" placeholder=".xml,.lrc"></label>' +
+                '</div>' +
+                '<div class="form-row-2">' +
+                    '<label class="chk-row"><span>覆盖已有 STRM</span><input type="checkbox" name="overwrite" ' + (raw.overwrite ? 'checked' : '') + '></label>' +
+                    '<label class="chk-row"><span>扁平化目录</span><input type="checkbox" name="flatten_mode" ' + (raw.flatten_mode ? 'checked' : '') + '></label>' +
+                '</div>' +
+                '<div class="form-row-2">' +
+                    '<label class="chk-row"><span>同步字幕</span><input type="checkbox" name="subtitle" ' + (raw.subtitle ? 'checked' : '') + '></label>' +
+                    '<label class="chk-row"><span>同步图片</span><input type="checkbox" name="image" ' + (raw.image ? 'checked' : '') + '></label>' +
+                '</div>' +
+                '<div class="form-row-2">' +
+                    '<label class="chk-row"><span>同步 NFO</span><input type="checkbox" name="nfo" ' + (raw.nfo ? 'checked' : '') + '></label>' +
+                    '<label class="chk-row"><span>同步远端删除</span><input type="checkbox" name="sync_server" ' + (raw.sync_server ? 'checked' : '') + '></label>' +
+                '</div>' +
                 '<label class="chk-row"><span>反向删除本地多余文件</span><input type="checkbox" name="sync_local_delete" ' + (raw.sync_local_delete ? 'checked' : '') + '></label>' +
+                '<label>忽略路径正则<input name="sync_ignore" value="' + esc(raw.sync_ignore || '') + '" placeholder="例如：/temp/"></label>' +
             '</details>';
 
         const typeSelect = isEdit
@@ -667,11 +1027,18 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
             '<form id="task-form">' +
                 typeSelect +
                 '<label>任务名称 *<input required name="name" value="' + esc((raw.name || '') + (isCopy ? ' 副本' : '')) + '" placeholder="例如：电影库备份"></label>' +
+                iconPickerHtml +
                 (isStrm ? strmExtra : syncExtra) +
                 '<div class="foot"><button type="button" onclick="modal.close()">取消</button><button class="primary">' + (isEdit ? '保存更改' : '创建任务') + '</button></div>' +
             '</form>'
         );
 
+        modal.querySelectorAll('.icon-picker button').forEach((b) => {
+            b.onclick = () => {
+                pickedIcon = Number(b.dataset.ic);
+                modal.querySelectorAll('.icon-picker button').forEach((x) => x.classList.toggle('active', Number(x.dataset.ic) === pickedIcon));
+            };
+        });
         if (!isEdit) {
             $('#tk-0').onclick = () => { kindIdx = 0; drawForm(); };
             $('#tk-1').onclick = () => { kindIdx = 1; drawForm(); };
@@ -681,14 +1048,19 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
             $('#tf-cron-wrap').style.display = cron ? '' : 'none';
             $('#tf-int-wrap').style.display = cron ? 'none' : '';
         };
-        $('#task-form').onsubmit = (e) => submitTaskForm(e, isEdit ? taskObj : null, kindIdx);
+        const mchk = $('#tf-mount-chk');
+        if (mchk) mchk.onchange = () => { $('#tf-mount-extra').style.display = mchk.checked ? '' : 'none'; };
+        const dchk = $('#tf-del-chk');
+        if (dchk) dchk.onchange = () => { $('#tf-del-extra').style.display = dchk.checked ? '' : 'none'; };
+        $('#task-form').onsubmit = (e) => submitTaskForm(e, isEdit ? taskObj : null, kindIdx, pickedIcon);
     }
     drawForm();
 }
 
 function switchTaskTarget(tt) {
     $('#tf-tt').value = tt;
-    $('#tt-local')?.classList.toggle('on', tt === 'LOCAL');
+    const isLocal = tt === 'LOCAL';
+    $('#tt-local')?.classList.toggle('on', isLocal);
     $('#tt-ol')?.classList.toggle('on', tt === 'OPENLIST');
     $('#tt-dav')?.classList.toggle('on', tt === 'WEBDAV');
     const titleEl = $('#tf-dst-title');
@@ -699,22 +1071,30 @@ function switchTaskTarget(tt) {
     if (dstInput) {
         dstInput.placeholder = tt === 'OPENLIST' ? '/123网盘/备份' : (tt === 'WEBDAV' ? '/backup/电影' : '/CloudDrive/电影');
     }
+    const localBox = $('#tf-local-only');
+    if (localBox) localBox.style.display = isLocal ? '' : 'none';
+    const remoteHint = $('#tf-remote-del-hint');
+    if (remoteHint) remoteHint.style.display = isLocal ? 'none' : '';
     const pick = $('#tf-dst-pick');
     const mode = tt === 'OPENLIST' ? 'openlist' : (tt === 'WEBDAV' ? 'webdav' : 'local');
     if (pick) pick.onclick = () => openDirPicker(mode, $('#tf-dst').value, (v) => { $('#tf-dst').value = v; });
-    if (tt !== 'LOCAL') {
+    if (!isLocal) {
         const cm = document.querySelector('#task-form select[name="copy_mode"]');
         if (cm) cm.value = 'COPY';
     }
 }
 
-async function submitTaskForm(e, existingTask, kindIdx) {
+async function submitTaskForm(e, existingTask, kindIdx, pickedIcon = 0) {
     e.preventDefault();
     const f = e.target;
     const isStrm = kindIdx === 1;
     const stype = f.schedule_type.value;
     let payload;
     if (!isStrm) {
+        const rawSuffix = (f.suffix_list?.value || '').trim();
+        const suffixList = rawSuffix
+            ? rawSuffix.replaceAll(';', ',').split(',').map((s) => s.trim().toLowerCase().replace(/^\./, '')).filter(Boolean)
+            : null;
         payload = {
             name: f.name.value.trim(),
             source_path: f.source_path.value.trim(),
@@ -723,14 +1103,26 @@ async function submitTaskForm(e, existingTask, kindIdx) {
             schedule_type: stype,
             cron_expression: stype === 'CRON' ? f.cron_expression.value.trim() : null,
             interval: Number(f.interval?.value || 300),
-            copy_mode: f.copy_mode ? f.copy_mode.value : 'COPY',
+            copy_mode: f.target_type.value === 'LOCAL' ? (f.copy_mode ? f.copy_mode.value : 'COPY') : 'COPY',
             thread_count: Number(f.thread_count?.value || 1),
             is_slow_storage: !!f.is_slow_storage?.checked,
             require_mount_check: !!f.require_mount_check?.checked,
-            rule_not_exists: f.rule_not_exists ? !!f.rule_not_exists.checked : true,
+            mount_check_target: f.mount_check_target ? f.mount_check_target.value : 'TARGET',
+            expected_mount_marker: f.expected_mount_marker ? f.expected_mount_marker.value.trim() : null,
+            expected_mount_source: f.expected_mount_source ? f.expected_mount_source.value.trim() : null,
+            rule_not_exists: !!f.rule_not_exists?.checked,
             rule_size_diff: !!f.rule_size_diff?.checked,
+            rule_mtime_newer: !!f.rule_mtime_newer?.checked,
+            overwrite_existing: !!f.overwrite_existing?.checked,
+            suffix_mode: f.suffix_mode ? f.suffix_mode.value : 'NONE',
+            suffix_list: suffixList,
+            size_min_bytes: mbInputToBytes(f.size_min_mb?.value),
+            size_max_bytes: mbInputToBytes(f.size_max_mb?.value),
             delete_source: !!f.delete_source?.checked,
             delete_delay_days: f.delete_delay_days && f.delete_delay_days.value !== '' ? Number(f.delete_delay_days.value) : null,
+            delete_time_base: f.delete_time_base ? f.delete_time_base.value : 'SYNC_COMPLETE',
+            delete_parent: !!f.delete_parent?.checked,
+            delete_parent_levels: Number(f.delete_parent_levels?.value || 0),
         };
     } else {
         payload = {
@@ -741,10 +1133,15 @@ async function submitTaskForm(e, existingTask, kindIdx) {
             cron_expression: stype === 'CRON' ? f.cron_expression.value.trim() : null,
             interval: Number(f.interval?.value || 3600),
             mode: f.mode ? f.mode.value : 'AlistURL',
+            other_ext: (f.other_ext?.value || '').trim(),
+            overwrite: !!f.overwrite?.checked,
+            flatten_mode: !!f.flatten_mode?.checked,
             subtitle: !!f.subtitle?.checked,
             image: !!f.image?.checked,
             nfo: !!f.nfo?.checked,
+            sync_server: !!f.sync_server?.checked,
             sync_local_delete: !!f.sync_local_delete?.checked,
+            sync_ignore: (f.sync_ignore?.value || '').trim() || null,
         };
     }
 
@@ -757,6 +1154,11 @@ async function submitTaskForm(e, existingTask, kindIdx) {
         body: JSON.stringify(payload),
     });
     if (!res.success) { toast(res.error || '保存失败'); return; }
+    const savedId = (res.task && res.task.id) || (existingTask && existingTask.id);
+    if (savedId) {
+        pref.icons[(isStrm ? 'strm:' : 'sync:') + savedId] = pickedIcon;
+        savePref();
+    }
     modal.close();
     toast(existingTask ? '更改已保存' : '任务已创建');
     await refreshAll();
@@ -775,8 +1177,9 @@ async function pickCronPreset() {
 // ==================== 统一目录浏览器弹窗 ====================
 async function openDirPicker(mode, initialPath, onPick) {
     let cur = (initialPath || '/').trim() || '/';
+    const canMkdir = mode === 'openlist' || mode === 'local';
     async function loadDir(p) {
-        cur = p || '/';
+        cur = (p || '/').trim() || '/';
         const endpoint = mode === 'openlist'
             ? '/api/openlist/browse?path=' + encodeURIComponent(cur)
             : (mode === 'webdav' ? '/api/webdav/directories?path=' + encodeURIComponent(cur) : '/api/directories?path=' + encodeURIComponent(cur));
@@ -790,13 +1193,42 @@ async function openDirPicker(mode, initialPath, onPick) {
 
         showPanel(
             '选择目录（' + (mode === 'openlist' ? 'OpenList' : mode === 'webdav' ? 'WebDAV' : '本地') + '）',
-            '<div class="crumb"><span class="mono" style="flex:1">' + esc(actual) + '</span>' + (parent ? '<button id="dp-up">上一级</button>' : '') + '</div>' +
-                '<div class="tree">' +
-                (res.error ? '<div class="empty">' + esc(res.error) + '</div>' : (dirs.length ? dirs.map((d, idx) => '<button data-idx="' + idx + '">' + ic('dir') + esc(d.name) + '</button>').join('') : '<div class="empty">没有子目录</div>')) +
-                '</div>' +
-                '<div class="foot"><button onclick="panel.close()">取消</button><button class="primary" id="dp-ok">选择此目录</button></div>'
+            '<div class="picker" style="margin-top:12px;">' +
+                '<input id="dp-path-input" value="' + esc(actual) + '" placeholder="输入路径后回车">' +
+                '<button type="button" id="dp-go">前往</button>' +
+                (parent ? '<button type="button" id="dp-up">上一级</button>' : '') +
+            '</div>' +
+            '<div class="tree" style="margin-top:10px;">' +
+                (res.error ? '<div class="empty">' + esc(res.error) + '</div>' : (dirs.length ? dirs.map((d, idx) => '<button type="button" data-idx="' + idx + '">' + ic('dir') + esc(d.name) + '</button>').join('') : '<div class="empty">没有子目录</div>')) +
+            '</div>' +
+            '<div class="foot" style="justify-content:space-between;">' +
+                (canMkdir ? '<button type="button" id="dp-mkdir">' + ic('folderPlus', 16) + '新建文件夹</button>' : '<span></span>') +
+                '<div class="tools"><button type="button" onclick="panel.close()">取消</button><button type="button" class="primary" id="dp-ok">选择此目录</button></div>' +
+            '</div>'
         );
+        const inp = $('#dp-path-input');
+        if (inp) inp.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); loadDir(inp.value); } };
+        if ($('#dp-go')) $('#dp-go').onclick = () => loadDir(inp.value);
         if (parent && $('#dp-up')) $('#dp-up').onclick = () => loadDir(parent);
+        if (canMkdir && $('#dp-mkdir')) {
+            $('#dp-mkdir').onclick = async () => {
+                const name = prompt('新建文件夹名称：');
+                const clean = (name || '').trim();
+                if (!clean) return;
+                if (clean.includes('/') || clean.includes('\\') || clean === '..') { toast('文件夹名不能包含路径分隔符'); return; }
+                const sep = actual.endsWith('/') || actual.endsWith('\\') ? '' : (mode === 'local' && actual.includes('\\') ? '\\' : '/');
+                const full = actual + sep + clean;
+                const mkUrl = mode === 'openlist' ? '/api/openlist/mkdir' : '/api/directories/mkdir';
+                const r = await api(mkUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ path: full }),
+                });
+                if (!r.success) { toast(r.error || '创建失败'); return; }
+                toast('已创建文件夹：' + clean);
+                await loadDir(r.path || full);
+            };
+        }
         panel.querySelectorAll('.tree button').forEach((b) => {
             const idx = Number(b.dataset.idx);
             b.onclick = () => loadDir(dirs[idx].path);
@@ -864,7 +1296,12 @@ document.onkeydown = (e) => {
     }
 };
 
-modal.onclose = () => { modal.innerHTML = ''; modal.classList.remove('drawer', 'detail-card'); };
+modal.onclose = () => {
+    clearInterval(logModalTimer);
+    logModalTimer = null;
+    modal.innerHTML = '';
+    modal.classList.remove('drawer', 'detail-card');
+};
 modal.onclick = (e) => { if (e.target === modal) modal.close(); };
 panel.onclick = (e) => { if (e.target === panel) panel.close(); };
 

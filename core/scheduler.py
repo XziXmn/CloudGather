@@ -42,6 +42,7 @@ from core.worker import (
 )
 from core.config_store import atomic_write_json, safe_load_json
 from core.delete_verifier import (
+    compute_remote_target_identity,
     compute_target_identity,
     execute_verified_deletions,
     preview_deletions,
@@ -204,33 +205,72 @@ class TaskScheduler:
 
         delete_at = base_time + timedelta(days=delay_days)
 
-        # 1) 只处理本地复制：其他写入方式没有可核对的强证据
+        # 1) 只处理复制模式；远端目标（OPENLIST / WEBDAV）登记本地哈希 + 远端大小凭证
         if getattr(task, "copy_mode", "COPY") != "COPY":
             self._log(
                 f"🛡 非复制模式不登记自动清源: {source_file} "
                 f"(copy_mode={getattr(task, 'copy_mode', 'COPY')})"
             )
             return
-        if getattr(task, "target_type", "LOCAL") != "LOCAL":
-            self._log(f"🛡 非本地目标不登记自动清源: {source_file}")
+
+        target_type = str(getattr(task, "target_type", "LOCAL") or "LOCAL").upper()
+        if target_type not in ("LOCAL", "OPENLIST", "WEBDAV"):
+            self._log(f"🛡 不支持的目标类型，不登记自动清源: {source_file}")
             return
 
-        target_path = Path(target_file) if target_file else None
-        if target_path is None:
+        if not target_file:
             self._log(f"🛡 缺少目标路径，无法登记自动清源: {source_file}")
             return
 
         source_path = Path(source_file)
-        # 2) 软链接一律不清源
         try:
             if os.path.islink(str(source_path)) or not source_path.is_file():
                 self._log(f"🛡 源路径不是普通文件，跳过自动清源: {source_path}")
                 return
+        except OSError as exc:
+            self._log(f"⚠ 检查源文件失败，跳过自动清源: {source_file} - {exc}")
+            return
+
+        if target_type in ("OPENLIST", "WEBDAV"):
+            import posixpath as _posixpath
+            remote_target = _posixpath.normpath("/" + str(target_file).replace("\\", "/").lstrip("/"))
+            try:
+                source_stat = os.lstat(str(source_path))
+                source_hash = sha256_file(source_path)
+                target_identity = compute_remote_target_identity(task)
+            except OSError as exc:
+                self._log(f"⚠ 计算远端清源证据失败，跳过自动清源: {source_file} - {exc}")
+                return
+
+            try:
+                self.db.add_delete_record_v2(
+                    task_id=task.id,
+                    run_id=run_id,
+                    source_path=str(source_path),
+                    source_size=int(getattr(source_stat, "st_size", 0) or 0),
+                    source_mtime_ns=int(getattr(source_stat, "st_mtime_ns", 0) or 0),
+                    source_inode=int(getattr(source_stat, "st_ino", 0) or 0),
+                    source_hash=source_hash,
+                    target_path=remote_target,
+                    target_identity=target_identity,
+                    target_hash=f"remote_size:{int(getattr(source_stat, 'st_size', 0) or 0)}",
+                    delete_at=delete_at.isoformat(),
+                    delete_parent=bool(getattr(task, "delete_parent", False)),
+                    time_base=base_type,
+                    state="PENDING_VERIFIED",
+                    reason="等待到期后核对本地哈希与远端文件",
+                )
+            except Exception as e:
+                self._log(f"⚠ 登记远端可复核清理失败: {source_file} - {e}")
+            return
+
+        target_path = Path(target_file)
+        try:
             if os.path.islink(str(target_path)) or not target_path.is_file():
                 self._log(f"🛡 目标路径不是普通文件，跳过自动清源: {target_path}")
                 return
         except OSError as exc:
-            self._log(f"⚠ 检查源/目标失败，跳过自动清源: {source_file} - {exc}")
+            self._log(f"⚠ 检查目标失败，跳过自动清源: {source_file} - {exc}")
             return
 
         # 3) 计算并比对源/目标 SHA-256（删除授权必须有强证据）
@@ -510,6 +550,19 @@ class TaskScheduler:
         scanning = bool(stats.get("scanning"))
         discovered = int(stats.get("discovered", stats.get("scanned", 0)) or 0)
 
+        current_file = str(stats.get("current_file") or "")
+        current_size = int(stats.get("current_size", 0) or 0)
+        bytes_done = int(stats.get("bytes_done", 0) or 0)
+        elapsed_sec = float(stats.get("elapsed_sec", 0.0) or 0.0)
+        speed_bps = int(bytes_done / elapsed_sec) if elapsed_sec >= 0.5 and bytes_done > 0 else 0
+
+        telemetry = {
+            "current_file": current_file,
+            "current_size": current_size,
+            "bytes_done": bytes_done,
+            "elapsed_sec": elapsed_sec,
+            "speed_bps": speed_bps,
+        }
         if scanning:
             # 扫描阶段总量未知：展示不确定进度，避免 0% 卡死观感
             progress = {
@@ -521,6 +574,7 @@ class TaskScheduler:
                 "scanning": True,
                 "discovered": discovered,
                 "percent": None,
+                **telemetry,
             }
         else:
             percent = (done / total * 100) if total > 0 else 0
@@ -533,6 +587,7 @@ class TaskScheduler:
                 "scanning": False,
                 "discovered": discovered,
                 "percent": round(percent, 1),
+                **telemetry,
             }
         self.task_progress[task_id] = progress
 
@@ -1791,7 +1846,9 @@ class TaskScheduler:
                     size_max_bytes=task.size_max_bytes,
                     suffix_mode=task.suffix_mode,
                     suffix_list=task.suffix_list,
-                    file_result_callback=lambda src, dst, result: self._on_file_synced_fast(task, src, result),
+                    file_result_callback=lambda src, dst, result: self._on_file_synced_fast(
+                        task, src, result, dst, run_id
+                    ),
                     retry_count=retry_count
                 )
             elif getattr(task, "target_type", "LOCAL") == "OPENLIST":
@@ -1816,7 +1873,9 @@ class TaskScheduler:
                     size_max_bytes=task.size_max_bytes,
                     suffix_mode=task.suffix_mode,
                     suffix_list=task.suffix_list,
-                    file_result_callback=lambda src, dst, result: self._on_file_synced_fast(task, src, result),
+                    file_result_callback=lambda src, dst, result: self._on_file_synced_fast(
+                        task, src, result, dst, run_id
+                    ),
                     retry_count=retry_count
                 )
             else:

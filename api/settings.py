@@ -501,6 +501,34 @@ def api_openlist_browse():
     })
 
 
+@settings_bp.route('/openlist/mkdir', methods=['POST'])
+def api_openlist_mkdir():
+    """在已配置的 OpenList 实例中创建目录（仅管理员路由）。"""
+    data = request.get_json(silent=True) or {}
+    raw_path = str(data.get('path') or '').strip()
+    if not raw_path:
+        return jsonify({'success': False, 'error': '目录路径不能为空'}), 400
+    parts = [part for part in raw_path.replace('\\', '/').split('/') if part and part != '.']
+    if '..' in parts:
+        return jsonify({'success': False, 'error': '路径不允许包含 ..'}), 400
+    if not parts:
+        return jsonify({'success': False, 'error': '不能创建根目录'}), 400
+    norm_path = '/' + '/'.join(parts)
+
+    config = load_openlist_config()
+    if not (config.get('url') or '').strip():
+        return jsonify({'success': False, 'error': '请先配置 OpenList 服务器'}), 400
+
+    client = create_openlist_client(config)
+    try:
+        client.ensure_dir(norm_path)
+        return jsonify({'success': True, 'path': norm_path})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': _safe_error(exc)}), 400
+    finally:
+        client.close()
+
+
 def _login_openlist(url: str, username: str, password: str) -> dict:
     """登录 OpenList"""
     try:

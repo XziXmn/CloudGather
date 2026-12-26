@@ -210,8 +210,11 @@ def list_backups(config_dir, backups_dir=None) -> List[Dict[str, Any]]:
     for entry in root.iterdir():
         if not entry.is_dir() or entry.name.startswith(".tmp_"):
             continue
-        manifest, _error = safe_load_json(entry / MANIFEST_FILENAME, default=None)
-        if not isinstance(manifest, dict):
+        manifest_path = entry / MANIFEST_FILENAME
+        if not manifest_path.is_file():
+            continue
+        manifest, _error = safe_load_json(manifest_path, default=None)
+        if not isinstance(manifest, dict) or not manifest:
             continue
         files = manifest.get("files")
         if not isinstance(files, list):

@@ -42,6 +42,24 @@ class LogManager:
 
     def attach_file_handler(self, file_handler):
         self.file_handler = file_handler
+        path = getattr(file_handler, "baseFilename", None)
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                lines = [
+                    line.replace("\x00", "").rstrip("\r\n")
+                    for line in handle.readlines()
+                    if line.strip()
+                ]
+            if not lines:
+                return
+            tail = lines[-self.max_logs:]
+            with self._lock:
+                if not self._buffers.get("general"):
+                    self._buffers["general"] = tail
+        except OSError:
+            pass
 
     def log(self, message: str):
         """记录一条日志：写入 general 缓冲、当前任务缓冲以及文件日志。"""

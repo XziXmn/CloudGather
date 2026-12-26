@@ -26,7 +26,7 @@ body.cards #list,body.desk #list{display:grid;grid-template-columns:repeat(2,min
 .dest:last-child{text-align:right;justify-content:flex-end;flex-direction:row-reverse}
 .dest:last-child>div{margin-left:auto}
 .wire{position:relative;width:20%;color:var(--sub)}
-.wire svg{width:100%;height:22px}.wire.w0{color:var(--blue)}.wire.w1{color:var(--suc,#39ad91)}.wire.w4{color:#dc5361}
+.wire svg{width:100%;height:22px}.wire.w0{color:var(--blue)}.wire.w1{color:var(--suc,#39ad91)}.wire.w4{color:#dc5361}.wire.w5{color:#d4821c}
 .w0 i{width:7px;height:7px;border-radius:50%;background:currentColor;position:absolute;top:calc(50% - 3.5px);left:0;box-shadow:0 0 0 4px color-mix(in srgb,currentColor 14%,var(--bg));animation:moveDot 2.2s ease-in-out infinite}
 @keyframes moveDot{0%{left:0;opacity:0}15%,80%{opacity:1}100%{left:92%;opacity:0}}
 .bottom{gap:16px;justify-content:space-between;border-top:1px solid var(--line);padding-top:16px}
@@ -42,6 +42,7 @@ body.desk #list{grid-template-columns:minmax(245px,32%) 1fr;gap:28px}
 .desk.mountain .hero{background:var(--hi)}
 .desk.mountain .hero *{color:var(--ink)}
 .rail{display:flex;flex-direction:column;gap:7px;align-self:start}
+@media(min-width:901px){body.desk .rail{position:sticky;top:20px;max-height:calc(100dvh - 110px);overflow-y:auto;padding-right:4px;scrollbar-width:thin}}
 .rail button{width:100%;text-align:left;justify-content:flex-start;height:83px;gap:14px;padding:14px;border-radius:15px}
 .rail button.picked{background:var(--hi);color:var(--ink)}
 .rail .state{font-size:13px;margin-top:4px}

@@ -306,7 +306,8 @@ class OpenListClient:
 
         while True:
             payload, error = self.list_dir_strict(
-                normalized, page=page, per_page=per_page, refresh=refresh
+                normalized, page=page, per_page=per_page, refresh=refresh,
+                quiet_not_found=(page == 1),
             )
             if error is not None or payload is None:
                 if page == 1 and self._is_not_found_message(error):
@@ -427,7 +428,8 @@ class OpenListClient:
             "As-Task": "true" if as_task else "false",
             "Overwrite": "true" if overwrite else "false",
         })
-        read_timeout = max(300, int(self.timeout) * 10)
+        size_allowance = int(local_size // (1024 * 1024)) + 300
+        read_timeout = min(14400, max(600, int(self.timeout) * 10, size_allowance))
 
         try:
             with open(local_file, "rb") as file_obj:
@@ -439,14 +441,18 @@ class OpenListClient:
                     allow_redirects=False,
                 )
         except (requests.RequestException, OSError) as exc:
-            after = self._safe_info(remote_path, refresh=True)
-            if (
-                not overwrite
-                and after is not None
-                and not after.get("is_dir")
-                and after.get("size") == local_size
-            ):
-                return {"status": "reconciled", "size": local_size}
+            if not overwrite:
+                try:
+                    after = self.info(remote_path, refresh=True)
+                except Exception:
+                    raise OpenListUncertainCommitError(
+                        f"OpenList 上传响应丢失且结果不确定: {remote_path}"
+                    ) from exc
+                if after is None:
+                    # 确证远端未落地：抛出普通异常交由上层按 retry_count 安全重试
+                    raise exc
+                if not after.get("is_dir") and after.get("size") == local_size:
+                    return {"status": "reconciled", "size": local_size}
             raise OpenListUncertainCommitError(
                 f"OpenList 上传响应丢失且结果不确定: {remote_path}"
             ) from exc
@@ -478,7 +484,8 @@ class OpenListClient:
         path: str,
         page: int = 1,
         per_page: int = 100,
-        refresh: bool = False
+        refresh: bool = False,
+        quiet_not_found: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """严格列目录：任何失败都返回 (None, 错误摘要)，绝不伪装成空目录。"""
         try:
@@ -509,7 +516,8 @@ class OpenListClient:
 
         if not isinstance(data, dict) or data.get('code') != 200:
             message = data.get('message', '未知错误') if isinstance(data, dict) else '未知错误'
-            logging.warning(f"⚠️ 列目录失败: {path} - {message}")
+            if not (quiet_not_found and self._is_not_found_message(message)):
+                logging.warning(f"⚠️ 列目录失败: {path} - {message}")
             return None, str(message)
 
         payload = data.get('data')

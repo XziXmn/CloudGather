@@ -6,6 +6,12 @@ let olAuthMode = 'token';
 let olFilterText = '';
 let logSubTab = 'runs'; // runs | logs | history
 let logTaskFilter = 'general';
+let logRunTaskFilter = '';
+let logRunStateFilter = '';
+let logHideEmptyRuns = true;
+let logHistTaskFilter = '';
+let logAutoRefresh = false;
+let logTextSearch = '';
 let logSearch = '';
 let runsCache = [];
 let fileLogsCache = [];
@@ -63,10 +69,13 @@ function renderOpenListPage() {
                     '<div class="flex" style="gap:10px; flex-wrap:wrap; margin-bottom:14px;">' +
                         '<div id="ol-crumb-bar" class="crumb" style="margin:0; border:0; padding:0; flex:1;"></div>' +
                         '<div class="tools">' +
-                            '<input id="ol-filter-input" value="' + esc(olFilterText) + '" placeholder="筛选目录" style="margin:0; width:150px; padding:7px 10px;" oninput="olFilterText=this.value; renderOpenListEntries()">' +
-                            '<button onclick="copyText(olBrowsePath)" title="复制当前路径">' + ic('copy', 16) + '</button>' +
+                            (olBrowsePath && olBrowsePath !== '/' ? '<button type="button" onclick="olGoParent()" title="返回上一级">上一级</button>' : '') +
+                            (olState.connected && olBrowsePath && olBrowsePath !== '/' ? '<button type="button" onclick="olMkdirPrompt()" title="新建文件夹">' + ic('folderPlus', 16) + '新建</button>' : '') +
+                            '<input id="ol-filter-input" value="' + esc(olFilterText) + '" placeholder="筛选目录" style="margin:0; width:140px; padding:7px 10px;" oninput="olFilterText=this.value; renderOpenListEntries()">' +
+                            '<button type="button" onclick="copyText(olBrowsePath)" title="复制当前路径">' + ic('copy', 16) + '</button>' +
                         '</div>' +
                     '</div>' +
+                    '<div id="ol-entries-meta" class="muted" style="font-size:12.5px;margin-bottom:10px;"></div>' +
                     '<div id="ol-entries-box"></div>' +
                 '</div>' +
             '</div>' +
@@ -169,19 +178,52 @@ function renderOpenListCrumb() {
     bar.innerHTML = segs.join('');
 }
 
+function olGoParent() {
+    const parts = (olBrowsePath || '/').split('/').filter(Boolean);
+    parts.pop();
+    browseOpenList(parts.length ? '/' + parts.join('/') : '/');
+}
+
+async function olMkdirPrompt() {
+    const name = prompt('在 ' + olBrowsePath + ' 下新建文件夹名称：');
+    const clean = (name || '').trim();
+    if (!clean) return;
+    if (clean.includes('/') || clean.includes('\\') || clean === '..') {
+        toast('文件夹名称不能包含斜杠或 ..');
+        return;
+    }
+    const target = (olBrowsePath === '/' ? '' : olBrowsePath.replace(/\/$/, '')) + '/' + clean;
+    const res = await api('/api/openlist/mkdir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: target }),
+    });
+    if (!res.success) { toast(res.error || '创建失败'); return; }
+    toast('已创建目录：' + clean);
+    await browseOpenList(olBrowsePath, true);
+}
+
 function renderOpenListEntries() {
     const box = $('#ol-entries-box');
+    const meta = $('#ol-entries-meta');
     if (!box) return;
     if (!olState.configured) {
+        if (meta) meta.textContent = '';
         box.innerHTML = '<div class="empty-note">尚未配置 OpenList，请在左侧填入服务器地址与令牌后保存。</div>';
         return;
     }
     if (!olState.connected) {
+        if (meta) meta.textContent = '';
         box.innerHTML = '<div class="empty-note">无法读取目录：' + esc(olState.error || '请检查地址或令牌') + '</div>';
         return;
     }
     const kw = (olFilterText || '').trim().toLowerCase();
     const list = olBrowseItems.filter((it) => !kw || (it.name || '').toLowerCase().includes(kw));
+    const dirCount = list.filter((i) => i.is_dir).length;
+    const fileCount = list.length - dirCount;
+    if (meta) {
+        meta.textContent = '共 ' + dirCount + ' 个目录 · ' + fileCount + ' 个文件' + (kw ? '（已筛选）' : '');
+    }
     if (!list.length) {
         box.innerHTML = '<div class="empty-note">当前目录为空或没有匹配项</div>';
         return;
@@ -229,7 +271,10 @@ function renderOpenListEntries() {
                 (it.modified ? ' · ' + fmtTime(it.modified) : '') +
                 '</small>' +
                 '</div>' +
-                '<button onclick="copyText(\'' +
+                (it.is_dir
+                    ? '<button type="button" onclick="openTaskEditor(null, false, 0, { target_type: \'OPENLIST\', target_path: \'' + escJs(it.path) + '\' })">设为备份目标</button>'
+                    : '') +
+                '<button type="button" onclick="copyText(\'' +
                 escJs(it.path) +
                 '\')">复制路径</button>' +
                 '</div>'
@@ -243,9 +288,9 @@ async function renderToolboxPage() {
         '<section class="page focus">' +
             '<div class="sec-head"><h1>工具箱</h1><small>安全清理、Bot 授权、在线备份与存储健康</small></div>' +
             '<div class="hub">' +
-                '<button onclick="go(1)"><span class="folder tone0">' + ic('cloud', 23) + '</span><b>OpenList 网关</b><small>' + (olState.connected ? '已连接 · 查看目录' : '前往配置') + '</small></button>' +
-                '<button onclick="openCleanupDialog()"><span class="folder tone2">' + ic('shield', 23) + '</span><b>清理队列复核</b><small>预览与执行可复核清源</small></button>' +
-                '<button onclick="openBotDialog()"><span class="folder tone1">' + ic('robot', 23) + '</span><b>智能 Bot 接入</b><small>凭据、写开关与审计</small></button>' +
+                '<button onclick="go(1)"><span class="folder tone0">' + ic('cloud', 23) + '</span><b>OpenList 网关</b><small id="hub-ol">' + (olState.connected ? '已连接 · ' + (olState.latency_ms ?? '-') + 'ms' : '前往配置') + '</small></button>' +
+                '<button onclick="openCleanupDialog()"><span class="folder tone2">' + ic('shield', 23) + '</span><b>清理队列复核</b><small id="hub-del">正在统计...</small></button>' +
+                '<button onclick="openBotDialog()"><span class="folder tone1">' + ic('robot', 23) + '</span><b>智能 Bot 接入</b><small id="hub-bot">正在统计...</small></button>' +
             '</div>' +
             '<div class="sec-head" style="margin-bottom:10px;"><h2>配置与数据库备份</h2>' +
                 '<div class="tools">' +
@@ -256,10 +301,61 @@ async function renderToolboxPage() {
             '<div id="bk-list"></div>' +
             '<h2 style="margin-top:34px; margin-bottom:12px;">存储健康与主机资源</h2>' +
             '<div id="health-box"></div>' +
-            '<p class="muted" style="margin-top:24px;">媒体刮削与网盘订阅尚未接入后端，将在后续版本支持。</p>' +
+            '<div class="panel-box" style="margin-top:26px;">' +
+                '<div class="flex" style="flex-wrap:wrap;gap:12px;">' +
+                    '<div><h3>运维与诊断</h3><small>导出不含密码与令牌的脱敏 JSON 快照，方便排查问题或反馈 Bug</small></div>' +
+                    '<div class="tools">' +
+                        '<button type="button" onclick="refreshAll().then(()=>renderToolboxPage())">' + ic('sync', 15) + '刷新全站状态</button>' +
+                        '<button type="button" onclick="exportDiagnostics()">' + ic('download', 15) + '导出脱敏诊断</button>' +
+                    '</div>' +
+                '</div>' +
+            '</div>' +
         '</section>';
 
-    await Promise.all([loadBackupsList(), loadHealthBox()]);
+    await Promise.all([loadBackupsList(), loadHealthBox(), loadToolboxBadges()]);
+}
+
+async function loadToolboxBadges() {
+    const [delRes, botRes] = await Promise.all([api('/api/deletions/preview'), api('/api/settings/bot')]);
+    const delEl = $('#hub-del');
+    if (delEl && delRes && delRes.summary) {
+        const s = delRes.summary;
+        delEl.textContent = '待复核 ' + (s.total || 0) + ' · 可清理 ' + (s.allow || 0);
+    }
+    const botEl = $('#hub-bot');
+    if (botEl && botRes && botRes.success) {
+        const count = (botRes.principals || []).length;
+        botEl.textContent = (botRes.enabled ? '已开启' : '已关闭') + ' · ' + count + ' 个凭据';
+    }
+}
+
+async function exportDiagnostics() {
+    const payload = {
+        exported_at: new Date().toISOString(),
+        version: statusData.version || '-',
+        is_docker: !!statusData.is_docker,
+        running: !!statusData.running,
+        system: statusData.system || {},
+        execution_pool: statusData.execution_pool || {},
+        storage_health: statusData.storage_health || [],
+        openlist: { configured: olState.configured, connected: olState.connected, url: olState.url, latency_ms: olState.latency_ms, error: olState.error },
+        tasks: allTasks.map((t) => ({
+            id: t.id, name: t.name, kind: t.kind, target_type: t.targetType,
+            enabled: t.enabled, state: states[t.stateCode], schedule: t.schedRaw,
+            src: t.src, dst: t.dst, last_run_time: t.lastRunTime, stats: t.stats, last_error: t.lastError,
+        })),
+        recent_runs: allRunsCache.slice(0, 20),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'cloudgather-diagnostics-' + new Date().toISOString().slice(0, 10) + '.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出脱敏诊断文件');
 }
 
 async function loadBackupsList() {
@@ -329,12 +425,22 @@ async function loadHealthBox() {
     const box = $('#health-box');
     if (!box) return;
     const sys = statusData.system || {};
+    const pool = statusData.execution_pool || {};
     const health = statusData.storage_health || [];
+    const meterCls = (pct) => pct >= 85 ? 'err' : (pct >= 70 ? 'warn' : '');
+    const cpuPct = Math.round(sys.cpu_percent || 0);
+    const memPct = Math.round(sys.memory_percent || 0);
+    const diskPct = Math.round(sys.disk_percent || 0);
+    const activeW = Number(pool.active_count || 0);
+    const maxW = Math.max(1, Number(pool.max_workers || 2));
+    const poolPct = Math.min(100, Math.round((activeW / maxW) * 100));
+
     const kvs =
         '<div class="kv-grid">' +
-        '<div class="kv-item"><small>CPU</small><strong>' + Math.round(sys.cpu_percent || 0) + '%</strong></div>' +
-        '<div class="kv-item"><small>内存</small><strong>' + Math.round(sys.memory_percent || 0) + '%</strong></div>' +
-        '<div class="kv-item"><small>磁盘</small><strong>' + Math.round(sys.disk_percent || 0) + '%</strong></div>' +
+        '<div class="kv-item"><small>CPU 占用</small><strong>' + cpuPct + '%</strong><div class="meter"><i class="' + meterCls(cpuPct) + '" style="width:' + cpuPct + '%"></i></div></div>' +
+        '<div class="kv-item"><small>内存 · ' + fmtBytes(sys.memory_used) + ' / ' + fmtBytes(sys.memory_total) + '</small><strong>' + memPct + '%</strong><div class="meter"><i class="' + meterCls(memPct) + '" style="width:' + memPct + '%"></i></div></div>' +
+        '<div class="kv-item"><small>磁盘 · 可用 ' + fmtBytes(sys.disk_free) + '</small><strong>' + diskPct + '%</strong><div class="meter"><i class="' + meterCls(diskPct) + '" style="width:' + diskPct + '%"></i></div></div>' +
+        '<div class="kv-item"><small>执行池槽位</small><strong>' + activeW + ' / ' + maxW + '</strong><div class="meter"><i style="width:' + poolPct + '%"></i></div></div>' +
         '</div>';
     const listHtml = health.length
         ? health
@@ -356,29 +462,45 @@ async function loadHealthBox() {
     box.innerHTML = kvs + listHtml;
 }
 
+let cleanupTaskFilter = '';
+
 async function openCleanupDialog() {
     dialog('清理队列预览与复核', '<div class="empty-note">正在加载...</div>');
-    const res = await api('/api/deletions/preview');
+    const url = '/api/deletions/preview' + (cleanupTaskFilter ? '?task_id=' + encodeURIComponent(cleanupTaskFilter) : '');
+    const res = await api(url);
     if (!res.success) {
         dialog('清理队列预览与复核', '<div class="empty-note">' + esc(res.error || '加载失败') + '</div>');
         return;
     }
     const sum = res.summary || {};
     const items = res.items || [];
+    const decisionMap = {
+        ALLOW: ['ok', '可清理'],
+        DEFER: ['run', '未到期'],
+        KEEP: ['warn', '保留'],
+        INVALIDATE: ['', '已失效'],
+    };
+    const taskOpts = [
+        '<option value="" ' + (!cleanupTaskFilter ? 'selected' : '') + '>全部任务</option>',
+        ...allTasks.filter((t) => t.kind === 'sync').map((t) => '<option value="' + esc(t.id) + '" ' + (cleanupTaskFilter === t.id ? 'selected' : '') + '>' + esc(t.name) + '</option>'),
+    ].join('');
     const rows = items.length
         ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>源文件</th><th>结论</th><th>原因</th><th></th></tr></thead><tbody>' +
           items
               .map(
-                  (it) =>
-                      '<tr><td class="mono" style="font-size:12px">' +
-                      esc(it.source_path) +
-                      '</td><td><span class="pill-tag">' +
-                      esc(it.decision) +
-                      '</span></td><td><small>' +
-                      esc(it.reason || '-') +
-                      '</small></td><td>' +
-                      (it.record_id ? '<button onclick="dismissDel(' + Number(it.record_id) + ')">忽略</button>' : '') +
-                      '</td></tr>'
+                  (it) => {
+                      const [dc, dl] = decisionMap[it.decision] || ['', it.decision];
+                      return '<tr><td class="mono" style="font-size:12px">' +
+                          esc(it.source_path) +
+                          (it.task_name ? '<br><small>' + esc(it.task_name) + '</small>' : '') +
+                          '</td><td><span class="pill-tag ' + dc + '">' +
+                          esc(dl) +
+                          '</span></td><td><small>' +
+                          esc(it.reason || '-') +
+                          '</small></td><td>' +
+                          (it.record_id ? '<button onclick="dismissDel(' + Number(it.record_id) + ')">忽略</button>' : '') +
+                          '</td></tr>';
+                  }
               )
               .join('') +
           '</tbody></table></div>'
@@ -386,18 +508,18 @@ async function openCleanupDialog() {
 
     dialog(
         '清理队列预览与复核',
-        '<div class="hint">' +
-            ic('shield', 18) +
-            (res.enable_verified_delete ? '自动清源开关已开启（仅删除复核通过记录）' : '自动清源开关已关闭，仅只读预览') +
-            '</div>' +
-            '<div class="kv-grid">' +
+        '<div class="flex" style="gap:10px;flex-wrap:wrap;margin-top:12px;">' +
+            '<div class="hint" style="margin:0;flex:1;">' + ic('shield', 18) + (res.enable_verified_delete ? '自动清源总开关已开启' : '自动清源总开关已关闭（仅预览）') + '</div>' +
+            '<div class="select" style="width:170px;"><select onchange="cleanupTaskFilter=this.value;openCleanupDialog()" style="margin:0;">' + taskOpts + '</select>' + ic('down', 15) + '</div>' +
+        '</div>' +
+        '<div class="kv-grid">' +
             '<div class="kv-item"><small>可清理</small><strong>' + (sum.allow || 0) + '</strong></div>' +
             '<div class="kv-item"><small>未到期</small><strong>' + (sum.defer || 0) + '</strong></div>' +
             '<div class="kv-item"><small>保留</small><strong>' + (sum.keep || 0) + '</strong></div>' +
             '<div class="kv-item"><small>遗留冻结</small><strong>' + (sum.legacy_frozen || 0) + '</strong></div>' +
-            '</div>' +
-            rows +
-            '<div class="foot"><button onclick="modal.close()">关闭</button><button class="primary" onclick="runVerifiedDel()">执行已通过复核清理</button></div>'
+        '</div>' +
+        rows +
+        '<div class="foot"><button onclick="modal.close()">关闭</button><button class="primary" onclick="runVerifiedDel()">执行已通过复核清理</button></div>'
     );
 }
 
@@ -448,8 +570,8 @@ async function openBotDialog(newToken = null) {
 
     dialog(
         '智能 Bot 接入',
-        '<div class="log flex"><span>启用 Bot 接口</span><button role="switch" class="' + (res.enabled ? 'primary' : '') + '" onclick="saveBotFlags(' + !res.enabled + ',' + !!res.write_enabled + ')">' + (res.enabled ? '已开启' : '已关闭') + '</button></div>' +
-            '<div class="log flex"><span>允许启动非破坏性任务</span><button role="switch" class="' + (res.write_enabled ? 'primary' : '') + '" onclick="saveBotFlags(' + !!res.enabled + ',' + !res.write_enabled + ')">' + (res.write_enabled ? '已开启' : '已关闭') + '</button></div>' +
+        '<div class="log flex"><span>启用 Bot 接口</span>' + switchBtnHtml('', res.enabled, 'saveBotFlags(' + !res.enabled + ',' + !!res.write_enabled + ')', '启用 Bot 接口') + '</div>' +
+            '<div class="log flex"><span>允许启动非破坏性任务</span>' + switchBtnHtml('', res.write_enabled, 'saveBotFlags(' + !!res.enabled + ',' + !res.write_enabled + ')', '允许启动非破坏性任务') + '</div>' +
             tokenBanner +
             '<div class="form-row-2" style="margin-top:14px;">' +
                 '<label style="margin:0">凭据名称<input id="bot-name" placeholder="例如：影音助手"></label>' +
@@ -523,10 +645,54 @@ async function openBotAudit() {
 
 // ==================== 页面 3：运行日志与运行记录 ====================
 async function renderLogsPage() {
-    const options = [
+    clearInterval(logPageTimer);
+    logPageTimer = null;
+
+    const logOptions = [
         '<option value="general" ' + (logTaskFilter === 'general' ? 'selected' : '') + '>全局日志</option>',
         ...allTasks.map((t) => '<option value="' + esc(t.id) + '" ' + (logTaskFilter === t.id ? 'selected' : '') + '>' + esc(t.name) + '</option>'),
     ].join('');
+    const taskFilterOptions = [
+        '<option value="">全部任务</option>',
+        ...allTasks.map((t) => '<option value="' + esc(t.id) + '" ' + ((logSubTab === 'runs' ? logRunTaskFilter : logHistTaskFilter) === t.id ? 'selected' : '') + '>' + esc(t.name) + '</option>'),
+    ].join('');
+
+    let toolbar = '';
+    if (logSubTab === 'runs') {
+        toolbar =
+            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
+                '<div class="tools" style="flex-wrap:wrap;">' +
+                    '<div class="select" style="width:160px;"><select onchange="logRunTaskFilter=this.value; renderLogBody()" style="margin:0;padding:8px 28px 8px 10px;">' + taskFilterOptions + '</select>' + ic('down', 15) + '</div>' +
+                    '<div class="select" style="width:155px;"><select onchange="logRunStateFilter=this.value; renderLogBody()" style="margin:0;padding:8px 28px 8px 10px;">' +
+                        '<option value="" ' + (!logRunStateFilter ? 'selected' : '') + '>全部状态</option>' +
+                        '<option value="ISSUE" ' + (logRunStateFilter === 'ISSUE' ? 'selected' : '') + '>异常与待核对</option>' +
+                        '<option value="SUCCEEDED" ' + (logRunStateFilter === 'SUCCEEDED' ? 'selected' : '') + '>已完成</option>' +
+                        '<option value="ACTIVE" ' + (logRunStateFilter === 'ACTIVE' ? 'selected' : '') + '>运行/排队中</option>' +
+                    '</select>' + ic('down', 15) + '</div>' +
+                    '<button type="button" class="pill-toggle ' + (logHideEmptyRuns ? 'on' : '') + '" onclick="logHideEmptyRuns=!logHideEmptyRuns; renderLogsPage()">' + (logHideEmptyRuns ? '已隐藏空跑' : '显示全部空跑') + '</button>' +
+                '</div>' +
+                '<div class="tools">' +
+                    '<input id="find" placeholder="搜索任务或错误..." value="' + esc(logSearch) + '" style="margin:0;width:190px;padding:7px 10px;" oninput="logSearch=this.value; renderLogBody()">' +
+                    '<button type="button" onclick="loadLogsContent()">刷新</button>' +
+                '</div>' +
+            '</div>';
+    } else if (logSubTab === 'logs') {
+        toolbar =
+            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
+                '<div class="tools" style="flex-wrap:wrap;">' +
+                    '<div class="select" style="width:185px;"><select onchange="logTaskFilter=this.value; loadLogsContent()" style="margin:0;padding:8px 28px 8px 10px;">' + logOptions + '</select>' + ic('down', 15) + '</div>' +
+                    '<input placeholder="过滤关键字..." value="' + esc(logTextSearch) + '" style="margin:0;width:170px;padding:7px 10px;" oninput="logTextSearch=this.value; renderLogBody()">' +
+                    '<button type="button" class="pill-toggle ' + (logAutoRefresh ? 'on' : '') + '" onclick="toggleLogAutoRefresh()">' + (logAutoRefresh ? '自动刷新：开' : '自动刷新：关') + '</button>' +
+                '</div>' +
+                '<div class="tools"><button type="button" onclick="loadLogsContent()">刷新</button><button type="button" onclick="clearTaskLogs()">清空</button></div>' +
+            '</div>';
+    } else {
+        toolbar =
+            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
+                '<div class="select" style="width:180px;"><select onchange="logHistTaskFilter=this.value; loadLogsContent()" style="margin:0;padding:8px 28px 8px 10px;">' + taskFilterOptions + '</select>' + ic('down', 15) + '</div>' +
+                '<div class="tools"><input id="find" placeholder="搜索路径或状态..." value="' + esc(logSearch) + '" style="margin:0;width:210px;padding:7px 10px;" oninput="logSearch=this.value; renderLogBody()"><button type="button" onclick="loadLogsContent()">刷新</button></div>' +
+            '</div>';
+    }
 
     main.innerHTML =
         '<section class="page focus">' +
@@ -537,49 +703,115 @@ async function renderLogsPage() {
                     '<button class="' + (logSubTab === 'history' ? 'on' : '') + '" onclick="logSubTab=\'history\'; renderLogsPage()">文件明细</button>' +
                 '</div>' +
             '</div>' +
-            (logSubTab === 'logs'
-                ? '<div class="tools" style="margin-bottom:12px;"><div class="select" style="width:220px;"><select onchange="logTaskFilter=this.value; loadLogsContent()" style="margin:0;">' + options + '</select>' + ic('down', 15) + '</div><button onclick="loadLogsContent()">刷新</button><button onclick="clearTaskLogs()">清空</button></div>'
-                : '<input id="find" placeholder="搜索..." value="' + esc(logSearch) + '" oninput="logSearch=this.value; renderLogBody()">') +
+            toolbar +
             '<div id="log-page-body"></div>' +
         '</section>';
 
     await loadLogsContent();
+    if (logSubTab === 'logs' && logAutoRefresh && page === 3) {
+        logPageTimer = setInterval(() => {
+            if (page !== 3 || logSubTab !== 'logs') { clearInterval(logPageTimer); logPageTimer = null; return; }
+            loadLogsContent(true);
+        }, 2500);
+    }
 }
 
-async function loadLogsContent() {
+function toggleLogAutoRefresh() {
+    logAutoRefresh = !logAutoRefresh;
+    renderLogsPage();
+}
+
+async function loadLogsContent(keepScroll = false) {
     if (logSubTab === 'runs') {
-        const res = await api('/api/runs?limit=100');
+        const res = await api('/api/runs?limit=200');
         runsCache = res.runs || [];
     } else if (logSubTab === 'logs') {
         const res = await api('/api/logs?task_id=' + encodeURIComponent(logTaskFilter));
         fileLogsCache = res.logs || [];
     } else {
-        const res = await api('/api/history?limit=100');
+        const q = '/api/history?limit=120' + (logHistTaskFilter ? '&task_id=' + encodeURIComponent(logHistTaskFilter) : '');
+        const res = await api(q);
         fileHistoryCache = res.history || [];
     }
-    renderLogBody();
+    renderLogBody(keepScroll);
 }
 
-function renderLogBody() {
+function openRunDetail(runId) {
+    const r = runsCache.find((x) => x.run_id === runId);
+    if (!r) return;
+    const st = r.stats || {};
+    const sk = calcSkipped(st);
+    const stCls = (r.state === 'SUCCEEDED' || r.state === 'SUCCESS') ? 'ok'
+        : ['RUNNING', 'QUEUED', 'CHECKING'].includes(r.state) ? 'run'
+        : ['PARTIAL_FAILED', 'NEEDS_RECONCILE'].includes(r.state) ? 'warn'
+        : (r.error_code || r.state === 'FAILED') ? 'err' : '';
+    const errBox = (r.error_code || r.error_message)
+        ? '<div class="' + (stCls === 'warn' ? 'banner-warn' : 'banner-err') + '">' + ic('alert', 18) + '<div><b>' + esc(r.error_code || 'ERROR') + '</b>' + (r.error_message ? '<br>' + esc(r.error_message) : '') + '</div></div>'
+        : '';
+    dialog(
+        '运行详情',
+        '<div class="flex" style="margin-top:12px;"><div><h3>' + esc(r.task_name || r.task_id) + '</h3><small class="mono">' + esc(r.run_id) + '</small></div><span class="pill-tag ' + stCls + '">' + esc(runStateLabel(r.state)) + '</span></div>' +
+        errBox +
+        '<div class="kv-grid">' +
+            '<div class="kv-item"><small>成功</small><strong>' + (st.success || 0) + '</strong></div>' +
+            '<div class="kv-item"><small>跳过</small><strong>' + sk + '</strong></div>' +
+            '<div class="kv-item"><small>失败</small><strong>' + (st.failed || 0) + '</strong></div>' +
+            '<div class="kv-item"><small>待核对</small><strong>' + (st.uncertain || 0) + '</strong></div>' +
+        '</div>' +
+        '<div class="history">' +
+            '<div><small>触发方式</small><span>' + esc(triggerLabel(r.trigger_source)) + '</span></div>' +
+            '<div><small>开始时间</small><span>' + fmtTime(r.started_at || r.created_at) + '</span></div>' +
+            '<div><small>结束时间</small><span>' + fmtTime(r.finished_at) + '</span></div>' +
+            '<div><small>总耗时</small><span>' + fmtDuration(r.started_at, r.finished_at) + '</span></div>' +
+        '</div>' +
+        '<div class="foot"><button type="button" onclick="modal.close();logSubTab=\'logs\';logTaskFilter=\'' + escJs(r.task_id) + '\';renderLogsPage()">查看任务日志</button><button type="button" class="primary" onclick="modal.close()">关闭</button></div>'
+    );
+}
+
+function renderLogBody(keepScroll = false) {
     const box = $('#log-page-body');
     if (!box) return;
     const kw = (logSearch || '').trim().toLowerCase();
 
     if (logSubTab === 'runs') {
-        const list = runsCache.filter((r) => !kw || (r.task_name + ' ' + r.state + ' ' + (r.error_code || '')).toLowerCase().includes(kw));
-        if (!list.length) { box.innerHTML = '<div class="empty">暂无运行记录</div>'; return; }
+        let base = runsCache.filter((r) => {
+            if (logRunTaskFilter && r.task_id !== logRunTaskFilter) return false;
+            if (logRunStateFilter === 'ISSUE' && !['FAILED', 'PARTIAL_FAILED', 'NEEDS_RECONCILE'].includes(r.state)) return false;
+            if (logRunStateFilter === 'SUCCEEDED' && !['SUCCEEDED', 'SUCCESS'].includes(r.state)) return false;
+            if (logRunStateFilter === 'ACTIVE' && !['RUNNING', 'QUEUED', 'CHECKING', 'WAITING_RECOVERY'].includes(r.state)) return false;
+            if (kw && !(String(r.task_name || '') + ' ' + r.state + ' ' + (r.error_code || '') + ' ' + (r.error_message || '')).toLowerCase().includes(kw)) return false;
+            return true;
+        });
+        let hiddenEmpty = 0;
+        if (logHideEmptyRuns) {
+            base = base.filter((r) => {
+                const isSucc = r.state === 'SUCCEEDED' || r.state === 'SUCCESS';
+                const total = Number((r.stats || {}).total || 0);
+                if (isSucc && total === 0 && !r.error_code) {
+                    hiddenEmpty++;
+                    return false;
+                }
+                return true;
+            });
+        }
+        const emptyHint = hiddenEmpty > 0
+            ? '<div class="muted" style="font-size:12.5px;margin-bottom:8px;">已折叠 ' + hiddenEmpty + ' 条无变更空跑记录（0 文件），<button type="button" class="stat-btn" style="color:var(--blue);" onclick="logHideEmptyRuns=false;renderLogsPage()">展开全部</button></div>'
+            : '';
+        if (!base.length) { box.innerHTML = emptyHint + '<div class="empty">暂无匹配的运行记录</div>'; return; }
         box.innerHTML =
-            '<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>任务</th><th>触发</th><th>状态</th><th>统计</th><th></th></tr></thead><tbody>' +
-            list
+            emptyHint +
+            '<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>任务</th><th>触发</th><th>状态</th><th>耗时</th><th>统计</th><th></th></tr></thead><tbody>' +
+            base
                 .map((r) => {
                     const st = r.stats || {};
                     const sk = calcSkipped(st);
                     const canCancel = r.state === 'QUEUED' || r.state === 'WAITING_RECOVERY';
                     const stCls = (r.state === 'SUCCEEDED' || r.state === 'SUCCESS') ? 'ok'
                         : ['RUNNING', 'QUEUED', 'CHECKING'].includes(r.state) ? 'run'
-                        : (r.error_code || ['FAILED', 'PARTIAL_FAILED', 'NEEDS_RECONCILE'].includes(r.state)) ? 'err' : '';
+                        : ['PARTIAL_FAILED', 'NEEDS_RECONCILE'].includes(r.state) ? 'warn'
+                        : (r.error_code || r.state === 'FAILED') ? 'err' : '';
                     return (
-                        '<tr><td><small>' + fmtTime(r.created_at) + '</small></td><td><b>' + esc(r.task_name || r.task_id) + '</b></td><td><small>' + esc(triggerLabel(r.trigger_source)) + '</small></td><td><span class="pill-tag ' + stCls + '">' + esc(runStateLabel(r.state)) + '</span>' + (r.error_code ? '<br><small class="danger">' + esc(r.error_code) + '</small>' : '') + '</td><td><small>成功 ' + (st.success || 0) + ' · 跳过 ' + sk + ' · 失败 ' + (st.failed || 0) + '</small></td><td>' + (canCancel ? '<button onclick="cancelRunById(\'' + escJs(r.run_id) + '\')">取消</button>' : '') + '</td></tr>'
+                        '<tr class="tr-click" onclick="openRunDetail(\'' + escJs(r.run_id) + '\')"><td><small>' + fmtTime(r.created_at) + '</small></td><td><b>' + esc(r.task_name || r.task_id) + '</b></td><td><small>' + esc(triggerLabel(r.trigger_source)) + '</small></td><td><span class="pill-tag ' + stCls + '">' + esc(runStateLabel(r.state)) + '</span>' + (r.error_code ? '<br><small class="danger">' + esc(r.error_code) + '</small>' : '') + '</td><td><small>' + fmtDuration(r.started_at, r.finished_at) + '</small></td><td><small>成功 ' + (st.success || 0) + ' · 跳过 ' + sk + ' · 失败 ' + (st.failed || 0) + '</small></td><td onclick="event.stopPropagation()">' + (canCancel ? '<button onclick="cancelRunById(\'' + escJs(r.run_id) + '\')">取消</button>' : '') + '</td></tr>'
                     );
                 })
                 .join('') +
@@ -588,9 +820,14 @@ function renderLogBody() {
     }
 
     if (logSubTab === 'logs') {
-        box.innerHTML = '<div class="log-box">' + (fileLogsCache.length ? fileLogsCache.map((l) => esc(l)).join('\n') : '暂无日志') + '</div>';
+        const lkw = (logTextSearch || '').trim().toLowerCase();
+        const lines = lkw ? fileLogsCache.filter((l) => String(l).toLowerCase().includes(lkw)) : fileLogsCache;
+        const oldBox = box.querySelector('.log-box');
+        const prevTop = oldBox ? oldBox.scrollTop : 0;
+        const atBottom = oldBox ? (oldBox.scrollHeight - oldBox.scrollTop - oldBox.clientHeight < 40) : true;
+        box.innerHTML = '<div class="log-box">' + formatLogLines(lines) + '</div>';
         const lb = box.querySelector('.log-box');
-        if (lb) lb.scrollTop = lb.scrollHeight;
+        if (lb) lb.scrollTop = (!keepScroll || atBottom) ? lb.scrollHeight : prevTop;
         return;
     }
 
@@ -598,6 +835,7 @@ function renderLogBody() {
     if (!hist.length) { box.innerHTML = '<div class="empty">暂无文件记录</div>'; return; }
     const statusMap = {
         SUCCESS: ['ok', '成功'],
+        SYNCED: ['ok', '成功'],
         SKIPPED: ['', '跳过'],
         FAILED: ['err', '失败'],
         DELETED: ['', '已清理'],
@@ -629,25 +867,43 @@ async function cancelRunById(runId) {
 
 // ==================== 页面 4：系统设置 ====================
 async function renderSettingsPage() {
-    const sysRes = await api('/api/settings/system');
+    const [sysRes, wdRes] = await Promise.all([api('/api/settings/system'), api('/api/settings/webdav')]);
     const sys = sysRes.config || {};
-    const wdRes = await api('/api/settings/webdav');
     const wd = wdRes.config || {};
+    const schedRunning = !!statusData.running;
 
     main.innerHTML =
         '<section class="page focus">' +
-            '<h1>系统设置</h1>' +
-            '<div class="log flex">' + ic('cloud') + '<span>OpenList <small>' + (olState.connected ? '已连接 · ' + esc(olState.url) : '未连接') + '</small></span><button onclick="go(1)">前往设置</button></div>' +
-            '<div class="log flex"><span>界面外观</span><button onclick="theme()">' + skinNames[pref.skin] + '</button></div>' +
-            '<div class="log flex"><span>任务默认布局</span>' + viewbar() + '</div>' +
-            '<div class="log flex"><span>紧凑列表</span><button role="switch" class="' + (pref.compact ? 'primary' : '') + '" onclick="pref.compact=!pref.compact;savePref();render()">' + (pref.compact ? '已开启' : '已关闭') + '</button></div>' +
-            '<div class="log flex"><span>WebDAV 直传 <small>' + esc(wd.url || '未配置') + '</small></span><button onclick="openWebDavDialog()">配置</button></div>' +
-            '<div class="log flex"><span>失败重试次数 <small>0 - 10 次</small></span><input type="number" min="0" max="10" value="' + Number(sys.sync_retry_count ?? 3) + '" style="width:90px;margin:0" onchange="saveSys({sync_retry_count:Number(this.value)})"></div>' +
-            '<div class="log flex"><span>最大并发存储数 <small>不同磁盘并发数 (1 - 4)</small></span><input type="number" min="1" max="4" value="' + Number(sys.max_concurrent_storages ?? 2) + '" style="width:90px;margin:0" onchange="saveSys({max_concurrent_storages:Number(this.value)})"></div>' +
-            '<div class="log flex"><span>子进程隔离与心跳监控</span><button role="switch" class="' + (sys.isolate_worker_process ? 'primary' : '') + '" onclick="saveSys({isolate_worker_process:' + !sys.isolate_worker_process + '})">' + (sys.isolate_worker_process ? '已开启' : '已关闭') + '</button></div>' +
-            '<div class="log flex"><span>可复核自动清源（默认关闭）</span><button role="switch" class="' + (sys.enable_verified_delete ? 'primary' : '') + '" onclick="saveSys({enable_verified_delete:' + !sys.enable_verified_delete + '})">' + (sys.enable_verified_delete ? '已开启' : '已关闭') + '</button></div>' +
-            '<div class="log flex"><span>STRM 额外扩展名</span><button onclick="openExtDialog()">编辑</button></div>' +
-            '<p class="muted" style="margin-top:20px;">CloudGather v' + esc(statusData.version || '-') + ' · ' + (statusData.is_docker ? 'Docker' : '本地') + ' · 配置目录：' + esc(statusData.config_path || '-') + '</p>' +
+            '<div class="sec-head"><h1>系统设置</h1><small>外观偏好、存储连接、引擎参数与安全策略</small></div>' +
+            '<div class="settings-grid">' +
+                '<div class="panel-box">' +
+                    '<h3>远端网关与连接</h3><small>管理 OpenList 与 WebDAV 目标凭据</small>' +
+                    '<div class="log flex">' + ic('cloud') + '<span>OpenList <small>' + (olState.connected ? '已连接 · ' + esc(olState.url) : '未连接') + '</small></span><button type="button" onclick="go(1)">管理</button></div>' +
+                    '<div class="log flex">' + ic('cloud') + '<span>WebDAV 直传 <small>' + esc(wd.url || '未配置') + '</small></span><button type="button" onclick="openWebDavDialog()">配置</button></div>' +
+                    '<div class="log flex"><span>STRM 额外扩展名</span><button type="button" onclick="openExtDialog()">编辑</button></div>' +
+                '</div>' +
+                '<div class="panel-box">' +
+                    '<h3>界面外观与布局</h3><small>仅保存在当前浏览器本地</small>' +
+                    '<div class="log flex"><span>主题风格</span><button type="button" onclick="theme()">' + skinNames[pref.skin] + '</button></div>' +
+                    '<div class="log flex"><span>任务默认布局</span>' + viewbar() + '</div>' +
+                    '<div class="log flex"><span>紧凑列表模式</span>' + switchBtnHtml('', pref.compact, 'pref.compact=!pref.compact;savePref();render()', '紧凑列表模式') + '</div>' +
+                '</div>' +
+                '<div class="panel-box">' +
+                    '<h3>同步引擎与安全策略</h3><small>影响全部任务的执行与清源保护</small>' +
+                    '<div class="log flex"><span>后台调度器</span>' + switchBtnHtml('', schedRunning, 'toggleScheduler(' + !schedRunning + ').then(()=>renderSettingsPage())', '后台调度器') + '</div>' +
+                    '<div class="log flex"><span>失败重试次数 <small>0 - 10 次</small></span><input type="number" min="0" max="10" value="' + Number(sys.sync_retry_count ?? 3) + '" style="width:86px;margin:0" onchange="saveSys({sync_retry_count:Number(this.value)})"></div>' +
+                    '<div class="log flex"><span>最大并发存储数 <small>1 - 4</small></span><input type="number" min="1" max="4" value="' + Number(sys.max_concurrent_storages ?? 2) + '" style="width:86px;margin:0" onchange="saveSys({max_concurrent_storages:Number(this.value)})"></div>' +
+                    '<div class="log flex"><span>子进程隔离与心跳监控</span>' + switchBtnHtml('', sys.isolate_worker_process, 'saveSys({isolate_worker_process:' + !sys.isolate_worker_process + '})', '子进程隔离与心跳监控') + '</div>' +
+                    '<div class="log flex"><span>可复核自动清源总开关</span>' + switchBtnHtml('', sys.enable_verified_delete, 'saveSys({enable_verified_delete:' + !sys.enable_verified_delete + '})', '可复核自动清源总开关') + '</div>' +
+                '</div>' +
+                '<div class="panel-box">' +
+                    '<h3>关于与运行环境</h3><small>版本、部署形态与诊断入口</small>' +
+                    '<div class="log flex"><span>版本</span><strong class="mono">v' + esc(statusData.version || '-') + '</strong></div>' +
+                    '<div class="log flex"><span>运行环境</span><span>' + (statusData.is_docker ? 'Docker 容器' : '本地进程') + '</span></div>' +
+                    '<div class="log flex" style="align-items:flex-start"><span style="flex:0 0 auto;white-space:nowrap">配置路径</span><small class="mono" style="flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:right">' + esc(statusData.config_path || '-') + '</small></div>' +
+                    '<div class="log flex"><span>脱敏诊断信息</span><button type="button" onclick="exportDiagnostics()">' + ic('download', 15) + '导出 JSON</button></div>' +
+                '</div>' +
+            '</div>' +
         '</section>';
 }
 

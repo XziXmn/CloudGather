@@ -656,6 +656,30 @@ def api_list_directories():
         })
 
 
+@tasks_bp.route('/directories/mkdir', methods=['POST'])
+def api_create_directory():
+    """在本地目录中创建单个子文件夹（父目录必须已存在且可写）。"""
+    data = request.get_json(silent=True) or {}
+    raw_path = str(data.get('path') or '').strip()
+    if not raw_path:
+        return jsonify({'success': False, 'error': '目录路径不能为空'}), 400
+    parts = raw_path.replace('\\', '/').split('/')
+    if '..' in parts:
+        return jsonify({'success': False, 'error': '目录路径不允许包含 ..'}), 400
+
+    target = Path(raw_path)
+    parent = target.parent
+    if not parent.exists() or not parent.is_dir():
+        return jsonify({'success': False, 'error': f'父目录不存在: {parent}'}), 400
+    if not os.access(parent, os.W_OK):
+        return jsonify({'success': False, 'error': f'父目录不可写: {parent}'}), 400
+    try:
+        target.mkdir(parents=False, exist_ok=True)
+        return jsonify({'success': True, 'path': str(target)})
+    except Exception as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+
+
 @tasks_bp.route('/cron/presets', methods=['GET'])
 def api_cron_presets():
     """获取 Cron 表达式预设"""

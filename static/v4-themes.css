@@ -35,7 +35,7 @@ body:not(.mountain) .hero{color:var(--ink)}
 .peach .hero:hover .buddy{transform:translateY(-5px)}
 .buddy{transition:transform .45s cubic-bezier(.25,.8,.5,1.7)}
 .ink{--bg:#fff;--ink:#171919;--sub:#6c7272;--line:#dedfdf;--fill:#f6f6f6;--hi:#ededed;--blue:#141515;--action:#141515;--paper:#fff}
-.ink .wrap{width:min(1060px,88%)}
+.ink .wrap{width:min(1140px,90%)}
 .ink .hero{border-radius:0;background:none;padding:25px 0 41px;border-bottom:1px solid var(--ink);margin-bottom:36px}
 .ink .hero .scene{width:48%}
 .ink .folder,.ink .avatar,.ink .tabs .on,.ink .play{color:var(--ink);background:none}
@@ -47,7 +47,7 @@ body:not(.mountain) .hero{color:var(--ink)}
 .ink .tabs .on{text-decoration:underline;text-underline-offset:9px}
 .ink h1{font-size:26px}.ink h3{font-weight:500}.ink .row{min-height:92px}
 .ink .connect{background:none;border:1px solid var(--line)}
-.ink .track{height:3px}.ink .s1{color:#57615a}.ink .pulse{background:#171919!important;box-shadow:none}
+.ink .track{height:3px}.ink .s1{color:#57615a}.ink .s5{color:#171919}.ink .pulse{background:#171919!important;box-shadow:none}
 .orbit.dark{--bg:#0d1120;--ink:#f0f4ff;--sub:#9caacb;--line:#252d46;--fill:#1a2138;--blue:#ada2ff;--action:#b6aeff;--paper:#151432;--hi:#2b284c}
 .orbit .hero{background:#191e42;border:1px solid #343861}
 .orbit .brand svg path:last-child{stroke:#151432}
