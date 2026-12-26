@@ -44,9 +44,9 @@ function syncOlStatusUi() {
     const refreshBtn = $('#ol-refresh-btn');
     if (refreshBtn) refreshBtn.disabled = !olState.configured;
     const upBtn = $('#ol-up-btn');
-    if (upBtn) upBtn.style.display = (olBrowsePath && olBrowsePath !== '/') ? '' : 'none';
+    if (upBtn) upBtn.disabled = !olBrowsePath || olBrowsePath === '/';
     const mkBtn = $('#ol-mkdir-btn');
-    if (mkBtn) mkBtn.style.display = (olState.connected && olBrowsePath && olBrowsePath !== '/') ? '' : 'none';
+    if (mkBtn) mkBtn.disabled = !olState.connected || !olBrowsePath || olBrowsePath === '/';
 }
 
 function renderOpenListPage() {
@@ -57,31 +57,33 @@ function renderOpenListPage() {
     const hintText = olState.user && olState.user.username
         ? '当前用户：' + esc(olState.user.username)
         : (olState.error ? esc(olState.error) : '填好地址与令牌后先测试或直接保存');
+    const atRoot = !olBrowsePath || olBrowsePath === '/';
 
     main.innerHTML =
         '<section class="page focus">' +
             '<div class="sec-head">' +
-                '<div class="flex" style="gap:12px;"><h1>OpenList</h1><span id="ol-status-badge" class="pill-tag' + (m.cls ? ' ' + m.cls : '') + '">' + esc(m.text) + '</span></div>' +
+                '<div class="row-inline"><h1>OpenList</h1><span id="ol-status-badge" class="pill-tag' + (m.cls ? ' ' + m.cls : '') + '">' + esc(m.text) + '</span></div>' +
                 '<div class="tools">' +
-                    '<button type="button" id="ol-refresh-btn"' + (!olState.configured ? ' disabled' : '') + ' onclick="browseOpenList(olBrowsePath, true)">' + ic('sync', 16) + '刷新目录</button>' +
-                    '<button type="button" onclick="openTaskEditor(null, false, 0, { target_type: \'OPENLIST\', target_path: \'' + escJs(olBrowsePath && olBrowsePath !== '/' ? olBrowsePath : '') + '\' })">' + ic('cloud', 16) + '新建直传备份</button>' +
-                    '<button type="button" class="primary" onclick="openTaskEditor(null, false, 1, { source_dir: olBrowsePath || \'/\' })">' + ic('plus', 17) + '新建 STRM</button>' +
+                    '<button type="button" id="ol-refresh-btn"' + (!olState.configured ? ' disabled' : '') + ' onclick="browseOpenList(olBrowsePath, true)">' + ic('sync', 15) + '刷新目录</button>' +
+                    '<button type="button" onclick="openTaskEditor(null, false, 0, { target_type: \'OPENLIST\', target_path: \'' + escJs(atRoot ? '' : olBrowsePath) + '\' })">' + ic('cloud', 15) + '新建直传备份</button>' +
+                    '<button type="button" class="primary" onclick="openTaskEditor(null, false, 1, { source_dir: olBrowsePath || \'/\' })">' + ic('plus', 16) + '新建 STRM</button>' +
                 '</div>' +
             '</div>' +
             '<div class="ol-grid">' +
                 '<div class="panel-box">' +
-                    '<div class="flex" style="margin-bottom:8px;">' +
+                    '<div class="flex" style="margin-bottom:10px;">' +
                         '<h3>连接设置</h3>' +
-                        '<div class="choose" style="margin:0; width:168px;">' +
+                        '<div class="choose" style="width:168px;">' +
                             '<button type="button" id="ol-auth-token" class="' + (olAuthMode === 'token' ? 'on' : '') + '" onclick="switchOlAuth(\'token\')">令牌</button>' +
                             '<button type="button" id="ol-auth-pwd" class="' + (olAuthMode === 'password' ? 'on' : '') + '" onclick="switchOlAuth(\'password\')">账号密码</button>' +
                         '</div>' +
                     '</div>' +
                     '<label>服务器地址 *<input id="ol-url" value="' + esc(urlVal) + '" placeholder="http://192.168.1.100:5244"></label>' +
-                    '<div id="ol-token-box" style="' + (olAuthMode === 'token' ? '' : 'display:none') + '">' +
-                        '<label>访问令牌（设置 → 其他）<div class="picker"><input id="ol-token" type="password" placeholder="' + esc(tokenPh) + '"><button type="button" onclick="toggleOlSecret()" title="显示/隐藏" aria-label="显示或隐藏令牌">' + ic('eye', 16) + '</button></div></label>' +
+                    '<div id="ol-token-box" class="ol-auth-box" style="' + (olAuthMode === 'token' ? '' : 'display:none') + '">' +
+                        '<label>访问令牌（设置 → 其他）<div class="picker"><input id="ol-token" type="password" placeholder="' + esc(tokenPh) + '"><button type="button" class="icon-addon" onclick="toggleOlSecret()" title="显示/隐藏" aria-label="显示或隐藏令牌">' + ic('eye', 16) + '</button></div></label>' +
+                        '<div class="auth-tip">' + ic('shield', 15) + '<span>推荐使用 OpenList 后台「设置 → 其他」中的永久令牌，保存后留空即保持不变。</span></div>' +
                     '</div>' +
-                    '<div id="ol-pwd-box" style="' + (olAuthMode === 'password' ? '' : 'display:none') + '">' +
+                    '<div id="ol-pwd-box" class="ol-auth-box" style="' + (olAuthMode === 'password' ? '' : 'display:none') + '">' +
                         '<label>用户名<input id="ol-user" value="' + esc(olState.username || '') + '" placeholder="admin"></label>' +
                         '<label>密码<input id="ol-pwd" type="password" placeholder="' + esc(pwdPh) + '"></label>' +
                     '</div>' +
@@ -90,7 +92,7 @@ function renderOpenListPage() {
                     '</details>' +
                     '<div id="ol-test-hint" class="muted" style="margin-top:14px;">' + hintText + '</div>' +
                     '<div class="foot" style="margin-top:18px;">' +
-                        '<button type="button" id="ol-test-btn" style="border:1px solid var(--line);" onclick="testOpenListForm()">测试连接</button>' +
+                        '<button type="button" id="ol-test-btn" onclick="testOpenListForm()">测试连接</button>' +
                         '<button type="button" id="ol-save-btn" class="primary" onclick="saveOpenListForm()">保存并连接</button>' +
                     '</div>' +
                 '</div>' +
@@ -98,10 +100,10 @@ function renderOpenListPage() {
                     '<div class="flex" style="gap:10px; flex-wrap:wrap; margin-bottom:14px;">' +
                         '<div id="ol-crumb-bar" class="crumb" style="margin:0; border:0; padding:0; flex:1; min-width:140px;"></div>' +
                         '<div class="tools" style="flex-wrap:wrap;">' +
-                            '<button type="button" id="ol-up-btn" style="' + (olBrowsePath && olBrowsePath !== '/' ? '' : 'display:none') + '" onclick="olGoParent()" title="返回上一级">上一级</button>' +
-                            '<button type="button" id="ol-mkdir-btn" style="' + (olState.connected && olBrowsePath && olBrowsePath !== '/' ? '' : 'display:none') + '" onclick="olMkdirPrompt()" title="新建文件夹">' + ic('folderPlus', 16) + '新建</button>' +
-                            '<input id="ol-filter-input" value="' + esc(olFilterText) + '" placeholder="筛选目录" style="margin:0; width:140px; padding:7px 10px;" oninput="olFilterText=this.value; renderOpenListEntries()">' +
-                            '<button type="button" onclick="copyText(olBrowsePath)" title="复制当前路径" aria-label="复制当前路径">' + ic('copy', 16) + '</button>' +
+                            '<button type="button" id="ol-up-btn"' + (atRoot ? ' disabled' : '') + ' onclick="olGoParent()" title="返回上一级">上一级</button>' +
+                            '<button type="button" id="ol-mkdir-btn"' + (!olState.connected || atRoot ? ' disabled' : '') + ' onclick="olMkdirPrompt()" title="新建文件夹">' + ic('folderPlus', 15) + '新建</button>' +
+                            '<input id="ol-filter-input" value="' + esc(olFilterText) + '" placeholder="筛选目录" style="width:148px;" oninput="olFilterText=this.value; renderOpenListEntries()">' +
+                            '<button type="button" class="icon" onclick="copyText(olBrowsePath)" title="复制当前路径" aria-label="复制当前路径">' + ic('copy', 16) + '</button>' +
                         '</div>' +
                     '</div>' +
                     '<div id="ol-entries-meta" class="muted" style="font-size:12.5px;margin-bottom:10px;"></div>' +
@@ -334,7 +336,7 @@ async function renderToolboxPage() {
             '</div>' +
             '<div class="sec-head" style="margin-bottom:10px;"><h2>配置与数据库备份</h2>' +
                 '<div class="tools" style="flex-wrap:wrap;">' +
-                    '<input id="bk-note" placeholder="备份备注（可选）" style="margin:0;width:190px;padding:7px 10px;">' +
+                    '<input id="bk-note" placeholder="备份备注（可选）" style="width:196px;">' +
                     '<button type="button" id="bk-create-btn" class="primary" onclick="createBackupNow()">立即备份</button>' +
                 '</div>' +
             '</div>' +
@@ -446,8 +448,8 @@ async function verifyBackupId(id) {
 function restoreBackupId(id) {
     dialog(
         '恢复备份？',
-        '<p class="mono">' + esc(id) + '</p><small>恢复前会自动创建 pre-restore 安全快照，存在排队或运行中任务时将拒绝恢复。</small>' +
-            '<div class="foot"><button type="button" onclick="modal.close()">取消</button><button type="button" id="bk-restore-btn" class="danger" onclick="confirmRestore(\'' + escJs(id) + '\')">确认恢复</button></div>'
+        '<p class="mono">' + esc(id) + '</p><small>恢复前会自动创建 pre-restore 安全快照，存在排队或运行中任务时将拒绝恢复。</small>',
+        '<button type="button" onclick="modal.close()">取消</button><button type="button" id="bk-restore-btn" class="danger" onclick="confirmRestore(\'' + escJs(id) + '\')">确认恢复</button>'
     );
 }
 
@@ -514,14 +516,27 @@ async function openCleanupDialog() {
         cleanupTaskFilter = '';
     }
     const taskFilterSnap = cleanupTaskFilter;
-    dialog('清理队列预览与复核', emptyNote('正在加载...'));
-    modal.classList.add('cleanup-dlg');
+    const alreadyOpen = modal.open && modal.classList.contains('cleanup-dlg') && modal.querySelector('#cleanup-rows-box');
+    if (alreadyOpen) {
+        $('#cleanup-rows-box')?.classList.add('is-loading');
+    } else {
+        dialog(
+            '清理队列预览与复核',
+            '<div id="cleanup-rows-box">' + emptyNote('正在加载...') + '</div>',
+            '<button type="button" onclick="modal.close()">关闭</button><button type="button" id="cleanup-run-btn" class="primary" disabled>执行已通过复核清理</button>',
+            'cleanup-dlg'
+        );
+    }
     const url = '/api/deletions/preview' + (taskFilterSnap ? '?task_id=' + encodeURIComponent(taskFilterSnap) : '');
     const res = await api(url);
     if (seq !== cleanupReqSeq || !modal.open) return;
     if (!res.success) {
-        dialog('清理队列预览与复核', emptyNote(res.error || '加载失败', '<button type="button" onclick="openCleanupDialog()">重试</button>'));
-        modal.classList.add('cleanup-dlg');
+        dialog(
+            '清理队列预览与复核',
+            '<div id="cleanup-rows-box">' + emptyNote(res.error || '加载失败', '<button type="button" onclick="openCleanupDialog()">重试</button>') + '</div>',
+            '<button type="button" onclick="modal.close()">关闭</button>',
+            'cleanup-dlg'
+        );
         return;
     }
     const enabled = Boolean(res.enable_verified_delete);
@@ -554,13 +569,13 @@ async function openCleanupDialog() {
 
     dialog(
         '清理队列预览与复核',
-        '<div class="hint" style="justify-content:space-between;margin-top:12px;">' +
-            '<span class="flex" style="gap:8px;">' + ic('shield', 18) + (enabled ? '可复核自动清源总开关已开启' : '可复核自动清源总开关已关闭（仅预览）') + '</span>' +
+        '<div class="hint" style="justify-content:space-between;margin-top:0;">' +
+            '<span class="row-inline">' + ic('shield', 17) + (enabled ? '可复核自动清源总开关已开启' : '可复核自动清源总开关已关闭（仅预览）') + '</span>' +
             switchBtnHtml('cleanup-master-switch', enabled, 'toggleCleanupMaster(' + !enabled + ')', '可复核自动清源总开关') +
         '</div>' +
         '<div class="flex" style="gap:10px;flex-wrap:wrap;margin-top:12px;">' +
             '<small>筛选任务</small>' +
-            '<div class="select" style="width:190px;"><select onchange="cleanupTaskFilter=this.value;openCleanupDialog()" style="margin:0;">' + taskOpts + '</select>' + ic('down', 15) + '</div>' +
+            '<div class="select" style="width:196px;"><select onchange="cleanupTaskFilter=this.value;openCleanupDialog()">' + taskOpts + '</select>' + ic('down', 15) + '</div>' +
         '</div>' +
         '<div class="kv-grid">' +
             kvItem('可清理', sum.allow || 0) +
@@ -568,10 +583,10 @@ async function openCleanupDialog() {
             kvItem('保留', sum.keep || 0) +
             kvItem('遗留冻结', sum.legacy_frozen || 0) +
         '</div>' +
-        rows +
-        '<div class="foot"><button type="button" onclick="modal.close()">关闭</button><button type="button" id="cleanup-run-btn" class="primary"' + (!enabled ? ' disabled title="请先开启顶部自动清源总开关"' : '') + ' onclick="runVerifiedDel(' + enabled + ',\'' + escJs(taskFilterSnap) + '\')">执行已通过复核清理</button></div>'
+        '<div id="cleanup-rows-box">' + rows + '</div>',
+        '<button type="button" onclick="modal.close()">关闭</button><button type="button" id="cleanup-run-btn" class="primary"' + (!enabled ? ' disabled title="请先开启顶部自动清源总开关"' : '') + ' onclick="runVerifiedDel(' + enabled + ',\'' + escJs(taskFilterSnap) + '\')">执行已通过复核清理</button>',
+        'cleanup-dlg'
     );
-    modal.classList.add('cleanup-dlg');
 }
 
 async function toggleCleanupMaster(nextVal) {
@@ -697,8 +712,8 @@ async function botAct(id, act) {
 function confirmBotDel(id, name) {
     showPanel(
         '删除 Bot 凭据？',
-        '<p>' + esc(name) + '</p><small>删除后使用该凭据的外部助手将立即失去访问权限。</small>' +
-            '<div class="foot"><button type="button" onclick="panel.close()">取消</button><button type="button" class="danger" onclick="botDel(\'' + escJs(id) + '\')">确认删除</button></div>'
+        '<p>' + esc(name) + '</p><small>删除后使用该凭据的外部助手将立即失去访问权限。</small>',
+        '<button type="button" onclick="panel.close()">取消</button><button type="button" class="danger" onclick="botDel(\'' + escJs(id) + '\')">确认删除</button>'
     );
 }
 
@@ -725,10 +740,81 @@ async function openBotAudit() {
               )
               .join('')
         : emptyNote('暂无审计记录');
-    showPanel('Bot 审计日志', body + '<div class="foot"><button type="button" onclick="panel.close()">关闭</button></div>');
+    showPanel('Bot 审计日志', body, '<button type="button" onclick="panel.close()">关闭</button>');
 }
 
-// ==================== 页面 3：运行日志与运行记录 ====================
+// ==================== 页面 3：运行日志与运行记录（局部切换零抖动） ====================
+function buildLogToolbarHtml() {
+    const logOptions = taskSelectOptions(allTasks, logTaskFilter, true, '全局日志', 'general');
+    const taskFilterOptions = taskSelectOptions(allTasks, logSubTab === 'runs' ? logRunTaskFilter : logHistTaskFilter, true, '全部任务');
+
+    if (logSubTab === 'runs') {
+        return (
+            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:14px;">' +
+                '<div class="tools" style="flex-wrap:wrap;">' +
+                    '<div class="select" style="width:160px;"><select onchange="logRunTaskFilter=this.value; renderLogBody()">' + taskFilterOptions + '</select>' + ic('down', 15) + '</div>' +
+                    '<div class="select" style="width:155px;"><select onchange="logRunStateFilter=this.value; renderLogBody()">' +
+                        '<option value=""' + (!logRunStateFilter ? ' selected' : '') + '>全部状态</option>' +
+                        '<option value="ISSUE"' + (logRunStateFilter === 'ISSUE' ? ' selected' : '') + '>异常与待核对</option>' +
+                        '<option value="SUCCEEDED"' + (logRunStateFilter === 'SUCCEEDED' ? ' selected' : '') + '>已完成</option>' +
+                        '<option value="ACTIVE"' + (logRunStateFilter === 'ACTIVE' ? ' selected' : '') + '>运行/排队中</option>' +
+                    '</select>' + ic('down', 15) + '</div>' +
+                    '<button type="button" id="hide-empty-btn" class="pill-toggle ' + (logHideEmptyRuns ? 'on' : '') + '" onclick="toggleHideEmptyRuns()">' + (logHideEmptyRuns ? '隐藏空跑：开' : '隐藏空跑：关') + '</button>' +
+                '</div>' +
+                '<div class="tools">' +
+                    '<input placeholder="搜索任务或错误..." value="' + esc(logRunSearch) + '" style="width:196px;" oninput="logRunSearch=this.value; renderLogBody()">' +
+                    '<button type="button" onclick="loadLogsContent()">刷新</button>' +
+                '</div>' +
+            '</div>'
+        );
+    }
+    if (logSubTab === 'logs') {
+        return (
+            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:14px;">' +
+                '<div class="tools" style="flex-wrap:wrap;">' +
+                    '<div class="select" style="width:185px;"><select onchange="onLogTaskChange(this.value)">' + logOptions + '</select>' + ic('down', 15) + '</div>' +
+                    '<input id="log-text-filter" placeholder="过滤关键字..." value="' + esc(logTextSearch) + '" style="width:176px;" oninput="logTextSearch=this.value; renderLogBody()">' +
+                    '<button type="button" id="log-auto-btn" class="pill-toggle ' + (logAutoRefresh ? 'on' : '') + '" onclick="toggleLogAutoRefresh()">' + (logAutoRefresh ? '自动刷新：开' : '自动刷新：关') + '</button>' +
+                '</div>' +
+                '<div class="tools"><button type="button" onclick="loadLogsContent()">刷新</button><button type="button" onclick="confirmClearTaskLogs()">清空</button></div>' +
+            '</div>'
+        );
+    }
+    return (
+        '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:14px;">' +
+            '<div class="select" style="width:180px;"><select onchange="logHistTaskFilter=this.value; loadLogsContent()">' + taskFilterOptions + '</select>' + ic('down', 15) + '</div>' +
+            '<div class="tools"><input placeholder="搜索路径或状态..." value="' + esc(logHistSearch) + '" style="width:210px;" oninput="logHistSearch=this.value; renderLogBody()"><button type="button" onclick="loadLogsContent()">刷新</button></div>' +
+        '</div>'
+    );
+}
+
+function syncLogTimer(seqSnap) {
+    clearInterval(logPageTimer);
+    logPageTimer = null;
+    if (seqSnap === logPageSeq && logSubTab === 'logs' && logAutoRefresh && page === 3) {
+        logPageTimer = setInterval(() => {
+            if (page !== 3 || logSubTab !== 'logs') { clearInterval(logPageTimer); logPageTimer = null; return; }
+            loadLogsContent(true);
+        }, 2500);
+    }
+}
+
+async function switchLogSubTab(tab) {
+    if (logSubTab === tab && $('#log-toolbar')) return;
+    logSubTab = tab;
+    const seq = ++logPageSeq;
+    clearInterval(logPageTimer);
+    logPageTimer = null;
+    document.querySelectorAll('#log-sub-tabs button').forEach((b) => {
+        b.classList.toggle('on', b.dataset.tab === logSubTab);
+    });
+    const tb = $('#log-toolbar');
+    if (tb) tb.innerHTML = buildLogToolbarHtml();
+    $('#log-page-body')?.classList.add('is-loading');
+    await loadLogsContent();
+    syncLogTimer(seq);
+}
+
 async function renderLogsPage() {
     const seq = ++logPageSeq;
     clearInterval(logPageTimer);
@@ -738,68 +824,21 @@ async function renderLogsPage() {
     if (logRunTaskFilter && !allTasks.some((t) => t.id === logRunTaskFilter)) logRunTaskFilter = '';
     if (logHistTaskFilter && !allTasks.some((t) => t.id === logHistTaskFilter)) logHistTaskFilter = '';
 
-    const logOptions = taskSelectOptions(allTasks, logTaskFilter, true, '全局日志', 'general');
-    const taskFilterOptions = taskSelectOptions(allTasks, logSubTab === 'runs' ? logRunTaskFilter : logHistTaskFilter, true, '全部任务');
-
-    let toolbar = '';
-    if (logSubTab === 'runs') {
-        toolbar =
-            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
-                '<div class="tools" style="flex-wrap:wrap;">' +
-                    '<div class="select" style="width:160px;"><select onchange="logRunTaskFilter=this.value; renderLogBody()" style="margin:0;padding:8px 28px 8px 10px;">' + taskFilterOptions + '</select>' + ic('down', 15) + '</div>' +
-                    '<div class="select" style="width:155px;"><select onchange="logRunStateFilter=this.value; renderLogBody()" style="margin:0;padding:8px 28px 8px 10px;">' +
-                        '<option value=""' + (!logRunStateFilter ? ' selected' : '') + '>全部状态</option>' +
-                        '<option value="ISSUE"' + (logRunStateFilter === 'ISSUE' ? ' selected' : '') + '>异常与待核对</option>' +
-                        '<option value="SUCCEEDED"' + (logRunStateFilter === 'SUCCEEDED' ? ' selected' : '') + '>已完成</option>' +
-                        '<option value="ACTIVE"' + (logRunStateFilter === 'ACTIVE' ? ' selected' : '') + '>运行/排队中</option>' +
-                    '</select>' + ic('down', 15) + '</div>' +
-                    '<button type="button" id="hide-empty-btn" class="pill-toggle ' + (logHideEmptyRuns ? 'on' : '') + '" onclick="toggleHideEmptyRuns()">' + (logHideEmptyRuns ? '已隐藏空跑' : '显示全部空跑') + '</button>' +
-                '</div>' +
-                '<div class="tools">' +
-                    '<input placeholder="搜索任务或错误..." value="' + esc(logRunSearch) + '" style="margin:0;width:190px;padding:7px 10px;" oninput="logRunSearch=this.value; renderLogBody()">' +
-                    '<button type="button" onclick="loadLogsContent()">刷新</button>' +
-                '</div>' +
-            '</div>';
-    } else if (logSubTab === 'logs') {
-        toolbar =
-            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
-                '<div class="tools" style="flex-wrap:wrap;">' +
-                    '<div class="select" style="width:185px;"><select onchange="onLogTaskChange(this.value)" style="margin:0;padding:8px 28px 8px 10px;">' + logOptions + '</select>' + ic('down', 15) + '</div>' +
-                    '<input id="log-text-filter" placeholder="过滤关键字..." value="' + esc(logTextSearch) + '" style="margin:0;width:170px;padding:7px 10px;" oninput="logTextSearch=this.value; renderLogBody()">' +
-                    '<button type="button" class="pill-toggle ' + (logAutoRefresh ? 'on' : '') + '" onclick="toggleLogAutoRefresh()">' + (logAutoRefresh ? '自动刷新：开' : '自动刷新：关') + '</button>' +
-                '</div>' +
-                '<div class="tools"><button type="button" onclick="loadLogsContent()">刷新</button><button type="button" onclick="confirmClearTaskLogs()">清空</button></div>' +
-            '</div>';
-    } else {
-        toolbar =
-            '<div class="flex" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
-                '<div class="select" style="width:180px;"><select onchange="logHistTaskFilter=this.value; loadLogsContent()" style="margin:0;padding:8px 28px 8px 10px;">' + taskFilterOptions + '</select>' + ic('down', 15) + '</div>' +
-                '<div class="tools"><input placeholder="搜索路径或状态..." value="' + esc(logHistSearch) + '" style="margin:0;width:210px;padding:7px 10px;" oninput="logHistSearch=this.value; renderLogBody()"><button type="button" onclick="loadLogsContent()">刷新</button></div>' +
-            '</div>';
-    }
-
     main.innerHTML =
         '<section class="page focus">' +
             '<div class="sec-head"><h1>运行日志</h1>' +
-                '<div class="sub-tabs" style="margin:0;">' +
-                    '<button type="button" class="' + (logSubTab === 'runs' ? 'on' : '') + '" onclick="logSubTab=\'runs\'; renderLogsPage()">运行记录</button>' +
-                    '<button type="button" class="' + (logSubTab === 'logs' ? 'on' : '') + '" onclick="logSubTab=\'logs\'; renderLogsPage()">实时日志</button>' +
-                    '<button type="button" class="' + (logSubTab === 'history' ? 'on' : '') + '" onclick="logSubTab=\'history\'; renderLogsPage()">文件明细</button>' +
+                '<div class="sub-tabs" id="log-sub-tabs" role="tablist" aria-label="日志视图">' +
+                    '<button type="button" data-tab="runs" class="' + (logSubTab === 'runs' ? 'on' : '') + '" onclick="switchLogSubTab(\'runs\')">运行记录</button>' +
+                    '<button type="button" data-tab="logs" class="' + (logSubTab === 'logs' ? 'on' : '') + '" onclick="switchLogSubTab(\'logs\')">实时日志</button>' +
+                    '<button type="button" data-tab="history" class="' + (logSubTab === 'history' ? 'on' : '') + '" onclick="switchLogSubTab(\'history\')">文件明细</button>' +
                 '</div>' +
             '</div>' +
-            toolbar +
+            '<div id="log-toolbar">' + buildLogToolbarHtml() + '</div>' +
             '<div id="log-page-body"></div>' +
         '</section>';
 
     await loadLogsContent();
-    clearInterval(logPageTimer);
-    logPageTimer = null;
-    if (seq === logPageSeq && logSubTab === 'logs' && logAutoRefresh && page === 3) {
-        logPageTimer = setInterval(() => {
-            if (page !== 3 || logSubTab !== 'logs') { clearInterval(logPageTimer); logPageTimer = null; return; }
-            loadLogsContent(true);
-        }, 2500);
-    }
+    syncLogTimer(seq);
 }
 
 function toggleHideEmptyRuns() {
@@ -807,7 +846,7 @@ function toggleHideEmptyRuns() {
     const btnEl = $('#hide-empty-btn');
     if (btnEl) {
         btnEl.classList.toggle('on', logHideEmptyRuns);
-        btnEl.textContent = logHideEmptyRuns ? '已隐藏空跑' : '显示全部空跑';
+        btnEl.textContent = logHideEmptyRuns ? '隐藏空跑：开' : '隐藏空跑：关';
     }
     renderLogBody();
 }
@@ -822,7 +861,12 @@ function onLogTaskChange(val) {
 
 function toggleLogAutoRefresh() {
     logAutoRefresh = !logAutoRefresh;
-    renderLogsPage();
+    const btnEl = $('#log-auto-btn');
+    if (btnEl) {
+        btnEl.classList.toggle('on', logAutoRefresh);
+        btnEl.textContent = logAutoRefresh ? '自动刷新：开' : '自动刷新：关';
+    }
+    syncLogTimer(logPageSeq);
 }
 
 async function loadLogsContent(keepScroll = false) {
@@ -862,7 +906,7 @@ function openRunDetail(runId) {
         : '';
     dialog(
         '运行详情',
-        '<div class="flex" style="margin-top:12px;"><div><h3>' + esc(r.task_name || r.task_id) + '</h3><small class="mono">' + esc(r.run_id) + '</small></div>' + pillTag(stCls, runStateLabel(r.state)) + '</div>' +
+        '<div class="flex" style="margin-top:0;"><div><h3>' + esc(r.task_name || r.task_id) + '</h3><small class="mono">' + esc(r.run_id) + '</small></div>' + pillTag(stCls, runStateLabel(r.state)) + '</div>' +
         errBox +
         '<div class="kv-grid">' +
             kvItem('成功', st.success || 0) +
@@ -875,14 +919,15 @@ function openRunDetail(runId) {
             '<div><small>开始时间</small><span>' + fmtTime(r.started_at || r.created_at) + '</span></div>' +
             '<div><small>结束时间</small><span>' + fmtTime(r.finished_at) + '</span></div>' +
             '<div><small>总耗时</small><span>' + fmtDuration(r.started_at, r.finished_at) + '</span></div>' +
-        '</div>' +
-        '<div class="foot"><button type="button" onclick="modal.close();logSubTab=\'logs\';logTaskFilter=\'' + escJs(r.task_id) + '\';logTextSearch=\'\';renderLogsPage()">查看任务日志</button><button type="button" class="primary" onclick="modal.close()">关闭</button></div>'
+        '</div>',
+        '<button type="button" onclick="modal.close();logSubTab=\'logs\';logTaskFilter=\'' + escJs(r.task_id) + '\';logTextSearch=\'\';renderLogsPage()">查看任务日志</button><button type="button" class="primary" onclick="modal.close()">关闭</button>'
     );
 }
 
 function renderLogBody(keepScroll = false) {
     const box = $('#log-page-body');
     if (!box) return;
+    box.classList.remove('is-loading');
     if (lastLogError) {
         box.innerHTML = emptyNote(lastLogError, '<button type="button" onclick="loadLogsContent()">重试</button>');
         return;
@@ -964,8 +1009,8 @@ function confirmClearTaskLogs() {
     const label = logTaskFilter === 'general' ? '全局日志' : (t ? t.name : logTaskFilter);
     showPanel(
         '清空日志？',
-        '<p>将清空「' + esc(label) + '」的实时日志内容。</p><small>运行记录与文件明细不受影响。</small>' +
-            '<div class="foot"><button type="button" onclick="panel.close()">取消</button><button type="button" class="danger" onclick="clearTaskLogs()">确认清空</button></div>'
+        '<p>将清空「' + esc(label) + '」的实时日志内容。</p><small>运行记录与文件明细不受影响。</small>',
+        '<button type="button" onclick="panel.close()">取消</button><button type="button" class="danger" onclick="clearTaskLogs()">确认清空</button>'
     );
 }
 
@@ -1003,19 +1048,19 @@ async function renderSettingsPage() {
                 '<div class="panel-box">' +
                     '<h3>同步引擎与偏好</h3><small>调度策略、安全清源与本机显示偏好</small>' +
                     '<div class="log flex"><span>后台调度器</span>' + switchBtnHtml('sys-sched', schedRunning, 'toggleScheduler(' + !schedRunning + ')', '后台调度器') + '</div>' +
-                    '<div class="log flex"><span>失败重试次数 <small>0 - 10 次</small></span><input id="sys-retry" type="number" min="0" max="10" value="' + Number(sys.sync_retry_count ?? 3) + '" style="width:86px;margin:0" onchange="saveSysInt(\'sync_retry_count\',this,0,10)"></div>' +
-                    '<div class="log flex"><span>最大并发存储数 <small>1 - 4</small></span><input id="sys-workers" type="number" min="1" max="4" value="' + Number(sys.max_concurrent_storages ?? 2) + '" style="width:86px;margin:0" onchange="saveSysInt(\'max_concurrent_storages\',this,1,4)"></div>' +
+                    '<div class="log flex"><span>失败重试次数 <small>0 - 10 次</small></span><input id="sys-retry" type="number" min="0" max="10" value="' + Number(sys.sync_retry_count ?? 3) + '" onchange="saveSysInt(\'sync_retry_count\',this,0,10)"></div>' +
+                    '<div class="log flex"><span>最大并发存储数 <small>1 - 4</small></span><input id="sys-workers" type="number" min="1" max="4" value="' + Number(sys.max_concurrent_storages ?? 2) + '" onchange="saveSysInt(\'max_concurrent_storages\',this,1,4)"></div>' +
                     '<div class="log flex"><span>子进程隔离与心跳监控</span>' + switchBtnHtml('sys-isolate', sys.isolate_worker_process, 'saveSys({isolate_worker_process:!lastSysConfig.isolate_worker_process})', '子进程隔离与心跳监控') + '</div>' +
                     '<div class="log flex"><span>可复核自动清源总开关</span>' + switchBtnHtml('sys-vdel', sys.enable_verified_delete, 'saveSys({enable_verified_delete:!lastSysConfig.enable_verified_delete})', '可复核自动清源总开关') + '</div>' +
                     '<div class="log flex"><span>紧凑列表模式</span>' + switchBtnHtml('pref-compact', pref.compact, 'pref.compact=!pref.compact;savePref();render()', '紧凑列表模式') + '</div>' +
                 '</div>' +
                 '<div class="panel-box">' +
                     '<h3>辅助协议与系统信息</h3><small>WebDAV 直传、扩展名配置与运行环境</small>' +
-                    '<div class="log flex">' + ic('cloud') + '<span>WebDAV 直传 <small>' + esc(wd.url || '未配置') + '</small></span><button type="button" onclick="openWebDavDialog()">配置</button></div>' +
+                    '<div class="log flex"><span class="row-inline">' + ic('cloud', 17) + '<span>WebDAV 直传 <small>' + esc(wd.url || '未配置') + '</small></span></span><button type="button" onclick="openWebDavDialog()">配置</button></div>' +
                     '<div class="log flex"><span>STRM 额外扩展名</span><button type="button" onclick="openExtDialog()">编辑</button></div>' +
                     '<div class="log flex"><span>版本</span><strong class="mono">v' + esc(statusData.version || '-') + '</strong></div>' +
-                    '<div class="log flex"><span>运行环境</span><span>' + (statusData.is_docker ? 'Docker 容器' : '本地进程') + '</span></div>' +
-                    '<div class="log flex" style="align-items:flex-start"><span style="flex:0 0 auto;white-space:nowrap">配置路径</span><small class="mono" style="flex:1;min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:right">' + esc(statusData.config_path || '-') + '</small></div>' +
+                    '<div class="log flex"><span>运行环境</span><strong>' + (statusData.is_docker ? 'Docker 容器' : '本地进程') + '</strong></div>' +
+                    '<div class="log flex"><span>配置路径</span><code class="set-path mono" title="点击复制：' + esc(statusData.config_path || '-') + '" onclick="copyText(\'' + escJs(statusData.config_path || '') + '\')">' + esc(statusData.config_path || '-') + '</code></div>' +
                     '<div class="log flex"><span>脱敏诊断信息</span><button type="button" onclick="exportDiagnostics()">' + ic('download', 15) + '导出 JSON</button></div>' +
                 '</div>' +
             '</div>' +
@@ -1073,8 +1118,8 @@ async function openWebDavDialog() {
             '<label>WebDAV 地址<input name="url" value="' + esc(c.url || '') + '" placeholder="https://example.com/dav"></label>' +
             '<div class="form-row-2"><label>用户名<input name="username" value="' + esc(c.username || '') + '"></label><label>密码<input name="password" type="password" placeholder="' + (c.has_password ? '已保存，留空不变' : '输入密码') + '"></label></div>' +
             '<div class="form-row-2"><label>根路径<input name="root_path" value="' + esc(c.root_path || '/') + '"></label><label>超时 (秒)<input name="timeout" type="number" min="5" max="300" value="' + Number(c.timeout || 30) + '"></label></div>' +
-            '<div class="foot"><button type="button" id="wd-test-btn" onclick="testWebDavForm()">测试连接</button><button type="submit" id="wd-save-btn" class="primary">保存配置</button></div>' +
-        '</form>'
+        '</form>',
+        '<button type="button" id="wd-test-btn" onclick="testWebDavForm()">测试连接</button><button type="submit" form="wd-form" id="wd-save-btn" class="primary">保存配置</button>'
     );
     $('#wd-form').onsubmit = async (e) => {
         e.preventDefault();
@@ -1117,8 +1162,8 @@ async function openExtDialog() {
             '<label>图片扩展名<input name="image" value="' + esc(e.image || '.jpg,.jpeg,.png,.bmp,.gif,.webp') + '"></label>' +
             '<label>NFO 扩展名<input name="nfo" value="' + esc(e.nfo || '.nfo') + '"></label>' +
             '<label>其他扩展名<input name="other" value="' + esc(e.other || '') + '"></label>' +
-            '<div class="foot"><button type="button" onclick="modal.close()">取消</button><button type="submit" id="ext-save-btn" class="primary">保存</button></div>' +
-        '</form>'
+        '</form>',
+        '<button type="button" onclick="modal.close()">取消</button><button type="submit" form="ext-form" id="ext-save-btn" class="primary">保存</button>'
     );
     $('#ext-form').onsubmit = async (ev) => {
         ev.preventDefault();

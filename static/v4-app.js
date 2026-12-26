@@ -51,9 +51,9 @@ function ic(k, n = 18) {
     );
 }
 
-const btn = (k, t, f, c = '') =>
-    '<button type="button" class="icon ' + c + '" title="' + esc(t) + '" aria-label="' + esc(t) + '" onclick="' + f + '">' +
-    ic(k, k === 'play' || k === 'pause' ? 15 : 20) + '</button>';
+const btn = (k, t, f, c = '', id = '') =>
+    '<button type="button"' + (id ? ' id="' + esc(id) + '"' : '') + ' class="icon ' + c + '" title="' + esc(t) + '" aria-label="' + esc(t) + '" onclick="' + f + '">' +
+    ic(k, k === 'play' || k === 'pause' ? 15 : 19) + '</button>';
 
 const esc = (v) =>
     String(v == null ? '' : v)
@@ -104,6 +104,16 @@ function renderLiveLine(t, prefix = '正在传输：', style = '') {
     if (t.stateCode !== 0 || !t.prog.current_file) return '';
     return '<div class="live-line"' + (style ? ' style="' + style + '"' : '') + ' title="' + esc(t.prog.current_file) + '">' +
         esc(prefix) + esc(t.prog.current_file) + (t.prog.current_size ? ' (' + fmtBytes(t.prog.current_size) + ')' : '') + '</div>';
+}
+
+function renderCardSubLine(t) {
+    if (t.stateCode === 0 && t.prog.current_file) {
+        return '<div class="live-line" title="' + esc(t.prog.current_file) + '">正在传输：' + esc(t.prog.current_file) + (t.prog.current_size ? ' (' + fmtBytes(t.prog.current_size) + ')' : '') + '</div>';
+    }
+    const text = t.lastRunTime
+        ? ('上次运行：' + fmtRelative(t.lastRunTime))
+        : (t.enabled ? ('调度计划：' + t.schedText) : '当前状态：已停用');
+    return '<div class="live-line">' + esc(text) + '</div>';
 }
 
 function targetMeta(tt) {
@@ -597,7 +607,7 @@ function render() {
     const olText = olState.connected ? '已连接' : (olState.configured ? '异常' : '未配置');
     const diskFreeText = sys.disk_free ? fmtBytes(sys.disk_free) : '-';
     const resumeBtn = !schedRunning
-        ? '<button type="button" class="primary" style="margin-left:14px;height:34px;padding:0 14px;font-size:13px;" onclick="toggleScheduler(true)">恢复调度</button>'
+        ? '<button type="button" class="primary" style="margin-left:10px;height:26px;padding:0 10px;font-size:12.5px;" onclick="toggleScheduler(true)">恢复调度</button>'
         : '';
     const retryAllBtn = issueCount > 0
         ? '<button type="button" class="btn-warn" onclick="retryAllIssues()">' + ic('sync', 14) + '重试异常 (' + issueCount + ')</button>'
@@ -615,8 +625,8 @@ function render() {
                 '<span>磁盘可用<strong>' + diskFreeText + '</strong></span>' +
             '</div>' +
         '</section>' +
-        '<div class="flex" style="gap:10px;flex-wrap:wrap;"><h1>同步任务</h1><div class="tools">' + retryAllBtn + '<button type="button" class="primary" onclick="openTaskEditor(null)">' + ic('plus', 19) + '新建任务</button></div></div>' +
-        '<div class="bar flex"><div class="tabs"></div><div class="tools">' + viewbar() + btn('search', '搜索任务', 'toggleSearch()', searching ? 'on' : '') + '<div class="relative">' + btn('sort', '排序方式', 'sortMenu(this)', sortMode !== 'default' ? 'on' : '') + '</div><div class="relative">' + btn('filter', '筛选状态', 'filterMenu(this)', statusId >= 0 ? 'on' : '') + '</div></div></div>' +
+        '<div class="sec-head" style="margin-bottom:14px;"><h1>同步任务</h1><div class="tools">' + retryAllBtn + '<button type="button" class="primary" onclick="openTaskEditor(null)">' + ic('plus', 17) + '新建任务</button></div></div>' +
+        '<div class="bar flex"><div class="tabs"></div><div class="tools">' + viewbar() + btn('search', '搜索任务', 'toggleSearch()', searching ? 'on' : '', 'bar-search-btn') + '<div class="relative">' + btn('sort', '排序方式', 'sortMenu(this)', sortMode !== 'default' ? 'on' : '') + '</div><div class="relative">' + btn('filter', '筛选状态', 'filterMenu(this)', statusId >= 0 ? 'on' : '') + '</div></div></div>' +
         '<div id="searchbox"></div><div id="list"></div>';
 
     syncOfflineBanner();
@@ -626,14 +636,19 @@ function render() {
 
 function viewbar() {
     return '<div class="views" role="group" aria-label="任务布局">' +
-        viewNames.map((n, i) => '<button type="button" aria-label="' + n + '" title="' + n + '" aria-pressed="' + (pref.view === i) + '" onclick="chooseView(' + i + ')">' + ic(['lines', 'home', 'split'][i], 17) + '<span>' + n + '</span></button>').join('') +
+        viewNames.map((n, i) => '<button type="button" aria-label="' + n + '" title="' + n + '" aria-pressed="' + (pref.view === i) + '" onclick="chooseView(' + i + ')">' + ic(['lines', 'home', 'split'][i], 16) + '<span>' + n + '</span></button>').join('') +
         '</div>';
 }
 
 function chooseView(i) {
     pref.view = [0, 1, 2].includes(i) ? i : 1;
     savePref();
-    render();
+    if (page !== 0 || !$('#list')) { render(); return; }
+    document.body.classList.remove('cards', 'desk');
+    if (pref.view === 1) document.body.classList.add('cards');
+    else if (pref.view === 2) document.body.classList.add('desk');
+    document.querySelectorAll('.views button').forEach((b, idx) => b.setAttribute('aria-pressed', String(idx === pref.view)));
+    renderTaskList();
 }
 
 function folderIcon(t) {
@@ -763,7 +778,7 @@ function renderTaskList() {
                     '<div class="cardhead">' + folderIcon(t) + '<div class="info"><h3>' + esc(t.name) + '</h3><small title="' + esc(t.schedRaw) + '">' + targetTagLabel(t) + ' · ' + esc(t.schedText) + nextTxt + '</small></div><div class="act" onclick="event.stopPropagation()">' + actionBtn(t) + '<div class="relative">' + btn('more', '更多操作', 'taskMenu(this,\'' + escJs(t.key) + '\')') + '</div></div></div>' +
                     routeHtml(t) +
                     '<div class="bottom">' + stateBadge(t) + bottomRight + '</div>' +
-                    renderLiveLine(t) +
+                    renderCardSubLine(t) +
                 '</article>'
             );
         }).join('');
@@ -853,31 +868,53 @@ function openDetailDrawer(key) {
     const t = allTasks.find((x) => x.key === key);
     if (!t) return;
     selectedTaskKey = key;
-    dialog('任务详情', inspectorHtml(t));
-    modal.classList.add('detail-card');
+    dialog('任务详情', inspectorHtml(t), '', 'detail-card');
 }
 
-function dialog(title, html) {
-    modal.classList.remove('detail-card', 'cleanup-dlg');
+function applyDialogShell(el, title, bodyHtml, footHtml, cls, subbarHtml, closeExpr) {
+    const wasOpen = el.open;
+    el.className = cls || '';
+    if (!wasOpen) {
+        el.classList.add('dlg-enter');
+        el.addEventListener('animationend', () => el.classList.remove('dlg-enter'), { once: true });
+    }
     document.querySelector('.menu')?.remove();
-    modal.innerHTML = '<div class="flex"><h2>' + esc(title) + '</h2>' + btn('x', '关闭', 'modal.close()') + '</div>' + html;
-    if (!modal.open) modal.showModal();
+    const footCls = footHtml && footHtml.includes('data-split="1"') ? 'dlg-foot split' : 'dlg-foot';
+    el.innerHTML =
+        '<div class="dlg-head"><h2>' + esc(title) + '</h2>' + btn('x', '关闭', closeExpr) + '</div>' +
+        (subbarHtml ? '<div class="dlg-subbar">' + subbarHtml + '</div>' : '') +
+        '<div class="dlg-body">' + bodyHtml + '</div>' +
+        (footHtml ? '<div class="' + footCls + '">' + footHtml + '</div>' : '');
+    if (!wasOpen) el.showModal();
 }
 
-function showPanel(title, html) {
-    panel.innerHTML = '<div class="flex"><h2>' + esc(title) + '</h2>' + btn('x', '关闭', 'panel.close()') + '</div>' + html;
-    if (!panel.open) panel.showModal();
+function dialog(title, html, footHtml = '', cls = '', subbarHtml = '') {
+    applyDialogShell(modal, title, html, footHtml, cls, subbarHtml, 'modal.close()');
+}
+
+function showPanel(title, html, footHtml = '', cls = '') {
+    applyDialogShell(panel, title, html, footHtml, cls, '', 'panel.close()');
 }
 
 function renderSearchBox() {
-    $('#searchbox').innerHTML = '<input type="search" id="find" placeholder="搜索任务或路径" value="' + esc(searchQ) + '" oninput="searchQ=this.value;renderTaskList()">';
-    $('#find').focus();
+    const sb = $('#searchbox');
+    if (!sb) return;
+    sb.innerHTML = '<input type="search" id="find" placeholder="搜索任务或路径" value="' + esc(searchQ) + '" oninput="searchQ=this.value;renderTaskList()">';
+    $('#find')?.focus();
 }
 
 function toggleSearch() {
     searching = !searching;
     searchQ = '';
-    render();
+    const sb = $('#searchbox');
+    if (!sb) { render(); return; }
+    $('#bar-search-btn')?.classList.toggle('on', searching);
+    if (searching) {
+        renderSearchBox();
+    } else {
+        sb.innerHTML = '';
+        renderTaskList();
+    }
 }
 
 function resetFilters() {
@@ -903,7 +940,7 @@ function openMenu(el, html) {
 document.addEventListener('click', (e) => { if (!e.target.closest('.relative')) $('.menu')?.remove(); }, true);
 
 function filterMenu(el) {
-    openMenu(el, ['全部状态', ...states].map((s, j) => '<button type="button" onclick="statusId=' + (j - 1) + ';renderTaskList()">' + s + (j - 1 === statusId ? ic('check', 15) : '') + '</button>').join(''));
+    openMenu(el, ['全部状态', ...states].map((s, j) => '<button type="button" onclick="statusId=' + (j - 1) + ';renderTaskList()"><span>' + s + '</span>' + (j - 1 === statusId ? ic('check', 15) : '') + '</button>').join(''));
 }
 
 function sortMenu(el) {
@@ -913,7 +950,7 @@ function sortMenu(el) {
         ['recent', '最近运行优先'],
         ['name', '按名称排序'],
     ];
-    openMenu(el, opts.map(([k, n]) => '<button type="button" onclick="sortMode=\'' + k + '\';renderTaskList()">' + n + (sortMode === k ? ic('check', 15) : '') + '</button>').join(''));
+    openMenu(el, opts.map(([k, n]) => '<button type="button" onclick="sortMode=\'' + k + '\';renderTaskList()"><span>' + n + '</span>' + (sortMode === k ? ic('check', 15) : '') + '</button>').join(''));
 }
 
 async function retryAllIssues() {
@@ -957,8 +994,8 @@ async function openQueueDialog() {
             kvItem('等待队列', Number(statusData.queue_size || 0)) +
             kvItem('活动槽位', Number(pool.active_count || 0) + ' / ' + Number(pool.max_workers || 2)) +
         '</div>' +
-        activeHtml + qHtml +
-        '<div class="foot"><button type="button" class="primary" onclick="modal.close()">关闭</button></div>'
+        activeHtml + qHtml,
+        '<button type="button" class="primary" onclick="modal.close()">关闭</button>'
     );
 }
 
@@ -1010,6 +1047,28 @@ async function fullOverwrite(key) {
 
 let logModalAuto = true;
 
+function toggleModalLogAuto(key) {
+    logModalAuto = !logModalAuto;
+    const b = $('#modal-log-auto-btn');
+    if (b) {
+        b.classList.toggle('on', logModalAuto);
+        b.textContent = logModalAuto ? '自动刷新：开' : '自动刷新：关';
+    }
+    clearInterval(logModalTimer);
+    logModalTimer = null;
+    if (logModalAuto && modal.open && modal.querySelector('.log-box')) {
+        const curSeq = logModalSeq;
+        logModalTimer = setInterval(() => {
+            if (curSeq !== logModalSeq || !modal.open || !modal.querySelector('.log-box')) {
+                clearInterval(logModalTimer);
+                logModalTimer = null;
+                return;
+            }
+            openTaskLogModal(key, true);
+        }, 2500);
+    }
+}
+
 async function openTaskLogModal(key, preserveScroll = false) {
     const seq = ++logModalSeq;
     clearInterval(logModalTimer);
@@ -1025,16 +1084,19 @@ async function openTaskLogModal(key, preserveScroll = false) {
 
     if (preserveScroll && oldBox && modal.open) {
         oldBox.innerHTML = formatLogLines(logs);
+        const cntEl = $('#modal-log-count');
+        if (cntEl) cntEl.textContent = '共 ' + logs.length + ' 行';
         oldBox.scrollTop = atBottom ? oldBox.scrollHeight : prevTop;
     } else if (!preserveScroll) {
         dialog(
             (t ? t.name : '全局') + ' · 日志',
-            '<div class="flex" style="margin-top:10px;margin-bottom:10px;"><small>共 ' + logs.length + ' 行</small><div class="tools">' +
-                '<button type="button" class="pill-toggle ' + (logModalAuto ? 'on' : '') + '" onclick="logModalAuto=!logModalAuto;openTaskLogModal(\'' + escJs(key) + '\')">' + (logModalAuto ? '自动刷新：开' : '自动刷新：关') + '</button>' +
-                '<button type="button" onclick="openTaskLogModal(\'' + escJs(key) + '\')">刷新</button>' +
+            '<div class="flex" style="margin-bottom:12px;"><small id="modal-log-count">共 ' + logs.length + ' 行</small><div class="tools">' +
+                '<button type="button" id="modal-log-auto-btn" class="pill-toggle ' + (logModalAuto ? 'on' : '') + '" onclick="toggleModalLogAuto(\'' + escJs(key) + '\')">' + (logModalAuto ? '自动刷新：开' : '自动刷新：关') + '</button>' +
+                '<button type="button" onclick="openTaskLogModal(\'' + escJs(key) + '\', true)">刷新</button>' +
             '</div></div>' +
-            '<div class="log-box">' + formatLogLines(logs) + '</div>' +
-            '<div class="foot"><button type="button" class="primary" onclick="modal.close()">关闭</button></div>'
+            '<div class="log-box">' + formatLogLines(logs) + '</div>',
+            '<button type="button" class="primary" onclick="modal.close()">关闭</button>',
+            'cleanup-dlg'
         );
         const nb = modal.querySelector('.log-box');
         if (nb) nb.scrollTop = nb.scrollHeight;
@@ -1058,8 +1120,8 @@ function confirmDelete(key) {
     if (!t) return;
     dialog(
         '删除任务？',
-        '<p>' + esc(t.name) + '</p><small>仅删除任务配置，保留本地与网盘文件。</small>' +
-            '<div class="foot"><button type="button" onclick="modal.close()">取消</button><button type="button" class="danger" onclick="doDelete(\'' + escJs(key) + '\')">确认删除</button></div>'
+        '<p>' + esc(t.name) + '</p><small>仅删除任务配置，保留本地与网盘文件。</small>',
+        '<button type="button" onclick="modal.close()">取消</button><button type="button" class="danger" onclick="doDelete(\'' + escJs(key) + '\')">确认删除</button>'
     );
 }
 
@@ -1077,8 +1139,30 @@ function openEditByKey(key, isCopy = false) {
     if (t) openTaskEditor(t, isCopy);
 }
 
-// ==================== 新建 / 编辑任务弹窗 ====================
+// ==================== 新建 / 编辑任务弹窗（固定尺寸双页签零滑块） ====================
 let activeTaskDraft = null;
+let editorTab = 'basic';
+
+function switchEditorTab(tab) {
+    editorTab = tab === 'adv' ? 'adv' : 'basic';
+    const isAdv = editorTab === 'adv';
+    $('#tf-tab-basic')?.classList.toggle('on', !isAdv);
+    $('#tf-tab-adv')?.classList.toggle('on', isAdv);
+    const bp = $('#tf-pane-basic');
+    const ap = $('#tf-pane-adv');
+    if (bp) bp.hidden = isAdv;
+    if (ap) ap.hidden = !isAdv;
+}
+
+function switchStrmMode(mode) {
+    const m = ['AlistURL', 'RawURL', 'AlistPath'].includes(mode) ? mode : 'AlistURL';
+    const hidden = $('#tf-strm-mode');
+    if (hidden) hidden.value = m;
+    if (activeTaskDraft) activeTaskDraft.mode = m;
+    $('#sm-alist')?.classList.toggle('on', m === 'AlistURL');
+    $('#sm-raw')?.classList.toggle('on', m === 'RawURL');
+    $('#sm-path')?.classList.toggle('on', m === 'AlistPath');
+}
 
 function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, preset = null) {
     const isEdit = Boolean(taskObj && !isCopy);
@@ -1086,6 +1170,7 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
     const raw = Object.assign({}, (taskObj && taskObj.raw) || {}, preset || {});
     let pickedIcon = taskObj ? taskObj.iconIdx : (kindIdx === 1 ? 2 : 0);
     activeTaskDraft = raw;
+    editorTab = 'basic';
 
     function syncFormToRaw() {
         const f = $('#task-form');
@@ -1119,117 +1204,141 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
         const curTargetType = raw.target_type || 'LOCAL';
         const isLocalTarget = curTargetType === 'LOCAL';
         const tm = targetMeta(curTargetType);
+        const curStrmMode = raw.mode || 'AlistURL';
         const suffixVal = Array.isArray(raw.suffix_list) ? raw.suffix_list.join(', ') : (raw.suffix_list || '');
-
-        const iconPickerHtml =
-            '<label>任务图标<div class="icon-picker">' +
-                iconNames.map((n, idx) => '<button type="button" class="tone' + idx + (pickedIcon === idx ? ' active' : '') + '" data-ic="' + idx + '" title="选择图标">' + ic(n, 20) + '</button>').join('') +
-            '</div></label>';
-
-        const commonBottom =
-            '<div class="form-row-2">' +
-                '<label>调度类型<div class="select"><select name="schedule_type" id="tf-stype"><option value="CRON" ' + (stype === 'CRON' ? 'selected' : '') + '>Cron 定时</option><option value="INTERVAL" ' + (stype === 'INTERVAL' ? 'selected' : '') + '>固定间隔</option></select>' + ic('down', 16) + '</div></label>' +
-                '<label id="tf-cron-wrap" style="' + (stype === 'CRON' ? '' : 'display:none') + '">Cron 表达式<div class="picker"><input name="cron_expression" id="tf-cron" value="' + esc(cronVal) + '"><button type="button" onclick="pickCronPreset()">预设</button></div></label>' +
-                '<label id="tf-int-wrap" style="' + (stype === 'INTERVAL' ? '' : 'display:none') + '">同步间隔 (秒，最小 ' + minInterval + ')<input type="number" min="' + minInterval + '" name="interval" value="' + intervalVal + '"></label>' +
-            '</div>';
-
-        const syncExtra =
-            '<div class="storage">目标类型<div class="choose">' +
-                '<button type="button" id="tt-local" class="' + (curTargetType === 'LOCAL' ? 'on' : '') + '" onclick="switchTaskTarget(\'LOCAL\')">本地 / 挂载盘</button>' +
-                '<button type="button" id="tt-ol" class="' + (curTargetType === 'OPENLIST' ? 'on' : '') + '" onclick="switchTaskTarget(\'OPENLIST\')">' + ic('cloud', 15) + 'OpenList</button>' +
-                '<button type="button" id="tt-dav" class="' + (curTargetType === 'WEBDAV' ? 'on' : '') + '" onclick="switchTaskTarget(\'WEBDAV\')">' + ic('cloud', 15) + 'WebDAV</button>' +
-            '</div><input type="hidden" name="target_type" id="tf-tt" value="' + esc(curTargetType) + '"></div>' +
-            '<label>源目录 *<div class="picker"><input required name="source_path" id="tf-src" value="' + esc(raw.source_path || '') + '" placeholder="/downloads/电影"><button type="button" onclick="openDirPicker(\'local\', $(\'#tf-src\').value, v=>$(\'#tf-src\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
-            '<label id="tf-dst-label"><span id="tf-dst-title">' + esc(tm.title) + '</span><div class="picker"><input required name="target_path" id="tf-dst" value="' + esc(raw.target_path || '') + '" placeholder="' + esc(tm.placeholder) + '"><button type="button" id="tf-dst-pick" onclick="openDirPicker(\'' + tm.mode + '\', $(\'#tf-dst\').value, v=>$(\'#tf-dst\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
-            commonBottom +
-            '<details><summary>更多选项（规则、过滤、挂载保护、清源策略）</summary>' +
-                '<div id="tf-local-only" style="' + (isLocalTarget ? '' : 'display:none') + '">' +
-                    '<div class="form-row-2">' +
-                        '<label>写入方式<div class="select"><select name="copy_mode"><option value="COPY" ' + ((raw.copy_mode || 'COPY') === 'COPY' ? 'selected' : '') + '>复制文件</option><option value="HARDLINK" ' + (raw.copy_mode === 'HARDLINK' ? 'selected' : '') + '>硬链接</option><option value="SYMLINK" ' + (raw.copy_mode === 'SYMLINK' ? 'selected' : '') + '>软链接</option></select>' + ic('down', 16) + '</div></label>' +
-                        '<label>线程数<div class="select"><select name="thread_count">' + [1, 2, 4, 8].map((n) => '<option value="' + n + '" ' + (Number(raw.thread_count || 1) === n ? 'selected' : '') + '>' + n + ' 线程</option>').join('') + '</select>' + ic('down', 16) + '</div></label>' +
-                    '</div>' +
-                    '<label class="chk-row"><span>目标是网络云盘（限速与重试优化）</span><input type="checkbox" name="is_slow_storage" ' + (raw.is_slow_storage ? 'checked' : '') + '></label>' +
-                    '<label class="chk-row"><span>启用挂载身份检查（防断挂误写）</span><input type="checkbox" id="tf-mount-chk" name="require_mount_check" ' + (raw.require_mount_check ? 'checked' : '') + '></label>' +
-                    '<div id="tf-mount-extra" style="' + (raw.require_mount_check ? '' : 'display:none') + '">' +
-                        '<div class="form-row-2">' +
-                            '<label>检查侧<div class="select"><select name="mount_check_target"><option value="TARGET" ' + ((raw.mount_check_target || 'TARGET') === 'TARGET' ? 'selected' : '') + '>目标端</option><option value="SOURCE" ' + (raw.mount_check_target === 'SOURCE' ? 'selected' : '') + '>源端</option><option value="BOTH" ' + (raw.mount_check_target === 'BOTH' ? 'selected' : '') + '>两端</option></select>' + ic('down', 16) + '</div></label>' +
-                            '<label>挂载标识文件<input name="expected_mount_marker" value="' + esc(raw.expected_mount_marker || '') + '" placeholder=".mounted"></label>' +
-                        '</div>' +
-                        '<label>预期挂载源 (mountinfo)<input name="expected_mount_source" value="' + esc(raw.expected_mount_source || '') + '" placeholder="留空不校验"></label>' +
-                    '</div>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label class="chk-row"><span>不存在时同步</span><input type="checkbox" name="rule_not_exists" ' + ((raw.rule_not_exists ?? true) ? 'checked' : '') + '></label>' +
-                    '<label class="chk-row"><span>大小不同时同步</span><input type="checkbox" name="rule_size_diff" ' + (raw.rule_size_diff ? 'checked' : '') + '></label>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label class="chk-row"><span>源文件较新时同步</span><input type="checkbox" name="rule_mtime_newer" ' + (raw.rule_mtime_newer ? 'checked' : '') + '></label>' +
-                    '<label class="chk-row"><span>始终覆盖已存在</span><input type="checkbox" name="overwrite_existing" ' + (raw.overwrite_existing ? 'checked' : '') + '></label>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label>后缀过滤<div class="select"><select name="suffix_mode"><option value="NONE" ' + ((raw.suffix_mode || 'NONE') === 'NONE' ? 'selected' : '') + '>不过滤</option><option value="INCLUDE" ' + (raw.suffix_mode === 'INCLUDE' ? 'selected' : '') + '>仅同步以下后缀</option><option value="EXCLUDE" ' + (raw.suffix_mode === 'EXCLUDE' ? 'selected' : '') + '>排除以下后缀</option></select>' + ic('down', 16) + '</div></label>' +
-                    '<label>后缀列表<input name="suffix_list" value="' + esc(suffixVal) + '" placeholder="mp4, mkv, srt"></label>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label>最小大小 (MB)<input type="number" step="any" min="0" name="size_min_mb" value="' + esc(bytesToMbInput(raw.size_min_bytes)) + '" placeholder="不限制"></label>' +
-                    '<label>最大大小 (MB)<input type="number" step="any" min="0" name="size_max_mb" value="' + esc(bytesToMbInput(raw.size_max_bytes)) + '" placeholder="不限制"></label>' +
-                '</div>' +
-                '<label class="chk-row"><span>同步后延迟删除源文件</span><input type="checkbox" id="tf-del-chk" name="delete_source" ' + (raw.delete_source ? 'checked' : '') + '></label>' +
-                '<div id="tf-del-extra" style="' + (raw.delete_source ? '' : 'display:none') + '">' +
-                    '<div id="tf-remote-del-hint" class="hint" style="margin-top:8px;font-size:12.5px;' + (isLocalTarget ? 'display:none' : '') + '">' + ic('shield', 16) + '远端目标到期后将实时校验本地哈希未变且远端文件存在且大小一致（需在清理弹窗或设置中开启自动清源总开关）。</div>' +
-                    '<div class="form-row-2">' +
-                        '<label>延迟天数<input type="number" min="0" name="delete_delay_days" value="' + (raw.delete_delay_days ?? '') + '" placeholder="0 表示立即"></label>' +
-                        '<label>计时基准<div class="select"><select name="delete_time_base"><option value="SYNC_COMPLETE" ' + ((raw.delete_time_base || 'SYNC_COMPLETE') === 'SYNC_COMPLETE' ? 'selected' : '') + '>同步完成后</option><option value="FILE_CREATE" ' + (raw.delete_time_base === 'FILE_CREATE' ? 'selected' : '') + '>文件创建时间</option></select>' + ic('down', 16) + '</div></label>' +
-                    '</div>' +
-                    '<div class="form-row-2">' +
-                        '<label class="chk-row"><span>清理空上级目录</span><input type="checkbox" name="delete_parent" ' + (raw.delete_parent ? 'checked' : '') + '></label>' +
-                        '<label>向上层级<input type="number" min="0" name="delete_parent_levels" value="' + Number(raw.delete_parent_levels || 0) + '"></label>' +
-                    '</div>' +
-                '</div>' +
-            '</details>';
-
-        const strmExtra =
-            '<label>OpenList 远端目录 *<div class="picker"><input required name="source_dir" id="tf-src" value="' + esc(raw.source_dir || '') + '" placeholder="/123网盘/电影"><button type="button" onclick="openDirPicker(\'openlist\', $(\'#tf-src\').value, v=>$(\'#tf-src\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
-            '<label>本地 STRM 输出目录 *<div class="picker"><input required name="target_dir" id="tf-dst" value="' + esc(raw.target_dir || '') + '" placeholder="/media/strm/电影"><button type="button" onclick="openDirPicker(\'local\', $(\'#tf-dst\').value, v=>$(\'#tf-dst\').value=v)">' + ic('dir', 16) + '浏览</button></div></label>' +
-            commonBottom +
-            '<details><summary>更多选项（生成模式、元数据与保护）</summary>' +
-                '<div class="form-row-2">' +
-                    '<label>STRM 模式<div class="select"><select name="mode"><option value="AlistURL" ' + ((raw.mode || 'AlistURL') === 'AlistURL' ? 'selected' : '') + '>OpenList URL</option><option value="RawURL" ' + (raw.mode === 'RawURL' ? 'selected' : '') + '>Raw URL</option><option value="AlistPath" ' + (raw.mode === 'AlistPath' ? 'selected' : '') + '>OpenList Path</option></select>' + ic('down', 16) + '</div></label>' +
-                    '<label>其他扩展名<input name="other_ext" value="' + esc(raw.other_ext || '') + '" placeholder=".xml,.lrc"></label>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label class="chk-row"><span>覆盖已有 STRM</span><input type="checkbox" name="overwrite" ' + (raw.overwrite ? 'checked' : '') + '></label>' +
-                    '<label class="chk-row"><span>扁平化目录</span><input type="checkbox" name="flatten_mode" ' + (raw.flatten_mode ? 'checked' : '') + '></label>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label class="chk-row"><span>同步字幕</span><input type="checkbox" name="subtitle" ' + (raw.subtitle ? 'checked' : '') + '></label>' +
-                    '<label class="chk-row"><span>同步图片</span><input type="checkbox" name="image" ' + (raw.image ? 'checked' : '') + '></label>' +
-                '</div>' +
-                '<div class="form-row-2">' +
-                    '<label class="chk-row"><span>同步 NFO</span><input type="checkbox" name="nfo" ' + (raw.nfo ? 'checked' : '') + '></label>' +
-                    '<label class="chk-row"><span>同步远端删除</span><input type="checkbox" name="sync_server" ' + (raw.sync_server ? 'checked' : '') + '></label>' +
-                '</div>' +
-                '<label class="chk-row"><span>反向删除本地多余文件</span><input type="checkbox" name="sync_local_delete" ' + (raw.sync_local_delete ? 'checked' : '') + '></label>' +
-                '<label>忽略路径正则<input name="sync_ignore" value="' + esc(raw.sync_ignore || '') + '" placeholder="例如：/temp/"></label>' +
-            '</details>';
-
-        const typeSelect = isEdit
-            ? ''
-            : '<label>任务类型<div class="choose"><button type="button" class="' + (!isStrm ? 'on' : '') + '" id="tk-0">网盘备份</button><button type="button" class="' + (isStrm ? 'on' : '') + '" id="tk-1">STRM</button></div></label>';
-
         const defaultName = (raw.name || '') + (isCopy && !raw._copyApplied ? ' 副本' : '');
         if (isCopy) raw._copyApplied = true;
 
-        dialog(
-            isEdit ? '编辑任务' : '新建任务',
-            '<form id="task-form">' +
-                typeSelect +
-                '<label>任务名称 *<input required name="name" value="' + esc(defaultName) + '" placeholder="例如：电影库备份"></label>' +
-                iconPickerHtml +
-                (isStrm ? strmExtra : syncExtra) +
-                '<div class="foot"><button type="button" onclick="modal.close()">取消</button><button type="submit" id="tf-submit" class="primary">' + (isEdit ? '保存更改' : '创建任务') + '</button></div>' +
-            '</form>'
-        );
+        const subbarHtml =
+            '<div class="choose" id="tf-tab-bar" role="tablist" aria-label="任务配置页签">' +
+                '<button type="button" id="tf-tab-basic" role="tab" class="' + (editorTab === 'basic' ? 'on' : '') + '" onclick="switchEditorTab(\'basic\')">基础配置</button>' +
+                '<button type="button" id="tf-tab-adv" role="tab" class="' + (editorTab === 'adv' ? 'on' : '') + '" onclick="switchEditorTab(\'adv\')">高级选项</button>' +
+            '</div>';
+
+        const typeRow =
+            '<label>任务类型<div class="choose">' +
+                '<button type="button" class="' + (!isStrm ? 'on' : '') + '" id="tk-0"' + (isEdit ? ' disabled' : '') + '>网盘备份</button>' +
+                '<button type="button" class="' + (isStrm ? 'on' : '') + '" id="tk-1"' + (isEdit ? ' disabled' : '') + '>STRM</button>' +
+            '</div></label>';
+
+        const nameAndIconRow =
+            '<div class="name-icon-row">' +
+                '<label>任务名称 *<input name="name" value="' + esc(defaultName) + '" placeholder="例如：电影库备份"></label>' +
+                '<label>任务图标<div class="icon-picker">' +
+                    iconNames.map((n, idx) => '<button type="button" class="tone' + idx + (pickedIcon === idx ? ' active' : '') + '" data-ic="' + idx + '" title="选择图标">' + ic(n, 18) + '</button>').join('') +
+                '</div></label>' +
+            '</div>';
+
+        const row3 = isStrm
+            ? '<label>地址模式<div class="choose">' +
+                '<button type="button" id="sm-alist" class="' + (curStrmMode === 'AlistURL' ? 'on' : '') + '" onclick="switchStrmMode(\'AlistURL\')">' + ic('cloud', 15) + 'OpenList URL</button>' +
+                '<button type="button" id="sm-raw" class="' + (curStrmMode === 'RawURL' ? 'on' : '') + '" onclick="switchStrmMode(\'RawURL\')">' + ic('arr', 15) + 'Raw URL</button>' +
+                '<button type="button" id="sm-path" class="' + (curStrmMode === 'AlistPath' ? 'on' : '') + '" onclick="switchStrmMode(\'AlistPath\')">' + ic('dir', 15) + 'OpenList Path</button>' +
+              '</div><input type="hidden" name="mode" id="tf-strm-mode" value="' + esc(curStrmMode) + '"></label>'
+            : '<label>目标存储<div class="choose">' +
+                '<button type="button" id="tt-local" class="' + (curTargetType === 'LOCAL' ? 'on' : '') + '" onclick="switchTaskTarget(\'LOCAL\')">' + ic('disk', 15) + '本地 / 挂载盘</button>' +
+                '<button type="button" id="tt-ol" class="' + (curTargetType === 'OPENLIST' ? 'on' : '') + '" onclick="switchTaskTarget(\'OPENLIST\')">' + ic('cloud', 15) + 'OpenList</button>' +
+                '<button type="button" id="tt-dav" class="' + (curTargetType === 'WEBDAV' ? 'on' : '') + '" onclick="switchTaskTarget(\'WEBDAV\')">' + ic('cloud', 15) + 'WebDAV</button>' +
+              '</div><input type="hidden" name="target_type" id="tf-tt" value="' + esc(curTargetType) + '"></label>';
+
+        const pathRows = isStrm
+            ? '<label>OpenList 远端目录 *<div class="picker"><input name="source_dir" id="tf-src" value="' + esc(raw.source_dir || '') + '" placeholder="/123网盘/电影"><button type="button" class="pick-btn" onclick="openDirPicker(\'openlist\', $(\'#tf-src\').value, v=>$(\'#tf-src\').value=v)">' + ic('dir', 15) + '浏览</button></div></label>' +
+              '<label>本地 STRM 输出目录 *<div class="picker"><input name="target_dir" id="tf-dst" value="' + esc(raw.target_dir || '') + '" placeholder="/media/strm/电影"><button type="button" class="pick-btn" onclick="openDirPicker(\'local\', $(\'#tf-dst\').value, v=>$(\'#tf-dst\').value=v)">' + ic('dir', 15) + '浏览</button></div></label>'
+            : '<label>源目录 *<div class="picker"><input name="source_path" id="tf-src" value="' + esc(raw.source_path || '') + '" placeholder="/downloads/电影"><button type="button" class="pick-btn" onclick="openDirPicker(\'local\', $(\'#tf-src\').value, v=>$(\'#tf-src\').value=v)">' + ic('dir', 15) + '浏览</button></div></label>' +
+              '<label id="tf-dst-label"><span id="tf-dst-title">' + esc(tm.title) + '</span><div class="picker"><input name="target_path" id="tf-dst" value="' + esc(raw.target_path || '') + '" placeholder="' + esc(tm.placeholder) + '"><button type="button" class="pick-btn" id="tf-dst-pick" onclick="openDirPicker(\'' + tm.mode + '\', $(\'#tf-dst\').value, v=>$(\'#tf-dst\').value=v)">' + ic('dir', 15) + '浏览</button></div></label>';
+
+        const schedRow =
+            '<div class="form-row-2">' +
+                '<label>调度方式<div class="select"><select name="schedule_type" id="tf-stype"><option value="CRON" ' + (stype === 'CRON' ? 'selected' : '') + '>Cron 定时</option><option value="INTERVAL" ' + (stype === 'INTERVAL' ? 'selected' : '') + '>固定间隔</option></select>' + ic('down', 15) + '</div></label>' +
+                '<label id="tf-cron-wrap" style="' + (stype === 'CRON' ? '' : 'display:none') + '">Cron 表达式<div class="picker"><input name="cron_expression" id="tf-cron" value="' + esc(cronVal) + '"><button type="button" class="preset-btn" onclick="pickCronPreset()">预设</button></div></label>' +
+                '<label id="tf-int-wrap" style="' + (stype === 'INTERVAL' ? '' : 'display:none') + '">同步间隔 (秒，最小 ' + minInterval + ')<input type="number" min="' + minInterval + '" name="interval" value="' + intervalVal + '"></label>' +
+            '</div>';
+
+        const advPane = isStrm
+            ? '<div class="section-cap">扩展名与过滤</div>' +
+              '<div class="form-row-2">' +
+                  '<label>其他扩展名<input name="other_ext" value="' + esc(raw.other_ext || '') + '" placeholder=".xml,.lrc"></label>' +
+                  '<label>忽略路径正则<input name="sync_ignore" value="' + esc(raw.sync_ignore || '') + '" placeholder="例如：/temp/"></label>' +
+              '</div>' +
+              '<div class="section-cap">生成与同步选项</div>' +
+              '<div class="form-row-2">' +
+                  '<label class="chk-row"><span>覆盖已有 STRM</span><input type="checkbox" name="overwrite" ' + (raw.overwrite ? 'checked' : '') + '></label>' +
+                  '<label class="chk-row"><span>扁平化目录</span><input type="checkbox" name="flatten_mode" ' + (raw.flatten_mode ? 'checked' : '') + '></label>' +
+              '</div>' +
+              '<div class="form-row-2">' +
+                  '<label class="chk-row"><span>同步字幕</span><input type="checkbox" name="subtitle" ' + (raw.subtitle ? 'checked' : '') + '></label>' +
+                  '<label class="chk-row"><span>同步图片</span><input type="checkbox" name="image" ' + (raw.image ? 'checked' : '') + '></label>' +
+              '</div>' +
+              '<div class="form-row-2">' +
+                  '<label class="chk-row"><span>同步 NFO</span><input type="checkbox" name="nfo" ' + (raw.nfo ? 'checked' : '') + '></label>' +
+                  '<label class="chk-row"><span>同步远端删除</span><input type="checkbox" name="sync_server" ' + (raw.sync_server ? 'checked' : '') + '></label>' +
+              '</div>' +
+              '<label class="chk-row"><span>反向删除本地多余文件</span><input type="checkbox" name="sync_local_delete" ' + (raw.sync_local_delete ? 'checked' : '') + '></label>'
+            : '<div id="tf-local-only" style="' + (isLocalTarget ? '' : 'display:none') + '">' +
+                  '<div class="section-cap">本地 / 挂载盘参数</div>' +
+                  '<div class="form-row-2">' +
+                      '<label>写入方式<div class="select"><select name="copy_mode"><option value="COPY" ' + ((raw.copy_mode || 'COPY') === 'COPY' ? 'selected' : '') + '>复制文件</option><option value="HARDLINK" ' + (raw.copy_mode === 'HARDLINK' ? 'selected' : '') + '>硬链接</option><option value="SYMLINK" ' + (raw.copy_mode === 'SYMLINK' ? 'selected' : '') + '>软链接</option></select>' + ic('down', 15) + '</div></label>' +
+                      '<label>线程数<div class="select"><select name="thread_count">' + [1, 2, 4, 8].map((n) => '<option value="' + n + '" ' + (Number(raw.thread_count || 1) === n ? 'selected' : '') + '>' + n + ' 线程</option>').join('') + '</select>' + ic('down', 15) + '</div></label>' +
+                  '</div>' +
+                  '<div class="form-row-2">' +
+                      '<label class="chk-row"><span>网络云盘优化</span><input type="checkbox" name="is_slow_storage" ' + (raw.is_slow_storage ? 'checked' : '') + '></label>' +
+                      '<label class="chk-row"><span>挂载身份检查</span><input type="checkbox" id="tf-mount-chk" name="require_mount_check" ' + (raw.require_mount_check ? 'checked' : '') + '></label>' +
+                  '</div>' +
+                  '<div id="tf-mount-extra" style="' + (raw.require_mount_check ? '' : 'display:none') + '">' +
+                      '<div class="form-row-2">' +
+                          '<label>检查侧<div class="select"><select name="mount_check_target"><option value="TARGET" ' + ((raw.mount_check_target || 'TARGET') === 'TARGET' ? 'selected' : '') + '>目标端</option><option value="SOURCE" ' + (raw.mount_check_target === 'SOURCE' ? 'selected' : '') + '>源端</option><option value="BOTH" ' + (raw.mount_check_target === 'BOTH' ? 'selected' : '') + '>两端</option></select>' + ic('down', 15) + '</div></label>' +
+                          '<label>挂载标识文件<input name="expected_mount_marker" value="' + esc(raw.expected_mount_marker || '') + '" placeholder=".mounted"></label>' +
+                      '</div>' +
+                      '<label>预期挂载源 (mountinfo)<input name="expected_mount_source" value="' + esc(raw.expected_mount_source || '') + '" placeholder="留空不校验"></label>' +
+                  '</div>' +
+              '</div>' +
+              '<div class="section-cap">同步规则</div>' +
+              '<div class="form-row-2">' +
+                  '<label class="chk-row"><span>不存在时同步</span><input type="checkbox" name="rule_not_exists" ' + ((raw.rule_not_exists ?? true) ? 'checked' : '') + '></label>' +
+                  '<label class="chk-row"><span>大小不同时同步</span><input type="checkbox" name="rule_size_diff" ' + (raw.rule_size_diff ? 'checked' : '') + '></label>' +
+              '</div>' +
+              '<div class="form-row-2">' +
+                  '<label class="chk-row"><span>源文件较新时同步</span><input type="checkbox" name="rule_mtime_newer" ' + (raw.rule_mtime_newer ? 'checked' : '') + '></label>' +
+                  '<label class="chk-row"><span>始终覆盖已存在</span><input type="checkbox" name="overwrite_existing" ' + (raw.overwrite_existing ? 'checked' : '') + '></label>' +
+              '</div>' +
+              '<div class="section-cap">文件过滤</div>' +
+              '<div class="form-row-2">' +
+                  '<label>后缀过滤<div class="select"><select name="suffix_mode"><option value="NONE" ' + ((raw.suffix_mode || 'NONE') === 'NONE' ? 'selected' : '') + '>不过滤</option><option value="INCLUDE" ' + (raw.suffix_mode === 'INCLUDE' ? 'selected' : '') + '>仅同步以下后缀</option><option value="EXCLUDE" ' + (raw.suffix_mode === 'EXCLUDE' ? 'selected' : '') + '>排除以下后缀</option></select>' + ic('down', 15) + '</div></label>' +
+                  '<label>后缀列表<input name="suffix_list" value="' + esc(suffixVal) + '" placeholder="mp4, mkv, srt"></label>' +
+              '</div>' +
+              '<div class="form-row-2">' +
+                  '<label>最小大小 (MB)<input type="number" step="any" min="0" name="size_min_mb" value="' + esc(bytesToMbInput(raw.size_min_bytes)) + '" placeholder="不限制"></label>' +
+                  '<label>最大大小 (MB)<input type="number" step="any" min="0" name="size_max_mb" value="' + esc(bytesToMbInput(raw.size_max_bytes)) + '" placeholder="不限制"></label>' +
+              '</div>' +
+              '<div class="section-cap">源端延迟清源</div>' +
+              '<label class="chk-row"><span>同步后延迟删除源文件</span><input type="checkbox" id="tf-del-chk" name="delete_source" ' + (raw.delete_source ? 'checked' : '') + '></label>' +
+              '<div id="tf-del-extra" style="' + (raw.delete_source ? '' : 'display:none') + '">' +
+                  '<div id="tf-remote-del-hint" class="hint" style="margin-top:8px;font-size:12.5px;' + (isLocalTarget ? 'display:none' : '') + '">' + ic('shield', 16) + '<span>远端目标到期后将实时校验本地哈希未变且远端文件存在且大小一致（需在清理弹窗或设置中开启自动清源总开关）。</span></div>' +
+                  '<div class="form-row-2">' +
+                      '<label>延迟天数<input type="number" min="0" name="delete_delay_days" value="' + (raw.delete_delay_days ?? '') + '" placeholder="0 表示立即"></label>' +
+                      '<label>计时基准<div class="select"><select name="delete_time_base"><option value="SYNC_COMPLETE" ' + ((raw.delete_time_base || 'SYNC_COMPLETE') === 'SYNC_COMPLETE' ? 'selected' : '') + '>同步完成后</option><option value="FILE_CREATE" ' + (raw.delete_time_base === 'FILE_CREATE' ? 'selected' : '') + '>文件创建时间</option></select>' + ic('down', 15) + '</div></label>' +
+                  '</div>' +
+                  '<div class="form-row-2">' +
+                      '<label>空父目录清理<span class="chk-box"><span>同步清理空上级目录</span><input type="checkbox" name="delete_parent" ' + (raw.delete_parent ? 'checked' : '') + '></span></label>' +
+                      '<label>向上清理层级<input type="number" min="0" name="delete_parent_levels" value="' + Number(raw.delete_parent_levels || 0) + '"></label>' +
+                  '</div>' +
+              '</div>';
+
+        const bodyHtml =
+            '<form id="task-form" novalidate>' +
+                '<div id="tf-pane-basic" class="tab-pane"' + (editorTab === 'adv' ? ' hidden' : '') + '>' +
+                    typeRow + nameAndIconRow + row3 + pathRows + schedRow +
+                '</div>' +
+                '<div id="tf-pane-adv" class="tab-pane"' + (editorTab === 'adv' ? '' : ' hidden') + '>' +
+                    advPane +
+                '</div>' +
+            '</form>';
+
+        const footHtml =
+            '<button type="button" onclick="modal.close()">取消</button>' +
+            '<button type="submit" form="task-form" id="tf-submit" class="primary">' + (isEdit ? '保存更改' : '创建任务') + '</button>';
+
+        dialog(isEdit ? '编辑任务' : '新建任务', bodyHtml, footHtml, 'task-dlg', subbarHtml);
 
         modal.querySelectorAll('.icon-picker button').forEach((b) => {
             b.onclick = () => {
@@ -1238,8 +1347,8 @@ function openTaskEditor(taskObj = null, isCopy = false, forceKindIdx = null, pre
             };
         });
         if (!isEdit) {
-            $('#tk-0').onclick = () => { syncFormToRaw(); kindIdx = 0; drawForm(); };
-            $('#tk-1').onclick = () => { syncFormToRaw(); kindIdx = 1; drawForm(); };
+            $('#tk-0').onclick = () => { if (kindIdx === 0) return; syncFormToRaw(); kindIdx = 0; drawForm(); };
+            $('#tk-1').onclick = () => { if (kindIdx === 1) return; syncFormToRaw(); kindIdx = 1; drawForm(); };
         }
         $('#tf-stype').onchange = (e) => {
             const cron = e.target.value === 'CRON';
@@ -1283,16 +1392,41 @@ async function submitTaskForm(e, existingTask, kindIdx, pickedIcon = 0) {
     e.preventDefault();
     const f = e.target;
     const isStrm = kindIdx === 1;
+    const nameVal = (f.name?.value || '').trim();
+    if (!nameVal) {
+        switchEditorTab('basic');
+        f.name?.focus();
+        toast('请填写任务名称');
+        return;
+    }
+    const srcEl = isStrm ? f.source_dir : f.source_path;
+    const dstEl = isStrm ? f.target_dir : f.target_path;
+    if (!(srcEl?.value || '').trim()) {
+        switchEditorTab('basic');
+        srcEl?.focus();
+        toast('请填写源目录');
+        return;
+    }
+    if (!(dstEl?.value || '').trim()) {
+        switchEditorTab('basic');
+        dstEl?.focus();
+        toast('请填写目标目录');
+        return;
+    }
     const stype = f.schedule_type.value;
     const minInt = isStrm ? 60 : 5;
     const rawIntStr = String(f.interval?.value ?? '').trim();
     const intervalNum = rawIntStr === '' ? NaN : Number(rawIntStr);
     if (stype === 'INTERVAL') {
         if (rawIntStr === '') {
+            switchEditorTab('basic');
+            f.interval?.focus();
             toast('请填写同步间隔');
             return;
         }
         if (isNaN(intervalNum) || !Number.isInteger(intervalNum) || intervalNum < minInt) {
+            switchEditorTab('basic');
+            f.interval?.focus();
             toast('同步间隔需为大于等于 ' + minInt + ' 的整数秒');
             return;
         }
@@ -1301,6 +1435,8 @@ async function submitTaskForm(e, existingTask, kindIdx, pickedIcon = 0) {
     if (stype === 'CRON') {
         const expr = (f.cron_expression?.value || '').trim();
         if (!expr || expr.split(/\s+/).length !== 5) {
+            switchEditorTab('basic');
+            f.cron_expression?.focus();
             toast('Cron 表达式格式错误，应为 5 个字段');
             return;
         }
@@ -1398,27 +1534,55 @@ async function pickCronPreset() {
     const list = res.presets || [];
     showPanel(
         '选择 Cron 预设',
-        list.map((p) => '<div class="toolRow" style="cursor:pointer" onclick="$(\'#tf-cron\').value=\'' + escJs(p.expression) + '\';panel.close()"><div><h3>' + esc(p.name) + '</h3><small>' + esc(p.description) + '</small></div><span class="mono">' + esc(p.expression) + '</span></div>').join('') +
-            '<div class="foot"><button type="button" onclick="panel.close()">关闭</button></div>'
+        list.map((p) => '<div class="toolRow" style="cursor:pointer" onclick="$(\'#tf-cron\').value=\'' + escJs(p.expression) + '\';panel.close()"><div><h3>' + esc(p.name) + '</h3><small>' + esc(p.description) + '</small></div><span class="mono">' + esc(p.expression) + '</span></div>').join(''),
+        '<button type="button" onclick="panel.close()">关闭</button>'
     );
 }
 
-// ==================== 统一目录浏览器弹窗 ====================
+// ==================== 统一目录浏览器弹窗（固定高度原地刷新） ====================
+let dpReqSeq = 0;
+
 async function openDirPicker(mode, initialPath, onPick) {
     let cur = (initialPath || '/').trim() || '/';
     const canMkdir = mode === 'openlist' || mode === 'local';
+    const modeLabel = mode === 'openlist' ? 'OpenList' : mode === 'webdav' ? 'WebDAV' : '本地';
+
+    function ensureShell() {
+        if (panel.open && panel.querySelector('#dp-tree')) return;
+        showPanel(
+            '选择目录（' + modeLabel + '）',
+            '<div class="picker" style="margin-bottom:10px;">' +
+                '<input id="dp-path-input" value="' + esc(cur) + '" placeholder="输入路径后回车">' +
+                '<button type="button" id="dp-go">前往</button>' +
+                '<button type="button" id="dp-up" disabled>上一级</button>' +
+            '</div>' +
+            '<div class="tree" id="dp-tree">' + emptyNote('正在读取...') + '</div>',
+            '<div data-split="1" style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:10px;flex-wrap:wrap;">' +
+                (canMkdir ? '<button type="button" id="dp-mkdir">' + ic('folderPlus', 15) + '新建文件夹</button>' : '<span></span>') +
+                '<div class="tools"><button type="button" onclick="panel.close()">取消</button><button type="button" class="primary" id="dp-ok">选择此目录</button></div>' +
+            '</div>'
+        );
+    }
+
     async function loadDir(p) {
+        const seq = ++dpReqSeq;
         cur = (p || '/').trim() || '/';
+        ensureShell();
+        const treeEl = $('#dp-tree');
+        if (treeEl) treeEl.classList.add('is-loading');
+
         const endpoint = mode === 'openlist'
             ? '/api/openlist/browse?path=' + encodeURIComponent(cur)
             : (mode === 'webdav' ? '/api/webdav/directories?path=' + encodeURIComponent(cur) : '/api/directories?path=' + encodeURIComponent(cur));
-        showPanel('选择目录', emptyNote('正在读取...'));
         const res = await api(endpoint);
+        if (seq !== dpReqSeq || !panel.open) return;
+
         const dirs = mode === 'openlist'
             ? (res.items || []).filter((i) => i.is_dir).map((i) => ({ name: i.name, path: i.path }))
             : (res.directories || []);
         const actual = res.current_path || cur;
         const parent = res.parent_path;
+
         let treeHtml;
         if (mode === 'openlist' && res.configured === false) {
             treeHtml = '<div class="empty">尚未配置 OpenList，请先前往 OpenList 页面完成配置</div>';
@@ -1430,32 +1594,31 @@ async function openDirPicker(mode, initialPath, onPick) {
             treeHtml = '<div class="empty">没有子目录</div>';
         }
 
-        showPanel(
-            '选择目录（' + (mode === 'openlist' ? 'OpenList' : mode === 'webdav' ? 'WebDAV' : '本地') + '）',
-            '<div class="picker" style="margin-top:12px;">' +
-                '<input id="dp-path-input" value="' + esc(actual) + '" placeholder="输入路径后回车">' +
-                '<button type="button" id="dp-go">前往</button>' +
-                (parent ? '<button type="button" id="dp-up">上一级</button>' : '') +
-            '</div>' +
-            '<div class="tree" style="margin-top:10px;">' + treeHtml + '</div>' +
-            '<div class="foot" style="justify-content:space-between;">' +
-                (canMkdir ? '<button type="button" id="dp-mkdir">' + ic('folderPlus', 16) + '新建文件夹</button>' : '<span></span>') +
-                '<div class="tools"><button type="button" onclick="panel.close()">取消</button><button type="button" class="primary" id="dp-ok">选择此目录</button></div>' +
-            '</div>'
-        );
         const inp = $('#dp-path-input');
+        if (inp) {
+            inp.value = actual;
+            inp.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); loadDir(inp.value); } };
+        }
         const readCur = () => (inp && inp.value.trim()) ? inp.value.trim() : actual;
-        if (inp) inp.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); loadDir(inp.value); } };
         if ($('#dp-go')) $('#dp-go').onclick = () => loadDir(readCur());
-        if (parent && $('#dp-up')) $('#dp-up').onclick = () => loadDir(parent);
+        const upBtn = $('#dp-up');
+        if (upBtn) {
+            upBtn.disabled = !parent;
+            upBtn.onclick = parent ? () => loadDir(parent) : null;
+        }
         if (canMkdir && $('#dp-mkdir')) {
             $('#dp-mkdir').onclick = () => mkDirWithPrompt(readCur(), mode, (nextPath) => loadDir(nextPath));
         }
-        panel.querySelectorAll('.tree button').forEach((b) => {
-            const idx = Number(b.dataset.idx);
-            b.onclick = () => loadDir(dirs[idx].path);
-        });
-        $('#dp-ok').onclick = () => { onPick(readCur()); panel.close(); };
+        if (treeEl) {
+            treeEl.classList.remove('is-loading');
+            treeEl.innerHTML = treeHtml;
+            treeEl.scrollTop = 0;
+            treeEl.querySelectorAll('button').forEach((b) => {
+                const idx = Number(b.dataset.idx);
+                b.onclick = () => loadDir(dirs[idx].path);
+            });
+        }
+        if ($('#dp-ok')) $('#dp-ok').onclick = () => { onPick(readCur()); panel.close(); };
     }
     await loadDir(cur);
 }
@@ -1526,7 +1689,12 @@ modal.onclose = () => {
     logModalTimer = null;
     activeTaskDraft = null;
     modal.innerHTML = '';
-    modal.classList.remove('detail-card', 'cleanup-dlg');
+    modal.className = '';
+};
+panel.onclose = () => {
+    dpReqSeq++;
+    panel.innerHTML = '';
+    panel.className = '';
 };
 modal.onclick = (e) => { if (e.target === modal) modal.close(); };
 panel.onclick = (e) => { if (e.target === panel) panel.close(); };
