@@ -4,7 +4,7 @@ import * as DialogPrimitive from '@radix-ui/react-dialog'
 import * as SelectPrimitive from '@radix-ui/react-select'
 import * as SwitchPrimitive from '@radix-ui/react-switch'
 import * as CheckboxPrimitive from '@radix-ui/react-checkbox'
-import { CaretDown, Check, X } from '@phosphor-icons/react'
+import { IconCheck, IconChevronDown, IconClose } from '@/components/icons/AppIcons'
 import { motion } from 'framer-motion'
 import { cn } from '@/lib/utils'
 
@@ -113,7 +113,7 @@ export function ShCheckbox({
       )}
     >
       <CheckboxPrimitive.Indicator>
-        <Check className="h-3 w-3" weight="bold" />
+        <IconCheck className="h-3 w-3" />
       </CheckboxPrimitive.Indicator>
     </CheckboxPrimitive.Root>
   )
@@ -156,7 +156,7 @@ export function ShSelect({
           <SelectPrimitive.Value placeholder={placeholder} />
         </span>
         <SelectPrimitive.Icon>
-          <CaretDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" weight="bold" />
+          <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         </SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>
       <SelectPrimitive.Portal>
@@ -179,7 +179,7 @@ export function ShSelect({
                     <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
                   </span>
                   <SelectPrimitive.ItemIndicator className="shrink-0">
-                    <Check className="h-3.5 w-3.5" weight="bold" />
+                    <IconCheck className="h-3.5 w-3.5" />
                   </SelectPrimitive.ItemIndicator>
                 </SelectPrimitive.Item>
               ))
@@ -306,7 +306,7 @@ export function ShDialog({
               {title}
             </DialogPrimitive.Title>
             <DialogPrimitive.Close className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45">
-              <X className="h-4 w-4" weight="bold" />
+              <IconClose className="h-4 w-4" />
             </DialogPrimitive.Close>
           </div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { ArrowCounterClockwise, MagnifyingGlass, X } from '@phosphor-icons/react'
+import { IconClose, IconSearch, IconUndo } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { normalizePipeline, useApp } from '@/data/store'
 import { api } from '@/lib/api'
@@ -286,7 +286,7 @@ export function LogsView() {
                 />
               </div>
               <div className="relative w-48">
-                <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
+                <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
                 <KInput value={liveSearch} onChange={e => setLiveSearch(e.target.value)} placeholder="过滤关键词..." className="pl-9 pr-8" />
                 {liveSearch && (
                   <button
@@ -295,7 +295,7 @@ export function LogsView() {
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                     aria-label="清空搜索"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <IconClose className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
@@ -486,7 +486,7 @@ export function LogsView() {
                         }
                       }}
                     >
-                      <ArrowCounterClockwise className="h-3.5 w-3.5" /> {undoingIds.has(au.id) ? '撤销中...' : '撤销'}
+                      <IconUndo className="h-3.5 w-3.5" /> {undoingIds.has(au.id) ? '撤销中...' : '撤销'}
                     </KButton>
                   ) : (
                     <span className="text-[12px] text-muted-foreground">{au.undone ? '已撤销' : '不可撤销'}</span>

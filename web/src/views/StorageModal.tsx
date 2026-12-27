@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowLeft } from '@phosphor-icons/react'
+import { IconArrowLeft } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { STORAGE_DRIVERS, useApp } from '@/data/store'
 import { api } from '@/lib/api'
@@ -228,7 +228,7 @@ export function StorageModal() {
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <KButton variant="outline" size="sm" onClick={() => setStep('pick')}>
-                <ArrowLeft className="h-3.5 w-3.5" /> 重选类型
+                <IconArrowLeft className="h-3.5 w-3.5" /> 重选类型
               </KButton>
               <span className="rounded-full bg-primary-soft px-2.5 py-0.5 text-[12px] font-medium primary-text">
                 {drv.name}

@@ -1,19 +1,19 @@
 import React, { useState } from 'react'
 import {
-  Archive,
-  ArrowsClockwise,
-  Copy,
-  DownloadSimple,
-  FilmStrip,
-  HardDrives,
-  MonitorPlay,
-  PlugsConnected,
-  Plus,
-  ShieldCheck,
-  SlidersHorizontal,
-  TelevisionSimple,
-  Trash,
-} from '@phosphor-icons/react'
+  IconArchive,
+  IconCopy,
+  IconDownload,
+  IconMonitorPlay,
+  IconPlug,
+  IconPlus,
+  IconRefresh,
+  IconShield,
+  IconSliders,
+  IconStorage,
+  IconStrm,
+  IconTrash,
+  IconTv,
+} from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { PALETTES, useApp } from '@/data/store'
 import { api, type ProxyInstance } from '@/lib/api'
@@ -33,13 +33,13 @@ import {
 } from '@/components/kit/KitPrimitives'
 
 const SUB_TABS = [
-  { id: 'storage', label: '存储管理', Icon: HardDrives },
-  { id: 'strm', label: '默认策略', Icon: FilmStrip },
-  { id: 'playback', label: 'STRM 与反代', Icon: TelevisionSimple },
-  { id: 'servers', label: '媒体服务器', Icon: MonitorPlay },
-  { id: 'mcp', label: 'MCP', Icon: PlugsConnected },
-  { id: 'general', label: '常规', Icon: SlidersHorizontal },
-  { id: 'backup', label: '备份与系统', Icon: Archive },
+  { id: 'storage', label: '存储管理', Icon: IconStorage },
+  { id: 'strm', label: '默认策略', Icon: IconStrm },
+  { id: 'playback', label: 'STRM 与反代', Icon: IconTv },
+  { id: 'servers', label: '媒体服务器', Icon: IconMonitorPlay },
+  { id: 'mcp', label: 'MCP', Icon: IconPlug },
+  { id: 'general', label: '常规', Icon: IconSliders },
+  { id: 'backup', label: '备份与系统', Icon: IconArchive },
 ]
 
 const DEFAULT_MS_HOST: Record<string, string> = {
@@ -209,6 +209,8 @@ export function SettingsView() {
     setCompact,
     palette,
     setPalette,
+    iconPack,
+    setIconPack,
     backups,
     setBackups,
     setRoute,
@@ -543,7 +545,7 @@ export function SettingsView() {
                   <p className="text-[12.5px] text-muted-foreground">管理已连接的本地目录、OpenList、WebDAV、123 云盘与光鸭云盘；其他网盘推荐通过 OpenList 挂载。</p>
                 </div>
                 <KButton variant="primary" size="sm" onClick={openNewStorage}>
-                  <Plus className="h-3.5 w-3.5" /> 添加存储
+                  <IconPlus className="h-3.5 w-3.5" /> 添加存储
                 </KButton>
               </div>
               <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
@@ -562,7 +564,7 @@ export function SettingsView() {
                           <span className="truncate text-[14.5px] font-semibold text-foreground">{s.name}</span>
                           {s.mountGuard && (
                             <span title="防掉盘保护" className="text-muted-foreground/75">
-                              <ShieldCheck className="h-3.5 w-3.5" />
+                              <IconShield className="h-3.5 w-3.5" />
                             </span>
                           )}
                         </div>
@@ -605,7 +607,7 @@ export function SettingsView() {
                           finally { setPingingId(null) }
                         }}
                       >
-                        <ArrowsClockwise className={cn('h-3.5 w-3.5', pingingId === s.id && 'animate-spin')} />
+                        <IconRefresh className={cn('h-3.5 w-3.5', pingingId === s.id && 'animate-spin')} />
                         {pingingId === s.id ? '测速中' : '测速'}
                       </KButton>
                       <KButton
@@ -829,7 +831,7 @@ export function SettingsView() {
                     return <StatusText tone={tone}>{text}</StatusText>
                   })()}
                   <KButton variant="outline" size="sm" disabled={refreshingStats} onClick={() => void refreshMediaWarpStats()}>
-                    <ArrowsClockwise className={cn('h-3.5 w-3.5', refreshingStats && 'animate-spin')} />
+                    <IconRefresh className={cn('h-3.5 w-3.5', refreshingStats && 'animate-spin')} />
                     {refreshingStats ? '刷新中' : '刷新统计'}
                   </KButton>
                 </div>
@@ -945,7 +947,7 @@ export function SettingsView() {
                           </p>
                         </div>
                         <KButton variant="primary" size="sm" onClick={addInstance}>
-                          <Plus className="h-3.5 w-3.5" /> 添加反代实例
+                          <IconPlus className="h-3.5 w-3.5" /> 添加反代实例
                         </KButton>
                       </div>
 
@@ -1004,7 +1006,7 @@ export function SettingsView() {
                                       onClick={() => removeInst(inst.id)}
                                       aria-label={`删除 ${inst.name}`}
                                     >
-                                      <Trash className="h-3.5 w-3.5" />
+                                      <IconTrash className="h-3.5 w-3.5" />
                                     </KButton>
                                   </div>
                                 </div>
@@ -1357,7 +1359,7 @@ export function SettingsView() {
                 <div className="flex items-center justify-between px-5 py-3.5">
                   <span className="text-[15px] font-semibold text-foreground">媒体服务器</span>
                   <KButton variant="outline" size="sm" onClick={() => { setMsEditingId(null); setMsEditingHasKey(false); setMsDraft({ name: '', type: 'emby', host: 'http://127.0.0.1:8096', apiKey: '', autoRefresh: true }); setMsAddOpen(true) }}>
-                    <Plus className="h-3.5 w-3.5" /> 添加服务器
+                    <IconPlus className="h-3.5 w-3.5" /> 添加服务器
                   </KButton>
                 </div>
                 {mediaServers.length === 0 ? (
@@ -1548,7 +1550,7 @@ export function SettingsView() {
                     size="sm"
                     onClick={() => void copyText(mcpSnippet, '已复制 MCP 接入配置')}
                   >
-                    <Copy className="h-3.5 w-3.5" /> 复制接入配置
+                    <IconCopy className="h-3.5 w-3.5" /> 复制接入配置
                   </KButton>
                 </div>
               </div>
@@ -1557,7 +1559,7 @@ export function SettingsView() {
                 <div className="flex items-center justify-between px-5 py-3.5">
                   <h3 className="text-[15px] font-semibold text-foreground">客户端访问密钥</h3>
                   <KButton variant="outline" size="sm" onClick={() => setMcpAddOpen(true)}>
-                    <Plus className="h-3.5 w-3.5" /> 新增密钥
+                    <IconPlus className="h-3.5 w-3.5" /> 新增密钥
                   </KButton>
                 </div>
                 {mcpClients.length === 0 ? (
@@ -1737,7 +1739,7 @@ export function SettingsView() {
                         finally { setSavingSection(null) }
                       }}
                     >
-                      <Plus className="h-3.5 w-3.5" /> {savingSection === 'backup' ? '备份中...' : '立即备份'}
+                      <IconPlus className="h-3.5 w-3.5" /> {savingSection === 'backup' ? '备份中...' : '立即备份'}
                     </KButton>
                   </div>
                 </div>
@@ -1906,6 +1908,33 @@ export function SettingsView() {
                     ))}
                   </div>
                 </div>
+                <div className="space-y-2 border-t border-border/70 pt-3">
+                  <div className="text-[13px] font-medium text-muted-foreground">图标风格</div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {([
+                      { id: 'lucide', label: 'Lucide', desc: '1.75px · shadcn/ui 官方几何细线' },
+                      { id: 'tabler', label: 'Tabler Icons', desc: '1.5px · 纤细锐利工具风' },
+                    ] as const).map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setIconPack(opt.id)}
+                        className={cn(
+                          'flex items-center justify-between gap-2.5 rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                          iconPack === opt.id ? 'border-primary bg-primary-soft' : 'border-border bg-card hover:bg-subtle',
+                        )}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium text-foreground">{opt.label}</div>
+                          <div className="truncate text-[11.5px] text-muted-foreground">{opt.desc}</div>
+                        </div>
+                        <span className={cn('text-[11.5px] font-medium', iconPack === opt.id ? 'primary-text' : 'text-muted-foreground')}>
+                          {iconPack === opt.id ? '使用中' : '切换'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               <div className="soft-card space-y-3 p-5">
@@ -1938,7 +1967,7 @@ export function SettingsView() {
                       }
                     }}
                   >
-                    <DownloadSimple className="h-4 w-4" /> 导出脱敏诊断包
+                    <IconDownload className="h-4 w-4" /> 导出脱敏诊断包
                   </KButton>
                 </div>
               </div>

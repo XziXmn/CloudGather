@@ -1,35 +1,35 @@
 import React, { useEffect, useState } from 'react'
 import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
-  ArrowsClockwise,
-  ArrowsLeftRight,
-  BracketsCurly,
-  Broom,
-  CaretDown,
-  CloudArrowUp,
-  Copy,
-  CopySimple,
-  DiceFive,
-  Disc,
-  FileCode,
-  FilePlus,
-  FilmStrip,
-  FlagCheckered,
-  FolderSimple,
-  Funnel,
-  Image as ImageIcon,
-  Info,
-  Plus,
-  Sparkle,
-  TextAa,
-  Timer,
-  Translate,
-  Trash,
-  X,
-} from '@phosphor-icons/react'
+  IconArrowDown,
+  IconArrowLeft,
+  IconArrowRight,
+  IconArrowUp,
+  IconBraces,
+  IconChevronDown,
+  IconCleanup,
+  IconClose,
+  IconComplete,
+  IconCopy,
+  IconCover,
+  IconDice,
+  IconDisc,
+  IconFileSync,
+  IconFilenameFix,
+  IconFiles,
+  IconFilter,
+  IconInfo,
+  IconPlus,
+  IconRateLimit,
+  IconRefresh,
+  IconRewrite,
+  IconScrape,
+  IconSidecar,
+  IconStrm,
+  IconStrmRename,
+  IconTranslate,
+  IconTrash,
+  IconTrigger,
+} from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import {
   ACTION_NODE_TYPES,
@@ -74,34 +74,22 @@ const INTERVAL_CRON: Record<string, string> = {
 
 function NodeIcon({ type, className }: { type: TaskModuleType; className?: string }) {
   switch (type) {
-    case 'file_sync': return <CloudArrowUp className={className} weight="duotone" />
-    case 'strm_gen': return <FilmStrip className={className} weight="duotone" />
-    case 'sidecar_sync': return <CopySimple className={className} weight="duotone" />
-    case 'metadata_scrape': return <Sparkle className={className} weight="duotone" />
-    case 'metadata_complete': return <FilePlus className={className} weight="duotone" />
-    case 'metadata_zh': return <Translate className={className} weight="duotone" />
-    case 'cover_extract': return <ImageIcon className={className} weight="duotone" />
-    case 'strm_rename': return <FileCode className={className} weight="duotone" />
-    case 'strm_rewrite': return <ArrowsLeftRight className={className} weight="duotone" />
-    case 'iso_compat': return <Disc className={className} weight="duotone" />
-    case 'filename_fix': return <TextAa className={className} weight="duotone" />
-    case 'keyword_filter': return <Funnel className={className} weight="duotone" />
-    case 'rate_limit': return <Timer className={className} weight="duotone" />
-    case 'media_refresh': return <ArrowsClockwise className={className} weight="duotone" />
-    case 'source_cleanup': return <Broom className={className} weight="duotone" />
-    default: return <Plus className={className} />
-  }
-}
-
-function nodeTone(type: TaskModuleType): string {
-  switch (type) {
-    case 'file_sync': return 'bg-primary-soft primary-text'
-    case 'strm_gen': return 'bg-primary-soft primary-text'
-    case 'metadata_scrape':
-    case 'metadata_complete':
-    case 'metadata_zh': return 'bg-[hsl(var(--success-soft))] success-text'
-    case 'media_refresh': return 'bg-[hsl(var(--warning-soft))] warning-text'
-    default: return 'bg-muted text-foreground/80'
+    case 'file_sync': return <IconFileSync className={className} />
+    case 'strm_gen': return <IconStrm className={className} />
+    case 'sidecar_sync': return <IconSidecar className={className} />
+    case 'metadata_scrape': return <IconScrape className={className} />
+    case 'metadata_complete': return <IconComplete className={className} />
+    case 'metadata_zh': return <IconTranslate className={className} />
+    case 'cover_extract': return <IconCover className={className} />
+    case 'strm_rename': return <IconStrmRename className={className} />
+    case 'strm_rewrite': return <IconRewrite className={className} />
+    case 'iso_compat': return <IconDisc className={className} />
+    case 'filename_fix': return <IconFilenameFix className={className} />
+    case 'keyword_filter': return <IconFilter className={className} />
+    case 'rate_limit': return <IconRateLimit className={className} />
+    case 'media_refresh': return <IconRefresh className={className} />
+    case 'source_cleanup': return <IconCleanup className={className} />
+    default: return <IconPlus className={className} />
   }
 }
 
@@ -791,7 +779,7 @@ export function TaskModal() {
           className="flex h-10 w-full items-center justify-between gap-2 px-3.5 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-subtle hover:text-foreground"
         >
           <span>高级：过滤与防误删策略（{ovFilter || ovSafety ? '已覆盖' : '继承全局'}）</span>
-          <CaretDown className={cn('h-3.5 w-3.5 shrink-0 transition-transform duration-150', advOverrideOpen && 'rotate-180')} />
+          <IconChevronDown className={cn('h-3.5 w-3.5 shrink-0 transition-transform duration-150', advOverrideOpen && 'rotate-180')} />
         </button>
         {advOverrideOpen && (
           <div className="anim-acc space-y-3 border-t border-border/70 bg-card p-3.5">
@@ -875,7 +863,7 @@ export function TaskModal() {
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-2">
             <KButton variant="outline" size="sm" onClick={() => setPicker(null)}>
-              <ArrowLeft className="h-3.5 w-3.5" /> 返回参数
+              <IconArrowLeft className="h-3.5 w-3.5" /> 返回参数
             </KButton>
             <span className="truncate font-mono text-[12px] text-muted-foreground">
               {storageName(picker.storageId)} : {picker.path}
@@ -892,12 +880,12 @@ export function TaskModal() {
                 }}
                 className="flex h-10 w-full items-center gap-2.5 px-4 text-left text-[13px] text-muted-foreground hover:bg-subtle"
               >
-                <ArrowLeft className="h-3.5 w-3.5" /> 返回上一级
+                <IconArrowLeft className="h-3.5 w-3.5" /> 返回上一级
               </button>
             )}
             {backendOnline && pickerLoading && (
               <div className="flex items-center justify-center gap-2 px-4 py-8 text-[12.5px] text-muted-foreground">
-                <ArrowsClockwise className="h-4 w-4 animate-spin primary-text" />
+                <IconRefresh className="h-4 w-4 animate-spin text-muted-foreground" />
                 <span>正在读取目录列表...</span>
               </div>
             )}
@@ -917,7 +905,7 @@ export function TaskModal() {
                 }}
                 className="flex h-10 w-full items-center gap-2.5 px-4 text-left text-[13.5px] font-medium text-foreground hover:bg-subtle"
               >
-                <FolderSimple className="h-4 w-4 primary-text" weight="duotone" />
+                <IconFiles className="h-4 w-4 text-foreground/75" />
                 <span>{name}</span>
               </button>
             ))}
@@ -970,8 +958,8 @@ export function TaskModal() {
       return (
         <div className="space-y-4">
           <div className="flex items-center gap-2.5 border-b border-border/70 pb-3">
-            <span className="grid h-9 w-9 place-items-center rounded-xl bg-primary-soft primary-text">
-              <FlagCheckered className="h-5 w-5" weight="bold" />
+            <span className="grid h-9 w-9 place-items-center rounded-lg border border-border bg-subtle text-foreground/80">
+              <IconTrigger className="h-[18px] w-[18px]" />
             </span>
             <div>
               <div className="text-[14.5px] font-semibold text-foreground">触发器与全局策略</div>
@@ -1064,7 +1052,7 @@ export function TaskModal() {
                       setDraft(d => ({ ...d, scheduleText: `每天 ${norm}`, cronExpr: `${Number(m)} ${Number(h)} * * *` }))
                     }}
                   >
-                    <DiceFive className="h-3.5 w-3.5" /> 随机
+                    <IconDice className="h-3.5 w-3.5" /> 随机
                   </KButton>
                 </div>
                 <div className="flex justify-end">
@@ -1083,7 +1071,7 @@ export function TaskModal() {
             )}
             {(draft.scheduleMode === 'watch' || draft.scheduleMode === 'webhook') && (
               <div className="flex items-start gap-2 rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
-                <Info className="mt-0.5 h-4 w-4 shrink-0 primary-text" />
+                <IconInfo className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                 <span>
                   {draft.scheduleMode === 'watch'
                     ? '实时监听本地目录变化（远程网盘请改用固定间隔或 Webhook）。'
@@ -1110,7 +1098,7 @@ export function TaskModal() {
                 onClick={() => setSel({ kind: 'node', nodeId: activeNodeObj.id })}
                 className="mb-1 inline-flex items-center gap-1 text-[11.5px] text-muted-foreground hover:text-foreground"
               >
-                <ArrowLeft className="h-3 w-3" /> 所属：{defOf(activeNodeObj.type).name}
+                <IconArrowLeft className="h-3 w-3" /> 所属：{defOf(activeNodeObj.type).name}
               </button>
               <div className="flex items-center gap-2">
                 <NodeIcon type={activeModObj.type} className="h-4.5 w-4.5 primary-text" />
@@ -1129,7 +1117,7 @@ export function TaskModal() {
                 }
               />
               <KButton variant="ghost" size="icon" className="destructive-text" onClick={() => removeModifier(activeNodeObj.id, activeModObj.id)}>
-                <Trash className="h-4 w-4" />
+                <IconTrash className="h-4 w-4" />
               </KButton>
             </div>
           </div>
@@ -1293,7 +1281,7 @@ export function TaskModal() {
       <div className="space-y-4">
         <div className="flex items-start justify-between gap-2 border-b border-border/70 pb-3">
           <div className="flex items-start gap-2.5 min-w-0">
-            <span className={cn('grid h-9 w-9 shrink-0 place-items-center rounded-xl', nodeTone(activeNodeObj.type))}>
+            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-border bg-subtle text-foreground/80">
               <NodeIcon type={activeNodeObj.type} className="h-5 w-5" />
             </span>
             <div className="min-w-0">
@@ -1307,7 +1295,7 @@ export function TaskModal() {
           <div className="flex items-center gap-1">
             <KSwitch checked={activeNodeObj.enabled} onCheckedChange={v => updateNode(activeNodeObj.id, n => ({ ...n, enabled: v }))} />
             <KButton variant="ghost" size="icon" className="destructive-text" title="删除节点" onClick={() => removeNode(activeNodeObj.id)}>
-              <Trash className="h-4 w-4" />
+              <IconTrash className="h-4 w-4" />
             </KButton>
           </div>
         </div>
@@ -1510,7 +1498,7 @@ export function TaskModal() {
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-3.5 sm:px-5">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <KButton variant="ghost" size="sm" onClick={closeTaskModal}>
-              <ArrowLeft className="h-4 w-4" />
+              <IconArrowLeft className="h-4 w-4" />
               <span className="hidden sm:inline">返回</span>
             </KButton>
             <div className="h-5 w-px bg-border" />
@@ -1548,7 +1536,7 @@ export function TaskModal() {
                 setJsonOpen(true)
               }}
             >
-              <BracketsCurly className="h-3.5 w-3.5" />
+              <IconBraces className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">JSON</span>
             </KButton>
             <KButton variant="primary" size="sm" disabled={saving} onClick={save}>
@@ -1580,8 +1568,13 @@ export function TaskModal() {
                     : 'border-border hover:border-primary/45',
                 )}
               >
-                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-primary-soft primary-text">
-                  <FlagCheckered className="h-5 w-5" weight="bold" />
+                <span className={cn(
+                  'grid h-9 w-9 shrink-0 place-items-center rounded-lg border transition-colors',
+                  sel.kind === 'trigger'
+                    ? 'border-primary/40 bg-primary-soft primary-text'
+                    : 'border-border bg-subtle text-foreground/80',
+                )}>
+                  <IconTrigger className="h-[18px] w-[18px]" />
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -1604,7 +1597,7 @@ export function TaskModal() {
                   title="在此处插入节点"
                   className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-[var(--primary-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                 >
-                  <Plus className="h-3.5 w-3.5" weight="bold" />
+                  <IconPlus className="h-3.5 w-3.5" />
                 </button>
                 <div className="h-4 w-px bg-border" />
               </div>
@@ -1672,7 +1665,12 @@ export function TaskModal() {
                             <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-muted text-[11px] font-semibold text-foreground/80 ring-1 ring-border num">
                               {idx + 1}
                             </span>
-                            <span className={cn('grid h-8 w-8 shrink-0 place-items-center rounded-lg', nodeTone(node.type))}>
+                            <span className={cn(
+                              'grid h-8 w-8 shrink-0 place-items-center rounded-lg border transition-colors',
+                              isNodeSel
+                                ? 'border-primary/40 bg-primary-soft primary-text'
+                                : 'border-border bg-subtle text-foreground/80',
+                            )}>
                               <NodeIcon type={node.type} className="h-[18px] w-[18px]" />
                             </span>
                             <span className="truncate text-[14.5px] font-semibold text-foreground">{def.name}</span>
@@ -1685,7 +1683,7 @@ export function TaskModal() {
                               className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
                               title="上移"
                             >
-                              <ArrowUp className="h-3.5 w-3.5" />
+                              <IconArrowUp className="h-3.5 w-3.5" />
                             </button>
                             <button
                               type="button"
@@ -1694,7 +1692,7 @@ export function TaskModal() {
                               className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
                               title="下移"
                             >
-                              <ArrowDown className="h-3.5 w-3.5" />
+                              <IconArrowDown className="h-3.5 w-3.5" />
                             </button>
                             <KSwitch
                               checked={node.enabled}
@@ -1716,7 +1714,7 @@ export function TaskModal() {
                           ) : (
                             <>
                               <span className="truncate font-mono text-[11.5px] text-foreground/85">{describeEndpoint(node.input)}</span>
-                              <ArrowRight className="h-3 w-3 shrink-0 primary-text" weight="bold" />
+                              <IconArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/80" />
                               <span className="truncate font-mono text-[11.5px] text-foreground/85">{describeEndpoint(node.output)}</span>
                             </>
                           )}
@@ -1752,7 +1750,7 @@ export function TaskModal() {
                               onClick={() => setAttachModNodeId(node.id)}
                               className="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2 py-0.5 text-[11.5px] font-medium text-muted-foreground hover:border-primary/50 hover:text-foreground"
                             >
-                              <Plus className="h-3 w-3" weight="bold" /> 挂载规则
+                              <IconPlus className="h-3 w-3" /> 挂载规则
                             </button>
                           </div>
                         )}
@@ -1767,7 +1765,7 @@ export function TaskModal() {
                           title="在此处插入节点"
                           className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-[var(--primary-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                         >
-                          <Plus className="h-3.5 w-3.5" weight="bold" />
+                          <IconPlus className="h-3.5 w-3.5" />
                         </button>
                         {idx < wf.nodes.length - 1 && <div className="h-3.5 w-px bg-border" />}
                       </div>
@@ -1805,7 +1803,7 @@ export function TaskModal() {
                   onClick={() => setMobileInspectorOpen(false)}
                   className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-muted"
                 >
-                  <X className="h-4 w-4" weight="bold" />
+                  <IconClose className="h-4 w-4" />
                 </button>
               </div>
               <div className="mb-3 sm:hidden">
@@ -1834,7 +1832,7 @@ export function TaskModal() {
                 onClick={() => insertAt !== null && insertNode(type, insertAt)}
                 className="flex items-start gap-3 rounded-xl border border-border bg-card p-3 text-left transition-colors hover:border-primary/45 hover:bg-subtle"
               >
-                <span className={cn('grid h-8 w-8 shrink-0 place-items-center rounded-lg', nodeTone(type))}>
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-subtle text-foreground/80">
                   <NodeIcon type={type} className="h-4 w-4" />
                 </span>
                 <div className="min-w-0">
@@ -1897,7 +1895,7 @@ export function TaskModal() {
         footer={
           <>
             <KButton variant="outline" size="sm" onClick={() => void copyText(jsonText, '已复制 Workflow JSON v2')}>
-              <Copy className="h-3.5 w-3.5" /> 复制 JSON
+              <IconCopy className="h-3.5 w-3.5" /> 复制 JSON
             </KButton>
             <div className="flex items-center gap-2">
               <KButton variant="outline" size="sm" onClick={() => setJsonOpen(false)}>关闭</KButton>

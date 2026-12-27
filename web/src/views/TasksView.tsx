@@ -1,35 +1,36 @@
 import React, { useMemo, useState } from 'react'
 import {
-  ArrowLeft,
-  ArrowRight,
-  ArrowsClockwise,
-  ArrowsLeftRight,
-  Broom,
-  CaretRight,
-  Check,
-  CloudArrowUp,
-  CopySimple,
-  Disc,
-  FileCode,
-  FilePlus,
-  FilmStrip,
-  Funnel,
-  HardDrives,
-  Image as ImageIcon,
-  MagnifyingGlass,
-  PencilSimple,
-  Play,
-  Plus,
-  ShieldCheck,
-  Sparkle,
-  Stop,
-  TelevisionSimple,
-  TextAa,
-  Timer,
-  Translate,
-  Trash,
-  Warning,
-} from '@phosphor-icons/react'
+  IconArrowLeft,
+  IconArrowRight,
+  IconCheck,
+  IconChevronRight,
+  IconCleanup,
+  IconComplete,
+  IconCover,
+  IconDisc,
+  IconEdit,
+  IconFileSync,
+  IconFilenameFix,
+  IconFilter,
+  IconPlay,
+  IconPlus,
+  IconRateLimit,
+  IconRefresh,
+  IconRewrite,
+  IconScrape,
+  IconSearch,
+  IconShield,
+  IconSidecar,
+  IconStop,
+  IconStorage,
+  IconStrm,
+  IconStrmRename,
+  IconTranslate,
+  IconTrash,
+  IconTv,
+  IconWarning,
+  type AppIconComponent,
+} from '@/components/icons/AppIcons'
 import { AnimatePresence, motion } from 'framer-motion'
 import { toast } from 'sonner'
 import { MODULE_CATALOG, TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep, type WorkflowNode } from '@/data/store'
@@ -46,29 +47,29 @@ import {
 } from '@/components/kit/KitPrimitives'
 import { cn } from '@/lib/utils'
 
-const STEP_ICON = {
-  backup: CloudArrowUp,
-  strm: FilmStrip,
-  metadata: Sparkle,
-  refresh: ArrowsClockwise,
+const STEP_ICON: Record<TaskStep, AppIconComponent> = {
+  backup: IconFileSync,
+  strm: IconStrm,
+  metadata: IconScrape,
+  refresh: IconRefresh,
 }
 
-const MOD_ICON: Record<TaskModuleType, typeof CloudArrowUp> = {
-  file_sync: CloudArrowUp,
-  strm_gen: FilmStrip,
-  sidecar_sync: CopySimple,
-  metadata_scrape: Sparkle,
-  metadata_complete: FilePlus,
-  metadata_zh: Translate,
-  cover_extract: ImageIcon,
-  strm_rename: FileCode,
-  strm_rewrite: ArrowsLeftRight,
-  iso_compat: Disc,
-  filename_fix: TextAa,
-  keyword_filter: Funnel,
-  rate_limit: Timer,
-  media_refresh: ArrowsClockwise,
-  source_cleanup: Broom,
+const MOD_ICON: Record<TaskModuleType, AppIconComponent> = {
+  file_sync: IconFileSync,
+  strm_gen: IconStrm,
+  sidecar_sync: IconSidecar,
+  metadata_scrape: IconScrape,
+  metadata_complete: IconComplete,
+  metadata_zh: IconTranslate,
+  cover_extract: IconCover,
+  strm_rename: IconStrmRename,
+  strm_rewrite: IconRewrite,
+  iso_compat: IconDisc,
+  filename_fix: IconFilenameFix,
+  keyword_filter: IconFilter,
+  rate_limit: IconRateLimit,
+  media_refresh: IconRefresh,
+  source_cleanup: IconCleanup,
 }
 
 const MOD_TO_STEP: Partial<Record<TaskModuleType, TaskStep>> = {
@@ -185,7 +186,7 @@ function StepChain({
     return (
       <div className="flex flex-wrap items-center gap-1.5" title={hiddenCount > 0 ? fullTitle : undefined}>
         {visibleNodes.map((node, idx) => {
-          const Icon = MOD_ICON[node.type] || FilmStrip
+          const Icon = MOD_ICON[node.type] || IconStrm
           const def = MODULE_CATALOG.find(c => c.type === node.type)
           const modStep = MOD_TO_STEP[node.type]
           const modStepIdx = modStep ? steps.indexOf(modStep) : -1
@@ -195,7 +196,7 @@ function StepChain({
           return (
             <span key={node.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
               {idx > 0 && (
-                <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/55" />
+                <IconArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/55" />
               )}
               <span
                 className={cn(
@@ -208,9 +209,9 @@ function StepChain({
                 )}
               >
                 {done ? (
-                  <Check className="h-3 w-3 shrink-0" weight="bold" />
+                  <IconCheck className="h-3 w-3 shrink-0" />
                 ) : (
-                  <Icon className="h-3 w-3 shrink-0" weight={current ? 'fill' : 'regular'} />
+                  <Icon className="h-3 w-3 shrink-0" />
                 )}
                 <span>{compact ? (def?.short || node.type) : (def?.name || node.type)}</span>
                 {modCount > 0 && (
@@ -244,7 +245,7 @@ function StepChain({
     return (
       <div className="flex flex-wrap items-center gap-1.5" title={hiddenCount > 0 ? fullTitle : undefined}>
         {visibleMods.map((mod, idx) => {
-          const Icon = MOD_ICON[mod.type] || FilmStrip
+          const Icon = MOD_ICON[mod.type] || IconStrm
           const def = MODULE_CATALOG.find(c => c.type === mod.type)
           const modStep = MOD_TO_STEP[mod.type]
           const modStepIdx = modStep ? steps.indexOf(modStep) : -1
@@ -253,7 +254,7 @@ function StepChain({
           return (
             <span key={mod.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
               {idx > 0 && (
-                <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/55" />
+                <IconArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/55" />
               )}
               <span
                 className={cn(
@@ -266,9 +267,9 @@ function StepChain({
                 )}
               >
                 {done ? (
-                  <Check className="h-3 w-3 shrink-0" weight="bold" />
+                  <IconCheck className="h-3 w-3 shrink-0" />
                 ) : (
-                  <Icon className="h-3 w-3 shrink-0" weight={current ? 'fill' : 'regular'} />
+                  <Icon className="h-3 w-3 shrink-0" />
                 )}
                 <span>{compact ? (def?.short || mod.type) : (def?.name || mod.type)}</span>
               </span>
@@ -307,14 +308,14 @@ function StepChain({
               )}
             >
               {done ? (
-                <Check className="h-3 w-3 shrink-0" weight="bold" />
+                <IconCheck className="h-3 w-3 shrink-0" />
               ) : (
-                <Icon className="h-3 w-3 shrink-0" weight={current ? 'fill' : 'regular'} />
+                <Icon className="h-3 w-3 shrink-0" />
               )}
               <span>{compact ? TASK_STEPS[step].short : TASK_STEPS[step].label}</span>
             </span>
             {idx < steps.length - 1 && (
-              <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/45" />
+              <IconArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/45" />
             )}
           </React.Fragment>
         )
@@ -501,7 +502,7 @@ export function TasksView() {
   if (emptyDemo || (tasks.length === 0 && !search.trim() && filter === 'all')) {
     return (
       <div className="soft-card mx-auto mt-8 max-w-2xl px-8 py-14 text-center">
-        <CloudArrowUp className="mx-auto mb-4 h-9 w-9 primary-text" weight="duotone" />
+        <IconFileSync className="mx-auto mb-4 h-9 w-9 text-muted-foreground/70" />
         <h2 className="text-[18px] font-semibold tracking-tight text-foreground">开始你的第一条任务</h2>
         <p className="mx-auto mt-2 max-w-md text-[13.5px] text-muted-foreground">
           按引导添加「文件同步 / STRM 生成 / 元数据下载 / 自动刮削 / 刮削补全 / 元数据汉化 / 自动刷新」等工作流模块。
@@ -513,7 +514,7 @@ export function TasksView() {
             <p className="mt-1 text-[12.5px] text-muted-foreground">支持本地目录、OpenList、WebDAV 以及 123 云盘、光鸭云盘接入。</p>
             <div className="mt-3">
               <KButton variant="primary" size="sm" onClick={openNewStorage}>
-                <Plus className="h-3.5 w-3.5" weight="bold" /> 添加存储
+                <IconPlus className="h-3.5 w-3.5" /> 添加存储
               </KButton>
             </div>
           </div>
@@ -523,7 +524,7 @@ export function TasksView() {
             <p className="mt-1 text-[12.5px] text-muted-foreground">套用快捷模板，或逐个添加所需模块自由组合。</p>
             <div className="mt-3">
               <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
-                <Plus className="h-3.5 w-3.5" weight="bold" /> 新建任务
+                <IconPlus className="h-3.5 w-3.5" /> 新建任务
               </KButton>
             </div>
           </div>
@@ -548,7 +549,7 @@ export function TasksView() {
           </p>
         </div>
         <KButton variant="primary" onClick={() => openNewTask()}>
-          <Plus className="h-4 w-4" weight="bold" /> 新建任务
+          <IconPlus className="h-4 w-4" /> 新建任务
         </KButton>
       </div>
 
@@ -566,7 +567,7 @@ export function TasksView() {
           }}
         >
           <div className="flex items-start gap-2.5 text-[13px] leading-relaxed sm:items-center">
-            <Warning className="mt-0.5 h-4 w-4 shrink-0 sm:mt-0" weight="duotone" />
+            <IconWarning className="mt-0.5 h-4 w-4 shrink-0 sm:mt-0" />
             <span>
               存储「{offlineStorage.name}」离线，已暂停关联任务，防止把文件写穿到本地空目录。
             </span>
@@ -595,7 +596,7 @@ export function TasksView() {
                 finally { setRechecking(false) }
               }}
             >
-              <ArrowsClockwise className={cn('h-3.5 w-3.5', rechecking && 'animate-spin')} />
+              <IconRefresh className={cn('h-3.5 w-3.5', rechecking && 'animate-spin')} />
               {rechecking ? '检测中' : '重新检测'}
             </KButton>
             <KButton variant="ghost" size="sm" onClick={() => setFilter('error')}>
@@ -621,7 +622,7 @@ export function TasksView() {
           />
         </div>
         <div className="relative w-full sm:w-[236px]">
-          <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
+          <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
           <KInput
             value={search}
             onChange={e => setSearch(e.target.value)}
@@ -684,7 +685,7 @@ export function TasksView() {
                           <span className="text-[12px] text-muted-foreground num">{t.scheduleText}</span>
                           {t.mountCheck && (
                             <span title="已启用防掉盘保护" className="inline-flex text-muted-foreground/75">
-                              <ShieldCheck className="h-[14px] w-[14px]" />
+                              <IconShield className="h-[14px] w-[14px]" />
                             </span>
                           )}
                         </div>
@@ -694,18 +695,18 @@ export function TasksView() {
                         <StepChain steps={t.steps} modules={t.modules} workflowNodes={t.workflow?.nodes} activeStep={t.activeStep} isRunning />
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1">
-                            <HardDrives className="h-3.5 w-3.5" />
+                            <IconStorage className="h-3.5 w-3.5" />
                             {storageName(ep.srcStorage)} / {shortFolder(ep.srcPath)}
                           </span>
-                          <ArrowRight className="h-3 w-3 opacity-50" />
+                          <IconArrowRight className="h-3 w-3 opacity-50" />
                           {!t.workflow?.nodes?.length && hasBackup && hasStrm && (
                             <>
                               <span>{storageName(t.midStorage)} / {shortFolder(t.midPath)}</span>
-                              <ArrowRight className="h-3 w-3 opacity-50" />
+                              <IconArrowRight className="h-3 w-3 opacity-50" />
                             </>
                           )}
                           <span className="inline-flex items-center gap-1 text-foreground/85">
-                            {t.steps.includes('refresh') && t.mediaServer && <TelevisionSimple className="h-3.5 w-3.5" />}
+                            {t.steps.includes('refresh') && t.mediaServer && <IconTv className="h-3.5 w-3.5" />}
                             {t.steps.includes('refresh') && t.mediaServer ? `${t.mediaServer}（${shortFolder(ep.dstPath)}）` : `${storageName(ep.dstStorage)} / ${shortFolder(ep.dstPath)}`}
                           </span>
                         </div>
@@ -740,7 +741,7 @@ export function TasksView() {
                             onClick={() => toggleRun(t.id)}
                             className="primary-text"
                           >
-                            <Stop className="h-3.5 w-3.5" weight="fill" /> {stoppingIds.includes(t.id) ? '停止中...' : '停止'}
+                            <IconStop className="h-3.5 w-3.5" /> {stoppingIds.includes(t.id) ? '停止中...' : '停止'}
                           </KButton>
                           <KSwitch
                             checked={t.enabled}
@@ -772,7 +773,7 @@ export function TasksView() {
                           </h3>
                           {t.mountCheck && (
                             <span title="已启用防掉盘保护" className="inline-flex shrink-0 text-muted-foreground/75">
-                              <ShieldCheck className="h-[14px] w-[14px]" />
+                              <IconShield className="h-[14px] w-[14px]" />
                             </span>
                           )}
                         </div>
@@ -796,12 +797,11 @@ export function TasksView() {
                               />
                             )}
                           </div>
-                          <ArrowRight
+                          <IconArrowRight
                             className={cn(
                               'h-3 w-3 shrink-0',
                               isErr ? 'destructive-text' : isWarn ? 'warning-text' : 'text-muted-foreground/70',
                             )}
-                            weight="bold"
                           />
                         </div>
                         <div className="min-w-0 truncate text-right text-muted-foreground">
@@ -825,7 +825,7 @@ export function TasksView() {
                         </div>
                         <div className="flex shrink-0 items-center gap-1" onClick={e => e.stopPropagation()}>
                           <KButton variant="ghost" size="sm" onClick={() => openEditTask(t)}>
-                            <PencilSimple className="h-3.5 w-3.5" /> 编辑
+                            <IconEdit className="h-3.5 w-3.5" /> 编辑
                           </KButton>
                           <KButton
                             variant="ghost"
@@ -835,11 +835,11 @@ export function TasksView() {
                           >
                             {t.status === 'queued' ? (
                               <>
-                                <Stop className="h-3.5 w-3.5" weight="fill" /> 取消排队
+                                <IconStop className="h-3.5 w-3.5" /> 取消排队
                               </>
                             ) : (
                               <>
-                                <Play className="h-3.5 w-3.5" weight="fill" /> 运行
+                                <IconPlay className="h-3.5 w-3.5" /> 运行
                               </>
                             )}
                           </KButton>
@@ -881,11 +881,11 @@ export function TasksView() {
               <KButton variant="primary" onClick={() => toggleRun(detailTask.id)}>
                 {detailTask.status === 'running' ? (
                   <>
-                    <Stop className="h-3.5 w-3.5" weight="fill" /> 停止运行
+                    <IconStop className="h-3.5 w-3.5" /> 停止运行
                   </>
                 ) : (
                   <>
-                    <Play className="h-3.5 w-3.5" weight="fill" /> 立即运行
+                    <IconPlay className="h-3.5 w-3.5" /> 立即运行
                   </>
                 )}
               </KButton>
@@ -991,7 +991,7 @@ export function TasksView() {
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
                     <span>仅运行指定子目录</span>
-                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <button
                     type="button"
@@ -999,7 +999,7 @@ export function TasksView() {
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
                     <span>STRM 内容替换</span>
-                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <button
                     type="button"
@@ -1020,7 +1020,7 @@ export function TasksView() {
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
                     <span>强制覆盖重新运行</span>
-                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <button
                     type="button"
@@ -1037,7 +1037,7 @@ export function TasksView() {
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
                     <span>重建 STRM 归属索引</span>
-                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <div className="my-2 h-px bg-border" />
                   <KButton
@@ -1063,7 +1063,7 @@ export function TasksView() {
                     }
                   >
                     <span>清空输出目录</span>
-                    <Trash className="h-4 w-4" />
+                    <IconTrash className="h-4 w-4" />
                   </KButton>
                   <KButton
                     variant="ghost"
@@ -1086,7 +1086,7 @@ export function TasksView() {
                     }
                   >
                     <span>删除此任务（保留已同步文件）</span>
-                    <Trash className="h-4 w-4" />
+                    <IconTrash className="h-4 w-4" />
                   </KButton>
                 </div>
               )}
@@ -1094,7 +1094,7 @@ export function TasksView() {
               {detailTab === 'maintain' && inlineTool === 'subdir' && (
                 <div className="space-y-3">
                   <KButton variant="outline" size="sm" onClick={() => setInlineTool(null)}>
-                    <ArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
+                    <IconArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
                   </KButton>
                   <p className="text-[13px] text-muted-foreground">只扫描刚更新的某部剧或文件夹，避免全盘遍历。</p>
                   <KInput className="font-mono text-[12.5px]" placeholder="相对子目录路径，例如：2026新番/葬送的芙莉莲" value={subdirInput} onChange={e => setSubdirInput(e.target.value)} />
@@ -1120,7 +1120,7 @@ export function TasksView() {
               {detailTab === 'maintain' && inlineTool === 'replace' && (
                 <div className="space-y-3">
                   <KButton variant="outline" size="sm" onClick={() => setInlineTool(null)}>
-                    <ArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
+                    <IconArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
                   </KButton>
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">查找旧域名或前缀</label>

@@ -1,13 +1,13 @@
 import React from 'react'
 import {
-  CloudFog,
-  FolderSimple,
-  GearSix,
-  ListChecks,
-  Pulse,
-  PuzzlePiece,
-  type Icon as PhosphorIcon,
-} from '@phosphor-icons/react'
+  BrandMark,
+  IconFiles,
+  IconLogs,
+  IconPlugins,
+  IconSettings,
+  IconTasks,
+  type AppIconComponent,
+} from '@/components/icons/AppIcons'
 import { motion } from 'framer-motion'
 import { Toaster, toast } from 'sonner'
 import { PALETTES, useApp, type RouteId } from '@/data/store'
@@ -25,13 +25,13 @@ import { cn } from '@/lib/utils'
 const NAV_ITEMS: Array<{
   id: RouteId
   label: string
-  Icon: PhosphorIcon
+  Icon: AppIconComponent
 }> = [
-  { id: 'tasks', label: '任务', Icon: ListChecks },
-  { id: 'files', label: '文件', Icon: FolderSimple },
-  { id: 'plugins', label: '插件', Icon: PuzzlePiece },
-  { id: 'logs', label: '日志', Icon: Pulse },
-  { id: 'settings', label: '设置', Icon: GearSix },
+  { id: 'tasks', label: '任务', Icon: IconTasks },
+  { id: 'files', label: '文件', Icon: IconFiles },
+  { id: 'plugins', label: '插件', Icon: IconPlugins },
+  { id: 'logs', label: '日志', Icon: IconLogs },
+  { id: 'settings', label: '设置', Icon: IconSettings },
 ]
 
 export function App() {
@@ -73,7 +73,7 @@ export function App() {
     return (
       <div className="grid min-h-dvh place-items-center bg-background text-muted-foreground">
         <div className="flex items-center gap-2 text-[13.5px]">
-          <CloudFog className="h-5 w-5 animate-pulse primary-text" weight="duotone" />
+          <BrandMark className="h-5 w-5 animate-pulse primary-text" />
           <span>正在连接 Cirro 服务...</span>
         </div>
       </div>
@@ -103,7 +103,7 @@ export function App() {
           className="soft-card w-full max-w-sm space-y-4 p-6"
         >
           <div className="flex items-center gap-2">
-            <CloudFog className="h-6 w-6 primary-text" weight="duotone" />
+            <BrandMark className="h-6 w-6 primary-text" />
             <span className="text-[17px] font-semibold">Cirro 登录验证</span>
           </div>
           <p className="text-[12.5px] text-muted-foreground">当前已启用管理端密码保护，请输入密码继续。</p>
@@ -134,14 +134,14 @@ export function App() {
       {/* Clean Flat Topbar */}
       <header className="sticky top-0 z-40 border-b border-border bg-card">
         <div className="mx-auto flex h-14 max-w-[1100px] items-center justify-between gap-4 px-4 sm:px-6">
-          {/* Left: Clean Brand Wordmark (Phosphor duotone icon, no heavy badge box) */}
+          {/* Left: Clean Single-Stroke Brand Mark */}
           <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => setRoute('tasks')}
-              className="pressable flex items-center gap-2 rounded-lg py-1 pr-1.5 text-[15.5px] font-semibold tracking-tight text-foreground"
+              className="pressable flex items-center gap-2 rounded-lg py-1 pr-1.5 text-[15.5px] font-semibold tracking-tight text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
             >
-              <CloudFog className="h-6 w-6 primary-text" weight="duotone" />
+              <BrandMark className="h-[22px] w-[22px] primary-text" />
               <span>Cirro</span>
             </button>
             <span
@@ -277,7 +277,7 @@ export function App() {
               )}
             >
               <span className="relative inline-flex">
-                <Icon className="h-[19px] w-[19px]" weight={active ? 'duotone' : 'regular'} />
+                <Icon className="h-[19px] w-[19px]" />
                 {id === 'logs' && hasCleanupDot && (
                   <span className="absolute -right-1 -top-0.5 h-1.5 w-1.5 rounded-full bg-[hsl(var(--warning))]" />
                 )}

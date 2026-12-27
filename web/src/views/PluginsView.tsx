@@ -1,25 +1,26 @@
 import React, { useState } from 'react'
 import {
-  ArrowsClockwise,
-  ArrowsLeftRight,
-  CaretDown,
-  Copy,
-  Disc,
-  DownloadSimple,
-  FileCode,
-  FilePlus,
-  Funnel,
-  Heartbeat,
-  Image as ImageIcon,
-  Info,
-  PlugsConnected,
-  SlidersHorizontal,
-  Sparkle,
-  TelevisionSimple,
-  TextAa,
-  Timer,
-  Translate,
-} from '@phosphor-icons/react'
+  IconAudit,
+  IconChevronDown,
+  IconComplete,
+  IconCopy,
+  IconCover,
+  IconDisc,
+  IconDownload,
+  IconFilenameFix,
+  IconFilter,
+  IconInfo,
+  IconPlug,
+  IconRateLimit,
+  IconRefresh,
+  IconRewrite,
+  IconScrape,
+  IconSliders,
+  IconStrmRename,
+  IconTranslate,
+  IconTv,
+  type AppIconComponent,
+} from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { useApp } from '@/data/store'
 import { api } from '@/lib/api'
@@ -46,22 +47,22 @@ const ASSET_STATE_LABEL: Record<string, string> = {
   MISSING: '疑似缺集',
 }
 
-function PluginMeta(id: string): { Icon: typeof PlugsConnected; tone: string } {
+function PluginIcon(id: string): AppIconComponent {
   switch (id) {
-    case 'ext_audit': return { Icon: Heartbeat, tone: 'bg-[hsl(var(--success-soft))] success-text' }
-    case 'ext_scrape': return { Icon: Sparkle, tone: 'bg-primary-soft primary-text' }
-    case 'ext_complete': return { Icon: FilePlus, tone: 'bg-[hsl(var(--success-soft))] success-text' }
-    case 'ext_zh': return { Icon: Translate, tone: 'bg-[hsl(var(--warning-soft))] warning-text' }
-    case 'ext_rewrite': return { Icon: ArrowsLeftRight, tone: 'bg-primary-soft primary-text' }
-    case 'ext_clean': return { Icon: TextAa, tone: 'bg-[hsl(var(--warning-soft))] warning-text' }
-    case 'ext_fnos': return { Icon: TelevisionSimple, tone: 'bg-[hsl(var(--success-soft))] success-text' }
-    case 'ext_iso': return { Icon: Disc, tone: 'bg-primary-soft primary-text' }
-    case 'ext_skip': return { Icon: Funnel, tone: 'bg-[hsl(var(--destructive-soft))] destructive-text' }
-    case 'ext_name': return { Icon: FileCode, tone: 'bg-primary-soft primary-text' }
-    case 'ext_delay': return { Icon: Timer, tone: 'bg-[hsl(var(--warning-soft))] warning-text' }
-    case 'ext_scan': return { Icon: SlidersHorizontal, tone: 'bg-muted text-foreground/80' }
-    case 'ext_thumb': return { Icon: ImageIcon, tone: 'bg-[hsl(var(--success-soft))] success-text' }
-    default: return { Icon: PlugsConnected, tone: 'bg-primary-soft primary-text' }
+    case 'ext_audit': return IconAudit
+    case 'ext_scrape': return IconScrape
+    case 'ext_complete': return IconComplete
+    case 'ext_zh': return IconTranslate
+    case 'ext_rewrite': return IconRewrite
+    case 'ext_clean': return IconFilenameFix
+    case 'ext_fnos': return IconTv
+    case 'ext_iso': return IconDisc
+    case 'ext_skip': return IconFilter
+    case 'ext_name': return IconStrmRename
+    case 'ext_delay': return IconRateLimit
+    case 'ext_scan': return IconSliders
+    case 'ext_thumb': return IconCover
+    default: return IconPlug
   }
 }
 
@@ -241,7 +242,7 @@ export function PluginsView() {
   }
 
   const renderPluginCard = (ext: typeof extensions[0]) => {
-    const { Icon, tone } = PluginMeta(ext.id)
+    const Icon = PluginIcon(ext.id)
     const isAudit = ext.id === 'ext_audit'
     const isScrape = ext.id === 'ext_scrape'
     return (
@@ -261,8 +262,8 @@ export function PluginsView() {
       >
         <div className="space-y-2.5">
           <div className="flex items-start justify-between gap-3">
-            <div className={cn('grid h-9 w-9 shrink-0 place-items-center rounded-xl', tone)}>
-              <Icon className="h-[19px] w-[19px]" weight="duotone" />
+            <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-subtle text-foreground/80">
+              <Icon className="h-4 w-4" />
             </div>
             <div onClick={e => e.stopPropagation()}>
               <KSwitch
@@ -364,7 +365,7 @@ export function PluginsView() {
       {tab === 'ext' && (
         <div className="space-y-6">
           <div className="flex items-center gap-2 rounded-xl border border-border bg-subtle px-4 py-2.5 text-[12.5px] text-muted-foreground">
-            <Info className="h-4 w-4 shrink-0 primary-text" />
+            <IconInfo className="h-4 w-4 shrink-0 text-muted-foreground" />
             <span>生效优先级：<strong className="text-foreground">全局插件默认</strong> ＜ <strong className="text-foreground">工作流节点 / 挂件覆盖</strong> ＜ <strong className="text-foreground">单次 Webhook 覆盖</strong>。</span>
           </div>
 
@@ -404,7 +405,7 @@ export function PluginsView() {
                 />
               </div>
               <KButton variant="primary" disabled={auditingLib} onClick={() => void runHealthAudit()}>
-                <ArrowsClockwise className={cn('h-4 w-4', auditingLib && 'animate-spin')} />
+                <IconRefresh className={cn('h-4 w-4', auditingLib && 'animate-spin')} />
                 {auditingLib ? '正在巡检...' : '开始健康巡检'}
               </KButton>
             </div>
@@ -490,7 +491,7 @@ export function PluginsView() {
             <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-3.5 py-2">
               <code className="truncate font-mono text-[12.5px] text-foreground/85">{webhookUrl}</code>
               <KButton variant="outline" size="sm" onClick={() => void copyText(webhookUrl, '已复制 Webhook 地址')}>
-                <Copy className="h-3.5 w-3.5" /> 复制
+                <IconCopy className="h-3.5 w-3.5" /> 复制
               </KButton>
             </div>
             <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
@@ -658,7 +659,7 @@ body = '''
                           }
                         }}
                       >
-                        <DownloadSimple className="h-3.5 w-3.5" /> 下载油猴脚本
+                        <IconDownload className="h-3.5 w-3.5" /> 下载油猴脚本
                       </KButton>
                       <KButton
                         variant="outline"
@@ -778,7 +779,7 @@ body = '''
                       <span className="text-[14px] font-medium text-foreground">{item.title}</span>
                       {item.status}
                     </div>
-                    <CaretDown className={cn('h-4 w-4 text-muted-foreground transition-transform duration-150', isOpen && 'rotate-180')} />
+                    <IconChevronDown className={cn('h-4 w-4 text-muted-foreground transition-transform duration-150', isOpen && 'rotate-180')} />
                   </button>
                   {isOpen && <div className="anim-acc border-t border-border/60 bg-subtle/45 px-5 py-4">{item.body}</div>}
                 </div>
@@ -999,7 +1000,7 @@ body = '''
               variant="primary"
               onClick={() => void copyText(codeModal?.code || '', '已复制代码')}
             >
-              <Copy className="h-3.5 w-3.5" /> 复制代码
+              <IconCopy className="h-3.5 w-3.5" /> 复制代码
             </KButton>
           </>
         }

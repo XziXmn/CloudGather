@@ -1,16 +1,16 @@
 import React, { useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  ArrowLeft,
-  ClosedCaptioning,
-  FilmStrip,
-  FolderSimple,
-  LinkSimple,
-  MagicWand,
-  MagnifyingGlass,
-  Plus,
-  X,
-} from '@phosphor-icons/react'
+  IconArrowLeft,
+  IconClose,
+  IconFiles,
+  IconLink,
+  IconPlus,
+  IconRename,
+  IconSearch,
+  IconStrm,
+  IconSubtitle,
+} from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { useApp, type FileEntry } from '@/data/store'
 import { api, type MediaIdentifyResult } from '@/lib/api'
@@ -327,7 +327,7 @@ export function FilesView() {
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <div className="flex items-center gap-3 min-w-0">
             <KButton variant="outline" size="sm" onClick={() => setRenameOpen(false)}>
-              <ArrowLeft className="h-3.5 w-3.5" /> 返回文件
+              <IconArrowLeft className="h-3.5 w-3.5" /> 返回文件
             </KButton>
             <h1 className="truncate text-[17px] font-semibold text-foreground">
               批量重命名 · {curStorageName} / {pathSegs.join(' / ') || '根目录'}
@@ -460,7 +460,7 @@ export function FilesView() {
                             />
                           ) : (
                             <div className="grid h-12 w-8 shrink-0 place-items-center rounded bg-muted text-muted-foreground">
-                              <FilmStrip className="h-4 w-4" />
+                              <IconStrm className="h-4 w-4" />
                             </div>
                           )}
                           <div className="min-w-0 flex-1">
@@ -693,10 +693,10 @@ export function FilesView() {
             复制路径
           </KButton>
           <KButton variant="outline" size="sm" onClick={() => { setMkdirName(''); setMkdirOpen(true) }}>
-            <Plus className="h-3.5 w-3.5" /> 新建目录
+            <IconPlus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
           <KButton variant="outline" size="sm" onClick={openRenameWorkbench}>
-            <MagicWand className="h-3.5 w-3.5" /> 批量重命名
+            <IconRename className="h-3.5 w-3.5" /> 批量重命名
           </KButton>
           <KButton
             variant="primary"
@@ -725,7 +725,7 @@ export function FilesView() {
           />
         </div>
         <div className="relative min-w-[180px] flex-1">
-          <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
+          <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
           <KInput value={search} onChange={e => setSearch(e.target.value)} placeholder="筛选文件..." className="pl-9" />
         </div>
         <div className="w-24">
@@ -779,7 +779,7 @@ export function FilesView() {
           </div>
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center gap-2 py-14 text-center text-[13px] text-muted-foreground">
-            <FolderSimple className="h-8 w-8 text-muted-foreground/50" weight="duotone" />
+            <IconFiles className="h-8 w-8 text-muted-foreground/50" />
             <span>{search.trim() || typeFilter !== 'all' ? '未找到匹配的文件或目录' : '该目录下暂无文件'}</span>
             {search.trim() || typeFilter !== 'all' ? (
               <KButton variant="outline" size="sm" onClick={() => { setSearch(''); setTypeFilter('all') }}>清空筛选</KButton>
@@ -832,7 +832,7 @@ export function FilesView() {
                     }
                   />
                   <div className="grid h-8 w-8 place-items-center text-muted-foreground">
-                    {f.isDir ? <FolderSimple className="h-[19px] w-[19px] primary-text" weight="duotone" /> : f.kind === 'video' ? <FilmStrip className="h-[18px] w-[18px]" weight="duotone" /> : <ClosedCaptioning className="h-[18px] w-[18px]" />}
+                    {f.isDir ? <IconFiles className="h-[18px] w-[18px] text-foreground/75" /> : f.kind === 'video' ? <IconStrm className="h-[17px] w-[17px] text-muted-foreground" /> : <IconSubtitle className="h-[17px] w-[17px] text-muted-foreground" />}
                   </div>
                   <button
                     type="button"
@@ -878,7 +878,7 @@ export function FilesView() {
                           void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}${encPath}`, '已复制 STRM 地址')
                         }}
                       >
-                        <LinkSimple className="h-3.5 w-3.5" />
+                        <IconLink className="h-3.5 w-3.5" />
                       </KButton>
                     )}
                   </div>
@@ -921,11 +921,11 @@ export function FilesView() {
                         loading="lazy"
                       />
                     ) : f.isDir ? (
-                      <FolderSimple className="h-6 w-6 primary-text" weight="duotone" />
+                      <IconFiles className="h-6 w-6 text-foreground/75" />
                     ) : f.kind === 'video' ? (
-                      <FilmStrip className="h-6 w-6" weight="duotone" />
+                      <IconStrm className="h-6 w-6 text-muted-foreground" />
                     ) : (
-                      <ClosedCaptioning className="h-6 w-6" />
+                      <IconSubtitle className="h-6 w-6 text-muted-foreground" />
                     )}
                   </div>
                   <span className="truncate text-[13px] font-medium text-foreground">{f.name}</span>
@@ -952,7 +952,7 @@ export function FilesView() {
             <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
             <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
             <KButton variant="ghost" size="icon" onClick={() => setSelected(new Set())}>
-              <X className="h-3.5 w-3.5" />
+              <IconClose className="h-3.5 w-3.5" />
             </KButton>
           </motion.div>
         )}
