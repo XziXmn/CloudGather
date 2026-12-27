@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -21,10 +22,91 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+type mcpUsagePending struct {
+	delta       int
+	lastUsed    string
+	lastFlushed time.Time
+}
+
+const (
+	mcpUsageFlushCount    = 20
+	mcpUsageFlushInterval = 10 * time.Second
+	maxRetainedBackups    = 20
+	sqlitePragmaQuery     = "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
+)
+
 // DB wraps the SQLite WAL connection and helper methods.
 type DB struct {
-	sql  *sql.DB
-	path string
+	sql        *sql.DB
+	tx         *sql.Tx
+	path       string
+	mcpUsageMu sync.Mutex
+	mcpUsage   map[string]*mcpUsagePending
+}
+
+func (d *DB) conn() sqlExecer {
+	if d.tx != nil {
+		return d.tx
+	}
+	return d.sql
+}
+
+func (d *DB) withTx(fn func(txd *DB) error) error {
+	if d.tx != nil {
+		return fn(d)
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	txd := &DB{sql: d.sql, tx: tx, path: d.path}
+	if err := fn(txd); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func buildSQLiteDSN(dbPath string) string {
+	if dbPath == ":memory:" {
+		return dbPath + "?" + sqlitePragmaQuery
+	}
+	if strings.HasPrefix(dbPath, "file:") {
+		if strings.Contains(dbPath, "?") {
+			return dbPath
+		}
+		return dbPath + "?" + sqlitePragmaQuery
+	}
+	absPath := dbPath
+	if a, err := filepath.Abs(dbPath); err == nil {
+		absPath = a
+	}
+	slash := filepath.ToSlash(absPath)
+	u := &url.URL{
+		Scheme:   "file",
+		RawQuery: sqlitePragmaQuery,
+	}
+	if strings.HasPrefix(slash, "//") {
+		rest := strings.TrimPrefix(slash, "//")
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			u.Host = rest[:idx]
+			u.Path = rest[idx:]
+		} else {
+			u.Host = rest
+		}
+	} else {
+		if !strings.HasPrefix(slash, "/") {
+			slash = "/" + slash
+		}
+		u.Path = slash
+	}
+	return u.String()
 }
 
 // Open initializes the SQLite WAL database, applies schema migrations and seeds defaults.
@@ -32,10 +114,12 @@ func Open(path string) (*DB, error) {
 	if path == "" {
 		return nil, fmt.Errorf("database path is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("create db dir: %w", err)
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
 	}
-	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
+	dsn := buildSQLiteDSN(path)
 	sqldb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -50,7 +134,7 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
-	db := &DB{sql: sqldb, path: path}
+	db := &DB{sql: sqldb, path: path, mcpUsage: make(map[string]*mcpUsagePending)}
 	if err := db.runIncrementalMigrations(); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("incremental migrations: %w", err)
@@ -101,6 +185,9 @@ func (d *DB) runIncrementalMigrations() error {
 func (d *DB) Close() error {
 	if d == nil || d.sql == nil {
 		return nil
+	}
+	if d.tx == nil {
+		d.FlushMcpUsage()
 	}
 	return d.sql.Close()
 }
@@ -490,7 +577,7 @@ func boolInt(b bool) int {
 
 func (d *DB) GetKVRaw(ns, key string) (string, bool, error) {
 	var val string
-	err := d.sql.QueryRow(`SELECT value_json FROM kv_config WHERE namespace=? AND key=?`, ns, key).Scan(&val)
+	err := d.conn().QueryRow(`SELECT value_json FROM kv_config WHERE namespace=? AND key=?`, ns, key).Scan(&val)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}
@@ -505,7 +592,7 @@ func (d *DB) SetKV(ns, key string, val any) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.sql.Exec(
+	_, err = d.conn().Exec(
 		`INSERT INTO kv_config(namespace,key,value_json,updated_at) VALUES(?,?,?,?)
 		 ON CONFLICT(namespace,key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`,
 		ns, key, string(raw), nowISO(),

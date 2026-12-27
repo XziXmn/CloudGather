@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +61,7 @@ func (d *DB) GetStorage(id string, includeSecrets bool) (Storage, error) {
 	var s Storage
 	var cfgRaw string
 	var en, mg int
-	err := d.sql.QueryRow(
+	err := d.conn().QueryRow(
 		`SELECT id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at FROM storages WHERE id=?`,
 		id,
 	).Scan(&s.ID, &s.Name, &s.DriverType, &cfgRaw, &en, &s.Status, &s.LatencyMs, &s.UsedPct, &s.UsedLabel, &mg, &s.LastError, &s.UpdatedAt)
@@ -143,7 +145,7 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 		return s, err
 	}
 	now := nowISO()
-	_, err = d.sql.Exec(
+	_, err = d.conn().Exec(
 		`INSERT INTO storages(id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -226,7 +228,7 @@ func (d *DB) GetPipeline(id string) (Pipeline, error) {
 	var p Pipeline
 	var stepsRaw, optRaw string
 	var en int
-	err := d.sql.QueryRow(
+	err := d.conn().QueryRow(
 		`SELECT id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at FROM pipelines WHERE id=?`,
 		id,
 	).Scan(&p.ID, &p.Name, &stepsRaw, &en, &p.Status, &p.ActiveStep, &p.ScheduleMode, &p.ScheduleText, &p.CronExpr, &p.SrcStorage, &p.SrcPath, &p.MidStorage, &p.MidPath, &p.DstStorage, &p.DstPath, &optRaw, &p.LastRun, &p.NextRun, &p.UpdatedAt)
@@ -367,7 +369,7 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 	}
 	optRaw, _ := json.Marshal(opts)
 	now := nowISO()
-	_, err := d.sql.Exec(
+	_, err := d.conn().Exec(
 		`INSERT INTO pipelines(id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -602,47 +604,43 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	if item.Origin == "" {
 		item.Origin = "v2_verified"
 	}
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var existingID int64
-	err = tx.QueryRow(
-		`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') ORDER BY id DESC LIMIT 1`,
-		item.TaskID, item.File,
-	).Scan(&existingID)
-	if err == nil && existingID > 0 {
-		if _, uerr := tx.Exec(
-			`UPDATE deletion_queue SET pipeline_name=?, target_ref=?, expected_size=?, expected_hash=?, due_at=?, status=?, reason=?, origin=?, updated_at=? WHERE id=?`,
-			item.Task, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(), existingID,
-		); uerr != nil {
-			return 0, uerr
+	var outID int64
+	err := d.withTx(func(txd *DB) error {
+		ex := txd.conn()
+		var existingID int64
+		err := ex.QueryRow(
+			`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') ORDER BY id DESC LIMIT 1`,
+			item.TaskID, item.File,
+		).Scan(&existingID)
+		if err == nil && existingID > 0 {
+			if _, uerr := ex.Exec(
+				`UPDATE deletion_queue SET pipeline_name=?, target_ref=?, expected_size=?, expected_hash=?, due_at=?, status=?, reason=?, origin=?, updated_at=? WHERE id=?`,
+				item.Task, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(), existingID,
+			); uerr != nil {
+				return uerr
+			}
+			outID = existingID
+			return nil
 		}
-		if cerr := tx.Commit(); cerr != nil {
-			return 0, cerr
+		if err != nil && err != sql.ErrNoRows {
+			return err
 		}
-		return existingID, nil
-	}
-	if err != nil && err != sql.ErrNoRows {
-		return 0, err
-	}
-	res, err := tx.Exec(
-		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		item.TaskID, item.Task, item.File, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(),
-	)
-	if err != nil {
-		return 0, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	if cerr := tx.Commit(); cerr != nil {
-		return 0, cerr
-	}
-	return id, nil
+		res, err := ex.Exec(
+			`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			item.TaskID, item.Task, item.File, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(),
+		)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		outID = id
+		return nil
+	})
+	return outID, err
 }
 
 func (d *DB) MarkRunRunning(id string) error {
@@ -1047,18 +1045,33 @@ func (d *DB) ListMcpClients() ([]McpClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := make([]McpClient, 0)
 	for rows.Next() {
 		var c McpClient
 		var pr string
 		if err := rows.Scan(&c.ID, &c.Name, &c.TokenHash, &c.Mask, &pr, &c.LastUsed, &c.Calls, &c.CreatedAt); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(pr), &c.Perms)
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	d.mcpUsageMu.Lock()
+	for i := range out {
+		if p, ok := d.mcpUsage[out[i].ID]; ok && p != nil {
+			out[i].Calls += p.delta
+			if p.lastUsed != "" {
+				out[i].LastUsed = p.lastUsed
+			}
+		}
+	}
+	d.mcpUsageMu.Unlock()
+	return out, nil
 }
 
 func (d *DB) CreateMcpClient(name string, perms []string) (McpClient, string, error) {
@@ -1083,6 +1096,85 @@ func (d *DB) CreateMcpClient(name string, perms []string) (McpClient, string, er
 	return McpClient{ID: id, Name: name, Mask: mask, Perms: perms, LastUsed: "未使用", Calls: 0, CreatedAt: now}, rawKey, nil
 }
 
+func (d *DB) recordMcpUse(id string) (pendingDelta int, lastUsed string) {
+	now := time.Now()
+	stamp := shortTime(now.Format(time.RFC3339))
+	var flushDelta int
+	var flushLast string
+
+	d.mcpUsageMu.Lock()
+	if d.mcpUsage == nil {
+		d.mcpUsage = make(map[string]*mcpUsagePending)
+	}
+	p := d.mcpUsage[id]
+	if p == nil {
+		p = &mcpUsagePending{}
+		d.mcpUsage[id] = p
+	}
+	p.delta++
+	p.lastUsed = stamp
+	pendingDelta = p.delta
+	lastUsed = p.lastUsed
+	if p.lastFlushed.IsZero() || p.delta >= mcpUsageFlushCount || now.Sub(p.lastFlushed) >= mcpUsageFlushInterval {
+		flushDelta = p.delta
+		flushLast = p.lastUsed
+		p.delta = 0
+		p.lastFlushed = now
+		pendingDelta = 0
+	}
+	d.mcpUsageMu.Unlock()
+
+	if flushDelta > 0 {
+		if _, err := d.sql.Exec(`UPDATE mcp_clients SET calls=calls+?, last_used=? WHERE id=?`, flushDelta, flushLast, id); err != nil {
+			d.mcpUsageMu.Lock()
+			if cur := d.mcpUsage[id]; cur != nil {
+				cur.delta += flushDelta
+				if cur.lastUsed == "" {
+					cur.lastUsed = flushLast
+				}
+			}
+			d.mcpUsageMu.Unlock()
+			pendingDelta += flushDelta
+		} else {
+			pendingDelta = flushDelta
+		}
+	}
+	return pendingDelta, lastUsed
+}
+
+// FlushMcpUsage persists buffered MCP client usage counters to SQLite.
+func (d *DB) FlushMcpUsage() {
+	type item struct {
+		id       string
+		delta    int
+		lastUsed string
+	}
+	now := time.Now()
+	var batch []item
+	d.mcpUsageMu.Lock()
+	for id, p := range d.mcpUsage {
+		if p != nil && p.delta > 0 {
+			batch = append(batch, item{id: id, delta: p.delta, lastUsed: p.lastUsed})
+			p.delta = 0
+			p.lastFlushed = now
+		}
+	}
+	d.mcpUsageMu.Unlock()
+
+	for _, it := range batch {
+		if _, err := d.sql.Exec(`UPDATE mcp_clients SET calls=calls+?, last_used=? WHERE id=?`, it.delta, it.lastUsed, it.id); err != nil {
+			d.mcpUsageMu.Lock()
+			if cur := d.mcpUsage[it.id]; cur != nil {
+				cur.delta += it.delta
+				if cur.lastUsed == "" {
+					cur.lastUsed = it.lastUsed
+				}
+			}
+			d.mcpUsageMu.Unlock()
+		}
+	}
+}
+
 func (d *DB) AuthenticateMcpToken(rawKey string) (McpClient, bool) {
 	hash := HashToken(strings.TrimSpace(rawKey))
 	var c McpClient
@@ -1093,12 +1185,21 @@ func (d *DB) AuthenticateMcpToken(rawKey string) (McpClient, bool) {
 		return McpClient{}, false
 	}
 	_ = json.Unmarshal([]byte(pr), &c.Perms)
-	_, _ = d.sql.Exec(`UPDATE mcp_clients SET calls=calls+1, last_used=? WHERE id=?`, shortTime(nowISO()), c.ID)
+	delta, lastUsed := d.recordMcpUse(c.ID)
+	c.Calls += delta
+	if lastUsed != "" {
+		c.LastUsed = lastUsed
+	}
 	return c, true
 }
 
 func (d *DB) RevokeMcpClient(id string) error {
 	_, err := d.sql.Exec(`DELETE FROM mcp_clients WHERE id=?`, id)
+	if err == nil {
+		d.mcpUsageMu.Lock()
+		delete(d.mcpUsage, id)
+		d.mcpUsageMu.Unlock()
+	}
 	return err
 }
 
@@ -1196,6 +1297,8 @@ func (d *DB) MarkAuditUndone(auditID, undoID string) error {
 
 // PruneOldRecords trims unbounded operational tables to prevent SQLite & backup bloat.
 func (d *DB) PruneOldRecords() {
+	d.FlushMcpUsage()
+
 	now := time.Now()
 	logCutoff := now.AddDate(0, 0, -14).Format(time.RFC3339)
 	queueCutoff := now.AddDate(0, 0, -30).Format(time.RFC3339)
@@ -1209,6 +1312,59 @@ func (d *DB) PruneOldRecords() {
 	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
+
+	d.pruneOldBackups(maxRetainedBackups)
+	_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+}
+
+func (d *DB) pruneOldBackups(keep int) {
+	if keep <= 0 {
+		return
+	}
+	type staleBackup struct {
+		id   string
+		path string
+	}
+	rows, err := d.sql.Query(`SELECT id, path FROM backups ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`, keep)
+	if err != nil {
+		return
+	}
+	var stale []staleBackup
+	for rows.Next() {
+		var sb staleBackup
+		if err := rows.Scan(&sb.id, &sb.path); err == nil {
+			stale = append(stale, sb)
+		}
+	}
+	_ = rows.Close()
+	if len(stale) == 0 {
+		return
+	}
+
+	backupDir := filepath.Join(filepath.Dir(d.path), "backups")
+	absDir, derr := filepath.Abs(backupDir)
+	if derr == nil {
+		if evalDir, eerr := filepath.EvalSymlinks(absDir); eerr == nil {
+			absDir = evalDir
+		}
+	}
+
+	for _, sb := range stale {
+		if derr == nil && sb.path != "" && strings.ToLower(filepath.Ext(sb.path)) == ".db" {
+			if absPath, perr := filepath.Abs(sb.path); perr == nil {
+				parent := filepath.Dir(absPath)
+				if evalParent, eerr := filepath.EvalSymlinks(parent); eerr == nil {
+					absPath = filepath.Join(evalParent, filepath.Base(absPath))
+				}
+				if rel, rerr := filepath.Rel(absDir, absPath); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+					if rerr := os.Remove(absPath); rerr != nil && !os.IsNotExist(rerr) {
+						continue
+					}
+				}
+			}
+		}
+		_, _ = d.sql.Exec(`DELETE FROM backups WHERE id=?`, sb.id)
+	}
 }
 
 /* ---------------- Backups ---------------- */

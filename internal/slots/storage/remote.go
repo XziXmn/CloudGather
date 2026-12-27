@@ -584,6 +584,40 @@ func (w *WebDAVDriver) Ping(ctx context.Context) (int64, error) {
 	return maxInt64(1, time.Since(start).Milliseconds()), err
 }
 
+const (
+	maxWebDAVListEntries = 20000
+	maxWebDAVXMLBytes    = 64 << 20
+)
+
+type davProp struct {
+	DisplayName   string `xml:"displayname"`
+	ContentLength int64  `xml:"getcontentlength"`
+	LastModified  string `xml:"getlastmodified"`
+	ResourceType  struct {
+		Collection *struct{} `xml:"collection"`
+	} `xml:"resourcetype"`
+}
+
+type davPropstat struct {
+	Status string  `xml:"status"`
+	Prop   davProp `xml:"prop"`
+}
+
+type davResponse struct {
+	Href      string        `xml:"href"`
+	Propstats []davPropstat `xml:"propstat"`
+}
+
+func chooseOKProp(propstats []davPropstat) *davProp {
+	for i := range propstats {
+		st := strings.TrimSpace(propstats[i].Status)
+		if st == "" || strings.Contains(st, " 200 ") || strings.HasSuffix(st, " 200") {
+			return &propstats[i].Prop
+		}
+	}
+	return nil
+}
+
 func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error) {
 	resp, err := w.do(ctx, "PROPFIND", relPath, nil, map[string]string{"Depth": "1"})
 	if err != nil {
@@ -593,36 +627,36 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("WebDAV 读取目录失败（HTTP %d，请检查地址与账号密码）", resp.StatusCode)
 	}
-	type davProp struct {
-		DisplayName   string `xml:"displayname"`
-		ContentLength int64  `xml:"getcontentlength"`
-		LastModified  string `xml:"getlastmodified"`
-		ResourceType  struct {
-			Collection *struct{} `xml:"collection"`
-		} `xml:"resourcetype"`
-	}
-	var ms struct {
-		Responses []struct {
-			Href      string `xml:"href"`
-			Propstats []struct {
-				Status string  `xml:"status"`
-				Prop   davProp `xml:"prop"`
-			} `xml:"propstat"`
-		} `xml:"response"`
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if err := xml.Unmarshal(raw, &ms); err != nil {
-		return nil, fmt.Errorf("WebDAV 返回数据格式异常：%w", err)
-	}
 	out := make([]Entry, 0)
 	baseFull := strings.TrimSuffix(path.Clean(w.basePath+joinRemote(w.root, relPath)), "/")
 	if baseFull == "" {
 		baseFull = "/"
 	}
-	for _, r := range ms.Responses {
+	dec := xml.NewDecoder(io.LimitReader(resp.Body, maxWebDAVXMLBytes))
+	sawMultistatus := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("WebDAV 返回数据格式异常：%w", err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(se.Name.Local, "multistatus") {
+			sawMultistatus = true
+			continue
+		}
+		if !strings.EqualFold(se.Name.Local, "response") {
+			continue
+		}
+		var r davResponse
+		if err := dec.DecodeElement(&r, &se); err != nil {
+			return nil, fmt.Errorf("WebDAV 返回数据格式异常：%w", err)
+		}
 		uHref := r.Href
 		if parsed, perr := url.Parse(r.Href); perr == nil {
 			uHref = parsed.Path
@@ -636,14 +670,7 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 		if normHref == baseFull {
 			continue
 		}
-		var chosen *davProp
-		for i := range r.Propstats {
-			st := strings.TrimSpace(r.Propstats[i].Status)
-			if st == "" || strings.Contains(st, " 200 ") || strings.HasSuffix(st, " 200") {
-				chosen = &r.Propstats[i].Prop
-				break
-			}
-		}
+		chosen := chooseOKProp(r.Propstats)
 		if chosen == nil {
 			continue
 		}
@@ -656,18 +683,28 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 			continue
 		}
 		isDir := chosen.ResourceType.Collection != nil
+		size := chosen.ContentLength
+		if size < 0 {
+			size = 0
+		}
 		child := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + name)
 		out = append(out, Entry{
 			ID:       "wd_" + name,
 			Name:     name,
 			Path:     child,
 			IsDir:    isDir,
-			SizeByte: chosen.ContentLength,
-			Size:     store.FormatBytes(chosen.ContentLength),
+			SizeByte: size,
+			Size:     store.FormatBytes(size),
 			Mtime:    chosen.LastModified,
 			MtimeNs:  parseAnyTimeNs(chosen.LastModified),
 			Kind:     DetectKind(name, isDir),
 		})
+		if len(out) >= maxWebDAVListEntries {
+			return out, nil
+		}
+	}
+	if !sawMultistatus {
+		return nil, fmt.Errorf("WebDAV 返回数据格式异常：缺少 multistatus 根节点")
 	}
 	return out, nil
 }
@@ -749,15 +786,85 @@ func (w *WebDAVDriver) Remove(ctx context.Context, relPaths []string) error {
 }
 
 func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	resp, err := w.do(ctx, http.MethodHead, relPath, nil, nil)
+	resp, err := w.do(ctx, "PROPFIND", relPath, nil, map[string]string{"Depth": "0"})
 	if err != nil {
 		return Entry{}, err
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		_ = resp.Body.Close()
+		hresp, herr := w.do(ctx, http.MethodHead, relPath, nil, nil)
+		if herr != nil {
+			return Entry{}, herr
+		}
+		defer hresp.Body.Close()
+		if hresp.StatusCode >= 400 {
+			return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败（HTTP %d）", hresp.StatusCode)
+		}
+		size := hresp.ContentLength
+		if size < 0 {
+			size = 0
+		}
+		mtime := hresp.Header.Get("Last-Modified")
+		name := path.Base(relPath)
+		return Entry{
+			Name:     name,
+			Path:     relPath,
+			IsDir:    false,
+			SizeByte: size,
+			Size:     store.FormatBytes(size),
+			Mtime:    mtime,
+			MtimeNs:  parseAnyTimeNs(mtime),
+			Kind:     DetectKind(name, false),
+		}, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败（HTTP %d）", resp.StatusCode)
 	}
-	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: resp.ContentLength, Size: store.FormatBytes(resp.ContentLength), Kind: DetectKind(path.Base(relPath), false)}, nil
+	dec := xml.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	for {
+		tok, derr := dec.Token()
+		if derr == io.EOF {
+			break
+		}
+		if derr != nil {
+			return Entry{}, fmt.Errorf("WebDAV 返回数据格式异常：%w", derr)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || !strings.EqualFold(se.Name.Local, "response") {
+			continue
+		}
+		var r davResponse
+		if derr := dec.DecodeElement(&r, &se); derr != nil {
+			return Entry{}, fmt.Errorf("WebDAV 返回数据格式异常：%w", derr)
+		}
+		chosen := chooseOKProp(r.Propstats)
+		if chosen == nil {
+			return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败：缺少有效属性")
+		}
+		isDir := chosen.ResourceType.Collection != nil
+		name := path.Base(relPath)
+		if path.Clean("/"+strings.TrimPrefix(relPath, "/")) == "/" {
+			name = "/"
+			isDir = true
+		}
+		size := chosen.ContentLength
+		if size < 0 {
+			size = 0
+		}
+		return Entry{
+			ID:       "wd_" + name,
+			Name:     name,
+			Path:     relPath,
+			IsDir:    isDir,
+			SizeByte: size,
+			Size:     store.FormatBytes(size),
+			Mtime:    chosen.LastModified,
+			MtimeNs:  parseAnyTimeNs(chosen.LastModified),
+			Kind:     DetectKind(name, isDir),
+		}, nil
+	}
+	return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败：响应缺少资源节点")
 }
 
 func (w *WebDAVDriver) doStream(ctx context.Context, method, rel string, body io.Reader, contentLength int64, hdr map[string]string) (*http.Response, error) {

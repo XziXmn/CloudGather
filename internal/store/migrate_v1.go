@@ -48,401 +48,456 @@ func unwrapList(raw []byte, key string) []map[string]any {
 	return nil
 }
 
+func uniqueStorageName(d *DB, base string) (string, error) {
+	var cnt int
+	if err := d.conn().QueryRow(`SELECT COUNT(*) FROM storages WHERE name=?`, base).Scan(&cnt); err != nil {
+		return "", err
+	}
+	if cnt == 0 {
+		return base, nil
+	}
+	for i := 2; i <= 99; i++ {
+		cand := fmt.Sprintf("%s #%d", base, i)
+		if err := d.conn().QueryRow(`SELECT COUNT(*) FROM storages WHERE name=?`, cand).Scan(&cnt); err != nil {
+			return "", err
+		}
+		if cnt == 0 {
+			return cand, nil
+		}
+	}
+	return fmt.Sprintf("%s-%s", base, randomHex(3)), nil
+}
+
 // MigrateV1Config imports V1 JSON files idempotently (supporting both wrapped object & legacy array shapes)
 // without modifying any original file.
 func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, error) {
-	rep := MigrationReport{FromDir: fromDir}
+	runMigrate := func(txd *DB) (MigrationReport, error) {
+		rep := MigrationReport{FromDir: fromDir}
 
-	importStorage := func(filename, id, name, driverType string) error {
-		p := filepath.Join(fromDir, filename)
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return nil
+		importStorage := func(filename, id, name, driverType string) error {
+			p := filepath.Join(fromDir, filename)
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return nil
+			}
+			m := unwrapConfigObj(raw)
+			if m == nil {
+				return nil
+			}
+			host := firstStr(m, "url", "base_url", "host")
+			if host == "" {
+				return nil
+			}
+			if _, err := txd.GetStorage(id, false); err == nil {
+				rep.SkippedExisting++
+				return nil
+			}
+			rep.ImportedStorages++
+			if dryRun {
+				return nil
+			}
+			safeName, err := uniqueStorageName(txd, name)
+			if err != nil {
+				return err
+			}
+			cfg := StorageConfig{
+				RootPath:  strDefault(m["root_path"], "/"),
+				Host:      host,
+				Username:  firstStr(m, "username", "user"),
+				Password:  firstStr(m, "password"),
+				Token:     firstStr(m, "token", "access_token"),
+				PublicURL: firstStr(m, "public_url"),
+			}
+			_, err = txd.SaveStorage(Storage{
+				ID:         id,
+				Name:       safeName,
+				DriverType: driverType,
+				Config:     cfg,
+				Enabled:    true,
+				Status:     "online",
+				UsedLabel:  "来自 V1 迁移",
+			})
+			return err
 		}
-		m := unwrapConfigObj(raw)
-		if m == nil {
-			return nil
-		}
-		host := firstStr(m, "url", "base_url", "host")
-		if host == "" {
-			return nil
-		}
-		if _, err := d.GetStorage(id, false); err == nil {
-			rep.SkippedExisting++
-			return nil
-		}
-		rep.ImportedStorages++
-		if dryRun {
-			return nil
-		}
-		cfg := StorageConfig{
-			RootPath:  strDefault(m["root_path"], "/"),
-			Host:      host,
-			Username:  firstStr(m, "username", "user"),
-			Password:  firstStr(m, "password"),
-			Token:     firstStr(m, "token", "access_token"),
-			PublicURL: firstStr(m, "public_url"),
-		}
-		_, err = d.SaveStorage(Storage{
-			ID:         id,
-			Name:       name,
-			DriverType: driverType,
-			Config:     cfg,
-			Enabled:    true,
-			Status:     "online",
-			UsedLabel:  "来自 V1 迁移",
-		})
-		return err
-	}
 
-	if err := importStorage("openlist.json", "openlist-default", "OpenList（V1）", "openlist"); err != nil {
-		return rep, err
-	}
-	if err := importStorage("webdav.json", "webdav-default", "WebDAV（V1）", "webdav"); err != nil {
-		return rep, err
-	}
+		if err := importStorage("openlist.json", "openlist-default", "OpenList（V1）", "openlist"); err != nil {
+			return rep, err
+		}
+		if err := importStorage("webdav.json", "webdav-default", "WebDAV（V1）", "webdav"); err != nil {
+			return rep, err
+		}
 
-	// Import system.json & extensions.json if present.
-	if !dryRun {
-		sys, _ := d.GetSystemSettings()
-		sysDirty := false
-		if raw, err := os.ReadFile(filepath.Join(fromDir, "system.json")); err == nil {
-			if m := unwrapConfigObj(raw); m != nil {
-				if v, ok := m["sync_retry_count"].(float64); ok {
-					sys.MaxRetries = int(v)
-					sysDirty = true
+		// Import system.json & extensions.json if present.
+		if !dryRun {
+			sys, err := txd.GetSystemSettings()
+			if err != nil {
+				return rep, err
+			}
+			sysDirty := false
+			if raw, err := os.ReadFile(filepath.Join(fromDir, "system.json")); err == nil {
+				if m := unwrapConfigObj(raw); m != nil {
+					if v, ok := m["sync_retry_count"].(float64); ok {
+						sys.MaxRetries = int(v)
+						sysDirty = true
+					}
+					if v, ok := m["max_concurrent_storages"].(float64); ok {
+						sys.MaxStorages = int(v)
+						sysDirty = true
+					}
+					if v, ok := m["enable_verified_delete"].(bool); ok {
+						sys.GlobalCleanup = v
+						sysDirty = true
+					}
 				}
-				if v, ok := m["max_concurrent_storages"].(float64); ok {
-					sys.MaxStorages = int(v)
-					sysDirty = true
+			}
+			if raw, err := os.ReadFile(filepath.Join(fromDir, "extensions.json")); err == nil {
+				var obj map[string]any
+				if json.Unmarshal(raw, &obj) == nil {
+					extMap := obj
+					if inner, ok := obj["extensions"].(map[string]any); ok {
+						extMap = inner
+					}
+					splitExts := func(s string) []string {
+						var out []string
+						for _, x := range strings.Split(s, ",") {
+							t := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(x)), ".")
+							if t != "" {
+								out = append(out, t)
+							}
+						}
+						return out
+					}
+					if s, ok := extMap["subtitle"].(string); ok && s != "" {
+						sys.SubExts = splitExts(s)
+						sysDirty = true
+					}
+					if s, ok := extMap["image"].(string); ok && s != "" {
+						sys.ImgExts = splitExts(s)
+						sysDirty = true
+					}
+					if s, ok := extMap["nfo"].(string); ok && s != "" {
+						sys.NfoExts = splitExts(s)
+						sysDirty = true
+					}
+					if s, ok := extMap["other"].(string); ok && s != "" {
+						sys.OtherExts = splitExts(s)
+						sysDirty = true
+					}
 				}
-				if v, ok := m["enable_verified_delete"].(bool); ok {
-					sys.GlobalCleanup = v
-					sysDirty = true
+			}
+			if sysDirty {
+				if err := txd.SaveSystemSettings(sys); err != nil {
+					return rep, err
 				}
 			}
 		}
-		if raw, err := os.ReadFile(filepath.Join(fromDir, "extensions.json")); err == nil {
-			var obj map[string]any
-			if json.Unmarshal(raw, &obj) == nil {
-				extMap := obj
-				if inner, ok := obj["extensions"].(map[string]any); ok {
-					extMap = inner
+
+		// Import sync tasks.json (supports both { "tasks": [...], "delete_queue": [...] } and top-level array).
+		if raw, err := os.ReadFile(filepath.Join(fromDir, "tasks.json")); err == nil {
+			items := unwrapList(raw, "tasks")
+			for i, it := range items {
+				id := "v1_sync_" + firstStr(it, "id")
+				if id == "v1_sync_" {
+					id = fmt.Sprintf("v1_sync_%d", i+1)
 				}
-				splitExts := func(s string) []string {
-					var out []string
-					for _, x := range strings.Split(s, ",") {
-						t := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(x)), ".")
-						if t != "" {
-							out = append(out, t)
+				if _, err := txd.GetPipeline(id); err == nil {
+					rep.SkippedExisting++
+					continue
+				}
+				rep.ImportedTasks++
+				if dryRun {
+					continue
+				}
+
+				dstStorage := strDefault(it["dst_storage"], "openlist-default")
+				targetType := strings.ToUpper(firstStr(it, "target_type"))
+				switch targetType {
+				case "OPENLIST":
+					dstStorage = "openlist-default"
+				case "WEBDAV":
+					dstStorage = "webdav-default"
+				case "LOCAL":
+					dstStorage = "local-default"
+				}
+
+				writeMode := strings.ToLower(firstStr(it, "copy_mode"))
+				if writeMode != "hardlink" && writeMode != "symlink" {
+					writeMode = "copy"
+				}
+				cronExpr := firstStr(it, "cron_expression", "cron")
+				schedMode := strings.ToLower(firstStr(it, "schedule_type"))
+				if schedMode == "interval" {
+					if sec, ok := it["interval"].(float64); ok && sec >= 60 && cronExpr == "" {
+						if sec >= 3600 {
+							cronExpr = fmt.Sprintf("@every %ds", int(sec))
+						} else {
+							mins := int(sec / 60)
+							cronExpr = fmt.Sprintf("*/%d * * * *", mins)
 						}
 					}
-					return out
+				} else {
+					schedMode = "cron"
 				}
-				if s, ok := extMap["subtitle"].(string); ok && s != "" {
-					sys.SubExts = splitExts(s)
-					sysDirty = true
+				if cronExpr == "" {
+					cronExpr = "17 3 * * *"
 				}
-				if s, ok := extMap["image"].(string); ok && s != "" {
-					sys.ImgExts = splitExts(s)
-					sysDirty = true
-				}
-				if s, ok := extMap["nfo"].(string); ok && s != "" {
-					sys.NfoExts = splitExts(s)
-					sysDirty = true
-				}
-				if s, ok := extMap["other"].(string); ok && s != "" {
-					sys.OtherExts = splitExts(s)
-					sysDirty = true
-				}
-			}
-		}
-		if sysDirty {
-			_ = d.SaveSystemSettings(sys)
-		}
-	}
+				schedText := strDefault(it["schedule"], cronExpr)
 
-	// Import sync tasks.json (supports both { "tasks": [...], "delete_queue": [...] } and top-level array).
-	if raw, err := os.ReadFile(filepath.Join(fromDir, "tasks.json")); err == nil {
-		items := unwrapList(raw, "tasks")
-		for i, it := range items {
-			id := "v1_sync_" + firstStr(it, "id")
-			if id == "v1_sync_" {
-				id = fmt.Sprintf("v1_sync_%d", i+1)
-			}
-			if _, err := d.GetPipeline(id); err == nil {
-				rep.SkippedExisting++
-				continue
-			}
-			rep.ImportedTasks++
-			if dryRun {
-				continue
-			}
+				cleanBase := "synced"
+				if strings.ToUpper(firstStr(it, "delete_time_base")) == "FILE_CREATE" {
+					cleanBase = "created"
+				}
+				cleanDays := intVal(it["delete_delay_days"], 0)
+				cleanEnabled := boolDefault(it["delete_source"], false)
+				threads := intVal(it["thread_count"], 2)
+				if threads <= 0 {
+					threads = 1
+				}
+				parentLevels := intVal(it["delete_parent_levels"], 1)
+				if parentLevels <= 0 {
+					parentLevels = 1
+				}
 
-			dstStorage := strDefault(it["dst_storage"], "openlist-default")
-			targetType := strings.ToUpper(firstStr(it, "target_type"))
-			switch targetType {
-			case "OPENLIST":
-				dstStorage = "openlist-default"
-			case "WEBDAV":
-				dstStorage = "webdav-default"
-			case "LOCAL":
-				dstStorage = "local-default"
-			}
+				bOpts := BackupOptions{
+					WriteMode:           writeMode,
+					IfMissing:           boolDefault(it["rule_not_exists"], true),
+					IfSizeDiff:          boolDefault(it["rule_size_diff"], true),
+					IfNewer:             boolDefault(it["rule_mtime_newer"], true),
+					ForceOverwrite:      boolDefault(it["overwrite_existing"], false),
+					SlowMode:            boolDefault(it["is_slow_storage"], false),
+					Threads:             threads,
+					CleanEnabled:        cleanEnabled,
+					CleanDays:           cleanDays,
+					CleanBase:           cleanBase,
+					RemoveEmptyParent:   boolDefault(it["delete_parent"], false),
+					MaxParentDepth:      parentLevels,
+					ForceRemoveNonEmpty: boolDefault(it["delete_parent_force"], false),
+				}
 
-			writeMode := strings.ToLower(firstStr(it, "copy_mode"))
-			if writeMode != "hardlink" && writeMode != "symlink" {
-				writeMode = "copy"
-			}
-			cronExpr := firstStr(it, "cron_expression", "cron")
-			schedMode := strings.ToLower(firstStr(it, "schedule_type"))
-			if schedMode == "interval" {
-				if sec, ok := it["interval"].(float64); ok && sec >= 60 && cronExpr == "" {
-					if sec >= 3600 {
-						cronExpr = fmt.Sprintf("@every %ds", int(sec))
-					} else {
-						mins := int(sec / 60)
-						cronExpr = fmt.Sprintf("*/%d * * * *", mins)
+				mods := []TaskModule{
+					{
+						ID:      "mod_file_sync_1",
+						Type:    "file_sync",
+						Enabled: true,
+						Order:   0,
+						Config: map[string]any{
+							"writeMode":      bOpts.WriteMode,
+							"ifMissing":      bOpts.IfMissing,
+							"ifSizeDiff":     bOpts.IfSizeDiff,
+							"ifNewer":        bOpts.IfNewer,
+							"forceOverwrite": bOpts.ForceOverwrite,
+							"slowMode":       bOpts.SlowMode,
+							"threads":        bOpts.Threads,
+						},
+					},
+				}
+				if cleanEnabled {
+					mods = append(mods, TaskModule{
+						ID:      "mod_source_cleanup_2",
+						Type:    "source_cleanup",
+						Enabled: true,
+						Order:   1,
+						Config: map[string]any{
+							"cleanDays":           cleanDays,
+							"cleanBase":           cleanBase,
+							"removeEmptyParent":   bOpts.RemoveEmptyParent,
+							"maxParentDepth":      parentLevels,
+							"forceRemoveNonEmpty": bOpts.ForceRemoveNonEmpty,
+						},
+					})
+				}
+
+				suffixMode := strings.ToLower(firstStr(it, "suffix_mode"))
+				if suffixMode == "" || suffixMode == "none" {
+					suffixMode = "all"
+				}
+				var exts []string
+				if sl, ok := it["suffix_list"].([]any); ok {
+					for _, x := range sl {
+						if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+							exts = append(exts, strings.TrimSpace(s))
+						}
 					}
 				}
-			} else {
-				schedMode = "cron"
-			}
-			if cronExpr == "" {
-				cronExpr = "17 3 * * *"
-			}
-			schedText := strDefault(it["schedule"], cronExpr)
+				minSize := ""
+				if mb, ok := it["size_min_bytes"].(float64); ok && mb > 0 {
+					minSize = fmt.Sprintf("%.0f", mb/(1024*1024))
+				}
+				maxSize := ""
+				if xb, ok := it["size_max_bytes"].(float64); ok && xb > 0 {
+					maxSize = fmt.Sprintf("%.0f", xb/(1024*1024))
+				}
 
-			cleanBase := "synced"
-			if strings.ToUpper(firstStr(it, "delete_time_base")) == "FILE_CREATE" {
-				cleanBase = "created"
-			}
-			cleanDays := intVal(it["delete_delay_days"], 0)
-			cleanEnabled := boolDefault(it["delete_source"], false)
-			threads := intVal(it["thread_count"], 2)
-			if threads <= 0 {
-				threads = 1
-			}
-			parentLevels := intVal(it["delete_parent_levels"], 1)
-			if parentLevels <= 0 {
-				parentLevels = 1
-			}
-
-			bOpts := BackupOptions{
-				WriteMode:           writeMode,
-				IfMissing:           boolDefault(it["rule_not_exists"], true),
-				IfSizeDiff:          boolDefault(it["rule_size_diff"], true),
-				IfNewer:             boolDefault(it["rule_mtime_newer"], true),
-				ForceOverwrite:      boolDefault(it["overwrite_existing"], false),
-				SlowMode:            boolDefault(it["is_slow_storage"], false),
-				Threads:             threads,
-				CleanEnabled:        cleanEnabled,
-				CleanDays:           cleanDays,
-				CleanBase:           cleanBase,
-				RemoveEmptyParent:   boolDefault(it["delete_parent"], false),
-				MaxParentDepth:      parentLevels,
-				ForceRemoveNonEmpty: boolDefault(it["delete_parent_force"], false),
-			}
-
-			mods := []TaskModule{
-				{
-					ID:      "mod_file_sync_1",
-					Type:    "file_sync",
-					Enabled: true,
-					Order:   0,
-					Config: map[string]any{
-						"writeMode":      bOpts.WriteMode,
-						"ifMissing":      bOpts.IfMissing,
-						"ifSizeDiff":     bOpts.IfSizeDiff,
-						"ifNewer":        bOpts.IfNewer,
-						"forceOverwrite": bOpts.ForceOverwrite,
-						"slowMode":       bOpts.SlowMode,
-						"threads":        bOpts.Threads,
+				p := Pipeline{
+					ID:           id,
+					Name:         strDefault(it["name"], fmt.Sprintf("V1 备份任务 %d", i+1)),
+					Steps:        []string{"backup"},
+					Modules:      mods,
+					Enabled:      boolDefault(it["enabled"], true),
+					Status:       "idle",
+					ScheduleMode: schedMode,
+					ScheduleText: schedText,
+					CronExpr:     cronExpr,
+					SrcStorage:   "local-default",
+					SrcPath:      firstStr(it, "source_path", "source", "src_path", "local_path"),
+					DstStorage:   dstStorage,
+					DstPath:      firstStr(it, "target_path", "target", "dst_path", "remote_path"),
+					MountCheck:   boolDefault(it["require_mount_check"], false),
+					MountFile:    firstStr(it, "expected_mount_marker"),
+					Backup:       bOpts,
+					Filter: FilterOptions{
+						MinSize: minSize,
+						MinUnit: "MB",
+						MaxSize: maxSize,
+						MaxUnit: "MB",
+						ExtMode: suffixMode,
+						Exts:    exts,
 					},
-				},
-			}
-			if cleanEnabled {
-				mods = append(mods, TaskModule{
-					ID:      "mod_source_cleanup_2",
-					Type:    "source_cleanup",
-					Enabled: true,
-					Order:   1,
-					Config: map[string]any{
-						"cleanDays":           cleanDays,
-						"cleanBase":           cleanBase,
-						"removeEmptyParent":   bOpts.RemoveEmptyParent,
-						"maxParentDepth":      parentLevels,
-						"forceRemoveNonEmpty": bOpts.ForceRemoveNonEmpty,
-					},
-				})
+				}
+				if _, err := txd.SavePipeline(p); err != nil {
+					return rep, err
+				}
 			}
 
-			suffixMode := strings.ToLower(firstStr(it, "suffix_mode"))
-			if suffixMode == "" || suffixMode == "none" {
-				suffixMode = "all"
-			}
-			var exts []string
-			if sl, ok := it["suffix_list"].([]any); ok {
-				for _, x := range sl {
-					if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
-						exts = append(exts, strings.TrimSpace(s))
+			// Embedded delete_queue inside tasks.json
+			for _, it := range unwrapList(raw, "delete_queue") {
+				src := firstStr(it, "path", "source_path")
+				if src == "" {
+					continue
+				}
+				var exists int
+				if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
+					return rep, err
+				}
+				if exists > 0 {
+					rep.SkippedExisting++
+					continue
+				}
+				rep.FrozenCleanups++
+				if !dryRun {
+					if _, err := txd.EnqueueCleanup(CleanupItem{
+						TaskID: "v1_legacy",
+						Task:   "V1 历史待删（已冻结）",
+						File:   src,
+						Due:    "需人工复核",
+						Status: "blocked",
+						Reason: "来自旧版 delete_queue，默认冻结不自动删除",
+						Origin: "v1_legacy_frozen",
+					}); err != nil {
+						return rep, err
 					}
 				}
 			}
-			minSize := ""
-			if mb, ok := it["size_min_bytes"].(float64); ok && mb > 0 {
-				minSize = fmt.Sprintf("%.0f", mb/(1024*1024))
-			}
-			maxSize := ""
-			if xb, ok := it["size_max_bytes"].(float64); ok && xb > 0 {
-				maxSize = fmt.Sprintf("%.0f", xb/(1024*1024))
-			}
+		}
 
-			p := Pipeline{
-				ID:           id,
-				Name:         strDefault(it["name"], fmt.Sprintf("V1 备份任务 %d", i+1)),
-				Steps:        []string{"backup"},
-				Modules:      mods,
-				Enabled:      boolDefault(it["enabled"], true),
-				Status:       "idle",
-				ScheduleMode: schedMode,
-				ScheduleText: schedText,
-				CronExpr:     cronExpr,
-				SrcStorage:   "local-default",
-				SrcPath:      firstStr(it, "source_path", "source", "src_path", "local_path"),
-				DstStorage:   dstStorage,
-				DstPath:      firstStr(it, "target_path", "target", "dst_path", "remote_path"),
-				MountCheck:   boolDefault(it["require_mount_check"], false),
-				MountFile:    firstStr(it, "expected_mount_marker"),
-				Backup:       bOpts,
-				Filter: FilterOptions{
-					MinSize: minSize,
-					MinUnit: "MB",
-					MaxSize: maxSize,
-					MaxUnit: "MB",
-					ExtMode: suffixMode,
-					Exts:    exts,
-				},
-			}
-			if _, err := d.SavePipeline(p); err != nil {
-				return rep, err
+		// Import strm_tasks.json (supports both { "tasks": [...] } and array).
+		if raw, err := os.ReadFile(filepath.Join(fromDir, "strm_tasks.json")); err == nil {
+			for i, it := range unwrapList(raw, "tasks") {
+				id := "v1_strm_" + firstStr(it, "id")
+				if id == "v1_strm_" {
+					id = fmt.Sprintf("v1_strm_%d", i+1)
+				}
+				if _, err := txd.GetPipeline(id); err == nil {
+					rep.SkippedExisting++
+					continue
+				}
+				rep.ImportedTasks++
+				if dryRun {
+					continue
+				}
+				structure := "tree"
+				if boolDefault(it["flatten_mode"], false) {
+					structure = "flat"
+				}
+				updateMode := "incremental"
+				if boolDefault(it["sync_server"], false) {
+					updateMode = "sync"
+				}
+				cronExpr := firstStr(it, "cron_expression", "cron")
+				if cronExpr == "" {
+					cronExpr = "12 4 * * *"
+				}
+				schedText := strDefault(it["schedule"], strDefault(it["cron_expression"], "每天 04:12"))
+				p := Pipeline{
+					ID:           id,
+					Name:         strDefault(it["name"], fmt.Sprintf("V1 STRM 任务 %d", i+1)),
+					Steps:        []string{"strm", "refresh"},
+					Enabled:      boolDefault(it["enabled"], true),
+					Status:       "idle",
+					ScheduleMode: "cron",
+					ScheduleText: schedText,
+					CronExpr:     cronExpr,
+					SrcStorage:   strDefault(it["src_storage"], "openlist-default"),
+					SrcPath:      firstStr(it, "source_dir", "remote_path", "src_path"),
+					DstStorage:   "local-default",
+					DstPath:      firstStr(it, "target_dir", "local_path", "dst_path", "output_dir"),
+					Strm: StrmOptions{
+						Format:          "fileid",
+						Structure:       structure,
+						UpdateMode:      updateMode,
+						DirTimeCheck:    true,
+						URLEncode:       true,
+						BDMVMerge:       true,
+						Overwrite:       boolDefault(it["overwrite"], false),
+						Sub:             boolDefault(it["subtitle"], true),
+						Img:             boolDefault(it["image"], true),
+						Nfo:             boolDefault(it["nfo"], true),
+						KeepLocal:       true,
+						KeepLocalAsset:  true,
+						SyncDeleteCloud: updateMode == "sync",
+					},
+					Refresh: RefreshOptions{Servers: []string{"飞牛影视"}, Mode: "targeted"},
+				}
+				if _, err := txd.SavePipeline(p); err != nil {
+					return rep, err
+				}
 			}
 		}
 
-		// Embedded delete_queue inside tasks.json
-		for _, it := range unwrapList(raw, "delete_queue") {
-			src := firstStr(it, "path", "source_path")
-			if src == "" {
-				continue
-			}
-			var exists int
-			_ = d.sql.QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists)
-			if exists > 0 {
-				rep.SkippedExisting++
-				continue
-			}
-			rep.FrozenCleanups++
-			if !dryRun {
-				_, _ = d.EnqueueCleanup(CleanupItem{
-					TaskID: "v1_legacy",
-					Task:   "V1 历史待删（已冻结）",
-					File:   src,
-					Due:    "需人工复核",
-					Status: "blocked",
-					Reason: "来自旧版 delete_queue，默认冻结不自动删除",
-					Origin: "v1_legacy_frozen",
-				})
+		// Standalone delete_queue.json fallback.
+		if raw, err := os.ReadFile(filepath.Join(fromDir, "delete_queue.json")); err == nil {
+			for _, it := range unwrapList(raw, "delete_queue") {
+				src := firstStr(it, "path", "source_path")
+				if src == "" {
+					continue
+				}
+				var exists int
+				if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
+					return rep, err
+				}
+				if exists > 0 {
+					rep.SkippedExisting++
+					continue
+				}
+				rep.FrozenCleanups++
+				if !dryRun {
+					if _, err := txd.EnqueueCleanup(CleanupItem{
+						TaskID: "v1_legacy",
+						Task:   "V1 历史待删（已冻结）",
+						File:   src,
+						Due:    "需人工复核",
+						Status: "blocked",
+						Reason: "来自旧版 delete_queue，默认冻结不自动删除",
+						Origin: "v1_legacy_frozen",
+					}); err != nil {
+						return rep, err
+					}
+				}
 			}
 		}
+		return rep, nil
 	}
 
-	// Import strm_tasks.json (supports both { "tasks": [...] } and array).
-	if raw, err := os.ReadFile(filepath.Join(fromDir, "strm_tasks.json")); err == nil {
-		for i, it := range unwrapList(raw, "tasks") {
-			id := "v1_strm_" + firstStr(it, "id")
-			if id == "v1_strm_" {
-				id = fmt.Sprintf("v1_strm_%d", i+1)
-			}
-			if _, err := d.GetPipeline(id); err == nil {
-				rep.SkippedExisting++
-				continue
-			}
-			rep.ImportedTasks++
-			if dryRun {
-				continue
-			}
-			structure := "tree"
-			if boolDefault(it["flatten_mode"], false) {
-				structure = "flat"
-			}
-			updateMode := "incremental"
-			if boolDefault(it["sync_server"], false) {
-				updateMode = "sync"
-			}
-			p := Pipeline{
-				ID:           id,
-				Name:         strDefault(it["name"], fmt.Sprintf("V1 STRM 任务 %d", i+1)),
-				Steps:        []string{"strm", "refresh"},
-				Enabled:      boolDefault(it["enabled"], true),
-				Status:       "idle",
-				ScheduleMode: "cron",
-				ScheduleText: strDefault(it["cron_expression"], "每天 04:12"),
-				CronExpr:     firstStr(it, "cron_expression", "cron"),
-				SrcStorage:   strDefault(it["src_storage"], "openlist-default"),
-				SrcPath:      firstStr(it, "source_dir", "remote_path", "src_path"),
-				DstStorage:   "local-default",
-				DstPath:      firstStr(it, "target_dir", "local_path", "dst_path", "output_dir"),
-				Strm: StrmOptions{
-					Format:          "fileid",
-					Structure:       structure,
-					UpdateMode:      updateMode,
-					DirTimeCheck:    true,
-					URLEncode:       true,
-					BDMVMerge:       true,
-					Overwrite:       boolDefault(it["overwrite"], false),
-					Sub:             boolDefault(it["subtitle"], true),
-					Img:             boolDefault(it["image"], true),
-					Nfo:             boolDefault(it["nfo"], true),
-					KeepLocal:       true,
-					KeepLocalAsset:  true,
-					SyncDeleteCloud: updateMode == "sync",
-				},
-				Refresh: RefreshOptions{Servers: []string{"飞牛影视"}, Mode: "targeted"},
-			}
-			if _, err := d.SavePipeline(p); err != nil {
-				return rep, err
-			}
-		}
+	if dryRun {
+		return runMigrate(d)
 	}
-
-	// Standalone delete_queue.json fallback.
-	if raw, err := os.ReadFile(filepath.Join(fromDir, "delete_queue.json")); err == nil {
-		for _, it := range unwrapList(raw, "delete_queue") {
-			src := firstStr(it, "path", "source_path")
-			if src == "" {
-				continue
-			}
-			var exists int
-			_ = d.sql.QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists)
-			if exists > 0 {
-				rep.SkippedExisting++
-				continue
-			}
-			rep.FrozenCleanups++
-			if !dryRun {
-				_, _ = d.EnqueueCleanup(CleanupItem{
-					TaskID: "v1_legacy",
-					Task:   "V1 历史待删（已冻结）",
-					File:   src,
-					Due:    "需人工复核",
-					Status: "blocked",
-					Reason: "来自旧版 delete_queue，默认冻结不自动删除",
-					Origin: "v1_legacy_frozen",
-				})
-			}
-		}
-	}
-	return rep, nil
+	var rep MigrationReport
+	err := d.withTx(func(txd *DB) error {
+		var merr error
+		rep, merr = runMigrate(txd)
+		return merr
+	})
+	return rep, err
 }
 
 func firstStr(m map[string]any, keys ...string) string {

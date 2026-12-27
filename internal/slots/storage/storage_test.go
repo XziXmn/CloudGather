@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -278,5 +279,87 @@ func TestRound8StorageHardening(t *testing.T) {
 	got, err := p123.List(context.Background(), "/")
 	if err != nil || len(got) != 2 || got[0].Name != "keep1.mkv" || got[1].Name != "keep2.mkv" {
 		t.Fatalf("unexpected Pan123 list result (trashed/pagination): %+v err=%v", got, err)
+	}
+}
+
+func TestNight4WebDAVStreamingAndStat(t *testing.T) {
+	// 1. Streaming >4.5 MiB multistatus XML response parses all entries beyond old 4 MiB truncation.
+	const totalEntries = 3000
+	pad := strings.Repeat("a", 1400) // ~1.5 KiB per response -> >4.5 MiB total
+	var bigBody strings.Builder
+	bigBody.Grow(totalEntries * 1650)
+	bigBody.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
+	bigBody.WriteString(`<D:response><D:href>/dav/movies/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)
+	for i := 0; i < totalEntries; i++ {
+		fmt.Fprintf(&bigBody,
+			`<D:response><!-- %s --><D:href>/dav/movies/Movie_%04d.mkv</D:href><D:propstat><D:prop><D:displayname>Movie_%04d.mkv</D:displayname><D:getcontentlength>%d</D:getcontentlength><D:getlastmodified>Mon, 28 Dec 2026 00:00:00 GMT</D:getlastmodified><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`,
+			pad, i, i, 1024+i,
+		)
+	}
+	bigBody.WriteString(`</D:multistatus>`)
+	if bigBody.Len() <= 4<<20 {
+		t.Fatalf("expected payload >4 MiB, got %d bytes", bigBody.Len())
+	}
+
+	var sawDepth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "PROPFIND" && r.URL.Path == "/dav/movies":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write([]byte(bigBody.String()))
+		case r.Method == "PROPFIND" && r.URL.Path == "/dav/html":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body>login required</body></html>`))
+		case r.Method == "PROPFIND" && r.URL.Path == "/dav/folder":
+			sawDepth = r.Header.Get("Depth")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/folder/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getlastmodified>Mon, 28 Dec 2026 00:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`))
+		case r.Method == "PROPFIND" && r.URL.Path == "/dav/file.mkv":
+			sawDepth = r.Header.Get("Depth")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/file.mkv</D:href><D:propstat><D:prop><D:getcontentlength>4096</D:getcontentlength><D:getlastmodified>Mon, 28 Dec 2026 00:00:00 GMT</D:getlastmodified><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`))
+		case r.Method == "PROPFIND" && r.URL.Path == "/dav/no-propfind.mkv":
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case r.Method == http.MethodHead && r.URL.Path == "/dav/no-propfind.mkv":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wd := NewWebDAVDriver(store.StorageConfig{Host: srv.URL + "/dav", RootPath: "/"})
+	entries, err := wd.List(context.Background(), "/movies")
+	if err != nil {
+		t.Fatalf("streaming List failed: %v", err)
+	}
+	if len(entries) != totalEntries {
+		t.Fatalf("expected %d entries from >4 MiB XML, got %d", totalEntries, len(entries))
+	}
+	if entries[totalEntries-1].Name != fmt.Sprintf("Movie_%04d.mkv", totalEntries-1) {
+		t.Fatalf("unexpected last entry: %+v", entries[totalEntries-1])
+	}
+
+	// 2. HTTP 200 HTML page must error instead of returning an empty directory.
+	if _, err := wd.List(context.Background(), "/html"); err == nil {
+		t.Fatalf("expected error on non-multistatus HTTP 200 HTML response")
+	}
+
+	// 3. Stat uses PROPFIND Depth: 0 to distinguish dir vs file.
+	dirStat, err := wd.Stat(context.Background(), "/folder")
+	if err != nil || sawDepth != "0" || !dirStat.IsDir || dirStat.Kind != "folder" {
+		t.Fatalf("expected directory stat with Depth:0, got %+v depth=%q err=%v", dirStat, sawDepth, err)
+	}
+	fileStat, err := wd.Stat(context.Background(), "/file.mkv")
+	if err != nil || sawDepth != "0" || fileStat.IsDir || fileStat.SizeByte != 4096 || fileStat.MtimeNs == 0 {
+		t.Fatalf("expected file stat 4096B with mtime, got %+v depth=%q err=%v", fileStat, sawDepth, err)
+	}
+
+	// 4. Stat falls back to HEAD on 405 and clamps negative ContentLength to 0.
+	headStat, err := wd.Stat(context.Background(), "/no-propfind.mkv")
+	if err != nil || headStat.IsDir || headStat.SizeByte < 0 {
+		t.Fatalf("expected HEAD fallback stat with non-negative size, got %+v err=%v", headStat, err)
 	}
 }
