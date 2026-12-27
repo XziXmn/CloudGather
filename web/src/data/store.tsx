@@ -382,7 +382,7 @@ const initialTasks: TaskItem[] = [
     scheduleMode: 'interval',
     scheduleText: '每 30 分钟',
     cronExpr: '*/30 * * * *',
-    srcStorage: 'st_quark',
+    srcStorage: 'st_guangya',
     srcPath: '/追番/2026冬季',
     midStorage: 'st_123',
     midPath: '',
@@ -574,15 +574,15 @@ const initialStorages: StorageConn[] = [
 ]
 
 const initialFilesTree: Record<string, FileEntry[]> = {
-  'st_quark:/': [
+  'st_guangya:/': [
     { id: 'f_dir1', name: '追番', isDir: true, size: '18 项', mtime: '今天 02:14', kind: 'folder' },
     { id: 'f_dir2', name: '电影收藏', isDir: true, size: '42 项', mtime: '昨天 19:08', kind: 'folder' },
   ],
-  'st_quark:/追番': [
+  'st_guangya:/追番': [
     { id: 'f_dir3', name: '2026冬季', isDir: true, size: '6 项', mtime: '今天 02:14', kind: 'folder' },
     { id: 'f_dir4', name: '经典完结', isDir: true, size: '12 项', mtime: '04-12', kind: 'folder' },
   ],
-  'st_quark:/追番/2026冬季': [
+  'st_guangya:/追番/2026冬季': [
     { id: 'f1', name: '[Nekomoe] Frieren - 01 [1080p].mkv', isDir: false, size: '1.42 GB', mtime: '昨天 21:30', kind: 'video', ep: 1, title: '葬送的芙莉莲', year: '2023', epTitle: '冒险的终点', quality: '1080p' },
     { id: 'f2', name: '[Nekomoe] Frieren - 02 [1080p].mkv', isDir: false, size: '1.38 GB', mtime: '昨天 21:32', kind: 'video', ep: 2, title: '葬送的芙莉莲', year: '2023', epTitle: '没必要是魔法', quality: '1080p' },
     { id: 'f3', name: '[Nekomoe] Frieren - 03 [1080p].mkv', isDir: false, size: '1.51 GB', mtime: '今天 01:08', kind: 'video', ep: 3, title: '葬送的芙莉莲', year: '2023', epTitle: '杀人魔法', quality: '1080p' },

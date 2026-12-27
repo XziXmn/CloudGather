@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -699,7 +700,8 @@ func (r *Runner) ExecuteStrmModule(
 			syncedSidecarDirs[remoteParent] = true
 			dstDirRel := path.Dir(strmRel)
 			extraOK, extraFail := r.syncDirSidecars(
-				ctx, srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel,
+				ctx, rec.ID, p.ID, p.Name,
+				srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel,
 				copyExts, mediaExts, p.Strm.Structure == "flat",
 				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin,
 				forceOverwrite || p.Strm.Overwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
@@ -796,6 +798,7 @@ func (r *Runner) ExecuteStrmModule(
 
 func (r *Runner) syncDirSidecars(
 	ctx context.Context,
+	runID, taskID, taskName string,
 	srcDrv, dstDrv storage.Driver,
 	entries []storage.Entry,
 	dstDirRel string,
@@ -827,7 +830,14 @@ func (r *Runner) syncDirSidecars(
 		"poster.jpg": true, "poster.png": true, "fanart.jpg": true, "fanart.png": true,
 		"banner.jpg": true, "clearlogo.png": true, "folder.jpg": true, "landscape.jpg": true,
 	}
+	backoffs := []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
+	const maxLoggedFailures = 10
+	loggedFailures := 0
+	suppressedFailures := 0
 	for _, it := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if it.IsDir || !containsExt(copyExts, it.Name) {
 			continue
 		}
@@ -861,21 +871,85 @@ func (r *Runner) syncDirSidecars(
 				continue
 			}
 		}
-		rc, sz, err := srcDrv.OpenRead(ctx, it.Path)
-		if err != nil {
-			failCount++
-			continue
+		var lastErr error
+		succeeded := false
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				if ctx.Err() != nil {
+					lastErr = ctx.Err()
+					break
+				}
+				wait := backoffs[attempt-1]
+				t := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					lastErr = ctx.Err()
+				case <-t.C:
+				}
+				if lastErr != nil && ctx.Err() != nil {
+					break
+				}
+			}
+			rc, sz, err := srcDrv.OpenRead(ctx, it.Path)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, overwrite)
+			_ = rc.Close()
+			if werr != nil {
+				lastErr = werr
+				continue
+			}
+			succeeded = true
+			lastErr = nil
+			break
 		}
-		_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, overwrite)
-		_ = rc.Close()
 		ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
-		if werr != nil {
+		if !succeeded {
 			failCount++
+			if loggedFailures < maxLoggedFailures {
+				loggedFailures++
+				r.log(runID, taskID, taskName, "warn", fmt.Sprintf("附属文件下载失败：%s (%s)", it.Name, sanitizeErrForLog(lastErr)))
+			} else {
+				suppressedFailures++
+			}
 			continue
 		}
 		okCount++
 	}
+	if suppressedFailures > 0 {
+		r.log(runID, taskID, taskName, "warn", fmt.Sprintf("其余 %d 个附属文件下载失败", suppressedFailures))
+	}
 	return okCount, failCount
+}
+
+var logURLQueryRe = regexp.MustCompile(`https?://[^\s"']+`)
+
+// sanitizeErrForLog strips signed query parameters from HTTP error URLs before writing logs.
+func sanitizeErrForLog(err error) string {
+	if err == nil {
+		return ""
+	}
+	var msg string
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		cleanURL := ue.URL
+		if parsed, perr := url.Parse(ue.URL); perr == nil && parsed.RawQuery != "" {
+			parsed.RawQuery = ""
+			cleanURL = parsed.String() + "?<redacted>"
+		}
+		msg = fmt.Sprintf("%s %q: %v", ue.Op, cleanURL, ue.Err)
+	} else {
+		msg = err.Error()
+	}
+	return logURLQueryRe.ReplaceAllStringFunc(msg, func(raw string) string {
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			return raw[:idx] + "?<redacted>"
+		}
+		return raw
+	})
 }
 
 func collectExistingStrms(rootDir string) []string {

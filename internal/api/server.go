@@ -105,7 +105,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "storage.drivers", Domain: "storage", Summary: "列出全部 13 类存储驱动与表单定义", Perm: bus.PermRead,
+		ID: "storage.drivers", Domain: "storage", Summary: "列出全部已支持的存储驱动与表单定义", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			return storage.ListDrivers(), nil
 		},

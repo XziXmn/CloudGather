@@ -2,9 +2,13 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,5 +235,147 @@ func TestIsLocalScrapedAsset(t *testing.T) {
 		if IsLocalScrapedAsset(no) {
 			t.Fatalf("expected %s NOT to be local scraped asset", no)
 		}
+	}
+}
+
+type mockFlakySidecarDriver struct {
+	mu       sync.Mutex
+	attempts map[string]int
+}
+
+func (m *mockFlakySidecarDriver) Type() string                              { return "mock" }
+func (m *mockFlakySidecarDriver) Ping(context.Context) (int64, error)       { return 1, nil }
+func (m *mockFlakySidecarDriver) Mkdir(context.Context, string) error       { return nil }
+func (m *mockFlakySidecarDriver) Rename(context.Context, string, string) error { return nil }
+func (m *mockFlakySidecarDriver) Move(context.Context, string, string) error   { return nil }
+func (m *mockFlakySidecarDriver) Remove(context.Context, []string) error       { return nil }
+func (m *mockFlakySidecarDriver) Stat(context.Context, string) (storage.Entry, error) {
+	return storage.Entry{}, os.ErrNotExist
+}
+func (m *mockFlakySidecarDriver) WriteStream(context.Context, string, int64, io.Reader, bool) (storage.Entry, error) {
+	return storage.Entry{}, fmt.Errorf("read-only")
+}
+func (m *mockFlakySidecarDriver) ResolveDirectURL(context.Context, string, string) (string, time.Duration, error) {
+	return "http://mock.local/file", time.Minute, nil
+}
+func (m *mockFlakySidecarDriver) List(_ context.Context, relPath string) ([]storage.Entry, error) {
+	if relPath != "/" && relPath != "/Show" {
+		return nil, nil
+	}
+	return []storage.Entry{
+		{ID: "v1", FileID: "v1", Name: "Show.S01E01.mkv", Path: "/Show/Show.S01E01.mkv", SizeByte: 1024, MtimeNs: 1000, Kind: "video"},
+		{ID: "s1", FileID: "s1", Name: "flaky.ass", Path: "/Show/flaky.ass", SizeByte: 19, MtimeNs: 1000, Kind: "sub"},
+		{ID: "s2", FileID: "s2", Name: "broken.ass", Path: "/Show/broken.ass", SizeByte: 20, MtimeNs: 1000, Kind: "sub"},
+	}, nil
+}
+func (m *mockFlakySidecarDriver) OpenRead(_ context.Context, relPath string) (io.ReadCloser, int64, error) {
+	m.mu.Lock()
+	m.attempts[relPath]++
+	n := m.attempts[relPath]
+	m.mu.Unlock()
+
+	switch relPath {
+	case "/Show/flaky.ass":
+		if n < 3 {
+			return nil, 0, fmt.Errorf("transient stream error attempt %d", n)
+		}
+		data := "[Script Info]\nOK=1\n"
+		return io.NopCloser(strings.NewReader(data)), int64(len(data)), nil
+	case "/Show/broken.ass":
+		return nil, 0, &url.Error{
+			Op:  "Get",
+			URL: "https://cdn.example.com/download/?fid=123&at=SECRET_TOKEN",
+			Err: fmt.Errorf("permanent stream error attempt %d", n),
+		}
+	default:
+		return nil, 0, os.ErrNotExist
+	}
+}
+
+func TestSyncDirSidecarsRetriesTransientStreamFailure(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "cirro.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	dstDir := filepath.Join(dir, "dst")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dstSt, err := db.SaveStorage(store.Storage{
+		Name: "DST", DriverType: "local", Enabled: true,
+		Config: store.StorageConfig{RootPath: dstDir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.SavePipeline(store.Pipeline{
+		Name: "Retry Test", Enabled: true,
+		SrcStorage: "mock", SrcPath: "/Show",
+		DstStorage: dstSt.ID, DstPath: "/",
+		Strm: store.StrmOptions{
+			Format: "path", Structure: "tree", UpdateMode: "incremental",
+			Sub: true, Overwrite: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mockDrv := &mockFlakySidecarDriver{attempts: make(map[string]int)}
+	dstDrv := storage.NewLocalDriver(dstDir, false, "")
+	runner := NewRunner(db, nil)
+	rec := store.RunRecord{ID: "run_retry_test", TaskID: p.ID, TaskName: p.Name, Status: "running", Start: time.Now().Format(time.RFC3339)}
+	_ = db.CreateRun(rec)
+
+	stats := runner.ExecuteStrmModule(
+		context.Background(), p, &rec,
+		"mock", mockDrv, dstSt, dstDrv,
+		"/Show", "/",
+		map[string]ResolvedPlugin{},
+		true, map[string]any{"sub": true},
+		true, nil, false,
+	)
+
+	flakyBytes, err := os.ReadFile(filepath.Join(dstDir, "flaky.ass"))
+	if err != nil {
+		t.Fatalf("expected flaky.ass written after retry: %v", err)
+	}
+	if string(flakyBytes) != "[Script Info]\nOK=1\n" {
+		t.Fatalf("unexpected flaky.ass content: %q", string(flakyBytes))
+	}
+	if stats.ExtraSynced != 1 || stats.ExtraFailed != 1 || stats.Failed != 1 {
+		t.Fatalf("unexpected stats: synced=%d extraFail=%d fail=%d", stats.ExtraSynced, stats.ExtraFailed, stats.Failed)
+	}
+
+	mockDrv.mu.Lock()
+	flakyTries := mockDrv.attempts["/Show/flaky.ass"]
+	brokenTries := mockDrv.attempts["/Show/broken.ass"]
+	mockDrv.mu.Unlock()
+	if flakyTries != 3 || brokenTries != 3 {
+		t.Fatalf("expected 3 attempts each, got flaky=%d broken=%d", flakyTries, brokenTries)
+	}
+
+	logs, err := db.ListLogs(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBrokenLog := false
+	for _, l := range logs {
+		if strings.Contains(l.Msg, "broken.ass") &&
+			strings.Contains(l.Msg, "cdn.example.com") &&
+			strings.Contains(l.Msg, "<redacted>") &&
+			strings.Contains(l.Msg, "permanent stream error") {
+			if strings.Contains(l.Msg, "SECRET_TOKEN") || strings.Contains(l.Msg, "fid=123") {
+				t.Fatalf("log leaked signed query params: %s", l.Msg)
+			}
+			foundBrokenLog = true
+			break
+		}
+	}
+	if !foundBrokenLog {
+		t.Fatalf("expected detailed redacted warning log for broken.ass, got %+v", logs)
 	}
 }

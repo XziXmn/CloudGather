@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +24,19 @@ func httpClient(timeoutSec int) *http.Client {
 		timeoutSec = 30
 	}
 	return &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
+}
+
+// streamHTTPClient removes whole-request Client.Timeout while keeping native HTTP/2 enabled so
+// cloud CDN downloads are not aborted mid-body and work reliably with HTTP/2-capable edge nodes.
+func streamHTTPClient(timeoutSec int) *http.Client {
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	tr.TLSHandshakeTimeout = 15 * time.Second
+	tr.ResponseHeaderTimeout = time.Duration(timeoutSec) * time.Second
+	return &http.Client{Transport: tr}
 }
 
 func joinRemote(root, rel string) string {
@@ -52,25 +66,27 @@ func joinRemote(root, rel string) string {
 /* ---------------- OpenList Driver (with username/password login & 401 refresh) ---------------- */
 
 type OpenListDriver struct {
-	base      string
-	username  string
-	password  string
-	mu        sync.Mutex
-	token     string
-	publicURL string
-	root      string
-	client    *http.Client
+	base         string
+	username     string
+	password     string
+	mu           sync.Mutex
+	token        string
+	publicURL    string
+	root         string
+	client       *http.Client
+	streamClient *http.Client
 }
 
 func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
 	return &OpenListDriver{
-		base:      strings.TrimRight(cfg.Host, "/"),
-		username:  cfg.Username,
-		password:  cfg.Password,
-		token:     cfg.Token,
-		publicURL: strings.TrimRight(cfg.PublicURL, "/"),
-		root:      cfg.RootPath,
-		client:    httpClient(cfg.TimeoutSec),
+		base:         strings.TrimRight(cfg.Host, "/"),
+		username:     cfg.Username,
+		password:     cfg.Password,
+		token:        cfg.Token,
+		publicURL:    strings.TrimRight(cfg.PublicURL, "/"),
+		root:         cfg.RootPath,
+		client:       httpClient(cfg.TimeoutSec),
+		streamClient: streamHTTPClient(cfg.TimeoutSec),
 	}
 }
 
@@ -316,7 +332,7 @@ func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadC
 		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
-	resp, err := o.client.Do(req)
+	resp, err := o.streamClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -639,6 +655,7 @@ type Pan123Driver struct {
 	clientSecret string
 	root         string
 	client       *http.Client
+	streamClient *http.Client
 	mu           sync.RWMutex
 	token        string
 	tokenExp     time.Time
@@ -657,6 +674,7 @@ func NewPan123Driver(cfg store.StorageConfig) *Pan123Driver {
 		token:        cfg.Token,
 		root:         cfg.RootPath,
 		client:       httpClient(cfg.TimeoutSec),
+		streamClient: streamHTTPClient(cfg.TimeoutSec),
 		idCache:      map[string]string{"/": "0", "": "0"},
 	}
 }
@@ -897,8 +915,12 @@ func (p *Pan123Driver) OpenRead(ctx context.Context, relPath string) (io.ReadClo
 	if err != nil {
 		return nil, 0, err
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	resp, err := p.client.Do(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
+	resp, err := p.streamClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -928,12 +950,13 @@ func (p *Pan123Driver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 }
 
 type GuangyaDriver struct {
-	base    string
-	token   string
-	root    string
-	client  *http.Client
-	mu      sync.RWMutex
-	idCache map[string]string
+	base         string
+	token        string
+	root         string
+	client       *http.Client
+	streamClient *http.Client
+	mu           sync.RWMutex
+	idCache      map[string]string
 }
 
 func NewGuangyaDriver(cfg store.StorageConfig) *GuangyaDriver {
@@ -941,7 +964,14 @@ func NewGuangyaDriver(cfg store.StorageConfig) *GuangyaDriver {
 	if base == "" {
 		base = "https://openapi.guangyapan.com"
 	}
-	return &GuangyaDriver{base: base, token: cfg.Token, root: cfg.RootPath, client: httpClient(cfg.TimeoutSec), idCache: map[string]string{"/": "", "": ""}}
+	return &GuangyaDriver{
+		base:         base,
+		token:        cfg.Token,
+		root:         cfg.RootPath,
+		client:       httpClient(cfg.TimeoutSec),
+		streamClient: streamHTTPClient(cfg.TimeoutSec),
+		idCache:      map[string]string{"/": "", "": ""},
+	}
 }
 
 func (g *GuangyaDriver) getCache(key string) (string, bool) {
@@ -1113,8 +1143,12 @@ func (g *GuangyaDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCl
 	if err != nil {
 		return nil, 0, err
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	resp, err := g.client.Do(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
+	resp, err := g.streamClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}

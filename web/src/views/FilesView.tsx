@@ -46,7 +46,7 @@ export function FilesView() {
     try { return JSON.parse(localStorage.getItem('cirro_browser_state') || '{}') } catch { return {} }
   })()
 
-  const [storageId, setStorageId] = useState<string>(savedBrowse.storageId || 'st_quark')
+  const [storageId, setStorageId] = useState<string>(savedBrowse.storageId || 'st_123')
   const [pathSegs, setPathSegs] = useState<string[]>(Array.isArray(savedBrowse.pathSegs) ? savedBrowse.pathSegs : ['追番', '2026冬季'])
   const [liveEntries, setLiveEntries] = useState<FileEntry[] | null>(null)
   const [search, setSearch] = useState('')
