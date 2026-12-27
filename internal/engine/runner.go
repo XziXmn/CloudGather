@@ -1242,9 +1242,26 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 	if err != nil {
 		return false, false
 	}
+	if item.Status != "ready" {
+		return false, false
+	}
 	if item.Origin == "v1_legacy_frozen" {
 		_ = db.UpdateCleanupStatus(id, "blocked", "来自旧版暂缓队列，需先人工确认")
 		return false, true
+	}
+	// Verify item.File is strictly contained inside its source pipeline's local storage root.
+	if pl, perr := db.GetPipeline(item.TaskID); perr == nil && pl.SrcStorage != "" {
+		if srcSt, serr := db.GetStorage(pl.SrcStorage, false); serr == nil && srcSt.DriverType == "local" && srcSt.Config.RootPath != "" {
+			if absRoot, aerr := filepath.Abs(srcSt.Config.RootPath); aerr == nil {
+				if absFile, ferr := filepath.Abs(item.File); ferr == nil {
+					relCheck, rerr := filepath.Rel(absRoot, absFile)
+					if rerr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+						_ = db.UpdateCleanupStatus(id, "blocked", "本地待清理文件路径超出任务源存储根目录，已拦截删除")
+						return false, true
+					}
+				}
+			}
+		}
 	}
 	// Enforce real RFC3339 due_at gating while keeping status "ready" so scheduler can execute once due.
 	if item.DueAtISO != "" {
@@ -1771,7 +1788,7 @@ func RewriteStrmContents(dirPath, findText, replaceText string) (int, map[string
 	changed := 0
 	undoMap := make(map[string]string)
 	err := filepath.WalkDir(dirPath, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if strings.ToLower(filepath.Ext(d.Name())) != ".strm" {

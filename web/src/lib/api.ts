@@ -260,6 +260,7 @@ export const api = {
   login: (password: string) => reqJSON<{ ok: boolean; token: string }>('/api/v2/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
   logout: () => reqJSON<{ ok: boolean }>('/api/v2/auth/logout', { method: 'POST' }),
   listRuns: () => reqJSON<any[]>('/api/v2/runs'),
+  listLogs: () => reqJSON<any[]>('/api/v2/logs'),
   listCleanup: () => reqJSON<any[]>('/api/v2/cleanup'),
   listAudit: () => reqJSON<any[]>('/api/v2/audit'),
   renamePreview: (req: any) => reqJSON<any[]>('/api/v2/fs/rename-preview', { method: 'POST', body: JSON.stringify(req) }),

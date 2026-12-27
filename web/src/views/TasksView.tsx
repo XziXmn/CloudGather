@@ -358,7 +358,7 @@ export function TasksView() {
     desc: string
     confirmText: string
     danger?: boolean
-    action: () => void | Promise<void>
+    action: () => void | boolean | Promise<void | boolean>
   }>(null)
 
   const detailTask = tasks.find(t => t.id === detailTaskId) || null
@@ -918,7 +918,7 @@ export function TasksView() {
                       {renderStatus(detailTask)}
                     </div>
                     <KProgress
-                      value={detailTask.status === 'running' ? detailTask.progress : detailTask.status === 'idle' ? 100 : detailTask.total > 0 ? Math.round((detailTask.done / detailTask.total) * 100) : 0}
+                      value={detailTask.status === 'running' ? detailTask.progress : detailTask.total > 0 ? Math.round((detailTask.done / detailTask.total) * 100) : 0}
                       indeterminate={detailTask.status === 'running' && detailTask.total === 0}
                       tone={detailTask.status === 'error' ? 'danger' : detailTask.status === 'offline' ? 'warning' : 'primary'}
                     />
@@ -1166,8 +1166,8 @@ export function TasksView() {
         danger={confirmState?.danger}
         onCancel={() => setConfirmState(null)}
         onConfirm={async () => {
-          await confirmState?.action()
-          setConfirmState(null)
+          const res = await confirmState?.action()
+          if (res !== false) setConfirmState(null)
         }}
       />
     </div>

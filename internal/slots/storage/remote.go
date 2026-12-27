@@ -622,11 +622,14 @@ func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) erro
 
 func (w *WebDAVDriver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 	dstRel := path.Join(dstDirRel, path.Base(srcRel))
-	resp, err := w.do(ctx, "MOVE", srcRel, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "T"})
+	resp, err := w.do(ctx, "MOVE", srcRel, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return fmt.Errorf("目标位置已存在同名文件或目录，已阻止覆盖")
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("WebDAV 移动失败（HTTP %d）", resp.StatusCode)
 	}

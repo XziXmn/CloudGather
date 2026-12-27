@@ -105,7 +105,13 @@ export function FilesView() {
     api.listFiles(storageId, p)
       .then(list => {
         if (listReqRef.current !== reqId) return
-        setLiveEntries(list || [])
+        const nextList = list || []
+        setLiveEntries(nextList)
+        const validIds = new Set(nextList.map(x => x.id))
+        setSelected(prev => {
+          const filtered = new Set([...prev].filter(id => validIds.has(id)))
+          return filtered.size === prev.size ? prev : filtered
+        })
       })
       .catch((e: any) => {
         if (listReqRef.current !== reqId) return
@@ -401,7 +407,11 @@ export function FilesView() {
                       }
                     } catch (e: any) {
                       if (identifyReqRef.current !== reqId) return
-                      toast.error(`识别失败：${e.message}`)
+                      const msg = String(e?.message || '')
+                      if (msg.includes('已停用')) {
+                        setIdMissingKey(true)
+                      }
+                      toast.error(`识别失败：${msg}`)
                     } finally {
                       if (identifyReqRef.current === reqId) setIdLoading(false)
                     }
@@ -411,13 +421,13 @@ export function FilesView() {
                 </KButton>
                 {idMissingKey && (
                   <div className="rounded-lg border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] p-2.5 text-[12px] warning-text">
-                    <div>未配置 TMDB API 密钥，无法在线识别。</div>
+                    <div>「媒体刮削」插件未启用或未配置 TMDB API 密钥，无法在线识别。</div>
                     <button
                       type="button"
                       onClick={() => { setRenameOpen(false); setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
                       className="mt-1 font-medium underline"
                     >
-                      前往「插件 → 媒体刮削」填写密钥 →
+                      前往「插件 → 媒体刮削」启用或填写密钥 →
                     </button>
                   </div>
                 )}

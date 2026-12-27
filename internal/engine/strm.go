@@ -1265,7 +1265,7 @@ func DownloadPosterImage(ctx context.Context, imageURL, proxyURL string) ([]byte
 // IdentifyTMDB queries the real TMDB API and surfaces missing key cleanly.
 func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query, year string) ([]MediaIdentifyResult, error) {
 	if strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("missing_tmdb_key: 请先在「设置 → 影视识别」中填写 TMDB API 密钥")
+		return nil, fmt.Errorf("missing_tmdb_key: 请先在「插件 → 媒体刮削」中填写 TMDB API 密钥")
 	}
 	if strings.TrimSpace(lang) == "" {
 		lang = "zh-CN"

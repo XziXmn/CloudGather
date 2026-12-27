@@ -461,14 +461,23 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			st, err := s.DB.GetStorage(pl.DstStorage, true)
+			targetStID, targetPath := pl.DstStorage, pl.DstPath
+			if pl.Workflow != nil {
+				for _, n := range pl.Workflow.Nodes {
+					if n.Enabled && n.Type == "strm_gen" && n.Output != nil && n.Output.Mode == "explicit" && n.Output.StorageID != "" {
+						targetStID, targetPath = n.Output.StorageID, n.Output.Path
+						break
+					}
+				}
+			}
+			st, err := s.DB.GetStorage(targetStID, true)
 			if err != nil {
 				return nil, err
 			}
 			if st.DriverType != "local" {
 				return nil, fmt.Errorf("STRM 批量替换仅支持本地存储输出目录")
 			}
-			fullDir, err := storage.SafeJoin(st.Config.RootPath, pl.DstPath)
+			fullDir, err := storage.SafeJoin(st.Config.RootPath, targetPath)
 			if err != nil {
 				return nil, err
 			}
@@ -690,9 +699,24 @@ func (s *Server) registerExtendedBusOps() {
 	})
 }
 
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, req engine.RenameRequest) (map[string]any, error) {
+	if strings.TrimSpace(req.DirPath) == "" || hasDotDotSegment(req.DirPath) {
+		return nil, fmt.Errorf("目录路径不能为空或包含非法穿越段（..）")
+	}
 	cleanBaseDir := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(req.DirPath, "\\", "/"), "/"))
 	for i := range req.Files {
+		if strings.TrimSpace(req.Files[i].Path) == "" || hasDotDotSegment(req.Files[i].Path) {
+			return nil, fmt.Errorf("文件路径非法或包含穿越段：%s", req.Files[i].Path)
+		}
 		fp := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(req.Files[i].Path, "\\", "/"), "/"))
 		if cleanBaseDir != "/" && fp != cleanBaseDir && !strings.HasPrefix(fp, cleanBaseDir+"/") {
 			return nil, fmt.Errorf("文件路径超出当前目录范围：%s", req.Files[i].Path)

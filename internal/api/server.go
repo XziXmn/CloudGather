@@ -256,6 +256,10 @@ func (s *Server) registerBusOps() {
 		}
 		var errs []string
 		for fp, content := range undoMap {
+			if info, lerr := os.Lstat(fp); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				errs = append(errs, filepath.Base(fp)+"（软链接已跳过）")
+				continue
+			}
 			if err := os.WriteFile(fp, []byte(content), 0o644); err != nil {
 				errs = append(errs, filepath.Base(fp))
 			}
@@ -799,25 +803,47 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "待移动路径和目标目录不能为空"})
 		return
 	}
+	if hasDotDotSegment(in.DstDir) {
+		writeJSON(w, 400, map[string]string{"error": "目标目录不能包含非法穿越段（..）"})
+		return
+	}
+	cleanDstDir := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(in.DstDir, "\\", "/"), "/"))
+	cleanPaths := make([]string, 0, len(in.Paths))
+	for _, rawP := range in.Paths {
+		if strings.TrimSpace(rawP) == "" || hasDotDotSegment(rawP) {
+			writeJSON(w, 400, map[string]string{"error": "待移动路径包含非法穿越段或为空"})
+			return
+		}
+		cp := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(rawP, "\\", "/"), "/"))
+		if cp == "/" {
+			writeJSON(w, 400, map[string]string{"error": "禁止移动根目录"})
+			return
+		}
+		if cleanDstDir == cp || strings.HasPrefix(cleanDstDir, cp+"/") {
+			writeJSON(w, 400, map[string]string{"error": "不能将目录移动到自身或其子目录内"})
+			return
+		}
+		cleanPaths = append(cleanPaths, cp)
+	}
 	drv, err := s.openDriverByID(in.StorageID)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	moved := make([]string, 0, len(in.Paths))
-	for _, p := range in.Paths {
-		if err := drv.Move(r.Context(), p, in.DstDir); err != nil {
+	moved := make([]string, 0, len(cleanPaths))
+	for _, p := range cleanPaths {
+		if err := drv.Move(r.Context(), p, cleanDstDir); err != nil {
 			// Best-effort rollback of already moved items back to original dirs.
 			for i := len(moved) - 1; i >= 0; i-- {
 				orig := moved[i]
-				_ = drv.Move(r.Context(), path.Join(in.DstDir, path.Base(orig)), path.Dir(orig))
+				_ = drv.Move(r.Context(), path.Join(cleanDstDir, path.Base(orig)), path.Dir(orig))
 			}
 			writeResult(w, nil, err)
 			return
 		}
 		moved = append(moved, p)
 	}
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(moved), in.DstDir), "fs.move", nil)
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(moved), cleanDstDir), "fs.move", nil)
 	writeJSON(w, 200, map[string]any{"moved": len(moved)})
 }
 
@@ -936,6 +962,10 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 				writeResult(w, nil, err)
 				return
 			}
+			if p.Status == "running" || p.Status == "queued" {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "任务运行或排队中，请先停止后再启用/暂停"})
+				return
+			}
 			p.Enabled = !p.Enabled
 			if p.Enabled {
 				p.Status = "idle"
@@ -944,6 +974,9 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			}
 			saved, err := s.DB.SavePipeline(p)
 			_ = s.Scheduler.Reload()
+			if err == nil {
+				s.Broadcast("pipeline", saved)
+			}
 			writeResult(w, saved, err)
 			return
 		case "replace-strm":
@@ -952,32 +985,9 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 				writeResult(w, nil, err)
 				return
 			}
-			p, err := s.DB.GetPipeline(id)
-			if err != nil {
-				writeResult(w, nil, err)
-				return
-			}
-			st, err := s.DB.GetStorage(p.DstStorage, true)
-			if err != nil {
-				writeResult(w, nil, err)
-				return
-			}
-			if st.DriverType != "local" {
-				writeJSON(w, 400, map[string]string{"error": "STRM 批量替换仅支持本地存储输出目录"})
-				return
-			}
-			fullDir, err := storage.SafeJoin(st.Config.RootPath, p.DstPath)
-			if err != nil {
-				writeResult(w, nil, err)
-				return
-			}
-			n, undoMap, err := engine.RewriteStrmContents(fullDir, in.Find, in.Replace)
-			if err != nil {
-				writeResult(w, nil, err)
-				return
-			}
-			aid, _ := s.DB.RecordAuditAndUndo("我", "human", "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", n), "pipeline.rewrite_strm", undoMap)
-			writeJSON(w, 200, map[string]any{"replaced": n, "auditId": aid})
+			payload, _ := json.Marshal(map[string]string{"id": id, "find": in.Find, "replace": in.Replace})
+			res, err := s.Bus.Call(r.Context(), bus.AdminPrincipal(), "pipeline.rewrite_strm", payload)
+			writeResult(w, res, err)
 			return
 		case "clear-output":
 		n, err := s.clearPipelineOutput(r.Context(), "我", "human", id)
@@ -1070,6 +1080,10 @@ func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
 	var in struct{ ID string `json:"id"` }
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
+		return
+	}
+	if strings.TrimSpace(in.ID) == "" {
+		writeJSON(w, 400, map[string]string{"error": "缺少待撤销的审计记录 ID"})
 		return
 	}
 	writeResult(w, map[string]bool{"ok": true}, s.Bus.Undo(r.Context(), bus.AdminPrincipal(), in.ID))

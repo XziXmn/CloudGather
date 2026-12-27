@@ -72,10 +72,17 @@ export function LogsView() {
 
   const [clearLogsConfirm, setClearLogsConfirm] = useState(false)
 
+  const isCleanupDue = (c: { status: string; dueAtIso?: string }) => {
+    if (c.status !== 'ready') return false
+    if (!c.dueAtIso) return true
+    const ts = Date.parse(c.dueAtIso)
+    return Number.isNaN(ts) || ts <= Date.now()
+  }
+
   const syncCleanupQueue = React.useCallback((list: any[]) => {
     setCleanupQueue(list)
-    const readyIds = new Set(list.filter(c => c.status === 'ready').map(c => c.id))
-    setCleanSel(prev => new Set([...prev].filter(id => readyIds.has(id))))
+    const selectableIds = new Set(list.filter(c => isCleanupDue(c)).map(c => c.id))
+    setCleanSel(prev => new Set([...prev].filter(id => selectableIds.has(id))))
   }, [setCleanupQueue])
 
   React.useEffect(() => {
@@ -83,7 +90,7 @@ export function LogsView() {
     if (logTab === 'runs') {
       api.listRuns().then(r => Array.isArray(r) && setRuns(r)).catch(() => {})
     } else if (logTab === 'live') {
-      api.bootstrap().then(b => Array.isArray(b?.logs) && setLiveLogs(b.logs)).catch(() => {})
+      api.listLogs().then(l => Array.isArray(l) && setLiveLogs(l)).catch(() => {})
     } else if (logTab === 'cleanup') {
       api.listCleanup().then(c => Array.isArray(c) && syncCleanupQueue(c)).catch(() => {})
     } else if (logTab === 'audit') {
@@ -91,7 +98,7 @@ export function LogsView() {
     }
   }, [logTab, backendOnline, syncCleanupQueue, setAuditLog, setRuns, setLiveLogs])
 
-  const readyItems = useMemo(() => cleanupQueue.filter(c => c.status === 'ready'), [cleanupQueue])
+  const readyItems = useMemo(() => cleanupQueue.filter(c => isCleanupDue(c)), [cleanupQueue])
   const readyClean = readyItems.length
   const allReadySelected = readyClean > 0 && readyItems.every(c => cleanSel.has(c.id))
 
@@ -265,7 +272,7 @@ export function LogsView() {
                   ]}
                 />
               </div>
-              <div className="w-24">
+              <div className="w-28">
                 <KSelect
                   value={liveLevel}
                   onValueChange={setLiveLevel}
@@ -321,7 +328,7 @@ export function LogsView() {
                   >
                     {l.lvl === 'ok' ? '完成' : l.lvl === 'warn' ? '提醒' : l.lvl === 'err' ? '异常' : '信息'}
                   </span>
-                  <span className="shrink-0 text-muted-foreground">[{l.task}]</span>
+                  <span className="max-w-[120px] shrink-0 truncate text-muted-foreground" title={l.task}>[{l.task}]</span>
                   <span className="min-w-0 break-words text-foreground">{l.msg}</span>
                 </div>
               ))}
@@ -379,7 +386,7 @@ export function LogsView() {
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2.5">
                         <span className="break-all font-mono text-[13px] font-medium text-foreground">{c.file}</span>
-                        {c.status === 'ready' ? <StatusText tone="success">可清理</StatusText> : <StatusText tone="warning">已拦截</StatusText>}
+                        {isCleanupDue(c) ? <StatusText tone="success">可清理</StatusText> : c.status === 'ready' ? <StatusText tone="muted">待到期</StatusText> : <StatusText tone="warning">已拦截</StatusText>}
                       </div>
                       <div className="mt-0.5 text-[12.5px] text-muted-foreground num">
                         {c.task} · {c.size} · {formatCleanupDue(c.due, c.dueAtIso)}
