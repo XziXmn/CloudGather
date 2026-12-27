@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -541,6 +542,15 @@ func walkWithDirMtimeCheck(
 	return res
 }
 
+var (
+	sidecarSubModTags = map[string]bool{
+		"forced": true, "default": true, "sdh": true, "hi": true, "cc": true,
+		"chs": true, "cht": true, "zh": true, "en": true, "eng": true,
+		"jpn": true, "kor": true, "sc": true, "tc": true,
+	}
+	disambigEditionRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(REMUX|HDR10\+?|HDR10Plus|DoVi|DV|HDR|IMAX|EXTENDED|UNRATED|UNCUT|DIRECTOR'?S?[\s._-]*CUT|THEATRICAL)(?:$|[\s._\-\)\]】])`)
+)
+
 func isExactSidecarOfStem(name, stem string) bool {
 	if stem == "" || len(name) <= len(stem) {
 		return false
@@ -556,7 +566,8 @@ func isExactSidecarOfStem(name, stem string) bool {
 		}
 	}
 	if strings.HasPrefix(rest, ".") {
-		// Allow single ext like .nfo/.srt or language tag like .zh.srt / .zh-hans.ass, reject movie year like .2024.nfo.
+		// Allow single ext (.nfo/.srt), 2-part language tag (.zh.srt/.zh-hans.ass),
+		// or 3-part subtitle modifier (.zh-hans.forced.srt/.en.sdh.ass); reject year like .2024.nfo.
 		parts := strings.Split(rest[1:], ".")
 		if len(parts) == 1 {
 			return true
@@ -564,8 +575,198 @@ func isExactSidecarOfStem(name, stem string) bool {
 		if len(parts) == 2 && !isFourDigitYear(parts[0]) && len(parts[0]) <= 8 {
 			return true
 		}
+		if len(parts) == 3 && !isFourDigitYear(parts[0]) && len(parts[0]) <= 8 && sidecarSubModTags[parts[1]] {
+			return true
+		}
 	}
 	return false
+}
+
+type plannedStrmOutput struct {
+	entry         storage.Entry
+	logicalPath   string
+	rel           string
+	outName       string
+	outRel        string
+	cloud         string
+	remoteRenamed bool
+}
+
+func extractDisambigTag(videoName string) string {
+	info := ParseMediaInfoFull(videoName)
+	var parts []string
+	if info.PartTag != "" {
+		parts = append(parts, info.PartTag)
+	}
+	if info.Quality != "" && strings.ToLower(info.Quality) != "remux" {
+		parts = append(parts, info.Quality)
+	}
+	if len(parts) < 2 {
+		stem, _ := StripMediaCompoundExt(videoName)
+		if matches := disambigEditionRe.FindAllStringSubmatch(stem, -1); len(matches) > 0 {
+			seen := make(map[string]bool)
+			for _, m := range matches {
+				if len(parts) >= 2 {
+					break
+				}
+				tok := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(m[1]), ".", " "), "_", " "))
+				if strings.HasPrefix(tok, "DIRECTOR") {
+					tok = "DIRECTORS CUT"
+				} else if tok == "DOVI" {
+					tok = "DV"
+				}
+				if tok == "" || seen[tok] {
+					continue
+				}
+				if info.Quality != "" && strings.EqualFold(tok, info.Quality) {
+					continue
+				}
+				seen[tok] = true
+				parts = append(parts, tok)
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func insertBeforeCloudSuffix(outName, addition, cloud string) string {
+	base, extPart := StripMediaCompoundExt(outName)
+	if cloud != "" {
+		for _, sfx := range []string{"(" + cloud + ")", "（" + cloud + "）", "-" + cloud} {
+			if strings.HasSuffix(base, sfx) && len(base) > len(sfx) {
+				return base[:len(base)-len(sfx)] + addition + sfx + extPart
+			}
+		}
+	}
+	return base + addition + extPart
+}
+
+func buildPlannedOutRel(structure, rel, outName string) string {
+	if structure == "flat" {
+		return outName
+	}
+	relDir := path.Dir(rel)
+	if relDir == "." || relDir == "/" {
+		return outName
+	}
+	return path.Join(relDir, outName)
+}
+
+func disambiguateStrmOutputs(
+	videos []storage.Entry,
+	scanRoot string,
+	structure string,
+	srcSt store.Storage,
+	namePlugin ResolvedPlugin,
+	isoPlugin ResolvedPlugin,
+	cleanPlugin ResolvedPlugin,
+	remoteRenamed map[string]bool,
+) (planned []plannedStrmOutput, outNameByPath map[string]string, flatCollision bool, disambigCount int) {
+	planned = make([]plannedStrmOutput, len(videos))
+	groups := make(map[string][]int)
+	sanitizeLocal := func(name string) string {
+		return SanitizeFilenameText(
+			name,
+			cfgStr(cleanPlugin.Config, "replace", "_"),
+			cfgBool(cleanPlugin.Config, "trim", true),
+			cfgBool(cleanPlugin.Config, "compatTruncate", true),
+		)
+	}
+
+	for i, f := range videos {
+		logicalPath := f.Path
+		if strings.HasPrefix(f.ID, "bdmv_root:") {
+			logicalPath = path.Join(strings.TrimPrefix(f.ID, "bdmv_root:"), f.Name)
+		}
+		rel := relUnderRoot(logicalPath, scanRoot, f.Name)
+		ctx := StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: rel}
+		outName := BuildStrmFilenameWithContext(f.Name, ctx, namePlugin, isoPlugin)
+		wasRemoteRenamed := remoteRenamed[f.Path]
+		if cleanPlugin.Enabled && !wasRemoteRenamed {
+			outName = sanitizeLocal(outName)
+		}
+		cloud := resolveCloudLabel(ctx, cfgStr(namePlugin.Config, "cloudLabel", ""))
+		outRel := buildPlannedOutRel(structure, rel, outName)
+		planned[i] = plannedStrmOutput{
+			entry:         f,
+			logicalPath:   logicalPath,
+			rel:           rel,
+			outName:       outName,
+			outRel:        outRel,
+			cloud:         cloud,
+			remoteRenamed: wasRemoteRenamed,
+		}
+		key := strings.ToLower(outRel)
+		groups[key] = append(groups[key], i)
+	}
+
+	// Detect collisions across all modes; preserve flatCollision guardrail in flat mode.
+	for _, idxs := range groups {
+		if len(idxs) <= 1 {
+			continue
+		}
+		if structure == "flat" {
+			flatCollision = true
+		}
+		sort.Slice(idxs, func(a, b int) bool {
+			return planned[idxs[a]].entry.Path < planned[idxs[b]].entry.Path
+		})
+		for _, idx := range idxs {
+			tag := extractDisambigTag(planned[idx].entry.Name)
+			if tag == "" {
+				continue
+			}
+			cand := insertBeforeCloudSuffix(planned[idx].outName, " ["+tag+"]", planned[idx].cloud)
+			if cleanPlugin.Enabled && !planned[idx].remoteRenamed {
+				cand = sanitizeLocal(cand)
+			}
+			planned[idx].outName = cand
+			planned[idx].outRel = buildPlannedOutRel(structure, planned[idx].rel, cand)
+			disambigCount++
+		}
+	}
+
+	// Final deterministic uniqueness guarantee: append (2), (3)... if any collision still remains.
+	order := make([]int, len(planned))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		return planned[order[a]].entry.Path < planned[order[b]].entry.Path
+	})
+	used := make(map[string]bool, len(planned))
+	for _, idx := range order {
+		baseName := planned[idx].outName
+		lowRel := strings.ToLower(planned[idx].outRel)
+		if !used[lowRel] {
+			used[lowRel] = true
+			continue
+		}
+		if structure == "flat" {
+			flatCollision = true
+		}
+		for n := 2; ; n++ {
+			cand := insertBeforeCloudSuffix(baseName, fmt.Sprintf(" (%d)", n), planned[idx].cloud)
+			if cleanPlugin.Enabled && !planned[idx].remoteRenamed {
+				cand = sanitizeLocal(cand)
+			}
+			candRel := buildPlannedOutRel(structure, planned[idx].rel, cand)
+			candLow := strings.ToLower(candRel)
+			if !used[candLow] {
+				planned[idx].outName = cand
+				planned[idx].outRel = candRel
+				used[candLow] = true
+				disambigCount++
+				break
+			}
+		}
+	}
+
+	outNameByPath = make(map[string]string, len(planned))
+	for _, pl := range planned {
+		outNameByPath[pl.entry.Path] = pl.outName
+	}
+	return planned, outNameByPath, flatCollision, disambigCount
 }
 
 func isFourDigitYear(s string) bool {
@@ -709,90 +910,67 @@ func (r *Runner) ExecuteStrmModule(
 	// Flatten collision protection: abort deletion if two remote files map to one .strm.
 	generatedRelSet := make(map[string]bool)
 	generatedLocalSet := make(map[string]bool)
-	if p.Strm.Structure == "flat" {
-		seen := make(map[string]string)
-		for _, f := range videos {
-			logicalP := f.Path
-			if strings.HasPrefix(f.ID, "bdmv_root:") {
-				logicalP = path.Join(strings.TrimPrefix(f.ID, "bdmv_root:"), f.Name)
-			}
-			relP := relUnderRoot(logicalP, scanRoot, f.Name)
-			outName := BuildStrmFilenameWithContext(f.Name, StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: relP}, namePlugin, isoPlugin)
-			if prev, ok := seen[outName]; ok && prev != f.Path {
-				stats.FlattenCollision = true
-				stats.DeletionSkipReason = "flatten_collision"
-				r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("检测到平铺重名冲突：%s 与 %s，本轮跳过删除", prev, f.Path))
-			} else {
-				seen[outName] = f.Path
-			}
-		}
-	}
-
-	// Group videos by parent dir for sidecar sync + Chtimes.
-	syncedSidecarDirs := make(map[string]bool)
-	writtenLocalDirs := make(map[string]int64)
 	r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("扫描到 %d 个待生成视频（过滤后）", len(videos)))
 
-	// Optional filename sanitization before STRM creation (with local fallback for read-only drivers).
-	for _, f := range videos {
-		if ctx.Err() != nil {
-			rec.Status = "cancelled"
-			break
-		}
-		remoteRenamed := false
-		if cleanPlugin.Enabled {
+	// Optional remote filename sanitization runs BEFORE disambiguation & sidecar mapping
+	// so every downstream lookup uses the final remote name and path.
+	remoteRenamed := make(map[string]bool)
+	if cleanPlugin.Enabled {
+		for i, f := range videos {
+			if ctx.Err() != nil {
+				rec.Status = "cancelled"
+				break
+			}
 			oldName := f.Name
 			if fixed, changed, err := SanitizeRemoteFilename(ctx, srcDrv, f, cleanPlugin); err == nil && changed {
-				remoteRenamed = true
-				// Update cached dir entry so sidecars stay aligned with the sanitized name.
+				remoteRenamed[fixed.Path] = true
 				rp := path.Dir(f.Path)
 				oldStem := strings.TrimSuffix(oldName, filepath.Ext(oldName))
 				newStem := strings.TrimSuffix(fixed.Name, filepath.Ext(fixed.Name))
-				for i, e := range walkRes.dirEntries[rp] {
+				for j, e := range walkRes.dirEntries[rp] {
 					if e.Name == oldName {
-						walkRes.dirEntries[rp][i] = fixed
+						walkRes.dirEntries[rp][j] = fixed
 					} else if strings.HasPrefix(e.Name, oldStem+".") || strings.HasPrefix(e.Name, oldStem+"-") {
 						if !IsLocalScrapedAsset(e.Name) {
 							continue
 						}
 						cand := newStem + strings.TrimPrefix(e.Name, oldStem)
 						if err := srcDrv.Rename(ctx, e.Path, cand); err == nil {
-							walkRes.dirEntries[rp][i].Name = cand
-							walkRes.dirEntries[rp][i].Path = path.Clean(path.Dir(e.Path) + "/" + cand)
+							walkRes.dirEntries[rp][j].Name = cand
+							walkRes.dirEntries[rp][j].Path = path.Clean(path.Dir(e.Path) + "/" + cand)
 						}
 					}
 				}
-				f = fixed
+				videos[i] = fixed
 				stats.SanitizedNames++
 			}
 		}
+	}
 
-		logicalPath := f.Path
-		if strings.HasPrefix(f.ID, "bdmv_root:") {
-			movieRoot := strings.TrimPrefix(f.ID, "bdmv_root:")
-			logicalPath = path.Join(movieRoot, f.Name)
+	plannedOutputs, videoOutNameByPath, flatCollision, disambigCount := disambiguateStrmOutputs(
+		videos, scanRoot, p.Strm.Structure, srcSt, namePlugin, isoPlugin, cleanPlugin, remoteRenamed,
+	)
+	if flatCollision {
+		stats.FlattenCollision = true
+		stats.DeletionSkipReason = "flatten_collision"
+		r.log(rec.ID, p.ID, p.Name, "warn", "检测到平铺重名冲突，已自动消歧并跳过本轮删除")
+	} else if disambigCount > 0 {
+		r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("检测到同目录多版本重名，已自动消歧 %d 个文件", disambigCount))
+	}
+
+	// Group videos by parent dir for sidecar sync + Chtimes.
+	syncedSidecarDirs := make(map[string]bool)
+	writtenLocalDirs := make(map[string]int64)
+
+	for _, pl := range plannedOutputs {
+		if ctx.Err() != nil {
+			rec.Status = "cancelled"
+			break
 		}
-		rel := relUnderRoot(logicalPath, scanRoot, f.Name)
-		outName := BuildStrmFilenameWithContext(f.Name, StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: rel}, namePlugin, isoPlugin)
-		if cleanPlugin.Enabled && !remoteRenamed {
-			outName = SanitizeFilenameText(
-				outName,
-				cfgStr(cleanPlugin.Config, "replace", "_"),
-				cfgBool(cleanPlugin.Config, "trim", true),
-				cfgBool(cleanPlugin.Config, "compatTruncate", true),
-			)
-		}
-		var outRel string
-		if p.Strm.Structure == "flat" {
-			outRel = outName
-		} else {
-			relDir := path.Dir(rel)
-			if relDir == "." || relDir == "/" {
-				outRel = outName
-			} else {
-				outRel = path.Join(relDir, outName)
-			}
-		}
+		f := pl.entry
+		rel := pl.rel
+		outName := pl.outName
+		outRel := pl.outRel
 		strmRel := filepath.ToSlash(filepath.Join(targetRoot, outRel))
 		generatedRelSet[strmRel] = true
 
@@ -818,6 +996,7 @@ func (r *Runner) ExecuteStrmModule(
 				copyExts, mediaExts, p.Strm.Structure == "flat",
 				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin,
 				StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType}, scanRoot,
+				videoOutNameByPath,
 				sidecarOverwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
 			)
 			stats.ExtraSynced += extraOK
@@ -825,7 +1004,8 @@ func (r *Runner) ExecuteStrmModule(
 			stats.Failed += extraFail
 		}
 		if thumbPlugin.Enabled && localStrmPath != "" {
-			if _, created, err := ExtractVideoCover(ctx, srcDrv, f, filepath.Dir(localStrmPath), thumbPlugin); err == nil && created {
+			strmStem, _ := StripMediaCompoundExt(outName)
+			if _, created, err := ExtractVideoCoverWithStem(ctx, srcDrv, f, filepath.Dir(localStrmPath), strmStem, thumbPlugin); err == nil && created {
 				stats.CoversExtracted++
 			}
 		}
@@ -941,7 +1121,7 @@ func (r *Runner) ExecuteStrmModule(
 					// Clean orphaned sidecar files strictly matching exact stem suffixes.
 					delDir := filepath.Dir(delPath)
 					if !keepLocalAsset {
-						delStem := strings.TrimSuffix(filepath.Base(delPath), filepath.Ext(delPath))
+						delStem, _ := StripMediaCompoundExt(filepath.Base(delPath))
 						if sibs, err := os.ReadDir(delDir); err == nil {
 							for _, sib := range sibs {
 								if sib.IsDir() {
@@ -988,6 +1168,7 @@ func (r *Runner) syncDirSidecars(
 	isoPlugin ResolvedPlugin,
 	srcCtxBase StrmNameContext,
 	scanRoot string,
+	videoOutNameByPath map[string]string,
 	overwrite bool,
 	delayPlugin ResolvedPlugin,
 	fallbackDelayMs int,
@@ -996,15 +1177,27 @@ func (r *Runner) syncDirSidecars(
 	if len(entries) == 0 {
 		return 0, 0
 	}
-	// Map lowercase stem -> list of media files in this folder.
-	// Only disambiguate NFO as .(media_ext).nfo when MULTIPLE different video extensions share the same stem.
+	// Map lowercase stem -> list of media files in this folder, and keep videos sorted
+	// by stem length descending so longest prefix wins for language/type sidecars.
 	mediaByStem := make(map[string][]storage.Entry)
+	type dirVideoRef struct {
+		entry storage.Entry
+		stem  string
+	}
+	dirVideos := make([]dirVideoRef, 0)
 	for _, it := range entries {
 		if !it.IsDir && containsExt(mediaExts, it.Name) {
-			stem := strings.ToLower(strings.TrimSuffix(it.Name, filepath.Ext(it.Name)))
-			mediaByStem[stem] = append(mediaByStem[stem], it)
+			vStem := strings.TrimSuffix(it.Name, filepath.Ext(it.Name))
+			mediaByStem[strings.ToLower(vStem)] = append(mediaByStem[strings.ToLower(vStem)], it)
+			dirVideos = append(dirVideos, dirVideoRef{entry: it, stem: vStem})
 		}
 	}
+	sort.Slice(dirVideos, func(i, j int) bool {
+		if len(dirVideos[i].stem) != len(dirVideos[j].stem) {
+			return len(dirVideos[i].stem) > len(dirVideos[j].stem)
+		}
+		return dirVideos[i].entry.Path < dirVideos[j].entry.Path
+	})
 	dirMetaNames := map[string]bool{
 		"tvshow.nfo": true, "season.nfo": true, "movie.nfo": true,
 		"poster.jpg": true, "poster.png": true, "fanart.jpg": true, "fanart.png": true,
@@ -1035,19 +1228,41 @@ func (r *Runner) syncDirSidecars(
 		origExt := filepath.Ext(it.Name)
 		extNoDot := strings.TrimPrefix(strings.ToLower(origExt), ".")
 		stem := strings.TrimSuffix(it.Name, origExt)
-		if vids, hasSame := mediaByStem[strings.ToLower(stem)]; hasSame && len(vids) > 0 {
-			if len(vids) > 1 && extNoDot == "nfo" {
-				// Multi-version conflict: disambiguate by media ext
-				mExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(vids[0].Name)), ".")
+		if !dirMetaNames[lowName] {
+			var matchedVids []storage.Entry
+			matchedVidStem := ""
+			if vids, hasSame := mediaByStem[strings.ToLower(stem)]; hasSame && len(vids) > 0 {
+				matchedVids = vids
+				matchedVidStem = stem
+			} else {
+				bestLen := 0
+				for _, dv := range dirVideos {
+					if bestLen > 0 && len(dv.stem) < bestLen {
+						break
+					}
+					if isExactSidecarOfStem(it.Name, dv.stem) {
+						bestLen = len(dv.stem)
+						matchedVids = append(matchedVids, dv.entry)
+						matchedVidStem = dv.stem
+					}
+				}
+			}
+			if len(matchedVids) > 1 && extNoDot == "nfo" && strings.EqualFold(stem, matchedVidStem) {
+				// Multi-version conflict sharing identical stem: disambiguate by media ext
+				mExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(matchedVids[0].Name)), ".")
 				targetName = fmt.Sprintf("%s.(%s).%s", stem, mExt, extNoDot)
-			} else if len(vids) == 1 {
-				// Single video: align sidecar stem with BuildStrmFilenameWithContext output stem
-				vidCtx := srcCtxBase
-				vidCtx.RelPath = relUnderRoot(vids[0].Path, scanRoot, vids[0].Name)
-				strmName := BuildStrmFilenameWithContext(vids[0].Name, vidCtx, namePlugin, isoPlugin)
-				strmStem := strings.TrimSuffix(strmName, filepath.Ext(strmName))
-				if strmStem != "" {
-					targetName = strmStem + origExt
+			} else if len(matchedVids) == 1 && matchedVidStem != "" {
+				v := matchedVids[0]
+				strmName := videoOutNameByPath[v.Path]
+				if strmName == "" {
+					vidCtx := srcCtxBase
+					vidCtx.RelPath = relUnderRoot(v.Path, scanRoot, v.Name)
+					strmName = BuildStrmFilenameWithContext(v.Name, vidCtx, namePlugin, isoPlugin)
+				}
+				strmStem, _ := StripMediaCompoundExt(strmName)
+				suffix := it.Name[len(matchedVidStem):]
+				if strmStem != "" && suffix != "" {
+					targetName = strmStem + suffix
 				}
 			}
 		}

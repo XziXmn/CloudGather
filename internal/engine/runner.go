@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -908,7 +909,9 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 					continue
 				}
 				rel := relUnderRoot(f.Path, scanRoot, f.Name)
-				stemRel := strings.TrimSuffix(rel, filepath.Ext(rel))
+				normBase := normalizeMediaFilenameForParse(path.Base(rel))
+				normStem, _ := StripMediaCompoundExt(normBase)
+				stemRel := path.Join(path.Dir(rel), normStem)
 				nfoRel := filepath.ToSlash(filepath.Join(effectiveTargetRoot, stemRel+".nfo"))
 				posterRel := filepath.ToSlash(filepath.Join(effectiveTargetRoot, stemRel+"-poster.jpg"))
 				needNfo := writeNfo
@@ -927,7 +930,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 					rec.Skip++
 					continue
 				}
-				title, year, season, ep, _ := ParseMediaInfo(f.Name)
+				title, year, season, ep, _ := ParseMediaInfo(normBase)
 				mediaType := map[bool]string{true: "tv", false: "movie"}[ep > 0]
 				var meta MediaIdentifyResult
 				matched := false
@@ -1423,6 +1426,30 @@ func fileSHA256(p string) (string, error) {
 
 /* ---------------- Local Media Library Auditor (MediaAssetGraph) ---------------- */
 
+var reNFOYearTag = regexp.MustCompile(`(?i)<year>\s*(\d{4})\s*</year>`)
+
+func readYearFromAdjacentNFO(mediaPath string) int {
+	dir := filepath.Dir(mediaPath)
+	stem, _ := StripMediaCompoundExt(filepath.Base(mediaPath))
+	candidates := []string{
+		filepath.Join(dir, stem+".nfo"),
+		filepath.Join(dir, "movie.nfo"),
+		filepath.Join(dir, "tvshow.nfo"),
+	}
+	for _, cand := range candidates {
+		raw, err := readFileLimited(cand, 64<<10)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if m := reNFOYearTag.FindSubmatch(raw); len(m) == 2 {
+			if y, err := strconv.Atoi(string(m[1])); err == nil && y >= 1900 && y <= 2030 {
+				return y
+			}
+		}
+	}
+	return 0
+}
+
 // AuditLocalLibrary scans a local directory for movies/episodes, duplicates, dead STRM links and unmatched items.
 func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[string]int, error) {
 	stats := map[string]int{"total": 0, "ok": 0, "duplicate": 0, "deadLink": 0, "unmatched": 0, "missing": 0}
@@ -1447,8 +1474,16 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 		if ext != ".strm" && ext != ".mkv" && ext != ".mp4" && ext != ".iso" {
 			return nil
 		}
-		title, yearStr, season, ep, quality := ParseMediaInfo(d.Name())
-		year, _ := strconv.Atoi(yearStr)
+		normName := normalizeMediaFilenameForParse(d.Name())
+		info := ParseMediaInfoFull(normName)
+		title := info.Title
+		year, _ := strconv.Atoi(info.Year)
+		if year == 0 {
+			year = readYearFromAdjacentNFO(p)
+		}
+		season := info.Season
+		ep := info.Episode
+		quality := info.Quality
 		state := "OK"
 		detail := "正常"
 		target := ""

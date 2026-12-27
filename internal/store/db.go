@@ -284,7 +284,7 @@ func (d *DB) seedDefaults() error {
 		{ID: "ext_fnos", Name: "飞牛影视刷新", Desc: "任务完成后通知飞牛影视增量扫描指定媒体库目录", Enabled: true, Config: map[string]any{"debounce": "8", "host": "", "token": ""}},
 		{ID: "ext_iso", Name: "Infuse ISO 兼容", Desc: "将蓝光原盘镜像输出为 .iso.strm，避免签名参数干扰 Infuse 识别", Enabled: true, Config: map[string]any{"suffix": ".iso.strm", "stripSignQuery": true}},
 		{ID: "ext_skip", Name: "文件名关键词过滤", Desc: "支持过滤/筛选双模式与正则匹配，作用于目录、视频和附属文件", Enabled: true, Config: map[string]any{"mode": "exclude", "words": "预告片, 花絮, Sample, 广告, QQ群", "useRegex": false}},
-		{ID: "ext_name", Name: "STRM 重命名", Desc: "缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm），支持自定义模板", Enabled: false, Config: map[string]any{"pattern": "{stem}.strm", "cloudLabel": "", "maxTitleLen": "24", "stripEnglishAlias": true}},
+		{ID: "ext_name", Name: "STRM 重命名", Desc: "缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm），支持自定义模板", Enabled: false, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "", "maxTitleLen": "24", "stripEnglishAlias": true}},
 		{ID: "ext_delay", Name: "任务请求延时", Desc: "在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控", Enabled: true, Config: map[string]any{"minMs": "180", "maxMs": "420"}},
 		{ID: "ext_scan", Name: "高级扫描过滤设置", Desc: "覆盖全局媒体后缀、复制后缀与文件大小上下限（支持 .cas 自动豁免）", Enabled: false, Config: map[string]any{"mediaExts": "", "copyExts": "", "minSizeMB": "0", "maxSizeMB": "0", "ignoreRegex": "(^|/)@eaDir($|/)"}},
 		{ID: "ext_thumb", Name: "提取视频封面", Desc: "优先下载网盘预览图，否则调用 ffmpeg 带 UA 抽帧保存到同目录", Enabled: false, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": true, "sec": "12", "width": "640", "template": "{name}.jpg", "userAgent": ""}},
@@ -298,6 +298,22 @@ func (d *DB) seedDefaults() error {
 		)
 		if err != nil {
 			return err
+		}
+	}
+
+	// Gently upgrade untouched legacy ext_name default ({stem}.strm -> {short}{(,cloud,)}.strm)
+	// only when the plugin is still disabled so user-customized configs are never modified.
+	var extNameCfgRaw string
+	var extNameEnabled int
+	if err := d.sql.QueryRow(`SELECT enabled, config_json FROM plugins WHERE id='ext_name'`).Scan(&extNameEnabled, &extNameCfgRaw); err == nil && extNameEnabled == 0 {
+		var cfg map[string]any
+		if json.Unmarshal([]byte(extNameCfgRaw), &cfg) == nil {
+			if pat, _ := cfg["pattern"].(string); strings.TrimSpace(pat) == "{stem}.strm" {
+				cfg["pattern"] = "{short}{(,cloud,)}.strm"
+				if upgraded, merr := json.Marshal(cfg); merr == nil {
+					_, _ = d.sql.Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_name' AND enabled=0`, string(upgraded), nowISO())
+				}
+			}
 		}
 	}
 

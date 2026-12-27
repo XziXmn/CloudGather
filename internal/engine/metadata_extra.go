@@ -418,11 +418,54 @@ func LocalizeNFOContent(xmlBytes []byte, zhTitle, zhPlot string, translateTitle,
 	return out, changed
 }
 
-var reNestedStrmExt = regexp.MustCompile(`(?i)\.(iso|mkv|mp4|avi|mov|ts|m2ts|flv|wmv|webm|rmvb)\.strm$`)
+var (
+	reTrailingParenTag = regexp.MustCompile(`^(.*?)\s*[\(（]([^()（）]{1,24})[\)）]$`)
+	reTrailingDashTag  = regexp.MustCompile(`(?i)^(.+)-(123pan|123云盘|123盘|光鸭|光鸭云盘|guangya|openlist|webdav|local|本地存储|alist|115|quark|夸克|aliyun|阿里云盘|baidu|百度网盘|uc|pikpak)$`)
+	reRegionCodeTag    = regexp.MustCompile(`(?i)^(?:US|UK|GB|JP|KR|CN|AU|CA|FR|DE|HK|TW|ES|IT)$`)
+	reSmallDisambigNum = regexp.MustCompile(`^\d{1,2}$`)
+)
 
 func normalizeMediaFilenameForParse(name string) string {
-	if reNestedStrmExt.MatchString(name) {
-		return strings.TrimSuffix(name, filepath.Ext(name))
+	isStrm := strings.HasSuffix(strings.ToLower(name), ".strm")
+	stem, ext := StripMediaCompoundExt(name)
+	if isStrm {
+		for i := 0; i < 3; i++ {
+			trimmed := strings.TrimSpace(stem)
+			changed := false
+			if m := reTrailingParenTag.FindStringSubmatch(trimmed); len(m) == 3 {
+				prefix := strings.TrimSpace(m[1])
+				tag := strings.TrimSpace(m[2])
+				if prefix != "" && tag != "" {
+					isYear := false
+					if isFourDigitYear(tag) {
+						if y, err := strconv.Atoi(tag); err == nil && y >= 1900 && y <= 2030 {
+							isYear = true
+						}
+					}
+					if reSmallDisambigNum.MatchString(tag) || (!isYear && !reRegionCodeTag.MatchString(tag)) {
+						stem = prefix
+						changed = true
+					}
+				}
+			}
+			if !changed {
+				if m := reTrailingDashTag.FindStringSubmatch(trimmed); len(m) == 3 {
+					prefix := strings.TrimSpace(m[1])
+					if prefix != "" {
+						stem = prefix
+						changed = true
+					}
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(ext), ".strm") && !strings.EqualFold(ext, ".strm") {
+			innerExt := ext[:len(ext)-len(".strm")]
+			return stem + innerExt
+		}
+		return stem + ".strm"
 	}
 	return name
 }
@@ -476,8 +519,9 @@ func RunMetadataComplete(
 			continue
 		}
 		cleanName := normalizeMediaFilenameForParse(f.Name)
-		stemRel := strings.TrimSuffix(f.Path, filepath.Ext(f.Name))
+		stemBase, _ := StripMediaCompoundExt(f.Name)
 		dirRel := path.Dir(f.Path)
+		stemRel := path.Join(dirRel, stemBase)
 		nfoPath := stemRel + ".nfo"
 		posterPath := stemRel + "-poster.jpg"
 		fanartPath := stemRel + "-fanart.jpg"

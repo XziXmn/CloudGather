@@ -113,6 +113,7 @@ export function PluginsView() {
   const [auditSubDir, setAuditSubDir] = useState(auditDefaultDir)
   const [auditingLib, setAuditingLib] = useState(false)
   const [assetFilter, setAssetFilter] = useState('ALL')
+  const [customRenameSample, setCustomRenameSample] = useState('')
 
   // Webhook state
   const [openAcc, setOpenAcc] = useState<Record<string, boolean>>({ cd2: true })
@@ -929,6 +930,20 @@ body = '''
                     <div className="flex items-start justify-between gap-2">
                       <span className="shrink-0 text-muted-foreground">英文电影</span>
                       <code className="break-all text-right font-mono text-foreground">{previewStrmRename(enMvSample, pvCfg, '123pan')}</code>
+                    </div>
+                    <div className="space-y-1.5 border-t border-border/60 pt-2">
+                      <KInput
+                        className="h-8 font-mono text-[11.5px]"
+                        value={customRenameSample}
+                        onChange={e => setCustomRenameSample(e.target.value)}
+                        placeholder="输入任意文件名试算，如 Friends.1x01.1080p.mkv 或 Breaking.Bad.S00E01.mkv"
+                      />
+                      {customRenameSample.trim() && (
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="shrink-0 text-muted-foreground">试算结果</span>
+                          <code className="break-all text-right font-mono text-primary">{previewStrmRename(customRenameSample.trim(), pvCfg, '123pan')}</code>
+                        </div>
+                      )}
                     </div>
                     <div className="pt-1 text-[11px] leading-relaxed text-muted-foreground">
                       可用变量：<code className="font-mono">{'{short}'}</code> 缩短片名+集号 · <code className="font-mono">{'{title}'}</code> 片名 · <code className="font-mono">{'{se}'}</code> 季集 · <code className="font-mono">{'{year}'}</code> 年份 · <code className="font-mono">{'{cloud}'}</code> 网盘标签 · <code className="font-mono">{'{stem}'}</code> 原名。括号语法 <code className="font-mono">{'{(,cloud,)}'}</code> 仅在值非空时追加前后缀。纯英文片名自动保留英文、按词边界缩短不切断单词，并在片名与季集间留空。

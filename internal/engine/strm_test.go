@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1123,5 +1125,294 @@ func TestStrmRenameEnglishAndEdgeCases(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dstDir, "Breaking Bad S01E01(123pan).srt")); err != nil {
 		t.Fatalf("expected matching English sidecar Breaking Bad S01E01(123pan).srt: %v", err)
+	}
+}
+
+func TestStrmRenameCompletenessAndLinkage(t *testing.T) {
+	ctx123 := StrmNameContext{StorageName: "123 云盘", DriverType: "pan123"}
+	noISO := ResolvedPlugin{ID: "ext_iso", Enabled: false}
+	parenCfg := map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"}
+
+	// 1-4: S00 specials, multi-episode ranges, 1x01 format, Latin accented titles
+	cases := []struct {
+		name  string
+		video string
+		want  string
+	}{
+		{"S00E01 english special", "Breaking.Bad.S00E01.1080p.mkv", "Breaking Bad S00E01(123pan).strm"},
+		{"S00E01 chinese special", "龙门镖局.S00E01.mkv", "龙门镖局S00E01(123pan).strm"},
+		{"multi-ep S01E01E02", "Breaking.Bad.S01E01E02.1080p.mkv", "Breaking Bad S01E01-E02(123pan).strm"},
+		{"multi-ep S01E01-E02", "Friends.S01E01-E02.mkv", "Friends S01E01-E02(123pan).strm"},
+		{"multi-ep S01E01-02", "Show.S01E01-02.mkv", "Show S01E01-E02(123pan).strm"},
+		{"ep followed by year not multi-ep", "Show.S01E01-2024.mkv", "Show S01E01(123pan).strm"},
+		{"classic 1x01 format", "Friends.1x01.1080p.BluRay.mkv", "Friends S01E01(123pan).strm"},
+		{"classic 1x01-02 range", "Friends.1x01-02.1080p.mkv", "Friends S01E01-E02(123pan).strm"},
+		{"latin accent tv spacing", "Pokémon.S01E01.1080p.mkv", "Pokémon S01E01(123pan).strm"},
+		{"latin accent movie", "Amélie.2001.1080p.mkv", "Amélie(123pan).strm"},
+	}
+	for _, tc := range cases {
+		got := BuildStrmFilenameWithContext(tc.video, ctx123, ResolvedPlugin{ID: "ext_name", Enabled: true, Config: parenCfg}, noISO)
+		if got != tc.want {
+			t.Errorf("[%s] got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Year preset must NOT glue title and se on English TV without year
+	if got := BuildStrmFilenameWithContext(
+		"Breaking.Bad.S01E01.2160p.NF.WEB-DL.mkv",
+		ctx123,
+		ResolvedPlugin{ID: "ext_name", Enabled: true, Config: map[string]any{"pattern": "{title}{(,year,)}{ ,se}{-,cloud}.strm", "stripEnglishAlias": true}},
+		noISO,
+	); got != "Breaking Bad S01E01-123pan.strm" {
+		t.Fatalf("year preset english tv spacing mismatch: %q", got)
+	}
+
+	// 5. Same-directory multi-version disambiguation + multilingual subtitles & -poster.jpg alignment (E2E)
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	dstDir := filepath.Join(dir, "dst")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+	for name, body := range map[string]string{
+		"Dune.2021.1080p.WEB-DL.mkv":               "v1",
+		"Dune.2021.1080p.WEB-DL.zh.srt":            "zh",
+		"Dune.2021.1080p.WEB-DL.en.srt":            "en",
+		"Dune.2021.2160p.REMUX.mkv":                "v2",
+		"Dune.2021.2160p.REMUX.zh-Hans.forced.ass": "ass",
+		"Dune.2021.2160p.REMUX-poster.jpg":         "jpg",
+		"Titanic.1997.CD1.1080p.mkv":               "c1",
+		"Titanic.1997.CD2.1080p.mkv":               "c2",
+	} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := store.Open(filepath.Join(dir, "complete.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Verify ext_name default pattern is {short}{(,cloud,)}.strm
+	extList, _ := db.ListPlugins()
+	for _, pl := range extList {
+		if pl.ID == "ext_name" {
+			if pat, _ := pl.Config["pattern"].(string); pat != "{short}{(,cloud,)}.strm" {
+				t.Fatalf("expected ext_name default pattern {short}{(,cloud,)}.strm, got %q", pat)
+			}
+		}
+	}
+
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "123云盘", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "STRM库", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+	p, err := db.SavePipeline(store.Pipeline{
+		Name: "MultiVersion", Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID: "n1", Type: "strm_gen", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: srcSt.ID, Path: "/"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: dstSt.ID, Path: "/"},
+					Config: map[string]any{"format": "path", "structure": "tree", "updateMode": "sync"},
+					Modifiers: []store.WorkflowModifier{
+						{ID: "m_sc", Type: "sidecar_sync", Enabled: true, Config: map[string]any{"sub": true, "img": true, "nfo": true}},
+						{ID: "m_rn", Type: "strm_rename", Enabled: true, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "123pan", "stripEnglishAlias": true, "maxTitleLen": "24"}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(db, nil)
+	rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true)
+	if err != nil || rec.Fail > 0 {
+		t.Fatalf("multi-version run failed: rec=%+v err=%v", rec, err)
+	}
+	expectedFiles := []string{
+		"Dune [1080p](123pan).strm",
+		"Dune [1080p](123pan).zh.srt",
+		"Dune [1080p](123pan).en.srt",
+		"Dune [2160p REMUX](123pan).strm",
+		"Dune [2160p REMUX](123pan).zh-Hans.forced.ass",
+		"Dune [2160p REMUX](123pan)-poster.jpg",
+		"Titanic [CD1 1080p](123pan).strm",
+		"Titanic [CD2 1080p](123pan).strm",
+	}
+	for _, fn := range expectedFiles {
+		if _, err := os.Stat(filepath.Join(dstDir, fn)); err != nil {
+			entries, _ := os.ReadDir(dstDir)
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("missing expected output %q (actual dir: %v): %v", fn, names, err)
+		}
+	}
+
+	// Second incremental sync must create 0 new files and delete 0 files
+	rec2, err := runner.Run(context.Background(), p.ID, "test", "", false, true)
+	if err != nil || rec2.Fail > 0 || rec2.Skip < 4 {
+		t.Fatalf("second sync run unexpected: rec=%+v err=%v", rec2, err)
+	}
+	for _, fn := range expectedFiles {
+		if _, err := os.Stat(filepath.Join(dstDir, fn)); err != nil {
+			t.Fatalf("second sync unexpectedly removed %q: %v", fn, err)
+		}
+	}
+
+	// 7. Identical-tag collision falls back deterministically to (2)
+	cDir := t.TempDir()
+	cSrc := filepath.Join(cDir, "src")
+	cDst := filepath.Join(cDir, "dst")
+	_ = os.MkdirAll(filepath.Join(cSrc, "a"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cSrc, "b"), 0o755)
+	_ = os.MkdirAll(cDst, 0o755)
+	_ = os.WriteFile(filepath.Join(cSrc, "a", "Movie.mkv"), []byte("1"), 0o644)
+	_ = os.WriteFile(filepath.Join(cSrc, "b", "Movie.mkv"), []byte("2"), 0o644)
+	cPlanned, _, flatCol, disCnt := disambiguateStrmOutputs(
+		[]storage.Entry{
+			{Name: "Movie.mkv", Path: "/b/Movie.mkv"},
+			{Name: "Movie.mkv", Path: "/a/Movie.mkv"},
+		},
+		"/", "flat",
+		store.Storage{Name: "123盘", DriverType: "pan123"},
+		ResolvedPlugin{ID: "ext_name", Enabled: true, Config: parenCfg},
+		noISO, ResolvedPlugin{}, nil,
+	)
+	if !flatCol || disCnt < 1 {
+		t.Fatalf("expected flat collision + disambiguation, got flatCol=%v disCnt=%d", flatCol, disCnt)
+	}
+	gotNames := map[string]bool{}
+	for _, pl := range cPlanned {
+		gotNames[pl.outName] = true
+	}
+	if !gotNames["Movie(123pan).strm"] || !gotNames["Movie (2)(123pan).strm"] {
+		t.Fatalf("unexpected deterministic numbered disambiguation: %+v", gotNames)
+	}
+
+	// 8. ExtractVideoCoverWithStem saves cover matching renamed STRM stem
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fakejpeg"))
+	}))
+	defer ts.Close()
+	covDir := t.TempDir()
+	covPath, created, err := ExtractVideoCoverWithStem(
+		context.Background(),
+		storage.NewLocalDriver(covDir, false, ""),
+		storage.Entry{Name: "Breaking.Bad.S01E01.2160p.mkv", ThumbURL: ts.URL + "/thumb.jpg"},
+		covDir,
+		"Breaking Bad S01E01(123pan)",
+		ResolvedPlugin{ID: "ext_thumb", Enabled: true, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": false, "template": "{name}.jpg"}},
+	)
+	if err != nil || !created || filepath.Base(covPath) != "Breaking Bad S01E01(123pan).jpg" {
+		t.Fatalf("cover stem alignment failed: path=%q created=%v err=%v", covPath, created, err)
+	}
+
+	// 9a. normalizeMediaFilenameForParse preserves real (US) / (2024) / Spider-Man while stripping cloud tags
+	normCases := map[string]string{
+		"Dune(123pan).strm":                "Dune.strm",
+		"沙丘2 [2160p](123pan).strm":         "沙丘2 [2160p].strm",
+		"Dune (2)(123pan).strm":            "Dune.strm",
+		"Dune-123pan.strm":                 "Dune.strm",
+		"The Office (US).strm":             "The Office (US).strm",
+		"Dune (2024).strm":                 "Dune (2024).strm",
+		"Spider-Man.strm":                  "Spider-Man.strm",
+		"Avatar(123pan).iso.strm":          "Avatar.iso",
+		"Breaking Bad S01E01(123pan).strm": "Breaking Bad S01E01.strm",
+	}
+	for in, want := range normCases {
+		if got := normalizeMediaFilenameForParse(in); got != want {
+			t.Errorf("normalizeMediaFilenameForParse(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// 9b. RunMetadataComplete receives clean titles without cloud suffix
+	metaDir := t.TempDir()
+	for _, fn := range []string{"Dune(123pan).strm", "沙丘2(光鸭).strm", "Breaking Bad S01E01(123pan).strm"} {
+		_ = os.WriteFile(filepath.Join(metaDir, fn), []byte("http://127.0.0.1/play/1"), 0o644)
+	}
+	seenTitles := map[string]bool{}
+	filled, _, failed := RunMetadataComplete(context.Background(), storage.NewLocalDriver(metaDir, false, ""), "/", store.DefaultSystemSettings(), map[string]any{
+		"fillNfo": true, "fillPoster": false, "fillFanart": false,
+	}, func(_ context.Context, _, title, _ string) (MediaIdentifyResult, bool) {
+		seenTitles[title] = true
+		return MediaIdentifyResult{Title: title, Year: "2024"}, true
+	})
+	if filled != 3 || failed != 0 || !seenTitles["Dune"] || !seenTitles["沙丘2"] || !seenTitles["Breaking Bad"] {
+		t.Fatalf("metadata complete clean titles mismatch: filled=%d failed=%d seen=%v", filled, failed, seenTitles)
+	}
+
+	// 9c. AuditLocalLibrary reads adjacent NFO year & detects cross-cloud duplicates without false UNMATCHED
+	auditDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(auditDir, "Dune(123pan).strm"), []byte("http://127.0.0.1/1"), 0o644)
+	_ = os.WriteFile(filepath.Join(auditDir, "Dune(123pan).nfo"), []byte("<movie><title>Dune</title><year>2021</year></movie>"), 0o644)
+	_ = os.WriteFile(filepath.Join(auditDir, "Dune(光鸭).strm"), []byte("http://127.0.0.1/2"), 0o644)
+	_ = os.WriteFile(filepath.Join(auditDir, "Dune(光鸭).nfo"), []byte("<movie><title>Dune</title><year>2021</year></movie>"), 0o644)
+	_, aStats, err := AuditLocalLibrary(db, auditDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aStats["duplicate"] != 2 || aStats["unmatched"] != 0 {
+		t.Fatalf("expected 2 cross-cloud duplicates and 0 unmatched, got %+v", aStats)
+	}
+
+	// 9d. Sync deletion of .iso.strm cleans matching .nfo using StripMediaCompoundExt
+	isoDir := t.TempDir()
+	isoSrc := filepath.Join(isoDir, "src")
+	isoDst := filepath.Join(isoDir, "dst")
+	_ = os.MkdirAll(isoSrc, 0o755)
+	_ = os.MkdirAll(isoDst, 0o755)
+	isoDB, err := store.Open(filepath.Join(isoDir, "iso.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer isoDB.Close()
+	_ = os.WriteFile(filepath.Join(isoDst, "Avatar(123pan).iso.strm"), []byte("http://x/1"), 0o644)
+	_ = os.WriteFile(filepath.Join(isoDst, "Avatar(123pan).nfo"), []byte("<movie/>"), 0o644)
+	isoStSrc, _ := isoDB.SaveStorage(store.Storage{Name: "SRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: isoSrc}})
+	isoStDst, _ := isoDB.SaveStorage(store.Storage{Name: "DST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: isoDst}})
+	isoP, _ := isoDB.SavePipeline(store.Pipeline{
+		Name: "ISO Del", Enabled: true, SrcStorage: isoStSrc.ID, SrcPath: "/", DstStorage: isoStDst.ID, DstPath: "/",
+		Strm:   store.StrmOptions{UpdateMode: "sync", KeepLocalAsset: false},
+		Safety: store.SafetyOptions{Override: true, MaxDeletePct: 100, MinFileCount: 0, GraceRuns: 1},
+	})
+	_ = isoDB.UpsertFileState(isoP.ID, "/Avatar(123pan).iso.strm", "f1", 10, 1, "", "STRM_SYNCED")
+	isoRunner := NewRunner(isoDB, nil)
+	isoRec := store.RunRecord{ID: "iso_del_run", TaskID: isoP.ID, TaskName: isoP.Name, Status: "running"}
+	_ = isoDB.CreateRun(isoRec)
+	isoRunner.ExecuteStrmModule(context.Background(), isoP, &isoRec, isoStSrc.ID, storage.NewLocalDriver(isoSrc, false, ""), isoStDst, storage.NewLocalDriver(isoDst, false, ""), "/", "/", map[string]ResolvedPlugin{}, false, nil, false, nil, false)
+	if _, err := os.Stat(filepath.Join(isoDst, "Avatar(123pan).iso.strm")); !os.IsNotExist(err) {
+		t.Fatalf("expected Avatar(123pan).iso.strm deleted in sync mode")
+	}
+	if _, err := os.Stat(filepath.Join(isoDst, "Avatar(123pan).nfo")); !os.IsNotExist(err) {
+		t.Fatalf("expected Avatar(123pan).nfo cleaned alongside .iso.strm")
+	}
+
+	// 9e. ComputeRenamePreview meta mode handles S00E01, S01E01E02, 1x01
+	rows := ComputeRenamePreview(RenameRequest{
+		Mode: "meta",
+		Files: []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Path string `json:"path"`
+		}{
+			{ID: "1", Name: "Breaking.Bad.S00E01.1080p.mkv", Path: "/1.mkv"},
+			{ID: "2", Name: "Breaking.Bad.S01E01E02.1080p.mkv", Path: "/2.mkv"},
+			{ID: "3", Name: "Friends.1x01.1080p.BluRay.mkv", Path: "/3.mkv"},
+		},
+	})
+	wantMeta := []string{
+		"Breaking Bad - S00E01 [1080p].mkv",
+		"Breaking Bad - S01E01-E02 [1080p].mkv",
+		"Friends - S01E01 [1080p].mkv",
+	}
+	for i, w := range wantMeta {
+		if rows[i].NewName != w {
+			t.Errorf("meta rename [%d] got %q, want %q", i, rows[i].NewName, w)
+		}
 	}
 }

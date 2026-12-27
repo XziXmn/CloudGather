@@ -103,7 +103,7 @@ export const MODULE_CATALOG: ModuleDef[] = [
 export const STRM_RENAME_PRESETS: Array<{ label: string; pattern: string }> = [
   { label: '括号网盘', pattern: '{short}{(,cloud,)}.strm' },
   { label: '横杠网盘', pattern: '{short}{-,cloud}.strm' },
-  { label: '含年份', pattern: '{title}{(,year,)}{se}{-,cloud}.strm' },
+  { label: '含年份', pattern: '{title}{(,year,)}{ ,se}{-,cloud}.strm' },
   { label: '仅加后缀', pattern: '{stem}{-,cloud}.strm' },
   { label: '保持原名', pattern: '{stem}.strm' },
 ]
@@ -117,9 +117,9 @@ export function previewStrmRename(
   const ext = dot >= 0 ? sampleFile.slice(dot + 1).toLowerCase() : ''
   const rawStem = dot >= 0 ? sampleFile.slice(0, dot) : sampleFile
   const noisePrefix = /^(?:\[[^\]]*\]|【[^】]*】)\s*/
-  const epRe = /(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))/i
+  const epRe = /(?:S(\d{1,2})E(\d{1,3})(?:[-_]?[Ee](\d{1,3})|-(\d{2,3})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))/i
   const qualityRe = /(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])/i
-  const techNoise = /(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])/i
+  const techNoise = /(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}(?:[-_]?[Ee]\d{1,3})?|\d{1,2}x\d{2,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])/i
   const editionNoise = /(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])/i
   const isDelim = (ch: string) => ch.charCodeAt(0) >= 0x80 || ' \t._-()[]/'.includes(ch)
   const trimLeftBracket = (str: string, pos: number) => {
@@ -139,13 +139,38 @@ export function previewStrmRename(
   const em = epRe.exec(s)
   let seasonNum = 0
   let episodeNum = 0
+  let episodeEnd = 0
+  let hasExplicitSeason = false
   let preNoiseEnd = s.length
   if (em) {
     preNoiseEnd = Math.min(preNoiseEnd, em.index)
-    if (em[1] && em[2]) { seasonNum = Number(em[1]); episodeNum = Number(em[2]) }
-    else if (em[3]) { seasonNum = 1; episodeNum = Number(em[3]) }
-    else if (em[4]) { seasonNum = 1; episodeNum = Number(em[4]) }
-    else if (em[5]) { seasonNum = 1; episodeNum = Number(em[5]) }
+    if (em[1] && em[2]) {
+      seasonNum = Number(em[1])
+      episodeNum = Number(em[2])
+      hasExplicitSeason = true
+      const endStr = em[3] || em[4]
+      if (endStr) {
+        const endNum = Number(endStr)
+        if (endNum > episodeNum && endNum - episodeNum <= 6) episodeEnd = endNum
+      }
+    } else if (em[5] && em[6]) {
+      seasonNum = Number(em[5])
+      episodeNum = Number(em[6])
+      hasExplicitSeason = true
+      if (em[7]) {
+        const endNum = Number(em[7])
+        if (endNum > episodeNum && endNum - episodeNum <= 6) episodeEnd = endNum
+      }
+    } else if (em[8]) {
+      seasonNum = 1
+      episodeNum = Number(em[8])
+    } else if (em[9]) {
+      seasonNum = 1
+      episodeNum = Number(em[9])
+    } else if (em[10]) {
+      seasonNum = 1
+      episodeNum = Number(em[10])
+    }
   }
   const tm = techNoise.exec(s)
   if (tm && tm.index < preNoiseEnd) preNoiseEnd = tm.index
@@ -213,11 +238,12 @@ export function previewStrmRename(
     }
   }
 
-  const season = episodeNum > 0 ? String(seasonNum > 0 ? seasonNum : 1).padStart(2, '0') : ''
+  const resolvedSeason = !hasExplicitSeason && seasonNum <= 0 ? 1 : Math.max(0, seasonNum)
+  const season = episodeNum > 0 ? String(resolvedSeason).padStart(2, '0') : ''
   const episode = episodeNum > 0 ? String(episodeNum).padStart(2, '0') : ''
-  const se = episode ? `S${season}E${episode}` : ''
+  const se = episode ? (episodeEnd > episodeNum ? `S${season}E${episode}-E${String(episodeEnd).padStart(2, '0')}` : `S${season}E${episode}`) : ''
   if (!title && !se) title = rawStem
-  const short = !title ? se : se ? (/[A-Za-z0-9]$/.test(title) ? `${title} ${se}` : `${title}${se}`) : title
+  const short = !title ? se : se ? (/[\p{Script=Latin}0-9]$/u.test(title) ? `${title} ${se}` : `${title}${se}`) : title
   const cloud = String(cfg.cloudLabel || '').trim() || fallbackCloud
   const vars: Record<string, string> = { stem: rawStem, name: sampleFile, ext, title, short, se, season, episode, year, quality, cloud, storage: cloud, driver: 'pan123' }
   const tpl = String(cfg.pattern ?? '').trim() || '{stem}.strm'

@@ -60,8 +60,8 @@ func (s *Server) validSession(r *http.Request) bool {
 		sid = c.Value
 	}
 	if sid == "" {
-		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-			sid = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			sid = strings.TrimSpace(auth[7:])
 		}
 	}
 	if sid == "" {

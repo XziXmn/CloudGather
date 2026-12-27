@@ -217,6 +217,7 @@ export function TaskModal() {
   const [saving, setSaving] = useState(false)
   const [jsonOpen, setJsonOpen] = useState(false)
   const [jsonText, setJsonText] = useState('')
+  const [customRenameSample, setCustomRenameSample] = useState('')
 
   const defStorageId = storages[0]?.id || 'local-default'
 
@@ -1227,6 +1228,20 @@ export function TaskModal() {
                   <div className="flex items-start justify-between gap-2">
                     <span className="shrink-0 text-muted-foreground">英文电影</span>
                     <code className="break-all text-right font-mono text-foreground">{previewStrmRename(enMvSample, pvCfg, autoCloud)}</code>
+                  </div>
+                  <div className="space-y-1.5 border-t border-border/60 pt-2">
+                    <KInput
+                      className="h-8 font-mono text-[11.5px]"
+                      value={customRenameSample}
+                      onChange={e => setCustomRenameSample(e.target.value)}
+                      placeholder="输入任意文件名试算，如 Friends.1x01.1080p.mkv 或 Breaking.Bad.S00E01.mkv"
+                    />
+                    {customRenameSample.trim() && (
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="shrink-0 text-muted-foreground">试算结果</span>
+                        <code className="break-all text-right font-mono text-primary">{previewStrmRename(customRenameSample.trim(), pvCfg, autoCloud)}</code>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

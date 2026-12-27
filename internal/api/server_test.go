@@ -350,4 +350,38 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	if mwAfter2.SignSecret != mwBefore.SignSecret {
 		t.Fatalf("mediawarp PATCH overwrote SignSecret: got %q want %q", mwAfter2.SignSecret, mwBefore.SignSecret)
 	}
+
+	// 10. Authorization header supports case-insensitive "bearer <token>" (RFC 7235)
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", strings.NewReader(`{"authEnabled":true,"adminPassword":"BearerCaseTest123"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"BearerCaseTest123"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("login failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/pipelines", nil)
+	req.Header.Set("Authorization", "bearer "+loginResp.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("lowercase bearer token rejected: %d %s", rec.Code, rec.Body.String())
+	}
+	// Logout with lowercase bearer must revoke session immediately
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/auth/logout", nil)
+	req.Header.Set("Authorization", "bearer "+loginResp.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/pipelines", nil)
+	req.Header.Set("Authorization", "bearer "+loginResp.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after lowercase bearer logout, got %d", rec.Code)
+	}
 }

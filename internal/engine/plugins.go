@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
@@ -347,12 +348,12 @@ func inferTitleFromRelPath(relPath string) string {
 	return ""
 }
 
-func endsWithASCIIAlphaNum(s string) bool {
+func endsWithLatinOrDigit(s string) bool {
 	if s == "" {
 		return false
 	}
-	b := s[len(s)-1]
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return r != utf8.RuneError && (unicode.Is(unicode.Latin, r) || unicode.IsDigit(r))
 }
 
 // BuildStrmFilename formats the output .strm filename respecting ext_name and ext_iso.
@@ -400,14 +401,18 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 			if maxLen < 0 {
 				maxLen = 0
 			}
-			rawTitle, year, season, episode, quality := ParseMediaInfo(videoName)
+			info := ParseMediaInfoFull(videoName)
+			rawTitle := info.Title
+			year := info.Year
+			quality := info.Quality
 			cleanedCandidate := ShortenMediaTitle(rawTitle, stripEn, 0)
 			if strings.TrimSpace(rawTitle) == "" || pureEpTitleRe.MatchString(strings.TrimSpace(rawTitle)) || cleanedCandidate == "" {
 				if fallbackDir := inferTitleFromRelPath(ctx.RelPath); fallbackDir != "" {
-					if dirTitle, dirYear, _, _, _ := ParseMediaInfo(fallbackDir + ".mkv"); dirTitle != "" {
-						rawTitle = dirTitle
+					dirInfo := ParseMediaInfoFull(fallbackDir + ".mkv")
+					if dirInfo.Title != "" {
+						rawTitle = dirInfo.Title
 						if year == "" {
-							year = dirYear
+							year = dirInfo.Year
 						}
 					} else {
 						rawTitle = fallbackDir
@@ -415,17 +420,7 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 				}
 			}
 			shortTitle := ShortenMediaTitle(rawTitle, stripEn, maxLen)
-			se := ""
-			seasonStr := ""
-			epStr := ""
-			if episode > 0 {
-				if season <= 0 {
-					season = 1
-				}
-				seasonStr = fmt.Sprintf("%02d", season)
-				epStr = fmt.Sprintf("%02d", episode)
-				se = fmt.Sprintf("S%sE%s", seasonStr, epStr)
-			}
+			se, seasonStr, epStr := FormatSeasonEpisode(info)
 			if shortTitle == "" && se == "" {
 				shortTitle = stem
 			}
@@ -433,7 +428,7 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 			if shortTitle == "" {
 				shortName = se
 			} else if se != "" {
-				if endsWithASCIIAlphaNum(shortTitle) {
+				if endsWithLatinOrDigit(shortTitle) {
 					shortName = shortTitle + " " + se
 				} else {
 					shortName = shortTitle + se
@@ -501,10 +496,19 @@ func ApplyContentRewrite(rawURL string, rewritePlugin ResolvedPlugin) string {
 // ExtractVideoCover saves a cover image next to a .strm file using cloud thumbnail or ffmpeg.
 // Returns (coverPath, created, err) where created is true only when a new image file was written.
 func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.Entry, dstDir string, thumbPlugin ResolvedPlugin) (string, bool, error) {
+	return ExtractVideoCoverWithStem(ctx, drv, entry, dstDir, "", thumbPlugin)
+}
+
+// ExtractVideoCoverWithStem saves a cover image using targetStem (when non-empty) so the cover
+// filename aligns with renamed/disambiguated .strm outputs.
+func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry storage.Entry, dstDir, targetStem string, thumbPlugin ResolvedPlugin) (string, bool, error) {
 	if !thumbPlugin.Enabled {
 		return "", false, nil
 	}
-	stem := strings.TrimSuffix(entry.Name, filepath.Ext(entry.Name))
+	stem := strings.TrimSpace(targetStem)
+	if stem == "" {
+		stem = strings.TrimSuffix(entry.Name, filepath.Ext(entry.Name))
+	}
 	tpl := strings.TrimSpace(cfgStr(thumbPlugin.Config, "template", "{name}.jpg"))
 	if tpl == "" {
 		tpl = "{name}.jpg"

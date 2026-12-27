@@ -9,16 +9,63 @@ import (
 	"unicode"
 )
 
+// MediaParsedInfo holds structured metadata parsed from a media filename.
+type MediaParsedInfo struct {
+	Title             string
+	Year              string
+	Season            int
+	Episode           int
+	EpisodeEnd        int
+	HasExplicitSeason bool
+	Quality           string
+	PartTag           string
+}
+
 var (
 	magicVarRe      = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
+	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})(?:[-_]?[Ee](\d{1,3})|-(\d{2,3})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
+	partTagRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(CD|Disc|Part)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])`)
 	yearDigitsRe    = regexp.MustCompile(`(?:19|20)\d{2}`)
 	qualityRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])`)
 	noisePrefixRe   = regexp.MustCompile(`^(?:\[[^\]]*\]|【[^】]*】)\s*`)
-	techNoiseRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
+	techNoiseRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}(?:[-_]?[Ee]\d{1,3})?|\d{1,2}x\d{2,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
 	editionNoiseRe  = regexp.MustCompile(`(?i)(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])`)
 	cjkLatinSplitRe = regexp.MustCompile(`^([\p{Han}][\p{Han}0-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
 )
+
+// StripMediaCompoundExt splits compound .<video>.strm suffixes cleanly from stem.
+func StripMediaCompoundExt(name string) (stem, ext string) {
+	low := strings.ToLower(name)
+	for _, compound := range []string{".iso.strm", ".mkv.strm", ".mp4.strm", ".avi.strm", ".mov.strm", ".ts.strm", ".m2ts.strm"} {
+		if strings.HasSuffix(low, compound) {
+			return name[:len(name)-len(compound)], name[len(name)-len(compound):]
+		}
+	}
+	ext = filepath.Ext(name)
+	return strings.TrimSuffix(name, ext), ext
+}
+
+// FormatSeasonEpisode renders canonical SxxExx (or SxxExx-Eyy for multi-episode files).
+func FormatSeasonEpisode(info MediaParsedInfo) (se, seasonStr, epStr string) {
+	if info.Episode <= 0 {
+		return "", "", ""
+	}
+	s := info.Season
+	if !info.HasExplicitSeason && s <= 0 {
+		s = 1
+	}
+	if s < 0 {
+		s = 0
+	}
+	seasonStr = fmt.Sprintf("%02d", s)
+	epStr = fmt.Sprintf("%02d", info.Episode)
+	if info.EpisodeEnd > info.Episode {
+		se = fmt.Sprintf("S%sE%s-E%02d", seasonStr, epStr, info.EpisodeEnd)
+	} else {
+		se = fmt.Sprintf("S%sE%s", seasonStr, epStr)
+	}
+	return se, seasonStr, epStr
+}
 
 func isTokenDelim(b byte) bool {
 	if b >= 0x80 {
@@ -85,7 +132,7 @@ func findReleaseYear(s string, maxEnd int) (year string, cutPos int) {
 	return year, cutPos
 }
 
-func extractCleanTitleAndYear(rawStem string) (clean, year string, season, episode int, quality string) {
+func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 	stem := strings.TrimSpace(rawStem)
 	// Remove leading release group tags like [Nekomoe] or 【压制组】
 	for {
@@ -96,27 +143,51 @@ func extractCleanTitleAndYear(rawStem string) (clean, year string, season, episo
 		stem = next
 	}
 	if m := qualityRe.FindStringSubmatch(stem); len(m) > 1 {
-		quality = strings.ToLower(m[1])
-		if quality == "4k" {
-			quality = "2160p"
+		q := strings.ToLower(m[1])
+		if q == "4k" {
+			q = "2160p"
 		}
+		info.Quality = q
+	}
+	if pm := partTagRe.FindStringSubmatch(stem); len(pm) > 2 {
+		info.PartTag = strings.ToUpper(pm[1]) + pm[2]
 	}
 	epPos := -1
 	if loc := epRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
 		epPos = loc[0]
 		m := epRe.FindStringSubmatch(stem)
-		if m[1] != "" && m[2] != "" {
-			season, _ = strconv.Atoi(m[1])
-			episode, _ = strconv.Atoi(m[2])
-		} else if m[3] != "" {
-			season = 1
-			episode, _ = strconv.Atoi(m[3])
-		} else if m[4] != "" {
-			season = 1
-			episode, _ = strconv.Atoi(m[4])
-		} else if m[5] != "" {
-			season = 1
-			episode, _ = strconv.Atoi(m[5])
+		switch {
+		case m[1] != "" && m[2] != "":
+			info.Season, _ = strconv.Atoi(m[1])
+			info.Episode, _ = strconv.Atoi(m[2])
+			info.HasExplicitSeason = true
+			endStr := m[3]
+			if endStr == "" {
+				endStr = m[4]
+			}
+			if endStr != "" {
+				if epEnd, err := strconv.Atoi(endStr); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 6 {
+					info.EpisodeEnd = epEnd
+				}
+			}
+		case m[5] != "" && m[6] != "":
+			info.Season, _ = strconv.Atoi(m[5])
+			info.Episode, _ = strconv.Atoi(m[6])
+			info.HasExplicitSeason = true
+			if m[7] != "" {
+				if epEnd, err := strconv.Atoi(m[7]); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 6 {
+					info.EpisodeEnd = epEnd
+				}
+			}
+		case m[8] != "":
+			info.Season = 1
+			info.Episode, _ = strconv.Atoi(m[8])
+		case m[9] != "":
+			info.Season = 1
+			info.Episode, _ = strconv.Atoi(m[9])
+		case m[10] != "":
+			info.Season = 1
+			info.Episode, _ = strconv.Atoi(m[10])
 		}
 	}
 	preNoiseEnd := len(stem)
@@ -127,6 +198,7 @@ func extractCleanTitleAndYear(rawStem string) (clean, year string, season, episo
 		preNoiseEnd = loc[0]
 	}
 	year, yearCutPos := findReleaseYear(stem, preNoiseEnd)
+	info.Year = year
 	cutPos := preNoiseEnd
 	if yearCutPos >= 0 && yearCutPos < cutPos {
 		cutPos = yearCutPos
@@ -139,11 +211,12 @@ func extractCleanTitleAndYear(rawStem string) (clean, year string, season, episo
 			}
 		}
 	}
-	clean = stem[:cutPos]
+	clean := stem[:cutPos]
 	clean = strings.ReplaceAll(strings.ReplaceAll(clean, ".", " "), "_", " ")
 	clean = strings.Join(strings.Fields(clean), " ")
 	clean = strings.Trim(clean, " .-_·:：([{【")
-	return clean, year, season, episode, quality
+	info.Title = clean
+	return info
 }
 
 // RenderMagicTemplate expands {prefix,var:pad,suffix} expressions cleanly.
@@ -184,21 +257,28 @@ func RenderMagicTemplate(tpl string, vars map[string]string) string {
 	})
 }
 
-// ParseMediaInfo extracts best-effort title, year, season, episode, quality from filename.
-func ParseMediaInfo(filename string) (title, year string, season, episode int, quality string) {
+// ParseMediaInfoFull extracts structured title, year, season/episode (including S00 specials,
+// multi-episode ranges, 1x01), quality, and disc/part tag from a media filename.
+func ParseMediaInfoFull(filename string) MediaParsedInfo {
 	ext := filepath.Ext(filename)
 	stem := strings.TrimSuffix(filename, ext)
-	clean, year, season, episode, quality := extractCleanTitleAndYear(stem)
-	if clean == "" {
-		clean = stem
+	info := extractCleanTitleAndYear(stem)
+	if info.Title == "" {
+		info.Title = stem
 	}
-	return clean, year, season, episode, quality
+	return info
+}
+
+// ParseMediaInfo extracts best-effort title, year, season, episode, quality from filename.
+func ParseMediaInfo(filename string) (title, year string, season, episode int, quality string) {
+	info := ParseMediaInfoFull(filename)
+	return info.Title, info.Year, info.Season, info.Episode, info.Quality
 }
 
 // ShortenMediaTitle trims release noise, optional trailing English subtitle after a Chinese main title,
 // and enforces a safe rune-level max length (word-boundary aware for Latin titles).
 func ShortenMediaTitle(rawTitle string, stripEnglishAlias bool, maxRunes int) string {
-	s, _, _, _, _ := extractCleanTitleAndYear(rawTitle)
+	s := extractCleanTitleAndYear(rawTitle).Title
 	if stripEnglishAlias && hasHanRune(s) {
 		if m := cjkLatinSplitRe.FindStringSubmatch(s); len(m) > 1 {
 			cand := strings.Trim(strings.TrimSpace(m[1]), " .-_·:：—")
@@ -301,22 +381,14 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		compiled, _ = regexp.Compile(req.RegexFind)
 	}
 
-	splitCompoundExt := func(name string) (stem, ext string) {
-		low := strings.ToLower(name)
-		for _, compound := range []string{".iso.strm", ".mkv.strm", ".mp4.strm"} {
-			if strings.HasSuffix(low, compound) {
-				return name[:len(name)-len(compound)], name[len(name)-len(compound):]
-			}
-		}
-		ext = filepath.Ext(name)
-		return strings.TrimSuffix(name, ext), ext
-	}
-
 	for _, f := range req.Files {
-		stem, ext := splitCompoundExt(f.Name)
-		title, year, season, ep, quality := ParseMediaInfo(stem + ext)
-		hasEpisode := ep > 0
-		hasSE := strings.Contains(strings.ToUpper(f.Name), "S00E") || (season > 0 && hasEpisode)
+		stem, ext := StripMediaCompoundExt(f.Name)
+		info := ParseMediaInfoFull(stem + ext)
+		title := info.Title
+		year := info.Year
+		quality := info.Quality
+		hasEpisode := info.Episode > 0
+		se, seasonStr, epStr := FormatSeasonEpisode(info)
 		if req.PickedTitle != "" {
 			title = req.PickedTitle
 		}
@@ -331,10 +403,6 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		if req.PickedTMDBID > 0 {
 			tmdbStr = strconv.Itoa(req.PickedTMDBID)
 		}
-		// Preserve S00 specials; only default missing season to 1 when an episode exists.
-		if !hasSE && hasEpisode {
-			season = 1
-		}
 		next := f.Name
 		switch req.Mode {
 		case "meta":
@@ -343,7 +411,7 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				base = fmt.Sprintf("%s (%s)", title, year)
 			}
 			if hasEpisode {
-				base += fmt.Sprintf(" - S%02dE%02d", season, ep)
+				base += " - " + se
 			}
 			if quality != "" {
 				base += fmt.Sprintf(" [%s]", quality)
@@ -358,18 +426,13 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 					tpl = "{title}{ (,year,)}"
 				}
 			}
-			epStr := ""
-			seasonStr := ""
-			if hasEpisode {
-				epStr = strconv.Itoa(ep)
-				seasonStr = strconv.Itoa(season)
-			}
 			vars := map[string]string{
 				"title":          title,
 				"title_original": origTitle,
 				"orig":           stem,
 				"ext":            strings.TrimPrefix(ext, "."),
 				"year":           year,
+				"se":             se,
 				"season":         seasonStr,
 				"episode":        epStr,
 				"quality":        quality,

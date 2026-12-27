@@ -663,7 +663,7 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 		}
 	case "ext_name":
 		return []PluginField{
-			{Key: "pattern", Label: "文件名模板（例如 {short}{(,cloud,)}.strm 或 {short}{-,cloud}.strm）", Val: strDefault(cfg["pattern"], "{stem}.strm")},
+			{Key: "pattern", Label: "文件名模板（例如 {short}{(,cloud,)}.strm 或 {short}{-,cloud}.strm）", Val: strDefault(cfg["pattern"], "{short}{(,cloud,)}.strm")},
 			{Key: "cloudLabel", Label: "自定义网盘标签（留空自动识别来源存储，如 123pan / 光鸭）", Val: strDefault(cfg["cloudLabel"], "")},
 			{Key: "maxTitleLen", Label: "片名最大字数（0 不截断）", Val: strDefault(cfg["maxTitleLen"], "24")},
 			{Key: "stripEnglishAlias", Label: "中文片名去除附带英文译名（纯英文自动保留）", Type: "bool", Val: boolDefault(cfg["stripEnglishAlias"], true)},
