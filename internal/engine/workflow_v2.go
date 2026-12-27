@@ -239,6 +239,26 @@ func (r *Runner) executeWorkflowV2(
 			}
 		}
 
+		// Respect explicit task-level delay override when neither rate_limit modifier nor pluginOverride is set.
+		hasRateLimitMod := false
+		for _, mod := range node.Modifiers {
+			if mod.Type == "rate_limit" {
+				hasRateLimitMod = true
+				break
+			}
+		}
+		if p.Filter.Override && p.Filter.DelayMs > 0 && !hasRateLimitMod && p.PluginOverrides["ext_delay"] == nil {
+			minD := p.Filter.DelayMs
+			if p.Filter.Jitter {
+				minD = p.Filter.DelayMs / 2
+			}
+			nodePlugins["ext_delay"] = ResolvedPlugin{
+				ID:      "ext_delay",
+				Enabled: true,
+				Config:  map[string]any{"minMs": minD, "maxMs": p.Filter.DelayMs},
+			}
+		}
+
 		// Apply single-run Webhook overrides after node modifiers (highest priority, merge without wiping existing keys).
 		nodeP := p
 		var overridePlugins map[string]map[string]any
@@ -525,7 +545,11 @@ func (r *Runner) executeWorkflowV2(
 			rec.Fail += failCnt
 			rec.BytesTotal += bytesSum
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
-			prevFailed = false
+			if ctx.Err() != nil || (len(filtered) > 0 && okCnt == 0 && skipCnt == 0 && failCnt > 0) {
+				prevFailed = true
+			} else {
+				prevFailed = false
+			}
 
 		case "strm_gen":
 			updateStep("strm")
@@ -565,11 +589,16 @@ func (r *Runner) executeWorkflowV2(
 			if f := cfgStr(node.Config, "format", ""); f != "" {
 				runP.Strm.Format = f
 			}
-			if cb := cfgStr(node.Config, "customBase", ""); cb != "" {
-				runP.Strm.CustomBase = cb
+			// Isolate per-node customBase/overrideServer so multiple strm_gen nodes never leak values across each other.
+			if rawCB, exists := node.Config["customBase"]; exists {
+				runP.Strm.CustomBase = strings.TrimSpace(fmt.Sprint(rawCB))
+			} else if len(wf.Nodes) > 1 {
+				runP.Strm.CustomBase = ""
 			}
-			if osrv := cfgStr(node.Config, "overrideServer", ""); osrv != "" {
-				runP.Strm.OverrideServer = osrv
+			if rawOS, exists := node.Config["overrideServer"]; exists {
+				runP.Strm.OverrideServer = strings.TrimSpace(fmt.Sprint(rawOS))
+			} else if len(wf.Nodes) > 1 {
+				runP.Strm.OverrideServer = ""
 			}
 			if st := cfgStr(node.Config, "structure", ""); st != "" {
 				runP.Strm.Structure = st
@@ -648,7 +677,7 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已提取封面 %d 张", ss.CoversExtracted))
 			}
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
-			prevFailed = false
+			prevFailed = ctx.Err() != nil
 
 		case "metadata_scrape":
 			updateStep("metadata")
@@ -808,7 +837,7 @@ func (r *Runner) executeWorkflowV2(
 				}
 			}
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
-			prevFailed = false
+			prevFailed = ctx.Err() != nil
 
 		case "metadata_complete":
 			updateStep("metadata")

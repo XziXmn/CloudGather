@@ -1339,6 +1339,7 @@ export function TaskModal() {
                 ]}
               />
               <SwitchRow title="顺便删除已空的上级文件夹" checked={activeModObj.config.removeEmptyParent !== false} onCheckedChange={v => updateModCfg({ removeEmptyParent: v })} />
+              <SwitchRow title="清理仅含附属文件的非空父目录（绝不删除含视频目录）" checked={Boolean(activeModObj.config.forceRemoveNonEmpty)} onCheckedChange={v => updateModCfg({ forceRemoveNonEmpty: v })} />
             </div>
           )}
         </div>

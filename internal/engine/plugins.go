@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -654,11 +655,27 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	return coverPath, true, nil
 }
 
-// NotifyFnosRefresh calls fnOS media server refresh and surfaces token expiration explicitly.
+var (
+	fnosDebounceMu  sync.Mutex
+	fnosLastRefresh = make(map[string]time.Time)
+)
+
+// NotifyFnosRefresh calls fnOS media server refresh with optional per-(host,path) debounce
+// and surfaces token expiration explicitly.
 func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackServer store.MediaServer, targetPath string) error {
 	host := strings.TrimRight(cfgNonEmptyStr(fnosPlugin.Config, "host", fallbackServer.Host), "/")
 	if host == "" {
 		return fmt.Errorf("未配置飞牛影视服务地址")
+	}
+	debounceSec := cfgInt(fnosPlugin.Config, "debounce", 8)
+	debKey := strings.ToLower(host) + "|" + targetPath
+	if debounceSec > 0 {
+		fnosDebounceMu.Lock()
+		last, ok := fnosLastRefresh[debKey]
+		fnosDebounceMu.Unlock()
+		if ok && time.Since(last) < time.Duration(debounceSec)*time.Second {
+			return nil
+		}
 	}
 	token := cfgNonEmptyStr(fnosPlugin.Config, "token", fallbackServer.APIKey)
 	endpoint := host + "/api/v1/library/refresh"
@@ -682,6 +699,14 @@ func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackS
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("飞牛影视刷新失败（HTTP %d）", resp.StatusCode)
+	}
+	if debounceSec > 0 {
+		fnosDebounceMu.Lock()
+		if len(fnosLastRefresh) > 1024 {
+			fnosLastRefresh = make(map[string]time.Time)
+		}
+		fnosLastRefresh[debKey] = time.Now()
+		fnosDebounceMu.Unlock()
 	}
 	return nil
 }

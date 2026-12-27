@@ -68,8 +68,46 @@ type Runner struct {
 	emit    EventFunc
 	mu      sync.Mutex
 	wg      sync.WaitGroup
-	running map[string]context.CancelFunc
-	queues  map[string][]queuedRun
+	running    map[string]context.CancelFunc
+	queues     map[string][]queuedRun
+	execMu     sync.Mutex
+	activeExec int
+}
+
+func (r *Runner) acquireGlobalSlot(ctx context.Context) (func(), bool) {
+	sys, _ := r.db.GetSystemSettings()
+	limit := sys.MaxTasks
+	if limit < 1 {
+		limit = 4
+	}
+	if limit > 16 {
+		limit = 16
+	}
+	for {
+		r.execMu.Lock()
+		if r.activeExec < limit {
+			r.activeExec++
+			r.execMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					r.execMu.Lock()
+					if r.activeExec > 0 {
+						r.activeExec--
+					}
+					r.execMu.Unlock()
+				})
+			}, true
+		}
+		r.execMu.Unlock()
+		t := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return func() {}, false
+		case <-t.C:
+		}
+	}
 }
 
 func NewRunner(db *store.DB, emit EventFunc) *Runner {
@@ -304,6 +342,16 @@ func (r *Runner) log(runID, taskID, taskName, lvl, msg string) {
 
 func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRecord, subpath string, forceOverwrite bool, overrides *RunOverrides) (retRec store.RunRecord) {
 	start := time.Now()
+	releaseSlot, slotOK := r.acquireGlobalSlot(ctx)
+	if !slotOK {
+		rec.Status = "cancelled"
+		rec.Detail = "等待全局并发槽位时已取消"
+		rec.Duration = time.Since(start).Round(time.Second).String()
+		_ = r.db.FinishRun(rec)
+		r.emit("run", rec)
+		return rec
+	}
+	defer releaseSlot()
 	defer func() {
 		if pv := recover(); pv != nil {
 			errMsg := fmt.Sprintf("任务执行发生内部异常：%v", pv)
@@ -1439,9 +1487,11 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 	// Optionally remove empty parent directories up to maxParentDepth strictly inside task's source directory.
 	if p, err := db.GetPipeline(item.TaskID); err == nil {
 		removeParent := p.Backup.RemoveEmptyParent
+		forceNonEmpty := p.Backup.ForceRemoveNonEmpty
 		depth := p.Backup.MaxParentDepth
 		if cleanupMod, hasC := HasModule(NormalizePipelineModules(p), "source_cleanup"); hasC {
 			removeParent = cfgBool(cleanupMod.Config, "removeEmptyParent", removeParent)
+			forceNonEmpty = cfgBool(cleanupMod.Config, "forceRemoveNonEmpty", forceNonEmpty)
 			if _, ok := cleanupMod.Config["maxParentDepth"]; ok {
 				depth = cfgInt(cleanupMod.Config, "maxParentDepth", depth)
 			}
@@ -1460,8 +1510,29 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 					break
 				}
 				entries, err := os.ReadDir(cur)
-				if err != nil || len(entries) > 0 {
+				if err != nil {
 					break
+				}
+				if len(entries) > 0 {
+					if !forceNonEmpty {
+						break
+					}
+					// Safety guardrail: only force-remove directories containing strictly non-video sidecars.
+					hasVideoOrDir := false
+					for _, e := range entries {
+						if e.IsDir() || storage.DetectKind(e.Name(), false) == "video" {
+							hasVideoOrDir = true
+							break
+						}
+					}
+					if hasVideoOrDir {
+						break
+					}
+					if err := os.RemoveAll(cur); err != nil {
+						break
+					}
+					cur = filepath.Dir(cur)
+					continue
 				}
 				if err := os.Remove(cur); err != nil {
 					break

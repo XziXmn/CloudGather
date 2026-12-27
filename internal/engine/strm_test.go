@@ -1506,3 +1506,149 @@ func TestFullAuditRegressions(t *testing.T) {
 		t.Fatalf("expected 0-byte remote target blocked, got del=%d blk=%d", del, blk)
 	}
 }
+
+func TestNight1EngineConcurrencyAndPriorities(t *testing.T) {
+	// 1. Priority: strmOpts.MediaExts / taskFilter > ext_scan > sys.MediaExts
+	sys := store.DefaultSystemSettings()
+	sys.MediaExts = []string{"mp4"}
+	scanP := ResolvedPlugin{ID: "ext_scan", Enabled: true, Config: map[string]any{"mediaExts": "avi", "copyExts": "nfo", "minSizeMB": "50"}}
+	if got := resolveEffectiveMediaExts(store.FilterOptions{ExtMode: "include", Exts: []string{"mkv"}}, sys, scanP, store.StrmOptions{}); len(got) != 1 || got[0] != "mkv" {
+		t.Fatalf("expected taskFilter include to beat ext_scan, got %v", got)
+	}
+	if got := resolveEffectiveMediaExts(store.FilterOptions{ExtMode: "include", Exts: []string{"mkv"}}, sys, scanP, store.StrmOptions{MediaExts: []string{"ts"}}); len(got) != 1 || got[0] != "ts" {
+		t.Fatalf("expected strmOpts.MediaExts to beat taskFilter & ext_scan, got %v", got)
+	}
+	if got := resolveEffectiveCopyExts(sys, scanP, store.StrmOptions{Sub: true}, map[string]any{"sub": true, "img": false, "nfo": false, "other": false}); len(got) == 0 || !containsExt(got, "a.srt") {
+		t.Fatalf("expected explicit sidecar_sync module to beat ext_scan copyExts, got %v", got)
+	}
+	if !matchMediaSize(storage.Entry{Name: "a.mkv", SizeByte: 2 * 1024 * 1024}, store.FilterOptions{MinSize: "1", MinUnit: "MB"}, sys, scanP) {
+		t.Fatalf("expected task MinSize=1MB to beat ext_scan minSizeMB=50")
+	}
+
+	// 2. Concurrent walkWithDirMtimeCheck with scanConc=4 (race-free)
+	wDir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		sub := filepath.Join(wDir, fmt.Sprintf("dir_%d", i))
+		_ = os.MkdirAll(sub, 0o755)
+		_ = os.WriteFile(filepath.Join(sub, fmt.Sprintf("movie_%d.mkv", i)), []byte("v"), 0o644)
+	}
+	wRes := walkWithDirMtimeCheck(
+		context.Background(), storage.NewLocalDriver(wDir, false, ""), "/", "", false,
+		ResolvedPlugin{}, nil, nil, ResolvedPlugin{}, 0, false, 4,
+	)
+	if !wRes.complete || len(wRes.files) != 6 {
+		t.Fatalf("concurrent walk mismatch: complete=%v files=%d errs=%v", wRes.complete, len(wRes.files), wRes.errors)
+	}
+
+	// 3. NotifyFnosRefresh debounce (8s deduplicates identical path; debounce=0 always fires)
+	var hits int
+	var hMu sync.Mutex
+	fnosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hMu.Lock()
+		hits++
+		hMu.Unlock()
+		w.WriteHeader(200)
+	}))
+	defer fnosSrv.Close()
+	fnosP := ResolvedPlugin{ID: "ext_fnos", Enabled: true, Config: map[string]any{"host": fnosSrv.URL, "token": "t", "debounce": "8"}}
+	_ = NotifyFnosRefresh(context.Background(), fnosP, store.MediaServer{}, "/deb_a")
+	_ = NotifyFnosRefresh(context.Background(), fnosP, store.MediaServer{}, "/deb_a")
+	_ = NotifyFnosRefresh(context.Background(), fnosP, store.MediaServer{}, "/deb_b")
+	fnosNoDeb := ResolvedPlugin{ID: "ext_fnos", Enabled: true, Config: map[string]any{"host": fnosSrv.URL, "token": "t", "debounce": "0"}}
+	_ = NotifyFnosRefresh(context.Background(), fnosNoDeb, store.MediaServer{}, "/deb_a")
+	hMu.Lock()
+	gotHits := hits
+	hMu.Unlock()
+	if gotHits != 3 {
+		t.Fatalf("expected 3 fnOS HTTP calls (1 deduped), got %d", gotHits)
+	}
+
+	// 4. forceRemoveNonEmpty removes sidecar-only parent dir, preserves dir containing another video
+	fDir := t.TempDir()
+	fSrc := filepath.Join(fDir, "src")
+	fDst := filepath.Join(fDir, "dst")
+	sideOnlyDir := filepath.Join(fSrc, "MovieSidecarOnly")
+	vidKeepDir := filepath.Join(fSrc, "SeriesKeepVideo")
+	_ = os.MkdirAll(sideOnlyDir, 0o755)
+	_ = os.MkdirAll(vidKeepDir, 0o755)
+	_ = os.MkdirAll(fDst, 0o755)
+
+	sideVid := filepath.Join(sideOnlyDir, "a.mkv")
+	_ = os.WriteFile(sideVid, []byte("hello"), 0o644)
+	_ = os.WriteFile(filepath.Join(sideOnlyDir, "poster.jpg"), []byte("img"), 0o644)
+	_ = os.WriteFile(filepath.Join(fDst, "a.mkv"), []byte("hello"), 0o644)
+
+	seriesVid1 := filepath.Join(vidKeepDir, "ep1.mkv")
+	_ = os.WriteFile(seriesVid1, []byte("hello"), 0o644)
+	_ = os.WriteFile(filepath.Join(vidKeepDir, "ep2.mkv"), []byte("other"), 0o644)
+	_ = os.WriteFile(filepath.Join(fDst, "ep1.mkv"), []byte("hello"), 0o644)
+
+	db, err := store.Open(filepath.Join(fDir, "n1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stSrc, _ := db.SaveStorage(store.Storage{Name: "SRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: fSrc}})
+	stDst, _ := db.SaveStorage(store.Storage{Name: "DST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: fDst}})
+	pl, _ := db.SavePipeline(store.Pipeline{
+		Name: "ForceClean", Enabled: true, SrcStorage: stSrc.ID, SrcPath: "/", DstStorage: stDst.ID, DstPath: "/",
+		Backup: store.BackupOptions{RemoveEmptyParent: true, MaxParentDepth: 1, ForceRemoveNonEmpty: true},
+	})
+	id1, _ := db.EnqueueCleanup(store.CleanupItem{TaskID: pl.ID, Task: pl.Name, File: sideVid, TargetRef: stDst.ID + ":/a.mkv", ExpectedSize: 5, Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready"})
+	id2, _ := db.EnqueueCleanup(store.CleanupItem{TaskID: pl.ID, Task: pl.Name, File: seriesVid1, TargetRef: stDst.ID + ":/ep1.mkv", ExpectedSize: 5, Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready"})
+	del, blk := VerifyAndDeleteCleanup(db, []int64{id1, id2})
+	if del != 2 || blk != 0 {
+		t.Fatalf("expected 2 cleaned 0 blocked, got del=%d blk=%d", del, blk)
+	}
+	if _, err := os.Stat(sideOnlyDir); !os.IsNotExist(err) {
+		t.Fatalf("expected sidecar-only parent dir removed when forceRemoveNonEmpty=true")
+	}
+	if _, err := os.Stat(vidKeepDir); err != nil {
+		t.Fatalf("expected series dir containing ep2.mkv preserved: %v", err)
+	}
+
+	// 5. Multiple strm_gen nodes isolate customBase; all-failed file_sync skips downstream prev node
+	mDir := t.TempDir()
+	mSrc := filepath.Join(mDir, "src")
+	mDst1 := filepath.Join(mDir, "dst1")
+	mDst2 := filepath.Join(mDir, "dst2")
+	for _, d := range []string{mSrc, mDst1, mDst2} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(mSrc, "Film.mkv"), []byte("video"), 0o644)
+	mStSrc, _ := db.SaveStorage(store.Storage{Name: "MSRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: mSrc}})
+	mStDst1, _ := db.SaveStorage(store.Storage{Name: "MDST1", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: mDst1}})
+	mStDst2, _ := db.SaveStorage(store.Storage{Name: "MDST2", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: mDst2}})
+	mp, _ := db.SavePipeline(store.Pipeline{
+		Name: "MultiStrmIsolate", Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID: "s1", Type: "strm_gen", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: mStSrc.ID, Path: "/"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: mStDst1.ID, Path: "/"},
+					Config: map[string]any{"format": "custom", "customBase": "https://cdn-a.example"},
+				},
+				{
+					ID: "s2", Type: "strm_gen", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: mStSrc.ID, Path: "/"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: mStDst2.ID, Path: "/"},
+					Config: map[string]any{"format": "path"},
+				},
+			},
+		},
+	})
+	rec, err := NewRunner(db, nil).Run(context.Background(), mp.ID, "test", "", false, true)
+	if err != nil || rec.Fail > 0 {
+		t.Fatalf("multi strm_gen run failed: rec=%+v err=%v", rec, err)
+	}
+	b1, _ := os.ReadFile(filepath.Join(mDst1, "Film.strm"))
+	b2, _ := os.ReadFile(filepath.Join(mDst2, "Film.strm"))
+	if !strings.HasPrefix(string(b1), "https://cdn-a.example") {
+		t.Fatalf("expected node1 customBase https://cdn-a.example, got %q", string(b1))
+	}
+	if strings.Contains(string(b2), "cdn-a.example") {
+		t.Fatalf("node2 leaked node1 customBase: %q", string(b2))
+	}
+}

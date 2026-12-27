@@ -296,16 +296,17 @@ func BuildStrmContentContext(
 }
 
 func resolveEffectiveMediaExts(taskFilter store.FilterOptions, sys store.SystemSettings, scanPlugin ResolvedPlugin, strmOpts store.StrmOptions) []string {
-	if scanPlugin.Enabled {
-		if list := splitCSV(cfgStr(scanPlugin.Config, "mediaExts", "")); len(list) > 0 {
-			return normalizeExts(list)
-		}
-	}
+	// Priority: webhook/node override > task explicit filter > global ext_scan > system default > built-in.
 	if len(strmOpts.MediaExts) > 0 {
 		return normalizeExts(strmOpts.MediaExts)
 	}
 	if taskFilter.ExtMode == "include" && len(taskFilter.Exts) > 0 {
 		return normalizeExts(taskFilter.Exts)
+	}
+	if scanPlugin.Enabled {
+		if list := splitCSV(cfgStr(scanPlugin.Config, "mediaExts", "")); len(list) > 0 {
+			return normalizeExts(list)
+		}
 	}
 	if len(sys.MediaExts) > 0 {
 		return normalizeExts(sys.MediaExts)
@@ -314,13 +315,14 @@ func resolveEffectiveMediaExts(taskFilter store.FilterOptions, sys store.SystemS
 }
 
 func resolveEffectiveCopyExts(sys store.SystemSettings, scanPlugin ResolvedPlugin, strmOpts store.StrmOptions, sidecarCfg map[string]any) []string {
-	if scanPlugin.Enabled {
+	// Priority: webhook explicit copyExts > workflow sidecar_sync module > global ext_scan > task flags > system default.
+	if len(strmOpts.CopyExts) > 0 {
+		return normalizeExts(strmOpts.CopyExts)
+	}
+	if sidecarCfg == nil && scanPlugin.Enabled {
 		if list := splitCSV(cfgStr(scanPlugin.Config, "copyExts", "")); len(list) > 0 {
 			return normalizeExts(list)
 		}
-	}
-	if len(strmOpts.CopyExts) > 0 {
-		return normalizeExts(strmOpts.CopyExts)
 	}
 	subOn := strmOpts.Sub
 	imgOn := strmOpts.Img
@@ -418,27 +420,27 @@ func parseSizeBytes(val, unit string) int64 {
 }
 
 // matchMediaSize checks min/max thresholds while exempting .cas instant-link files (SmartStrm v0.4.12).
+// Priority: task override/explicit filter > global ext_scan > system default.
 func matchMediaSize(f storage.Entry, taskFilter store.FilterOptions, sys store.SystemSettings, scanPlugin ResolvedPlugin) bool {
 	if strings.EqualFold(filepath.Ext(f.Name), ".cas") {
 		return true
 	}
-	var minB, maxB int64
+	minB := parseSizeBytes(taskFilter.MinSize, taskFilter.MinUnit)
+	maxB := parseSizeBytes(taskFilter.MaxSize, taskFilter.MaxUnit)
 	if scanPlugin.Enabled {
-		if mb := cfgInt(scanPlugin.Config, "minSizeMB", 0); mb > 0 {
-			minB = int64(mb) * 1024 * 1024
+		if minB == 0 {
+			if mb := cfgInt(scanPlugin.Config, "minSizeMB", 0); mb > 0 {
+				minB = int64(mb) * 1024 * 1024
+			}
 		}
-		if mb := cfgInt(scanPlugin.Config, "maxSizeMB", 0); mb > 0 {
-			maxB = int64(mb) * 1024 * 1024
-		}
-	}
-	if minB == 0 {
-		minB = parseSizeBytes(taskFilter.MinSize, taskFilter.MinUnit)
-		if minB == 0 && sys.MediaMinSizeMB > 0 {
-			minB = int64(sys.MediaMinSizeMB) * 1024 * 1024
+		if maxB == 0 {
+			if mb := cfgInt(scanPlugin.Config, "maxSizeMB", 0); mb > 0 {
+				maxB = int64(mb) * 1024 * 1024
+			}
 		}
 	}
-	if maxB == 0 {
-		maxB = parseSizeBytes(taskFilter.MaxSize, taskFilter.MaxUnit)
+	if minB == 0 && sys.MediaMinSizeMB > 0 {
+		minB = int64(sys.MediaMinSizeMB) * 1024 * 1024
 	}
 	if minB > 0 && f.SizeByte > 0 && f.SizeByte < minB {
 		return false
@@ -484,68 +486,179 @@ func walkWithDirMtimeCheck(
 	delayPlugin ResolvedPlugin,
 	fallbackDelayMs int,
 	jitter bool,
+	scanConc int,
 ) walkResult {
 	res := walkResult{
 		dirEntries: make(map[string][]storage.Entry),
 		dirMtimes:  make(map[string]int64),
 		complete:   true,
 	}
+	if scanConc > 8 {
+		scanConc = 8
+	}
 	visited := make(map[string]bool)
+	skipMode := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude")))
 
-	var walk func(cur string, depth int)
-	walk = func(cur string, depth int) {
-		if depth > 24 || visited[cur] || ctx.Err() != nil {
-			if ctx.Err() != nil {
-				res.complete = false
-			}
-			return
-		}
-		visited[cur] = true
-		items, err := srcDrv.List(ctx, cur)
-		// SmartStrm v0.4.7: delay even when listing fails.
-		ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
-		if err != nil {
-			res.complete = false
-			res.errors = append(res.errors, fmt.Sprintf("%s: %s", cur, SanitizeErrForLog(err)))
-			return
-		}
-		res.dirEntries[cur] = items
-		for _, it := range items {
-			if ctx.Err() != nil {
-				res.complete = false
+	if scanConc <= 1 {
+		var walk func(cur string, depth int)
+		walk = func(cur string, depth int) {
+			if depth > 24 || visited[cur] || ctx.Err() != nil {
+				if ctx.Err() != nil {
+					res.complete = false
+				}
 				return
 			}
-			if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
-				continue
+			visited[cur] = true
+			items, err := srcDrv.List(ctx, cur)
+			// SmartStrm v0.4.7: delay even when listing fails.
+			ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
+			if err != nil {
+				res.complete = false
+				res.errors = append(res.errors, fmt.Sprintf("%s: %s", cur, SanitizeErrForLog(err)))
+				return
 			}
-			// SmartStrm: keyword filter in "include" mode must still descend into directories to match nested files.
-			skipMode := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude")))
-			if !it.IsDir || skipMode != "include" {
-				if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+			res.dirEntries[cur] = items
+			for _, it := range items {
+				if ctx.Err() != nil {
+					res.complete = false
+					return
+				}
+				if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
 					continue
 				}
+				if !it.IsDir || skipMode != "include" {
+					if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+						continue
+					}
+				}
+				if it.IsDir {
+					res.dirMtimes[it.Path] = it.MtimeNs
+					if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
+						rel := relUnderRoot(it.Path, scanRoot, it.Name)
+						localDir := filepath.Join(localDstRoot, filepath.FromSlash(rel))
+						if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
+							if it.MtimeNs <= info.ModTime().UnixNano() {
+								res.prunedDirs++
+								res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
+								continue
+							}
+						}
+					}
+					walk(it.Path, depth+1)
+				} else {
+					res.files = append(res.files, it)
+				}
 			}
-			if it.IsDir {
-				res.dirMtimes[it.Path] = it.MtimeNs
-				// Only prune leaf directories (no local subdirs) to avoid silently skipping nested subtree updates.
-				if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
-					rel := relUnderRoot(it.Path, scanRoot, it.Name)
-					localDir := filepath.Join(localDstRoot, filepath.FromSlash(rel))
-					if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
-						if it.MtimeNs <= info.ModTime().UnixNano() {
-							res.prunedDirs++
-							res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
+		}
+		walk(scanRoot, 0)
+		return res
+	}
+
+	// Strict bounded worker pool for concurrent directory listing (zero deadlock, race-free).
+	type scanJob struct {
+		dir   string
+		depth int
+	}
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	queue := []scanJob{{dir: scanRoot, depth: 0}}
+	visited[scanRoot] = true
+	active := 0
+	var wg sync.WaitGroup
+	for i := 0; i < scanConc; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for len(queue) == 0 && active > 0 {
+					cond.Wait()
+				}
+				if len(queue) == 0 && active == 0 {
+					mu.Unlock()
+					return
+				}
+				job := queue[0]
+				queue = queue[1:]
+				active++
+				mu.Unlock()
+
+				if ctx.Err() != nil {
+					mu.Lock()
+					res.complete = false
+					active--
+					cond.Broadcast()
+					mu.Unlock()
+					continue
+				}
+				items, err := srcDrv.List(ctx, job.dir)
+				ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
+
+				var subJobs []scanJob
+				var localFiles []storage.Entry
+				localMtimes := make(map[string]int64)
+				var localPruned []string
+				prunedCnt := 0
+				if err == nil {
+					for _, it := range items {
+						if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
 							continue
+						}
+						if !it.IsDir || skipMode != "include" {
+							if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+								continue
+							}
+						}
+						if it.IsDir {
+							localMtimes[it.Path] = it.MtimeNs
+							if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
+								rel := relUnderRoot(it.Path, scanRoot, it.Name)
+								localDir := filepath.Join(localDstRoot, filepath.FromSlash(rel))
+								if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
+									if it.MtimeNs <= info.ModTime().UnixNano() {
+										prunedCnt++
+										localPruned = append(localPruned, localDir)
+										continue
+									}
+								}
+							}
+							if job.depth+1 <= 24 {
+								subJobs = append(subJobs, scanJob{dir: it.Path, depth: job.depth + 1})
+							}
+						} else {
+							localFiles = append(localFiles, it)
 						}
 					}
 				}
-				walk(it.Path, depth+1)
-			} else {
-				res.files = append(res.files, it)
+
+				mu.Lock()
+				if err != nil {
+					res.complete = false
+					res.errors = append(res.errors, fmt.Sprintf("%s: %s", job.dir, SanitizeErrForLog(err)))
+				} else {
+					res.dirEntries[job.dir] = items
+					res.files = append(res.files, localFiles...)
+					for k, v := range localMtimes {
+						res.dirMtimes[k] = v
+					}
+					if prunedCnt > 0 {
+						res.prunedDirs += prunedCnt
+						res.prunedLocalDirs = append(res.prunedLocalDirs, localPruned...)
+					}
+					for _, sj := range subJobs {
+						if !visited[sj.dir] {
+							visited[sj.dir] = true
+							queue = append(queue, sj)
+						}
+					}
+				}
+				active--
+				cond.Broadcast()
+				mu.Unlock()
 			}
-		}
+		}()
 	}
-	walk(scanRoot, 0)
+	wg.Wait()
 	return res
 }
 
@@ -870,6 +983,7 @@ func (r *Runner) ExecuteStrmModule(
 		ctx, srcDrv, scanRoot, localTargetDir, dirTimeCheck,
 		skipPlugin, p.Filter.SkipKeywords, ignoreRe,
 		delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
+		p.Filter.ScanConc,
 	)
 	stats.ScanIncomplete = !walkRes.complete
 	stats.PrunedDirs = walkRes.prunedDirs
