@@ -135,11 +135,11 @@ export function App() {
       <header className="sticky top-0 z-40 border-b border-border bg-card">
         <div className="mx-auto flex h-14 max-w-[1100px] items-center justify-between gap-4 px-4 sm:px-6">
           {/* Left: Clean Brand Wordmark (Phosphor duotone icon, no heavy badge box) */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => setRoute('tasks')}
-              className="pressable flex items-center gap-2 rounded-lg py-1 pr-2 text-[15.5px] font-semibold tracking-tight text-foreground"
+              className="pressable flex items-center gap-2 rounded-lg py-1 pr-1.5 text-[15.5px] font-semibold tracking-tight text-foreground"
             >
               <CloudFog className="h-6 w-6 primary-text" weight="duotone" />
               <span>Cirro</span>
@@ -231,8 +231,8 @@ export function App() {
                   )}
                 >
                   <span
-                    className="h-3.5 w-3.5 rounded-full border border-foreground/20 dark:border-white/25"
-                    style={{ background: p.swatch }}
+                    className="h-3.5 w-3.5 rounded-full border border-foreground/20 dark:border-white/35"
+                    style={{ background: p.id === 'dark' ? 'linear-gradient(135deg, #334155 0%, #0F172A 100%)' : p.swatch }}
                   />
                 </button>
               )

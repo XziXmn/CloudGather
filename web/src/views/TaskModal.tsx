@@ -797,8 +797,8 @@ export function TaskModal() {
     >
       <div className="flex min-h-0 flex-1 flex-col sm:grid sm:grid-cols-[232px_minmax(0,1fr)]">
         {/* Left: Visual Guided Workflow Rail */}
-        <aside className="flex shrink-0 flex-col border-b border-border bg-subtle sm:min-h-0 sm:border-b-0 sm:border-r">
-          <div className="flex gap-1.5 overflow-x-auto p-3 sm:flex-1 sm:flex-col sm:gap-0 sm:overflow-y-auto">
+        <aside className="relative flex shrink-0 flex-col border-b border-border bg-subtle sm:min-h-0 sm:border-b-0 sm:border-r">
+          <div className="flex items-center gap-1.5 overflow-x-auto p-3 pr-14 sm:flex-1 sm:flex-col sm:items-stretch sm:gap-0 sm:overflow-y-auto sm:pr-3">
             {/* Fixed start node */}
             <button
               type="button"
@@ -845,7 +845,7 @@ export function TaskModal() {
                     <span
                       className={cn(
                         'grid h-5 w-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold num',
-                        active ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground',
+                        active ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground/75 ring-1 ring-border',
                       )}
                     >
                       {idx + 1}
@@ -928,6 +928,22 @@ export function TaskModal() {
             >
               <Plus className="h-3.5 w-3.5" weight="bold" />
               <span>添加模块</span>
+            </button>
+          </div>
+          {/* Mobile pinned quick-add trigger with solid backing so scrolling pills never bleed through */}
+          <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center border-l border-border/60 bg-subtle px-2.5 sm:hidden">
+            <button
+              type="button"
+              onClick={() => { setPicker(null); setActiveNode('add') }}
+              title="添加模块"
+              className={cn(
+                'pointer-events-auto grid h-8 w-8 place-items-center rounded-lg border shadow-sm transition-colors',
+                activeNode === 'add' && !picker
+                  ? 'border-primary bg-primary-soft primary-text'
+                  : 'border-border bg-card text-foreground',
+              )}
+            >
+              <Plus className="h-4 w-4" weight="bold" />
             </button>
           </div>
         </aside>
@@ -1888,7 +1904,9 @@ export function TaskModal() {
         }
       >
         <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-5">
-          <p className="text-[12.5px] text-muted-foreground">可直接复制给 AI（或与 MCP `pipeline_create` 契约无缝互通），也可粘贴修改后的 JSON 校验并应用。</p>
+          <p className="text-[12.5px] text-muted-foreground">
+            可直接复制给 AI（或与 MCP <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px] text-foreground">pipeline_create</code> 契约无缝互通），也可粘贴修改后的 JSON 校验并应用。
+          </p>
           <textarea
             value={jsonText}
             onChange={e => setJsonText(e.target.value)}

@@ -474,7 +474,8 @@ export function SettingsView() {
       </div>
 
       <div className="grid grid-cols-1 gap-6 md:grid-cols-[164px_minmax(0,1fr)]">
-        <nav className="flex gap-1 overflow-x-auto pb-1 md:sticky md:top-20 md:flex-col md:self-start md:pb-0">
+        <div className="relative md:static">
+          <nav className="flex gap-1 overflow-x-auto pb-1 pr-6 md:sticky md:top-20 md:flex-col md:self-start md:pb-0 md:pr-0">
           {SUB_TABS.map(({ id, label, Icon }) => {
             const active = settingsTab === id
             return (
@@ -494,7 +495,9 @@ export function SettingsView() {
               </button>
             )
           })}
-        </nav>
+          </nav>
+          <div className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[hsl(var(--background))] to-transparent md:hidden" />
+        </div>
 
         <div className="min-w-0">
           {settingsTab === 'storage' && (
@@ -923,7 +926,7 @@ export function SettingsView() {
                       checked={mwDraft.proxyEnabled}
                       onCheckedChange={v => setMwDraft(p => ({ ...p, proxyEnabled: v }))}
                     />
-                    <div className={cn('grid grid-cols-1 gap-3 sm:grid-cols-3', !mwDraft.proxyEnabled && 'opacity-55')}>
+                    <div className={cn('grid grid-cols-1 gap-3 sm:grid-cols-3', !mwDraft.proxyEnabled && 'opacity-70')}>
                       <div className="space-y-1">
                         <label className="text-[12.5px] font-medium text-muted-foreground">监听范围</label>
                         <KSelect
@@ -969,7 +972,7 @@ export function SettingsView() {
                     </div>
                   </div>
 
-                  <div className={cn('soft-card space-y-1 p-5', !mwDraft.proxyEnabled && 'opacity-55')}>
+                  <div className={cn('soft-card space-y-1 p-5', !mwDraft.proxyEnabled && 'opacity-70')}>
                     <div className="mb-1 text-[14.5px] font-semibold text-foreground">直连播放策略</div>
                     <SwitchRow disabled={!mwDraft.proxyEnabled} title="禁止服务器端转码" desc="改写播放信息，避免消耗 NAS CPU" checked={mwDraft.disableTranscode} onCheckedChange={v => setMwDraft(p => ({ ...p, disableTranscode: v }))} />
                     <SwitchRow disabled={!mwDraft.proxyEnabled} title="优先直连播放" checked={mwDraft.forceDirectPlay} onCheckedChange={v => setMwDraft(p => ({ ...p, forceDirectPlay: v }))} />
@@ -977,7 +980,7 @@ export function SettingsView() {
                     <SwitchRow disabled={!mwDraft.proxyEnabled} title="Infuse 原盘 ISO 兼容" checked={mwDraft.infuseIsoFix} onCheckedChange={v => setMwDraft(p => ({ ...p, infuseIsoFix: v }))} />
                   </div>
 
-                  <div className={cn('soft-card space-y-3 p-5', !mwDraft.proxyEnabled && 'opacity-55')}>
+                  <div className={cn('soft-card space-y-3 p-5', !mwDraft.proxyEnabled && 'opacity-70')}>
                     <div className="flex items-center justify-between">
                       <span className="text-[14.5px] font-semibold text-foreground">路径映射（服务器前缀 → 存储）</span>
                       <KButton variant="outline" size="sm" disabled={!mwDraft.proxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: [...(p.pathMappings || []), { serverPrefix: '/media', storageId: storages[0]?.id || '', storagePrefix: '/' }] }))}>
@@ -994,7 +997,7 @@ export function SettingsView() {
                     ))}
                   </div>
 
-                  <div className={cn('soft-card space-y-2.5 p-5', !mwDraft.proxyEnabled && 'opacity-55')}>
+                  <div className={cn('soft-card space-y-2.5 p-5', !mwDraft.proxyEnabled && 'opacity-70')}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[14.5px] font-semibold text-foreground">播放器过滤</span>
                       <div className="w-32">
@@ -1806,7 +1809,9 @@ export function SettingsView() {
                   <h3 className="text-[15px] font-semibold text-foreground">外观与显示</h3>
                   <p className="mt-0.5 text-[12.5px] text-muted-foreground">偏好自动保存在当前浏览器中。</p>
                 </div>
-                <SwitchRow title="紧凑列表密度" checked={compact} onCheckedChange={setCompact} />
+                <div>
+                  <SwitchRow title="紧凑列表密度" checked={compact} onCheckedChange={setCompact} />
+                </div>
                 <div className="space-y-2 border-t border-border/70 pt-3">
                   <div className="text-[13px] font-medium text-muted-foreground">配色方案</div>
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -1820,7 +1825,10 @@ export function SettingsView() {
                           palette === p.id ? 'border-primary bg-primary-soft' : 'border-border bg-card hover:bg-subtle',
                         )}
                       >
-                        <span className="h-5 w-5 shrink-0 rounded-full border border-foreground/20 dark:border-white/25" style={{ background: p.swatch }} />
+                        <span
+                          className="h-5 w-5 shrink-0 rounded-full border border-foreground/20 dark:border-white/35"
+                          style={{ background: p.id === 'dark' ? 'linear-gradient(135deg, #334155 0%, #0F172A 100%)' : p.swatch }}
+                        />
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-foreground">{p.label}</div>
                           <div className="truncate text-[11.5px] text-muted-foreground">{p.desc}</div>

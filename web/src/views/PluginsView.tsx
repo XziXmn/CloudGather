@@ -221,7 +221,9 @@ export function PluginsView() {
                     </div>
                     <div>
                       <div className="truncate text-[14.5px] font-semibold text-foreground">{ext.name}</div>
-                      <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-muted-foreground">{ext.desc}</p>
+                      <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-muted-foreground">
+                        {ext.desc.replace(/-poster\/-thumb\/\.zh-CN/g, '\u2011poster/\u2011thumb/.zh\u2011CN')}
+                      </p>
                     </div>
                   </div>
                   <div className="flex items-center justify-between pt-0.5 text-[12px]">

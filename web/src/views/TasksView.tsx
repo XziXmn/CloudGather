@@ -172,7 +172,10 @@ function StepChain({
           const current = Boolean(isRunning && activeStep && modStep === activeStep)
           const done = Boolean(isRunning && stepIdx >= 0 && modStepIdx >= 0 && modStepIdx < stepIdx)
           return (
-            <React.Fragment key={mod.id}>
+            <span key={mod.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              {idx > 0 && (
+                <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/55" />
+              )}
               <span
                 className={cn(
                   'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition-colors',
@@ -190,10 +193,7 @@ function StepChain({
                 )}
                 <span>{compact ? (def?.short || mod.type) : (def?.name || mod.type)}</span>
               </span>
-              {idx < visibleMods.length - 1 && (
-                <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/45" />
-              )}
-            </React.Fragment>
+            </span>
           )
         })}
         {hiddenCount > 0 && (
@@ -698,15 +698,22 @@ export function TasksView() {
                           <span className="font-medium text-foreground">{storageName(t.srcStorage)}</span>
                           <span className="opacity-65"> / {shortFolder(t.srcPath)}</span>
                         </div>
-                        <div className="flex w-5 shrink-0 items-center sm:w-10">
-                          <div className="flow-track w-full">
+                        <div className="flex w-7 shrink-0 items-center gap-0.5 sm:w-12">
+                          <div className="flow-track flex-1 opacity-90">
                             {(isErr || isWarn) && (
                               <div
-                                className="h-full w-full opacity-60"
+                                className="h-full w-full opacity-75"
                                 style={{ background: isErr ? 'hsl(var(--destructive))' : 'hsl(var(--warning))' }}
                               />
                             )}
                           </div>
+                          <ArrowRight
+                            className={cn(
+                              'h-3 w-3 shrink-0',
+                              isErr ? 'destructive-text' : isWarn ? 'warning-text' : 'text-muted-foreground/70',
+                            )}
+                            weight="bold"
+                          />
                         </div>
                         <div className="min-w-0 truncate text-right text-muted-foreground">
                           <span className="font-medium text-foreground">
