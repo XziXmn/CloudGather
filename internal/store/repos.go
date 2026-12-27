@@ -140,13 +140,25 @@ func (d *DB) ListPipelines() ([]Pipeline, error) {
 		p.MountCheck = opts.MountCheck
 		p.MountFile = opts.MountFile
 		p.MediaServer = opts.MediaServer
+		p.Modules = opts.Modules
+		p.PluginOverrides = opts.PluginOverrides
 		p.Backup = opts.Backup
 		p.Strm = opts.Strm
 		p.Metadata = opts.Metadata
 		p.Refresh = opts.Refresh
 		p.Filter = opts.Filter
 		p.Safety = opts.Safety
-		if len(p.Steps) == 0 {
+		if p.Strm.UpdateMode == "" {
+			if p.Strm.SyncDeleteCloud {
+				p.Strm.UpdateMode = "sync"
+			} else {
+				p.Strm.UpdateMode = "incremental"
+			}
+		}
+		if p.Strm.KeepLocalAsset != p.Strm.KeepLocal && p.Strm.KeepLocal {
+			p.Strm.KeepLocalAsset = p.Strm.KeepLocal
+		}
+		if len(p.Steps) == 0 && len(p.Modules) == 0 {
 			p.Steps = []string{"backup"}
 		}
 		out = append(out, p)
@@ -174,8 +186,49 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 	if strings.TrimSpace(p.Name) == "" {
 		p.Name = "未命名任务"
 	}
-	if len(p.Steps) == 0 {
-		p.Steps = []string{"backup"}
+	if len(p.Steps) == 0 && len(p.Modules) == 0 {
+		p.Steps = []string{"strm"}
+	}
+	if len(p.Modules) > 0 && len(p.Steps) == 0 {
+		seen := make(map[string]bool)
+		for _, m := range p.Modules {
+			if !m.Enabled {
+				continue
+			}
+			var leg string
+			switch m.Type {
+			case "file_sync":
+				leg = "backup"
+			case "strm_gen", "sidecar_sync", "cover_extract", "filename_fix":
+				leg = "strm"
+			case "metadata_scrape":
+				leg = "metadata"
+			case "media_refresh":
+				leg = "refresh"
+			}
+			if leg != "" && !seen[leg] {
+				seen[leg] = true
+				p.Steps = append(p.Steps, leg)
+			}
+		}
+		if len(p.Steps) == 0 {
+			p.Steps = []string{"strm"}
+		}
+	}
+	if p.Strm.UpdateMode == "" {
+		if p.Strm.SyncDeleteCloud {
+			p.Strm.UpdateMode = "sync"
+		} else {
+			p.Strm.UpdateMode = "incremental"
+		}
+	}
+	if p.Strm.UpdateMode == "sync" {
+		p.Strm.SyncDeleteCloud = true
+	}
+	if p.Strm.KeepLocalAsset {
+		p.Strm.KeepLocal = true
+	} else if p.Strm.KeepLocal {
+		p.Strm.KeepLocalAsset = true
 	}
 	if p.Status == "" {
 		if p.Enabled {
@@ -216,15 +269,17 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 	}
 	stepsRaw, _ := json.Marshal(p.Steps)
 	opts := PipelineOptions{
-		MountCheck:  p.MountCheck,
-		MountFile:   p.MountFile,
-		MediaServer: p.MediaServer,
-		Backup:      p.Backup,
-		Strm:        p.Strm,
-		Metadata:    p.Metadata,
-		Refresh:     p.Refresh,
-		Filter:      p.Filter,
-		Safety:      p.Safety,
+		MountCheck:      p.MountCheck,
+		MountFile:       p.MountFile,
+		MediaServer:     p.MediaServer,
+		Modules:         p.Modules,
+		PluginOverrides: p.PluginOverrides,
+		Backup:          p.Backup,
+		Strm:            p.Strm,
+		Metadata:        p.Metadata,
+		Refresh:         p.Refresh,
+		Filter:          p.Filter,
+		Safety:          p.Safety,
 	}
 	optRaw, _ := json.Marshal(opts)
 	now := nowISO()
@@ -476,35 +531,58 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 	}
 	switch id {
 	case "ext_name":
-		return []PluginField{{Key: "pattern", Label: "命名表达式", Val: strDefault(cfg["pattern"], "{stem}")}}
+		return []PluginField{{Key: "pattern", Label: "文件名模板（例如 {stem}.strm 或 {stem}.{ext}.strm）", Val: strDefault(cfg["pattern"], "{stem}.strm")}}
 	case "ext_clean":
 		return []PluginField{
-			{Key: "replace", Label: "替代字符", Val: strDefault(cfg["replace"], "_")},
-			{Key: "trim", Label: "移除首尾空格", Type: "bool", Val: boolDefault(cfg["trim"], true)},
+			{Key: "replace", Label: "非法字符替换为", Val: strDefault(cfg["replace"], "_")},
+			{Key: "trim", Label: "自动去除首尾空格", Type: "bool", Val: boolDefault(cfg["trim"], true)},
+			{Key: "compatTruncate", Label: "兼容性截断（230 字节，保留海报与字幕后缀）", Type: "bool", Val: boolDefault(cfg["compatTruncate"], true)},
 		}
 	case "ext_thumb":
 		return []PluginField{
+			{Key: "preferCloudThumb", Label: "优先使用网盘预览图", Type: "bool", Val: boolDefault(cfg["preferCloudThumb"], true)},
+			{Key: "ffmpegFallback", Label: "无预览图时调用 ffmpeg 抽帧", Type: "bool", Val: boolDefault(cfg["ffmpegFallback"], true)},
 			{Key: "sec", Label: "截取时间点（秒）", Val: strDefault(cfg["sec"], "12")},
-			{Key: "width", Label: "输出宽度", Val: strDefault(cfg["width"], "640")},
+			{Key: "width", Label: "输出宽度（像素）", Val: strDefault(cfg["width"], "640")},
+			{Key: "template", Label: "封面文件名模板", Val: strDefault(cfg["template"], "{name}.jpg")},
+			{Key: "userAgent", Label: "自定义 User-Agent（防 CDN 拦截）", Val: strDefault(cfg["userAgent"], "")},
 		}
 	case "ext_skip":
-		return []PluginField{{Key: "words", Label: "关键词列表", Val: strDefault(cfg["words"], "预告片, 花絮, Sample")}}
+		return []PluginField{
+			{Key: "mode", Label: "模式（exclude 过滤 / include 筛选）", Val: strDefault(cfg["mode"], "exclude")},
+			{Key: "words", Label: "关键词列表（逗号分隔）", Val: strDefault(cfg["words"], "预告片, 花絮, Sample, 广告, QQ群")},
+			{Key: "useRegex", Label: "启用正则表达式匹配", Type: "bool", Val: boolDefault(cfg["useRegex"], false)},
+		}
 	case "ext_scan":
-		return []PluginField{{Key: "regex", Label: "忽略路径规则", Val: strDefault(cfg["regex"], "(^|/)@eaDir($|/)")}}
+		return []PluginField{
+			{Key: "mediaExts", Label: "媒体文件后缀（留空继承全局）", Val: strDefault(cfg["mediaExts"], "")},
+			{Key: "copyExts", Label: "复制到本地的后缀（留空继承全局）", Val: strDefault(cfg["copyExts"], "")},
+			{Key: "minSizeMB", Label: "最小体积（MB，0 不限）", Val: strDefault(cfg["minSizeMB"], "0")},
+			{Key: "maxSizeMB", Label: "最大体积（MB，0 不限）", Val: strDefault(cfg["maxSizeMB"], "0")},
+			{Key: "ignoreRegex", Label: "排除路径正则", Val: strDefault(cfg["ignoreRegex"], "(^|/)@eaDir($|/)")},
+		}
 	case "ext_rewrite":
 		return []PluginField{
 			{Key: "from", Label: "查找内容", Val: strDefault(cfg["from"], "")},
 			{Key: "to", Label: "替换为", Val: strDefault(cfg["to"], "")},
+			{Key: "regex", Label: "启用正则表达式", Type: "bool", Val: boolDefault(cfg["regex"], false)},
 		}
 	case "ext_iso":
-		return []PluginField{{Key: "mode", Label: "处理方式", Val: strDefault(cfg["mode"], "保留目录结构并补充标头")}}
+		return []PluginField{
+			{Key: "suffix", Label: "ISO 输出后缀", Val: strDefault(cfg["suffix"], ".iso.strm")},
+			{Key: "stripSignQuery", Label: "避开签名参数干扰识别", Type: "bool", Val: boolDefault(cfg["stripSignQuery"], true)},
+		}
 	case "ext_delay":
 		return []PluginField{
-			{Key: "minMs", Label: "最小间隔（毫秒）", Val: strDefault(cfg["minMs"], "180")},
-			{Key: "maxMs", Label: "最大间隔（毫秒）", Val: strDefault(cfg["maxMs"], "420")},
+			{Key: "minMs", Label: "最小延时（毫秒）", Val: strDefault(cfg["minMs"], "180")},
+			{Key: "maxMs", Label: "最大延时（毫秒）", Val: strDefault(cfg["maxMs"], "420")},
 		}
 	case "ext_fnos":
-		return []PluginField{{Key: "debounce", Label: "合并等待（秒）", Val: strDefault(cfg["debounce"], "8")}}
+		return []PluginField{
+			{Key: "debounce", Label: "合并等待（秒）", Val: strDefault(cfg["debounce"], "8")},
+			{Key: "host", Label: "飞牛影视地址（留空使用媒体服务器配置）", Val: strDefault(cfg["host"], "")},
+			{Key: "token", Label: "访问令牌（可选）", Val: strDefault(cfg["token"], "")},
+		}
 	default:
 		out := make([]PluginField, 0, len(cfg))
 		for k, v := range cfg {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -140,5 +141,94 @@ func TestMediaWarpClientFilterRewriteAndInject(t *testing.T) {
 	n, _ := r3.Body.Read(raw)
 	if !strings.Contains(string(raw[:n]), "__CIRRO_MEDIAWARP__") {
 		t.Fatalf("expected MediaWarp script injection, got %s", string(raw[:n]))
+	}
+}
+
+func TestMediaWarpMultiVersionAuto302AndLocalPassthrough(t *testing.T) {
+	dir := t.TempDir()
+	strmFile := filepath.Join(dir, "Movie.4K.strm")
+	if err := os.WriteFile(strmFile, []byte("https://cdn.example/4k.mkv"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localFile := filepath.Join(dir, "Movie.1080p.mkv")
+	if err := os.WriteFile(localFile, []byte("local-video-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "PlaybackInfo") {
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"MediaSources": []map[string]any{
+					{"Id": "ms_strm", "Path": strmFile, "SupportsTranscoding": true},
+					{"Id": "ms_local", "Path": localFile, "SupportsTranscoding": true},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/stream") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("proxied-local-ok"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	db, err := store.Open(filepath.Join(dir, "mw3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.DisableTranscode = true
+	mw.ForceDirectPlay = true
+	mw.Prewarm = false
+	u, _ := url.Parse(upstream.URL)
+	proxySrv := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxySrv.Close()
+
+	// 1. PlaybackInfo rewrites BOTH versions and caches their paths.
+	pbResp, err := http.Get(proxySrv.URL + "/Items/101/PlaybackInfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pbResp.Body.Close()
+	var pb map[string]any
+	if err := json.NewDecoder(pbResp.Body).Decode(&pb); err != nil {
+		t.Fatal(err)
+	}
+	sources := pb["MediaSources"].([]any)
+	if len(sources) != 2 {
+		t.Fatalf("expected 2 media sources, got %d", len(sources))
+	}
+	for i, s := range sources {
+		ms := s.(map[string]any)
+		if ms["SupportsTranscoding"] != false {
+			t.Fatalf("source %d should disable transcoding, got %+v", i, ms)
+		}
+	}
+
+	// 2. Requesting STRM version redirects 302 to CDN URL.
+	noFollow := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
+	rStrm, err := noFollow.Get(proxySrv.URL + "/Videos/101/stream?MediaSourceId=ms_strm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rStrm.Body.Close()
+	if rStrm.StatusCode != http.StatusFound || rStrm.Header.Get("Location") != "https://cdn.example/4k.mkv" {
+		t.Fatalf("expected 302 to CDN, got status=%d loc=%q", rStrm.StatusCode, rStrm.Header.Get("Location"))
+	}
+
+	// 3. Requesting local real file passes through untouched (200).
+	rLocal, err := noFollow.Get(proxySrv.URL + "/Videos/101/stream?MediaSourceId=ms_local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rLocal.Body.Close()
+	if rLocal.StatusCode != http.StatusOK {
+		t.Fatalf("expected local file passthrough 200, got %d", rLocal.StatusCode)
 	}
 }

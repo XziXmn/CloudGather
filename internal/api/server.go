@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -29,14 +28,16 @@ const AppVersion = "v2.0.0-beta.5"
 
 // Server coordinates DB, Bus, Runner, Scheduler, MediaWarp, MCP and embedded Web UI.
 type Server struct {
-	DB        *store.DB
-	Bus       *bus.Registry
-	Runner    *engine.Runner
-	Scheduler *engine.Scheduler
-	MediaWarp *mediawarp.Service
-	MCP       *mcp.Server
-	DataDir   string
-	WebFS     fs.FS
+	DB          *store.DB
+	Bus         *bus.Registry
+	Runner      *engine.Runner
+	Scheduler   *engine.Scheduler
+	MediaWarp   *mediawarp.Service
+	MCP         *mcp.Server
+	WebhookDisp *WebhookDispatcher
+	AuthSess    *storage.AuthSessionManager
+	DataDir     string
+	WebFS       fs.FS
 
 	sseMu   sync.Mutex
 	sseSubs map[chan string]struct{}
@@ -48,12 +49,14 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 		DB:        db,
 		Bus:       bus.NewRegistry(db),
 		MediaWarp: mediawarp.NewService(db),
+		AuthSess:  storage.NewAuthSessionManager(),
 		DataDir:   dataDir,
 		WebFS:     webFS,
 		sseSubs:   make(map[chan string]struct{}),
 	}
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
+	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
 	s.MCP = mcp.NewServer(s.Bus, db)
 	s.registerBusOps()
 	return s
@@ -97,9 +100,28 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "storage.drivers", Domain: "storage", Summary: "列出全部 12 类存储驱动与表单定义", Perm: bus.PermRead,
+		ID: "storage.drivers", Domain: "storage", Summary: "列出全部 13 类存储驱动与表单定义", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			return storage.ListDrivers(), nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "modules.list", Domain: "pipeline", Summary: "列出全部可扩展任务执行模块目录", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return engine.ModuleCatalog(), nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "webhook.test", Domain: "webhook", Summary: "干跑测试外部 Webhook 载荷与任务匹配结果", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var wp WebhookPayload
+			if err := json.Unmarshal(raw, &wp); err != nil {
+				return nil, err
+			}
+			sys, _ := s.DB.GetSystemSettings()
+			res := s.processWebhookPayload(ctx, sys, "", wp, true)
+			res["dryRun"] = true
+			return res, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -309,19 +331,28 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, 200, map[string]any{"ok": true, "version": AppVersion, "mediawarp": s.MediaWarp.Stats()})
 	})
 
-	// Storages
+	// Storages & QR Auth Sessions
 	mux.HandleFunc("/api/v2/storages/drivers", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, storage.ListDrivers())
 	})
+	mux.HandleFunc("/api/v2/storages/auth/qr", s.handleAuthQRStart)
+	mux.HandleFunc("/api/v2/storages/auth/qr/", s.handleAuthQRPoll)
 	mux.HandleFunc("/api/v2/storages", s.handleStorages)
 	mux.HandleFunc("/api/v2/storages/", s.handleStorageByID)
 
-	// Files & Batch Rename
+	// Extensible Task Module Catalog
+	mux.HandleFunc("/api/v2/modules", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, engine.ModuleCatalog())
+	})
+
+	// Files, Identification, STRM URL & Batch Rename
 	mux.HandleFunc("/api/v2/fs/list", s.handleFSList)
 	mux.HandleFunc("/api/v2/fs/mkdir", s.handleFSMkdir)
 	mux.HandleFunc("/api/v2/fs/rename", s.handleFSRename)
 	mux.HandleFunc("/api/v2/fs/move", s.handleFSMove)
 	mux.HandleFunc("/api/v2/fs/remove", s.handleFSRemove)
+	mux.HandleFunc("/api/v2/fs/strm-url", s.handleFSStrmURL)
+	mux.HandleFunc("/api/v2/fs/identify", s.handleFSIdentify)
 	mux.HandleFunc("/api/v2/fs/rename-preview", s.handleRenamePreview)
 	mux.HandleFunc("/api/v2/fs/rename-apply", s.handleRenameApply)
 
@@ -367,9 +398,11 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, 200, s.Bus.List())
 	})
 
-	// System settings, backups, migration & diagnostics
+	// System settings, webhooks, backups, migration & diagnostics
 	mux.HandleFunc("/api/v2/settings", s.handleSettings)
 	mux.HandleFunc("/api/v2/webhook/reset", s.handleWebhookReset)
+	mux.HandleFunc("/api/v2/webhook/test", s.handleWebhookTest)
+	mux.HandleFunc("/api/v2/webhook/userscript.user.js", s.handleUserscript)
 	mux.HandleFunc("/api/v2/backups", s.handleBackups)
 	mux.HandleFunc("/api/v2/backups/verify", s.handleBackupVerify)
 	mux.HandleFunc("/api/v2/migrate/preview", s.handleMigratePreview)
@@ -507,6 +540,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"mediawarpStats": s.MediaWarp.Stats(),
 		"sampleUrl":    s.MediaWarp.BuildSampleURL(mw),
 		"drivers":      storage.ListDrivers(),
+		"modules":      engine.ModuleCatalog(),
 		"capabilities": len(s.Bus.List()),
 		"assets":       assets,
 	})
@@ -843,7 +877,16 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务维护", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, len(paths)), "pipeline.clear_output", nil)
 			writeJSON(w, 200, map[string]any{"cleared": len(paths)})
 			return
+		case "reconstruct-cache":
+		p, err := s.DB.GetPipeline(id)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
 		}
+		n, err := engine.ReconstructStrmCache(s.DB, p)
+		writeResult(w, map[string]any{"reconstructed": n}, err)
+		return
+	}
 	}
 	if r.Method == http.MethodDelete {
 		prev, err := s.DB.GetPipeline(id)
@@ -1077,34 +1120,95 @@ func (s *Server) handleWebhookReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"webhookToken": sys.WebhookToken})
 }
 
-func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAuthQRStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	sys, _ := s.DB.GetSystemSettings()
-	rest := strings.TrimPrefix(r.URL.Path, "/webhook/")
-	parts := strings.Split(rest, "/")
-	if sys.WebhookToken == "" || len(parts) == 0 || !hmac.Equal([]byte(parts[0]), []byte(sys.WebhookToken)) {
-		http.Error(w, "invalid webhook token", http.StatusForbidden)
+		w.WriteHeader(405)
 		return
 	}
 	var in struct {
-		PipelineID string `json:"pipelineId"`
-		Subpath    string `json:"subpath"`
+		DriverType string `json:"driverType"`
+		Name       string `json:"name"`
 	}
 	_ = readJSON(r, &in)
-	if in.PipelineID != "" {
-		rec, err := s.Runner.Run(context.Background(), in.PipelineID, "webhook", in.Subpath, false, false)
-		writeResult(w, rec, err)
+	sess := s.AuthSess.Start(in.DriverType, in.Name)
+	writeJSON(w, 200, sess)
+}
+
+func (s *Server) handleAuthQRPoll(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimPrefix(r.URL.Path, "/api/v2/storages/auth/qr/")
+	sess, ok := s.AuthSess.Poll(sid)
+	if !ok {
+		writeJSON(w, 404, map[string]string{"error": "会话不存在或已过期"})
 		return
 	}
-	adapter := "generic"
-	if len(parts) > 1 && parts[1] != "" {
-		adapter = parts[1]
+	writeJSON(w, 200, sess)
+}
+
+func (s *Server) handleFSStrmURL(w http.ResponseWriter, r *http.Request) {
+	sid := r.URL.Query().Get("storageId")
+	filePath := r.URL.Query().Get("path")
+	fileID := r.URL.Query().Get("fileId")
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "fileid"
 	}
-	_, _ = s.DB.AppendLog("", "", "Webhook", "info", "收到外部回调通知："+adapter)
-	writeJSON(w, 200, map[string]bool{"accepted": true})
+	st, err := s.DB.GetStorage(sid, true)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	drv, err := storage.OpenDriver(st)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	mw, _ := s.DB.GetMediaWarpSettings()
+	sys, _ := s.DB.GetSystemSettings()
+	entry := storage.Entry{FileID: fileID, Path: filePath, Name: filepath.Base(filePath)}
+	u := engine.BuildStrmContent(format, "", "", sid, entry, strings.TrimPrefix(filePath, "/"), drv, mw, sys.URLEncode, engine.ResolvedPlugin{}, engine.ResolvedPlugin{})
+	writeJSON(w, 200, map[string]string{"url": u})
+}
+
+func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
+	var in struct {
+		Source    string `json:"source"` // tmdb | bangumi
+		MediaType string `json:"mediaType"`
+		Query     string `json:"query"`
+		Year      string `json:"year"`
+		Lang      string `json:"lang"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	if strings.TrimSpace(in.Query) == "" {
+		writeJSON(w, 400, map[string]string{"error": "请输入要搜索的片名关键词"})
+		return
+	}
+	sys, _ := s.DB.GetSystemSettings()
+	lang := in.Lang
+	if lang == "" {
+		lang = sys.TmdbLang
+	}
+	if in.Source == "bangumi" {
+		res, err := engine.IdentifyBangumi(r.Context(), sys.BangumiToken, sys.ProxyURL, in.Query)
+		writeResult(w, map[string]any{"results": res}, err)
+		return
+	}
+	res, err := engine.IdentifyTMDB(r.Context(), sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+	if err != nil {
+		if strings.Contains(err.Error(), "missing_tmdb_key") {
+			writeJSON(w, 200, map[string]any{"missingKey": true, "error": err.Error(), "results": []any{}})
+			return
+		}
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"results": res})
 }
 
 func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {

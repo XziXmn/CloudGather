@@ -113,31 +113,35 @@ func FormatBytes(b int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
-// DriverLabel maps internal driver type to readable Chinese name.
+// DriverLabel maps internal driver type to readable Chinese name (aligned with SmartStrm).
 func DriverLabel(t string) string {
 	switch t {
 	case "local":
-		return "本地 / 挂载"
+		return "本地存储"
 	case "openlist":
 		return "OpenList"
 	case "webdav":
 		return "WebDAV"
-	case "pan123":
-		return "123 云盘"
-	case "guangya":
-		return "光鸭云盘"
 	case "quark":
 		return "夸克网盘"
+	case "quark_tv":
+		return "夸克网盘 TV"
 	case "pan115":
-		return "115 网盘"
+		return "115 开放平台"
+	case "pan123_oauth":
+		return "123 云盘第三方挂载"
+	case "pan123":
+		return "123 云盘开发者"
 	case "cloud189":
 		return "天翼云盘"
 	case "cmcc":
 		return "移动云盘"
+	case "guangya":
+		return "光鸭云盘"
 	case "xunlei":
 		return "迅雷网盘"
 	case "ani":
-		return "番剧直链源"
+		return "ANi Open"
 	default:
 		return "动态扩展插槽"
 	}
@@ -176,32 +180,27 @@ func (d *DB) seedDefaults() error {
 		}
 	}
 
-	// Seed the 9 built-in middleware extensions if empty.
-	var pCount int
-	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM plugins`).Scan(&pCount); err != nil {
-		return err
+	// Seed or refresh metadata of the 9 built-in SmartStrm-aligned plugins (preserving user enabled/config).
+	defaults := []PluginItem{
+		{ID: "ext_rewrite", Name: "STRM 内容替换", Desc: "生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换", Enabled: false, Config: map[string]any{"from": "", "to": "", "regex": false}},
+		{ID: "ext_clean", Name: "非法文件名修正", Desc: "去除非法字符，支持 230 字节兼容性截断并保留 -poster/-thumb/.zh-CN 后缀", Enabled: false, Config: map[string]any{"replace": "_", "trim": true, "compatTruncate": true}},
+		{ID: "ext_fnos", Name: "飞牛影视刷新", Desc: "任务完成后通知飞牛影视增量扫描指定媒体库目录", Enabled: true, Config: map[string]any{"debounce": "8", "host": "", "token": ""}},
+		{ID: "ext_iso", Name: "Infuse ISO 兼容", Desc: "将蓝光原盘镜像输出为 .iso.strm，避免签名参数干扰 Infuse 识别", Enabled: true, Config: map[string]any{"suffix": ".iso.strm", "stripSignQuery": true}},
+		{ID: "ext_skip", Name: "文件名关键词过滤", Desc: "支持过滤/筛选双模式与正则匹配，作用于目录、视频和附属文件", Enabled: true, Config: map[string]any{"mode": "exclude", "words": "预告片, 花絮, Sample, 广告, QQ群", "useRegex": false}},
+		{ID: "ext_name", Name: "自定义 STRM 文件名", Desc: "自定义输出文件名格式，如 {stem}.strm 或 {stem}.{ext}.strm", Enabled: false, Config: map[string]any{"pattern": "{stem}.strm"}},
+		{ID: "ext_delay", Name: "任务请求延时", Desc: "在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控", Enabled: true, Config: map[string]any{"minMs": "180", "maxMs": "420"}},
+		{ID: "ext_scan", Name: "高级扫描过滤设置", Desc: "覆盖全局媒体后缀、复制后缀与文件大小上下限（支持 .cas 自动豁免）", Enabled: false, Config: map[string]any{"mediaExts": "", "copyExts": "", "minSizeMB": "0", "maxSizeMB": "0", "ignoreRegex": "(^|/)@eaDir($|/)"}},
+		{ID: "ext_thumb", Name: "提取视频封面", Desc: "优先下载网盘预览图，否则调用 ffmpeg 带 UA 抽帧保存到同目录", Enabled: false, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": true, "sec": "12", "width": "640", "template": "{name}.jpg", "userAgent": ""}},
 	}
-	if pCount == 0 {
-		defaults := []PluginItem{
-			{ID: "ext_name", Name: "自定义链接命名规则", Desc: "按影视模板或规则重写生成的播放链接文件名", Enabled: true, Config: map[string]any{"pattern": "{stem}"}},
-			{ID: "ext_clean", Name: "文件名异常字符清洗", Desc: "自动替换或移除不兼容各系统的特殊字符与多余空格", Enabled: true, Config: map[string]any{"replace": "_", "trim": true}},
-			{ID: "ext_thumb", Name: "视频封面缩略图抽取", Desc: "调用系统音视频组件自动抓取封面图", Enabled: false, Config: map[string]any{"sec": "12", "width": "640"}},
-			{ID: "ext_skip", Name: "跳过关键词过滤", Desc: "匹配指定关键词的文件或目录直接略过处理", Enabled: true, Config: map[string]any{"words": "预告片, 花絮, Sample"}},
-			{ID: "ext_scan", Name: "高级扫描过滤规则", Desc: "组合路径正则与大小范围跳过无需扫描的子树", Enabled: false, Config: map[string]any{"regex": "(^|/)@eaDir($|/)"}},
-			{ID: "ext_rewrite", Name: "链接内容正则替换", Desc: "批量替换生成链接中的旧域名或历史目录前缀", Enabled: false, Config: map[string]any{"from": "old.nas.local", "to": "media.home.lan"}},
-			{ID: "ext_iso", Name: "Infuse 原盘 ISO 兼容修复", Desc: "优化蓝光原盘镜像在 Infuse 下的识别与起播体验", Enabled: true, Config: map[string]any{"mode": "保留目录结构并补充标头"}},
-			{ID: "ext_delay", Name: "列举防风控延时", Desc: "在目录请求间加入随机微停顿，降低网盘限流概率", Enabled: true, Config: map[string]any{"minMs": "180", "maxMs": "420"}},
-			{ID: "ext_fnos", Name: "飞牛影视自动刷新通知", Desc: "任务完成后自动向飞牛影视发送增量刷新", Enabled: true, Config: map[string]any{"debounce": "8"}},
-		}
-		for _, p := range defaults {
-			raw, _ := json.Marshal(p.Config)
-			_, err := d.sql.Exec(
-				`INSERT OR IGNORE INTO plugins(id, name, description, enabled, config_json, updated_at) VALUES(?,?,?,?,?,?)`,
-				p.ID, p.Name, p.Desc, boolInt(p.Enabled), string(raw), nowISO(),
-			)
-			if err != nil {
-				return err
-			}
+	for _, p := range defaults {
+		raw, _ := json.Marshal(p.Config)
+		_, err := d.sql.Exec(
+			`INSERT INTO plugins(id, name, description, enabled, config_json, updated_at) VALUES(?,?,?,?,?,?)
+			 ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description`,
+			p.ID, p.Name, p.Desc, boolInt(p.Enabled), string(raw), nowISO(),
+		)
+		if err != nil {
+			return err
 		}
 	}
 

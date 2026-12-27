@@ -5,16 +5,82 @@ import { api, type LibraryAuditStats, type MediaAssetRow, type MediaWarpConfig, 
 export type PaletteId = 'sky' | 'morandi' | 'chinese' | 'dark'
 export type RouteId = 'tasks' | 'files' | 'plugins' | 'logs' | 'settings'
 export type TaskStep = 'backup' | 'strm' | 'metadata' | 'refresh'
+export type TaskModuleType =
+  | 'file_sync'
+  | 'strm_gen'
+  | 'sidecar_sync'
+  | 'metadata_scrape'
+  | 'cover_extract'
+  | 'filename_fix'
+  | 'media_refresh'
+  | 'source_cleanup'
+
+export interface TaskModule {
+  id: string
+  type: TaskModuleType
+  enabled: boolean
+  order: number
+  config: Record<string, any>
+}
+
+export interface ModuleDef {
+  type: TaskModuleType
+  name: string
+  short: string
+  category: 'core' | 'media' | 'notify' | 'cleanup'
+  categoryLabel: string
+  desc: string
+  defaultConfig: Record<string, any>
+}
+
+export const MODULE_CATALOG: ModuleDef[] = [
+  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心处理', desc: '扫描视频并生成 .strm 播放文件，支持目录时间检查、BDMV 合并与五重防误删', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+  { type: 'file_sync', name: '文件备份同步', short: '备份同步', category: 'core', categoryLabel: '核心处理', desc: '将源文件同步到目标存储，支持复制、硬链接与软链接', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
+  { type: 'sidecar_sync', name: '刮削与字幕文件复制', short: '附属复制', category: 'media', categoryLabel: '媒体加工', desc: '同步同目录字幕、海报与 NFO，避免同名多格式冲突', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
+  { type: 'metadata_scrape', name: '影视识别与刮削', short: '影视刮削', category: 'media', categoryLabel: '媒体加工', desc: '对接 TMDB / Bangumi 识别影片并写入标准 NFO 与封面', defaultConfig: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
+  { type: 'cover_extract', name: '提取视频封面', short: '提取封面', category: 'media', categoryLabel: '媒体加工', desc: '优先用网盘预览图，无图时调用 ffmpeg 抽帧生成封面', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
+  { type: 'filename_fix', name: '非法文件名修正', short: '名称修正', category: 'media', categoryLabel: '媒体加工', desc: '去除非法字符，支持 230 字节兼容性截断并保留海报与字幕后缀', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
+  { type: 'media_refresh', name: '媒体服务器刷新', short: '刷新影库', category: 'notify', categoryLabel: '后置联动', desc: '完成后自动通知飞牛影视 / Emby / Jellyfin / Plex 刷新', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
+  { type: 'source_cleanup', name: '同步后延迟清理源文件', short: '延迟清理', category: 'cleanup', categoryLabel: '清理维护', desc: '远端存在性与大小哈希双校验后，安全清理源文件与空目录', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
+]
+
+export const STRM_MODE_INFO: Record<'fileid' | 'path' | 'direct' | 'custom', { label: string; short: string; desc: string; example: string }> = {
+  fileid: {
+    label: '文件编号模式（推荐）',
+    short: '文件编号',
+    desc: '写入网盘内部唯一文件 ID，播放时只需 1 次请求、起播最快，且改名或移动目录不易失效。',
+    example: 'http://cirro.home.lan:8086/play/id/123云盘/89421740?exp=...&sig=...',
+  },
+  path: {
+    label: '路径兼容模式',
+    short: '路径兼容',
+    desc: '写入文件在网盘中的完整路径，打开文件一眼看懂片名，各类存储通用，部分网盘多一次查询。',
+    example: 'http://cirro.home.lan:8086/play/path/123云盘/电影/沙丘2.mkv?exp=...&sig=...',
+  },
+  direct: {
+    label: '原始直链模式',
+    short: '原始直链',
+    desc: '直接写入 OpenList / WebDAV 的原始地址，不经过本程序转发，适合地址长期固定不变的源。',
+    example: 'http://openlist:5244/d/电影/沙丘2.mkv',
+  },
+  custom: {
+    label: '自定义地址前缀',
+    short: '自定义前缀',
+    desc: '由你自己填写反代域名或本地挂载路径前缀，程序把相对路径直接拼在后面。',
+    example: 'https://media.yourdomain.com/电影/沙丘2.mkv',
+  },
+}
+
 export type TaskStatus = 'running' | 'idle' | 'queued' | 'offline' | 'error' | 'paused'
 export type ScheduleMode = 'interval' | 'cron' | 'watch' | 'webhook'
 
 export const TASK_STEP_ORDER: TaskStep[] = ['backup', 'strm', 'metadata', 'refresh']
 
 export const TASK_STEPS: Record<TaskStep, { label: string; short: string; desc: string }> = {
-  backup: { label: '备份', short: '备份', desc: '将源文件同步或归档到目标存储' },
+  backup: { label: '文件备份同步', short: '备份', desc: '将源文件同步到目标存储' },
   strm: { label: 'STRM 生成', short: 'STRM', desc: '生成免下载直链播放文件' },
-  metadata: { label: '元数据更新', short: '元数据', desc: '识别影片并写入 NFO 与封面' },
-  refresh: { label: '影库刷新', short: '刷新', desc: '通知影院服务器增量扫描' },
+  metadata: { label: '影视识别与刮削', short: '刮削', desc: '识别影片并写入 NFO 与封面' },
+  refresh: { label: '媒体服务器刷新', short: '刷新', desc: '通知媒体服务器增量扫描' },
 }
 
 export function sortSteps(steps: TaskStep[]): TaskStep[] {
@@ -25,6 +91,8 @@ export interface TaskItem {
   id: string
   name: string
   steps: TaskStep[]
+  modules: TaskModule[]
+  pluginOverrides?: Record<string, Record<string, any>>
   activeStep?: TaskStep
   enabled: boolean
   status: TaskStatus
@@ -70,12 +138,17 @@ export interface TaskItem {
     format: 'fileid' | 'path' | 'direct' | 'custom'
     customBase: string
     structure: 'tree' | 'flat'
+    updateMode: 'incremental' | 'sync'
+    dirTimeCheck: boolean
+    urlEncode: boolean
+    bdmvMerge: boolean
     overwrite: boolean
     sub: boolean
     img: boolean
     nfo: boolean
     other: boolean
     keepLocal: boolean
+    keepLocalAsset: boolean
     syncDeleteCloud: boolean
     syncDeleteLocal: boolean
   }
@@ -224,18 +297,19 @@ export interface BackupSnapshot {
 }
 
 export const STORAGE_DRIVERS = [
-  { id: 'local', name: '本地 / 挂载', sub: '含防脱盘保护', auth: 'form' as const },
-  { id: 'openlist', name: 'OpenList', sub: '万能聚合网关', auth: 'form' as const },
-  { id: 'webdav', name: 'WebDAV', sub: '标准协议', auth: 'form' as const },
-  { id: 'pan123', name: '123 云盘', sub: '开放授权 / 账号', auth: 'oauth' as const },
-  { id: 'guangya', name: '光鸭云盘', sub: '开放平台授权', auth: 'oauth' as const },
-  { id: 'quark', name: '夸克网盘', sub: '含 TV 端扫码', auth: 'qr' as const },
-  { id: 'pan115', name: '115 网盘', sub: 'App 扫码接入', auth: 'qr' as const },
-  { id: 'cloud189', name: '天翼云盘', sub: '账号或扫码', auth: 'qr' as const },
-  { id: 'cmcc', name: '移动云盘', sub: '账号授权', auth: 'form' as const },
-  { id: 'xunlei', name: '迅雷网盘', sub: '扫码接入', auth: 'qr' as const },
-  { id: 'ani', name: '番剧直链源', sub: 'ANi 类扩展', auth: 'form' as const },
-  { id: 'custom_slot', name: '动态扩展插槽', sub: '按驱动描述渲染', auth: 'form' as const },
+  { id: 'local', name: '本地存储', sub: '实时监听与防掉盘保护', auth: 'form' as const },
+  { id: 'openlist', name: 'OpenList', sub: '转接各类网盘与远程资源', auth: 'form' as const },
+  { id: 'webdav', name: 'WebDAV', sub: '支持代理解析 / 直链模式', auth: 'form' as const },
+  { id: 'quark', name: '夸克网盘', sub: '原画代理与移动端转码 302', auth: 'form' as const },
+  { id: 'quark_tv', name: '夸克网盘 TV', sub: 'TV 端扫码（只读）', auth: 'qr' as const },
+  { id: 'pan115', name: '115 开放平台', sub: '官方接口扫码，可设限频', auth: 'qr' as const },
+  { id: 'pan123_oauth', name: '123 云盘第三方挂载', sub: 'OAuth2 授权，免开发者包', auth: 'oauth' as const },
+  { id: 'pan123', name: '123 云盘开发者', sub: '官方开放平台接口', auth: 'oauth' as const },
+  { id: 'cloud189', name: '天翼云盘', sub: '账号/扫码，支持 .cas 秒传', auth: 'qr' as const },
+  { id: 'cmcc', name: '移动云盘', sub: '139 邮箱 Cookie / .cas', auth: 'form' as const },
+  { id: 'guangya', name: '光鸭云盘', sub: 'OAuth 点播直链（只读）', auth: 'oauth' as const },
+  { id: 'xunlei', name: '迅雷网盘', sub: '原画优先 / 速度优先', auth: 'qr' as const },
+  { id: 'ani', name: 'ANi Open', sub: '公益番剧直链源（只读）', auth: 'form' as const },
 ]
 
 export const PALETTES: Array<{ id: PaletteId; label: string; desc: string; swatch: string }> = [
@@ -250,6 +324,14 @@ const initialTasks: TaskItem[] = [
     id: 't1',
     name: '4K 电影全流程归档',
     steps: ['backup', 'strm', 'metadata', 'refresh'],
+    modules: [
+      { id: 'm1_1', type: 'file_sync', enabled: true, order: 0, config: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 3 } },
+      { id: 'm1_2', type: 'strm_gen', enabled: true, order: 1, config: { format: 'fileid', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+      { id: 'm1_3', type: 'sidecar_sync', enabled: true, order: 2, config: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
+      { id: 'm1_4', type: 'metadata_scrape', enabled: true, order: 3, config: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
+      { id: 'm1_5', type: 'media_refresh', enabled: true, order: 4, config: { mode: 'targeted', servers: ['飞牛影视', 'Emby'] } },
+      { id: 'm1_6', type: 'source_cleanup', enabled: true, order: 5, config: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
+    ],
     activeStep: 'strm',
     enabled: true,
     status: 'running',
@@ -276,7 +358,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: true,
     mountFile: '.mount_ok',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 3, cleanEnabled: true, cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, syncDeleteCloud: true, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: true, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['飞牛影视', 'Emby'], mode: 'targeted' },
     filter: { minSize: '50', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'include', exts: ['mkv', 'mp4', 'iso'], ignoreRegex: 'Sample|Extras', skipKeywords: ['预告片', '花絮'], scanConc: 4, subConc: 2, delayMs: 250, jitter: true },
@@ -286,6 +368,12 @@ const initialTasks: TaskItem[] = [
     id: 't2',
     name: '新番每日同步',
     steps: ['strm', 'metadata', 'refresh'],
+    modules: [
+      { id: 'm2_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'path', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+      { id: 'm2_2', type: 'sidecar_sync', enabled: true, order: 1, config: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
+      { id: 'm2_3', type: 'metadata_scrape', enabled: true, order: 2, config: { source: 'bangumi', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
+      { id: 'm2_4', type: 'media_refresh', enabled: true, order: 3, config: { mode: 'targeted', servers: ['Emby'] } },
+    ],
     enabled: true,
     status: 'idle',
     scheduleMode: 'interval',
@@ -311,7 +399,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: false,
     mountFile: '',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: false, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2, cleanEnabled: false, cleanDays: 0, cleanBase: 'synced', removeEmptyParent: false, maxParentDepth: 1, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'path', customBase: '', structure: 'tree', overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, syncDeleteCloud: true, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'path', customBase: '', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: true, syncDeleteLocal: false },
     metadata: { source: 'bangumi', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['Emby'], mode: 'targeted' },
     filter: { minSize: '10', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: ['PV'], scanConc: 3, subConc: 2, delayMs: 400, jitter: true },
@@ -321,6 +409,9 @@ const initialTasks: TaskItem[] = [
     id: 't3',
     name: '纪录片归档到光鸭',
     steps: ['backup'],
+    modules: [
+      { id: 'm3_1', type: 'file_sync', enabled: true, order: 0, config: { writeMode: 'hardlink', ifMissing: true, ifSizeDiff: true, ifNewer: false, forceOverwrite: false, slowMode: true, threads: 1 } },
+    ],
     enabled: true,
     status: 'queued',
     scheduleMode: 'watch',
@@ -346,7 +437,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: true,
     mountFile: '.disk_id',
     backup: { writeMode: 'hardlink', ifMissing: true, ifSizeDiff: true, ifNewer: false, forceOverwrite: false, slowMode: true, threads: 1, cleanEnabled: false, cleanDays: 14, cleanBase: 'created', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, syncDeleteCloud: false, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: false, downloadPoster: false, keepExisting: true },
     refresh: { servers: [], mode: 'targeted' },
     filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'exclude', exts: ['part', 'tmp'], ignoreRegex: '', skipKeywords: [], scanConc: 2, subConc: 1, delayMs: 600, jitter: true },
@@ -356,6 +447,10 @@ const initialTasks: TaskItem[] = [
     id: 't4',
     name: '经典合集同步（115）',
     steps: ['strm', 'refresh'],
+    modules: [
+      { id: 'm4_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'fileid', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+      { id: 'm4_2', type: 'media_refresh', enabled: true, order: 1, config: { mode: 'targeted', servers: ['飞牛影视'] } },
+    ],
     enabled: true,
     status: 'offline',
     scheduleMode: 'cron',
@@ -381,7 +476,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: true,
     mountFile: '.115_mount',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2, cleanEnabled: false, cleanDays: 0, cleanBase: 'synced', removeEmptyParent: false, maxParentDepth: 1, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, syncDeleteCloud: true, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: true, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['飞牛影视'], mode: 'targeted' },
     filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 2, subConc: 2, delayMs: 800, jitter: true },
@@ -391,6 +486,9 @@ const initialTasks: TaskItem[] = [
     id: 't5',
     name: '家庭录像异地冷备',
     steps: ['backup'],
+    modules: [
+      { id: 'm5_1', type: 'file_sync', enabled: true, order: 0, config: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: true, threads: 1 } },
+    ],
     enabled: true,
     status: 'error',
     scheduleMode: 'cron',
@@ -416,7 +514,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: false,
     mountFile: '',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: true, threads: 1, cleanEnabled: false, cleanDays: 0, cleanBase: 'synced', removeEmptyParent: false, maxParentDepth: 1, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'path', customBase: '', structure: 'tree', overwrite: false, sub: false, img: false, nfo: false, other: false, keepLocal: true, syncDeleteCloud: false, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'path', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: false, img: false, nfo: false, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: false, downloadPoster: false, keepExisting: true },
     refresh: { servers: [], mode: 'targeted' },
     filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 2, subConc: 1, delayMs: 300, jitter: false },
@@ -426,6 +524,11 @@ const initialTasks: TaskItem[] = [
     id: 't6',
     name: '综艺外部回调更新',
     steps: ['strm', 'metadata', 'refresh'],
+    modules: [
+      { id: 'm6_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'direct', structure: 'flat', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+      { id: 'm6_2', type: 'metadata_scrape', enabled: true, order: 1, config: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
+      { id: 'm6_3', type: 'media_refresh', enabled: true, order: 2, config: { mode: 'targeted', servers: ['Jellyfin'] } },
+    ],
     enabled: false,
     status: 'paused',
     scheduleMode: 'webhook',
@@ -451,7 +554,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: false,
     mountFile: '',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2, cleanEnabled: false, cleanDays: 0, cleanBase: 'synced', removeEmptyParent: false, maxParentDepth: 1, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'direct', customBase: '', structure: 'flat', overwrite: false, sub: true, img: true, nfo: false, other: false, keepLocal: true, syncDeleteCloud: false, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'direct', customBase: '', structure: 'flat', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: false, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['Jellyfin'], mode: 'targeted' },
     filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 3, subConc: 2, delayMs: 200, jitter: true },
@@ -488,15 +591,15 @@ const initialFilesTree: Record<string, FileEntry[]> = {
 }
 
 const initialExtensions: ExtensionItem[] = [
-  { id: 'ext_name', name: '自定义链接命名规则', desc: '按影视模板或规则重写生成的播放链接文件名', enabled: true, fields: [{ k: 'pattern', label: '命名表达式', val: '{stem}' }] },
-  { id: 'ext_clean', name: '文件名异常字符清洗', desc: '自动替换或移除不兼容各系统的特殊字符与多余空格', enabled: true, fields: [{ k: 'replace', label: '替代字符', val: '_' }, { k: 'trim', label: '移除首尾空格', type: 'bool', val: true }] },
-  { id: 'ext_thumb', name: '视频封面缩略图抽取', desc: '调用系统音视频组件自动抓取封面图', enabled: false, fields: [{ k: 'sec', label: '截取时间点（秒）', val: '12' }, { k: 'width', label: '输出宽度', val: '640' }] },
-  { id: 'ext_skip', name: '跳过关键词过滤', desc: '匹配指定关键词的文件或目录直接略过处理', enabled: true, fields: [{ k: 'words', label: '关键词列表', val: '预告片, 花絮, Sample' }] },
-  { id: 'ext_scan', name: '高级扫描过滤规则', desc: '组合路径正则与大小范围跳过无需扫描的子树', enabled: false, fields: [{ k: 'regex', label: '忽略路径规则', val: '(^|/)@eaDir($|/)' }] },
-  { id: 'ext_rewrite', name: '链接内容正则替换', desc: '批量替换生成链接中的旧域名或历史目录前缀', enabled: false, fields: [{ k: 'from', label: '查找内容', val: 'old.nas.local' }, { k: 'to', label: '替换为', val: 'media.home.lan' }] },
-  { id: 'ext_iso', name: 'Infuse 原盘 ISO 兼容修复', desc: '优化蓝光原盘镜像在 Infuse 下的识别与起播体验', enabled: true, fields: [{ k: 'mode', label: '处理方式', val: '保留目录结构并补充标头' }] },
-  { id: 'ext_delay', name: '列举防风控延时', desc: '在目录请求间加入随机微停顿，降低网盘限流概率', enabled: true, fields: [{ k: 'minMs', label: '最小间隔（毫秒）', val: '180' }, { k: 'maxMs', label: '最大间隔（毫秒）', val: '420' }] },
-  { id: 'ext_fnos', name: '飞牛影视自动刷新通知', desc: '任务完成后自动向飞牛影视发送增量刷新', enabled: true, fields: [{ k: 'debounce', label: '合并等待（秒）', val: '8' }] },
+  { id: 'ext_rewrite', name: 'STRM 内容替换', desc: '生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换', enabled: false, fields: [{ k: 'from', label: '查找内容', val: '' }, { k: 'to', label: '替换为', val: '' }, { k: 'regex', label: '启用正则表达式', type: 'bool', val: false }] },
+  { id: 'ext_clean', name: '非法文件名修正', desc: '去除非法字符，支持 230 字节兼容性截断并保留 -poster/-thumb/.zh-CN 后缀', enabled: false, fields: [{ k: 'replace', label: '非法字符替换为', val: '_' }, { k: 'trim', label: '自动去除首尾空格', type: 'bool', val: true }, { k: 'compatTruncate', label: '兼容性截断（230 字节）', type: 'bool', val: true }] },
+  { id: 'ext_fnos', name: '飞牛影视刷新', desc: '任务完成后通知飞牛影视增量扫描指定媒体库目录', enabled: true, fields: [{ k: 'debounce', label: '合并等待（秒）', val: '8' }, { k: 'host', label: '飞牛影视地址（可选）', val: '' }, { k: 'token', label: '访问令牌（可选）', val: '' }] },
+  { id: 'ext_iso', name: 'Infuse ISO 兼容', desc: '将蓝光原盘镜像输出为 .iso.strm，避免签名参数干扰 Infuse 识别', enabled: true, fields: [{ k: 'suffix', label: 'ISO 输出后缀', val: '.iso.strm' }, { k: 'stripSignQuery', label: '避开签名参数干扰', type: 'bool', val: true }] },
+  { id: 'ext_skip', name: '文件名关键词过滤', desc: '支持过滤/筛选双模式与正则匹配，作用于目录、视频和附属文件', enabled: true, fields: [{ k: 'mode', label: '模式（exclude 过滤 / include 筛选）', val: 'exclude' }, { k: 'words', label: '关键词列表', val: '预告片, 花絮, Sample, 广告, QQ群' }, { k: 'useRegex', label: '启用正则', type: 'bool', val: false }] },
+  { id: 'ext_name', name: '自定义 STRM 文件名', desc: '自定义输出文件名格式，如 {stem}.strm 或 {stem}.{ext}.strm', enabled: false, fields: [{ k: 'pattern', label: '文件名模板', val: '{stem}.strm' }] },
+  { id: 'ext_delay', name: '任务请求延时', desc: '在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控', enabled: true, fields: [{ k: 'minMs', label: '最小延时（毫秒）', val: '180' }, { k: 'maxMs', label: '最大延时（毫秒）', val: '420' }] },
+  { id: 'ext_scan', name: '高级扫描过滤设置', desc: '覆盖全局媒体后缀、复制后缀与文件大小上下限（支持 .cas 自动豁免）', enabled: false, fields: [{ k: 'mediaExts', label: '媒体文件后缀', val: '' }, { k: 'copyExts', label: '复制到本地的后缀', val: '' }, { k: 'minSizeMB', label: '最小体积（MB）', val: '0' }, { k: 'maxSizeMB', label: '最大体积（MB）', val: '0' }, { k: 'ignoreRegex', label: '排除路径正则', val: '(^|/)@eaDir($|/)' }] },
+  { id: 'ext_thumb', name: '提取视频封面', desc: '优先下载网盘预览图，否则调用 ffmpeg 带 UA 抽帧保存到同目录', enabled: false, fields: [{ k: 'preferCloudThumb', label: '优先使用网盘预览图', type: 'bool', val: true }, { k: 'ffmpegFallback', label: '无预览图时调用 ffmpeg 抽帧', type: 'bool', val: true }, { k: 'sec', label: '截取时间点（秒）', val: '12' }, { k: 'width', label: '输出宽度', val: '640' }, { k: 'template', label: '封面文件名模板', val: '{name}.jpg' }] },
 ]
 
 interface AppContextValue {
@@ -564,6 +667,7 @@ interface AppContextValue {
   appVersion: string
   configPath: string
   capabilitiesCount: number
+  moduleCatalog: ModuleDef[]
   sampleUrl: string
   setSampleUrl: React.Dispatch<React.SetStateAction<string>>
   systemSettings: Record<string, any>
@@ -693,7 +797,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [backendOnline, setBackendOnline] = useState(false)
   const [appVersion, setAppVersion] = useState('v2.0.0-beta.5')
   const [configPath, setConfigPath] = useState('v2-data')
-  const [capabilitiesCount, setCapabilitiesCount] = useState(16)
+  const [capabilitiesCount, setCapabilitiesCount] = useState(18)
+  const [moduleCatalog, setModuleCatalog] = useState<ModuleDef[]>(MODULE_CATALOG)
   const [sampleUrl, setSampleUrl] = useState('')
   const [systemSettings, setSystemSettings] = useState<Record<string, any>>({
     schedulerRunning: true,
@@ -703,15 +808,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     heartbeatGuard: true,
     globalCleanup: true,
     proxyUrl: '',
+    strmRootDir: '/strm',
+    mediaExts: ['mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'iso', 'flv', 'wmv', 'webm', 'rmvb'],
+    mediaMinSizeMb: 0,
+    copyExts: ['srt', 'ass', 'ssa', 'vtt', 'jpg', 'jpeg', 'png', 'webp', 'nfo'],
+    urlEncode: true,
+    tmdbApiKey: '',
+    tmdbLang: 'zh-CN',
+    bangumiToken: '',
     authEnabled: false,
     mcpEnabled: true,
     webhookToken: 'wh_9f3c2a7d1e5b8840',
+    webhookDebounceSec: 2,
+    webhookDelaySec: 0,
+    embyStrmPrefix: '/strm',
     cd2Enabled: false,
     cd2Mappings: [],
     mpEnabled: false,
     mpMappings: [],
     embyDeleteSync: false,
-    embyDeletePrefix: '/影院链接/',
+    embyDeletePrefix: '/strm/',
   })
 
   useEffect(() => {
@@ -725,6 +841,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (data.version) setAppVersion(String(data.version))
         if (data.configPath) setConfigPath(String(data.configPath))
         if (typeof data.capabilities === 'number') setCapabilitiesCount(data.capabilities)
+        if (Array.isArray(data.modules) && data.modules.length > 0) setModuleCatalog(data.modules)
         if (data.sampleUrl) setSampleUrl(String(data.sampleUrl))
         if (Array.isArray(data.storages)) setStorages(data.storages)
         if (Array.isArray(data.pipelines)) setTasks(data.pipelines.map(normalizePipeline))
@@ -856,6 +973,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         appVersion,
         configPath,
         capabilitiesCount,
+        moduleCatalog,
         sampleUrl,
         setSampleUrl,
         systemSettings,
@@ -887,12 +1005,71 @@ export function useApp() {
   return ctx
 }
 
+export function synthesizeModulesFromLegacy(steps: TaskStep[], backup: any, strm: any, metadata: any, refresh: any): TaskModule[] {
+  const mods: TaskModule[] = []
+  const push = (type: TaskModuleType, config: Record<string, any>) => {
+    mods.push({ id: `mod_${type}_${mods.length + 1}`, type, enabled: true, order: mods.length, config })
+  }
+  if (steps.includes('backup')) push('file_sync', { ...backup })
+  if (steps.includes('strm')) {
+    push('strm_gen', {
+      format: strm.format || 'fileid',
+      customBase: strm.customBase || '',
+      overrideServer: strm.overrideServer || '',
+      structure: strm.structure || 'tree',
+      updateMode: strm.updateMode || (strm.syncDeleteCloud ? 'sync' : 'incremental'),
+      dirTimeCheck: strm.dirTimeCheck !== false,
+      urlEncode: strm.urlEncode !== false,
+      bdmvMerge: strm.bdmvMerge !== false,
+      overwrite: Boolean(strm.overwrite),
+      keepLocalAsset: Boolean(strm.keepLocalAsset ?? strm.keepLocal ?? true),
+    })
+    if (strm.sub || strm.img || strm.nfo || strm.other) {
+      push('sidecar_sync', { sub: Boolean(strm.sub), img: Boolean(strm.img), nfo: Boolean(strm.nfo), other: Boolean(strm.other), overwrite: Boolean(strm.overwrite) })
+    }
+  }
+  if (steps.includes('metadata')) push('metadata_scrape', { ...metadata })
+  if (steps.includes('refresh')) push('media_refresh', { ...refresh })
+  if (steps.includes('backup') && backup?.cleanEnabled) {
+    push('source_cleanup', {
+      cleanDays: backup.cleanDays ?? 7,
+      cleanBase: backup.cleanBase || 'synced',
+      removeEmptyParent: backup.removeEmptyParent !== false,
+      maxParentDepth: backup.maxParentDepth ?? 2,
+      forceRemoveNonEmpty: Boolean(backup.forceRemoveNonEmpty),
+    })
+  }
+  return mods
+}
+
 export function normalizePipeline(raw: any): TaskItem {
   const def = makeDefaultTask()
+  const mergedStrm = { ...def.strm, ...(raw?.strm || {}) }
+  if (!mergedStrm.updateMode) {
+    mergedStrm.updateMode = mergedStrm.syncDeleteCloud ? 'sync' : 'incremental'
+  }
+  const mergedBackup = { ...def.backup, ...(raw?.backup || {}) }
+  const mergedMeta = { ...def.metadata, ...(raw?.metadata || {}) }
+  const mergedRefresh = { ...def.refresh, ...(raw?.refresh || {}), servers: Array.isArray(raw?.refresh?.servers) ? raw.refresh.servers : [] }
+  const steps: TaskStep[] = Array.isArray(raw?.steps) && raw.steps.length ? raw.steps : def.steps
+  const modules: TaskModule[] = Array.isArray(raw?.modules) && raw.modules.length
+    ? [...raw.modules]
+        .sort((a: any, b: any) => (a.order ?? 0) - (b.order ?? 0))
+        .map((m: any, i: number) => ({
+          id: m.id || `mod_${m.type}_${i + 1}`,
+          type: m.type,
+          enabled: m.enabled !== false,
+          order: i,
+          config: m.config || {},
+        }))
+    : synthesizeModulesFromLegacy(steps, mergedBackup, mergedStrm, mergedMeta, mergedRefresh)
+
   return {
     ...def,
     ...raw,
-    steps: Array.isArray(raw?.steps) && raw.steps.length ? raw.steps : def.steps,
+    steps,
+    modules,
+    pluginOverrides: raw?.pluginOverrides || {},
     progress: typeof raw?.progress === 'number' ? raw.progress : raw?.status === 'idle' ? 100 : 0,
     done: typeof raw?.done === 'number' ? raw.done : 0,
     total: typeof raw?.total === 'number' ? raw.total : 0,
@@ -901,10 +1078,10 @@ export function normalizePipeline(raw: any): TaskItem {
     fail: typeof raw?.fail === 'number' ? raw.fail : 0,
     speed: raw?.speed || '',
     currentFile: raw?.currentFile || '',
-    backup: { ...def.backup, ...(raw?.backup || {}) },
-    strm: { ...def.strm, ...(raw?.strm || {}) },
-    metadata: { ...def.metadata, ...(raw?.metadata || {}) },
-    refresh: { ...def.refresh, ...(raw?.refresh || {}), servers: Array.isArray(raw?.refresh?.servers) ? raw.refresh.servers : [] },
+    backup: mergedBackup,
+    strm: mergedStrm,
+    metadata: mergedMeta,
+    refresh: mergedRefresh,
     filter: {
       ...def.filter,
       ...(raw?.filter || {}),
@@ -921,7 +1098,13 @@ export function makeDefaultTask(preset?: { name: string; srcStorage: string; src
   return {
     id: 't_' + Date.now(),
     name: preset?.name || '',
-    steps: ['backup', 'strm', 'refresh'],
+    steps: ['strm', 'refresh'],
+    modules: [
+      { id: 'mod_strm_gen_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+      { id: 'mod_sidecar_sync_2', type: 'sidecar_sync', enabled: true, order: 1, config: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
+      { id: 'mod_media_refresh_3', type: 'media_refresh', enabled: true, order: 2, config: { mode: 'targeted', servers: ['飞牛影视'] } },
+    ],
+    pluginOverrides: {},
     enabled: true,
     status: 'idle',
     scheduleMode: 'cron',
@@ -932,7 +1115,7 @@ export function makeDefaultTask(preset?: { name: string; srcStorage: string; src
     midStorage: dstSt,
     midPath: '/影视库/新片',
     dstStorage: dstSt,
-    dstPath: '/影院链接/新片',
+    dstPath: '/strm/新片',
     mediaServer: '飞牛影视',
     progress: 0,
     done: 0,
@@ -947,7 +1130,7 @@ export function makeDefaultTask(preset?: { name: string; srcStorage: string; src
     mountCheck: true,
     mountFile: '.mount_ok',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2, cleanEnabled: false, cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, syncDeleteCloud: true, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['飞牛影视'], mode: 'targeted' },
     filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 3, subConc: 2, delayMs: 250, jitter: true },

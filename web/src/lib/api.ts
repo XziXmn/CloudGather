@@ -49,6 +49,31 @@ export interface LibraryAuditStats {
   missing: number
 }
 
+export interface TaskModuleDescriptor {
+  type: string
+  name: string
+  short: string
+  category: string
+  categoryLabel: string
+  desc: string
+  icon: string
+  repeatable?: boolean
+  defaultConfig: Record<string, any>
+}
+
+export interface MediaIdentifyResult {
+  provider: string
+  tmdbId?: number
+  mediaType: string
+  title: string
+  originalTitle: string
+  year: string
+  rating: string
+  overview: string
+  posterUrl: string
+  backdropUrl?: string
+}
+
 export interface MediaAssetRow {
   id: string
   mediaType: string
@@ -91,14 +116,31 @@ export const api = {
   togglePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/toggle`, { method: 'POST' }),
   replaceStrm: (id: string, find: string, replace: string) =>
     reqJSON<any>(`/api/v2/pipelines/${id}/replace-strm`, { method: 'POST', body: JSON.stringify({ find, replace }) }),
+  reconstructCache: (id: string) =>
+    reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${id}/reconstruct-cache`, { method: 'POST' }),
   clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/clear-output`, { method: 'POST' }),
+  listModules: () => reqJSON<TaskModuleDescriptor[]>('/api/v2/modules'),
 
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
   deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}`, { method: 'DELETE' }),
   testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}/test`, { method: 'POST' }),
+  startAuthQR: (driverType: string, name: string) =>
+    reqJSON<{ id: string; driverType: string; name: string; status: string; message: string; qrContent: string; expiresAt: string }>('/api/v2/storages/auth/qr', {
+      method: 'POST',
+      body: JSON.stringify({ driverType, name }),
+    }),
+  pollAuthQR: (sid: string) =>
+    reqJSON<{ id: string; status: string; message: string }>(`/api/v2/storages/auth/qr/${encodeURIComponent(sid)}`),
 
   listFiles: (storageId: string, path: string) =>
     reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}`),
+  getStrmUrl: (storageId: string, path: string, fileId?: string, format = 'fileid') =>
+    reqJSON<{ url: string }>(`/api/v2/fs/strm-url?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}&fileId=${encodeURIComponent(fileId || '')}&format=${encodeURIComponent(format)}`),
+  identifyMedia: (payload: { source: string; mediaType?: string; query: string; year?: string; lang?: string }) =>
+    reqJSON<{ missingKey?: boolean; error?: string; results: MediaIdentifyResult[] }>('/api/v2/fs/identify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   mkdir: (storageId: string, path: string) =>
     reqJSON<any>('/api/v2/fs/mkdir', { method: 'POST', body: JSON.stringify({ storageId, path }) }),
   moveFiles: (storageId: string, paths: string[], dstDir: string) =>
@@ -133,6 +175,7 @@ export const api = {
   previewMigrate: (from = 'config') => reqJSON<any>(`/api/v2/migrate/preview?from=${encodeURIComponent(from)}`),
   applyMigrate: (from = 'config') => reqJSON<any>('/api/v2/migrate/apply', { method: 'POST', body: JSON.stringify({ from }) }),
   resetWebhook: () => reqJSON<{ webhookToken: string }>('/api/v2/webhook/reset', { method: 'POST' }),
+  testWebhook: (payload: any) => reqJSON<any>('/api/v2/webhook/test', { method: 'POST', body: JSON.stringify(payload) }),
   saveSettings: (s: any) => reqJSON<any>('/api/v2/settings', { method: 'PUT', body: JSON.stringify(s) }),
   saveMediaServers: (list: any[]) => reqJSON<any[]>('/api/v2/media-servers', { method: 'POST', body: JSON.stringify(list) }),
   refreshMediaServer: (srv: any) => reqJSON<any>('/api/v2/media-servers/refresh', { method: 'POST', body: JSON.stringify(srv) }),

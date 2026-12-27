@@ -61,6 +61,12 @@ export function StorageModal() {
   const [saving, setSaving] = useState(false)
   const [qrSec, setQrSec] = useState(120)
   const [qrSeed, setQrSeed] = useState(42)
+  const [qrSid, setQrSid] = useState('')
+  const [qrMsg, setQrMsg] = useState('请使用对应 App 扫码授权')
+  const [extraMode, setExtraMode] = useState('proxy')
+  const [casFamily, setCasFamily] = useState('')
+  const [mobileUrl, setMobileUrl] = useState('')
+  const [qps, setQps] = useState('2')
 
   useEffect(() => {
     if (storageModal.open) {
@@ -76,14 +82,32 @@ export function StorageModal() {
       setMountFile('.mount_ok')
       setMountGuard(ed?.mountGuard || false)
       setQrSec(120)
+      setQrSid('')
+      setExtraMode(ed?.type === 'xunlei' ? 'original' : 'proxy')
+      setCasFamily('')
+      setMobileUrl('')
+      setQps('2')
     }
   }, [storageModal.open, storageModal.editing])
 
   useEffect(() => {
     if (!storageModal.open || step !== 'config' || authMode !== 'qr') return
-    const id = setInterval(() => setQrSec(s => (s > 0 ? s - 1 : 0)), 1000)
+    if (backendOnline && !qrSid) {
+      api.startAuthQR(driver, name.trim() || drv.name)
+        .then(s => { setQrSid(s.id); setQrMsg(s.message) })
+        .catch(() => {})
+    }
+    const id = setInterval(() => {
+      setQrSec(s => (s > 0 ? s - 1 : 0))
+      if (backendOnline && qrSid) {
+        api.pollAuthQR(qrSid).then(s => {
+          if (s.message) setQrMsg(s.message)
+          if (s.status === 'authorized') toast.success('扫码授权成功')
+        }).catch(() => {})
+      }
+    }, 2000)
     return () => clearInterval(id)
-  }, [storageModal.open, step, authMode])
+  }, [storageModal.open, step, authMode, backendOnline, qrSid, driver])
 
   const drv = STORAGE_DRIVERS.find(d => d.id === driver) || STORAGE_DRIVERS[0]
 
@@ -108,6 +132,12 @@ export function StorageModal() {
             password: driver === 'webdav' ? password : '',
             token: driver !== 'webdav' ? password : '',
             mount_file: mountGuard ? mountFile.trim() : '',
+            extra: {
+              ...(driver === 'webdav' || driver === 'xunlei' ? { strm_mode: extraMode } : {}),
+              ...(driver === 'cloud189' && casFamily ? { cas_family: casFamily.trim() } : {}),
+              ...(driver === 'quark' && mobileUrl ? { mobile_url: mobileUrl.trim() } : {}),
+              ...(driver === 'pan115' && qps ? { qps: qps.trim() } : {}),
+            },
           },
         }
         const saved = await api.saveStorage(payload)
@@ -159,7 +189,7 @@ export function StorageModal() {
       footer={
         <>
           <span className="text-[12.5px] text-muted-foreground">
-            {step === 'pick' ? '支持 11+ 类存储与扩展插槽' : '保存后支持一键测速与防脱盘保护'}
+            {step === 'pick' ? '支持 13 类 SmartStrm 存储驱动' : '保存后支持一键测速与防掉盘保护'}
           </span>
           <div className="flex items-center gap-2">
             <KButton variant="outline" onClick={closeStorageModal}>取消</KButton>
@@ -176,7 +206,7 @@ export function StorageModal() {
         {step === 'pick' ? (
           <div className="space-y-3">
             <p className="text-[12.5px] text-muted-foreground">
-              选择要接入的存储类型，新增驱动会自动出现在动态扩展插槽中。
+              选择要接入的本地或网盘存储类型，保存后支持测速与防掉盘保护。
             </p>
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
               {STORAGE_DRIVERS.map(d => (
@@ -227,7 +257,7 @@ export function StorageModal() {
                   <QrSvg seed={qrSeed} />
                 </div>
                 <div className="text-center">
-                  <div className="text-[13.5px] font-medium text-foreground">请使用对应 App 扫码授权</div>
+                  <div className="text-[13.5px] font-medium text-foreground">{qrMsg}</div>
                   <div className="mt-0.5 text-[12.5px] text-muted-foreground num">
                     {qrSec > 0 ? `有效倒计时 ${qrSec} 秒 · 自动轮询确认状态` : '二维码已过期，请刷新重扫'}
                   </div>
@@ -272,6 +302,52 @@ export function StorageModal() {
                   <label className="text-[12.5px] font-medium text-muted-foreground">服务地址</label>
                   <KInput className="font-mono text-[12px]" value={host} onChange={e => setHost(e.target.value)} placeholder="https://..." />
                 </div>
+                {driver === 'webdav' && (
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">WebDAV 生成模式</label>
+                    <KTabs
+                      fullWidth
+                      value={extraMode}
+                      onValueChange={setExtraMode}
+                      items={[
+                        { value: 'proxy', label: '代理解析（推荐，尝试 302 CDN）' },
+                        { value: 'direct', label: '直链模式' },
+                      ]}
+                    />
+                  </div>
+                )}
+                {driver === 'xunlei' && (
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">迅雷 STRM 模式</label>
+                    <KTabs
+                      fullWidth
+                      value={extraMode}
+                      onValueChange={setExtraMode}
+                      items={[
+                        { value: 'original', label: '原画优先' },
+                        { value: 'speed', label: '速度优先' },
+                      ]}
+                    />
+                  </div>
+                )}
+                {driver === 'quark' && (
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">移动端抓包 URL（可选，用于转码 302 直链）</label>
+                    <KInput className="font-mono text-[12px]" value={mobileUrl} onChange={e => setMobileUrl(e.target.value)} placeholder="drive-m.../file..." />
+                  </div>
+                )}
+                {driver === 'pan115' && (
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">API 访问限频（次/秒，建议 2）</label>
+                    <KInput type="number" min={1} max={10} className="w-32 num" value={qps} onChange={e => setQps(e.target.value)} />
+                  </div>
+                )}
+                {driver === 'cloud189' && (
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">.cas 秒传中转家庭共享（可选）</label>
+                    <KInput value={casFamily} onChange={e => setCasFamily(e.target.value)} placeholder="留空使用默认家庭共享" />
+                  </div>
+                )}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">账号 / 用户名</label>

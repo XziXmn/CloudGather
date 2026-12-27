@@ -163,13 +163,17 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				tpl = "{title}{ (,year,)} - S{season:2}E{episode:2}"
 			}
 			vars := map[string]string{
-				"title":    title,
-				"orig":     stem,
-				"year":     year,
-				"season":   strconv.Itoa(season),
-				"episode":  strconv.Itoa(ep),
-				"quality":  quality,
-				"ep_title": "",
+				"title":          title,
+				"title_original": title,
+				"orig":           stem,
+				"ext":            strings.TrimPrefix(ext, "."),
+				"year":           year,
+				"season":         strconv.Itoa(season),
+				"episode":        strconv.Itoa(ep),
+				"quality":        quality,
+				"episode_name":   "",
+				"ep_title":       "",
+				"tmdbid":         "",
 			}
 			rendered := strings.TrimSpace(RenderMagicTemplate(tpl, vars))
 			if rendered == "" {

@@ -62,10 +62,10 @@ export function LogsView() {
             value={logTab}
             onValueChange={setLogTab}
             items={[
-              { value: 'runs', label: '记录' },
-              { value: 'live', label: '实时' },
-              { value: 'cleanup', label: '待清理', count: readyClean },
-              { value: 'audit', label: '审计' },
+              { value: 'runs', label: '运行记录' },
+              { value: 'live', label: '实时日志' },
+              { value: 'cleanup', label: '待清理源文件', count: readyClean },
+              { value: 'audit', label: '操作记录' },
             ]}
           />
         </div>
@@ -97,7 +97,7 @@ export function LogsView() {
             </div>
             <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
               <KCheckbox checked={foldEmpty} onCheckedChange={setFoldEmpty} />
-              <span>折叠无变动空跑</span>
+              <span>隐藏无变更记录</span>
             </label>
           </div>
           <div className="soft-card divide-y divide-border/75 overflow-hidden">
@@ -124,7 +124,7 @@ export function LogsView() {
                         <StatusText tone="primary" pulse>运行中</StatusText>
                       )}
                       <span className="truncate text-[14px] font-medium text-foreground">{r.taskName}</span>
-                      {r.empty && <span className="text-[12px] text-muted-foreground">空跑</span>}
+                      {r.empty && <span className="text-[12px] text-muted-foreground">无变更</span>}
                     </div>
                     <div className="flex items-center gap-4 text-[12.5px] text-muted-foreground num">
                       <span>{r.start}</span>

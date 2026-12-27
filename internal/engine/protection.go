@@ -1,0 +1,197 @@
+package engine
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const defaultProtectionStateFile = "strm_protection_state.json"
+
+type protectionState struct {
+	Protected      map[string]int `json:"protected"`
+	Threshold      int            `json:"threshold"`
+	GraceScans     int            `json:"grace_scans"`
+	MaxDeleteRatio float64        `json:"max_delete_ratio"`
+}
+
+// StrmProtectionManager implements the 5-fold anti-accidental-deletion state machine
+// ported 1:1 from CloudGather V1 core/strm_protection.py.
+type StrmProtectionManager struct {
+	TargetDir      string
+	StateFile      string
+	Threshold      int
+	GraceScans     int
+	MaxDeleteRatio float64
+	Protected      map[string]int
+}
+
+func NewStrmProtectionManager(targetDir string, threshold, graceScans int, maxDeleteRatio float64) *StrmProtectionManager {
+	if threshold < 0 {
+		threshold = 0
+	}
+	if graceScans < 1 {
+		graceScans = 3
+	}
+	if maxDeleteRatio <= 0 || maxDeleteRatio > 1.0 {
+		maxDeleteRatio = 0.3
+	}
+	m := &StrmProtectionManager{
+		TargetDir:      targetDir,
+		StateFile:      filepath.Join(targetDir, defaultProtectionStateFile),
+		Threshold:      threshold,
+		GraceScans:     graceScans,
+		MaxDeleteRatio: maxDeleteRatio,
+		Protected:      make(map[string]int),
+	}
+	m.load()
+	return m
+}
+
+func (m *StrmProtectionManager) load() {
+	raw, err := os.ReadFile(m.StateFile)
+	if err != nil {
+		return
+	}
+	var st protectionState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return
+	}
+	if st.Protected != nil {
+		m.Protected = st.Protected
+	}
+}
+
+func (m *StrmProtectionManager) save() error {
+	if err := os.MkdirAll(m.TargetDir, 0o755); err != nil {
+		return err
+	}
+	payload, err := json.MarshalIndent(protectionState{
+		Protected:      m.Protected,
+		Threshold:      m.Threshold,
+		GraceScans:     m.GraceScans,
+		MaxDeleteRatio: m.MaxDeleteRatio,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := m.StateFile + ".tmp"
+	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.StateFile)
+}
+
+func (m *StrmProtectionManager) toRel(p string) string {
+	rel, err := filepath.Rel(m.TargetDir, p)
+	if err != nil {
+		return filepath.ToSlash(p)
+	}
+	return filepath.ToSlash(rel)
+}
+
+func (m *StrmProtectionManager) toAbs(rel string) string {
+	return filepath.Join(m.TargetDir, filepath.FromSlash(rel))
+}
+
+// Process evaluates candidate deletions against threshold, delete ratio, grace scans,
+// regression recovery, and scan completeness.
+func (m *StrmProtectionManager) Process(toDelete, present []string, totalExisting int, scanComplete bool) (approved []string, protectedCount int, returnedCount int) {
+	if !scanComplete {
+		return nil, len(m.Protected), 0
+	}
+
+	presentSet := make(map[string]bool, len(present))
+	for _, p := range present {
+		presentSet[m.toRel(p)] = true
+	}
+
+	// 1. Regression detection: files that reappeared reset their deletion counter.
+	dirty := false
+	for rel := range m.Protected {
+		if presentSet[rel] {
+			delete(m.Protected, rel)
+			returnedCount++
+			dirty = true
+		}
+	}
+	if dirty {
+		_ = m.save()
+	}
+
+	if len(toDelete) == 0 {
+		return nil, len(m.Protected), returnedCount
+	}
+
+	// 2. Evaluate ratio and threshold triggers.
+	baseTotal := totalExisting
+	if baseTotal <= 0 {
+		baseTotal = len(toDelete) + len(present)
+	}
+	ratio := 0.0
+	if baseTotal > 0 {
+		ratio = float64(len(toDelete)) / float64(baseTotal)
+	}
+	overThreshold := len(toDelete) >= m.Threshold && m.Threshold > 0
+	overRatio := baseTotal > 0 && ratio > m.MaxDeleteRatio
+
+	if !overThreshold && !overRatio {
+		return append([]string{}, toDelete...), len(m.Protected), returnedCount
+	}
+
+	// 3. Protection engaged: increment confirmation count and release only those meeting graceScans.
+	for _, p := range toDelete {
+		rel := m.toRel(p)
+		m.Protected[rel]++
+	}
+	approved = make([]string, 0)
+	for rel, cnt := range m.Protected {
+		if cnt >= m.GraceScans {
+			approved = append(approved, m.toAbs(rel))
+			delete(m.Protected, rel)
+		}
+	}
+	_ = m.save()
+	return approved, len(m.Protected), returnedCount
+}
+
+// Reset clears all persisted protection counters.
+func (m *StrmProtectionManager) Reset() {
+	m.Protected = make(map[string]int)
+	_ = m.save()
+}
+
+// IsLocalScrapedAsset returns true for common Emby/Kodi/Jellyfin local metadata artifacts
+// that should be preserved when "keep_local_asset" is enabled in sync mode.
+func IsLocalScrapedAsset(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	exact := map[string]bool{
+		"tvshow.nfo": true, "season.nfo": true, "movie.nfo": true,
+		"poster.jpg": true, "poster.png": true, "poster.webp": true,
+		"fanart.jpg": true, "fanart.png": true, "fanart.webp": true,
+		"banner.jpg": true, "banner.png": true,
+		"clearlogo.png": true, "clearart.png": true, "landscape.jpg": true,
+		"thumb.jpg": true, "thumb.png": true, "folder.jpg": true, "folder.png": true,
+		"backdrop.jpg": true, "disc.png": true,
+	}
+	if exact[low] {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(low))
+	stem := strings.TrimSuffix(low, ext)
+	switch ext {
+	case ".nfo", ".srt", ".ass", ".ssa", ".vtt", ".sup":
+		return true
+	case ".jpg", ".jpeg", ".png", ".webp":
+		for _, sfx := range []string{"-poster", "-fanart", "-thumb", "-banner", "-clearlogo", "-landscape", "-backdrop", "-disc"} {
+			if strings.HasSuffix(stem, sfx) {
+				return true
+			}
+		}
+	}
+	return false
+}

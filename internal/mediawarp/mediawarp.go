@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,9 @@ type Service struct {
 	cacheMu sync.RWMutex
 	cache   map[string]cacheItem
 
+	msMu    sync.RWMutex
+	msPaths map[string]string // itemID|sourceID or sourceID -> MediaSource.Path
+
 	totalReqs     atomic.Int64
 	cacheHits     atomic.Int64
 	cacheMisses   atomic.Int64
@@ -65,9 +69,35 @@ type Service struct {
 
 func NewService(db *store.DB) *Service {
 	return &Service{
-		db:    db,
-		cache: make(map[string]cacheItem),
+		db:      db,
+		cache:   make(map[string]cacheItem),
+		msPaths: make(map[string]string),
 	}
+}
+
+func (s *Service) rememberMediaSource(sourceID, mediaPath string) {
+	if sourceID == "" || mediaPath == "" {
+		return
+	}
+	s.msMu.Lock()
+	if len(s.msPaths) > 4096 {
+		s.msPaths = make(map[string]string)
+	}
+	s.msPaths[sourceID] = mediaPath
+	s.msMu.Unlock()
+}
+
+func (s *Service) lookupMediaSource(keys ...string) string {
+	s.msMu.RLock()
+	defer s.msMu.RUnlock()
+	for _, k := range keys {
+		if k != "" {
+			if p, ok := s.msPaths[k]; ok {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Service) Stats() Stats {
@@ -390,9 +420,9 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.ModifyResponse = func(resp *http.Response) error {
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		// 1. Rewrite PlaybackInfo JSON to enforce direct play / disable transcode
-		if (mw.DisableTranscode || mw.ForceDirectPlay) && strings.Contains(ct, "application/json") && strings.Contains(strings.ToLower(resp.Request.URL.Path), "playbackinfo") {
-			return rewritePlaybackInfo(resp, mw)
+		// 1. Rewrite PlaybackInfo JSON (all media versions) & populate 302 path cache
+		if strings.Contains(ct, "application/json") && strings.Contains(strings.ToLower(resp.Request.URL.Path), "playbackinfo") {
+			return s.rewritePlaybackInfo(resp, mw)
 		}
 		// 2. Inject Web enhancement CSS/JS modules into HTML UI responses
 		if mw.WebEnhanceEnabled && strings.Contains(ct, "text/html") {
@@ -408,25 +438,82 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
 		}
-		// 302 hijack for direct /videos/.../stream requests matching configured path mappings
+		// 302 hijack for Emby/Jellyfin/fnOS stream endpoints; real local files pass through untouched (SmartStrm v0.5.3).
 		lowPath := strings.ToLower(r.URL.Path)
-		if strings.Contains(lowPath, "/videos/") && (strings.Contains(lowPath, "/stream") || strings.Contains(lowPath, "/download")) {
-			if direct := r.URL.Query().Get("mediaPath"); direct != "" && !strings.Contains(direct, "..") {
-				for _, m := range mw.PathMappings {
-					if m.ServerPrefix != "" && strings.HasPrefix(direct, m.ServerPrefix) {
-						rel := m.StoragePrefix + strings.TrimPrefix(direct, m.ServerPrefix)
-						if u, err := s.resolveCachedURL(r.Context(), m.StorageID, rel, ""); err == nil && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
-							s.redirected302.Add(1)
-							http.Redirect(w, r, u, http.StatusFound)
-							return
-						}
-					}
+		isStreamReq := (strings.Contains(lowPath, "/videos/") && (strings.Contains(lowPath, "/stream") || strings.Contains(lowPath, "/original"))) ||
+			(strings.Contains(lowPath, "/items/") && strings.Contains(lowPath, "/download"))
+		if isStreamReq {
+			candidate := r.URL.Query().Get("mediaPath")
+			if candidate == "" {
+				msID := r.URL.Query().Get("MediaSourceId")
+				itemID := extractVideoItemID(r.URL.Path)
+				candidate = s.lookupMediaSource(itemID+"|"+msID, msID, itemID)
+			}
+			if candidate != "" && !strings.Contains(candidate, "..") {
+				if u, ok := s.resolveStreamRedirect(r.Context(), candidate, mw); ok {
+					s.redirected302.Add(1)
+					http.Redirect(w, r, u, http.StatusFound)
+					return
 				}
 			}
 		}
 		r.Host = target.Host
 		rp.ServeHTTP(w, r)
 	})
+}
+
+func extractVideoItemID(urlPath string) string {
+	low := strings.ToLower(urlPath)
+	for _, marker := range []string{"/videos/", "/items/"} {
+		if idx := strings.Index(low, marker); idx >= 0 {
+			rest := urlPath[idx+len(marker):]
+			if slash := strings.Index(rest, "/"); slash > 0 {
+				return rest[:slash]
+			}
+		}
+	}
+	return ""
+}
+
+// resolveStreamRedirect turns a .strm path (or mapped cloud path) into a final 302 URL.
+// Returns ("", false) for normal local media files so they proxy through untouched.
+func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, mw store.MediaWarpSettings) (string, bool) {
+	if strings.HasSuffix(strings.ToLower(mediaPath), ".strm") {
+		if raw, err := os.ReadFile(mediaPath); err == nil {
+			line := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+				// If it points to our own /play/ gateway, resolve directly to avoid extra hop.
+				if u, err := url.Parse(line); err == nil && (strings.HasPrefix(u.Path, "/play/id/") || strings.HasPrefix(u.Path, "/play/path/")) {
+					if strings.HasPrefix(u.Path, "/play/id/") {
+						parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/id/"), "/", 2)
+						if len(parts) == 2 {
+							if target, err := s.resolveCachedURL(ctx, parts[0], "", parts[1]); err == nil && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")) {
+								return target, true
+							}
+						}
+					} else {
+						parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/path/"), "/", 2)
+						if len(parts) == 2 {
+							if target, err := s.resolveCachedURL(ctx, parts[0], "/"+parts[1], ""); err == nil && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")) {
+								return target, true
+							}
+						}
+					}
+				}
+				return line, true
+			}
+		}
+	}
+	// Try configured PathMappings for cloud-mapped paths.
+	for _, m := range mw.PathMappings {
+		if m.ServerPrefix != "" && strings.HasPrefix(mediaPath, m.ServerPrefix) {
+			rel := m.StoragePrefix + strings.TrimPrefix(mediaPath, m.ServerPrefix)
+			if u, err := s.resolveCachedURL(ctx, m.StorageID, rel, ""); err == nil && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
+				return u, true
+			}
+		}
+	}
+	return "", false
 }
 
 func readBody(resp *http.Response) ([]byte, bool, error) {
@@ -461,7 +548,7 @@ func writeBody(resp *http.Response, body []byte) {
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 }
 
-func rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings) error {
+func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings) error {
 	raw, modifiable, err := readBody(resp)
 	if err != nil || !modifiable {
 		return nil
@@ -471,11 +558,33 @@ func rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings) error 
 		writeBody(resp, raw)
 		return nil
 	}
+	itemID := extractVideoItemID(resp.Request.URL.Path)
 	if sources, ok := payload["MediaSources"].([]any); ok {
 		for _, item := range sources {
 			ms, ok := item.(map[string]any)
 			if !ok {
 				continue
+			}
+			msID, _ := ms["Id"].(string)
+			msPath, _ := ms["Path"].(string)
+			if msPath != "" {
+				if itemID != "" && msID != "" {
+					s.rememberMediaSource(itemID+"|"+msID, msPath)
+				}
+				if msID != "" {
+					s.rememberMediaSource(msID, msPath)
+				}
+				if itemID != "" {
+					s.rememberMediaSource(itemID, msPath)
+				}
+				// Async prewarm caches direct URL WITHOUT sending playback progress (SmartStrm v0.4.9).
+				if mw.Prewarm && strings.HasSuffix(strings.ToLower(msPath), ".strm") {
+					go func(mp string) {
+						bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+						defer cancel()
+						_, _ = s.resolveStreamRedirect(bgCtx, mp, mw)
+					}(msPath)
+				}
 			}
 			if mw.DisableTranscode {
 				ms["SupportsTranscoding"] = false
@@ -485,7 +594,8 @@ func rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings) error 
 				ms["SupportsDirectStream"] = true
 			}
 			if mw.InfuseIsoFix {
-				if p, ok := ms["Path"].(string); ok && strings.HasSuffix(strings.ToLower(p), ".iso") {
+				lowP := strings.ToLower(msPath)
+				if strings.HasSuffix(lowP, ".iso") || strings.HasSuffix(lowP, ".iso.strm") {
 					ms["Container"] = "iso"
 					ms["IsRemote"] = true
 				}

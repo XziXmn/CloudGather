@@ -1,0 +1,419 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// ResolvedPlugin holds merged global + per-task override configuration for one plugin.
+type ResolvedPlugin struct {
+	ID      string
+	Enabled bool
+	Config  map[string]any
+}
+
+// EffectivePlugins merges global plugins with optional task-level plugin overrides.
+func EffectivePlugins(global []store.PluginItem, overrides map[string]map[string]any) map[string]ResolvedPlugin {
+	out := make(map[string]ResolvedPlugin, len(global))
+	for _, p := range global {
+		cfg := make(map[string]any, len(p.Config))
+		for k, v := range p.Config {
+			cfg[k] = v
+		}
+		enabled := p.Enabled
+		if overrides != nil {
+			if ov, ok := overrides[p.ID]; ok {
+				if en, ok := ov["enabled"].(bool); ok {
+					enabled = en
+				}
+				for k, v := range ov {
+					if k == "enabled" {
+						continue
+					}
+					cfg[k] = v
+				}
+			}
+		}
+		out[p.ID] = ResolvedPlugin{ID: p.ID, Enabled: enabled, Config: cfg}
+	}
+	return out
+}
+
+func cfgStr(cfg map[string]any, key, def string) string {
+	if cfg == nil {
+		return def
+	}
+	if s, ok := cfg[key].(string); ok {
+		return s
+	}
+	if v, ok := cfg[key]; ok && v != nil {
+		return fmt.Sprint(v)
+	}
+	return def
+}
+
+func cfgBool(cfg map[string]any, key string, def bool) bool {
+	if cfg == nil {
+		return def
+	}
+	if b, ok := cfg[key].(bool); ok {
+		return b
+	}
+	return def
+}
+
+func cfgInt(cfg map[string]any, key string, def int) int {
+	if cfg == nil {
+		return def
+	}
+	switch v := cfg[key].(type) {
+	case int:
+		return v
+	case float64:
+		return int(v)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == '；' })
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ApplyDelay pauses for a randomized duration configured by ext_delay (or task filter delay).
+func ApplyDelay(ctx context.Context, delayPlugin ResolvedPlugin, fallbackMs int, jitter bool) {
+	minMs := 0
+	maxMs := 0
+	if delayPlugin.Enabled {
+		minMs = cfgInt(delayPlugin.Config, "minMs", 180)
+		maxMs = cfgInt(delayPlugin.Config, "maxMs", 420)
+	} else if fallbackMs > 0 {
+		if jitter {
+			minMs = fallbackMs / 2
+			maxMs = fallbackMs
+		} else {
+			minMs = fallbackMs
+			maxMs = fallbackMs
+		}
+	}
+	if maxMs <= 0 {
+		return
+	}
+	if maxMs < minMs {
+		maxMs = minMs
+	}
+	wait := minMs
+	if maxMs > minMs {
+		wait = minMs + rand.Intn(maxMs-minMs+1)
+	}
+	if wait <= 0 {
+		return
+	}
+	t := time.NewTimer(time.Duration(wait) * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// ShouldKeepByKeywordFilter evaluates ext_skip (exclude or include mode, optional regex).
+func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywords []string) bool {
+	matched := false
+	mode := "exclude"
+	useRegex := false
+	words := append([]string{}, taskKeywords...)
+	if skipPlugin.Enabled {
+		if m := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude"))); m == "include" {
+			mode = "include"
+		}
+		useRegex = cfgBool(skipPlugin.Config, "useRegex", false)
+		words = append(words, splitCSV(cfgStr(skipPlugin.Config, "words", ""))...)
+	}
+	if len(words) == 0 {
+		return true
+	}
+	low := strings.ToLower(name)
+	for _, w := range words {
+		if useRegex {
+			if re, err := regexp.Compile("(?i)" + w); err == nil && re.MatchString(name) {
+				matched = true
+				break
+			}
+		} else if strings.Contains(low, strings.ToLower(w)) {
+			matched = true
+			break
+		}
+	}
+	if mode == "include" {
+		return matched
+	}
+	return !matched
+}
+
+// SanitizeFilenameText removes illegal characters and applies SmartStrm's 230-byte
+// compatibility truncation (preserving -poster/-thumb/-fanart/.zh-CN/.forced suffixes).
+func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) string {
+	if replace == "" {
+		replace = "_"
+	}
+	illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+	clean := illegal.ReplaceAllString(name, replace)
+	if trim {
+		clean = strings.TrimSpace(clean)
+	}
+	limit := 255
+	if compatTruncate {
+		limit = 230
+	}
+	if len(clean) <= limit {
+		return clean
+	}
+
+	ext := filepath.Ext(clean)
+	stem := strings.TrimSuffix(clean, ext)
+	preservedSuffix := ""
+	if compatTruncate {
+		knownSuffixes := []string{
+			"-landscape", "-clearlogo", "-clearart", "-backdrop", "-poster", "-fanart", "-banner", "-thumb", "-disc",
+			".zh-hans", ".zh-hant", ".zh-cn", ".zh-tw", ".forced", ".default", ".sdh", ".chs", ".cht", ".eng", ".jpn",
+		}
+		lowStem := strings.ToLower(stem)
+		for _, sfx := range knownSuffixes {
+			if strings.HasSuffix(lowStem, sfx) {
+				preservedSuffix = stem[len(stem)-len(sfx):]
+				stem = stem[:len(stem)-len(sfx)]
+				break
+			}
+		}
+	}
+
+	allowed := limit - len(preservedSuffix) - len(ext)
+	if allowed < 1 {
+		allowed = 1
+	}
+	stem = truncateUTF8Bytes(stem, allowed)
+	if trim {
+		stem = strings.TrimSpace(stem)
+	}
+	return stem + preservedSuffix + ext
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// SanitizeRemoteFilename renames illegal remote filenames when the driver supports write ops.
+func SanitizeRemoteFilename(ctx context.Context, drv storage.Driver, entry storage.Entry, cleanPlugin ResolvedPlugin) (storage.Entry, bool, error) {
+	if !cleanPlugin.Enabled || entry.IsDir {
+		return entry, false, nil
+	}
+	if storage.IsReadOnlyDriver(drv.Type()) {
+		return entry, false, nil
+	}
+	fixed := SanitizeFilenameText(
+		entry.Name,
+		cfgStr(cleanPlugin.Config, "replace", "_"),
+		cfgBool(cleanPlugin.Config, "trim", true),
+		cfgBool(cleanPlugin.Config, "compatTruncate", true),
+	)
+	if fixed == entry.Name || fixed == "" {
+		return entry, false, nil
+	}
+	if err := drv.Rename(ctx, entry.Path, fixed); err != nil {
+		return entry, false, err
+	}
+	entry.Name = fixed
+	entry.Path = filepath.ToSlash(filepath.Join(filepath.Dir(entry.Path), fixed))
+	return entry, true, nil
+}
+
+// BuildStrmFilename formats the output .strm filename respecting ext_name and ext_iso.
+func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) string {
+	ext := filepath.Ext(videoName)
+	extNoDot := strings.TrimPrefix(strings.ToLower(ext), ".")
+	stem := strings.TrimSpace(strings.TrimSuffix(videoName, ext))
+	isISO := extNoDot == "iso"
+
+	if isISO && isoPlugin.Enabled {
+		sfx := strings.TrimSpace(cfgStr(isoPlugin.Config, "suffix", ".iso.strm"))
+		if sfx == "" {
+			sfx = ".iso.strm"
+		}
+		if !strings.HasPrefix(sfx, ".") {
+			sfx = "." + sfx
+		}
+		return stem + sfx
+	}
+
+	if namePlugin.Enabled {
+		pattern := strings.TrimSpace(cfgStr(namePlugin.Config, "pattern", "{stem}.strm"))
+		if pattern != "" {
+			out := strings.ReplaceAll(pattern, "{stem}", stem)
+			out = strings.ReplaceAll(out, "{name}", stem)
+			out = strings.ReplaceAll(out, "{ext}", extNoDot)
+			out = strings.TrimSpace(out)
+			if !strings.HasSuffix(strings.ToLower(out), ".strm") {
+				out += ".strm"
+			}
+			return out
+		}
+	}
+	return stem + ".strm"
+}
+
+// ApplyContentRewrite applies ext_rewrite before HMAC signing so signatures stay valid.
+func ApplyContentRewrite(rawURL string, rewritePlugin ResolvedPlugin) string {
+	if !rewritePlugin.Enabled {
+		return rawURL
+	}
+	from := cfgStr(rewritePlugin.Config, "from", "")
+	to := cfgStr(rewritePlugin.Config, "to", "")
+	if from == "" {
+		return rawURL
+	}
+	if cfgBool(rewritePlugin.Config, "regex", false) {
+		if re, err := regexp.Compile(from); err == nil {
+			return re.ReplaceAllString(rawURL, to)
+		}
+		return rawURL
+	}
+	return strings.ReplaceAll(rawURL, from, to)
+}
+
+// ExtractVideoCover saves a cover image next to a .strm file using cloud thumbnail or ffmpeg.
+func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.Entry, dstDir string, thumbPlugin ResolvedPlugin) (string, error) {
+	if !thumbPlugin.Enabled {
+		return "", nil
+	}
+	stem := strings.TrimSuffix(entry.Name, filepath.Ext(entry.Name))
+	tpl := strings.TrimSpace(cfgStr(thumbPlugin.Config, "template", "{name}.jpg"))
+	if tpl == "" {
+		tpl = "{name}.jpg"
+	}
+	coverName := strings.ReplaceAll(tpl, "{name}", stem)
+	coverPath := filepath.Join(dstDir, coverName)
+	if _, err := os.Stat(coverPath); err == nil {
+		return coverPath, nil
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return "", err
+	}
+	ua := strings.TrimSpace(cfgStr(thumbPlugin.Config, "userAgent", ""))
+
+	// 1. Prefer cloud preview thumbnail URL when available.
+	if cfgBool(thumbPlugin.Config, "preferCloudThumb", true) && entry.ThumbURL != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.ThumbURL, nil)
+		if err == nil {
+			if ua != "" {
+				req.Header.Set("User-Agent", ua)
+			}
+			c := &http.Client{Timeout: 15 * time.Second}
+			if resp, err := c.Do(req); err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode < 400 {
+					data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+					if err == nil && len(data) > 0 {
+						if err := os.WriteFile(coverPath, data, 0o644); err == nil {
+							return coverPath, nil
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Fallback to system ffmpeg frame extraction with User-Agent header.
+	if !cfgBool(thumbPlugin.Config, "ffmpegFallback", true) {
+		return "", nil
+	}
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return "", fmt.Errorf("未检测到系统 ffmpeg，已跳过抽帧封面提取")
+	}
+	srcURL, _, err := drv.ResolveDirectURL(ctx, entry.Path, entry.FileID)
+	if err != nil || srcURL == "" {
+		return "", err
+	}
+	if strings.HasPrefix(srcURL, "file://") {
+		srcURL = strings.TrimPrefix(srcURL, "file://")
+	}
+	sec := cfgStr(thumbPlugin.Config, "sec", "12")
+	width := cfgStr(thumbPlugin.Config, "width", "640")
+	args := []string{"-y", "-ss", sec}
+	if ua != "" && (strings.HasPrefix(srcURL, "http://") || strings.HasPrefix(srcURL, "https://")) {
+		args = append(args, "-user_agent", ua)
+	}
+	args = append(args, "-i", srcURL, "-vframes", "1", "-vf", "scale="+width+":-1", coverPath)
+	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("ffmpeg 提取封面失败: %w", err)
+	}
+	return coverPath, nil
+}
+
+// NotifyFnosRefresh calls fnOS media server refresh and surfaces token expiration explicitly.
+func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackServer store.MediaServer, targetPath string) error {
+	host := strings.TrimRight(cfgStr(fnosPlugin.Config, "host", fallbackServer.Host), "/")
+	if host == "" {
+		return nil
+	}
+	token := cfgStr(fnosPlugin.Config, "token", fallbackServer.APIKey)
+	endpoint := host + "/api/v1/library/refresh"
+	body := bytes.NewBufferString(fmt.Sprintf(`{"path":%q}`, targetPath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	c := &http.Client{Timeout: 8 * time.Second}
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("飞牛影视令牌已过期（HTTP %d），请在插件设置中更新", resp.StatusCode)
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("飞牛影视刷新失败（HTTP %d）", resp.StatusCode)
+	}
+	return nil
+}

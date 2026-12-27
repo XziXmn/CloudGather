@@ -3,11 +3,14 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowsClockwise,
+  Broom,
   CaretRight,
   Check,
   CloudArrowUp,
+  CopySimple,
   FilmStrip,
   HardDrives,
+  Image as ImageIcon,
   MagnifyingGlass,
   Play,
   Plus,
@@ -15,12 +18,13 @@ import {
   Sparkle,
   Stop,
   TelevisionSimple,
+  TextAa,
   Trash,
   Warning,
 } from '@phosphor-icons/react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { toast } from 'sonner'
-import { TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskStep } from '@/data/store'
+import { MODULE_CATALOG, TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   ConfirmModal,
@@ -39,6 +43,27 @@ const STEP_ICON = {
   strm: FilmStrip,
   metadata: Sparkle,
   refresh: ArrowsClockwise,
+}
+
+const MOD_ICON: Record<TaskModuleType, typeof CloudArrowUp> = {
+  file_sync: CloudArrowUp,
+  strm_gen: FilmStrip,
+  sidecar_sync: CopySimple,
+  metadata_scrape: Sparkle,
+  cover_extract: ImageIcon,
+  filename_fix: TextAa,
+  media_refresh: ArrowsClockwise,
+  source_cleanup: Broom,
+}
+
+const MOD_TO_STEP: Partial<Record<TaskModuleType, TaskStep>> = {
+  file_sync: 'backup',
+  strm_gen: 'strm',
+  sidecar_sync: 'strm',
+  cover_extract: 'strm',
+  filename_fix: 'strm',
+  metadata_scrape: 'metadata',
+  media_refresh: 'refresh',
 }
 
 function renderStatus(t: TaskItem) {
@@ -94,15 +119,56 @@ function computeBentoSpans(items: TaskItem[]): Map<string, number> {
 
 function StepChain({
   steps,
+  modules,
   activeStep,
   isRunning,
   compact,
 }: {
   steps: TaskStep[]
+  modules?: TaskModule[]
   activeStep?: TaskStep
   isRunning?: boolean
   compact?: boolean
 }) {
+  const activeMods = (modules || []).filter(m => m.enabled)
+  if (activeMods.length > 0) {
+    const activeIdx = activeStep ? activeMods.findIndex(m => MOD_TO_STEP[m.type] === activeStep) : -1
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        {activeMods.map((mod, idx) => {
+          const Icon = MOD_ICON[mod.type] || FilmStrip
+          const def = MODULE_CATALOG.find(c => c.type === mod.type)
+          const done = isRunning && activeIdx > idx
+          const current = isRunning && activeIdx === idx
+          return (
+            <React.Fragment key={mod.id}>
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition-colors',
+                  current
+                    ? 'bg-primary-soft primary-text'
+                    : done
+                      ? 'bg-[hsl(var(--success-soft))] success-text'
+                      : 'bg-muted/80 text-muted-foreground',
+                )}
+              >
+                {done ? (
+                  <Check className="h-3 w-3 shrink-0" weight="bold" />
+                ) : (
+                  <Icon className="h-3 w-3 shrink-0" weight={current ? 'fill' : 'regular'} />
+                )}
+                <span>{compact ? (def?.short || mod.type) : (def?.name || mod.type)}</span>
+              </span>
+              {idx < activeMods.length - 1 && (
+                <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/45" />
+              )}
+            </React.Fragment>
+          )
+        })}
+      </div>
+    )
+  }
+
   const activeIdx = activeStep ? steps.indexOf(activeStep) : -1
   return (
     <div className="flex flex-wrap items-center gap-1.5">
@@ -248,7 +314,7 @@ export function TasksView() {
         <CloudArrowUp className="mx-auto mb-4 h-9 w-9 primary-text" weight="duotone" />
         <h2 className="text-[18px] font-semibold tracking-tight text-foreground">开始你的第一条任务</h2>
         <p className="mx-auto mt-2 max-w-md text-[13.5px] text-muted-foreground">
-          自由组合「备份」「STRM 生成」「元数据更新」「影库刷新」四个积木步骤。
+          自由添加并编排「STRM 生成」「文件备份同步」「影视识别与刮削」「媒体服务器刷新」等执行模块。
         </p>
         <div className="mt-7 grid gap-3 text-left sm:grid-cols-2">
           <div className="rounded-xl border border-border bg-subtle p-4">
@@ -297,7 +363,11 @@ export function TasksView() {
           t.name.toLowerCase().includes(q) ||
           t.srcPath.toLowerCase().includes(q) ||
           t.dstPath.toLowerCase().includes(q) ||
-          t.steps.some(s => TASK_STEPS[s].label.toLowerCase().includes(q))
+          t.steps.some(s => TASK_STEPS[s].label.toLowerCase().includes(q)) ||
+          (t.modules || []).some(m => {
+            const def = MODULE_CATALOG.find(c => c.type === m.type)
+            return Boolean(def && (def.name.toLowerCase().includes(q) || def.short.toLowerCase().includes(q)))
+          })
         )
       }
       return true
@@ -392,7 +462,7 @@ export function TasksView() {
           <KInput
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder="搜索任务、目录或步骤..."
+            placeholder="搜索任务、目录或模块..."
             className="pl-9"
           />
         </div>
@@ -457,7 +527,7 @@ export function TasksView() {
                         <h3 className="truncate text-[18px] font-semibold tracking-[-0.02em] text-foreground">
                           {t.name}
                         </h3>
-                        <StepChain steps={t.steps} activeStep={t.activeStep} isRunning />
+                        <StepChain steps={t.steps} modules={t.modules} activeStep={t.activeStep} isRunning />
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1">
                             <HardDrives className="h-3.5 w-3.5" />
@@ -513,7 +583,7 @@ export function TasksView() {
                     <>
                       <div className="space-y-2.5">
                         <div className="flex items-center justify-between gap-3">
-                          <StepChain steps={t.steps} compact />
+                          <StepChain steps={t.steps} modules={t.modules} compact />
                           <div className="shrink-0" onClick={e => e.stopPropagation()}>
                             <KSwitch
                               checked={t.enabled}
@@ -647,7 +717,7 @@ export function TasksView() {
                 <>
                   <div className="space-y-3 rounded-xl border border-border bg-subtle p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <StepChain steps={detailTask.steps} activeStep={detailTask.activeStep} isRunning={detailTask.status === 'running'} />
+                      <StepChain steps={detailTask.steps} modules={detailTask.modules} activeStep={detailTask.activeStep} isRunning={detailTask.status === 'running'} />
                       {renderStatus(detailTask)}
                     </div>
                     <KProgress
@@ -679,29 +749,29 @@ export function TasksView() {
               {detailTab === 'overview' && (
                 <div className="space-y-3 text-[13px]">
                   <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
-                    <div className="text-[12px] font-medium text-muted-foreground">步骤组合</div>
-                    <StepChain steps={detailTask.steps} />
+                    <div className="text-[12px] font-medium text-muted-foreground">已启用的执行模块</div>
+                    <StepChain steps={detailTask.steps} modules={detailTask.modules} />
                   </div>
                   <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
                     <div className="text-[12px] font-medium text-muted-foreground">目录路径</div>
                     <div>来源：{flowText(detailTask.srcStorage, detailTask.srcPath)}</div>
                     {detailTask.steps.includes('backup') && detailTask.steps.includes('strm') && (
-                      <div>中间云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
+                      <div>中转云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
                     )}
                     <div>目标：{flowText(detailTask.dstStorage, detailTask.dstPath)}</div>
                     {detailTask.steps.includes('refresh') && (
-                      <div>影院刷新：{detailTask.refresh.servers.join('、') || detailTask.mediaServer || '未指定'}</div>
+                      <div>媒体服务器：{detailTask.refresh.servers.join('、') || detailTask.mediaServer || '未指定'}</div>
                     )}
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="rounded-xl border border-border bg-subtle p-3.5">
-                      <div className="text-[12px] text-muted-foreground">运行周期</div>
+                      <div className="text-[12px] text-muted-foreground">执行时间</div>
                       <div className="mt-0.5 font-medium">{detailTask.scheduleText}</div>
                     </div>
                     <div className="rounded-xl border border-border bg-subtle p-3.5">
-                      <div className="text-[12px] text-muted-foreground">防脱盘与防误删</div>
+                      <div className="text-[12px] text-muted-foreground">防掉盘与防误删</div>
                       <div className="mt-0.5 font-medium num">
-                        {detailTask.mountCheck ? '防脱盘已开' : '防脱盘未开'} · 上限 {detailTask.safety.maxDeletePct}%
+                        {detailTask.mountCheck ? '防掉盘已开' : '防掉盘未开'} · 最大删比例 {detailTask.safety.maxDeletePct}%
                       </div>
                     </div>
                   </div>
@@ -723,7 +793,7 @@ export function TasksView() {
                     onClick={() => setInlineTool('replace')}
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
-                    <span>批量替换 STRM 链接内容</span>
+                    <span>STRM 内容替换</span>
                     <CaretRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <button
@@ -732,11 +802,28 @@ export function TasksView() {
                       if (backendOnline) {
                         try { await api.runPipeline(detailTask.id, { forceOverwrite: true }) } catch (e: any) { toast.error(e.message); return }
                       }
-                      toast.success(`已触发「${detailTask.name}」忽略缓存全量重跑`)
+                      toast.success(`已触发「${detailTask.name}」全量覆写`)
                     }}
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
-                    <span>忽略缓存全量重跑</span>
+                    <span>全量覆写</span>
+                    <CaretRight className="h-4 w-4 text-muted-foreground" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (backendOnline) {
+                        try {
+                          const res = await api.reconstructCache(detailTask.id)
+                          toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 缓存记录`)
+                        } catch (e: any) { toast.error(e.message) }
+                      } else {
+                        toast.success('已模拟重建 36 条 STRM 缓存记录')
+                      }
+                    }}
+                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
+                  >
+                    <span>重建 STRM 缓存</span>
                     <CaretRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <div className="my-2 h-px bg-border" />
@@ -745,24 +832,24 @@ export function TasksView() {
                     className="w-full justify-between px-4"
                     onClick={() =>
                       setConfirmState({
-                        title: '清空任务输出目录',
-                        desc: '将移除该任务生成的全部输出文件，源盘文件不会受到影响。',
-                        confirmText: '确认清空',
+                        title: '一键清除输出目录',
+                        desc: '将移除该任务输出目录下的所有生成文件，源盘文件不会受到影响。',
+                        confirmText: '确认清除',
                         danger: true,
                         action: async () => {
                           if (backendOnline) {
                             try {
                               const res = await api.clearOutput(detailTask.id)
-                              toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
+                              toast.success(`已清除 ${res.cleared ?? 0} 项输出内容`)
                             } catch (e: any) { toast.error(e.message) }
                           } else {
-                            toast.success('已清空任务输出目录')
+                            toast.success('已清除任务输出目录')
                           }
                         },
                       })
                     }
                   >
-                    <span>清空任务输出目录</span>
+                    <span>一键清除</span>
                     <Trash className="h-4 w-4" />
                   </KButton>
                   <KButton
@@ -838,12 +925,11 @@ export function TasksView() {
                         if (backendOnline) {
                           try {
                             const res = await api.replaceStrm(detailTask.id, findAddr, repAddr)
-                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接地址`)
+                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接地址（已保留输入方便重复操作）`)
                           } catch (e: any) { toast.error(e.message); return }
                         } else {
-                          toast.success('已替换 36 个 STRM 链接地址')
+                          toast.success('已替换 36 个 STRM 链接地址（已保留输入方便重复操作）')
                         }
-                        setInlineTool(null)
                       }}
                     >
                       确认替换

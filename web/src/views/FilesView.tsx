@@ -13,7 +13,7 @@ import {
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useApp, type FileEntry } from '@/data/store'
-import { api } from '@/lib/api'
+import { api, type MediaIdentifyResult } from '@/lib/api'
 import { copyText } from '@/lib/utils'
 import {
   ConfirmModal,
@@ -31,6 +31,7 @@ import { cn } from '@/lib/utils'
 export function FilesView() {
   const {
     storages,
+    tasks,
     filesTree,
     setFilesTree,
     addAudit,
@@ -41,11 +42,15 @@ export function FilesView() {
     setSettingsTab,
   } = useApp()
 
-  const [storageId, setStorageId] = useState('st_quark')
-  const [pathSegs, setPathSegs] = useState<string[]>(['追番', '2026冬季'])
+  const savedBrowse = (() => {
+    try { return JSON.parse(localStorage.getItem('cirro_browser_state') || '{}') } catch { return {} }
+  })()
+
+  const [storageId, setStorageId] = useState<string>(savedBrowse.storageId || 'st_quark')
+  const [pathSegs, setPathSegs] = useState<string[]>(Array.isArray(savedBrowse.pathSegs) ? savedBrowse.pathSegs : ['追番', '2026冬季'])
   const [liveEntries, setLiveEntries] = useState<FileEntry[] | null>(null)
   const [search, setSearch] = useState('')
-  const [sortBy, setSortBy] = useState('name')
+  const [sortBy, setSortBy] = useState<string>(savedBrowse.sortBy || 'name')
   const [typeFilter, setTypeFilter] = useState('all')
   const [viewMode, setViewMode] = useState('list')
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -55,6 +60,13 @@ export function FilesView() {
   const [moveTargetStorage, setMoveTargetStorage] = useState('local-default')
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
+
+  // Persist browser state across refreshes (SmartStrm v0.5.2)
+  React.useEffect(() => {
+    try {
+      localStorage.setItem('cirro_browser_state', JSON.stringify({ storageId, pathSegs, sortBy }))
+    } catch { /* ignore */ }
+  }, [storageId, pathSegs, sortBy])
 
   // Keep storageId valid when connected to real backend
   React.useEffect(() => {
@@ -90,6 +102,12 @@ export function FilesView() {
   const [rnStep, setRnStep] = useState(1)
   const [rnPad, setRnPad] = useState(2)
   const [rnSkipped, setRnSkipped] = useState<Set<string>>(new Set())
+  const [idQuery, setIdQuery] = useState('')
+  const [idYear, setIdYear] = useState('')
+  const [idLoading, setIdLoading] = useState(false)
+  const [idMissingKey, setIdMissingKey] = useState(false)
+  const [idResults, setIdResults] = useState<MediaIdentifyResult[]>([])
+  const [pickedMeta, setPickedMeta] = useState<MediaIdentifyResult | null>(null)
 
   const dirKey = `${storageId}:/${pathSegs.join('/')}`
   const rawItems: FileEntry[] = backendOnline
@@ -114,8 +132,8 @@ export function FilesView() {
       const idx = f.name.lastIndexOf('.')
       const ext = idx > -1 ? f.name.slice(idx) : ''
       const stem = idx > -1 ? f.name.slice(0, idx) : f.name
-      const title = f.title || '葬送的芙莉莲'
-      const year = f.year || '2023'
+      const title = pickedMeta?.title || f.title || '葬送的芙莉莲'
+      const year = pickedMeta?.year || f.year || '2023'
       const ep = f.ep || seq
       const epTitle = f.epTitle || ''
       const quality = f.quality || '1080p'
@@ -187,9 +205,9 @@ export function FilesView() {
             onValueChange={setRnMode}
             items={[
               { value: 'meta', label: '影视识别' },
-              { value: 'template', label: '模板' },
-              { value: 'regex', label: '替换' },
-              { value: 'seq', label: '重排' },
+              { value: 'template', label: '魔法变量' },
+              { value: 'regex', label: '正则替换' },
+              { value: 'seq', label: '顺序命名' },
             ]}
           />
         </div>
@@ -209,6 +227,76 @@ export function FilesView() {
                     ]}
                   />
                 </div>
+                <div className="grid grid-cols-[1fr_76px] gap-2">
+                  <KInput value={idQuery} onChange={e => setIdQuery(e.target.value)} placeholder="手动输入片名搜索..." />
+                  <KInput value={idYear} onChange={e => setIdYear(e.target.value)} placeholder="年份" className="num" />
+                </div>
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  className="w-full"
+                  disabled={idLoading}
+                  onClick={async () => {
+                    const q = idQuery.trim() || pathSegs[pathSegs.length - 1] || 'Frieren'
+                    setIdLoading(true)
+                    setIdMissingKey(false)
+                    try {
+                      if (backendOnline) {
+                        const res = await api.identifyMedia({ source: rnSource, query: q, year: idYear.trim(), lang: rnLang })
+                        if (res.missingKey) {
+                          setIdMissingKey(true)
+                          setIdResults([])
+                        } else {
+                          setIdResults(res.results || [])
+                          if (res.results?.length) setPickedMeta(res.results[0])
+                        }
+                      } else {
+                        const demo: MediaIdentifyResult[] = [{ provider: rnSource, tmdbId: 209867, mediaType: 'tv', title: q, originalTitle: 'Sousou no Frieren', year: idYear || '2023', rating: '8.9', overview: '预览模式示例识别结果', posterUrl: '' }]
+                        setIdResults(demo)
+                        setPickedMeta(demo[0])
+                      }
+                    } catch (e: any) {
+                      toast.error(`识别失败：${e.message}`)
+                    } finally {
+                      setIdLoading(false)
+                    }
+                  }}
+                >
+                  {idLoading ? '识别中...' : '搜索识别'}
+                </KButton>
+                {idMissingKey && (
+                  <div className="rounded-lg border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] p-2.5 text-[12px] warning-text">
+                    <div>未配置 TMDB API 密钥，无法在线识别。</div>
+                    <button
+                      type="button"
+                      onClick={() => { setRenameOpen(false); setRoute('settings'); setSettingsTab('metadata') }}
+                      className="mt-1 font-medium underline"
+                    >
+                      前往「设置 → 影视识别」填写密钥 →
+                    </button>
+                  </div>
+                )}
+                {idResults.length > 0 && (
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                    {idResults.map(r => (
+                      <button
+                        key={`${r.provider}_${r.tmdbId}_${r.title}`}
+                        type="button"
+                        onClick={() => setPickedMeta(r)}
+                        className={cn(
+                          'flex w-full items-start gap-2.5 rounded-lg border p-2 text-left text-[12px]',
+                          pickedMeta?.tmdbId === r.tmdbId ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
+                        )}
+                      >
+                        {r.posterUrl ? <img src={r.posterUrl} alt="" className="h-12 w-8 shrink-0 rounded object-cover" /> : null}
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium text-foreground">{r.title} {r.year ? `(${r.year})` : ''}</div>
+                          <div className="text-[11px] text-muted-foreground num">评分 {r.rating || '-'}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">匹配语言</label>
                   <KSelect
@@ -240,11 +328,13 @@ export function FilesView() {
                 <div className="flex flex-wrap gap-1.5">
                   {[
                     ['片名', '{title}'],
+                    ['原名', '{title_original}'],
                     ['年份', '{year}'],
                     ['季号', '{season:2}'],
                     ['集号', '{episode:2}'],
-                    ['集标题', '{ - ,ep_title}'],
+                    ['集标题', '{.,episode_name}'],
                     ['画质', '{quality}'],
+                    ['TMDB ID', '{tmdbid}'],
                   ].map(([lbl, tok]) => (
                     <button
                       key={lbl}
@@ -391,11 +481,30 @@ export function FilesView() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {(() => {
+            const curPath = '/' + pathSegs.join('/')
+            const matchedTask = tasks.find(t => t.srcStorage === storageId && curPath.startsWith(t.srcPath.replace(/\/$/, '') || '/'))
+            return matchedTask ? (
+              <KButton
+                variant="outline"
+                size="sm"
+                onClick={async () => {
+                  const sub = curPath.replace(matchedTask.srcPath.replace(/\/$/, ''), '').replace(/^\//, '')
+                  if (backendOnline) {
+                    try { await api.runPipeline(matchedTask.id, { subpath: sub }) } catch (e: any) { toast.error(e.message); return }
+                  }
+                  toast.success(`已运行「${matchedTask.name}」当前目录`)
+                }}
+              >
+                运行当前
+              </KButton>
+            ) : null
+          })()}
           <KButton variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
-            <Plus className="h-3.5 w-3.5" /> 新建文件夹
+            <Plus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
           <KButton variant="outline" size="sm" onClick={() => setRenameOpen(true)}>
-            <MagicWand className="h-3.5 w-3.5" /> 批量重命名
+            <MagicWand className="h-3.5 w-3.5" /> 批量命名
           </KButton>
           <KButton
             variant="primary"
@@ -450,6 +559,9 @@ export function FilesView() {
             ]}
           />
         </div>
+        <span className="text-[12px] text-muted-foreground num">
+          共 {rawItems.length} 项{items.length !== rawItems.length ? ` · 筛选 ${items.length} 项` : ''}
+        </span>
         <KTabs
           value={viewMode}
           onValueChange={setViewMode}
@@ -514,9 +626,17 @@ export function FilesView() {
                       <KButton
                         variant="ghost"
                         size="icon"
-                        title="复制播放直链"
-                        onClick={() => {
-                          void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}/${encodeURIComponent(f.name)}`, '已复制播放直链')
+                        title="复制 STRM 地址"
+                        onClick={async () => {
+                          const fullPath = f.path || '/' + [...pathSegs, f.name].join('/')
+                          if (backendOnline) {
+                            try {
+                              const res = await api.getStrmUrl(storageId, fullPath, f.fileId, mediaWarp.linkMode || 'fileid')
+                              void copyText(res.url, '已复制 STRM 地址')
+                              return
+                            } catch { /* fallback */ }
+                          }
+                          void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}/${encodeURIComponent(f.name)}`, '已复制 STRM 地址')
                         }}
                       >
                         <LinkSimple className="h-3.5 w-3.5" />

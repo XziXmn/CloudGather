@@ -17,18 +17,22 @@ import {
 
 
 export function PluginsView() {
-  const { extensions, setExtensions, webhookToken, setWebhookToken, mediaWarp, addAudit, backendOnline } = useApp()
+  const { extensions, setExtensions, webhookToken, setWebhookToken, mediaWarp, addAudit, backendOnline, systemSettings, setSystemSettings } = useApp()
   const [tab, setTab] = useState('ext')
   const [activeExtId, setActiveExtId] = useState<string | null>(null)
   const [openAcc, setOpenAcc] = useState<Record<string, boolean>>({ cd2: true })
-  const [cd2On, setCd2On] = useState(true)
+  const [cd2On, setCd2On] = useState(Boolean(systemSettings.cd2Enabled ?? true))
   const [cd2Local, setCd2Local] = useState('/CloudNAS/123pan')
   const [cd2Remote, setCd2Remote] = useState('/影视库')
-  const [mpOn, setMpOn] = useState(true)
-  const [mpLocal, setMpLocal] = useState('/media/link')
-  const [mpRemote, setMpRemote] = useState('/影视库/4K电影')
-  const [embyDelOn, setEmbyDelOn] = useState(false)
-  const [embyPrefix, setEmbyPrefix] = useState('/影院链接/')
+  const [mpOn, setMpOn] = useState(Boolean(systemSettings.mpEnabled ?? true))
+  const [mpLocal, setMpLocal] = useState('/media/movie')
+  const [mpRemote, setMpRemote] = useState('/movie')
+  const [embyDelOn, setEmbyDelOn] = useState(Boolean(systemSettings.embyDeleteSync ?? false))
+  const [embyPrefix, setEmbyPrefix] = useState(String(systemSettings.embyStrmPrefix || '/strm'))
+  const [whDebounce, setWhDebounce] = useState(String(systemSettings.webhookDebounceSec ?? 2))
+  const [whDelay, setWhDelay] = useState(String(systemSettings.webhookDelaySec ?? 0))
+  const [testPayload, setTestPayload] = useState('{"event":"a_task","task":{"name":"movie_task","storage_path":"/movie/Dune (2024)"}}')
+  const [testResult, setTestResult] = useState('')
   const [resetConfirm, setResetConfirm] = useState(false)
   const [codeModal, setCodeModal] = useState<string | null>(null)
 
@@ -48,8 +52,8 @@ export function PluginsView() {
           value={tab}
           onValueChange={setTab}
           items={[
-            { value: 'ext', label: '扩展', count: extensions.length },
-            { value: 'webhook', label: '回调' },
+            { value: 'ext', label: '内置插件', count: extensions.length },
+            { value: 'webhook', label: 'Webhook' },
           ]}
         />
       </div>
@@ -100,21 +104,52 @@ export function PluginsView() {
           <div className="soft-card p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="text-[15px] font-semibold text-foreground">统一回调入口</h3>
-                <p className="mt-0.5 text-[12.5px] text-muted-foreground">重置密钥后，外部工具需同步更新才能继续推送通知。</p>
+                <h3 className="text-[15px] font-semibold text-foreground">Webhook 地址</h3>
+                <p className="mt-0.5 text-[12.5px] text-muted-foreground">配合 QAS、CloudSaver、CloudDrive2、MoviePilot 与 Emby 实现转存即触发与删除同步。重置 Token 后旧地址立即失效。</p>
               </div>
               <KButton variant="dangerSoft" size="sm" onClick={() => setResetConfirm(true)}>
-                重置密钥
+                重置 Token
               </KButton>
             </div>
             <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-3.5 py-2">
               <code className="truncate font-mono text-[12.5px] text-foreground/85">{webhookUrl}</code>
-              <KButton
-                variant="outline"
-                size="sm"
-                onClick={() => void copyText(webhookUrl, '已复制回调地址')}
-              >
+              <KButton variant="outline" size="sm" onClick={() => void copyText(webhookUrl, '已复制 Webhook 地址')}>
                 <Copy className="h-3.5 w-3.5" /> 复制
+              </KButton>
+            </div>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+              <div className="space-y-1">
+                <label className="text-[12px] font-medium text-muted-foreground">同路径防抖时间（秒）</label>
+                <KInput type="number" min={0} className="num" value={whDebounce} onChange={e => setWhDebounce(e.target.value)} />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-medium text-muted-foreground">延迟执行（秒）</label>
+                <KInput type="number" min={0} className="num" value={whDelay} onChange={e => setWhDelay(e.target.value)} />
+              </div>
+              <KButton
+                variant="primary"
+                size="sm"
+                onClick={async () => {
+                  const next = {
+                    ...systemSettings,
+                    webhookDebounceSec: Number(whDebounce) || 0,
+                    webhookDelaySec: Number(whDelay) || 0,
+                    embyDeleteSync: embyDelOn,
+                    embyStrmPrefix: embyPrefix.trim() || '/strm',
+                    cd2Enabled: cd2On,
+                    cd2Mappings: [{ serverPrefix: cd2Local, storagePrefix: cd2Remote }],
+                    mpEnabled: mpOn,
+                    mpMappings: [{ serverPrefix: mpLocal, storagePrefix: mpRemote }],
+                  }
+                  if (backendOnline) {
+                    try { setSystemSettings(await api.saveSettings(next)) } catch (e: any) { toast.error(e.message); return }
+                  } else {
+                    setSystemSettings(next)
+                  }
+                  toast.success('Webhook 设置已保存')
+                }}
+              >
+                保存 Webhook 设置
               </KButton>
             </div>
           </div>
@@ -135,11 +170,25 @@ export function PluginsView() {
                         size="sm"
                         onClick={() =>
                           setCodeModal(
-                            JSON.stringify(
-                              { webhook_url: webhookUrl, mappings: [{ local: '/CloudNAS/123pan', remote: '/影视库' }] },
-                              null,
-                              2,
-                            ),
+`[global_params]
+base_url = "${webhookUrl}"
+enabled = true
+
+[global_params.default_headers]
+content-type = "application/json"
+user-agent = "clouddrive2/{version}"
+
+[file_system_watcher]
+url = "{base_url}/file_notify?device_name={device_name}&user_name={user_name}"
+method = "POST"
+enabled = true
+body = '''
+{
+    "event_category": "{event_category}",
+    "event_name": "{event_name}",
+    "data": [{"action": "{action}", "is_dir": "{is_dir}", "source_file": "{source_file}", "destination_file": "{destination_file}"}]
+}
+'''`
                           )
                         }
                       >
@@ -173,8 +222,15 @@ export function PluginsView() {
                 status: <span className="text-[12px] text-muted-foreground">Quark-Auto-Save / CloudSaver</span>,
                 body: (
                   <div className="space-y-3">
-                    <p className="text-[12.5px] text-muted-foreground">安装浏览器脚本后，网盘转存完成即可自动触发增量入库（回调地址请复制上方统一入口）。</p>
-                    <KButton variant="primary" size="sm" onClick={() => toast.success('已准备油猴脚本下载')}>
+                    <p className="text-[12.5px] text-muted-foreground">安装油猴脚本后，夸克 / 115 / 天翼网页端转存完成即可自动触发任务（已预填当前 Webhook 地址）。</p>
+                    <KButton
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        if (backendOnline) window.open('/api/v2/webhook/userscript.user.js', '_blank')
+                        toast.success('已开始下载油猴脚本')
+                      }}
+                    >
                       <DownloadSimple className="h-3.5 w-3.5" /> 下载油猴脚本
                     </KButton>
                   </div>
@@ -182,15 +238,59 @@ export function PluginsView() {
               },
               {
                 key: 'embyDel',
-                title: 'Emby 删除媒体反向同步',
+                title: 'Emby 删除同步',
                 status: embyDelOn ? <StatusText tone="warning">已启用</StatusText> : <StatusText tone="muted">已关闭</StatusText>,
                 body: (
                   <div className="space-y-3">
-                    <SwitchRow title="启用反向同步删除" desc="受防误删比例与最小文件阈值双重保护" checked={embyDelOn} onCheckedChange={setEmbyDelOn} />
+                    <SwitchRow title="启用 Emby 删除同步" desc="在 Emby 中删除影片后，同步删除网盘对应源文件与空目录" checked={embyDelOn} onCheckedChange={setEmbyDelOn} />
                     <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">允许同步的链接目录前缀</label>
-                      <KInput className="font-mono text-[12.5px]" value={embyPrefix} onChange={e => setEmbyPrefix(e.target.value)} />
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Emby 中的 STRM 路径（strm_in_emby）</label>
+                      <KInput className="font-mono text-[12.5px]" value={embyPrefix} onChange={e => setEmbyPrefix(e.target.value)} placeholder="/strm" />
                     </div>
+                  </div>
+                ),
+              },
+              {
+                key: 'playground',
+                title: 'Webhook 在线测试（Playground）',
+                status: <span className="text-[12px] text-muted-foreground">干跑验证任务匹配</span>,
+                body: (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap gap-1.5 text-[11.5px]">
+                      <button type="button" onClick={() => setTestPayload('{"event":"a_task","task":{"name":"movie_task","storage_path":"/movie/Dune (2024)"}}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">a_task 示例</button>
+                      <button type="button" onClick={() => setTestPayload('{"event":"qas_strm","strmtask":"movie_task","savepath":"/quark/movie/Avatar","xlist_path_fix":"/quark:/"}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">QAS 示例</button>
+                      <button type="button" onClick={() => setTestPayload('{"data":{"transferinfo":{"target_path":"/media/movie/Oppenheimer"}}}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">MoviePilot 示例</button>
+                    </div>
+                    <textarea
+                      value={testPayload}
+                      onChange={e => setTestPayload(e.target.value)}
+                      className="min-h-[86px] w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none"
+                    />
+                    <div className="flex justify-end">
+                      <KButton
+                        variant="primary"
+                        size="sm"
+                        onClick={async () => {
+                          try {
+                            const parsed = JSON.parse(testPayload)
+                            if (backendOnline) {
+                              const res = await api.testWebhook(parsed)
+                              setTestResult(JSON.stringify(res, null, 2))
+                            } else {
+                              setTestResult(JSON.stringify({ accepted: true, dryRun: true, preview: parsed }, null, 2))
+                            }
+                            toast.success('已完成 Webhook 干跑测试')
+                          } catch (e: any) {
+                            toast.error(`测试失败：${e.message}`)
+                          }
+                        }}
+                      >
+                        运行在线测试
+                      </KButton>
+                    </div>
+                    {testResult && (
+                      <pre className="overflow-x-auto rounded-lg border border-border bg-card p-3 font-mono text-[11.5px] text-foreground/85">{testResult}</pre>
+                    )}
                   </div>
                 ),
               },

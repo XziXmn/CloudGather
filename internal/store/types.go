@@ -50,20 +50,36 @@ type BackupOptions struct {
 	ForceRemoveNonEmpty bool   `json:"forceRemoveNonEmpty"`
 }
 
+// TaskModule represents one composable, reorderable execution module in a task.
+type TaskModule struct {
+	ID      string         `json:"id"`
+	Type    string         `json:"type"` // file_sync|strm_gen|sidecar_sync|metadata_scrape|media_refresh|source_cleanup|cover_extract|filename_fix
+	Enabled bool           `json:"enabled"`
+	Order   int            `json:"order"`
+	Config  map[string]any `json:"config,omitempty"`
+}
+
 // StrmOptions configures the STRM generation building block.
 type StrmOptions struct {
-	OverrideServer  string `json:"overrideServer"`
-	Format          string `json:"format"` // fileid|path|direct|custom
-	CustomBase      string `json:"customBase"`
-	Structure       string `json:"structure"` // tree|flat
-	Overwrite       bool   `json:"overwrite"`
-	Sub             bool   `json:"sub"`
-	Img             bool   `json:"img"`
-	Nfo             bool   `json:"nfo"`
-	Other           bool   `json:"other"`
-	KeepLocal       bool   `json:"keepLocal"`
-	SyncDeleteCloud bool   `json:"syncDeleteCloud"`
-	SyncDeleteLocal bool   `json:"syncDeleteLocal"`
+	OverrideServer  string   `json:"overrideServer"`
+	Format          string   `json:"format"` // fileid|path|direct|custom
+	CustomBase      string   `json:"customBase"`
+	Structure       string   `json:"structure"`  // tree|flat
+	UpdateMode      string   `json:"updateMode"` // incremental|sync
+	DirTimeCheck    bool     `json:"dirTimeCheck"`
+	URLEncode       bool     `json:"urlEncode"`
+	BDMVMerge       bool     `json:"bdmvMerge"`
+	Overwrite       bool     `json:"overwrite"`
+	Sub             bool     `json:"sub"`
+	Img             bool     `json:"img"`
+	Nfo             bool     `json:"nfo"`
+	Other           bool     `json:"other"`
+	KeepLocal       bool     `json:"keepLocal"`
+	KeepLocalAsset  bool     `json:"keepLocalAsset"`
+	SyncDeleteCloud bool     `json:"syncDeleteCloud"`
+	SyncDeleteLocal bool     `json:"syncDeleteLocal"`
+	MediaExts       []string `json:"mediaExts,omitempty"`
+	CopyExts        []string `json:"copyExts,omitempty"`
 }
 
 // MetadataOptions configures NFO/poster scraping.
@@ -108,46 +124,50 @@ type SafetyOptions struct {
 
 // PipelineOptions bundles per-step options in pipelines.options_json.
 type PipelineOptions struct {
-	MountCheck  bool            `json:"mountCheck"`
-	MountFile   string          `json:"mountFile"`
-	MediaServer string          `json:"mediaServer"`
-	Backup      BackupOptions   `json:"backup"`
-	Strm        StrmOptions     `json:"strm"`
-	Metadata    MetadataOptions `json:"metadata"`
-	Refresh     RefreshOptions  `json:"refresh"`
-	Filter      FilterOptions   `json:"filter"`
-	Safety      SafetyOptions   `json:"safety"`
+	MountCheck      bool                      `json:"mountCheck"`
+	MountFile       string                    `json:"mountFile"`
+	MediaServer     string                    `json:"mediaServer"`
+	Modules         []TaskModule              `json:"modules,omitempty"`
+	PluginOverrides map[string]map[string]any `json:"pluginOverrides,omitempty"`
+	Backup          BackupOptions             `json:"backup"`
+	Strm            StrmOptions               `json:"strm"`
+	Metadata        MetadataOptions           `json:"metadata"`
+	Refresh         RefreshOptions            `json:"refresh"`
+	Filter          FilterOptions             `json:"filter"`
+	Safety          SafetyOptions             `json:"safety"`
 }
 
-// Pipeline represents a composable multi-step task.
+// Pipeline represents a composable multi-module task.
 type Pipeline struct {
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	Steps        []string        `json:"steps"` // backup|strm|metadata|refresh
-	ActiveStep   string          `json:"activeStep,omitempty"`
-	Enabled      bool            `json:"enabled"`
-	Status       string          `json:"status"` // running|idle|queued|offline|error|paused
-	ScheduleMode string          `json:"scheduleMode"`
-	ScheduleText string          `json:"scheduleText"`
-	CronExpr     string          `json:"cronExpr"`
-	SrcStorage   string          `json:"srcStorage"`
-	SrcPath      string          `json:"srcPath"`
-	MidStorage   string          `json:"midStorage"`
-	MidPath      string          `json:"midPath"`
-	DstStorage   string          `json:"dstStorage"`
-	DstPath      string          `json:"dstPath"`
-	MediaServer  string          `json:"mediaServer"`
-	MountCheck   bool            `json:"mountCheck"`
-	MountFile    string          `json:"mountFile"`
-	Backup       BackupOptions   `json:"backup"`
-	Strm         StrmOptions     `json:"strm"`
-	Metadata     MetadataOptions `json:"metadata"`
-	Refresh      RefreshOptions  `json:"refresh"`
-	Filter       FilterOptions   `json:"filter"`
-	Safety       SafetyOptions   `json:"safety"`
-	LastRun      string          `json:"lastRun"`
-	NextRun      string          `json:"nextRun"`
-	UpdatedAt    string          `json:"updatedAt"`
+	ID              string                    `json:"id"`
+	Name            string                    `json:"name"`
+	Steps           []string                  `json:"steps"` // legacy projection: backup|strm|metadata|refresh
+	Modules         []TaskModule              `json:"modules"`
+	PluginOverrides map[string]map[string]any `json:"pluginOverrides,omitempty"`
+	ActiveStep      string                    `json:"activeStep,omitempty"`
+	Enabled         bool                      `json:"enabled"`
+	Status          string                    `json:"status"` // running|idle|queued|offline|error|paused
+	ScheduleMode    string                    `json:"scheduleMode"`
+	ScheduleText    string                    `json:"scheduleText"`
+	CronExpr        string                    `json:"cronExpr"`
+	SrcStorage      string                    `json:"srcStorage"`
+	SrcPath         string                    `json:"srcPath"`
+	MidStorage      string                    `json:"midStorage"`
+	MidPath         string                    `json:"midPath"`
+	DstStorage      string                    `json:"dstStorage"`
+	DstPath         string                    `json:"dstPath"`
+	MediaServer     string                    `json:"mediaServer"`
+	MountCheck      bool                      `json:"mountCheck"`
+	MountFile       string                    `json:"mountFile"`
+	Backup          BackupOptions             `json:"backup"`
+	Strm            StrmOptions               `json:"strm"`
+	Metadata        MetadataOptions           `json:"metadata"`
+	Refresh         RefreshOptions            `json:"refresh"`
+	Filter          FilterOptions             `json:"filter"`
+	Safety          SafetyOptions             `json:"safety"`
+	LastRun         string                    `json:"lastRun"`
+	NextRun         string                    `json:"nextRun"`
+	UpdatedAt       string                    `json:"updatedAt"`
 }
 
 // RunRecord captures one pipeline execution batch.
@@ -336,29 +356,40 @@ type MediaWarpSettings struct {
 	DanmakuURL        string `json:"danmakuUrl"`
 }
 
-// SystemSettings stores global scheduler, concurrency, proxy and appearance prefs.
+// SystemSettings stores global scheduler, STRM, metadata, webhook, concurrency and appearance prefs.
 type SystemSettings struct {
-	SchedulerRunning bool     `json:"schedulerRunning"`
-	MaxRetries       int      `json:"maxRetries"`
-	MaxStorages      int      `json:"maxStorages"`
-	MaxTasks         int      `json:"maxTasks"`
-	HeartbeatGuard   bool     `json:"heartbeatGuard"`
-	GlobalCleanup    bool     `json:"globalCleanup"`
-	ProxyURL         string   `json:"proxyUrl"`
-	SubExts          []string `json:"subExts"`
-	ImgExts          []string `json:"imgExts"`
-	NfoExts          []string `json:"nfoExts"`
-	OtherExts        []string `json:"otherExts"`
-	AuthEnabled      bool     `json:"authEnabled"`
-	AdminPassword    string   `json:"adminPassword,omitempty"`
-	McpEnabled       bool     `json:"mcpEnabled"`
-	WebhookToken     string   `json:"webhookToken"`
-	Cd2Enabled       bool     `json:"cd2Enabled"`
-	Cd2Mappings      []PathMapping `json:"cd2Mappings"`
-	MpEnabled        bool     `json:"mpEnabled"`
-	MpMappings       []PathMapping `json:"mpMappings"`
-	EmbyDeleteSync   bool     `json:"embyDeleteSync"`
-	EmbyDeletePrefix string   `json:"embyDeletePrefix"`
+	SchedulerRunning   bool          `json:"schedulerRunning"`
+	MaxRetries         int           `json:"maxRetries"`
+	MaxStorages        int           `json:"maxStorages"`
+	MaxTasks           int           `json:"maxTasks"`
+	HeartbeatGuard     bool          `json:"heartbeatGuard"`
+	GlobalCleanup      bool          `json:"globalCleanup"`
+	ProxyURL           string        `json:"proxyUrl"`
+	StrmRootDir        string        `json:"strmRootDir"`
+	MediaExts          []string      `json:"mediaExts"`
+	MediaMinSizeMB     int           `json:"mediaMinSizeMb"`
+	CopyExts           []string      `json:"copyExts"`
+	URLEncode          bool          `json:"urlEncode"`
+	SubExts            []string      `json:"subExts"`
+	ImgExts            []string      `json:"imgExts"`
+	NfoExts            []string      `json:"nfoExts"`
+	OtherExts          []string      `json:"otherExts"`
+	TmdbAPIKey         string        `json:"tmdbApiKey,omitempty"`
+	TmdbLang           string        `json:"tmdbLang"`
+	BangumiToken       string        `json:"bangumiToken,omitempty"`
+	AuthEnabled        bool          `json:"authEnabled"`
+	AdminPassword      string        `json:"adminPassword,omitempty"`
+	McpEnabled         bool          `json:"mcpEnabled"`
+	WebhookToken       string        `json:"webhookToken"`
+	WebhookDebounceSec int           `json:"webhookDebounceSec"`
+	WebhookDelaySec    int           `json:"webhookDelaySec"`
+	EmbyStrmPrefix     string        `json:"embyStrmPrefix"`
+	Cd2Enabled         bool          `json:"cd2Enabled"`
+	Cd2Mappings        []PathMapping `json:"cd2Mappings"`
+	MpEnabled          bool          `json:"mpEnabled"`
+	MpMappings         []PathMapping `json:"mpMappings"`
+	EmbyDeleteSync     bool          `json:"embyDeleteSync"`
+	EmbyDeletePrefix   string        `json:"embyDeletePrefix"`
 }
 
 // DefaultMediaWarpSettings returns sane defaults for MediaWarp.
@@ -397,25 +428,34 @@ func DefaultMediaWarpSettings() MediaWarpSettings {
 // DefaultSystemSettings returns sane defaults for global settings.
 func DefaultSystemSettings() SystemSettings {
 	return SystemSettings{
-		SchedulerRunning: true,
-		MaxRetries:       3,
-		MaxStorages:      2,
-		MaxTasks:         4,
-		HeartbeatGuard:   true,
-		GlobalCleanup:    true,
-		ProxyURL:         "",
-		SubExts:          []string{"srt", "ass", "ssa", "vtt"},
-		ImgExts:          []string{"jpg", "jpeg", "png", "webp"},
-		NfoExts:          []string{"nfo"},
-		OtherExts:        []string{"xml"},
-		AuthEnabled:      false,
-		McpEnabled:       true,
-		WebhookToken:     "wh_cirro_default",
-		Cd2Enabled:       false,
-		Cd2Mappings:      []PathMapping{},
-		MpEnabled:        false,
-		MpMappings:       []PathMapping{},
-		EmbyDeleteSync:   false,
-		EmbyDeletePrefix: "/影院链接/",
+		SchedulerRunning:   true,
+		MaxRetries:         3,
+		MaxStorages:        2,
+		MaxTasks:           4,
+		HeartbeatGuard:     true,
+		GlobalCleanup:      true,
+		ProxyURL:           "",
+		StrmRootDir:        "/strm",
+		MediaExts:          []string{"mkv", "mp4", "mov", "avi", "ts", "m2ts", "iso", "flv", "wmv", "webm", "rmvb"},
+		MediaMinSizeMB:     0,
+		CopyExts:           []string{"srt", "ass", "ssa", "vtt", "jpg", "jpeg", "png", "webp", "nfo"},
+		URLEncode:          true,
+		SubExts:            []string{"srt", "ass", "ssa", "vtt"},
+		ImgExts:            []string{"jpg", "jpeg", "png", "webp"},
+		NfoExts:            []string{"nfo"},
+		OtherExts:          []string{"xml"},
+		TmdbLang:           "zh-CN",
+		AuthEnabled:        false,
+		McpEnabled:         true,
+		WebhookToken:       "wh_cirro_default",
+		WebhookDebounceSec: 2,
+		WebhookDelaySec:    0,
+		EmbyStrmPrefix:     "/strm",
+		Cd2Enabled:         false,
+		Cd2Mappings:        []PathMapping{},
+		MpEnabled:          false,
+		MpMappings:         []PathMapping{},
+		EmbyDeleteSync:     false,
+		EmbyDeletePrefix:   "/strm/",
 	}
 }

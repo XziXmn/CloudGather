@@ -5,12 +5,14 @@ import {
   CaretDown,
   Copy,
   DownloadSimple,
+  FilmStrip,
   HardDrives,
   Info,
   PlugsConnected,
   Plus,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkle,
   TelevisionSimple,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
@@ -32,12 +34,13 @@ import {
 } from '@/components/kit/KitPrimitives'
 
 const SUB_TABS = [
-  { id: 'storage', label: '存储', Icon: HardDrives },
-  { id: 'playback', label: '播放', Icon: TelevisionSimple },
+  { id: 'storage', label: '存储管理', Icon: HardDrives },
+  { id: 'strm', label: 'STRM 设置', Icon: FilmStrip },
+  { id: 'playback', label: '302 代理', Icon: TelevisionSimple },
+  { id: 'metadata', label: '影视识别', Icon: Sparkle },
   { id: 'mcp', label: 'MCP', Icon: PlugsConnected },
   { id: 'general', label: '常规', Icon: SlidersHorizontal },
-  { id: 'backup', label: '备份', Icon: Archive },
-  { id: 'system', label: '系统', Icon: Info },
+  { id: 'backup', label: '备份与系统', Icon: Archive },
 ]
 
 const PERM_LABEL: Record<string, string> = {
@@ -118,12 +121,28 @@ export function SettingsView() {
   const [maxStorages, setMaxStorages] = useState(String(systemSettings.maxStorages ?? 2))
   const [maxTasks, setMaxTasks] = useState(String(systemSettings.maxTasks ?? 4))
   const [proxyUrl, setProxyUrl] = useState(String(systemSettings.proxyUrl ?? ''))
+  const [strmRootDir, setStrmRootDir] = useState(String(systemSettings.strmRootDir ?? '/strm'))
+  const [mediaExtsText, setMediaExtsText] = useState((systemSettings.mediaExts || ['mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'iso']).join(', '))
+  const [mediaMinSizeMb, setMediaMinSizeMb] = useState(String(systemSettings.mediaMinSizeMb ?? 0))
+  const [copyExtsText, setCopyExtsText] = useState((systemSettings.copyExts || ['srt', 'ass', 'ssa', 'vtt', 'jpg', 'jpeg', 'png', 'webp', 'nfo']).join(', '))
+  const [urlEncodeGlobal, setUrlEncodeGlobal] = useState(Boolean(systemSettings.urlEncode ?? true))
+  const [tmdbApiKey, setTmdbApiKey] = useState(String(systemSettings.tmdbApiKey ?? ''))
+  const [tmdbLang, setTmdbLang] = useState(String(systemSettings.tmdbLang ?? 'zh-CN'))
+  const [bangumiToken, setBangumiToken] = useState(String(systemSettings.bangumiToken ?? ''))
 
   React.useEffect(() => {
     setMaxRetries(String(systemSettings.maxRetries ?? 3))
     setMaxStorages(String(systemSettings.maxStorages ?? 2))
     setMaxTasks(String(systemSettings.maxTasks ?? 4))
     setProxyUrl(String(systemSettings.proxyUrl ?? ''))
+    setStrmRootDir(String(systemSettings.strmRootDir ?? '/strm'))
+    if (Array.isArray(systemSettings.mediaExts)) setMediaExtsText(systemSettings.mediaExts.join(', '))
+    setMediaMinSizeMb(String(systemSettings.mediaMinSizeMb ?? 0))
+    if (Array.isArray(systemSettings.copyExts)) setCopyExtsText(systemSettings.copyExts.join(', '))
+    setUrlEncodeGlobal(Boolean(systemSettings.urlEncode ?? true))
+    if (systemSettings.tmdbApiKey !== undefined) setTmdbApiKey(String(systemSettings.tmdbApiKey))
+    if (systemSettings.tmdbLang) setTmdbLang(String(systemSettings.tmdbLang))
+    if (systemSettings.bangumiToken !== undefined) setBangumiToken(String(systemSettings.bangumiToken))
     setHeartbeatGuard(Boolean(systemSettings.heartbeatGuard ?? true))
     setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
     setAuthEnabled(Boolean(systemSettings.authEnabled ?? false))
@@ -177,8 +196,8 @@ export function SettingsView() {
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-[16px] font-semibold text-foreground">存储连接</h2>
-                  <p className="text-[12.5px] text-muted-foreground">支持 11+ 类存储与扩展插槽，掉盘自动保护关联任务。</p>
+                  <h2 className="text-[16px] font-semibold text-foreground">存储管理</h2>
+                  <p className="text-[12.5px] text-muted-foreground">支持 13 类 SmartStrm 存储驱动，掉盘自动暂停保护关联任务。</p>
                 </div>
                 <KButton variant="primary" size="sm" onClick={openNewStorage}>
                   <Plus className="h-3.5 w-3.5" /> 添加存储
@@ -278,6 +297,121 @@ export function SettingsView() {
             </div>
           )}
 
+          {settingsTab === 'strm' && (
+            <div className="soft-card space-y-4 p-5">
+              <div>
+                <h2 className="text-[15.5px] font-semibold text-foreground">STRM 全局设置</h2>
+                <p className="mt-0.5 text-[12.5px] text-muted-foreground">定义新建任务的默认扫描后缀、大小阈值、复制资产与 URL 生成方式。</p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">媒体文件后缀（逗号分隔）</label>
+                  <KInput className="font-mono text-[12px]" value={mediaExtsText} onChange={e => setMediaExtsText(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">媒体文件大小阈值（MB，0 不限制）</label>
+                  <KInput type="number" min={0} className="num" value={mediaMinSizeMb} onChange={e => setMediaMinSizeMb(e.target.value)} />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">复制到本地的文件后缀（字幕 / 海报 / NFO）</label>
+                <KInput className="font-mono text-[12px]" value={copyExtsText} onChange={e => setCopyExtsText(e.target.value)} />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">STRM 生成根目录</label>
+                  <KInput className="font-mono text-[12px]" value={strmRootDir} onChange={e => setStrmRootDir(e.target.value)} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">基础地址（写入 .strm 的服务地址前缀）</label>
+                  <KInput className="font-mono text-[12px]" value={mediaWarp.baseUrl} onChange={e => setMediaWarp(p => ({ ...p, baseUrl: e.target.value }))} />
+                </div>
+              </div>
+              <SwitchRow title="URL 编码" desc="对中文、#、% 等特殊字符进行编码，提升播放器兼容性" checked={urlEncodeGlobal} onCheckedChange={setUrlEncodeGlobal} />
+              <div className="flex justify-end">
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  onClick={async () => {
+                    const parseCSV = (s: string) => s.split(/[,，]/).map(x => x.trim().replace(/^\./, '')).filter(Boolean)
+                    const next = {
+                      ...systemSettings,
+                      strmRootDir: strmRootDir.trim() || '/strm',
+                      mediaExts: parseCSV(mediaExtsText),
+                      mediaMinSizeMb: Number(mediaMinSizeMb) || 0,
+                      copyExts: parseCSV(copyExtsText),
+                      urlEncode: urlEncodeGlobal,
+                    }
+                    if (backendOnline) {
+                      try {
+                        setSystemSettings(await api.saveSettings(next))
+                        await api.saveMediaWarp(mediaWarp)
+                      } catch (e: any) { toast.error(e.message); return }
+                    } else {
+                      setSystemSettings(next)
+                    }
+                    toast.success('STRM 全局设置已保存')
+                  }}
+                >
+                  保存 STRM 设置
+                </KButton>
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'metadata' && (
+            <div className="soft-card space-y-4 p-5">
+              <div>
+                <h2 className="text-[15.5px] font-semibold text-foreground">影视识别（TMDB / Bangumi）</h2>
+                <p className="mt-0.5 text-[12.5px] text-muted-foreground">供「文件 → 批量命名 → 影视识别」与任务刮削模块调用。</p>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">TMDB API 密钥</label>
+                <KInput type="password" className="font-mono text-[12px]" value={tmdbApiKey} onChange={e => setTmdbApiKey(e.target.value)} placeholder="在 themoviedb.org 设置页申请" />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">默认匹配语言</label>
+                  <KSelect
+                    value={tmdbLang}
+                    onValueChange={setTmdbLang}
+                    options={[
+                      { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+                      { value: 'zh-TW', label: '繁体中文 (zh-TW)' },
+                      { value: 'ja-JP', label: '日文 (ja-JP)' },
+                      { value: 'en-US', label: '英文 (en-US)' },
+                    ]}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">Bangumi 访问令牌（可选）</label>
+                  <KInput type="password" className="font-mono text-[12px]" value={bangumiToken} onChange={e => setBangumiToken(e.target.value)} placeholder="留空也可搜索公开条目" />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">网络代理地址（国内访问 TMDB 建议配置）</label>
+                <KInput className="font-mono text-[12px]" value={proxyUrl} onChange={e => setProxyUrl(e.target.value)} placeholder="http://127.0.0.1:7890" />
+              </div>
+              <div className="flex justify-end">
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  onClick={async () => {
+                    const next = { ...systemSettings, tmdbApiKey: tmdbApiKey.trim(), tmdbLang, bangumiToken: bangumiToken.trim(), proxyUrl: proxyUrl.trim() }
+                    if (backendOnline) {
+                      try { setSystemSettings(await api.saveSettings(next)) } catch (e: any) { toast.error(e.message); return }
+                    } else {
+                      setSystemSettings(next)
+                    }
+                    toast.success('影视识别设置已保存')
+                  }}
+                >
+                  保存识别设置
+                </KButton>
+              </div>
+            </div>
+          )}
+
           {settingsTab === 'playback' && (
             <div className="space-y-4">
               <div className="soft-card p-5">
@@ -288,17 +422,17 @@ export function SettingsView() {
                   </div>
                   <KSwitch checked={mediaWarp.enabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, enabled: v }))} />
                 </div>
-                <SwitchRow title="防盗链校验" desc="为播放地址附加动态校验，防止外部盗刷" checked={mediaWarp.signEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, signEnabled: v }))} />
-                <SwitchRow title="局域网免校验直通" checked={mediaWarp.lanBypass} onCheckedChange={v => setMediaWarp(p => ({ ...p, lanBypass: v }))} />
+                <SwitchRow title="安全签名" desc="为播放地址附加 HMAC 签名，防止外部盗刷与猜解路径" checked={mediaWarp.signEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, signEnabled: v }))} />
+                <SwitchRow title="内网 302 免签放行" desc="使用局域网 IP 访问自带 302 代理时自动免签直通" checked={mediaWarp.lanBypass} onCheckedChange={v => setMediaWarp(p => ({ ...p, lanBypass: v }))} />
                 <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">链接模式</label>
+                    <label className="text-[12.5px] font-medium text-muted-foreground">默认云盘 STRM 生成模式</label>
                     <KSelect
                       value={mediaWarp.linkMode}
                       onValueChange={v => setMediaWarp(p => ({ ...p, linkMode: v }))}
                       options={[
-                        { value: 'fileid', label: '文件唯一编号（移动仍有效）' },
-                        { value: 'path', label: '目录路径模式' },
+                        { value: 'fileid', label: '文件编号模式（推荐，请求少起播快）' },
+                        { value: 'path', label: '路径兼容模式（直观通用）' },
                       ]}
                     />
                   </div>
@@ -434,7 +568,7 @@ export function SettingsView() {
                       <div className="mb-1 text-[12.5px] font-semibold text-foreground">直连播放策略</div>
                       <SwitchRow title="强制关闭服务器端转码" desc="PlaybackInfo 改写，避免消耗 NAS CPU" checked={mediaWarp.disableTranscode} onCheckedChange={v => setMediaWarp(p => ({ ...p, disableTranscode: v }))} />
                       <SwitchRow title="优先直连播放（DirectPlay）" checked={mediaWarp.forceDirectPlay} onCheckedChange={v => setMediaWarp(p => ({ ...p, forceDirectPlay: v }))} />
-                      <SwitchRow title="首播音视频信息异步预热" checked={mediaWarp.prewarm} onCheckedChange={v => setMediaWarp(p => ({ ...p, prewarm: v }))} />
+                      <SwitchRow title="优化 STRM 首播速度" desc="异步预热直链缓存，不提前上报进度（防误标已播放）" checked={mediaWarp.prewarm} onCheckedChange={v => setMediaWarp(p => ({ ...p, prewarm: v }))} />
                       <SwitchRow title="Infuse 原盘 ISO 兼容修复" checked={mediaWarp.infuseIsoFix} onCheckedChange={v => setMediaWarp(p => ({ ...p, infuseIsoFix: v }))} />
                     </div>
 
@@ -473,7 +607,7 @@ export function SettingsView() {
                       <SwitchRow title="外置本地播放器一键拉起" desc="PotPlayer / IINA / MPV / Infuse" checked={mediaWarp.extPlayerScript} onCheckedChange={v => setMediaWarp(p => ({ ...p, extPlayerScript: v }))} />
                       <SwitchRow title="Actor Plus（隐藏无头像演员）" checked={mediaWarp.actorPlus} onCheckedChange={v => setMediaWarp(p => ({ ...p, actorPlus: v }))} />
                       <SwitchRow title="Fanart 背景增强" checked={mediaWarp.fanartShow} onCheckedChange={v => setMediaWarp(p => ({ ...p, fanartShow: v }))} />
-                      <SwitchRow title="隐藏影院冗余提示与美化主题" checked={mediaWarp.hideTips} onCheckedChange={v => setMediaWarp(p => ({ ...p, hideTips: v }))} />
+                      <SwitchRow title="隐藏 Emby Premiere 推广与主题美化" checked={mediaWarp.hideTips} onCheckedChange={v => setMediaWarp(p => ({ ...p, hideTips: v }))} />
                       <SwitchRow title="挂载弹幕接口（Danmaku）" checked={mediaWarp.danmakuEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, danmakuEnabled: v }))} />
                       {mediaWarp.danmakuEnabled && (
                         <KInput
@@ -854,71 +988,64 @@ export function SettingsView() {
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-
-          {settingsTab === 'system' && (
-            <div className="soft-card space-y-4 p-5">
-              <div>
-                <SwitchRow title="管理端登录密码保护" checked={authEnabled} onCheckedChange={setAuthEnabled} />
-                <SwitchRow title="紧凑列表密度" checked={compact} onCheckedChange={setCompact} />
-              </div>
-              <div className="space-y-2 border-t border-border pt-4">
-                <div className="text-[13.5px] font-medium text-foreground">配色方案</div>
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                  {PALETTES.map(p => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setPalette(p.id)}
-                      className={cn(
-                        'flex items-center gap-2.5 rounded-xl border p-2.5 text-left transition-colors',
-                        palette === p.id ? 'border-primary bg-primary-soft' : 'border-border bg-card hover:bg-subtle',
-                      )}
-                    >
-                      <span className="h-5 w-5 shrink-0 rounded-full border border-black/10" style={{ background: p.swatch }} />
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-medium text-foreground">{p.label}</div>
-                        <div className="truncate text-[11.5px] text-muted-foreground">{p.desc}</div>
-                      </div>
-                    </button>
-                  ))}
+              <div className="soft-card space-y-4 p-5">
+                <div>
+                  <SwitchRow title="管理端登录密码保护" checked={authEnabled} onCheckedChange={setAuthEnabled} />
+                  <SwitchRow title="紧凑列表密度" checked={compact} onCheckedChange={setCompact} />
                 </div>
-              </div>
-              <div className="grid grid-cols-1 gap-3 border-t border-border pt-4 sm:grid-cols-2">
-                <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px]">
-                  <div className="text-muted-foreground">当前版本</div>
-                  <div className="font-mono text-foreground">{appVersion}</div>
+                <div className="space-y-2 border-t border-border pt-4">
+                  <div className="text-[13.5px] font-medium text-foreground">配色方案</div>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {PALETTES.map(p => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setPalette(p.id)}
+                        className={cn(
+                          'flex items-center gap-2.5 rounded-xl border p-2.5 text-left transition-colors',
+                          palette === p.id ? 'border-primary bg-primary-soft' : 'border-border bg-card hover:bg-subtle',
+                        )}
+                      >
+                        <span className="h-5 w-5 shrink-0 rounded-full border border-black/10" style={{ background: p.swatch }} />
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium text-foreground">{p.label}</div>
+                          <div className="truncate text-[11.5px] text-muted-foreground">{p.desc}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px]">
-                  <div className="text-muted-foreground">运行模式</div>
-                  <div className="text-foreground">{backendOnline ? '单二进制服务已连接' : '本地界面预览态'}</div>
+                <div className="grid grid-cols-1 gap-3 border-t border-border pt-4 sm:grid-cols-2">
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px]">
+                    <div className="text-muted-foreground">当前版本</div>
+                    <div className="font-mono text-foreground">{appVersion}</div>
+                  </div>
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px]">
+                    <div className="text-muted-foreground">运行模式</div>
+                    <div className="text-foreground">{backendOnline ? '单二进制服务已连接' : '本地界面预览态'}</div>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-subtle px-3 py-2">
-                <code className="truncate font-mono text-[12px] text-foreground/85">{configPath}</code>
-                <KButton
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void copyText(configPath, '已复制数据目录路径')}
-                >
-                  复制
-                </KButton>
-              </div>
-              <div className="flex justify-end">
-                <KButton
-                  variant="outline"
-                  onClick={() => {
-                    if (backendOnline) {
-                      window.open('/api/v2/diagnostics', '_blank')
-                      toast.success('已开始下载脱敏诊断包')
-                    } else {
-                      toast.success('已导出脱敏诊断包（不含任何密钥与密码）')
-                    }
-                  }}
-                >
-                  <DownloadSimple className="h-4 w-4" /> 导出脱敏诊断包
-                </KButton>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-subtle px-3 py-2">
+                  <code className="truncate font-mono text-[12px] text-foreground/85">{configPath}</code>
+                  <KButton variant="outline" size="sm" onClick={() => void copyText(configPath, '已复制数据目录路径')}>
+                    复制
+                  </KButton>
+                </div>
+                <div className="flex justify-end">
+                  <KButton
+                    variant="outline"
+                    onClick={() => {
+                      if (backendOnline) {
+                        window.open('/api/v2/diagnostics', '_blank')
+                        toast.success('已开始下载脱敏诊断包')
+                      } else {
+                        toast.success('已导出脱敏诊断包（不含任何密钥与密码）')
+                      }
+                    }}
+                  >
+                    <DownloadSimple className="h-4 w-4" /> 导出脱敏诊断包
+                  </KButton>
+                </div>
               </div>
             </div>
           )}

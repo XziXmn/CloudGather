@@ -10,18 +10,19 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/robfig/cron/v3"
 
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
 // Scheduler manages Cron schedules and debounced fsnotify local folder watchers.
 type Scheduler struct {
-	db      *store.DB
-	runner  *Runner
-	mu      sync.Mutex
-	cron    *cron.Cron
-	watcher *fsnotify.Watcher
-	ctx     context.Context
-	cancel  context.CancelFunc
+	db           *store.DB
+	runner       *Runner
+	mu           sync.Mutex
+	cron         *cron.Cron
+	watchCancel  context.CancelFunc
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func NewScheduler(db *store.DB, runner *Runner) *Scheduler {
@@ -62,6 +63,10 @@ func (s *Scheduler) Reload() error {
 }
 
 func (s *Scheduler) reloadLocked() error {
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
 	sys, err := s.db.GetSystemSettings()
 	if err != nil || !sys.SchedulerRunning {
 		return err
@@ -70,6 +75,8 @@ func (s *Scheduler) reloadLocked() error {
 	if err != nil {
 		return err
 	}
+	wCtx, wCancel := context.WithCancel(s.ctx)
+	s.watchCancel = wCancel
 	for _, p := range pipelines {
 		if !p.Enabled {
 			continue
@@ -84,6 +91,15 @@ func (s *Scheduler) reloadLocked() error {
 			_, _ = s.cron.AddFunc(p.CronExpr, func() {
 				_, _ = s.runner.Run(s.ctx, pid, "interval", "", false, false)
 			})
+		} else if p.ScheduleMode == "watch" {
+			if st, err := s.db.GetStorage(p.SrcStorage, false); err == nil && st.DriverType == "local" {
+				if dir, serr := storage.SafeJoin(st.Config.RootPath, p.SrcPath); serr == nil {
+					pid := p.ID
+					_ = StartWatchPath(wCtx, dir, func() {
+						_, _ = s.runner.Run(s.ctx, pid, "watch", "", false, false)
+					})
+				}
+			}
 		}
 	}
 	return nil
@@ -93,16 +109,16 @@ func (s *Scheduler) reloadLocked() error {
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
 	if s.cron != nil {
 		s.cron.Stop()
-	}
-	if s.watcher != nil {
-		_ = s.watcher.Close()
-		s.watcher = nil
 	}
 }
 
