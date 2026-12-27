@@ -890,6 +890,8 @@ body = '''
                 setActiveExtDraft(d => d ? { ...d, fields: d.fields.map(fd => (fd.k === key ? { ...fd, val } : fd)) } : null)
               const tvSample = '[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv'
               const mvSample = '沙丘2.Dune.Part.Two.2024.2160p.REMUX.mkv'
+              const enTvSample = 'Breaking.Bad.S01E01.2160p.NF.WEB-DL.DDP5.1.H265.mkv'
+              const enMvSample = 'The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.2160p.UHD.BluRay.mkv'
               const pvCfg = {
                 pattern: String(fm.pattern ?? '{stem}.strm'),
                 cloudLabel: String(fm.cloudLabel ?? ''),
@@ -913,15 +915,23 @@ body = '''
                   </div>
                   <div className="space-y-1.5 border-t border-border/70 pt-2.5 text-[12px]">
                     <div className="flex items-start justify-between gap-2">
-                      <span className="shrink-0 text-muted-foreground">剧集预览</span>
+                      <span className="shrink-0 text-muted-foreground">中文剧集</span>
                       <code className="break-all text-right font-mono text-foreground">{previewStrmRename(tvSample, pvCfg, '123pan')}</code>
                     </div>
                     <div className="flex items-start justify-between gap-2">
-                      <span className="shrink-0 text-muted-foreground">电影预览</span>
+                      <span className="shrink-0 text-muted-foreground">中文电影</span>
                       <code className="break-all text-right font-mono text-foreground">{previewStrmRename(mvSample, pvCfg, '123pan')}</code>
                     </div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">英文剧集</span>
+                      <code className="break-all text-right font-mono text-foreground">{previewStrmRename(enTvSample, pvCfg, '123pan')}</code>
+                    </div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">英文电影</span>
+                      <code className="break-all text-right font-mono text-foreground">{previewStrmRename(enMvSample, pvCfg, '123pan')}</code>
+                    </div>
                     <div className="pt-1 text-[11px] leading-relaxed text-muted-foreground">
-                      可用变量：<code className="font-mono">{'{short}'}</code> 缩短片名+集号 · <code className="font-mono">{'{title}'}</code> 片名 · <code className="font-mono">{'{se}'}</code> 季集 · <code className="font-mono">{'{year}'}</code> 年份 · <code className="font-mono">{'{cloud}'}</code> 网盘标签 · <code className="font-mono">{'{stem}'}</code> 原名。括号语法 <code className="font-mono">{'{(,cloud,)}'}</code> 仅在值非空时追加前后缀。
+                      可用变量：<code className="font-mono">{'{short}'}</code> 缩短片名+集号 · <code className="font-mono">{'{title}'}</code> 片名 · <code className="font-mono">{'{se}'}</code> 季集 · <code className="font-mono">{'{year}'}</code> 年份 · <code className="font-mono">{'{cloud}'}</code> 网盘标签 · <code className="font-mono">{'{stem}'}</code> 原名。括号语法 <code className="font-mono">{'{(,cloud,)}'}</code> 仅在值非空时追加前后缀。纯英文片名自动保留英文、按词边界缩短不切断单词，并在片名与季集间留空。
                     </div>
                   </div>
                 </div>

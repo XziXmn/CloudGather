@@ -11,13 +11,140 @@ import (
 
 var (
 	magicVarRe      = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s\-_\[\(])E[Pp]?(\d{1,3})(?:$|[\s\-_\]\)])|[\s\-_]\s*(\d{1,2})\s*[\s\-_](?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC))`)
-	yearRe          = regexp.MustCompile(`(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)`)
-	qualityRe       = regexp.MustCompile(`(?i)(2160p|4K|1080p|720p|480p|REMUX)`)
+	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
+	yearDigitsRe    = regexp.MustCompile(`(?:19|20)\d{2}`)
+	qualityRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])`)
 	noisePrefixRe   = regexp.MustCompile(`^(?:\[[^\]]*\]|【[^】]*】)\s*`)
-	noiseTokenRe    = regexp.MustCompile(`(?i)[\.\s_-]*(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- ]?DL|WEBRip|BluRay|BDRip|HDR10\+?|HDR|DV|Dolby|Atmos|TrueHD|DTS(?:-HD)?|AAC|DDP\d?\.\d?|AC3|FLAC|H\.?26[45]|x26[45]|HEVC|AVC|10bit|2160p|1080p|720p|480p|4K|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|19\d{2}|20\d{2}).*`)
+	techNoiseRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
+	editionNoiseRe  = regexp.MustCompile(`(?i)(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])`)
 	cjkLatinSplitRe = regexp.MustCompile(`^([\p{Han}][\p{Han}0-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
 )
+
+func isTokenDelim(b byte) bool {
+	if b >= 0x80 {
+		return true
+	}
+	switch b {
+	case ' ', '\t', '.', '_', '-', '(', ')', '[', ']', '/':
+		return true
+	default:
+		return false
+	}
+}
+
+func trimLeftBracketBefore(s string, pos int) int {
+	cut := pos
+	for cut > 0 {
+		b := s[cut-1]
+		if b == ' ' || b == '\t' || b == '.' || b == '_' || b == '-' || b == '(' || b == '[' {
+			cut--
+			continue
+		}
+		if strings.HasSuffix(s[:cut], "【") {
+			cut -= len("【")
+			continue
+		}
+		break
+	}
+	return cut
+}
+
+func findReleaseYear(s string, maxEnd int) (year string, cutPos int) {
+	cutPos = -1
+	locs := yearDigitsRe.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return "", -1
+	}
+	var fallbackYear string
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start > 0 && !isTokenDelim(s[start-1]) {
+			continue
+		}
+		if end < len(s) && !isTokenDelim(s[end]) {
+			continue
+		}
+		yStr := s[start:end]
+		y, err := strconv.Atoi(yStr)
+		if err != nil || y < 1900 || y > 2030 {
+			continue
+		}
+		if start > 0 {
+			if fallbackYear == "" {
+				fallbackYear = yStr
+			}
+			if end <= maxEnd {
+				year = yStr
+				cutPos = trimLeftBracketBefore(s, start)
+			}
+		}
+	}
+	if year == "" {
+		year = fallbackYear
+	}
+	return year, cutPos
+}
+
+func extractCleanTitleAndYear(rawStem string) (clean, year string, season, episode int, quality string) {
+	stem := strings.TrimSpace(rawStem)
+	// Remove leading release group tags like [Nekomoe] or 【压制组】
+	for {
+		next := noisePrefixRe.ReplaceAllString(stem, "")
+		if next == stem {
+			break
+		}
+		stem = next
+	}
+	if m := qualityRe.FindStringSubmatch(stem); len(m) > 1 {
+		quality = strings.ToLower(m[1])
+		if quality == "4k" {
+			quality = "2160p"
+		}
+	}
+	epPos := -1
+	if loc := epRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
+		epPos = loc[0]
+		m := epRe.FindStringSubmatch(stem)
+		if m[1] != "" && m[2] != "" {
+			season, _ = strconv.Atoi(m[1])
+			episode, _ = strconv.Atoi(m[2])
+		} else if m[3] != "" {
+			season = 1
+			episode, _ = strconv.Atoi(m[3])
+		} else if m[4] != "" {
+			season = 1
+			episode, _ = strconv.Atoi(m[4])
+		} else if m[5] != "" {
+			season = 1
+			episode, _ = strconv.Atoi(m[5])
+		}
+	}
+	preNoiseEnd := len(stem)
+	if epPos >= 0 && epPos < preNoiseEnd {
+		preNoiseEnd = epPos
+	}
+	if loc := techNoiseRe.FindStringIndex(stem); len(loc) > 0 && loc[0] < preNoiseEnd {
+		preNoiseEnd = loc[0]
+	}
+	year, yearCutPos := findReleaseYear(stem, preNoiseEnd)
+	cutPos := preNoiseEnd
+	if yearCutPos >= 0 && yearCutPos < cutPos {
+		cutPos = yearCutPos
+	}
+	if cutPos > 0 {
+		if loc := editionNoiseRe.FindStringIndex(stem[:cutPos]); len(loc) > 0 {
+			prefix := strings.Trim(stem[:loc[0]], " \t._-([{【")
+			if prefix != "" {
+				cutPos = loc[0]
+			}
+		}
+	}
+	clean = stem[:cutPos]
+	clean = strings.ReplaceAll(strings.ReplaceAll(clean, ".", " "), "_", " ")
+	clean = strings.Join(strings.Fields(clean), " ")
+	clean = strings.Trim(clean, " .-_·:：([{【")
+	return clean, year, season, episode, quality
+}
 
 // RenderMagicTemplate expands {prefix,var:pad,suffix} expressions cleanly.
 func RenderMagicTemplate(tpl string, vars map[string]string) string {
@@ -61,40 +188,7 @@ func RenderMagicTemplate(tpl string, vars map[string]string) string {
 func ParseMediaInfo(filename string) (title, year string, season, episode int, quality string) {
 	ext := filepath.Ext(filename)
 	stem := strings.TrimSuffix(filename, ext)
-	// Remove leading release group tags like [Nekomoe] or 【压制组】
-	for {
-		next := noisePrefixRe.ReplaceAllString(stem, "")
-		if next == stem {
-			break
-		}
-		stem = next
-	}
-	if m := qualityRe.FindStringSubmatch(stem); len(m) > 1 {
-		quality = strings.ToLower(m[1])
-		if quality == "4k" {
-			quality = "2160p"
-		}
-	}
-	if m := yearRe.FindStringSubmatch(stem); len(m) > 1 {
-		year = m[1]
-	}
-	if m := epRe.FindStringSubmatch(stem); len(m) > 0 {
-		if m[1] != "" && m[2] != "" {
-			season, _ = strconv.Atoi(m[1])
-			episode, _ = strconv.Atoi(m[2])
-		} else if m[3] != "" {
-			season = 1
-			episode, _ = strconv.Atoi(m[3])
-		} else if m[4] != "" {
-			season = 1
-			episode, _ = strconv.Atoi(m[4])
-		} else if m[5] != "" {
-			season = 1
-			episode, _ = strconv.Atoi(m[5])
-		}
-	}
-	clean := noiseTokenRe.ReplaceAllString(stem, "")
-	clean = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(clean, ".", " "), "_", " "))
+	clean, year, season, episode, quality := extractCleanTitleAndYear(stem)
 	if clean == "" {
 		clean = stem
 	}
@@ -102,19 +196,9 @@ func ParseMediaInfo(filename string) (title, year string, season, episode int, q
 }
 
 // ShortenMediaTitle trims release noise, optional trailing English subtitle after a Chinese main title,
-// and enforces a safe rune-level max length.
+// and enforces a safe rune-level max length (word-boundary aware for Latin titles).
 func ShortenMediaTitle(rawTitle string, stripEnglishAlias bool, maxRunes int) string {
-	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(rawTitle, ".", " "), "_", " "))
-	for {
-		next := noisePrefixRe.ReplaceAllString(s, "")
-		if next == s {
-			break
-		}
-		s = next
-	}
-	s = strings.TrimSpace(noiseTokenRe.ReplaceAllString(s, ""))
-	// Collapse repeated spaces
-	s = strings.Join(strings.Fields(s), " ")
+	s, _, _, _, _ := extractCleanTitleAndYear(rawTitle)
 	if stripEnglishAlias && hasHanRune(s) {
 		if m := cjkLatinSplitRe.FindStringSubmatch(s); len(m) > 1 {
 			cand := strings.Trim(strings.TrimSpace(m[1]), " .-_·:：—")
@@ -123,11 +207,31 @@ func ShortenMediaTitle(rawTitle string, stripEnglishAlias bool, maxRunes int) st
 			}
 		}
 	}
-	s = strings.Trim(s, " .-_·:：")
+	s = strings.Trim(s, " .-_·:：&")
 	if maxRunes > 0 {
 		rs := []rune(s)
 		if len(rs) > maxRunes {
-			s = strings.Trim(string(rs[:maxRunes]), " .-_·:：")
+			if !hasHanRune(s) {
+				if rs[maxRunes] == ' ' {
+					s = string(rs[:maxRunes])
+				} else {
+					lastSp := -1
+					for i := maxRunes - 1; i >= 0; i-- {
+						if rs[i] == ' ' {
+							lastSp = i
+							break
+						}
+					}
+					if lastSp >= maxRunes/3 && lastSp > 0 {
+						s = string(rs[:lastSp])
+					} else {
+						s = string(rs[:maxRunes])
+					}
+				}
+			} else {
+				s = string(rs[:maxRunes])
+			}
+			s = strings.TrimSpace(strings.Trim(s, " .-_·:：&"))
 		}
 	}
 	return strings.TrimSpace(s)

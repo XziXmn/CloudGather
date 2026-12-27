@@ -117,31 +117,107 @@ export function previewStrmRename(
   const ext = dot >= 0 ? sampleFile.slice(dot + 1).toLowerCase() : ''
   const rawStem = dot >= 0 ? sampleFile.slice(0, dot) : sampleFile
   const noisePrefix = /^(?:\[[^\]]*\]|【[^】]*】)\s*/
-  const noiseToken = /[\.\s_-]*(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- ]?DL|WEBRip|BluRay|BDRip|HDR10\+?|HDR|DV|Dolby|Atmos|TrueHD|DTS(?:-HD)?|AAC|DDP\d?\.\d?|AC3|FLAC|H\.?26[45]|x26[45]|HEVC|AVC|10bit|2160p|1080p|720p|480p|4K|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|19\d{2}|20\d{2}).*/i
-  let s = rawStem
+  const epRe = /(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))/i
+  const qualityRe = /(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])/i
+  const techNoise = /(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])/i
+  const editionNoise = /(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])/i
+  const isDelim = (ch: string) => ch.charCodeAt(0) >= 0x80 || ' \t._-()[]/'.includes(ch)
+  const trimLeftBracket = (str: string, pos: number) => {
+    let cut = pos
+    while (cut > 0) {
+      const ch = str[cut - 1]
+      if (' \t._-([【'.includes(ch)) cut--
+      else break
+    }
+    return cut
+  }
+
+  let s = rawStem.trim()
   while (noisePrefix.test(s)) s = s.replace(noisePrefix, '')
-  const qm = s.match(/(2160p|4K|1080p|720p|480p|REMUX)/i)
+  const qm = s.match(qualityRe)
   const quality = qm ? (qm[1].toLowerCase() === '4k' ? '2160p' : qm[1].toLowerCase()) : ''
-  const ym = s.match(/(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)/)
-  const year = ym ? ym[1] : ''
-  const em = s.match(/(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話])/i)
-  const season = em ? (em[1] ? String(Number(em[1])).padStart(2, '0') : '01') : ''
-  const episode = em ? String(Number(em[2] || em[3])).padStart(2, '0') : ''
-  const se = episode ? `S${season}E${episode}` : ''
-  let title = s.replace(noiseToken, '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const em = epRe.exec(s)
+  let seasonNum = 0
+  let episodeNum = 0
+  let preNoiseEnd = s.length
+  if (em) {
+    preNoiseEnd = Math.min(preNoiseEnd, em.index)
+    if (em[1] && em[2]) { seasonNum = Number(em[1]); episodeNum = Number(em[2]) }
+    else if (em[3]) { seasonNum = 1; episodeNum = Number(em[3]) }
+    else if (em[4]) { seasonNum = 1; episodeNum = Number(em[4]) }
+    else if (em[5]) { seasonNum = 1; episodeNum = Number(em[5]) }
+  }
+  const tm = techNoise.exec(s)
+  if (tm && tm.index < preNoiseEnd) preNoiseEnd = tm.index
+
+  let year = ''
+  let fallbackYear = ''
+  let yearCutPos = -1
+  const yearRe = /(?:19|20)\d{2}/g
+  let ym: RegExpExecArray | null
+  while ((ym = yearRe.exec(s)) !== null) {
+    const start = ym.index
+    const end = start + 4
+    if (start > 0 && !isDelim(s[start - 1])) continue
+    if (end < s.length && !isDelim(s[end])) continue
+    const yVal = Number(ym[0])
+    if (yVal < 1900 || yVal > 2030) continue
+    if (start > 0) {
+      if (!fallbackYear) fallbackYear = ym[0]
+      if (end <= preNoiseEnd) {
+        year = ym[0]
+        yearCutPos = trimLeftBracket(s, start)
+      }
+    }
+  }
+  if (!year) year = fallbackYear
+
+  let cutPos = preNoiseEnd
+  if (yearCutPos >= 0 && yearCutPos < cutPos) cutPos = yearCutPos
+  if (cutPos > 0) {
+    const edm = editionNoise.exec(s.slice(0, cutPos))
+    if (edm) {
+      const prefix = s.slice(0, edm.index).replace(/^[\s._\-([{【]+|[\s._\-([{【]+$/g, '')
+      if (prefix) cutPos = edm.index
+    }
+  }
+
+  let title = s.slice(0, cutPos).replace(/[._]+/g, ' ').replace(/\s+/g, ' ').replace(/^[\s.\-_·:：([{【]+|[\s.\-_·:：([{【]+$/g, '')
+  const hasHan = (str: string) => /[\u4e00-\u9fa5]/.test(str)
   const stripEn = cfg.stripEnglishAlias !== false
-  if (stripEn && /[\u4e00-\u9fa5]/.test(title)) {
+  if (stripEn && hasHan(title)) {
     const cm = title.match(/^([\u4e00-\u9fa5][\u4e00-\u9fa50-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$/)
     if (cm && cm[1].trim()) title = cm[1].trim()
   }
-  title = title.replace(/^[\s.\-_·:：]+|[\s.\-_·:：]+$/g, '')
+  title = title.replace(/^[\s.\-_·:：]+|[\s.\-_·:：&]+$/g, '')
   const maxLen = Math.max(0, Number(cfg.maxTitleLen ?? 24) || 0)
   if (maxLen > 0) {
     const chars = Array.from(title)
-    if (chars.length > maxLen) title = chars.slice(0, maxLen).join('').replace(/[\s.\-_·:：]+$/g, '')
+    if (chars.length > maxLen) {
+      if (!hasHan(title)) {
+        if (chars[maxLen] === ' ') {
+          title = chars.slice(0, maxLen).join('')
+        } else {
+          const head = chars.slice(0, maxLen)
+          const lastSp = head.lastIndexOf(' ')
+          if (lastSp >= Math.floor(maxLen / 3) && lastSp > 0) {
+            title = head.slice(0, lastSp).join('')
+          } else {
+            title = head.join('')
+          }
+        }
+      } else {
+        title = chars.slice(0, maxLen).join('')
+      }
+      title = title.replace(/[\s.\-_·:：&]+$/g, '').trim()
+    }
   }
-  if (!title) title = rawStem
-  const short = se ? `${title}${se}` : title
+
+  const season = episodeNum > 0 ? String(seasonNum > 0 ? seasonNum : 1).padStart(2, '0') : ''
+  const episode = episodeNum > 0 ? String(episodeNum).padStart(2, '0') : ''
+  const se = episode ? `S${season}E${episode}` : ''
+  if (!title && !se) title = rawStem
+  const short = !title ? se : se ? (/[A-Za-z0-9]$/.test(title) ? `${title} ${se}` : `${title}${se}`) : title
   const cloud = String(cfg.cloudLabel || '').trim() || fallbackCloud
   const vars: Record<string, string> = { stem: rawStem, name: sampleFile, ext, title, short, se, season, episode, year, quality, cloud, storage: cloud, driver: 'pan123' }
   const tpl = String(cfg.pattern ?? '').trim() || '{stem}.strm'
@@ -151,8 +227,17 @@ export function previewStrmRename(
     if (parts.length === 1) body = parts[0].trim()
     else if (parts.length === 2) { prefix = parts[0]; body = parts[1].trim() }
     else { prefix = parts[0]; body = parts[1].trim(); suffix = parts.slice(2).join(',') }
-    const val = (vars[body] || '').trim()
-    return val ? `${prefix}${val}${suffix}` : ''
+    let pad = 0
+    const ci = body.indexOf(':')
+    if (ci >= 0) {
+      const p = Number(body.slice(ci + 1).trim())
+      if (Number.isFinite(p) && p > 0) pad = Math.floor(p)
+      body = body.slice(0, ci).trim()
+    }
+    let val = (vars[body] || '').trim()
+    if (!val) return ''
+    if (pad > 0 && val.length < pad && /^\d+$/.test(val)) val = val.padStart(pad, '0')
+    return `${prefix}${val}${suffix}`
   }).replace(/[\\/]/g, '_').trim()
   if (!out || out === '.' || out === '..') out = `${rawStem}.strm`
   if (!out.toLowerCase().endsWith('.strm')) out += '.strm'

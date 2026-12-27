@@ -347,6 +347,14 @@ func inferTitleFromRelPath(relPath string) string {
 	return ""
 }
 
+func endsWithASCIIAlphaNum(s string) bool {
+	if s == "" {
+		return false
+	}
+	b := s[len(s)-1]
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
 // BuildStrmFilename formats the output .strm filename respecting ext_name and ext_iso.
 func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) string {
 	return BuildStrmFilenameWithContext(videoName, StrmNameContext{}, namePlugin, isoPlugin)
@@ -387,8 +395,14 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 	if namePlugin.Enabled {
 		pattern := strings.TrimSpace(cfgStr(namePlugin.Config, "pattern", "{stem}.strm"))
 		if pattern != "" {
+			stripEn := cfgBool(namePlugin.Config, "stripEnglishAlias", true)
+			maxLen := cfgInt(namePlugin.Config, "maxTitleLen", 24)
+			if maxLen < 0 {
+				maxLen = 0
+			}
 			rawTitle, year, season, episode, quality := ParseMediaInfo(videoName)
-			if strings.TrimSpace(rawTitle) == "" || pureEpTitleRe.MatchString(strings.TrimSpace(rawTitle)) {
+			cleanedCandidate := ShortenMediaTitle(rawTitle, stripEn, 0)
+			if strings.TrimSpace(rawTitle) == "" || pureEpTitleRe.MatchString(strings.TrimSpace(rawTitle)) || cleanedCandidate == "" {
 				if fallbackDir := inferTitleFromRelPath(ctx.RelPath); fallbackDir != "" {
 					if dirTitle, dirYear, _, _, _ := ParseMediaInfo(fallbackDir + ".mkv"); dirTitle != "" {
 						rawTitle = dirTitle
@@ -400,15 +414,7 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 					}
 				}
 			}
-			stripEn := cfgBool(namePlugin.Config, "stripEnglishAlias", true)
-			maxLen := cfgInt(namePlugin.Config, "maxTitleLen", 24)
-			if maxLen < 0 {
-				maxLen = 0
-			}
 			shortTitle := ShortenMediaTitle(rawTitle, stripEn, maxLen)
-			if shortTitle == "" {
-				shortTitle = stem
-			}
 			se := ""
 			seasonStr := ""
 			epStr := ""
@@ -420,9 +426,18 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 				epStr = fmt.Sprintf("%02d", episode)
 				se = fmt.Sprintf("S%sE%s", seasonStr, epStr)
 			}
+			if shortTitle == "" && se == "" {
+				shortTitle = stem
+			}
 			shortName := shortTitle
-			if se != "" {
-				shortName = shortTitle + se
+			if shortTitle == "" {
+				shortName = se
+			} else if se != "" {
+				if endsWithASCIIAlphaNum(shortTitle) {
+					shortName = shortTitle + " " + se
+				} else {
+					shortName = shortTitle + se
+				}
 			}
 			cloud := resolveCloudLabel(ctx, cfgStr(namePlugin.Config, "cloudLabel", ""))
 			vars := map[string]string{

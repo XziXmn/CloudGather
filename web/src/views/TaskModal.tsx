@@ -1178,6 +1178,8 @@ export function TaskModal() {
             }
             const tvSample = '[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv'
             const mvSample = '沙丘2.Dune.Part.Two.2024.2160p.REMUX.mkv'
+            const enTvSample = 'Breaking.Bad.S01E01.2160p.NF.WEB-DL.DDP5.1.H265.mkv'
+            const enMvSample = 'The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.2160p.UHD.BluRay.mkv'
             return (
               <div className="space-y-3">
                 <div className="flex flex-wrap gap-1.5">
@@ -1207,16 +1209,24 @@ export function TaskModal() {
                   </div>
                 </div>
                 <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-                  <SwitchRow title="中文片名去除附带英文译名" checked={pvCfg.stripEnglishAlias} onCheckedChange={v => updateModCfg({ stripEnglishAlias: v })} />
+                  <SwitchRow title="中文片名去除附带英文译名（纯英文自动保留）" checked={pvCfg.stripEnglishAlias} onCheckedChange={v => updateModCfg({ stripEnglishAlias: v })} />
                 </div>
                 <div className="space-y-1.5 rounded-lg border border-border bg-subtle px-3 py-2.5 text-[12px]">
                   <div className="flex items-start justify-between gap-2">
-                    <span className="shrink-0 text-muted-foreground">剧集预览</span>
+                    <span className="shrink-0 text-muted-foreground">中文剧集</span>
                     <code className="break-all text-right font-mono text-foreground">{previewStrmRename(tvSample, pvCfg, autoCloud)}</code>
                   </div>
                   <div className="flex items-start justify-between gap-2">
-                    <span className="shrink-0 text-muted-foreground">电影预览</span>
+                    <span className="shrink-0 text-muted-foreground">中文电影</span>
                     <code className="break-all text-right font-mono text-foreground">{previewStrmRename(mvSample, pvCfg, autoCloud)}</code>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="shrink-0 text-muted-foreground">英文剧集</span>
+                    <code className="break-all text-right font-mono text-foreground">{previewStrmRename(enTvSample, pvCfg, autoCloud)}</code>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="shrink-0 text-muted-foreground">英文电影</span>
+                    <code className="break-all text-right font-mono text-foreground">{previewStrmRename(enMvSample, pvCfg, autoCloud)}</code>
                   </div>
                 </div>
               </div>

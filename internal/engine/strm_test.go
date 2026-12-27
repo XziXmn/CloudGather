@@ -905,3 +905,223 @@ func TestGapFixesEndToEnd(t *testing.T) {
 		t.Fatalf("GAP-05 regression: expected matching sidecar 龙门镖局S01E01(归档盘).ass: %v", err)
 	}
 }
+
+func TestStrmRenameEnglishAndEdgeCases(t *testing.T) {
+	ctx123 := StrmNameContext{StorageName: "123 云盘", DriverType: "pan123"}
+	noISO := ResolvedPlugin{ID: "ext_iso", Enabled: false}
+
+	cases := []struct {
+		name    string
+		video   string
+		ctx     StrmNameContext
+		nameCfg map[string]any
+		want    string
+	}{
+		{
+			name:    "english tv paren cloud",
+			video:   "Breaking.Bad.S01E01.2160p.NF.WEB-DL.DDP5.1.H265-NTb.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "Breaking Bad S01E01(123pan).strm",
+		},
+		{
+			name:    "english tv dash cloud",
+			video:   "Breaking.Bad.S01E01.2160p.NF.WEB-DL.DDP5.1.H265-NTb.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{-,cloud}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "Breaking Bad S01E01-123pan.strm",
+		},
+		{
+			name:    "word containing dv not chopped",
+			video:   "The.Adventures.of.Tintin.2011.1080p.BluRay.x264.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "The Adventures of Tintin(123pan).strm",
+		},
+		{
+			name:    "word containing dv with year template",
+			video:   "The.Adventures.of.Tintin.2011.1080p.BluRay.x264.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "The Adventures of Tintin(2011)-123pan.strm",
+		},
+		{
+			name:    "leading edition word Uncut preserved",
+			video:   "Uncut.Gems.2019.1080p.BluRay.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true},
+			want:    "Uncut Gems(2019)-123pan.strm",
+		},
+		{
+			name:    "leading word It preserved",
+			video:   "It.Chapter.Two.2019.2160p.UHD.BluRay.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true},
+			want:    "It Chapter Two(2019)-123pan.strm",
+		},
+		{
+			name:    "numeric movie Apollo 13 with year not episode",
+			video:   "Apollo.13.1995.1080p.BluRay.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			want:    "Apollo 13(123pan).strm",
+		},
+		{
+			name:    "numeric movie Apollo 13 1080p not episode",
+			video:   "Apollo 13 1080p.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			want:    "Apollo 13(123pan).strm",
+		},
+		{
+			name:    "title containing 2049 with release year 2017",
+			video:   "Blade.Runner.2049.2017.2160p.UHD.BluRay.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true},
+			want:    "Blade Runner 2049(2017)-123pan.strm",
+		},
+		{
+			name:    "title containing 2049 without release year",
+			video:   "Blade.Runner.2049.2160p.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			want:    "Blade Runner 2049(123pan).strm",
+		},
+		{
+			name:    "year title 1917 with release year 2019",
+			video:   "1917.2019.2160p.UHD.BluRay.REMUX.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true},
+			want:    "1917(2019)-123pan.strm",
+		},
+		{
+			name:    "year title 1917 without release year",
+			video:   "1917.1080p.BluRay.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			want:    "1917(123pan).strm",
+		},
+		{
+			name:    "year prefix title 2001 A Space Odyssey",
+			video:   "2001.A.Space.Odyssey.1968.2160p.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true},
+			want:    "2001 A Space Odyssey(1968)-123pan.strm",
+		},
+		{
+			name:    "long english title word boundary LOTR",
+			video:   "The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.2160p.UHD.BluRay.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "The Lord of the Rings(123pan).strm",
+		},
+		{
+			name:    "long english title word boundary EEAAO",
+			video:   "Everything.Everywhere.All.at.Once.2022.2160p.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "Everything Everywhere(123pan).strm",
+		},
+		{
+			name:    "long english title untruncated maxTitleLen 0",
+			video:   "Everything.Everywhere.All.at.Once.2022.2160p.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "0"},
+			want:    "Everything Everywhere All at Once(123pan).strm",
+		},
+		{
+			name:    "pure episode with noise falls back to english parent dir",
+			video:   "S01E01.2160p.NF.WEB-DL.mkv",
+			ctx:     StrmNameContext{StorageName: "123 云盘", DriverType: "pan123", RelPath: "Breaking.Bad/Season 01/S01E01.2160p.NF.WEB-DL.mkv"},
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			want:    "Breaking Bad S01E01(123pan).strm",
+		},
+		{
+			name:    "anime release group dash episode",
+			video:   "[SubsPlease] Frieren - 01 (1080p) [ABCDEF12].mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			want:    "Frieren S01E01(123pan).strm",
+		},
+	}
+
+	for _, tc := range cases {
+		got := BuildStrmFilenameWithContext(tc.video, tc.ctx, ResolvedPlugin{ID: "ext_name", Enabled: true, Config: tc.nameCfg}, noISO)
+		if got != tc.want {
+			t.Errorf("[%s] got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify ComputeRenamePreview meta mode benefits from improved ParseMediaInfo.
+	rows := ComputeRenamePreview(RenameRequest{
+		Mode: "meta",
+		Files: []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Path string `json:"path"`
+		}{
+			{ID: "1", Name: "The.Adventures.of.Tintin.2011.1080p.BluRay.x264.mkv", Path: "/The.Adventures.of.Tintin.2011.1080p.BluRay.x264.mkv"},
+			{ID: "2", Name: "Blade.Runner.2049.2017.2160p.mkv", Path: "/Blade.Runner.2049.2017.2160p.mkv"},
+			{ID: "3", Name: "1917.2019.2160p.mkv", Path: "/1917.2019.2160p.mkv"},
+		},
+	})
+	wantMeta := []string{
+		"The Adventures of Tintin (2011) [1080p].mkv",
+		"Blade Runner 2049 (2017) [2160p].mkv",
+		"1917 (2019) [2160p].mkv",
+	}
+	for i, w := range wantMeta {
+		if rows[i].NewName != w {
+			t.Errorf("meta rename [%d] got %q, want %q", i, rows[i].NewName, w)
+		}
+	}
+
+	// End-to-end Runner.Run verifying English episode & matching .srt sidecar rename identically.
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	dstDir := filepath.Join(dir, "dst")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, "Breaking.Bad.S01E01.2160p.NF.WEB-DL.DDP5.1.H265-NTb.mkv"), []byte("video"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "Breaking.Bad.S01E01.2160p.NF.WEB-DL.DDP5.1.H265-NTb.srt"), []byte("1\n00:00:00,000 --> 00:00:01,000\nHi\n"), 0o644)
+
+	db, err := store.Open(filepath.Join(dir, "en_ren.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "123云盘", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "STRM库", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+	p, err := db.SavePipeline(store.Pipeline{
+		Name: "EnglishShorten", Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID: "n1", Type: "strm_gen", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: srcSt.ID, Path: "/"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: dstSt.ID, Path: "/"},
+					Config: map[string]any{"format": "path", "structure": "tree", "updateMode": "incremental"},
+					Modifiers: []store.WorkflowModifier{
+						{ID: "m_sc", Type: "sidecar_sync", Enabled: true, Config: map[string]any{"sub": true, "img": true, "nfo": true}},
+						{ID: "m_rn", Type: "strm_rename", Enabled: true, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "123pan", "stripEnglishAlias": true, "maxTitleLen": "24"}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(db, nil)
+	rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true)
+	if err != nil || rec.OK < 1 || rec.Fail > 0 {
+		t.Fatalf("english runner failed: rec=%+v err=%v", rec, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "Breaking Bad S01E01(123pan).strm")); err != nil {
+		t.Fatalf("expected Breaking Bad S01E01(123pan).strm: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "Breaking Bad S01E01(123pan).srt")); err != nil {
+		t.Fatalf("expected matching English sidecar Breaking Bad S01E01(123pan).srt: %v", err)
+	}
+}
