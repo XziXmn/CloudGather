@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS runs (
   duration_text  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_runs_pipeline_started ON runs(pipeline_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS run_logs (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

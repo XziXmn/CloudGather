@@ -91,6 +91,38 @@ func OpenDriver(s store.Storage) (Driver, error) {
 	}
 }
 
+// ValidateSafeFilename rejects empty names, dot segments, slashes, Windows illegal chars, and control characters.
+func ValidateSafeFilename(name string) error {
+	if name == "" || strings.TrimSpace(name) == "" || name == "." || name == ".." {
+		return fmt.Errorf("文件名不能为空或为 . / ..")
+	}
+	for _, r := range name {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return fmt.Errorf("文件名包含非法字符：%s", name)
+		}
+	}
+	return nil
+}
+
+// ValidateRemovePaths guards against deleting empty or root storage paths across all drivers.
+func ValidateRemovePaths(relPaths []string) error {
+	if len(relPaths) == 0 {
+		return fmt.Errorf("待删除路径列表不能为空")
+	}
+	for _, rp := range relPaths {
+		trimmed := strings.TrimSpace(strings.ReplaceAll(rp, "\\", "/"))
+		if trimmed == "" || trimmed == "/" || trimmed == "." {
+			return fmt.Errorf("安全保护：禁止删除存储根目录")
+		}
+		for _, seg := range strings.Split(trimmed, "/") {
+			if seg == ".." {
+				return fmt.Errorf("路径超出存储根目录范围，出于安全已拒绝删除：%s", rp)
+			}
+		}
+	}
+	return nil
+}
+
 // SafeJoin resolves relPath safely inside rootDir and blocks both lexical and symlink traversal.
 func SafeJoin(rootDir, relPath string) (string, error) {
 	norm := strings.ReplaceAll(relPath, "\\", "/")

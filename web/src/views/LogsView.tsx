@@ -1,7 +1,7 @@
-import React, { useState } from 'react'
-import { ArrowCounterClockwise, MagnifyingGlass } from '@phosphor-icons/react'
+import React, { useMemo, useState } from 'react'
+import { ArrowCounterClockwise, MagnifyingGlass, X } from '@phosphor-icons/react'
 import { toast } from 'sonner'
-import { useApp } from '@/data/store'
+import { normalizePipeline, useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   ConfirmModal,
@@ -14,11 +14,27 @@ import {
 } from '@/components/kit/KitPrimitives'
 import { cn } from '@/lib/utils'
 
+function formatCleanupDue(due: string, dueAtIso?: string): string {
+  if (!dueAtIso) return due
+  const dt = new Date(dueAtIso)
+  if (Number.isNaN(dt.getTime())) return due
+  const now = new Date()
+  if (dt.getTime() <= now.getTime()) return '已到期'
+  const hhmm = `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+  const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+  if (sameDay(dt, now)) return `今天 ${hhmm} 到期`
+  const tmr = new Date(now.getTime() + 86400000)
+  if (sameDay(dt, tmr)) return `明天 ${hhmm} 到期`
+  return `将于 ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')} ${hhmm} 到期`
+}
+
 export function LogsView() {
   const {
     logTab,
     setLogTab,
     tasks,
+    setTasks,
+    setStorages,
     runs,
     setRuns,
     liveLogs,
@@ -26,6 +42,7 @@ export function LogsView() {
     cleanupQueue,
     setCleanupQueue,
     auditLog,
+    setAuditLog,
     addAudit,
     undoAudit,
     backendOnline,
@@ -35,33 +52,71 @@ export function LogsView() {
   const [runStatusFilter, setRunStatusFilter] = useState('all')
   const [foldEmpty, setFoldEmpty] = useState(true)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
+  const [stoppingRunTask, setStoppingRunTask] = useState<string | null>(null)
   const [liveFilter, setLiveFilter] = useState('all')
+  const [liveLevel, setLiveLevel] = useState('all')
   const [liveSearch, setLiveSearch] = useState('')
   const [autoScroll, setAutoScroll] = useState(true)
   const [cleanSel, setCleanSel] = useState<Set<number>>(new Set())
   const [cleanConfirm, setCleanConfirm] = useState(false)
+  const [dismissingIds, setDismissingIds] = useState<Set<number>>(new Set())
+  const [undoingIds, setUndoingIds] = useState<Set<string>>(new Set())
   const logBoxRef = React.useRef<HTMLDivElement | null>(null)
 
+  const latestLogKey = liveLogs[0] ? `${liveLogs[0].id ?? ''}-${liveLogs[0].t}-${liveLogs.length}` : '0'
   React.useEffect(() => {
     if (autoScroll && logTab === 'live' && logBoxRef.current) {
       logBoxRef.current.scrollTop = 0
     }
-  }, [liveLogs.length, autoScroll, logTab])
+  }, [latestLogKey, autoScroll, logTab])
 
   const [clearLogsConfirm, setClearLogsConfirm] = useState(false)
+
+  const syncCleanupQueue = React.useCallback((list: any[]) => {
+    setCleanupQueue(list)
+    const readyIds = new Set(list.filter(c => c.status === 'ready').map(c => c.id))
+    setCleanSel(prev => new Set([...prev].filter(id => readyIds.has(id))))
+  }, [setCleanupQueue])
 
   React.useEffect(() => {
     if (!backendOnline) return
     if (logTab === 'runs') {
       api.listRuns().then(r => Array.isArray(r) && setRuns(r)).catch(() => {})
+    } else if (logTab === 'live') {
+      api.bootstrap().then(b => Array.isArray(b?.logs) && setLiveLogs(b.logs)).catch(() => {})
     } else if (logTab === 'cleanup') {
-      api.listCleanup().then(c => Array.isArray(c) && setCleanupQueue(c)).catch(() => {})
+      api.listCleanup().then(c => Array.isArray(c) && syncCleanupQueue(c)).catch(() => {})
     } else if (logTab === 'audit') {
-      api.listAudit().then(a => { if (Array.isArray(a)) { /* refresh handled via reload if needed */ } }).catch(() => {})
+      api.listAudit().then(a => Array.isArray(a) && setAuditLog(a)).catch(() => {})
     }
-  }, [logTab, backendOnline])
+  }, [logTab, backendOnline, syncCleanupQueue, setAuditLog, setRuns, setLiveLogs])
 
-  const readyClean = cleanupQueue.filter(c => c.status === 'ready').length
+  const readyItems = useMemo(() => cleanupQueue.filter(c => c.status === 'ready'), [cleanupQueue])
+  const readyClean = readyItems.length
+  const allReadySelected = readyClean > 0 && readyItems.every(c => cleanSel.has(c.id))
+
+  const visibleRuns = useMemo(() => runs.filter(r => {
+    if (foldEmpty && r.empty) return false
+    if (runTaskFilter !== 'all' && r.taskId !== runTaskFilter) return false
+    if (runStatusFilter !== 'all' && r.status !== runStatusFilter) return false
+    return true
+  }), [runs, foldEmpty, runTaskFilter, runStatusFilter])
+
+  const visibleLogs = useMemo(() => {
+    const q = liveSearch.trim().toLowerCase()
+    return liveLogs.filter(l => {
+      if (liveLevel !== 'all' && l.lvl !== liveLevel) return false
+      if (liveFilter !== 'all') {
+        if (liveFilter === 'MCP') {
+          if (l.task !== 'MCP') return false
+        } else if (l.taskId ? l.taskId !== liveFilter : l.task !== tasks.find(t => t.id === liveFilter)?.name) {
+          return false
+        }
+      }
+      if (q && !l.msg.toLowerCase().includes(q) && !l.task.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [liveLogs, liveLevel, liveFilter, liveSearch, tasks])
 
   return (
     <div className="space-y-5">
@@ -105,6 +160,7 @@ export function LogsView() {
                     { value: 'queued', label: '排队中' },
                     { value: 'ok', label: '成功' },
                     { value: 'error', label: '失败' },
+                    { value: 'offline', label: '存储离线' },
                     { value: 'cancelled', label: '已取消' },
                   ]}
                 />
@@ -116,79 +172,80 @@ export function LogsView() {
             </label>
           </div>
           <div className="soft-card divide-y divide-border/75 overflow-hidden">
-            {(() => {
-              const visibleRuns = runs.filter(r => {
-                if (foldEmpty && r.empty) return false
-                if (runTaskFilter !== 'all' && r.taskId !== runTaskFilter) return false
-                if (runStatusFilter !== 'all' && r.status !== runStatusFilter) return false
-                return true
-              })
-              if (visibleRuns.length === 0) {
-                return (
-                  <div className="flex flex-col items-center gap-2 py-12 text-center text-[13px] text-muted-foreground">
-                    <span>暂无符合条件的运行记录</span>
-                    {foldEmpty && (
-                      <KButton variant="outline" size="sm" onClick={() => setFoldEmpty(false)}>
-                        显示无变更记录
-                      </KButton>
+            {visibleRuns.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 py-12 text-center text-[13px] text-muted-foreground">
+                <span>暂无符合条件的运行记录</span>
+                {foldEmpty && (
+                  <KButton variant="outline" size="sm" onClick={() => setFoldEmpty(false)}>
+                    显示无变更记录
+                  </KButton>
+                )}
+              </div>
+            ) : visibleRuns.map(r => (
+              <div key={r.id}>
+                <button
+                  type="button"
+                  onClick={() => setExpandedRunId(prev => (prev === r.id ? null : r.id))}
+                  className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-subtle"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    {r.status === 'ok' ? (
+                      <StatusText tone="success">成功</StatusText>
+                    ) : r.status === 'error' ? (
+                      <StatusText tone="danger">失败</StatusText>
+                    ) : r.status === 'offline' ? (
+                      <StatusText tone="warning">存储离线</StatusText>
+                    ) : r.status === 'queued' ? (
+                      <StatusText tone="warning">排队中</StatusText>
+                    ) : r.status === 'cancelled' ? (
+                      <StatusText tone="muted">已取消</StatusText>
+                    ) : (
+                      <StatusText tone="primary" pulse>运行中</StatusText>
                     )}
+                    <span className="truncate text-[14px] font-medium text-foreground">{r.taskName}</span>
+                    {r.empty && <span className="text-[12px] text-muted-foreground">无变更</span>}
                   </div>
-                )
-              }
-              return visibleRuns.map(r => (
-                <div key={r.id}>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedRunId(prev => (prev === r.id ? null : r.id))}
-                    className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-subtle"
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      {r.status === 'ok' ? (
-                        <StatusText tone="success">成功</StatusText>
-                      ) : r.status === 'error' ? (
-                        <StatusText tone="danger">失败</StatusText>
-                      ) : r.status === 'queued' ? (
-                        <StatusText tone="warning">排队中</StatusText>
-                      ) : r.status === 'cancelled' ? (
-                        <StatusText tone="muted">已取消</StatusText>
-                      ) : (
-                        <StatusText tone="primary" pulse>运行中</StatusText>
-                      )}
-                      <span className="truncate text-[14px] font-medium text-foreground">{r.taskName}</span>
-                      {r.empty && <span className="text-[12px] text-muted-foreground">无变更</span>}
-                    </div>
-                    <div className="flex items-center gap-4 text-[12.5px] text-muted-foreground num">
-                      <span>{r.start}</span>
-                      <span>{r.duration}</span>
-                      <span>{r.bytes}</span>
-                    </div>
-                  </button>
-                  {expandedRunId === r.id && (
-                    <div className="border-t border-border/60 bg-subtle/50 px-5 py-3.5 text-[13px]">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-muted-foreground num">成功 {r.ok} · 跳过 {r.skip} · 失败 {r.fail}</span>
-                        {(r.status === 'running' || r.status === 'queued') && (
-                          <KButton
-                            variant="dangerSoft"
-                            size="sm"
-                            onClick={async () => {
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-muted-foreground num">
+                    <span>{r.start}</span>
+                    <span>{r.duration}</span>
+                    <span>{r.bytes}</span>
+                  </div>
+                </button>
+                {expandedRunId === r.id && (
+                  <div className="border-t border-border/60 bg-subtle/50 px-5 py-3.5 text-[13px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-muted-foreground num">成功 {r.ok} · 跳过 {r.skip} · 失败 {r.fail}</span>
+                      {(r.status === 'running' || r.status === 'queued') && (
+                        <KButton
+                          variant="dangerSoft"
+                          size="sm"
+                          disabled={stoppingRunTask === r.taskId}
+                          onClick={async () => {
+                            setStoppingRunTask(r.taskId)
+                            try {
                               if (backendOnline) {
-                                try { await api.stopPipeline(r.taskId) } catch (e: any) { toast.error(e.message); return }
+                                const res = await api.stopPipeline(r.taskId)
+                                const fresh = await api.listRuns().catch(() => null)
+                                if (Array.isArray(fresh)) setRuns(fresh)
+                                if (res?.stopped) toast.success('已请求终止该任务及排队运行')
+                                else toast.info('该运行已结束，已刷新最新状态')
+                              } else {
+                                setRuns(prev => prev.map(x => (x.taskId === r.taskId && (x.status === 'running' || x.status === 'queued') ? { ...x, status: 'cancelled', duration: '已取消' } : x)))
+                                toast.success('已终止本次运行')
                               }
-                              setRuns(prev => prev.map(x => (x.id === r.id ? { ...x, status: 'cancelled', duration: '已取消' } : x)))
-                              toast.success('已终止本次运行')
-                            }}
-                          >
-                            终止运行
-                          </KButton>
-                        )}
-                      </div>
-                      <p className="mt-2 text-foreground/85">{r.detail}</p>
+                            } catch (e: any) { toast.error(e.message) }
+                            finally { setStoppingRunTask(null) }
+                          }}
+                        >
+                          {stoppingRunTask === r.taskId ? '终止中...' : '终止任务并清空排队'}
+                        </KButton>
+                      )}
                     </div>
-                  )}
-                </div>
-              ))
-            })()}
+                    <p className="mt-2 text-foreground/85">{r.detail}</p>
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -197,23 +254,47 @@ export function LogsView() {
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="w-44">
+              <div className="w-40">
                 <KSelect
                   value={liveFilter}
                   onValueChange={setLiveFilter}
                   options={[
                     { value: 'all', label: '全局实时日志' },
-                    ...tasks.map(t => ({ value: t.name, label: t.name })),
+                    ...tasks.map(t => ({ value: t.id, label: t.name })),
                     { value: 'MCP', label: 'MCP 调用' },
+                  ]}
+                />
+              </div>
+              <div className="w-24">
+                <KSelect
+                  value={liveLevel}
+                  onValueChange={setLiveLevel}
+                  options={[
+                    { value: 'all', label: '全部级别' },
+                    { value: 'info', label: '信息' },
+                    { value: 'ok', label: '完成' },
+                    { value: 'warn', label: '提醒' },
+                    { value: 'err', label: '异常' },
                   ]}
                 />
               </div>
               <div className="relative w-48">
                 <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
-                <KInput value={liveSearch} onChange={e => setLiveSearch(e.target.value)} placeholder="过滤关键词..." className="pl-9" />
+                <KInput value={liveSearch} onChange={e => setLiveSearch(e.target.value)} placeholder="过滤关键词..." className="pl-9 pr-8" />
+                {liveSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setLiveSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    aria-label="清空搜索"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             </div>
             <div className="flex items-center gap-2">
+              <span className="text-[12px] text-muted-foreground num">共 {visibleLogs.length} 条</span>
               <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
                 <KCheckbox checked={autoScroll} onCheckedChange={setAutoScroll} />
                 <span>自动滚动</span>
@@ -225,32 +306,25 @@ export function LogsView() {
           </div>
           <div className="soft-card p-4">
             <div ref={logBoxRef} className="max-h-[420px] space-y-1 overflow-y-auto font-mono text-[12px] leading-relaxed">
-              {(() => {
-                const visibleLogs = liveLogs.filter(
-                  l => (liveFilter === 'all' || l.task === liveFilter) && (!liveSearch.trim() || l.msg.toLowerCase().includes(liveSearch.trim().toLowerCase())),
-                )
-                if (visibleLogs.length === 0) {
-                  return <div className="py-10 text-center font-sans text-[13px] text-muted-foreground">暂无匹配的实时日志</div>
-                }
-                return visibleLogs.map((l, i) => (
-                  <div key={(l as any).id || `${l.t}-${l.task}-${i}`} className="flex gap-3 rounded px-1.5 py-0.5 hover:bg-subtle">
-                    <span className="shrink-0 text-muted-foreground num">{l.t}</span>
-                    <span
-                      className={cn(
-                        'w-9 shrink-0 font-medium',
-                        l.lvl === 'ok' ? 'success-text' : l.lvl === 'warn' ? 'warning-text' : l.lvl === 'err' ? 'destructive-text' : 'primary-text',
-                      )}
-                    >
-                      {l.lvl === 'ok' ? '完成' : l.lvl === 'warn' ? '提醒' : l.lvl === 'err' ? '异常' : '信息'}
-                    </span>
-                    <span className="shrink-0 text-muted-foreground">[{l.task}]</span>
-                    <span className="min-w-0 break-words text-foreground">{l.msg}</span>
-                  </div>
-                ))
-              })()}
-              {liveLogs.length === 0 && (
-                <div className="py-10 text-center font-sans text-[13px] text-muted-foreground">暂无实时日志显示</div>
-              )}
+              {visibleLogs.length === 0 ? (
+                <div className="py-10 text-center font-sans text-[13px] text-muted-foreground">
+                  {liveLogs.length === 0 ? '暂无实时日志显示' : '暂无匹配的实时日志'}
+                </div>
+              ) : visibleLogs.map((l, i) => (
+                <div key={l.id ? `log-${l.id}` : `${l.t}-${l.task}-${i}`} className="flex gap-3 rounded px-1.5 py-0.5 hover:bg-subtle">
+                  <span className="shrink-0 text-muted-foreground num">{l.t}</span>
+                  <span
+                    className={cn(
+                      'w-9 shrink-0 font-medium',
+                      l.lvl === 'ok' ? 'success-text' : l.lvl === 'warn' ? 'warning-text' : l.lvl === 'err' ? 'destructive-text' : 'primary-text',
+                    )}
+                  >
+                    {l.lvl === 'ok' ? '完成' : l.lvl === 'warn' ? '提醒' : l.lvl === 'err' ? '异常' : '信息'}
+                  </span>
+                  <span className="shrink-0 text-muted-foreground">[{l.task}]</span>
+                  <span className="min-w-0 break-words text-foreground">{l.msg}</span>
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -259,7 +333,21 @@ export function LogsView() {
       {logTab === 'cleanup' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[13px] text-muted-foreground">执行删除前会再次核验远端文件存在性与大小一致性，避免误删唯一副本。</span>
+            <div className="flex flex-wrap items-center gap-3">
+              {readyClean > 0 && (
+                <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12.5px]">
+                  <KCheckbox
+                    checked={allReadySelected}
+                    onCheckedChange={() => {
+                      if (allReadySelected) setCleanSel(new Set())
+                      else setCleanSel(new Set(readyItems.map(c => c.id)))
+                    }}
+                  />
+                  <span>全选可清理项 ({readyClean})</span>
+                </label>
+              )}
+              <span className="text-[13px] text-muted-foreground">执行删除前会再次核验远端文件存在性与大小一致性，避免误删唯一副本。</span>
+            </div>
             <KButton variant="primary" size="sm" disabled={cleanSel.size === 0} onClick={() => setCleanConfirm(true)}>
               校验并清理 ({cleanSel.size})
             </KButton>
@@ -268,11 +356,11 @@ export function LogsView() {
             {cleanupQueue.length === 0 ? (
               <div className="space-y-1 py-12 text-center text-[13px] text-muted-foreground">
                 <div className="text-[13.5px] font-medium text-foreground/80">当前没有待清理源文件</div>
-                <div>在任务中启用「延迟清理源文件」模块后，到期文件将在此展示供安全复核。</div>
+                <div>在任务中启用「延迟清理」模块后，到期文件将在此展示供安全复核。</div>
               </div>
             ) : (
               cleanupQueue.map(c => (
-                <div key={c.id} className="flex items-start justify-between gap-4 px-5 py-3.5">
+                <div key={c.id} className="flex flex-col gap-2 px-5 py-3.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                   <div className="flex min-w-0 flex-1 items-start gap-3">
                     <div className="pt-1">
                       <KCheckbox
@@ -290,29 +378,40 @@ export function LogsView() {
                     </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2.5">
-                        <span className="truncate font-mono text-[13px] font-medium text-foreground">{c.file}</span>
+                        <span className="break-all font-mono text-[13px] font-medium text-foreground">{c.file}</span>
                         {c.status === 'ready' ? <StatusText tone="success">可清理</StatusText> : <StatusText tone="warning">已拦截</StatusText>}
                       </div>
-                      <div className="mt-0.5 text-[12.5px] text-muted-foreground num">{c.task} · {c.size} · {c.due}</div>
+                      <div className="mt-0.5 text-[12.5px] text-muted-foreground num">
+                        {c.task} · {c.size} · {formatCleanupDue(c.due, c.dueAtIso)}
+                      </div>
                       <div className={cn('mt-0.5 text-[12.5px]', c.status === 'blocked' ? 'warning-text' : 'text-muted-foreground')}>
                         {c.reason}
                       </div>
                     </div>
                   </div>
-                  <KButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={async () => {
-                      if (backendOnline) {
-                        try { await api.dismissCleanup(c.id) } catch (e: any) { toast.error(e.message); return }
-                      }
-                      setCleanupQueue(p => p.filter(x => x.id !== c.id))
-                      setCleanSel(p => { const n = new Set(p); n.delete(c.id); return n })
-                      toast('已忽略该待清理项')
-                    }}
-                  >
-                    忽略
-                  </KButton>
+                  <div className="flex justify-end sm:shrink-0">
+                    <KButton
+                      variant="ghost"
+                      size="sm"
+                      disabled={dismissingIds.has(c.id)}
+                      onClick={async () => {
+                        setDismissingIds(prev => new Set(prev).add(c.id))
+                        try {
+                          if (backendOnline) {
+                            await api.dismissCleanup(c.id)
+                          }
+                          setCleanupQueue(p => p.filter(x => x.id !== c.id))
+                          setCleanSel(p => { const n = new Set(p); n.delete(c.id); return n })
+                          toast('已忽略该待清理项')
+                        } catch (e: any) { toast.error(e.message) }
+                        finally {
+                          setDismissingIds(prev => { const n = new Set(prev); n.delete(c.id); return n })
+                        }
+                      }}
+                    >
+                      {dismissingIds.has(c.id) ? '处理中...' : '忽略'}
+                    </KButton>
+                  </div>
                 </div>
               ))
             )}
@@ -332,40 +431,59 @@ export function LogsView() {
               </div>
             ) : (
             auditLog.map(au => (
-              <div key={au.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
+              <div key={au.id} className="flex flex-col gap-2 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className={cn('text-[12.5px] font-medium', au.kind === 'ai' ? 'primary-text' : 'text-muted-foreground')}>
-                      {au.actor}
+                    <span
+                      className={cn(
+                        'inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-medium',
+                        au.kind === 'ai' ? 'bg-primary-soft primary-text' : 'bg-muted text-muted-foreground',
+                      )}
+                    >
+                      {au.kind === 'ai' ? 'AI' : '人工'}
                     </span>
+                    <span className="text-[12.5px] font-medium text-muted-foreground">{au.actor}</span>
                     <span className={cn('text-[13.5px]', au.undone ? 'text-muted-foreground line-through' : 'text-foreground')}>
                       {au.action}
                     </span>
                   </div>
                   <div className="mt-0.5 text-[12px] text-muted-foreground num">{au.time} · {au.scope}</div>
                 </div>
-                {au.reversible && !au.undone ? (
-                  <KButton
-                    variant="outline"
-                    size="sm"
-                    onClick={async () => {
-                      if (backendOnline) {
+                <div className="flex justify-end sm:shrink-0">
+                  {au.reversible && !au.undone ? (
+                    <KButton
+                      variant="outline"
+                      size="sm"
+                      disabled={undoingIds.has(au.id)}
+                      onClick={async () => {
+                        setUndoingIds(prev => new Set(prev).add(au.id))
                         try {
-                          await api.undoAudit(au.id)
+                          if (backendOnline) {
+                            await api.undoAudit(au.id)
+                            undoAudit(au.id)
+                            // Re-sync affected business collections after undo
+                            const boot = await api.bootstrap().catch(() => null)
+                            if (boot) {
+                              if (Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
+                              if (Array.isArray(boot.storages)) setStorages(boot.storages)
+                              if (Array.isArray(boot.audit)) setAuditLog(boot.audit)
+                            }
+                            return
+                          }
                           undoAudit(au.id)
                         } catch (e: any) {
                           toast.error(`撤销失败：${e.message}`)
+                        } finally {
+                          setUndoingIds(prev => { const n = new Set(prev); n.delete(au.id); return n })
                         }
-                        return
-                      }
-                      undoAudit(au.id)
-                    }}
-                  >
-                    <ArrowCounterClockwise className="h-3.5 w-3.5" /> 撤销
-                  </KButton>
-                ) : (
-                  <span className="text-[12px] text-muted-foreground">{au.undone ? '已撤销' : '不可撤销'}</span>
-                )}
+                      }}
+                    >
+                      <ArrowCounterClockwise className="h-3.5 w-3.5" /> {undoingIds.has(au.id) ? '撤销中...' : '撤销'}
+                    </KButton>
+                  ) : (
+                    <span className="text-[12px] text-muted-foreground">{au.undone ? '已撤销' : '不可撤销'}</span>
+                  )}
+                </div>
               </div>
             ))
             )}
@@ -402,10 +520,19 @@ export function LogsView() {
           if (backendOnline) {
             try {
               const res = await api.executeCleanup(ids)
-              setCleanupQueue(p => p.filter(c => !cleanSel.has(c.id)))
-              setCleanSel(new Set())
+              const fresh = await api.listCleanup().catch(() => null)
+              if (Array.isArray(fresh)) {
+                syncCleanupQueue(fresh)
+              } else {
+                setCleanSel(new Set())
+              }
+              api.listAudit().then(a => Array.isArray(a) && setAuditLog(a)).catch(() => {})
               setCleanConfirm(false)
-              toast.success(`已清理 ${res.deleted ?? 0} 个文件${res.blocked ? `，拦截 ${res.blocked} 个` : ''}`)
+              if (res.blocked > 0) {
+                toast.warning(`已清理 ${res.deleted ?? 0} 个文件，拦截 ${res.blocked} 个（请查看拦截原因）`)
+              } else {
+                toast.success(`已清理 ${res.deleted ?? 0} 个文件`)
+              }
             } catch (e: any) {
               toast.error(`清理失败：${e.message}`)
             }

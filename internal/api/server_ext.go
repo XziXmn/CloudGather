@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -461,7 +462,10 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", n), "pipeline.rewrite_strm", undoMap)
+			var aid string
+			if n > 0 {
+				aid, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", n), "pipeline.rewrite_strm", undoMap)
+			}
 			return map[string]any{"replaced": n, "auditId": aid}, nil
 		},
 	})
@@ -673,6 +677,19 @@ func (s *Server) registerExtendedBusOps() {
 }
 
 func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, req engine.RenameRequest) (map[string]any, error) {
+	cleanBaseDir := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(req.DirPath, "\\", "/"), "/"))
+	for i := range req.Files {
+		fp := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(req.Files[i].Path, "\\", "/"), "/"))
+		if cleanBaseDir != "/" && fp != cleanBaseDir && !strings.HasPrefix(fp, cleanBaseDir+"/") {
+			return nil, fmt.Errorf("文件路径超出当前目录范围：%s", req.Files[i].Path)
+		}
+		realOld := path.Base(fp)
+		if req.Files[i].Name != "" && req.Files[i].Name != realOld {
+			return nil, fmt.Errorf("文件名与路径不匹配：%s", req.Files[i].Name)
+		}
+		req.Files[i].Path = fp
+		req.Files[i].Name = realOld
+	}
 	preview := engine.ComputeRenamePreview(req)
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
@@ -689,12 +706,21 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 			continue
 		}
 		if err := drv.Rename(ctx, row.Path, row.NewName); err != nil {
+			var rbErrs []string
 			for i := len(applied) - 1; i >= 0; i-- {
-				_ = drv.Rename(ctx, filepath.ToSlash(filepath.Join(applied[i].Dir, applied[i].NewName)), applied[i].OldName)
+				if rerr := drv.Rename(ctx, path.Join(applied[i].Dir, applied[i].NewName), applied[i].OldName); rerr != nil {
+					rbErrs = append(rbErrs, applied[i].NewName)
+				}
 			}
-			return nil, fmt.Errorf("重命名失败并已回滚: %w", err)
+			if len(rbErrs) > 0 {
+				return nil, fmt.Errorf("重命名失败，且部分文件（%s）自动回滚失败：%w", strings.Join(rbErrs, "、"), err)
+			}
+			return nil, fmt.Errorf("重命名失败并已全部回滚: %w", err)
 		}
-		applied = append(applied, ch{Dir: filepath.ToSlash(filepath.Dir(row.Path)), OldName: row.OldName, NewName: row.NewName})
+		applied = append(applied, ch{Dir: path.Dir(row.Path), OldName: row.OldName, NewName: row.NewName})
+	}
+	if len(applied) == 0 {
+		return map[string]any{"applied": 0}, nil
 	}
 	aid, _ := s.DB.RecordAuditAndUndo(
 		actor, actorKind, "批量重命名",

@@ -255,7 +255,7 @@ export interface RunRecord {
   id: string
   taskId: string
   taskName: string
-  status: 'running' | 'queued' | 'ok' | 'error' | 'cancelled'
+  status: 'running' | 'queued' | 'ok' | 'error' | 'offline' | 'cancelled'
   start: string
   duration: string
   bytes: string
@@ -267,6 +267,8 @@ export interface RunRecord {
 }
 
 export interface LiveLogLine {
+  id?: number
+  runId?: string
   t: string
   lvl: 'info' | 'ok' | 'warn' | 'err'
   task: string
@@ -280,6 +282,7 @@ export interface CleanupItem {
   task: string
   size: string
   due: string
+  dueAtIso?: string
   status: 'ready' | 'blocked'
   reason: string
 }
@@ -659,6 +662,7 @@ interface AppContextValue {
   cleanupQueue: CleanupItem[]
   setCleanupQueue: React.Dispatch<React.SetStateAction<CleanupItem[]>>
   auditLog: AuditEntry[]
+  setAuditLog: React.Dispatch<React.SetStateAction<AuditEntry[]>>
   addAudit: (action: string, scope: string, reversible?: boolean, undoFn?: () => void) => void
   undoAudit: (id: string) => void
 
@@ -927,7 +931,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           es.addEventListener('log', evt => {
             try {
               const parsed = JSON.parse((evt as MessageEvent).data)
-              if (parsed?.data) setLiveLogs(prev => [parsed.data, ...prev].slice(0, 200))
+              const line = parsed?.data as LiveLogLine | undefined
+              if (line) {
+                setLiveLogs(prev => {
+                  if (line.id && prev.some(x => x.id === line.id)) return prev
+                  return [line, ...prev].slice(0, 200)
+                })
+              }
             } catch { /* ignore */ }
           })
           es.addEventListener('pipeline', evt => {
@@ -1078,7 +1088,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         runs, setRuns,
         liveLogs, setLiveLogs,
         cleanupQueue, setCleanupQueue,
-        auditLog, addAudit, undoAudit,
+        auditLog, setAuditLog, addAudit, undoAudit,
         mediaWarp, setMediaWarp,
         mediaWarpStats, setMediaWarpStats,
         hasAdminPass, setHasAdminPass,

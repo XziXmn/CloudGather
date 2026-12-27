@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -224,10 +226,16 @@ func (s *Server) registerBusOps() {
 		if err != nil {
 			return err
 		}
+		var errs []string
 		for i := len(payload.Changes) - 1; i >= 0; i-- {
 			ch := payload.Changes[i]
-			rel := filepath.ToSlash(filepath.Join(ch.Dir, ch.NewName))
-			_ = drv.Rename(ctx, rel, ch.OldName)
+			rel := path.Clean(path.Join("/", ch.Dir, ch.NewName))
+			if rerr := drv.Rename(ctx, rel, ch.OldName); rerr != nil {
+				errs = append(errs, fmt.Sprintf("%s→%s (%s)", ch.NewName, ch.OldName, engine.SanitizeErrForLog(rerr)))
+			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("部分文件撤销失败（%d 项）：%s", len(errs), strings.Join(errs, "；"))
 		}
 		return nil
 	})
@@ -236,8 +244,14 @@ func (s *Server) registerBusOps() {
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &undoMap); err != nil {
 			return err
 		}
-		for path, content := range undoMap {
-			_ = os.WriteFile(path, []byte(content), 0o644)
+		var errs []string
+		for fp, content := range undoMap {
+			if err := os.WriteFile(fp, []byte(content), 0o644); err != nil {
+				errs = append(errs, filepath.Base(fp))
+			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("部分 STRM 文件恢复失败（%d 项）：%s", len(errs), strings.Join(errs, "、"))
 		}
 		return nil
 	})
@@ -682,6 +696,10 @@ func (s *Server) openDriverByID(id string) (storage.Driver, error) {
 }
 
 func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(405)
+		return
+	}
 	sid := r.URL.Query().Get("storageId")
 	p := r.URL.Query().Get("path")
 	if p == "" {
@@ -746,28 +764,47 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	if len(in.Paths) == 0 || strings.TrimSpace(in.DstDir) == "" {
+		writeJSON(w, 400, map[string]string{"error": "待移动路径和目标目录不能为空"})
+		return
+	}
 	drv, err := s.openDriverByID(in.StorageID)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
+	moved := make([]string, 0, len(in.Paths))
 	for _, p := range in.Paths {
 		if err := drv.Move(r.Context(), p, in.DstDir); err != nil {
+			// Best-effort rollback of already moved items back to original dirs.
+			for i := len(moved) - 1; i >= 0; i-- {
+				orig := moved[i]
+				_ = drv.Move(r.Context(), path.Join(in.DstDir, path.Base(orig)), path.Dir(orig))
+			}
 			writeResult(w, nil, err)
 			return
 		}
+		moved = append(moved, p)
 	}
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(in.Paths), in.DstDir), "fs.move", nil)
-	writeJSON(w, 200, map[string]any{"moved": len(in.Paths)})
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(moved), in.DstDir), "fs.move", nil)
+	writeJSON(w, 200, map[string]any{"moved": len(moved)})
 }
 
 func (s *Server) handleFSRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct {
 		StorageID string   `json:"storageId"`
 		Paths     []string `json:"paths"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
+		return
+	}
+	if err := storage.ValidateRemovePaths(in.Paths); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
 	drv, err := s.openDriverByID(in.StorageID)
@@ -784,10 +821,20 @@ func (s *Server) handleFSRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRenamePreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var req engine.RenameRequest
 	if err := readJSON(r, &req); err != nil {
 		writeResult(w, nil, err)
 		return
+	}
+	if req.Mode == "regex" && req.RegexFind != "" {
+		if _, err := regexp.Compile(req.RegexFind); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "正则表达式语法无效：" + err.Error()})
+			return
+		}
 	}
 	writeJSON(w, 200, engine.ComputeRenamePreview(req))
 }
@@ -948,8 +995,20 @@ func (s *Server) handleCleanupDismiss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ ID int64 `json:"id"` }
-	_ = readJSON(r, &in)
-	writeResult(w, map[string]bool{"ok": true}, s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"))
+	if err := readJSON(r, &in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
+	if in.ID <= 0 {
+		writeJSON(w, 400, map[string]string{"error": "无效的待清理项 ID"})
+		return
+	}
+	if err := s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "延迟清理", fmt.Sprintf("忽略了待清理项 #%d", in.ID), "cleanup.dismiss", nil)
+	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
@@ -958,7 +1017,14 @@ func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ IDs []int64 `json:"ids"` }
-	_ = readJSON(r, &in)
+	if err := readJSON(r, &in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
+	if len(in.IDs) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "请选择至少一项待清理文件"})
+		return
+	}
 	del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "延迟清理", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 	writeJSON(w, 200, map[string]int{"deleted": del, "blocked": blk})

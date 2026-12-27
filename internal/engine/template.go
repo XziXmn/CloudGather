@@ -10,8 +10,8 @@ import (
 
 var (
 	magicVarRe = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe       = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|[\s\-_\[\(](\d{1,3})[\s\-_\]\)])`)
-	yearRe     = regexp.MustCompile(`(19\d{2}|20\d{2})`)
+	epRe       = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|(?:^|[\s\-_\[\(])E[Pp]?(\d{1,3})(?:$|[\s\-_\]\)])|[\s\-_]\s*(\d{1,2})\s*[\s\-_](?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC))`)
+	yearRe     = regexp.MustCompile(`(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)`)
 	qualityRe  = regexp.MustCompile(`(?i)(2160p|4K|1080p|720p|480p|REMUX)`)
 )
 
@@ -75,6 +75,9 @@ func ParseMediaInfo(filename string) (title, year string, season, episode int, q
 		} else if m[3] != "" {
 			season = 1
 			episode, _ = strconv.Atoi(m[3])
+		} else if m[4] != "" {
+			season = 1
+			episode, _ = strconv.Atoi(m[4])
 		}
 	}
 	clean := regexp.MustCompile(`(?i)[\.\s_-]*(S\d{1,2}E\d{1,3}|2160p|1080p|720p|480p|REMUX|x264|x265|HEVC|19\d{2}|20\d{2}).*`).ReplaceAllString(stem, "")
@@ -119,13 +122,13 @@ type RenameRequest struct {
 	} `json:"files"`
 }
 
-// ComputeRenamePreview evaluates all 4 rename modes and flags filename collisions.
+// ComputeRenamePreview evaluates all 4 rename modes and flags case-insensitive collisions.
 func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 	rows := make([]RenamePreviewRow, 0, len(req.Files))
 	seen := make(map[string]int)
 	seq := req.SeqStart
-	if seq <= 0 {
-		seq = 1
+	if seq < 0 {
+		seq = 0
 	}
 	step := req.SeqStep
 	if step <= 0 {
@@ -140,10 +143,22 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		compiled, _ = regexp.Compile(req.RegexFind)
 	}
 
+	splitCompoundExt := func(name string) (stem, ext string) {
+		low := strings.ToLower(name)
+		for _, compound := range []string{".iso.strm", ".mkv.strm", ".mp4.strm"} {
+			if strings.HasSuffix(low, compound) {
+				return name[:len(name)-len(compound)], name[len(name)-len(compound):]
+			}
+		}
+		ext = filepath.Ext(name)
+		return strings.TrimSuffix(name, ext), ext
+	}
+
 	for _, f := range req.Files {
-		ext := filepath.Ext(f.Name)
-		stem := strings.TrimSuffix(f.Name, ext)
-		title, year, season, ep, quality := ParseMediaInfo(f.Name)
+		stem, ext := splitCompoundExt(f.Name)
+		title, year, season, ep, quality := ParseMediaInfo(stem + ext)
+		hasEpisode := ep > 0
+		hasSE := strings.Contains(strings.ToUpper(f.Name), "S00E") || (season > 0 && hasEpisode)
 		if req.PickedTitle != "" {
 			title = req.PickedTitle
 		}
@@ -158,28 +173,38 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		if req.PickedTMDBID > 0 {
 			tmdbStr = strconv.Itoa(req.PickedTMDBID)
 		}
-		if season == 0 {
+		// Preserve S00 specials; only default missing season to 1 when an episode exists.
+		if !hasSE && hasEpisode {
 			season = 1
-		}
-		if ep == 0 {
-			ep = seq
 		}
 		next := f.Name
 		switch req.Mode {
 		case "meta":
+			base := title
 			if year != "" {
-				next = fmt.Sprintf("%s (%s) - S%02dE%02d", title, year, season, ep)
-			} else {
-				next = fmt.Sprintf("%s - S%02dE%02d", title, season, ep)
+				base = fmt.Sprintf("%s (%s)", title, year)
+			}
+			if hasEpisode {
+				base += fmt.Sprintf(" - S%02dE%02d", season, ep)
 			}
 			if quality != "" {
-				next += fmt.Sprintf(" [%s]", quality)
+				base += fmt.Sprintf(" [%s]", quality)
 			}
-			next += ext
+			next = base + ext
 		case "template":
 			tpl := req.Template
 			if tpl == "" {
-				tpl = "{title}{ (,year,)} - S{season:2}E{episode:2}"
+				if hasEpisode {
+					tpl = "{title}{ (,year,)} - S{season:2}E{episode:2}"
+				} else {
+					tpl = "{title}{ (,year,)}"
+				}
+			}
+			epStr := ""
+			seasonStr := ""
+			if hasEpisode {
+				epStr = strconv.Itoa(ep)
+				seasonStr = strconv.Itoa(season)
 			}
 			vars := map[string]string{
 				"title":          title,
@@ -187,8 +212,8 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				"orig":           stem,
 				"ext":            strings.TrimPrefix(ext, "."),
 				"year":           year,
-				"season":         strconv.Itoa(season),
-				"episode":        strconv.Itoa(ep),
+				"season":         seasonStr,
+				"episode":        epStr,
 				"quality":        quality,
 				"episode_name":   "",
 				"ep_title":       "",
@@ -201,18 +226,26 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 			next = rendered + ext
 		case "regex":
 			if compiled != nil {
-				next = strings.TrimSpace(compiled.ReplaceAllString(stem, req.RegexRep)) + ext
+				rep := strings.TrimSpace(compiled.ReplaceAllString(stem, req.RegexRep))
+				if rep == "" {
+					rep = stem
+				}
+				next = rep + ext
 			}
 		case "seq":
 			n := seq
 			seq += step
 			next = fmt.Sprintf("%s%0*d%s%s", req.SeqPrefix, pad, n, req.SeqSuffix, ext)
 		}
-		seen[next]++
+		next = SanitizeFilenameText(next, "_", true, false)
+		if next == "" {
+			next = f.Name
+		}
+		seen[strings.ToLower(next)]++
 		rows = append(rows, RenamePreviewRow{ID: f.ID, Path: f.Path, OldName: f.Name, NewName: next})
 	}
 	for i := range rows {
-		if seen[rows[i].NewName] > 1 {
+		if seen[strings.ToLower(rows[i].NewName)] > 1 {
 			rows[i].Conflict = true
 		}
 	}

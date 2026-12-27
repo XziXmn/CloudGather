@@ -123,22 +123,45 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 	if err := l.checkMount(); err != nil {
 		return err
 	}
-	if strings.ContainsAny(newName, `/\`) || newName == "" || newName == "." || newName == ".." {
-		return fmt.Errorf("文件名不合法：%s", newName)
+	if err := ValidateSafeFilename(newName); err != nil {
+		return err
 	}
-	src, err := SafeJoin(l.root, relPath)
+	trimmedRel := strings.TrimRight(strings.ReplaceAll(relPath, "\\", "/"), "/")
+	if trimmedRel == "" {
+		return fmt.Errorf("安全保护：禁止修改存储根目录")
+	}
+	src, err := SafeJoin(l.root, trimmedRel)
 	if err != nil {
 		return err
 	}
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
 		return fmt.Errorf("安全保护：禁止修改存储根目录")
 	}
-	dstRel := filepath.ToSlash(filepath.Join(filepath.Dir(relPath), newName))
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	dstRel := filepath.ToSlash(filepath.Join(filepath.Dir(filepath.FromSlash(trimmedRel)), newName))
 	dst, err := SafeJoin(l.root, dstRel)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(dst); err == nil && src != dst {
+	if dstInfo, derr := os.Stat(dst); derr == nil {
+		if os.SameFile(srcInfo, dstInfo) {
+			if filepath.Base(src) == newName {
+				return nil
+			}
+			// Case-only rename on case-insensitive FS (Windows/macOS): hop via temporary name.
+			tmp := filepath.Join(filepath.Dir(src), fmt.Sprintf(".cirro_ren_%d_%s", time.Now().UnixNano(), newName))
+			if err := os.Rename(src, tmp); err != nil {
+				return err
+			}
+			if err := os.Rename(tmp, dst); err != nil {
+				_ = os.Rename(tmp, src)
+				return err
+			}
+			return nil
+		}
 		return fmt.Errorf("已存在同名文件或目录：%s", newName)
 	}
 	return os.Rename(src, dst)
@@ -148,7 +171,7 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 	if err := l.checkMount(); err != nil {
 		return err
 	}
-	src, err := SafeJoin(l.root, srcRel)
+	src, err := SafeJoin(l.root, strings.TrimRight(strings.ReplaceAll(srcRel, "\\", "/"), "/"))
 	if err != nil {
 		return err
 	}
@@ -159,14 +182,25 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 	if err != nil {
 		return err
 	}
+	// Disallow moving a directory into itself or any of its descendants.
+	if rel, rerr := filepath.Rel(src, dstDir); rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return fmt.Errorf("不能将目录移动到自身或其子目录内")
+	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(src, filepath.Join(dstDir, filepath.Base(src)))
+	dst := filepath.Join(dstDir, filepath.Base(src))
+	if _, serr := os.Stat(dst); serr == nil {
+		return fmt.Errorf("目标目录已存在同名文件或目录：%s", filepath.Base(src))
+	}
+	return os.Rename(src, dst)
 }
 
 func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 	if err := l.checkMount(); err != nil {
+		return err
+	}
+	if err := ValidateRemovePaths(relPaths); err != nil {
 		return err
 	}
 	absRoot, err := filepath.Abs(l.root)
@@ -174,11 +208,7 @@ func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 		return err
 	}
 	for _, rp := range relPaths {
-		trimmed := strings.TrimSpace(rp)
-		if trimmed == "" || trimmed == "/" || trimmed == "." {
-			return fmt.Errorf("安全保护：禁止删除存储根目录")
-		}
-		full, err := SafeJoin(l.root, trimmed)
+		full, err := SafeJoin(l.root, strings.TrimSpace(rp))
 		if err != nil {
 			return err
 		}

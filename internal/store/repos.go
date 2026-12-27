@@ -546,7 +546,7 @@ func (d *DB) DeleteFileState(pipelineID, relPath string) error {
 }
 
 func (d *DB) ListCleanupQueue() ([]CleanupItem, error) {
-	rows, err := d.sql.Query(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE status IN ('ready','blocked') ORDER BY id DESC`)
+	rows, err := d.sql.Query(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE status IN ('ready','blocked') ORDER BY CASE WHEN status='ready' THEN 0 ELSE 1 END, due_at ASC, id DESC`)
 	if err != nil {
 		return nil, err
 	}

@@ -53,15 +53,20 @@ export function FilesView() {
   const [dirError, setDirError] = useState('')
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<string>(savedBrowse.sortBy || 'name')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [typeFilter, setTypeFilter] = useState('all')
   const [viewMode, setViewMode] = useState('list')
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set())
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [mkdirName, setMkdirName] = useState('')
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveTargetStorage, setMoveTargetStorage] = useState(savedBrowse.storageId || 'st_123')
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
+  const listReqRef = React.useRef(0)
+  const previewReqRef = React.useRef(0)
+  const identifyReqRef = React.useRef(0)
 
   // Persist browser state across refreshes (SmartStrm v0.5.2)
   React.useEffect(() => {
@@ -75,6 +80,7 @@ export function FilesView() {
     if (storages.length > 0 && !storages.some(s => s.id === storageId)) {
       setStorageId(storages[0].id)
       setPathSegs([])
+      setSelected(new Set())
       setMoveTargetStorage(storages[0].id)
     }
   }, [storages, storageId])
@@ -83,18 +89,30 @@ export function FilesView() {
     setMoveTargetStorage(storageId)
   }, [storageId])
 
+  const enterDir = React.useCallback((nextSegs: string[]) => {
+    setPathSegs(nextSegs)
+    setSelected(new Set())
+  }, [])
+
   const reloadLiveDir = React.useCallback(() => {
     if (!backendOnline || !storageId || !storages.some(s => s.id === storageId)) return
+    const reqId = ++listReqRef.current
     const p = '/' + pathSegs.join('/')
     setDirLoading(true)
     setDirError('')
     api.listFiles(storageId, p)
-      .then(list => setLiveEntries(list || []))
+      .then(list => {
+        if (listReqRef.current !== reqId) return
+        setLiveEntries(list || [])
+      })
       .catch((e: any) => {
+        if (listReqRef.current !== reqId) return
         setLiveEntries([])
         setDirError(e?.message || '读取目录失败')
       })
-      .finally(() => setDirLoading(false))
+      .finally(() => {
+        if (listReqRef.current === reqId) setDirLoading(false)
+      })
   }, [backendOnline, storageId, storages, pathSegs])
 
   React.useEffect(() => {
@@ -106,7 +124,7 @@ export function FilesView() {
   const [rnMode, setRnMode] = useState('meta')
   const [rnSource, setRnSource] = useState('tmdb')
   const [rnLang, setRnLang] = useState('zh-CN')
-  const [rnTemplate, setRnTemplate] = useState('{title} ({year}) - S{season:2}E{episode:2}{ - ,ep_title}')
+  const [rnTemplate, setRnTemplate] = useState('{title}{ (,year,)} - S{season:2}E{episode:2}')
   const [rnRegexFind, setRnRegexFind] = useState('\\[.*?\\]\\s*')
   const [rnRegexRep, setRnRegexRep] = useState('')
   const [rnPrefix, setRnPrefix] = useState('')
@@ -118,10 +136,25 @@ export function FilesView() {
   const [idQuery, setIdQuery] = useState('')
   const [idYear, setIdYear] = useState('')
   const [idLoading, setIdLoading] = useState(false)
+  const [idSearched, setIdSearched] = useState(false)
   const [idMissingKey, setIdMissingKey] = useState(false)
   const [idResults, setIdResults] = useState<MediaIdentifyResult[]>([])
   const [pickedMeta, setPickedMeta] = useState<MediaIdentifyResult | null>(null)
   const [serverPreview, setServerPreview] = useState<Array<{ id: string; path: string; oldName: string; newName: string; conflict: boolean }> | null>(null)
+
+  const openRenameWorkbench = () => {
+    const allVideos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    if (selected.size > 0 && !allVideos.some(f => selected.has(f.id))) {
+      toast.warning('当前勾选项不包含视频文件，已为你切换至本目录全部视频')
+    }
+    setRnSkipped(new Set())
+    setPickedMeta(null)
+    setIdResults([])
+    setIdSearched(false)
+    setIdMissingKey(false)
+    setServerPreview(null)
+    setRenameOpen(true)
+  }
 
   const dirKey = `${storageId}:/${pathSegs.join('/')}`
   const rawItems: FileEntry[] = backendOnline
@@ -158,7 +191,7 @@ export function FilesView() {
       regexRep: rnRegexRep,
       seqPrefix: rnPrefix,
       seqSuffix: rnSeqSuffix,
-      seqStart: Number(rnStart) || 1,
+      seqStart: Number.isFinite(Number(rnStart)) ? Math.max(0, Number(rnStart)) : 1,
       seqStep: Math.max(1, Number(rnStep) || 1),
       seqPad: Math.max(1, Number(rnPad) || 2),
       pickedTitle: pickedMeta?.title || '',
@@ -170,24 +203,31 @@ export function FilesView() {
     }
   }
 
+  const selectedKey = [...selected].sort().join('|')
+  const rawSig = rawItems.map(f => `${f.id}:${f.name}:${f.path || ''}`).join('|')
+
   React.useEffect(() => {
     if (!renameOpen || !backendOnline || regexError) {
       setServerPreview(null)
       return
     }
+    const reqId = ++previewReqRef.current
     const timer = setTimeout(() => {
       api.renamePreview(curRenamePayload())
-        .then(rows => setServerPreview(Array.isArray(rows) ? rows : []))
+        .then(rows => {
+          if (previewReqRef.current !== reqId) return
+          setServerPreview(Array.isArray(rows) ? rows : [])
+        })
         .catch(() => {})
     }, 180)
     return () => clearTimeout(timer)
-  }, [renameOpen, backendOnline, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, rawItems.length, regexError])
+  }, [renameOpen, backendOnline, storageId, pathSegs, selectedKey, rawSig, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, regexError])
 
   const computeRename = () => {
     if (backendOnline && serverPreview) return serverPreview
     const videos = getRenameTargets()
     const seen = new Map<string, number>()
-    let seq = Number(rnStart) || 1
+    let seq = Number.isFinite(Number(rnStart)) ? Math.max(0, Number(rnStart)) : 1
     const rows = videos.map(f => {
       const idx = f.name.lastIndexOf('.')
       const ext = idx > -1 ? f.name.slice(idx) : ''
@@ -224,10 +264,10 @@ export function FilesView() {
         seq += Math.max(1, Number(rnStep) || 1)
         next = `${rnPrefix}${String(cur).padStart(Math.max(1, Number(rnPad) || 2), '0')}${rnSeqSuffix}${ext}`
       }
-      seen.set(next, (seen.get(next) || 0) + 1)
+      seen.set(next.toLowerCase(), (seen.get(next.toLowerCase()) || 0) + 1)
       return { id: f.id, path: f.path || '/' + [...pathSegs, f.name].join('/'), oldName: f.name, newName: next }
     })
-    return rows.map(r => ({ ...r, conflict: (seen.get(r.newName) || 0) > 1 }))
+    return rows.map(r => ({ ...r, conflict: (seen.get(r.newName.toLowerCase()) || 0) > 1 }))
   }
 
   if (renameOpen) {
@@ -305,7 +345,13 @@ export function FilesView() {
                   <label className="text-[12.5px] font-medium text-muted-foreground">识别来源</label>
                   <KSelect
                     value={rnSource}
-                    onValueChange={setRnSource}
+                    onValueChange={v => {
+                      setRnSource(v)
+                      setIdResults([])
+                      setPickedMeta(null)
+                      setIdMissingKey(false)
+                      setIdSearched(false)
+                    }}
                     options={[
                       { value: 'tmdb', label: 'TMDB 影视库' },
                       { value: 'bangumi', label: 'Bangumi 番剧库' },
@@ -313,7 +359,7 @@ export function FilesView() {
                   />
                 </div>
                 <div className="grid grid-cols-[1fr_76px] gap-2">
-                  <KInput value={idQuery} onChange={e => setIdQuery(e.target.value)} placeholder="手动输入片名搜索..." />
+                  <KInput value={idQuery} onChange={e => setIdQuery(e.target.value)} placeholder="输入片名关键词搜索..." />
                   <KInput value={idYear} onChange={e => setIdYear(e.target.value)} placeholder="年份" className="num" />
                 </div>
                 <KButton
@@ -322,28 +368,40 @@ export function FilesView() {
                   className="w-full"
                   disabled={idLoading}
                   onClick={async () => {
-                    const q = idQuery.trim() || pathSegs[pathSegs.length - 1] || 'Frieren'
+                    const q = idQuery.trim() || pathSegs[pathSegs.length - 1] || ''
+                    if (!q) {
+                      toast.warning('请先输入要搜索的片名关键词')
+                      return
+                    }
+                    const reqId = ++identifyReqRef.current
                     setIdLoading(true)
                     setIdMissingKey(false)
+                    setIdSearched(false)
                     try {
                       if (backendOnline) {
                         const res = await api.identifyMedia({ source: rnSource, query: q, year: idYear.trim(), lang: rnLang })
+                        if (identifyReqRef.current !== reqId) return
+                        setIdSearched(true)
                         if (res.missingKey) {
                           setIdMissingKey(true)
                           setIdResults([])
+                          setPickedMeta(null)
                         } else {
-                          setIdResults(res.results || [])
-                          if (res.results?.length) setPickedMeta(res.results[0])
+                          const list = res.results || []
+                          setIdResults(list)
+                          setPickedMeta(list.length ? list[0] : null)
                         }
                       } else {
-                        const demo: MediaIdentifyResult[] = [{ provider: rnSource, tmdbId: 209867, mediaType: 'tv', title: q, originalTitle: 'Sousou no Frieren', year: idYear || '2023', rating: '8.9', overview: '预览模式示例识别结果', posterUrl: '' }]
+                        const demo: MediaIdentifyResult[] = [{ provider: rnSource, tmdbId: 209867, mediaType: 'tv', title: q, originalTitle: q, year: idYear || '2024', rating: '8.8', overview: '预览模式示例识别结果', posterUrl: '' }]
+                        setIdSearched(true)
                         setIdResults(demo)
                         setPickedMeta(demo[0])
                       }
                     } catch (e: any) {
+                      if (identifyReqRef.current !== reqId) return
                       toast.error(`识别失败：${e.message}`)
                     } finally {
-                      setIdLoading(false)
+                      if (identifyReqRef.current === reqId) setIdLoading(false)
                     }
                   }}
                 >
@@ -361,25 +419,45 @@ export function FilesView() {
                     </button>
                   </div>
                 )}
+                {!idMissingKey && idSearched && idResults.length === 0 && (
+                  <div className="rounded-lg border border-border bg-card px-3 py-3 text-center text-[12px] text-muted-foreground">
+                    未找到匹配的影视条目，请尝试简化关键词或清空年份后重试。
+                  </div>
+                )}
                 {idResults.length > 0 && (
                   <div className="max-h-40 space-y-1.5 overflow-y-auto">
-                    {idResults.map(r => (
-                      <button
-                        key={`${r.provider}_${r.tmdbId}_${r.title}`}
-                        type="button"
-                        onClick={() => setPickedMeta(r)}
-                        className={cn(
-                          'flex w-full items-start gap-2.5 rounded-lg border p-2 text-left text-[12px]',
-                          pickedMeta?.tmdbId === r.tmdbId ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
-                        )}
-                      >
-                        {r.posterUrl ? <img src={r.posterUrl} alt="" className="h-12 w-8 shrink-0 rounded object-cover" /> : null}
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-medium text-foreground">{r.title} {r.year ? `(${r.year})` : ''}</div>
-                          <div className="text-[11px] text-muted-foreground num">评分 {r.rating || '-'}</div>
-                        </div>
-                      </button>
-                    ))}
+                    {idResults.map(r => {
+                      const itemKey = `${r.provider}_${r.tmdbId || r.title}`
+                      const isPicked = pickedMeta !== null && `${pickedMeta.provider}_${pickedMeta.tmdbId || pickedMeta.title}` === itemKey
+                      return (
+                        <button
+                          key={itemKey}
+                          type="button"
+                          onClick={() => setPickedMeta(r)}
+                          className={cn(
+                            'flex w-full items-start gap-2.5 rounded-lg border p-2 text-left text-[12px]',
+                            isPicked ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
+                          )}
+                        >
+                          {r.posterUrl && !brokenThumbs.has(r.posterUrl) ? (
+                            <img
+                              src={r.posterUrl}
+                              alt=""
+                              onError={() => setBrokenThumbs(prev => new Set(prev).add(r.posterUrl))}
+                              className="h-12 w-8 shrink-0 rounded object-cover"
+                            />
+                          ) : (
+                            <div className="grid h-12 w-8 shrink-0 place-items-center rounded bg-muted text-muted-foreground">
+                              <FilmStrip className="h-4 w-4" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium text-foreground">{r.title} {r.year ? `(${r.year})` : ''}</div>
+                            <div className="text-[11px] text-muted-foreground num">评分 {r.rating || '-'}</div>
+                          </div>
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
                 <div className="space-y-1">
@@ -481,7 +559,11 @@ export function FilesView() {
               </span>
             </div>
             <div className="flex-1 divide-y divide-border/70">
-              {preview.map(p => {
+              {preview.length === 0 ? (
+                <div className="px-5 py-14 text-center text-[13px] text-muted-foreground">
+                  当前范围暂无可重命名的视频文件
+                </div>
+              ) : preview.map(p => {
                 const checked = !rnSkipped.has(p.id) && !p.conflict
                 return (
                   <div
@@ -531,12 +613,18 @@ export function FilesView() {
   let items = [...rawItems]
   if (typeFilter !== 'all') items = items.filter(i => (typeFilter === 'folder' ? i.isDir : i.kind === typeFilter))
   if (search.trim()) items = items.filter(i => i.name.toLowerCase().includes(search.trim().toLowerCase()))
+  const dirMul = sortDir === 'asc' ? 1 : -1
   items.sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
-    if (sortBy === 'size') return (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0)
-    if (sortBy === 'mtime') return (b.mtimeNs ?? 0) - (a.mtimeNs ?? 0) || b.mtime.localeCompare(a.mtime)
-    return a.name.localeCompare(b.name)
+    if (sortBy === 'size') return ((a.sizeBytes ?? 0) - (b.sizeBytes ?? 0)) * dirMul
+    if (sortBy === 'mtime') return (((a.mtimeNs ?? 0) - (b.mtimeNs ?? 0)) || a.mtime.localeCompare(b.mtime)) * dirMul
+    return a.name.localeCompare(b.name) * dirMul
   })
+  const allVisibleSelected = items.length > 0 && items.every(i => selected.has(i.id))
+  const toggleSort = (col: string) => {
+    if (sortBy === col) setSortDir(d => (d === 'asc' ? 'desc' : 'asc'))
+    else { setSortBy(col); setSortDir('asc') }
+  }
 
   return (
     <div className="space-y-4">
@@ -578,7 +666,7 @@ export function FilesView() {
                 variant="outline"
                 size="sm"
                 onClick={async () => {
-                  const sub = curPath.replace(matchedTask.srcPath.replace(/\/$/, ''), '').replace(/^\//, '')
+                  const sub = curPath.replace((matchedTask.srcPath || '').replace(/\/+$/, ''), '').replace(/^\//, '')
                   if (backendOnline) {
                     try { await api.runPipeline(matchedTask.id, { subpath: sub }) } catch (e: any) { toast.error(e.message); return }
                   }
@@ -592,20 +680,10 @@ export function FilesView() {
           <KButton variant="outline" size="sm" onClick={() => void copyText('/' + pathSegs.join('/'), '已复制当前路径')}>
             复制路径
           </KButton>
-          <KButton variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
+          <KButton variant="outline" size="sm" onClick={() => { setMkdirName(''); setMkdirOpen(true) }}>
             <Plus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
-          <KButton
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setRnSkipped(new Set())
-              setPickedMeta(null)
-              setIdResults([])
-              setServerPreview(null)
-              setRenameOpen(true)
-            }}
-          >
+          <KButton variant="outline" size="sm" onClick={openRenameWorkbench}>
             <MagicWand className="h-3.5 w-3.5" /> 批量重命名
           </KButton>
           <KButton
@@ -699,12 +777,36 @@ export function FilesView() {
           </div>
         ) : viewMode === 'list' ? (
           <div className="divide-y divide-border/75">
+            <div className="grid grid-cols-[24px_32px_minmax(0,1fr)_36px] items-center gap-3 bg-subtle/70 px-4 py-2 text-[11.5px] font-medium text-muted-foreground sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_36px]">
+              <KCheckbox
+                checked={allVisibleSelected}
+                aria-label="全选或取消全选当前列表"
+                onCheckedChange={() => {
+                  if (allVisibleSelected) setSelected(new Set())
+                  else setSelected(new Set(items.map(i => i.id)))
+                }}
+              />
+              <span />
+              <button type="button" onClick={() => toggleSort('name')} className="text-left hover:text-foreground">
+                名称 {sortBy === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+              </button>
+              <button type="button" onClick={() => toggleSort('size')} className="hidden text-right hover:text-foreground sm:block">
+                大小 {sortBy === 'size' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+              </button>
+              <button type="button" onClick={() => toggleSort('mtime')} className="hidden text-right hover:text-foreground sm:block">
+                时间 {sortBy === 'mtime' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+              </button>
+              <span />
+            </div>
             {items.map(f => {
               const checked = selected.has(f.id)
               return (
                 <div
                   key={f.id}
-                  className="grid grid-cols-[24px_32px_minmax(0,1fr)_36px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_36px]"
+                  className={cn(
+                    'grid grid-cols-[24px_32px_minmax(0,1fr)_36px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_36px]',
+                    checked && 'bg-primary-soft/45',
+                  )}
                 >
                   <KCheckbox
                     checked={checked}
@@ -724,8 +826,7 @@ export function FilesView() {
                     type="button"
                     onClick={() => {
                       if (f.isDir) {
-                        setPathSegs(p => [...p, f.name])
-                        setSelected(new Set())
+                        enterDir([...pathSegs, f.name])
                       } else {
                         setSelected(prev => {
                           const n = new Set(prev)
@@ -735,9 +836,14 @@ export function FilesView() {
                         })
                       }
                     }}
-                    className={cn('truncate text-left text-[13.5px] text-foreground', f.isDir ? 'font-medium hover:underline' : 'hover:text-[var(--primary-text)]')}
+                    className="min-w-0 text-left"
                   >
-                    {f.name}
+                    <div className={cn('truncate text-[13.5px] text-foreground', f.isDir ? 'font-medium hover:underline' : 'hover:text-[var(--primary-text)]')}>
+                      {f.name}
+                    </div>
+                    <div className="truncate text-[11.5px] text-muted-foreground num sm:hidden">
+                      {f.size} · {f.mtime}
+                    </div>
                   </button>
                   <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.size}</span>
                   <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.mtime}</span>
@@ -756,7 +862,8 @@ export function FilesView() {
                               return
                             } catch { /* fallback */ }
                           }
-                          void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}/${encodeURIComponent(f.name)}`, '已复制 STRM 地址')
+                          const encPath = fullPath.split('/').map(s => encodeURIComponent(s)).join('/')
+                          void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}${encPath}`, '已复制 STRM 地址')
                         }}
                       >
                         <LinkSimple className="h-3.5 w-3.5" />
@@ -774,18 +881,33 @@ export function FilesView() {
               return (
                 <div
                   key={f.id}
-                  onClick={() => f.isDir ? setPathSegs(p => [...p, f.name]) : setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      if (f.isDir) enterDir([...pathSegs, f.name])
+                      else setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })
+                    }
+                  }}
+                  onClick={() => f.isDir ? enterDir([...pathSegs, f.name]) : setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })}
                   className={cn(
-                    'relative flex cursor-pointer flex-col gap-2 rounded-xl border bg-subtle p-3 text-left transition-colors hover:border-primary/40',
+                    'relative flex cursor-pointer flex-col gap-2 rounded-xl border bg-subtle p-3 text-left transition-colors hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
                     checked ? 'border-primary bg-primary-soft/40' : 'border-border',
                   )}
                 >
-                  <div className="absolute left-2.5 top-2.5 z-10" onClick={e => e.stopPropagation()}>
+                  <div className="absolute left-2.5 top-2.5 z-10 rounded bg-card/85 p-0.5 backdrop-blur-sm" onClick={e => e.stopPropagation()}>
                     <KCheckbox checked={checked} onCheckedChange={() => setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })} />
                   </div>
                   <div className="grid h-20 place-items-center overflow-hidden rounded-lg bg-card text-muted-foreground">
-                    {f.thumbUrl ? (
-                      <img src={f.thumbUrl} alt={f.name} className="h-full w-full object-cover" loading="lazy" />
+                    {f.thumbUrl && !brokenThumbs.has(f.thumbUrl) ? (
+                      <img
+                        src={f.thumbUrl}
+                        alt={f.name}
+                        onError={() => setBrokenThumbs(prev => new Set(prev).add(f.thumbUrl!))}
+                        className="h-full w-full object-cover"
+                        loading="lazy"
+                      />
                     ) : f.isDir ? (
                       <FolderSimple className="h-6 w-6 primary-text" weight="duotone" />
                     ) : f.kind === 'video' ? (
@@ -814,7 +936,7 @@ export function FilesView() {
             className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
-            <KButton variant="ghost" size="sm" onClick={() => setRenameOpen(true)}>批量重命名</KButton>
+            <KButton variant="ghost" size="sm" onClick={openRenameWorkbench}>批量重命名</KButton>
             <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
             <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
             <KButton variant="ghost" size="icon" onClick={() => setSelected(new Set())}>
@@ -902,19 +1024,26 @@ export function FilesView() {
 
       <KDialog
         open={mkdirOpen}
-        onOpenChange={setMkdirOpen}
+        onOpenChange={v => {
+          setMkdirOpen(v)
+          if (!v) setMkdirName('')
+        }}
         title="新建文件夹"
         className="!w-[min(400px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => setMkdirOpen(false)}>取消</KButton>
+              <KButton variant="outline" onClick={() => { setMkdirOpen(false); setMkdirName('') }}>取消</KButton>
               <KButton
                 variant="primary"
                 onClick={async () => {
                   const v = mkdirName.trim()
                   if (!v) { toast.error('请输入文件夹名称'); return }
+                  if (v === '.' || v === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(v)) {
+                    toast.error('文件夹名称不能包含非法字符或 ..')
+                    return
+                  }
                   if (backendOnline) {
                     try {
                       await api.mkdir(storageId, '/' + [...pathSegs, v].join('/'))
@@ -938,9 +1067,35 @@ export function FilesView() {
           </>
         }
       >
-        <div className="px-5 py-5">
-          <KInput value={mkdirName} onChange={e => setMkdirName(e.target.value)} placeholder="输入文件夹名称" />
-        </div>
+        <form
+          onSubmit={async e => {
+            e.preventDefault()
+            const v = mkdirName.trim()
+            if (!v) { toast.error('请输入文件夹名称'); return }
+            if (v === '.' || v === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(v)) {
+              toast.error('文件夹名称不能包含非法字符或 ..')
+              return
+            }
+            if (backendOnline) {
+              try {
+                await api.mkdir(storageId, '/' + [...pathSegs, v].join('/'))
+                reloadLiveDir()
+                toast.success(`已创建「${v}」`)
+              } catch (err: any) { toast.error(err.message); return }
+            } else {
+              setFilesTree(prev => ({
+                ...prev,
+                [dirKey]: [{ id: 'f_' + Date.now(), name: v, isDir: true, size: '0 项', mtime: '刚刚', kind: 'folder' }, ...(prev[dirKey] || rawItems)],
+              }))
+              toast.success(`已创建「${v}」`)
+            }
+            setMkdirName('')
+            setMkdirOpen(false)
+          }}
+          className="px-5 py-5"
+        >
+          <KInput value={mkdirName} onChange={e => setMkdirName(e.target.value)} placeholder="输入文件夹名称（按回车创建）" autoFocus />
+        </form>
       </KDialog>
 
       <ConfirmModal

@@ -253,8 +253,8 @@ func (o *OpenListDriver) Mkdir(ctx context.Context, relPath string) error {
 }
 
 func (o *OpenListDriver) Rename(ctx context.Context, relPath, newName string) error {
-	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
-		return fmt.Errorf("非法文件名: %s", newName)
+	if err := ValidateSafeFilename(newName); err != nil {
+		return err
 	}
 	return o.postJSON(ctx, "/api/fs/rename", map[string]any{"path": joinRemote(o.root, relPath), "name": newName}, nil)
 }
@@ -268,6 +268,9 @@ func (o *OpenListDriver) Move(ctx context.Context, srcRel, dstDirRel string) err
 }
 
 func (o *OpenListDriver) Remove(ctx context.Context, relPaths []string) error {
+	if err := ValidateRemovePaths(relPaths); err != nil {
+		return err
+	}
 	groups := make(map[string][]string)
 	for _, rp := range relPaths {
 		full := joinRemote(o.root, rp)
@@ -563,8 +566,8 @@ func (w *WebDAVDriver) Mkdir(ctx context.Context, relPath string) error {
 }
 
 func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) error {
-	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
-		return fmt.Errorf("文件名不合法：%s", newName)
+	if err := ValidateSafeFilename(newName); err != nil {
+		return err
 	}
 	dstRel := path.Join(path.Dir(relPath), newName)
 	resp, err := w.do(ctx, "MOVE", relPath, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
@@ -592,6 +595,9 @@ func (w *WebDAVDriver) Move(ctx context.Context, srcRel, dstDirRel string) error
 }
 
 func (w *WebDAVDriver) Remove(ctx context.Context, relPaths []string) error {
+	if err := ValidateRemovePaths(relPaths); err != nil {
+		return err
+	}
 	for _, rp := range relPaths {
 		resp, err := w.do(ctx, http.MethodDelete, rp, nil, nil)
 		if err != nil {
@@ -969,8 +975,8 @@ func (p *Pan123Driver) Mkdir(ctx context.Context, relPath string) error {
 	return p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": path.Base(relPath), "parentID": parentID}, nil)
 }
 func (p *Pan123Driver) Rename(ctx context.Context, relPath, newName string) error {
-	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
-		return fmt.Errorf("文件名不合法：%s", newName)
+	if err := ValidateSafeFilename(newName); err != nil {
+		return err
 	}
 	st, err := p.Stat(ctx, relPath)
 	if err != nil || st.FileID == "" {
@@ -990,6 +996,9 @@ func (p *Pan123Driver) Move(ctx context.Context, srcRel, dstDirRel string) error
 	return p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []string{st.FileID}, "toParentFileID": dstID}, nil)
 }
 func (p *Pan123Driver) Remove(ctx context.Context, relPaths []string) error {
+	if err := ValidateRemovePaths(relPaths); err != nil {
+		return err
+	}
 	ids := make([]string, 0, len(relPaths))
 	for _, rp := range relPaths {
 		st, err := p.Stat(ctx, rp)

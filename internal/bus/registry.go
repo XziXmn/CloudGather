@@ -61,6 +61,7 @@ type Registry struct {
 	mu       sync.RWMutex
 	ops      map[string]Operation
 	order    []string
+	undoing  map[string]bool
 	rollback map[string]func(ctx context.Context, p Principal, entry store.UndoEntry) error
 	db       *store.DB
 }
@@ -69,6 +70,7 @@ type Registry struct {
 func NewRegistry(db *store.DB) *Registry {
 	return &Registry{
 		ops:      make(map[string]Operation),
+		undoing:  make(map[string]bool),
 		rollback: make(map[string]func(ctx context.Context, p Principal, entry store.UndoEntry) error),
 		db:       db,
 	}
@@ -129,10 +131,27 @@ func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs jso
 }
 
 // Undo reverses a previously recorded audit entry via its UndoJournal payload.
+// Uses per-registry serialization on undoMu so concurrent clicks never replay side effects twice.
 func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) error {
 	if !p.HasPerm(PermClean) && !p.HasPerm(PermConfig) {
 		return fmt.Errorf("当前密钥权限不足，撤销操作需要「config」或「clean」权限")
 	}
+	r.mu.Lock()
+	if r.undoing == nil {
+		r.undoing = make(map[string]bool)
+	}
+	if r.undoing[auditID] {
+		r.mu.Unlock()
+		return fmt.Errorf("该操作正在撤销中，请勿重复点击")
+	}
+	r.undoing[auditID] = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.undoing, auditID)
+		r.mu.Unlock()
+	}()
+
 	entry, err := r.db.GetUndoByAuditID(auditID)
 	if err != nil {
 		return fmt.Errorf("未找到可撤销的记录（%s）：%w", auditID, err)
