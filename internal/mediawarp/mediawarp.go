@@ -77,13 +77,37 @@ type Stats struct {
 	SubtitleEntries    int64  `json:"subtitleEntries"`
 }
 
+type msPathEntry struct {
+	path      string
+	expiresAt time.Time
+}
+
+type credCacheItem struct {
+	valid     bool
+	expiresAt time.Time
+}
+
+const (
+	msPathTTL        = 6 * time.Hour
+	credValidTTL     = 60 * time.Second
+	credRejectTTL    = 10 * time.Second
+	finalRedirectTTL = 60 * time.Second
+)
+
 // Service unifies the 302 direct-link gateway and the MediaWarp reverse proxy with tiered caches.
 type Service struct {
 	db      *store.DB
 	sf      singleflight.Group
 	cacheSF singleflight.Group
+	redirSF singleflight.Group
 	cacheMu sync.RWMutex
 	cache   map[string]cacheItem
+
+	redirMu    sync.RWMutex
+	redirCache map[string]cacheItem
+
+	credMu    sync.RWMutex
+	credCache map[string]credCacheItem
 
 	defaultCacheDir string
 	imageCache      *TieredCache
@@ -91,7 +115,7 @@ type Service struct {
 	upstreamClient  *http.Client
 
 	msMu       sync.RWMutex
-	msPaths    map[string]string // itemID|sourceID or sourceID -> MediaSource.Path
+	msPaths    map[string]msPathEntry // itemID|sourceID or sourceID -> MediaSource.Path (with TTL)
 	msOrder    []string
 	subMu      sync.RWMutex
 	subPathMap map[string]string // rewritten /Stream.ass -> original /Stream.srt|.vtt
@@ -104,11 +128,12 @@ type Service struct {
 	blocked       atomic.Int64
 	subTranscoded atomic.Int64
 
-	proxyLifeMu  sync.Mutex
-	proxyMu      sync.Mutex
-	proxyServers map[string]*http.Server
+	proxyLifeMu    sync.Mutex
+	proxyMu        sync.Mutex
+	proxyServers   map[string]*http.Server
 	proxyAddrs     map[string]string
 	proxyStatus    map[string]ProxyInstanceStatus
+	proxyConfigSig map[string]string
 	redirectClient *http.Client
 	subTransSem    chan struct{}
 	prewarmSem     chan struct{}
@@ -244,8 +269,14 @@ func NewService(db *store.DB) *Service {
 	s := &Service{
 		db:             db,
 		cache:          make(map[string]cacheItem),
-		msPaths:        make(map[string]string),
+		redirCache:     make(map[string]cacheItem),
+		credCache:      make(map[string]credCacheItem),
+		msPaths:        make(map[string]msPathEntry),
 		subPathMap:     make(map[string]string),
+		proxyServers:   make(map[string]*http.Server),
+		proxyAddrs:     make(map[string]string),
+		proxyStatus:    make(map[string]ProxyInstanceStatus),
+		proxyConfigSig: make(map[string]string),
 		imageCache:     NewTieredCache("image", 64, false, "", 512),
 		subtitleCache:  NewTieredCache("subtitle", 16, false, "", 128),
 		upstreamClient: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
@@ -310,6 +341,7 @@ func (s *Service) rememberMediaSource(sourceID, mediaPath string) {
 	if sourceID == "" || mediaPath == "" {
 		return
 	}
+	now := time.Now()
 	s.msMu.Lock()
 	if _, exists := s.msPaths[sourceID]; !exists {
 		s.msOrder = append(s.msOrder, sourceID)
@@ -321,7 +353,7 @@ func (s *Service) rememberMediaSource(sourceID, mediaPath string) {
 			s.msOrder = append([]string(nil), s.msOrder[drop:]...)
 		}
 	}
-	s.msPaths[sourceID] = mediaPath
+	s.msPaths[sourceID] = msPathEntry{path: mediaPath, expiresAt: now.Add(msPathTTL)}
 	s.msMu.Unlock()
 }
 
@@ -354,12 +386,13 @@ func (s *Service) lookupSubtitleOrigPath(rewrittenPath string) string {
 }
 
 func (s *Service) lookupMediaSource(keys ...string) string {
+	now := time.Now()
 	s.msMu.RLock()
 	defer s.msMu.RUnlock()
 	for _, k := range keys {
 		if k != "" {
-			if p, ok := s.msPaths[k]; ok {
-				return p
+			if e, ok := s.msPaths[k]; ok && now.Before(e.expiresAt) {
+				return e.path
 			}
 		}
 	}
@@ -399,7 +432,7 @@ func (s *Service) Stats() Stats {
 		BlockedClients:     s.blocked.Load(),
 		ProxyRunning:       anyRunning,
 		ProxyListenAddr:    strings.Join(addrs, ", "),
-		ProxyUpstream:      mw.ProxyUpstream,
+		ProxyUpstream:      redactSensitiveURL(mw.ProxyUpstream),
 		ProxyInstances:     instStatuses,
 		SavedAPICalls:      hits,
 		ImageMemHits:       imgStats.MemHits,
@@ -834,36 +867,130 @@ func (s *Service) resolveProxyInstances(mw store.MediaWarpSettings) []store.Prox
 	return nil
 }
 
+func proxyInstanceSig(inst store.ProxyInstance, mw store.MediaWarpSettings) string {
+	raw, _ := json.Marshal(struct {
+		Bind             string
+		Port             int
+		Upstream         string
+		ServerType       string
+		Enabled          bool
+		LanBypass        bool
+		SignEnabled      bool
+		StrmFinalURL     bool
+		DisableTranscode bool
+		ForceDirectPlay  bool
+		Prewarm          bool
+		InfuseIsoFix     bool
+		ClientFilterMode string
+		ClientFilterList []string
+		ImageCache       bool
+		ImageOriginal    bool
+		ImageTTL         string
+		SubCache         bool
+		SubTrans         bool
+		SubSRT           bool
+		SubVTT           bool
+		SubRewrite       bool
+		SubTTL           string
+		SubStyle         []string
+		Mappings         []store.PathMapping
+	}{
+		inst.Bind, inst.Port, strings.TrimSpace(inst.Upstream), inst.ServerType, inst.Enabled,
+		mw.LanBypass, mw.SignEnabled, mw.StrmFinalURL, mw.DisableTranscode, mw.ForceDirectPlay,
+		mw.Prewarm, mw.InfuseIsoFix, mw.ClientFilterMode, mw.ClientFilterList,
+		mw.ImageCacheEnabled, mw.ImageOriginal, mw.ImageCacheTTL,
+		mw.SubtitleCacheEnabled, mw.SubtitleTranscodeEnabled, mw.SubtitleSRT2ASS, mw.SubtitleVTT2ASS,
+		mw.SubtitleRewritePlaybackInfo, mw.SubtitleCacheTTL, mw.SubtitleASSStyle, mw.PathMappings,
+	})
+	sum := sha256.Sum256(raw)
+	return base64.RawURLEncoding.EncodeToString(sum[:12])
+}
+
+func shutdownServersParallel(servers []*http.Server) {
+	if len(servers) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, oldSrv := range servers {
+		if oldSrv == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(srv *http.Server) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if err := srv.Shutdown(ctx); err != nil {
+				_ = srv.Close()
+			}
+			cancel()
+		}(oldSrv)
+	}
+	wg.Wait()
+}
+
 func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
+	s.ConfigureCaches(mw)
 	instances := s.resolveProxyInstances(mw)
 
 	// Serialize proxy lifecycle transitions cleanly without blocking Stats().
+	// Perform incremental diff reload: unchanged running instances stay online with zero downtime.
 	s.proxyLifeMu.Lock()
 	defer s.proxyLifeMu.Unlock()
 
-	s.proxyMu.Lock()
-	oldServers := make([]*http.Server, 0, len(s.proxyServers))
-	for _, srv := range s.proxyServers {
-		oldServers = append(oldServers, srv)
+	desired := make(map[string]store.ProxyInstance, len(instances))
+	desiredSigs := make(map[string]string, len(instances))
+	for _, inst := range instances {
+		if _, dup := desired[inst.ID]; !dup {
+			desired[inst.ID] = inst
+			desiredSigs[inst.ID] = proxyInstanceSig(inst, mw)
+		}
 	}
-	s.proxyServers = make(map[string]*http.Server)
-	s.proxyAddrs = make(map[string]string)
-	s.proxyStatus = make(map[string]ProxyInstanceStatus)
+
+	s.proxyMu.Lock()
+	if s.proxyServers == nil {
+		s.proxyServers = make(map[string]*http.Server)
+	}
+	if s.proxyAddrs == nil {
+		s.proxyAddrs = make(map[string]string)
+	}
+	if s.proxyStatus == nil {
+		s.proxyStatus = make(map[string]ProxyInstanceStatus)
+	}
+	if s.proxyConfigSig == nil {
+		s.proxyConfigSig = make(map[string]string)
+	}
+	var toStop []*http.Server
+	keepIDs := make(map[string]bool)
+	for id, srv := range s.proxyServers {
+		dInst, stillExists := desired[id]
+		if !stillExists || !dInst.Enabled || s.proxyConfigSig[id] != desiredSigs[id] {
+			toStop = append(toStop, srv)
+			delete(s.proxyServers, id)
+			delete(s.proxyAddrs, id)
+			delete(s.proxyConfigSig, id)
+		} else {
+			keepIDs[id] = true
+		}
+	}
+	for id := range s.proxyStatus {
+		if _, ok := desired[id]; !ok {
+			delete(s.proxyStatus, id)
+		}
+	}
 	s.proxyMu.Unlock()
 
-	for _, oldSrv := range oldServers {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := oldSrv.Shutdown(ctx); err != nil {
-			_ = oldSrv.Close()
-		}
-		cancel()
-	}
+	shutdownServersParallel(toStop)
 
 	if len(instances) == 0 {
 		return fmt.Errorf("未配置有效的播放反代实例")
 	}
 
 	usedPorts := make(map[int]string)
+	for id := range keepIDs {
+		if inst, ok := desired[id]; ok {
+			usedPorts[inst.Port] = inst.Name
+		}
+	}
 	usedIDs := make(map[string]bool)
 	var errs []string
 	for _, inst := range instances {
@@ -872,6 +999,9 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 			continue
 		}
 		usedIDs[inst.ID] = true
+		if keepIDs[inst.ID] {
+			continue
+		}
 		st := ProxyInstanceStatus{
 			ID:         inst.ID,
 			Name:       inst.Name,
@@ -887,7 +1017,7 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 		}
 		target, err := url.Parse(strings.TrimSpace(inst.Upstream))
 		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-			st.Error = fmt.Sprintf("无效的上游地址: %s", inst.Upstream)
+			st.Error = fmt.Sprintf("无效的上游地址: %s", redactSensitiveURL(inst.Upstream))
 			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
 			s.proxyMu.Lock()
 			s.proxyStatus[inst.ID] = st
@@ -932,6 +1062,7 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 		s.proxyServers[inst.ID] = srv
 		s.proxyAddrs[inst.ID] = actualAddr
 		s.proxyStatus[inst.ID] = st
+		s.proxyConfigSig[inst.ID] = desiredSigs[inst.ID]
 		s.proxyMu.Unlock()
 		instID := inst.ID
 		go func() {
@@ -940,6 +1071,7 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 			if s.proxyServers[instID] == srv {
 				delete(s.proxyServers, instID)
 				delete(s.proxyAddrs, instID)
+				delete(s.proxyConfigSig, instID)
 				if cur, ok := s.proxyStatus[instID]; ok {
 					cur.Running = false
 					if serveErr != nil && serveErr != http.ErrServerClosed {
@@ -968,14 +1100,9 @@ func (s *Service) StopProxy() {
 	s.proxyServers = make(map[string]*http.Server)
 	s.proxyAddrs = make(map[string]string)
 	s.proxyStatus = make(map[string]ProxyInstanceStatus)
+	s.proxyConfigSig = make(map[string]string)
 	s.proxyMu.Unlock()
-	for _, srv := range oldServers {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := srv.Shutdown(ctx); err != nil {
-			_ = srv.Close()
-		}
-		cancel()
-	}
+	shutdownServersParallel(oldServers)
 }
 
 // ClientAllowed evaluates MediaWarp's whitelist/blacklist client filter.
@@ -1063,6 +1190,32 @@ func collectClientHeaderText(r *http.Request) string {
 }
 
 func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig *http.Request) bool {
+	// Hash normalized credentials per namespace to cache upstream HEAD verification (60s allow / 10s deny).
+	ns := mediaWarpNamespace(target)
+	q := orig.URL.Query()
+	var credParts []string
+	for _, k := range []string{"api_key", "X-Emby-Token", "X-Plex-Token"} {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			credParts = append(credParts, "q:"+k+"="+v)
+		}
+	}
+	for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie"} {
+		for _, v := range orig.Header.Values(h) {
+			if tv := strings.TrimSpace(v); tv != "" {
+				credParts = append(credParts, "h:"+h+"="+tv)
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(strings.Join(credParts, "\n")))
+	cacheKey := ns + "|" + base64.RawURLEncoding.EncodeToString(sum[:16])
+	now := time.Now()
+	s.credMu.RLock()
+	if item, ok := s.credCache[cacheKey]; ok && now.Before(item.expiresAt) {
+		s.credMu.RUnlock()
+		return item.valid
+	}
+	s.credMu.RUnlock()
+
 	probeURL := *target
 	probeURL.Path = joinUpstreamPath(target.Path, orig.URL.Path)
 	probeURL.RawQuery = orig.URL.RawQuery
@@ -1085,10 +1238,25 @@ func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig 
 		return false
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return false
+	valid := resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode < 500
+	ttl := credRejectTTL
+	if valid {
+		ttl = credValidTTL
 	}
-	return resp.StatusCode < 500
+	s.credMu.Lock()
+	if len(s.credCache) >= 2048 {
+		for k, v := range s.credCache {
+			if now.After(v.expiresAt) {
+				delete(s.credCache, k)
+			}
+		}
+		if len(s.credCache) >= 2048 {
+			s.credCache = make(map[string]credCacheItem)
+		}
+	}
+	s.credCache[cacheKey] = credCacheItem{valid: valid, expiresAt: now.Add(ttl)}
+	s.credMu.Unlock()
+	return valid
 }
 
 type directLANCtxKey struct{}
@@ -1673,57 +1841,79 @@ func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store
 }
 
 func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string {
-	lastSafe := rawURL
-	cur := rawURL
-	visited := map[string]bool{cur: true}
-	c := s.redirectClient
-	if c == nil {
-		c = newSSRFSafeRedirectClient()
+	now := time.Now()
+	s.redirMu.RLock()
+	if item, ok := s.redirCache[rawURL]; ok && now.Before(item.expiresAt) {
+		s.redirMu.RUnlock()
+		return item.url
 	}
-	for hop := 0; hop < 3; hop++ {
-		curURL, err := url.Parse(cur)
-		if err != nil || (curURL.Scheme != "http" && curURL.Scheme != "https") || curURL.User != nil {
-			return lastSafe
+	s.redirMu.RUnlock()
+
+	val, _, _ := s.redirSF.Do(rawURL, func() (any, error) {
+		lastSafe := rawURL
+		cur := rawURL
+		visited := map[string]bool{cur: true}
+		c := s.redirectClient
+		if c == nil {
+			c = newSSRFSafeRedirectClient()
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
-		if err != nil {
-			return lastSafe
+		for hop := 0; hop < 3; hop++ {
+			curURL, err := url.Parse(cur)
+			if err != nil || (curURL.Scheme != "http" && curURL.Scheme != "https") || curURL.User != nil {
+				break
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
+			if err != nil {
+				break
+			}
+			req.Header.Set("Range", "bytes=0-0")
+			resp, err := c.Do(req)
+			if err != nil {
+				// Target blocked by SSRF dialer or unreachable — return last verified safe URL, NOT cur.
+				break
+			}
+			_ = resp.Body.Close()
+			lastSafe = cur
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				loc := strings.TrimSpace(resp.Header.Get("Location"))
+				if loc == "" {
+					break
+				}
+				locURL, perr := url.Parse(loc)
+				if perr != nil {
+					break
+				}
+				nextURL := curURL.ResolveReference(locURL)
+				if (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.Host == "" || nextURL.User != nil {
+					break
+				}
+				if ip := net.ParseIP(nextURL.Hostname()); ip != nil && isBlockedSSRFIp(ip) {
+					break
+				}
+				nextStr := nextURL.String()
+				if visited[nextStr] {
+					break
+				}
+				visited[nextStr] = true
+				cur = nextStr
+				continue
+			}
+			break
 		}
-		req.Header.Set("Range", "bytes=0-0")
-		resp, err := c.Do(req)
-		if err != nil {
-			// Target blocked by SSRF dialer or unreachable — return last verified safe URL, NOT cur.
-			return lastSafe
+		if lastSafe != rawURL {
+			s.redirMu.Lock()
+			if len(s.redirCache) >= 2048 {
+				s.redirCache = make(map[string]cacheItem)
+			}
+			s.redirCache[rawURL] = cacheItem{url: lastSafe, expiresAt: time.Now().Add(finalRedirectTTL)}
+			s.redirMu.Unlock()
 		}
-		_ = resp.Body.Close()
-		lastSafe = cur
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := strings.TrimSpace(resp.Header.Get("Location"))
-			if loc == "" {
-				return lastSafe
-			}
-			locURL, perr := url.Parse(loc)
-			if perr != nil {
-				return lastSafe
-			}
-			nextURL := curURL.ResolveReference(locURL)
-			if (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.Host == "" || nextURL.User != nil {
-				return lastSafe
-			}
-			if ip := net.ParseIP(nextURL.Hostname()); ip != nil && isBlockedSSRFIp(ip) {
-				return lastSafe
-			}
-			nextStr := nextURL.String()
-			if visited[nextStr] {
-				return lastSafe
-			}
-			visited[nextStr] = true
-			cur = nextStr
-			continue
-		}
-		break
+		return lastSafe, nil
+	})
+	if str, ok := val.(string); ok {
+		return str
 	}
-	return lastSafe
+	return rawURL
 }
 
 func readSafeStrmFirstLine(mediaPath string) (string, bool) {

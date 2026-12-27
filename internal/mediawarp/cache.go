@@ -625,17 +625,17 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		size    int64
 		modTime time.Time
 	}
-	c.diskMu.Lock()
-	defer c.diskMu.Unlock()
-	if c.epoch.Load() != startEpoch {
-		return
-	}
 
-	var files []fileMeta
+	// Phase 1: lock-free scan so large cache directories never stall concurrent L2 Get/Set calls.
+	var expired []fileMeta
+	var valid []fileMeta
 	var totalBytes int64
 	var totalCount int64
 
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if c.epoch.Load() != startEpoch {
+			return filepath.SkipAll
+		}
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -655,28 +655,57 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		}
 		meta, ok := readDiskCacheMetaOnly(p)
 		if !ok || !now.Before(time.Unix(0, meta.ExpiresAt)) {
-			if os.Remove(p) == nil {
-				return nil
-			}
+			expired = append(expired, fileMeta{path: p, size: info.Size(), modTime: info.ModTime()})
+			return nil
 		}
-		files = append(files, fileMeta{path: p, size: info.Size(), modTime: info.ModTime()})
+		valid = append(valid, fileMeta{path: p, size: info.Size(), modTime: info.ModTime()})
 		totalBytes += info.Size()
 		totalCount++
 		return nil
 	})
+	if c.epoch.Load() != startEpoch {
+		return
+	}
 
+	// Determine LRU eviction candidates outside diskMu.
+	var toEvict []fileMeta
 	if totalBytes > target {
-		sort.Slice(files, func(i, j int) bool {
-			return files[i].modTime.Before(files[j].modTime)
+		sort.Slice(valid, func(i, j int) bool {
+			return valid[i].modTime.Before(valid[j].modTime)
 		})
-		for _, f := range files {
-			if totalBytes <= target {
+		simBytes := totalBytes
+		for _, f := range valid {
+			if simBytes <= target {
 				break
 			}
-			if os.Remove(f.path) == nil {
-				totalBytes -= f.size
-				totalCount--
-			}
+			toEvict = append(toEvict, f)
+			simBytes -= f.size
+		}
+	}
+
+	// Phase 2: brief diskMu hold only to remove unchanged expired/LRU entries and update counters.
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+	if c.epoch.Load() != startEpoch {
+		return
+	}
+	removeIfUnchanged := func(f fileMeta) bool {
+		info, err := os.Stat(f.path)
+		if err != nil || !info.ModTime().Equal(f.modTime) || info.Size() != f.size {
+			return false
+		}
+		return os.Remove(f.path) == nil
+	}
+	for _, f := range expired {
+		_ = removeIfUnchanged(f)
+	}
+	for _, f := range toEvict {
+		if totalBytes <= target {
+			break
+		}
+		if removeIfUnchanged(f) {
+			totalBytes -= f.size
+			totalCount--
 		}
 	}
 	if totalBytes < 0 {

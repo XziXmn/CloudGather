@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	maxSubtitleTranscodeBytes = 16 << 20
+	maxSubtitleTranscodeBytes = 8 << 20
+	maxSubtitleCues           = 20000
 	ASSHeader1                = `[Script Info]
 ; This is an Advanced Sub Station Alpha v4+ script.
 Title:
@@ -49,14 +50,22 @@ var (
 	reResidualVTT   = regexp.MustCompile(`(?i)</?(?:c(?:\.[^>\s]+)?|v(?:\s+[^>]*)?|lang(?:\s+[^>]*)?|font[^>]*)>|<\d{2}:\d{2}(?::\d{2})?\.\d{1,3}>`)
 )
 
-// detectUTF16NoBOM guesses UTF-16LE / UTF-16BE when NUL bytes dominate one parity position.
+// detectUTF16NoBOM guesses UTF-16LE / UTF-16BE via parity NUL ratio or UTF-16 cue arrow signatures
+// (so CJK-dense BOM-less UTF-16 subtitles still decode accurately instead of falling back to GB18030).
 func detectUTF16NoBOM(raw []byte) (unicode.Endianness, bool) {
 	sample := raw
-	if len(sample) > 512 {
-		sample = sample[:512]
+	if len(sample) > 1024 {
+		sample = sample[:1024]
 	}
 	if len(sample) < 4 {
 		return unicode.LittleEndian, false
+	}
+	// Strong signature: UTF-16 encoded "-->" cue arrow in subtitle timestamps.
+	if bytes.Contains(sample, []byte{'-', 0, '-', 0, '>', 0}) {
+		return unicode.LittleEndian, true
+	}
+	if bytes.Contains(sample, []byte{0, '-', 0, '-', 0, '>'}) {
+		return unicode.BigEndian, true
 	}
 	var evenNul, oddNul int
 	for i, b := range sample {
@@ -108,8 +117,12 @@ func DecodeSubtitleUTF8(raw []byte) []byte {
 		}
 	}
 	if endian, ok := detectUTF16NoBOM(raw); ok {
+		aligned := raw
+		if len(aligned)%2 != 0 {
+			aligned = aligned[:len(aligned)-1]
+		}
 		dec := unicode.UTF16(endian, unicode.IgnoreBOM).NewDecoder()
-		if out, _, err := transform.Bytes(dec, raw); err == nil {
+		if out, _, err := transform.Bytes(dec, aligned); err == nil {
 			return out
 		}
 	}
@@ -358,7 +371,7 @@ func srt2ASSFromNorm(norm string, style []string) ([]byte, int) {
 			return
 		}
 		s, e, ok := parseCueLine(block[startIdx])
-		if ok && startIdx+1 < len(block) {
+		if ok && startIdx+1 < len(block) && len(dialogues) < maxSubtitleCues {
 			joined := convertSubtitleTextToASS(strings.Join(block[startIdx+1:], `\N`))
 			dialogues = append(dialogues, [3]string{s, e, joined})
 		}
@@ -417,7 +430,7 @@ func vtt2ASSFromNorm(norm string, style []string) ([]byte, int) {
 	skipBlock := false
 
 	flush := func() {
-		if curStart != "" && len(curText) > 0 {
+		if curStart != "" && len(curText) > 0 && len(dialogues) < maxSubtitleCues {
 			joined := convertSubtitleTextToASS(strings.Join(curText, `\N`))
 			dialogues = append(dialogues, [3]string{curStart, curEnd, joined})
 		}

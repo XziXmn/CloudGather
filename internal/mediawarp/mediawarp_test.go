@@ -1060,3 +1060,125 @@ func TestMultiPortProxyInstancesAndConflict(t *testing.T) {
 		t.Fatalf("StopProxy must clear stale proxy status entries, got %+v", st3.ProxyInstances)
 	}
 }
+
+func TestNight2MediaWarpPerfAndHardening(t *testing.T) {
+	// 1. verifyUpstreamCred 60s cache collapses repeated HEAD probes
+	dir := t.TempDir()
+	strmFile := filepath.Join(dir, "Cached.strm")
+	_ = os.WriteFile(strmFile, []byte("https://cdn.example/cached.mkv"), 0o644)
+
+	var headHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "PlaybackInfo") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"MediaSources": []map[string]any{{"Id": "ms9", "Path": strmFile}}})
+			return
+		}
+		if r.Method == http.MethodHead {
+			headHits.Add(1)
+			if r.URL.Query().Get("api_key") == "oktok" {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	db, _ := store.Open(filepath.Join(dir, "n2.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.LanBypass = false
+	mw.Prewarm = false
+	u, _ := url.Parse(up.URL)
+	h := svc.NewProxyHandler(u, mw)
+
+	pbRec := httptest.NewRecorder()
+	h.ServeHTTP(pbRec, httptest.NewRequest(http.MethodGet, "/emby/Items/9/PlaybackInfo", nil))
+	for i := 0; i < 5; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/emby/Videos/9/stream?MediaSourceId=ms9&api_key=oktok", nil)
+		req.RemoteAddr = "203.0.113.20:5555"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("call %d expected 302, got %d", i, rec.Code)
+		}
+	}
+	if headHits.Load() != 1 {
+		t.Fatalf("expected cred cache to collapse 5 HEAD probes to 1, got %d", headHits.Load())
+	}
+
+	// 2. StartProxy incremental diff reload keeps unchanged instance A server pointer intact
+	lnA, _ := net.Listen("tcp", "127.0.0.1:0")
+	portA := lnA.Addr().(*net.TCPAddr).Port
+	_ = lnA.Close()
+	lnB, _ := net.Listen("tcp", "127.0.0.1:0")
+	portB := lnB.Addr().(*net.TCPAddr).Port
+	_ = lnB.Close()
+	mwInc := mw
+	mwInc.ProxyInstances = []store.ProxyInstance{
+		{ID: "a", Name: "A", Enabled: true, Bind: "127.0.0.1", Port: portA, Upstream: up.URL},
+		{ID: "b", Name: "B", Enabled: true, Bind: "127.0.0.1", Port: portB, Upstream: up.URL},
+	}
+	if err := svc.StartProxy(mwInc); err != nil {
+		t.Fatalf("initial StartProxy failed: %v", err)
+	}
+	svc.proxyMu.Lock()
+	srvABefore := svc.proxyServers["a"]
+	srvBBefore := svc.proxyServers["b"]
+	svc.proxyMu.Unlock()
+
+	mwInc.ProxyInstances[1].Upstream = up.URL + "/sub"
+	if err := svc.StartProxy(mwInc); err != nil {
+		t.Fatalf("incremental StartProxy failed: %v", err)
+	}
+	svc.proxyMu.Lock()
+	srvAAfter := svc.proxyServers["a"]
+	srvBAfter := svc.proxyServers["b"]
+	svc.proxyMu.Unlock()
+	if srvAAfter != srvABefore {
+		t.Fatalf("unchanged proxy instance A should NOT be restarted during incremental reload")
+	}
+	if srvBAfter == srvBBefore {
+		t.Fatalf("changed proxy instance B MUST be restarted during incremental reload")
+	}
+	svc.StopProxy()
+
+	// 3. Concurrent L2 cache reads/writes + eviction race check
+	tc := NewTieredCache("race", 1, true, filepath.Join(dir, "l2"), 1)
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{byte('A' + id)}, 4096)
+			for i := 0; i < 20; i++ {
+				k := fmt.Sprintf("k_%d_%d", id, i)
+				tc.Set(k, &CachedResponse{StatusCode: 200, Header: make(http.Header), Body: payload}, time.Hour)
+				_, _ = tc.Get(k)
+				if i%5 == 0 {
+					tc.evictDiskIfNeeded()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// 4. BOM-less CJK-heavy UTF-16LE SRT decodes properly & >8 MiB subtitle skips transcode
+	srtText := "1\n00:00:01,000 --> 00:00:03,000\n这是一段用来测试无字节序标记的长中文对白内容确保不会误判为国标编码\n"
+	utf16LE := make([]byte, 0, len(srtText)*2)
+	for _, r := range srtText {
+		utf16LE = append(utf16LE, byte(r), byte(r>>8))
+	}
+	ass := SRT2ASS(utf16LE, nil)
+	if !strings.Contains(string(ass), "长中文对白内容确保不会误判") {
+		t.Fatalf("BOM-less UTF-16LE CJK subtitle decoded wrong: %s", string(ass))
+	}
+	huge := bytes.Repeat([]byte("a"), maxSubtitleTranscodeBytes+10)
+	if _, _, changed := TranscodeSubtitleToASS(huge, mw); changed {
+		t.Fatalf("oversized >8 MiB subtitle must NOT be transcoded")
+	}
+}
