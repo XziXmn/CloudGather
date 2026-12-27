@@ -1348,8 +1348,8 @@ export function projectTaskFromWorkflow(base: TaskItem, wf: WorkflowSpec): TaskI
     srcPath: firstIn?.path ?? base.srcPath,
     midStorage: midOut?.storageId || '',
     midPath: midOut?.path || '',
-    dstStorage: lastOut?.storageId || base.dstStorage,
-    dstPath: lastOut?.path ?? base.dstPath,
+    dstStorage: lastOut?.storageId || firstIn?.storageId || base.dstStorage,
+    dstPath: lastOut?.path ?? firstIn?.path ?? base.dstPath,
     refresh: nextRefresh,
     mediaServer: stepsSet.has('refresh') ? (nextRefresh.servers[0] || '') : '',
   }

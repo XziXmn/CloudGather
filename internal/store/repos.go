@@ -166,6 +166,7 @@ func (d *DB) ListPipelines() ([]Pipeline, error) {
 		p.MountFile = opts.MountFile
 		p.MediaServer = opts.MediaServer
 		p.Modules = opts.Modules
+		p.Workflow = opts.Workflow
 		p.PluginOverrides = opts.PluginOverrides
 		p.Backup = opts.Backup
 		p.Strm = opts.Strm

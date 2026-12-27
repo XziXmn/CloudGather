@@ -36,6 +36,10 @@ func (m *StrmProtectionManager) SetMinFileCount(n int) {
 }
 
 func NewStrmProtectionManager(targetDir string, threshold, graceScans int, maxDeleteRatio float64) *StrmProtectionManager {
+	return NewStrmProtectionManagerForPipeline(targetDir, "", threshold, graceScans, maxDeleteRatio)
+}
+
+func NewStrmProtectionManagerForPipeline(targetDir, pipelineID string, threshold, graceScans int, maxDeleteRatio float64) *StrmProtectionManager {
 	if threshold < 0 {
 		threshold = 0
 	}
@@ -45,9 +49,21 @@ func NewStrmProtectionManager(targetDir string, threshold, graceScans int, maxDe
 	if maxDeleteRatio <= 0 || maxDeleteRatio > 1.0 {
 		maxDeleteRatio = 0.3
 	}
+	stateName := defaultProtectionStateFile
+	if safeID := strings.TrimSpace(pipelineID); safeID != "" {
+		var b strings.Builder
+		for _, r := range safeID {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				b.WriteRune(r)
+			} else {
+				b.WriteByte('_')
+			}
+		}
+		stateName = ".cirro_protect_" + b.String() + ".json"
+	}
 	m := &StrmProtectionManager{
 		TargetDir:      targetDir,
-		StateFile:      filepath.Join(targetDir, defaultProtectionStateFile),
+		StateFile:      filepath.Join(targetDir, stateName),
 		Threshold:      threshold,
 		GraceScans:     graceScans,
 		MaxDeleteRatio: maxDeleteRatio,
@@ -165,7 +181,7 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 		return append([]string{}, toDelete...), len(m.Protected), returnedCount
 	}
 
-	overThreshold := m.MinFileCount == 0 && len(toDelete) >= m.Threshold && m.Threshold > 0
+	overThreshold := len(toDelete) >= m.Threshold && m.Threshold > 0
 	overRatio := baseTotal > 0 && ratio > m.MaxDeleteRatio
 
 	if !overThreshold && !overRatio {

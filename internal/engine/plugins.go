@@ -68,6 +68,13 @@ func cfgStr(cfg map[string]any, key, def string) string {
 	return def
 }
 
+func cfgNonEmptyStr(cfg map[string]any, key, def string) string {
+	if s := strings.TrimSpace(cfgStr(cfg, key, "")); s != "" {
+		return s
+	}
+	return def
+}
+
 func cfgBool(cfg map[string]any, key string, def bool) bool {
 	if cfg == nil {
 		return def

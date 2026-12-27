@@ -159,9 +159,8 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.running[pipelineID] = cancel
-	r.mu.Unlock()
-
 	_ = r.db.CreateRun(rec)
+	r.mu.Unlock()
 
 	drainNext := func() {
 		r.mu.Lock()
@@ -719,6 +718,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 										case <-ctx.Done():
 											timer.Stop()
 											lastErr = ctx.Err()
+											attempt = maxRetries + 1
 										case <-timer.C:
 										}
 									}

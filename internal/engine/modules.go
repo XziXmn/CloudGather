@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
@@ -572,10 +573,37 @@ func SyncLegacyFieldsFromWorkflow(p *store.Pipeline) {
 			switch n.Type {
 			case "file_sync":
 				stepsSet["backup"] = true
+				if wm := cfgStr(n.Config, "writeMode", ""); wm != "" {
+					p.Backup.WriteMode = wm
+				}
+				if _, ok := n.Config["ifMissing"]; ok {
+					p.Backup.IfMissing = cfgBool(n.Config, "ifMissing", p.Backup.IfMissing)
+				}
+				if _, ok := n.Config["ifSizeDiff"]; ok {
+					p.Backup.IfSizeDiff = cfgBool(n.Config, "ifSizeDiff", p.Backup.IfSizeDiff)
+				}
+				if _, ok := n.Config["ifNewer"]; ok {
+					p.Backup.IfNewer = cfgBool(n.Config, "ifNewer", p.Backup.IfNewer)
+				}
+				if _, ok := n.Config["forceOverwrite"]; ok {
+					p.Backup.ForceOverwrite = cfgBool(n.Config, "forceOverwrite", p.Backup.ForceOverwrite)
+				}
+				if _, ok := n.Config["slowMode"]; ok {
+					p.Backup.SlowMode = cfgBool(n.Config, "slowMode", p.Backup.SlowMode)
+				}
+				if th := cfgInt(n.Config, "threads", 0); th > 0 {
+					p.Backup.Threads = th
+				}
 			case "strm_gen":
 				stepsSet["strm"] = true
 				if f := cfgStr(n.Config, "format", ""); f != "" {
 					p.Strm.Format = f
+				}
+				if cb, ok := n.Config["customBase"].(string); ok {
+					p.Strm.CustomBase = cb
+				}
+				if osrv, ok := n.Config["overrideServer"].(string); ok {
+					p.Strm.OverrideServer = osrv
 				}
 				if um := cfgStr(n.Config, "updateMode", ""); um != "" {
 					p.Strm.UpdateMode = um
@@ -584,21 +612,69 @@ func SyncLegacyFieldsFromWorkflow(p *store.Pipeline) {
 				if st := cfgStr(n.Config, "structure", ""); st != "" {
 					p.Strm.Structure = st
 				}
-			case "metadata_scrape", "metadata_complete", "metadata_zh":
+				if _, ok := n.Config["dirTimeCheck"]; ok {
+					p.Strm.DirTimeCheck = cfgBool(n.Config, "dirTimeCheck", p.Strm.DirTimeCheck)
+				}
+				if _, ok := n.Config["urlEncode"]; ok {
+					p.Strm.URLEncode = cfgBool(n.Config, "urlEncode", p.Strm.URLEncode)
+				}
+				if _, ok := n.Config["bdmvMerge"]; ok {
+					p.Strm.BDMVMerge = cfgBool(n.Config, "bdmvMerge", p.Strm.BDMVMerge)
+				}
+				if _, ok := n.Config["overwrite"]; ok {
+					p.Strm.Overwrite = cfgBool(n.Config, "overwrite", p.Strm.Overwrite)
+				}
+				if _, ok := n.Config["keepLocalAsset"]; ok {
+					p.Strm.KeepLocalAsset = cfgBool(n.Config, "keepLocalAsset", p.Strm.KeepLocalAsset)
+					p.Strm.KeepLocal = p.Strm.KeepLocalAsset
+				}
+			case "metadata_scrape":
+				stepsSet["metadata"] = true
+				if src := cfgStr(n.Config, "source", ""); src != "" {
+					p.Metadata.Source = src
+				}
+				if lang := cfgStr(n.Config, "lang", ""); lang != "" {
+					p.Metadata.Lang = lang
+				}
+				if _, ok := n.Config["writeNfo"]; ok {
+					p.Metadata.WriteNfo = cfgBool(n.Config, "writeNfo", p.Metadata.WriteNfo)
+				}
+				if _, ok := n.Config["downloadPoster"]; ok {
+					p.Metadata.DownloadPoster = cfgBool(n.Config, "downloadPoster", p.Metadata.DownloadPoster)
+				}
+				if _, ok := n.Config["keepExisting"]; ok {
+					p.Metadata.KeepExisting = cfgBool(n.Config, "keepExisting", p.Metadata.KeepExisting)
+				}
+			case "metadata_complete", "metadata_zh":
 				stepsSet["metadata"] = true
 			case "media_refresh":
 				stepsSet["refresh"] = true
-				if rawSrv, ok := n.Config["servers"].([]any); ok {
-					srvs := make([]string, 0, len(rawSrv))
+				var srvs []string
+				hasSrvs := false
+				switch rawSrv := n.Config["servers"].(type) {
+				case []any:
+					hasSrvs = true
 					for _, x := range rawSrv {
-						if s, ok := x.(string); ok {
+						if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
 							srvs = append(srvs, s)
 						}
 					}
+				case []string:
+					hasSrvs = true
+					for _, s := range rawSrv {
+						if strings.TrimSpace(s) != "" {
+							srvs = append(srvs, s)
+						}
+					}
+				}
+				if hasSrvs {
 					p.Refresh.Servers = srvs
 					if len(srvs) > 0 {
 						p.MediaServer = srvs[0]
 					}
+				}
+				if m := cfgStr(n.Config, "mode", ""); m != "" {
+					p.Refresh.Mode = m
 				}
 			}
 		}
@@ -627,13 +703,13 @@ func SyncLegacyFieldsFromWorkflow(p *store.Pipeline) {
 	if lastOut != nil {
 		p.DstStorage = lastOut.StorageID
 		p.DstPath = lastOut.Path
+	} else if firstIn != nil {
+		p.DstStorage = firstIn.StorageID
+		p.DstPath = firstIn.Path
 	}
 	if midOut != nil {
 		p.MidStorage = midOut.StorageID
 		p.MidPath = midOut.Path
-	} else if !(hasBackup && hasStrm) {
-		p.MidStorage = ""
-		p.MidPath = ""
 	}
 	if p.SrcStorage == "" && p.DstStorage != "" {
 		p.SrcStorage = p.DstStorage

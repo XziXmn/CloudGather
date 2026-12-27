@@ -653,4 +653,70 @@ func TestWorkflowV2NodeIOAndPerNodeModifiers(t *testing.T) {
 	if strings.Contains(recM.ErrorMessage, "存储不存在") || strings.Contains(recM.Detail, "存储不存在") {
 		t.Fatalf("target-only maintenance workflow must not fail due to missing SrcStorage: %+v", recM)
 	}
+
+	// 3. ListPipelines must preserve Workflow v2
+	list, err := db.ListPipelines()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundWF := false
+	for _, it := range list {
+		if it.ID == p.ID && it.Workflow != nil && len(it.Workflow.Nodes) == 2 {
+			foundWF = true
+		}
+	}
+	if !foundWF {
+		t.Fatalf("ListPipelines did not preserve Workflow v2 for pipeline %s", p.ID)
+	}
+
+	// 4. Exact sidecar matching must not delete sibling movie with year suffix
+	if !isExactSidecarOfStem("Movie.nfo", "Movie") || !isExactSidecarOfStem("Movie-poster.jpg", "Movie") || !isExactSidecarOfStem("Movie.zh-hans.ass", "Movie") {
+		t.Fatalf("expected exact sidecar matches for Movie")
+	}
+	if isExactSidecarOfStem("Movie.2024.nfo", "Movie") || isExactSidecarOfStem("Movie.2024-poster.jpg", "Movie") {
+		t.Fatalf("must not treat Movie.2024.* as sidecar of Movie")
+	}
+
+	// 5. replaceDirectXMLTag must handle '>' inside quoted XML attributes without corrupting markup
+	xmlIn := []byte(`<movie><title note="a>b">Old</title><plot>Hello</plot></movie>`)
+	xmlOut, ok := replaceDirectXMLTag(xmlIn, "title", "New Title")
+	if !ok || string(xmlOut) != `<movie><title note="a>b">New Title</title><plot>Hello</plot></movie>` {
+		t.Fatalf("replaceDirectXMLTag corrupted attribute XML: ok=%v out=%s", ok, string(xmlOut))
+	}
+
+	// 6. Subpath propagation preserves subpath on explicit downstream output & skips downstream when prev failed
+	subSrc := filepath.Join(srcDir, "电影", "2025")
+	_ = os.MkdirAll(subSrc, 0o755)
+	_ = os.WriteFile(filepath.Join(subSrc, "Avatar.2025.mkv"), []byte("av-data"), 0o644)
+	recSub, err := runner.Run(context.Background(), p.ID, "webhook", "电影/2025", false, true)
+	if err != nil || recSub.Fail > 0 {
+		t.Fatalf("subpath wfv2 run failed: rec=%+v err=%v", recSub, err)
+	}
+	if _, err := os.Stat(filepath.Join(midDir, "电影", "2025", "Avatar.2025.mkv")); err != nil {
+		t.Fatalf("expected subpath file_sync output under midDir/电影/2025: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "电影", "2025", "Avatar.2025.custom.strm")); err != nil {
+		t.Fatalf("expected subpath strm_gen output under dstDir/电影/2025 (no root drop): %v", err)
+	}
+
+	pFailChain, err := db.SavePipeline(store.Pipeline{
+		Name:    "WFv2 Upstream Fail Skip",
+		Enabled: true,
+		SrcStorage: srcSt.ID, SrcPath: "/",
+		DstStorage: dstSt.ID, DstPath: "/",
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{ID: "n1", Type: "file_sync", Enabled: true, Input: &store.WorkflowEndpoint{Mode: "explicit", StorageID: "nonexistent_st", Path: "/"}, Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: midSt.ID, Path: "/"}},
+				{ID: "n2", Type: "strm_gen", Enabled: true, Input: &store.WorkflowEndpoint{Mode: "prev"}, Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: dstSt.ID, Path: "/"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recFail, _ := runner.Run(context.Background(), pFailChain.ID, "test", "", false, true)
+	if recFail.Fail == 0 || recFail.OK != 0 {
+		t.Fatalf("downstream prev node must skip when upstream failed: %+v", recFail)
+	}
 }

@@ -31,8 +31,9 @@ func containsHan(s string) bool {
 }
 
 func escapeXMLText(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
-	return r.Replace(s)
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
 }
 
 func doMetadataHTTPWithRetry(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
@@ -334,8 +335,26 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 		case xml.StartElement:
 			depth++
 			if depth == 2 && strings.EqualFold(t.Name.Local, targetTag) && matchOpenEnd < 0 {
-				// Find the exact closing '>' of this start tag from before offset (handles attributes & self-closing).
-				openEnd := bytes.IndexByte(src[before:], '>')
+				// Find closing '>' of start tag while respecting quoted attribute values.
+				inQuote := byte(0)
+				openEnd := -1
+				for i := int(before); i < len(src); i++ {
+					ch := src[i]
+					if inQuote != 0 {
+						if ch == inQuote {
+							inQuote = 0
+						}
+						continue
+					}
+					if ch == '"' || ch == '\'' {
+						inQuote = ch
+						continue
+					}
+					if ch == '>' {
+						openEnd = i - int(before)
+						break
+					}
+				}
 				if openEnd >= 0 {
 					endPos := before + int64(openEnd) + 1
 					if endPos >= 2 && src[endPos-2] == '/' {
@@ -602,6 +621,12 @@ func RunMetadataZh(
 	translatePlot := cfgBool(cfg, "translatePlot", true)
 	onlyNonChinese := cfgBool(cfg, "onlyNonChinese", true)
 	if !translateTitle && !translatePlot {
+		return 0, 0, 0
+	}
+	if lookupFn == nil && strings.TrimSpace(sys.TmdbAPIKey) == "" {
+		return 0, 0, 1
+	}
+	if lookupFn == nil && !wantHan {
 		return 0, 0, 0
 	}
 	files, err := walkStorage(ctx, dstDrv, targetRoot)

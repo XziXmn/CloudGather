@@ -527,6 +527,45 @@ func walkWithDirMtimeCheck(
 	return res
 }
 
+func isExactSidecarOfStem(name, stem string) bool {
+	if stem == "" || len(name) <= len(stem) {
+		return false
+	}
+	if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(stem)) {
+		return false
+	}
+	rest := strings.ToLower(name[len(stem):])
+	// Exact .ext (e.g. .nfo, .ass, .srt, .jpg) or -poster/-fanart/-thumb/-clearlogo/-banner/-disc suffixes.
+	for _, pfx := range []string{"-poster.", "-fanart.", "-thumb.", "-clearlogo.", "-clearart.", "-banner.", "-disc.", "-landscape.", "-logo."} {
+		if strings.HasPrefix(rest, pfx) {
+			return true
+		}
+	}
+	if strings.HasPrefix(rest, ".") {
+		// Allow single ext like .nfo/.srt or language tag like .zh.srt / .zh-hans.ass, reject movie year like .2024.nfo.
+		parts := strings.Split(rest[1:], ".")
+		if len(parts) == 1 {
+			return true
+		}
+		if len(parts) == 2 && !isFourDigitYear(parts[0]) && len(parts[0]) <= 8 {
+			return true
+		}
+	}
+	return false
+}
+
+func isFourDigitYear(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // ExecuteStrmModule runs the full SmartStrm + V1 STRM generation pipeline with:
 // dir_time_check pruning + Chtimes, BDMV merging, 4 link modes, pre-sign rewrite,
 // full-directory sidecar sync (with same-name .(media_ext).copy_ext), and 5-fold protection.
@@ -779,6 +818,9 @@ func (r *Runner) ExecuteStrmModule(
 		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), forceOverwrite || p.Strm.Overwrite)
 		if werr != nil {
 			stats.Failed++
+			if localStrmPath != "" {
+				delete(writtenLocalDirs, filepath.Dir(localStrmPath))
+			}
 			r.log(rec.ID, p.ID, p.Name, "err", "写入 STRM 失败："+outName+" ("+SanitizeErrForLog(werr)+")")
 			continue
 		}
@@ -835,6 +877,7 @@ func (r *Runner) ExecuteStrmModule(
 			}
 			toDelete = append(toDelete, ep)
 		}
+		managedTotal := len(toDelete) + len(present)
 
 		// Only hard-block on scan errors or flat collisions; ratio/grace-run protection
 		// is handled cleanly inside StrmProtectionManager so grace counters can advance & release.
@@ -842,14 +885,14 @@ func (r *Runner) ExecuteStrmModule(
 			BlockOnError:      p.Safety.BlockOnError,
 			BlockFlatConflict: p.Safety.BlockFlatConflict,
 		}
-		gateOK, gateReason := CheckSafetyGate(len(existingStrms), len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardSafety)
+		gateOK, gateReason := CheckSafetyGate(managedTotal, len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardSafety)
 		if !gateOK {
 			stats.DeletionSkipReason = gateReason
 			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
 		} else if len(toDelete) > 0 {
-			mgr := NewStrmProtectionManager(localTargetDir, p.Safety.MinFileCount, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
+			mgr := NewStrmProtectionManagerForPipeline(localTargetDir, p.ID, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
 			mgr.SetMinFileCount(p.Safety.MinFileCount)
-			approved, protCnt, retCnt := mgr.Process(toDelete, present, len(existingStrms), walkRes.complete)
+			approved, protCnt, retCnt := mgr.Process(toDelete, present, managedTotal, walkRes.complete)
 			stats.ProtectedKept = protCnt
 			stats.ProtectedReturned = retCnt
 			if protCnt > 0 {
@@ -857,13 +900,17 @@ func (r *Runner) ExecuteStrmModule(
 			}
 			absTargetRoot := filepath.Clean(localTargetDir)
 			for _, delPath := range approved {
+				if ctx.Err() != nil {
+					stats.DeletionSkipReason = "cancelled"
+					break
+				}
 				if err := os.Remove(delPath); err == nil {
 					stats.Deleted++
 					if relDel, rerr := filepath.Rel(absTargetRoot, delPath); rerr == nil {
 						stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relDel)))
 						_ = r.db.DeleteFileState(p.ID, stateKey)
 					}
-					// Clean orphaned sidecar files only if keepLocalAsset does NOT protect them.
+					// Clean orphaned sidecar files strictly matching exact stem suffixes.
 					delDir := filepath.Dir(delPath)
 					if !keepLocalAsset {
 						delStem := strings.TrimSuffix(filepath.Base(delPath), filepath.Ext(delPath))
@@ -873,7 +920,7 @@ func (r *Runner) ExecuteStrmModule(
 									continue
 								}
 								sn := sib.Name()
-								if (strings.HasPrefix(sn, delStem+".") || strings.HasPrefix(sn, delStem+"-")) && IsLocalScrapedAsset(sn) {
+								if isExactSidecarOfStem(sn, delStem) && IsLocalScrapedAsset(sn) {
 									_ = os.Remove(filepath.Join(delDir, sn))
 								}
 							}

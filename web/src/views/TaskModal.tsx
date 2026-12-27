@@ -117,7 +117,62 @@ function parseStandardCron(expr: string): { ok: boolean; day: string; time: stri
 
 function isValidCron5(expr: string): boolean {
   const parts = (expr || '').trim().split(/\s+/)
-  return parts.length === 5 && parts.every(p => /^[0-9*/,\-]+$/.test(p))
+  if (parts.length !== 5) return false
+  const ranges: Array<[number, number]> = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]]
+  return parts.every((field, idx) => {
+    const [min, max] = ranges[idx]
+    return field.split(',').every(seg => {
+      if (!seg) return false
+      const [rangePart, stepPart] = seg.split('/')
+      if (seg.split('/').length > 2) return false
+      if (stepPart !== undefined && (!/^\d+$/.test(stepPart) || Number(stepPart) <= 0)) return false
+      if (rangePart === '*') return true
+      if (rangePart.includes('-')) {
+        const bounds = rangePart.split('-')
+        if (bounds.length !== 2 || !/^\d+$/.test(bounds[0]) || !/^\d+$/.test(bounds[1])) return false
+        const lo = Number(bounds[0])
+        const hi = Number(bounds[1])
+        return lo >= min && hi <= max && lo <= hi
+      }
+      if (!/^\d+$/.test(rangePart)) return false
+      const n = Number(rangePart)
+      return n >= min && n <= max
+    })
+  })
+}
+
+function splitRegexTerms(raw: string): string[] {
+  const out: string[] = []
+  let buf = ''
+  let brace = 0
+  let bracket = 0
+  let esc = false
+  for (const ch of raw) {
+    if (esc) {
+      buf += ch
+      esc = false
+      continue
+    }
+    if (ch === '\\') {
+      buf += ch
+      esc = true
+      continue
+    }
+    if (ch === '[') bracket++
+    else if (ch === ']' && bracket > 0) bracket--
+    else if (bracket === 0 && ch === '{') brace++
+    else if (bracket === 0 && ch === '}' && brace > 0) brace--
+    if ((ch === ',' || ch === '，') && brace === 0 && bracket === 0) {
+      const t = buf.trim()
+      if (t) out.push(t)
+      buf = ''
+      continue
+    }
+    buf += ch
+  }
+  const tail = buf.trim()
+  if (tail) out.push(tail)
+  return out
 }
 
 function makeNodeId(type: string) {
@@ -183,6 +238,9 @@ export function TaskModal() {
     setAttachModNodeId(null)
     setAdvOverrideOpen(false)
     setMobileInspectorOpen(false)
+    setJsonOpen(false)
+    setJsonText('')
+    setNewDirName('')
 
     if (taskModal.editing) {
       const next = normalizePipeline(JSON.parse(JSON.stringify(taskModal.editing)))
@@ -216,7 +274,7 @@ export function TaskModal() {
           type: 'strm_gen',
           enabled: true,
           input: { mode: 'explicit', storageId: taskModal.preset.srcStorage, path: taskModal.preset.srcPath },
-          output: { mode: 'explicit', storageId: defStorageId, path: '/strm' },
+          output: { mode: 'explicit', storageId: defStorageId, path: String(systemSettings.strmRootDir || '/strm') },
           config: { ...defOf('strm_gen').defaultConfig },
           modifiers: [
             { id: makeModId('sidecar_sync'), type: 'sidecar_sync', enabled: true, config: { ...defOf('sidecar_sync').defaultConfig } },
@@ -259,7 +317,7 @@ export function TaskModal() {
   useEffect(() => {
     if (!taskModal.open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !jsonOpen && !insertAt && !attachModNodeId) {
+      if (e.key === 'Escape' && !jsonOpen && insertAt === null && !attachModNodeId) {
         if (picker) setPicker(null)
         else if (mobileInspectorOpen) setMobileInspectorOpen(false)
         else closeTaskModal()
@@ -415,6 +473,20 @@ export function TaskModal() {
     toast.success('已展开场景工作流，点击任意节点即可调参')
   }
 
+  const normalizeHeadNode = (nodes: WorkflowNode[]): WorkflowNode[] => {
+    if (nodes.length === 0) return nodes
+    const first = nodes[0]
+    const needExplicitIn = first.type !== 'media_refresh' && first.input?.mode === 'prev'
+    const needExplicitOut = first.type === 'metadata_scrape' && first.output?.mode === 'prev'
+    if (!needExplicitIn && !needExplicitOut) return nodes
+    const patched: WorkflowNode = {
+      ...first,
+      ...(needExplicitIn ? { input: { mode: 'explicit', storageId: defStorageId, path: '/' } } : {}),
+      ...(needExplicitOut ? { output: { mode: 'explicit', storageId: defStorageId, path: '/' } } : {}),
+    }
+    return [patched, ...nodes.slice(1)]
+  }
+
   const moveNode = (idx: number, delta: -1 | 1) => {
     const t = idx + delta
     if (t < 0 || t >= wf.nodes.length) return
@@ -422,14 +494,14 @@ export function TaskModal() {
       const next = [...prev.nodes]
       const [item] = next.splice(idx, 1)
       next.splice(t, 0, item)
-      return { version: 2, nodes: next }
+      return { version: 2, nodes: normalizeHeadNode(next) }
     })
   }
 
   const removeNode = (nodeId: string) => {
     setWf(prev => {
       const next = prev.nodes.filter(n => n.id !== nodeId)
-      return { version: 2, nodes: next }
+      return { version: 2, nodes: normalizeHeadNode(next) }
     })
     if (sel.kind !== 'trigger' && sel.nodeId === nodeId) {
       setSel({ kind: 'trigger' })
@@ -498,55 +570,73 @@ export function TaskModal() {
     return `${custom.replace(/\/$/, '')}/movies/Dune.2024.mkv`
   }
 
+  const failWith = (msg: string, nextSel?: Selection, openAdv = false) => {
+    toast.error(msg)
+    if (nextSel) setSel(nextSel)
+    if (openAdv) setAdvOverrideOpen(true)
+    setMobileInspectorOpen(true)
+  }
+
   const save = async () => {
+    if (storages.length === 0) {
+      failWith('尚未配置任何存储连接，请先在「设置 → 存储管理」添加')
+      return
+    }
     const finalName = draft.name.trim()
     if (!finalName) {
-      toast.error('请先填写工作流任务名称')
-      setSel({ kind: 'trigger' })
+      failWith('请先填写工作流任务名称', { kind: 'trigger' })
       return
     }
     if (wf.nodes.length === 0 || !wf.nodes.some(n => n.enabled)) {
-      toast.error('请至少添加并启用一个工作流节点')
+      failWith('请至少添加并启用一个工作流节点')
       return
     }
-    if (draft.scheduleMode === 'cron' && advCron && !isValidCron5(draft.cronExpr)) {
-      toast.error('Cron 表达式需为标准 5 段格式（如 17 3 * * *）')
-      setSel({ kind: 'trigger' })
+    if (draft.scheduleMode === 'cron') {
+      if (advCron && !isValidCron5(draft.cronExpr)) {
+        failWith('Cron 表达式需为合法 5 段格式（如 17 3 * * *）', { kind: 'trigger' })
+        return
+      }
+      if (!advCron && !/^([01]\d|2[0-3]):[0-5]\d$/.test(cronTime.trim())) {
+        failWith('执行时间格式应为 HH:MM（00:00–23:59）', { kind: 'trigger' })
+        return
+      }
+    }
+    if (draft.mountCheck && !draft.mountFile.trim()) {
+      failWith('启用防掉盘保护时请填写标识文件名（如 .mount_ok）', { kind: 'trigger' }, true)
       return
     }
     if (draft.filter.override && draft.filter.ignoreRegex.trim()) {
       try { new RegExp(draft.filter.ignoreRegex.trim()) } catch {
-        toast.error('排除路径正则表达式语法有误')
-        setSel({ kind: 'trigger' })
-        setAdvOverrideOpen(true)
+        failWith('排除路径正则表达式语法有误', { kind: 'trigger' }, true)
         return
       }
     }
+    const firstEnabledIdx = wf.nodes.findIndex(n => n.enabled)
     for (let i = 0; i < wf.nodes.length; i++) {
       const n = wf.nodes[i]
       if (!n.enabled) continue
-      if (['file_sync', 'strm_gen', 'metadata_scrape'].includes(n.type)) {
+      if (i === firstEnabledIdx && n.type !== 'media_refresh' && n.input?.mode === 'prev') {
+        failWith(`首个启用节点「${defOf(n.type).name}」不能设为承接上一步，请指定输入目录`, { kind: 'node', nodeId: n.id })
+        return
+      }
+      if (['file_sync', 'strm_gen', 'metadata_scrape', 'metadata_complete', 'metadata_zh'].includes(n.type)) {
         if (n.input?.mode === 'explicit' && (!n.input.storageId || !(n.input.path || '').trim())) {
-          toast.error(`节点 ${i + 1}「${defOf(n.type).name}」请选择输入存储与目录`)
-          setSel({ kind: 'node', nodeId: n.id })
+          failWith(`节点 ${i + 1}「${defOf(n.type).name}」请选择输入存储与目录`, { kind: 'node', nodeId: n.id })
           return
         }
         if (n.output?.mode === 'explicit' && (!n.output.storageId || !(n.output.path || '').trim())) {
-          toast.error(`节点 ${i + 1}「${defOf(n.type).name}」请选择输出存储与目录`)
-          setSel({ kind: 'node', nodeId: n.id })
+          failWith(`节点 ${i + 1}「${defOf(n.type).name}」请选择输出存储与目录`, { kind: 'node', nodeId: n.id })
           return
         }
       }
       if (n.type === 'strm_gen' && (n.config.format || 'fileid') === 'custom' && !String(n.config.customBase || '').trim()) {
-        toast.error('选择「自定义地址前缀」时请填写前缀地址')
-        setSel({ kind: 'node', nodeId: n.id })
+        failWith('选择「自定义地址前缀」时请填写前缀地址', { kind: 'node', nodeId: n.id })
         return
       }
       if (n.type === 'media_refresh') {
         const srvs = Array.isArray(n.config.servers) ? n.config.servers : []
         if (srvs.length === 0) {
-          toast.error('「自动刷新」节点请至少勾选 1 台媒体服务器')
-          setSel({ kind: 'node', nodeId: n.id })
+          failWith('「自动刷新」节点请至少勾选 1 台媒体服务器', { kind: 'node', nodeId: n.id })
           return
         }
       }
@@ -554,26 +644,37 @@ export function TaskModal() {
         if (!m.enabled) continue
         if (m.type === 'strm_rewrite' && m.config.regex && String(m.config.from || '').trim()) {
           try { new RegExp(String(m.config.from)) } catch {
-            toast.error('链接替换正则表达式语法有误')
-            setSel({ kind: 'mod', nodeId: n.id, modId: m.id })
+            failWith('链接替换正则表达式语法有误', { kind: 'mod', nodeId: n.id, modId: m.id })
             return
           }
         }
         if (m.type === 'keyword_filter' && m.config.useRegex && String(m.config.words || '').trim()) {
-          for (const w of String(m.config.words).split(/[,，]/).map(s => s.trim()).filter(Boolean)) {
+          for (const w of splitRegexTerms(String(m.config.words))) {
             try { new RegExp(w) } catch {
-              toast.error(`关键词正则「${w}」语法有误`)
-              setSel({ kind: 'mod', nodeId: n.id, modId: m.id })
+              failWith(`关键词正则「${w}」语法有误`, { kind: 'mod', nodeId: n.id, modId: m.id })
               return
             }
           }
         }
         if (m.type === 'rate_limit') {
-          const minV = Number(m.config.minMs ?? 180)
-          const maxV = Number(m.config.maxMs ?? 420)
+          const minRaw = m.config.minMs
+          const maxRaw = m.config.maxMs
+          const minV = minRaw === '' || minRaw === undefined ? 180 : Number(minRaw)
+          const maxV = maxRaw === '' || maxRaw === undefined ? 420 : Number(maxRaw)
           if (!Number.isFinite(minV) || !Number.isFinite(maxV) || minV < 0 || maxV < minV) {
-            toast.error('请求限速须满足 0 ≤ 最小延时 ≤ 最大延时')
-            setSel({ kind: 'mod', nodeId: n.id, modId: m.id })
+            failWith('请求限速须满足 0 ≤ 最小延时 ≤ 最大延时', { kind: 'mod', nodeId: n.id, modId: m.id })
+            return
+          }
+        }
+        if (m.type === 'source_cleanup') {
+          const days = Number(m.config.cleanDays ?? 7)
+          const depth = Number(m.config.maxParentDepth ?? 2)
+          if (!Number.isFinite(days) || days < 0 || days > 3650) {
+            failWith('延迟清理天数需在 0–3650 之间', { kind: 'mod', nodeId: n.id, modId: m.id })
+            return
+          }
+          if (!Number.isFinite(depth) || depth < 0 || depth > 6) {
+            failWith('上级空目录清理深度需在 0–6 之间', { kind: 'mod', nodeId: n.id, modId: m.id })
             return
           }
         }
@@ -643,7 +744,12 @@ export function TaskModal() {
         </div>
         {ep.mode === 'prev' && allowPrev && activeNodeIdx > 0 ? (
           <div className="text-[12px] text-muted-foreground">
-            自动使用上一步「{defOf(wf.nodes[activeNodeIdx - 1].type).name}」的输出目录
+            {(() => {
+              const prevActive = wf.nodes.slice(0, activeNodeIdx).reverse().find(n => n.enabled && n.output)
+              return prevActive
+                ? `自动使用上一步「${defOf(prevActive.type).name}」的输出目录`
+                : '前面暂无已启用且含输出的节点，请切换为「指定目录」'
+            })()}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-[128px_minmax(0,1fr)_auto]">
@@ -1111,8 +1217,8 @@ export function TaskModal() {
           {activeModObj.type === 'filename_fix' && (
             <div className="space-y-3">
               <div className="space-y-1">
-                <label className="text-[12px] text-muted-foreground">非法字符替换为</label>
-                <KInput placeholder="例如：_" value={activeModObj.config.replace || '_'} onChange={e => updateModCfg({ replace: e.target.value })} />
+                <label className="text-[12px] text-muted-foreground">非法字符替换为（留空则直接移除）</label>
+                <KInput placeholder="留空删除，例如：_" value={activeModObj.config.replace ?? '_'} onChange={e => updateModCfg({ replace: e.target.value })} />
               </div>
               <div className="rounded-xl border border-border bg-card px-3.5 py-1">
                 <SwitchRow title="自动去除首尾空格" checked={activeModObj.config.trim !== false} onCheckedChange={v => updateModCfg({ trim: v })} />
@@ -1427,7 +1533,18 @@ export function TaskModal() {
               variant="outline"
               size="sm"
               onClick={() => {
-                setJsonText(JSON.stringify({ name: draft.name, scheduleMode: draft.scheduleMode, cronExpr: draft.cronExpr, workflow: wf, filter: draft.filter, safety: draft.safety }, null, 2))
+                setJsonText(JSON.stringify({
+                  name: draft.name,
+                  enabled: draft.enabled,
+                  scheduleMode: draft.scheduleMode,
+                  scheduleText: draft.scheduleText,
+                  cronExpr: draft.cronExpr,
+                  mountCheck: draft.mountCheck,
+                  mountFile: draft.mountFile,
+                  workflow: wf,
+                  filter: draft.filter,
+                  safety: draft.safety,
+                }, null, 2))
                 setJsonOpen(true)
               }}
             >
@@ -1663,8 +1780,14 @@ export function TaskModal() {
 
         {/* Mobile Inspector Overlay Drawer */}
         {mobileInspectorOpen && (
-          <div className="fixed inset-0 z-[110] flex flex-col justify-end bg-slate-950/35 lg:hidden">
-            <div className="max-h-[82dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-5 shadow-2xl">
+          <div
+            className="fixed inset-0 z-[95] flex flex-col justify-end bg-slate-950/35 lg:hidden"
+            onClick={() => setMobileInspectorOpen(false)}
+          >
+            <div
+              className="max-h-[82dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-5 shadow-2xl"
+              onClick={e => e.stopPropagation()}
+            >
               <div className="mb-3 flex items-center justify-between">
                 <span className="text-[13px] font-semibold text-muted-foreground">节点参数配置</span>
                 <button
@@ -1674,6 +1797,9 @@ export function TaskModal() {
                 >
                   <X className="h-4 w-4" weight="bold" />
                 </button>
+              </div>
+              <div className="mb-3 sm:hidden">
+                <SwitchRow title="启用此工作流" checked={draft.enabled} onCheckedChange={v => setDraft(d => ({ ...d, enabled: v }))} />
               </div>
               {renderInspectorContent()}
             </div>
@@ -1771,19 +1897,63 @@ export function TaskModal() {
                 onClick={() => {
                   try {
                     const obj = JSON.parse(jsonText)
-                    if (!obj || typeof obj !== 'object') throw new Error('顶层必须是 JSON 对象')
-                    if (obj.workflow?.nodes) {
-                      const nextWf = normalizeWorkflowFromTask({ workflow: obj.workflow })
-                      setWf(nextWf)
-                      setSel(nextWf.nodes[0] ? { kind: 'node', nodeId: nextWf.nodes[0].id } : { kind: 'trigger' })
-                    } else if (Array.isArray(obj.nodes)) {
-                      const nextWf = normalizeWorkflowFromTask({ workflow: { version: 2, nodes: obj.nodes } })
-                      setWf(nextWf)
-                      setSel(nextWf.nodes[0] ? { kind: 'node', nodeId: nextWf.nodes[0].id } : { kind: 'trigger' })
+                    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('顶层必须是 JSON 对象')
+                    const rawWf = obj.workflow ?? (obj.nodes !== undefined ? { version: 2, nodes: obj.nodes } : undefined)
+                    if (rawWf !== undefined) {
+                      if (!rawWf || typeof rawWf !== 'object' || Array.isArray(rawWf)) throw new Error('workflow 字段必须是对象')
+                      if (rawWf.version !== undefined && rawWf.version !== 2) throw new Error(`不支持的 workflow.version: ${rawWf.version}（仅支持 2）`)
+                      if (!Array.isArray(rawWf.nodes)) throw new Error('workflow.nodes 必须是数组')
+                      for (let i = 0; i < rawWf.nodes.length; i++) {
+                        const n = rawWf.nodes[i]
+                        if (!n || typeof n !== 'object' || Array.isArray(n)) throw new Error(`节点 #${i + 1} 必须是对象`)
+                        if (!ACTION_NODE_TYPES.includes(n.type)) throw new Error(`节点 #${i + 1} 类型非法：${String(n.type)}`)
+                        for (const key of ['input', 'output'] as const) {
+                          if (n[key] !== undefined && n[key] !== null) {
+                            const m = n[key].mode
+                            if (m !== undefined && m !== 'explicit' && m !== 'prev') {
+                              throw new Error(`节点 #${i + 1} 的 ${key}.mode 非法：${String(m)}`)
+                            }
+                          }
+                        }
+                        if (n.modifiers !== undefined) {
+                          if (!Array.isArray(n.modifiers)) throw new Error(`节点 #${i + 1} 的 modifiers 必须是数组`)
+                          const allowed = MODIFIERS_BY_NODE[n.type as TaskModuleType] || []
+                          for (const mod of n.modifiers) {
+                            if (!mod || typeof mod !== 'object' || !allowed.includes(mod.type)) {
+                              throw new Error(`节点 #${i + 1}（${n.type}）不支持挂件：${String(mod?.type)}`)
+                            }
+                          }
+                        }
+                      }
+                      const nextWf = normalizeHeadNode(normalizeWorkflowFromTask({ workflow: { version: 2, nodes: rawWf.nodes } }).nodes)
+                      setWf({ version: 2, nodes: nextWf })
+                      setSel(nextWf[0] ? { kind: 'node', nodeId: nextWf[0].id } : { kind: 'trigger' })
                     }
-                    if (typeof obj.name === 'string') setDraft(d => ({ ...d, name: obj.name }))
-                    if (obj.scheduleMode) setDraft(d => ({ ...d, scheduleMode: obj.scheduleMode }))
-                    if (typeof obj.cronExpr === 'string') setDraft(d => ({ ...d, cronExpr: obj.cronExpr }))
+                    if (obj.scheduleMode !== undefined && !['interval', 'cron', 'watch', 'webhook'].includes(obj.scheduleMode)) {
+                      throw new Error(`不支持的 scheduleMode：${String(obj.scheduleMode)}`)
+                    }
+                    setDraft(d => ({
+                      ...d,
+                      ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
+                      ...(typeof obj.enabled === 'boolean' ? { enabled: obj.enabled } : {}),
+                      ...(obj.scheduleMode ? { scheduleMode: obj.scheduleMode } : {}),
+                      ...(typeof obj.scheduleText === 'string' ? { scheduleText: obj.scheduleText } : {}),
+                      ...(typeof obj.cronExpr === 'string' ? { cronExpr: obj.cronExpr } : {}),
+                      ...(typeof obj.mountCheck === 'boolean' ? { mountCheck: obj.mountCheck } : {}),
+                      ...(typeof obj.mountFile === 'string' ? { mountFile: obj.mountFile } : {}),
+                      ...(obj.filter && typeof obj.filter === 'object' ? { filter: { ...d.filter, ...obj.filter } } : {}),
+                      ...(obj.safety && typeof obj.safety === 'object' ? { safety: { ...d.safety, ...obj.safety } } : {}),
+                    }))
+                    if (obj.scheduleMode === 'cron' && typeof obj.cronExpr === 'string') {
+                      const parsed = parseStandardCron(obj.cronExpr)
+                      if (parsed.ok) {
+                        setCronDay(parsed.day)
+                        setCronTime(parsed.time)
+                        setAdvCron(false)
+                      } else {
+                        setAdvCron(true)
+                      }
+                    }
                     setJsonOpen(false)
                     toast.success('已应用 Workflow JSON v2 到当前画布')
                   } catch (e: any) {

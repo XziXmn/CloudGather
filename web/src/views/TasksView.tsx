@@ -148,11 +148,11 @@ function resolveWorkflowEndpoints(t: TaskItem): { srcStorage: string; srcPath: s
     return { srcStorage: t.srcStorage, srcPath: t.srcPath, dstStorage: t.dstStorage, dstPath: t.dstPath }
   }
   const firstIO = nodes.find(n => n.input?.mode === 'explicit' && (n.input.storageId || n.input.path))
-  const lastOut = [...nodes].reverse().find(n => n.output?.storageId || n.output?.path)
+  const lastOut = [...nodes].reverse().find(n => n.output?.mode !== 'prev' && (n.output?.storageId || n.output?.path))
   const srcStorage = firstIO?.input?.storageId || t.srcStorage
   const srcPath = firstIO?.input?.path || t.srcPath
-  const dstStorage = lastOut?.output?.storageId || t.dstStorage
-  const dstPath = lastOut?.output?.path || t.dstPath
+  const dstStorage = lastOut?.output?.storageId || firstIO?.input?.storageId || t.dstStorage
+  const dstPath = lastOut?.output?.path || firstIO?.input?.path || t.dstPath
   return { srcStorage, srcPath, dstStorage, dstPath }
 }
 
@@ -386,6 +386,15 @@ export function TasksView() {
           (t.modules || []).some(m => {
             const def = MODULE_CATALOG.find(c => c.type === m.type)
             return Boolean(def && (def.name.toLowerCase().includes(q) || def.short.toLowerCase().includes(q)))
+          }) ||
+          (t.workflow?.nodes || []).some(n => {
+            const def = MODULE_CATALOG.find(c => c.type === n.type)
+            if (def && (def.name.toLowerCase().includes(q) || def.short.toLowerCase().includes(q))) return true
+            if ((n.input?.path || '').toLowerCase().includes(q) || (n.output?.path || '').toLowerCase().includes(q)) return true
+            return (n.modifiers || []).some(m => {
+              const md = MODULE_CATALOG.find(c => c.type === m.type)
+              return Boolean(md && (md.name.toLowerCase().includes(q) || md.short.toLowerCase().includes(q)))
+            })
           })
         )
       }
@@ -905,7 +914,7 @@ export function TasksView() {
                 <>
                   <div className="space-y-3 rounded-xl border border-border bg-subtle p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <StepChain steps={detailTask.steps} modules={detailTask.modules} activeStep={detailTask.activeStep} isRunning={detailTask.status === 'running'} />
+                      <StepChain steps={detailTask.steps} modules={detailTask.modules} workflowNodes={detailTask.workflow?.nodes} activeStep={detailTask.activeStep} isRunning={detailTask.status === 'running'} />
                       {renderStatus(detailTask)}
                     </div>
                     <KProgress
@@ -939,15 +948,22 @@ export function TasksView() {
                 <div className="space-y-3 text-[13px]">
                   <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
                     <div className="text-[12px] font-medium text-muted-foreground">已启用的执行模块</div>
-                    <StepChain steps={detailTask.steps} modules={detailTask.modules} />
+                    <StepChain steps={detailTask.steps} modules={detailTask.modules} workflowNodes={detailTask.workflow?.nodes} />
                   </div>
                   <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
                     <div className="text-[12px] font-medium text-muted-foreground">目录路径</div>
-                    <div>来源：{flowText(detailTask.srcStorage, detailTask.srcPath)}</div>
-                    {detailTask.steps.includes('backup') && detailTask.steps.includes('strm') && (
-                      <div>中转云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
-                    )}
-                    <div>目标：{flowText(detailTask.dstStorage, detailTask.dstPath)}</div>
+                    {(() => {
+                      const ep = resolveWorkflowEndpoints(detailTask)
+                      return (
+                        <>
+                          <div>来源：{flowText(ep.srcStorage, ep.srcPath)}</div>
+                          {!detailTask.workflow?.nodes?.length && detailTask.steps.includes('backup') && detailTask.steps.includes('strm') && (
+                            <div>中转云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
+                          )}
+                          <div>目标：{flowText(ep.dstStorage, ep.dstPath)}</div>
+                        </>
+                      )
+                    })()}
                     {detailTask.steps.includes('refresh') && (
                       <div>媒体服务器：{detailTask.refresh.servers.join('、') || detailTask.mediaServer || '未指定'}</div>
                     )}

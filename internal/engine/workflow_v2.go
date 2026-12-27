@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -91,8 +92,12 @@ func (r *Runner) executeWorkflowV2(
 				rec.Status = "error"
 				rec.ErrorMessage = "子目录路径不合法"
 				rec.Detail = rec.ErrorMessage
+				rec.Duration = fmt.Sprintf("%d ms", time.Since(start).Milliseconds())
 				_ = r.db.FinishRun(rec)
 				_ = r.db.UpdatePipelineStatus(p.ID, "error", "", "刚刚", "")
+				r.emit("pipeline", map[string]any{"id": p.ID, "status": "error", "activeStep": ""})
+				r.emit("run", rec)
+				r.log(rec.ID, p.ID, p.Name, "err", rec.ErrorMessage)
 				return rec
 			}
 		}
@@ -146,7 +151,8 @@ func (r *Runner) executeWorkflowV2(
 		st, err := r.db.GetStorage(stID, true)
 		if err != nil {
 			rec.Fail++
-			r.log(rec.ID, p.ID, p.Name, "err", label+"存储不存在："+stID)
+			rec.ErrorMessage = label + "存储不存在：" + stID
+			r.log(rec.ID, p.ID, p.Name, "err", rec.ErrorMessage)
 			return store.Storage{}, nil, false
 		}
 		if applyMountGuard && p.MountCheck && st.DriverType == "local" {
@@ -181,11 +187,16 @@ func (r *Runner) executeWorkflowV2(
 	}
 
 	var prevOut *store.WorkflowEndpoint
+	prevFailed := false
 	executedLabels := make([]string, 0, len(wf.Nodes))
-	subpathApplied := false
 
 	for idx, node := range wf.Nodes {
 		if !node.Enabled || ctx.Err() != nil {
+			continue
+		}
+		// Never silently fall back to legacy/root paths when an upstream action failed.
+		if node.Input != nil && node.Input.Mode == "prev" && prevFailed {
+			r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("[节点 %d · %s] 因上游节点执行失败，已安全跳过", idx+1, node.Type))
 			continue
 		}
 
@@ -217,6 +228,8 @@ func (r *Runner) executeWorkflowV2(
 				if mod.Enabled {
 					hasCover = true
 					coverCfg = mod.Config
+				} else {
+					nodePlugins["ext_thumb"] = ResolvedPlugin{ID: "ext_thumb", Enabled: false}
 				}
 			case "source_cleanup":
 				if mod.Enabled {
@@ -226,9 +239,11 @@ func (r *Runner) executeWorkflowV2(
 			}
 		}
 
-		// Apply single-run Webhook overrides after node modifiers.
+		// Apply single-run Webhook overrides after node modifiers (highest priority).
 		nodeP := p
+		var overridePlugins map[string]map[string]any
 		if overrides != nil {
+			overridePlugins = overrides.Plugins
 			for k, v := range overrides.Plugins {
 				en := true
 				if b, ok := v["enabled"].(bool); ok {
@@ -246,31 +261,41 @@ func (r *Runner) executeWorkflowV2(
 		case "file_sync":
 			updateStep("backup")
 			executedLabels = append(executedLabels, "文件同步")
-			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
-			outID, outPath := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
-			if subpath != "" && !subpathApplied {
-				inPath = joinSubpath(inPath, subpath)
-				outPath = joinSubpath(outPath, subpath)
-				subpathApplied = true
+			inID, baseInPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
+			outFallbackID, outFallbackPath := p.DstStorage, p.DstPath
+			if p.MidStorage != "" {
+				outFallbackID, outFallbackPath = p.MidStorage, p.MidPath
+			}
+			outID, outPath := resolveNodeEndpoint(node.Output, nil, outFallbackID, outFallbackPath)
+			inPath := baseInPath
+			if subpath != "" {
+				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
+					inPath = joinSubpath(baseInPath, subpath)
+				}
+				if node.Output == nil || node.Output.Mode != "prev" {
+					outPath = joinSubpath(outPath, subpath)
+				}
 			}
 			srcSt, srcDrv, ok1 := openVerifiedStorage(inID, "文件同步输入", true)
 			if !ok1 {
+				prevFailed = true
 				break
 			}
-			_, dstDrv, ok2 := openVerifiedStorage(outID, "文件同步输出", false)
+			dstSt, dstDrv, ok2 := openVerifiedStorage(outID, "文件同步输出", true)
 			if !ok2 {
+				prevFailed = true
 				break
 			}
-			writeMode := cfgStr(node.Config, "writeMode", p.Backup.WriteMode)
+			writeMode := cfgNonEmptyStr(node.Config, "writeMode", p.Backup.WriteMode)
 			if writeMode == "" {
 				writeMode = "copy"
 			}
-			ifMissing := cfgBool(node.Config, "ifMissing", true)
-			ifSizeDiff := cfgBool(node.Config, "ifSizeDiff", false)
-			ifNewer := cfgBool(node.Config, "ifNewer", true)
-			forceOv := forceOverwrite || cfgBool(node.Config, "forceOverwrite", false)
-			slowMode := cfgBool(node.Config, "slowMode", false)
-			workers := cfgInt(node.Config, "threads", 2)
+			ifMissing := cfgBool(node.Config, "ifMissing", p.Backup.IfMissing)
+			ifSizeDiff := cfgBool(node.Config, "ifSizeDiff", p.Backup.IfSizeDiff)
+			ifNewer := cfgBool(node.Config, "ifNewer", p.Backup.IfNewer)
+			forceOv := forceOverwrite || cfgBool(node.Config, "forceOverwrite", p.Backup.ForceOverwrite)
+			slowMode := cfgBool(node.Config, "slowMode", p.Backup.SlowMode)
+			workers := cfgInt(node.Config, "threads", max(1, p.Backup.Threads))
 			if slowMode || workers <= 0 {
 				workers = 1
 			}
@@ -281,6 +306,7 @@ func (r *Runner) executeWorkflowV2(
 			files, scanErr := walkStorage(ctx, srcDrv, inPath)
 			if scanErr != nil {
 				rec.Fail++
+				prevFailed = true
 				r.log(rec.ID, p.ID, p.Name, "err", "扫描输入目录失败："+SanitizeErrForLog(scanErr))
 				break
 			}
@@ -301,7 +327,8 @@ func (r *Runner) executeWorkflowV2(
 							return
 						}
 						rel := relUnderRoot(f.Path, inPath, f.Name)
-						stateKey := fmt.Sprintf("v2:%s:%s", node.ID, rel)
+						stateRel := relUnderRoot(f.Path, baseInPath, f.Name)
+						stateKey := fmt.Sprintf("v2:%s:%s", node.ID, stateRel)
 						dstRel := cleanSlashPath(path.Join(outPath, rel))
 						prevSize, prevMtime, seen := r.db.GetFileState(p.ID, stateKey)
 						shouldSync := forceOv
@@ -333,31 +360,69 @@ func (r *Runner) executeWorkflowV2(
 						var sz int64
 						var localHash string
 						done := false
-						var lastErr error
-						for attempt := 0; attempt <= maxRetries; attempt++ {
-							rc, fileSize, oerr := srcDrv.OpenRead(ctx, f.Path)
-							if oerr != nil {
-								lastErr = oerr
-							} else {
-								if fileSize <= 0 {
-									fileSize = f.SizeByte
+						if srcSt.DriverType == "local" {
+							if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
+								if hasCleanup {
+									localHash, _ = fileSHA256Ctx(ctx, resolvedSrc)
 								}
-								_, werr := dstDrv.WriteStream(ctx, dstRel, fileSize, rc, forceOv || ifSizeDiff || ifNewer)
-								_ = rc.Close()
-								if werr == nil {
-									sz = fileSize
-									done = true
+								if dstSt.DriverType == "local" && (writeMode == "hardlink" || writeMode == "symlink") {
+									if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
+										_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
+										tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
+										_ = os.Remove(tmpDst)
+										var linkErr error
+										if writeMode == "hardlink" {
+											linkErr = os.Link(resolvedSrc, tmpDst)
+										} else {
+											linkErr = os.Symlink(resolvedSrc, tmpDst)
+										}
+										if linkErr == nil {
+											if err := os.Rename(tmpDst, resolvedDst); err == nil {
+												sz = f.SizeByte
+												done = true
+											} else {
+												_ = os.Remove(tmpDst)
+											}
+										}
+										if !done {
+											r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
+										}
+									}
+								}
+							}
+						}
+						var lastErr error
+						if !done {
+							for attempt := 0; attempt <= maxRetries; attempt++ {
+								if ctx.Err() != nil {
+									lastErr = ctx.Err()
 									break
 								}
-								lastErr = werr
-							}
-							if attempt < maxRetries {
-								t := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
-								select {
-								case <-ctx.Done():
-									t.Stop()
-									lastErr = ctx.Err()
-								case <-t.C:
+								rc, fileSize, oerr := srcDrv.OpenRead(ctx, f.Path)
+								if oerr != nil {
+									lastErr = oerr
+								} else {
+									if fileSize <= 0 {
+										fileSize = f.SizeByte
+									}
+									_, werr := dstDrv.WriteStream(ctx, dstRel, fileSize, rc, forceOv || ifSizeDiff || ifNewer)
+									_ = rc.Close()
+									if werr == nil {
+										sz = fileSize
+										done = true
+										break
+									}
+									lastErr = werr
+								}
+								if attempt < maxRetries {
+									t := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
+									select {
+									case <-ctx.Done():
+										t.Stop()
+										lastErr = ctx.Err()
+										attempt = maxRetries + 1
+									case <-t.C:
+									}
 								}
 							}
 						}
@@ -419,23 +484,29 @@ func (r *Runner) executeWorkflowV2(
 			rec.Fail += failCnt
 			rec.BytesTotal += bytesSum
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
+			prevFailed = false
 
 		case "strm_gen":
 			updateStep("strm")
 			executedLabels = append(executedLabels, "STRM 生成")
 			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
 			outID, outPath := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
-			if subpath != "" && !subpathApplied {
-				inPath = joinSubpath(inPath, subpath)
-				outPath = joinSubpath(outPath, subpath)
-				subpathApplied = true
+			if subpath != "" {
+				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
+					inPath = joinSubpath(inPath, subpath)
+				}
+				if node.Output == nil || node.Output.Mode != "prev" {
+					outPath = joinSubpath(outPath, subpath)
+				}
 			}
 			_, srcDrv, ok1 := openVerifiedStorage(inID, "STRM 输入", true)
 			if !ok1 {
+				prevFailed = true
 				break
 			}
-			dstSt, dstDrv, ok2 := openVerifiedStorage(outID, "STRM 输出", false)
+			dstSt, dstDrv, ok2 := openVerifiedStorage(outID, "STRM 输出", true)
 			if !ok2 {
+				prevFailed = true
 				break
 			}
 			runP := nodeP
@@ -443,6 +514,13 @@ func (r *Runner) executeWorkflowV2(
 			runP.SrcPath = inPath
 			runP.DstStorage = outID
 			runP.DstPath = outPath
+			// Strict per-node sidecar scoping: only node modifier enables sidecar sync.
+			if !hasSidecar {
+				runP.Strm.Sub = false
+				runP.Strm.Img = false
+				runP.Strm.Nfo = false
+				runP.Strm.Other = false
+			}
 			if f := cfgStr(node.Config, "format", ""); f != "" {
 				runP.Strm.Format = f
 			}
@@ -464,7 +542,7 @@ func (r *Runner) executeWorkflowV2(
 			}
 			if _, ok := node.Config["urlEncode"]; ok {
 				runP.Strm.URLEncode = cfgBool(node.Config, "urlEncode", runP.Strm.URLEncode)
-			} else {
+			} else if !p.Strm.URLEncode {
 				runP.Strm.URLEncode = sys.URLEncode
 			}
 			if _, ok := node.Config["bdmvMerge"]; ok {
@@ -529,44 +607,63 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已提取封面 %d 张", ss.CoversExtracted))
 			}
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
+			prevFailed = false
 
 		case "metadata_scrape":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "自动刮削")
 			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
 			outID, outPath := resolveNodeEndpoint(node.Output, prevOut, p.DstStorage, p.DstPath)
-			if subpath != "" && !subpathApplied {
-				inPath = joinSubpath(inPath, subpath)
-				outPath = joinSubpath(outPath, subpath)
-				subpathApplied = true
+			if subpath != "" {
+				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
+					inPath = joinSubpath(inPath, subpath)
+				}
+				if node.Output == nil || node.Output.Mode != "prev" || prevOut == nil {
+					outPath = joinSubpath(outPath, subpath)
+				}
 			}
-			// Inherit defaults from ext_scrape plugin.
+			// Inherit defaults from ext_scrape plugin; honor webhook overrides highest.
 			scrapePlug := nodePlugins["ext_scrape"]
-			src := cfgStr(node.Config, "source", cfgStr(scrapePlug.Config, "source", p.Metadata.Source))
-			lang := cfgStr(node.Config, "lang", cfgStr(scrapePlug.Config, "lang", sys.TmdbLang))
-			writeNfo := cfgBool(node.Config, "writeNfo", cfgBool(scrapePlug.Config, "writeNfo", true))
-			downloadPoster := cfgBool(node.Config, "downloadPoster", cfgBool(scrapePlug.Config, "downloadPoster", true))
-			keepExisting := cfgBool(node.Config, "keepExisting", cfgBool(scrapePlug.Config, "keepExisting", true))
+			scrapeCfg := cloneMap(scrapePlug.Config)
+			for k, v := range node.Config {
+				scrapeCfg[k] = v
+			}
+			if ov, ok := overridePlugins["ext_scrape"]; ok {
+				for k, v := range ov {
+					scrapeCfg[k] = v
+				}
+			}
+			src := cfgNonEmptyStr(scrapeCfg, "source", cfgNonEmptyStr(map[string]any{"source": p.Metadata.Source}, "source", "tmdb"))
+			lang := cfgNonEmptyStr(scrapeCfg, "lang", cfgNonEmptyStr(map[string]any{"lang": p.Metadata.Lang}, "lang", sys.TmdbLang))
+			if lang == "" {
+				lang = "zh-CN"
+			}
+			writeNfo := cfgBool(scrapeCfg, "writeNfo", true)
+			downloadPoster := cfgBool(scrapeCfg, "downloadPoster", true)
+			keepExisting := cfgBool(scrapeCfg, "keepExisting", true)
 			if !writeNfo && !downloadPoster {
-				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
 				continue
 			}
 			if src == "tmdb" && strings.TrimSpace(sys.TmdbAPIKey) == "" {
 				rec.Fail++
+				prevFailed = true
 				r.log(rec.ID, p.ID, p.Name, "warn", "未配置 TMDB API 密钥（请在「插件 → 媒体刮削」配置），跳过自动刮削")
 				continue
 			}
-			_, srcDrv, ok1 := openVerifiedStorage(inID, "自动刮削输入", false)
+			_, srcDrv, ok1 := openVerifiedStorage(inID, "自动刮削输入", true)
 			if !ok1 {
+				prevFailed = true
 				break
 			}
-			_, dstDrv, ok2 := openVerifiedStorage(outID, "自动刮削输出", false)
+			_, dstDrv, ok2 := openVerifiedStorage(outID, "自动刮削输出", true)
 			if !ok2 {
+				prevFailed = true
 				break
 			}
 			files, ferr := walkStorage(ctx, srcDrv, inPath)
 			if ferr != nil {
 				rec.Fail++
+				prevFailed = true
 				r.log(rec.ID, p.ID, p.Name, "err", "扫描刮削输入目录失败："+SanitizeErrForLog(ferr))
 				continue
 			}
@@ -579,7 +676,10 @@ func (r *Runner) executeWorkflowV2(
 					continue
 				}
 				rel := relUnderRoot(f.Path, inPath, f.Name)
-				stemRel := strings.TrimSuffix(rel, filepath.Ext(rel))
+				relDir := path.Dir(rel)
+				normBase := normalizeMediaFilenameForParse(path.Base(rel))
+				normStem := strings.TrimSuffix(normBase, path.Ext(normBase))
+				stemRel := path.Join(relDir, normStem)
 				nfoRel := cleanSlashPath(path.Join(outPath, stemRel+".nfo"))
 				posterRel := cleanSlashPath(path.Join(outPath, stemRel+"-poster.jpg"))
 				needNfo := writeNfo
@@ -640,22 +740,31 @@ func (r *Runner) executeWorkflowV2(
 				}
 			}
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
+			prevFailed = false
 
 		case "metadata_complete":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "刮削补全")
 			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
-			if subpath != "" && !subpathApplied {
+			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
 				inPath = joinSubpath(inPath, subpath)
-				subpathApplied = true
 			}
-			_, dstDrv, ok := openVerifiedStorage(inID, "刮削补全", false)
+			_, dstDrv, ok := openVerifiedStorage(inID, "刮削补全", true)
 			if !ok {
+				prevFailed = true
 				break
 			}
 			mergedCfg := cloneMap(nodePlugins["ext_complete"].Config)
 			for k, v := range node.Config {
 				mergedCfg[k] = v
+			}
+			if ov, ok := overridePlugins["ext_complete"]; ok {
+				for k, v := range ov {
+					mergedCfg[k] = v
+				}
+			}
+			if strings.TrimSpace(cfgStr(mergedCfg, "source", "")) == "" {
+				mergedCfg["source"] = "tmdb"
 			}
 			filled, skipped, failed := RunMetadataComplete(ctx, dstDrv, inPath, sys, mergedCfg, nil)
 			rec.OK += filled
@@ -663,22 +772,28 @@ func (r *Runner) executeWorkflowV2(
 			rec.Fail += failed
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 刮削补全] %s：补齐 %d · 跳过 %d · 失败 %d", idx+1, inPath, filled, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
+			prevFailed = false
 
 		case "metadata_zh":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "元数据汉化")
 			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
-			if subpath != "" && !subpathApplied {
+			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
 				inPath = joinSubpath(inPath, subpath)
-				subpathApplied = true
 			}
-			_, dstDrv, ok := openVerifiedStorage(inID, "元数据汉化", false)
+			_, dstDrv, ok := openVerifiedStorage(inID, "元数据汉化", true)
 			if !ok {
+				prevFailed = true
 				break
 			}
 			mergedCfg := cloneMap(nodePlugins["ext_zh"].Config)
 			for k, v := range node.Config {
 				mergedCfg[k] = v
+			}
+			if ov, ok := overridePlugins["ext_zh"]; ok {
+				for k, v := range ov {
+					mergedCfg[k] = v
+				}
 			}
 			updated, skipped, failed := RunMetadataZh(ctx, dstDrv, inPath, sys, mergedCfg, nil)
 			rec.OK += updated
@@ -686,11 +801,15 @@ func (r *Runner) executeWorkflowV2(
 			rec.Fail += failed
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 元数据汉化] %s：更新 %d · 跳过 %d · 失败 %d", idx+1, inPath, updated, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
+			prevFailed = false
 
 		case "media_refresh":
 			updateStep("refresh")
 			executedLabels = append(executedLabels, "自动刷新")
 			_, refreshPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
+			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
+				refreshPath = joinSubpath(refreshPath, subpath)
+			}
 			servers, _ := r.db.ListMediaServers()
 			targetServers := p.Refresh.Servers
 			hasExplicitServers := false
@@ -776,6 +895,10 @@ func (r *Runner) executeWorkflowV2(
 	_ = r.db.UpdatePipelineStatus(p.ID, nextStatus, "", "刚刚", "")
 	r.emit("pipeline", map[string]any{"id": p.ID, "status": nextStatus, "activeStep": ""})
 	r.emit("run", rec)
-	r.log(rec.ID, p.ID, p.Name, map[bool]string{true: "ok", false: "warn"}[rec.Fail == 0], rec.Detail)
+	logLvl := "ok"
+	if rec.Status == "cancelled" || rec.Fail > 0 {
+		logLvl = "warn"
+	}
+	r.log(rec.ID, p.ID, p.Name, logLvl, rec.Detail)
 	return rec
 }
