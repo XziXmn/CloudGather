@@ -127,7 +127,7 @@ export function StorageModal() {
       footer={
         <>
           <span className="text-[12.5px] text-muted-foreground">
-            {step === 'pick' ? '支持 本地 / OpenList / WebDAV / 123 云盘 / 光鸭云盘' : '保存后支持一键测速与防掉盘保护'}
+            {step === 'pick' ? '支持 本地 / OpenList / WebDAV / 123 云盘 / 光鸭云盘' : '保存后可随时测试连通性与访问延时'}
           </span>
           <div className="flex items-center gap-2">
             <KButton variant="outline" onClick={closeStorageModal}>取消</KButton>
@@ -144,7 +144,7 @@ export function StorageModal() {
         {step === 'pick' ? (
           <div className="space-y-3">
             <p className="text-[12.5px] text-muted-foreground">
-              当前已精简保留本地、OpenList、WebDAV 以及 123 云盘 / 光鸭云盘。
+              选择要添加的存储类型；如需接入夸克、115 等其他网盘，推荐通过 OpenList 统一挂载。
             </p>
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
               {STORAGE_DRIVERS.map(d => (
@@ -211,7 +211,7 @@ export function StorageModal() {
               <>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">用户名（推荐，自动登录换 Token）</label>
+                    <label className="text-[12.5px] font-medium text-muted-foreground">用户名（推荐，自动登录并刷新令牌）</label>
                     <KInput value={user} onChange={e => setUser(e.target.value)} placeholder="admin" />
                   </div>
                   <div className="space-y-1">
@@ -241,7 +241,7 @@ export function StorageModal() {
                     value={extraMode}
                     onValueChange={setExtraMode}
                     items={[
-                      { value: 'proxy', label: '代理解析（推荐，尝试 302 CDN）' },
+                      { value: 'proxy', label: '代理解析（推荐，自动获取直链加速）' },
                       { value: 'direct', label: '直链模式' },
                     ]}
                   />
@@ -263,7 +263,7 @@ export function StorageModal() {
               <>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">Client ID（自动换 Token）</label>
+                    <label className="text-[12.5px] font-medium text-muted-foreground">Client ID（应用 ID，自动刷新令牌）</label>
                     <KInput value={clientId} onChange={e => setClientId(e.target.value)} placeholder="开放平台应用 ID" />
                   </div>
                   <div className="space-y-1">
@@ -282,7 +282,7 @@ export function StorageModal() {
               <div className="space-y-2">
                 {driver === 'guangya' && (
                   <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
-                    光鸭云盘当前接口为只读访问（支持目录浏览、下载与点播 302 直链），请求自动附带 W3C `traceparent` 追踪头。
+                    光鸭云盘当前为只读模式（支持浏览目录、生成 STRM 与 302 直链播放，不支持上传、重命名与删除）。
                   </div>
                 )}
                 <div className="space-y-1">

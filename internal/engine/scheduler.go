@@ -79,6 +79,7 @@ func (s *Scheduler) reloadLocked() error {
 		return err
 	}
 	wCtx, wCancel := context.WithCancel(s.ctx)
+	runCtx := s.ctx
 	s.watchCancel = wCancel
 	for _, p := range pipelines {
 		if !p.Enabled {
@@ -86,15 +87,19 @@ func (s *Scheduler) reloadLocked() error {
 		}
 		if (p.ScheduleMode == "cron" || p.ScheduleMode == "interval") && p.CronExpr != "" {
 			pid := p.ID
-			_, _ = s.cron.AddFunc(p.CronExpr, func() {
-				_, _ = s.runner.Run(s.ctx, pid, p.ScheduleMode, "", false, false)
-			})
+			pName := p.Name
+			mode := p.ScheduleMode
+			if _, err := s.cron.AddFunc(p.CronExpr, func() {
+				_, _ = s.runner.Run(runCtx, pid, mode, "", false, false)
+			}); err != nil {
+				_, _ = s.db.AppendLog("", pid, pName, "warn", "定时表达式无效，已跳过调度："+p.CronExpr+" ("+err.Error()+")")
+			}
 		} else if p.ScheduleMode == "watch" {
 			if st, err := s.db.GetStorage(p.SrcStorage, false); err == nil && st.DriverType == "local" {
 				if dir, serr := storage.SafeJoin(st.Config.RootPath, p.SrcPath); serr == nil {
 					pid := p.ID
 					_ = StartWatchPath(wCtx, dir, func() {
-						_, _ = s.runner.Run(s.ctx, pid, "watch", "", false, false)
+						_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
 					})
 				}
 			}

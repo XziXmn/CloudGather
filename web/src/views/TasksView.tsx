@@ -249,6 +249,9 @@ export function TasksView() {
     setDetailTaskId(id)
     setDetailTab('live')
     setInlineTool(null)
+    setSubdirInput('')
+    setFindAddr('')
+    setRepAddr('')
   }
 
   const toggleTask = async (id: string) => {
@@ -320,8 +323,8 @@ export function TasksView() {
         <div className="mt-7 grid gap-3 text-left sm:grid-cols-2">
           <div className="rounded-xl border border-border bg-subtle p-4">
             <div className="text-[12px] font-medium primary-text">第 1 步</div>
-            <div className="mt-1 text-[14px] font-semibold text-foreground">连接存储源</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">本地挂载、WebDAV、OpenList 及多款网盘扫码。</p>
+            <div className="mt-1 text-[14px] font-semibold text-foreground">连接存储</div>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">支持本地目录、OpenList、WebDAV 以及 123 云盘、光鸭云盘接入。</p>
             <div className="mt-3">
               <KButton variant="primary" size="sm" onClick={openNewStorage}>
                 <Plus className="h-3.5 w-3.5" weight="bold" /> 添加存储
@@ -330,8 +333,8 @@ export function TasksView() {
           </div>
           <div className="rounded-xl border border-border bg-subtle p-4">
             <div className="text-[12px] font-medium primary-text">第 2 步</div>
-            <div className="mt-1 text-[14px] font-semibold text-foreground">组合步骤创建任务</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">按需勾选备份、STRM、刮削与刷新。</p>
+            <div className="mt-1 text-[14px] font-semibold text-foreground">编排模块创建任务</div>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">按需添加备份、STRM、刮削与刷新模块。</p>
             <div className="mt-3">
               <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
                 <Plus className="h-3.5 w-3.5" weight="bold" /> 新建任务
@@ -803,15 +806,23 @@ export function TasksView() {
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (backendOnline) {
-                        try { await api.runPipeline(detailTask.id, { forceOverwrite: true }) } catch (e: any) { toast.error(e.message); return }
-                      }
-                      toast.success(`已触发「${detailTask.name}」全量覆写`)
-                    }}
+                    onClick={() =>
+                      setConfirmState({
+                        title: '强制覆盖重新运行',
+                        desc: `将忽略已有记录，重新处理并覆盖「${detailTask.name}」的全部目标文件，确定继续吗？`,
+                        confirmText: '确认运行',
+                        danger: true,
+                        action: async () => {
+                          if (backendOnline) {
+                            try { await api.runPipeline(detailTask.id, { forceOverwrite: true }) } catch (e: any) { toast.error(e.message); return }
+                          }
+                          toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
+                        },
+                      })
+                    }
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
-                    <span>全量覆写</span>
+                    <span>强制覆盖重新运行</span>
                     <CaretRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <button
@@ -820,15 +831,15 @@ export function TasksView() {
                       if (backendOnline) {
                         try {
                           const res = await api.reconstructCache(detailTask.id)
-                          toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 缓存记录`)
+                          toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 归属索引`)
                         } catch (e: any) { toast.error(e.message) }
                       } else {
-                        toast.success('已模拟重建 36 条 STRM 缓存记录')
+                        toast.success('已模拟重建 36 条 STRM 归属索引')
                       }
                     }}
                     className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
-                    <span>重建 STRM 缓存</span>
+                    <span>重建 STRM 归属索引</span>
                     <CaretRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <div className="my-2 h-px bg-border" />
@@ -837,24 +848,24 @@ export function TasksView() {
                     className="w-full justify-between px-4"
                     onClick={() =>
                       setConfirmState({
-                        title: '一键清除输出目录',
+                        title: '清空输出目录',
                         desc: '将移除该任务输出目录下的所有生成文件，源盘文件不会受到影响。',
-                        confirmText: '确认清除',
+                        confirmText: '确认清空',
                         danger: true,
                         action: async () => {
                           if (backendOnline) {
                             try {
                               const res = await api.clearOutput(detailTask.id)
-                              toast.success(`已清除 ${res.cleared ?? 0} 项输出内容`)
+                              toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
                             } catch (e: any) { toast.error(e.message) }
                           } else {
-                            toast.success('已清除任务输出目录')
+                            toast.success('已清空任务输出目录')
                           }
                         },
                       })
                     }
                   >
-                    <span>一键清除</span>
+                    <span>清空输出目录</span>
                     <Trash className="h-4 w-4" />
                   </KButton>
                   <KButton
@@ -889,15 +900,17 @@ export function TasksView() {
                     <ArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
                   </KButton>
                   <p className="text-[13px] text-muted-foreground">只扫描刚更新的某部剧或文件夹，避免全盘遍历。</p>
-                  <KInput className="font-mono text-[12.5px]" value={subdirInput} onChange={e => setSubdirInput(e.target.value)} />
+                  <KInput className="font-mono text-[12.5px]" placeholder="相对子目录路径，例如：2026新番/葬送的芙莉莲" value={subdirInput} onChange={e => setSubdirInput(e.target.value)} />
                   <div className="flex justify-end">
                     <KButton
                       variant="primary"
                       onClick={async () => {
+                        const sub = subdirInput.trim()
+                        if (!sub) { toast.error('请先填写子目录路径'); return }
                         if (backendOnline) {
-                          try { await api.runPipeline(detailTask.id, { subpath: subdirInput }) } catch (e: any) { toast.error(e.message); return }
+                          try { await api.runPipeline(detailTask.id, { subpath: sub }) } catch (e: any) { toast.error(e.message); return }
                         }
-                        toast.success(`已针对子目录「${subdirInput}」启动增量运行`)
+                        toast.success(`已针对子目录「${sub}」启动增量运行`)
                         setInlineTool(null)
                       }}
                     >
@@ -914,11 +927,11 @@ export function TasksView() {
                   </KButton>
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">查找旧域名或前缀</label>
-                    <KInput className="font-mono text-[12.5px]" value={findAddr} onChange={e => setFindAddr(e.target.value)} />
+                    <KInput className="font-mono text-[12.5px]" placeholder="例如：http://192.168.1.10:8086" value={findAddr} onChange={e => setFindAddr(e.target.value)} />
                   </div>
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">替换为新地址</label>
-                    <KInput className="font-mono text-[12.5px]" value={repAddr} onChange={e => setRepAddr(e.target.value)} />
+                    <KInput className="font-mono text-[12.5px]" placeholder="例如：https://media.example.com" value={repAddr} onChange={e => setRepAddr(e.target.value)} />
                   </div>
                   <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px] text-muted-foreground">
                     将扫描该任务输出目录下全部 .strm 文件并替换匹配内容（执行后可在「操作记录」一键撤销）。
@@ -927,13 +940,14 @@ export function TasksView() {
                     <KButton
                       variant="primary"
                       onClick={async () => {
+                        if (!findAddr.trim()) { toast.error('请填写需要查找的旧内容'); return }
                         if (backendOnline) {
                           try {
                             const res = await api.replaceStrm(detailTask.id, findAddr, repAddr)
-                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接地址（已保留输入方便重复操作）`)
+                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接内容`)
                           } catch (e: any) { toast.error(e.message); return }
                         } else {
-                          toast.success('已替换 36 个 STRM 链接地址（已保留输入方便重复操作）')
+                          toast.success('已替换 36 个 STRM 链接内容')
                         }
                       }}
                     >

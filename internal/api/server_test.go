@@ -100,4 +100,85 @@ func TestAPISecurityAndEndToEndFlows(t *testing.T) {
 	if _, err := db.GetPipeline(saved.ID); err != nil {
 		t.Fatalf("expected pipeline restored after undo: %v", err)
 	}
+
+	// 6. MediaServer APIKey preserved across save & masked on GET
+	_, _ = http.NewRequest("", "", nil)
+	msBody := `[{"id":"emby1","name":"Emby","type":"emby","host":"http://127.0.0.1:8096","apiKey":"super_secret_emby_key","autoRefresh":true}]`
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/media-servers", strings.NewReader(msBody))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), "super_secret_emby_key") {
+		t.Fatalf("media-servers PUT failed or leaked apiKey: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Save again with empty apiKey -> DB must preserve original key
+	msBody2 := `[{"id":"emby1","name":"Emby","type":"emby","host":"http://127.0.0.1:8096","autoRefresh":false}]`
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/media-servers", strings.NewReader(msBody2))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	storedMS, _ := db.ListMediaServers()
+	if len(storedMS) != 1 || storedMS[0].APIKey != "super_secret_emby_key" || !storedMS[0].HasAPIKey {
+		t.Fatalf("media-servers save clobbered APIKey: %+v", storedMS)
+	}
+
+	// 7. Storage extra.client_secret must be masked on output
+	stIn := `{"id":"p123_test","name":"123Test","type":"pan123","enabled":true,"config":{"host":"https://open-api.123pan.com","root_path":"/","extra":{"client_id":"cid1","client_secret":"top_secret_123"}}}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/storages", strings.NewReader(stIn))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/storages", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if strings.Contains(rec.Body.String(), "top_secret_123") {
+		t.Fatalf("GET /api/v2/storages leaked client_secret: %s", rec.Body.String())
+	}
+
+	// 8. MediaWarp partial PATCH must NOT zero out unspecified fields
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/mediawarp", strings.NewReader(`{"imageOriginal":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("mediawarp PATCH failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mwAfter, _ := db.GetMediaWarpSettings()
+	if !mwAfter.Enabled || !mwAfter.ImageCacheEnabled || !mwAfter.ImageOriginal {
+		t.Fatalf("mediawarp partial patch clobbered fields: %+v", mwAfter)
+	}
+
+	// 9. replace-strm rejects non-local destination storage
+	plRemote := `{"id":"pl_rem","name":"RemTask","steps":["strm"],"enabled":true,"srcStorage":"p123_test","srcPath":"/","dstStorage":"p123_test","dstPath":"/out"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/pipelines", strings.NewReader(plRemote))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/pipelines/pl_rem/replace-strm", strings.NewReader(`{"find":"a","replace":"b"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting replace-strm on remote storage, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 10. GET on mutating endpoints must return 405
+	for _, ep := range []string{"/api/v2/auth/logout", "/api/v2/fs/mkdir", "/api/v2/cleanup/execute", "/api/v2/audit/undo", "/api/v2/mediawarp/cache/clear"} {
+		req = httptest.NewRequest(http.MethodGet, ep, nil)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405 for GET %s, got %d", ep, rec.Code)
+		}
+	}
+
+	// 11. MCP notification over HTTP returns 202 Accepted with empty body
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", bytes.NewBufferString(`{"mcpEnabled":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	_, rawMcpKey, err := db.CreateMcpClient("TestAI", []string{"read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	req.Header.Set("Authorization", "Bearer "+rawMcpKey)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+		t.Fatalf("expected 202 empty body for MCP notification, got %d %q", rec.Code, rec.Body.String())
+	}
 }

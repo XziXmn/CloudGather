@@ -14,7 +14,7 @@ import (
 )
 
 // ErrMountOffline indicates a mount-guarded local directory lost its marker file.
-var ErrMountOffline = errors.New("storage mount offline: marker check failed")
+var ErrMountOffline = errors.New("本地目录已掉盘：未检测到挂载标识文件，请检查硬盘或挂载状态")
 
 // Entry represents a file or directory across any storage backend.
 type Entry struct {
@@ -68,8 +68,8 @@ func ListDrivers() []DriverDescriptor {
 		{ID: "openlist", Name: "OpenList", Sub: "支持账密自动登录与令牌，转接各类网盘", Auth: "form", Schema: json.RawMessage(`[{"k":"host","label":"服务地址","type":"text"},{"k":"username","label":"用户名（与令牌二选一）","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"token","label":"访问令牌（可选）","type":"password"},{"k":"public_url","label":"外网直链地址（可选）","type":"text"},{"k":"root_path","label":"根路径","type":"text"}]`)},
 		{ID: "webdav", Name: "WebDAV", Sub: "支持代理解析 / 直链模式", Auth: "form", Schema: json.RawMessage(`[{"k":"host","label":"服务地址","type":"text"},{"k":"username","label":"用户名","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"root_path","label":"根路径","type":"text"},{"k":"strm_mode","label":"STRM 模式（proxy 代理解析 / direct 直链）","type":"text"}]`)},
 		{ID: "pan123_oauth", Name: "123 云盘第三方挂载", Sub: "官方 OAuth2 授权，免开发者包", Auth: "oauth", Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"token","label":"OAuth AccessToken","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
-		{ID: "pan123", Name: "123 云盘开发者", Sub: "支持 ClientID+Secret 自动换取 Token", Auth: "oauth", Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"client_secret","label":"Client Secret（可选）","type":"password"},{"k":"token","label":"AccessToken（可选）","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
-		{ID: "guangya", Name: "光鸭云盘", Sub: "OAuth 点播直链（只读）", Auth: "oauth", ReadOnly: true, Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
+		{ID: "pan123", Name: "123 云盘开发者", Sub: "填写开放平台密钥，自动刷新令牌", Auth: "oauth", Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"client_secret","label":"Client Secret（可选）","type":"password"},{"k":"token","label":"AccessToken（可选）","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
+		{ID: "guangya", Name: "光鸭云盘", Sub: "官方授权直链播放（只读）", Auth: "oauth", ReadOnly: true, Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
 	}
 }
 
@@ -96,7 +96,7 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 	norm := strings.ReplaceAll(relPath, "\\", "/")
 	for _, seg := range strings.Split(norm, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("path escapes storage root: %s", relPath)
+			return "", fmt.Errorf("路径超出存储根目录范围，出于安全已拒绝访问：%s", relPath)
 		}
 	}
 	absRoot, err := filepath.Abs(rootDir)
@@ -116,7 +116,7 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 	}
 	rel, err := filepath.Rel(absRoot, absFull)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes storage root: %s", relPath)
+		return "", fmt.Errorf("路径超出存储根目录范围，出于安全已拒绝访问：%s", relPath)
 	}
 	// Resolve symlinks on the target or nearest existing ancestor.
 	probe := absFull
@@ -129,7 +129,7 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 			}
 			rrel, err := filepath.Rel(realRoot, resolved)
 			if err != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) {
-				return "", fmt.Errorf("symlink escapes storage root: %s", relPath)
+				return "", fmt.Errorf("符号链接超出存储根目录范围，出于安全已拒绝访问：%s", relPath)
 			}
 			break
 		}

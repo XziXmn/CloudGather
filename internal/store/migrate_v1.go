@@ -198,8 +198,12 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 			schedMode := strings.ToLower(firstStr(it, "schedule_type"))
 			if schedMode == "interval" {
 				if sec, ok := it["interval"].(float64); ok && sec >= 60 && cronExpr == "" {
-					mins := int(sec / 60)
-					cronExpr = fmt.Sprintf("*/%d * * * *", mins)
+					if sec >= 3600 {
+						cronExpr = fmt.Sprintf("@every %ds", int(sec))
+					} else {
+						mins := int(sec / 60)
+						cronExpr = fmt.Sprintf("*/%d * * * *", mins)
+					}
 				}
 			} else {
 				schedMode = "cron"

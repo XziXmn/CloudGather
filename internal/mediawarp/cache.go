@@ -83,13 +83,14 @@ func BuildMediaCacheKey(u *url.URL, variant string) string {
 	q := u.Query()
 	filtered := make(url.Values)
 	for k, vals := range q {
-		if cacheKeyIgnoreQuery[strings.ToLower(k)] {
+		lk := strings.ToLower(k)
+		if cacheKeyIgnoreQuery[lk] {
 			continue
 		}
 		cp := make([]string, len(vals))
 		copy(cp, vals)
 		sort.Strings(cp)
-		filtered[k] = cp
+		filtered[lk] = append(filtered[lk], cp...)
 	}
 	encoded := filtered.Encode()
 	base := u.Path
@@ -220,12 +221,13 @@ type TieredCache struct {
 	maxDiskBytes int64
 	maxItemBytes int64
 
-	diskBytes   atomic.Int64
-	diskEntries atomic.Int64
-	memHits     atomic.Int64
-	diskHits    atomic.Int64
-	misses      atomic.Int64
-	evicting    atomic.Bool
+	diskMu       sync.Mutex
+	diskBytes    atomic.Int64
+	diskEntries  atomic.Int64
+	memHits      atomic.Int64
+	diskHits     atomic.Int64
+	misses       atomic.Int64
+	evicting     atomic.Bool
 }
 
 func NewTieredCache(name string, maxMemMB int, diskEnabled bool, diskDir string, maxDiskMB int) *TieredCache {
@@ -343,6 +345,7 @@ func cloneCachedResp(resp *CachedResponse) *CachedResponse {
 }
 
 // Get looks up key in L1 memory first, then L2 disk, returning (resp, "HIT-MEM"|"HIT-DISK") or (nil, "").
+// The returned CachedResponse is read-only; callers must not mutate its Body slice.
 func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 	now := time.Now()
 	c.mu.Lock()
@@ -350,7 +353,14 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 		ent := el.Value.(*lruEntry)
 		if now.Before(ent.resp.ExpiresAt) {
 			c.lru.MoveToFront(el)
-			res := cloneCachedResp(ent.resp)
+			res := &CachedResponse{
+				StatusCode: ent.resp.StatusCode,
+				Header:     cloneCleanHeader(ent.resp.Header),
+				ETag:       ent.resp.ETag,
+				Body:       ent.resp.Body,
+				StoredAt:   ent.resp.StoredAt,
+				ExpiresAt:  ent.resp.ExpiresAt,
+			}
 			c.mu.Unlock()
 			c.memHits.Add(1)
 			return res, "HIT-MEM"
@@ -363,20 +373,23 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 
 	if diskEnabled && diskDir != "" {
 		fp := c.diskPathFor(diskDir, key)
+		c.diskMu.Lock()
 		raw, err := os.ReadFile(fp)
+		c.diskMu.Unlock()
 		if err == nil {
 			resp, derr := decodeDiskCache(raw)
 			if derr != nil || !now.Before(resp.ExpiresAt) {
+				c.diskMu.Lock()
 				if info, serr := os.Stat(fp); serr == nil {
 					if os.Remove(fp) == nil {
-						c.diskBytes.Add(-info.Size())
-						c.diskEntries.Add(-1)
+						c.addDiskDelta(-info.Size(), -1)
 					}
 				}
+				c.diskMu.Unlock()
 			} else {
 				_ = os.Chtimes(fp, now, now)
 				c.mu.Lock()
-				c.putMemLocked(key, cloneCachedResp(resp))
+				c.putMemLocked(key, resp)
 				c.mu.Unlock()
 				c.diskHits.Add(1)
 				return resp, "HIT-DISK"
@@ -386,6 +399,17 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 
 	c.misses.Add(1)
 	return nil, ""
+}
+
+func (c *TieredCache) addDiskDelta(bytesDelta, countDelta int64) {
+	nb := c.diskBytes.Add(bytesDelta)
+	if nb < 0 {
+		c.diskBytes.Store(0)
+	}
+	nc := c.diskEntries.Add(countDelta)
+	if nc < 0 {
+		c.diskEntries.Store(0)
+	}
 }
 
 // RecordMiss increments the miss counter without performing a lookup.
@@ -435,6 +459,7 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return
 	}
+	c.diskMu.Lock()
 	var oldSize int64
 	existed := false
 	if info, serr := os.Stat(fp); serr == nil {
@@ -443,36 +468,70 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	}
 	tmp, err := os.CreateTemp(parent, ".mw-*.tmp")
 	if err != nil {
+		c.diskMu.Unlock()
 		return
 	}
 	tmpPath := tmp.Name()
 	if _, err := tmp.Write(encoded); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
+		c.diskMu.Unlock()
 		return
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
+		c.diskMu.Unlock()
 		return
 	}
 	if err := os.Rename(tmpPath, fp); err != nil {
 		// Windows fallback when destination already exists.
-		_ = os.Remove(fp)
+		if rerr := os.Remove(fp); rerr == nil {
+			c.addDiskDelta(-oldSize, -1)
+			existed = false
+			oldSize = 0
+		}
 		if rerr := os.Rename(tmpPath, fp); rerr != nil {
 			_ = os.Remove(tmpPath)
+			c.diskMu.Unlock()
 			return
 		}
 	}
 	if existed {
-		c.diskBytes.Add(int64(len(encoded)) - oldSize)
+		c.addDiskDelta(int64(len(encoded))-oldSize, 0)
 	} else {
-		c.diskBytes.Add(int64(len(encoded)))
-		c.diskEntries.Add(1)
+		c.addDiskDelta(int64(len(encoded)), 1)
 	}
+	needEvict := c.diskBytes.Load() > maxDiskBytes
+	c.diskMu.Unlock()
 
-	if c.diskBytes.Load() > maxDiskBytes {
-		c.evictDiskIfNeeded(diskDir, maxDiskBytes)
+	if needEvict {
+		go c.evictDiskIfNeeded(diskDir, maxDiskBytes)
 	}
+}
+
+func readDiskCacheMetaOnly(p string) (diskCacheMeta, bool) {
+	f, err := os.Open(p)
+	if err != nil {
+		return diskCacheMeta{}, false
+	}
+	defer f.Close()
+	var hdr [8]byte
+	if _, err := f.Read(hdr[:]); err != nil || string(hdr[:4]) != diskCacheMagic {
+		return diskCacheMeta{}, false
+	}
+	metaLen := binary.BigEndian.Uint32(hdr[4:8])
+	if metaLen == 0 || metaLen > diskMetaMaxBytes {
+		return diskCacheMeta{}, false
+	}
+	metaBytes := make([]byte, metaLen)
+	if n, err := f.Read(metaBytes); err != nil || uint32(n) != metaLen {
+		return diskCacheMeta{}, false
+	}
+	var meta diskCacheMeta
+	if json.Unmarshal(metaBytes, &meta) != nil {
+		return diskCacheMeta{}, false
+	}
+	return meta, true
 }
 
 func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
@@ -488,6 +547,9 @@ func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
 		size    int64
 		modTime time.Time
 	}
+	c.diskMu.Lock()
+	defer c.diskMu.Unlock()
+
 	var files []fileMeta
 	var totalBytes int64
 	var totalCount int64
@@ -500,22 +562,10 @@ func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
 		if serr != nil {
 			return nil
 		}
-		// Remove expired entries first during sweep.
-		if raw, rerr := os.ReadFile(p); rerr == nil {
-			if len(raw) >= 8 && string(raw[:4]) == diskCacheMagic {
-				metaLen := binary.BigEndian.Uint32(raw[4:8])
-				if metaLen > 0 && metaLen <= diskMetaMaxBytes && int64(8)+int64(metaLen) <= int64(len(raw)) {
-					var meta diskCacheMeta
-					if json.Unmarshal(raw[8:8+metaLen], &meta) == nil && !now.Before(time.Unix(0, meta.ExpiresAt)) {
-						if os.Remove(p) == nil {
-							return nil
-						}
-					}
-				}
-			} else {
-				if os.Remove(p) == nil {
-					return nil
-				}
+		meta, ok := readDiskCacheMetaOnly(p)
+		if !ok || !now.Before(time.Unix(0, meta.ExpiresAt)) {
+			if os.Remove(p) == nil {
+				return nil
 			}
 		}
 		files = append(files, fileMeta{path: p, size: info.Size(), modTime: info.ModTime()})
@@ -557,6 +607,7 @@ func (c *TieredCache) Clear() error {
 	dir := c.diskDir
 	c.mu.Unlock()
 
+	c.diskMu.Lock()
 	if dir != "" {
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
@@ -570,6 +621,7 @@ func (c *TieredCache) Clear() error {
 	}
 	c.diskBytes.Store(0)
 	c.diskEntries.Store(0)
+	c.diskMu.Unlock()
 	return nil
 }
 

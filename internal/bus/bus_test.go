@@ -43,8 +43,8 @@ func TestBusPermissionsAndUndo(t *testing.T) {
 
 	// Read-only AI principal must be rejected
 	ro := Principal{ID: "ai1", Name: "ReadBot", Kind: "ai", Perms: []string{PermRead}}
-	if _, err := reg.Call(context.Background(), ro, "demo.mutate", nil); err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("expected permission denied, got %v", err)
+	if _, err := reg.Call(context.Background(), ro, "demo.mutate", nil); err == nil || !strings.Contains(err.Error(), "权限不足") {
+		t.Fatalf("expected 权限不足, got %v", err)
 	}
 
 	// Config-permitted AI principal succeeds & undo restores state

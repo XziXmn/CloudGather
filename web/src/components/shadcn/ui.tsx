@@ -131,6 +131,7 @@ export function ShSelect({
   options,
   placeholder = '请选择',
   className,
+  disabled,
   footerAction,
 }: {
   value: string
@@ -138,13 +139,16 @@ export function ShSelect({
   options: SelectOption[]
   placeholder?: string
   className?: string
+  disabled?: boolean
   footerAction?: { label: string; onClick: () => void }
 }) {
+  const [open, setOpen] = React.useState(false)
   return (
-    <SelectPrimitive.Root value={value} onValueChange={onValueChange}>
+    <SelectPrimitive.Root value={value} onValueChange={onValueChange} open={open} onOpenChange={setOpen} disabled={disabled}>
       <SelectPrimitive.Trigger
+        disabled={disabled}
         className={cn(
-          'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25',
+          'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55',
           className,
         )}
       >
@@ -159,9 +163,9 @@ export function ShSelect({
         <SelectPrimitive.Content
           position="popper"
           sideOffset={5}
-          className="anim-popover z-[200] max-h-64 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+          className="anim-popover z-[200] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
         >
-          <SelectPrimitive.Viewport className="flex flex-col gap-0.5">
+          <SelectPrimitive.Viewport className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
             {options.map(opt => (
               <SelectPrimitive.Item
                 key={opt.value}
@@ -179,7 +183,10 @@ export function ShSelect({
             <div className="mt-1 border-t border-border pt-1">
               <button
                 type="button"
-                onClick={footerAction.onClick}
+                onClick={() => {
+                  setOpen(false)
+                  footerAction.onClick()
+                }}
                 className="flex h-8 w-full items-center rounded-md px-2.5 text-[12.5px] font-medium primary-text hover:bg-muted"
               >
                 {footerAction.label}
@@ -276,7 +283,7 @@ export function ShDialog({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="anim-overlay fixed inset-0 z-[100] bg-slate-950/25 backdrop-blur-[2px]" />
+        <DialogPrimitive.Overlay className="anim-overlay fixed inset-0 z-[100] bg-slate-950/25 backdrop-blur-[2px] dark:bg-black/55" />
         <DialogPrimitive.Content
           aria-describedby={undefined}
           onOpenAutoFocus={e => e.preventDefault()}

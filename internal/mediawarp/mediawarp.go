@@ -77,8 +77,12 @@ type Service struct {
 	subtitleCache   *TieredCache
 	upstreamClient  *http.Client
 
-	msMu    sync.RWMutex
-	msPaths map[string]string // itemID|sourceID or sourceID -> MediaSource.Path
+	msMu       sync.RWMutex
+	msPaths    map[string]string // itemID|sourceID or sourceID -> MediaSource.Path
+	msOrder    []string
+	subMu      sync.RWMutex
+	subPathMap map[string]string // rewritten /Stream.ass -> original /Stream.srt|.vtt
+	subOrder   []string
 
 	totalReqs     atomic.Int64
 	cacheHits     atomic.Int64
@@ -99,6 +103,7 @@ func NewService(db *store.DB) *Service {
 		db:             db,
 		cache:          make(map[string]cacheItem),
 		msPaths:        make(map[string]string),
+		subPathMap:     make(map[string]string),
 		imageCache:     NewTieredCache("image", 64, false, "", 512),
 		subtitleCache:  NewTieredCache("subtitle", 16, false, "", 128),
 		upstreamClient: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
@@ -154,16 +159,53 @@ func (s *Service) ClearCache(scope string) error {
 	}
 }
 
+const maxTrackedEntries = 4096
+
 func (s *Service) rememberMediaSource(sourceID, mediaPath string) {
 	if sourceID == "" || mediaPath == "" {
 		return
 	}
 	s.msMu.Lock()
-	if len(s.msPaths) > 4096 {
-		s.msPaths = make(map[string]string)
+	if _, exists := s.msPaths[sourceID]; !exists {
+		s.msOrder = append(s.msOrder, sourceID)
+		if len(s.msOrder) > maxTrackedEntries {
+			drop := maxTrackedEntries / 4
+			for _, old := range s.msOrder[:drop] {
+				delete(s.msPaths, old)
+			}
+			s.msOrder = append([]string(nil), s.msOrder[drop:]...)
+		}
 	}
 	s.msPaths[sourceID] = mediaPath
 	s.msMu.Unlock()
+}
+
+func (s *Service) rememberSubtitleOrigPath(rewrittenPath, origPath string) {
+	if rewrittenPath == "" || origPath == "" {
+		return
+	}
+	key := strings.ToLower(path.Clean(rewrittenPath))
+	s.subMu.Lock()
+	if _, exists := s.subPathMap[key]; !exists {
+		s.subOrder = append(s.subOrder, key)
+		if len(s.subOrder) > maxTrackedEntries {
+			drop := maxTrackedEntries / 4
+			for _, old := range s.subOrder[:drop] {
+				delete(s.subPathMap, old)
+			}
+			s.subOrder = append([]string(nil), s.subOrder[drop:]...)
+		}
+	}
+	s.subPathMap[key] = origPath
+	s.subMu.Unlock()
+}
+
+func (s *Service) lookupSubtitleOrigPath(rewrittenPath string) string {
+	key := strings.ToLower(path.Clean(rewrittenPath))
+	s.subMu.RLock()
+	v := s.subPathMap[key]
+	s.subMu.RUnlock()
+	return v
 }
 
 func (s *Service) lookupMediaSource(keys ...string) string {
@@ -383,12 +425,16 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lp := strings.TrimPrefix(target, "file://")
-		relLocal, rerr := filepath.Rel(filepath.Clean(rootPath), filepath.FromSlash(lp))
-		if rerr != nil || strings.HasPrefix(relLocal, "..") {
+		absRoot, aerr := filepath.Abs(rootPath)
+		if aerr != nil {
+			absRoot = filepath.Clean(rootPath)
+		}
+		relLocal, rerr := filepath.Rel(absRoot, filepath.FromSlash(lp))
+		if rerr != nil || relLocal == ".." || strings.HasPrefix(relLocal, ".."+string(filepath.Separator)) {
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
 		}
-		safe, err := storage.SafeJoin(rootPath, filepath.ToSlash(relLocal))
+		safe, err := storage.SafeJoin(absRoot, filepath.ToSlash(relLocal))
 		if err != nil {
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
@@ -581,14 +627,33 @@ var (
 	reEmbyBaseHTMLPlayer = regexp.MustCompile(`(?i)^/web/modules/htmlvideoplayer/basehtmlplayer\.js$`)
 	reFNTVStream         = regexp.MustCompile(`^/v/api/v1/stream$`)
 
-	reEmbyImage        = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Images(/.*)?$`)
-	reFNTVImage        = regexp.MustCompile(`^/v/api/v1/sys/img/[\d\w]{2}/[\d\w]{2}/[\d\w]+\.[\d\w]+$`)
-	reEmbySubtitle     = regexp.MustCompile(`(?i)^(/emby)?/Videos/.+/Subtitles/.+/Stream\.(ass|ssa|srt|vtt)?$`)
-	reEmbySubtitleList = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+/[\w-]+/subtitles$`)
-	reFNTVSubtitle     = regexp.MustCompile(`^/v/api/v1/subtitle/dl/[\d\w]+$`)
+	reEmbyImage    = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Images(/.*)?$`)
+	reFNTVImage    = regexp.MustCompile(`^/v/api/v1/sys/img/[\d\w]{2}/[\d\w]{2}/[\d\w]+\.[\d\w]+$`)
+	reEmbySubtitle = regexp.MustCompile(`(?i)^(/emby)?/Videos/.+/Subtitles/.+/Stream(\.(ass|ssa|srt|vtt))?$`)
+	reFNTVSubtitle = regexp.MustCompile(`^/v/api/v1/subtitle/dl/[\d\w]+$`)
 )
 
 const mwSrcExtQuery = "_mw_src_ext"
+
+var imageResizeParams = map[string]bool{
+	"maxwidth": true, "maxheight": true, "fillwidth": true, "fillheight": true,
+	"width": true, "height": true, "quality": true, "percentplayed": true,
+}
+
+func hasMediaServerCredential(r *http.Request) bool {
+	q := r.URL.Query()
+	for _, k := range []string{"api_key", "X-Emby-Token", "X-Plex-Token"} {
+		if strings.TrimSpace(q.Get(k)) != "" {
+			return true
+		}
+	}
+	for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie"} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // NewProxyHandler returns the full MediaWarp-compatible HTTP handler (Emby / Jellyfin / FNTV / Plex)
 // with 302 hijacking, L1/L2 image & subtitle caches, and dynamic SRT/VTT -> ASS subtitle transcoding.
@@ -622,24 +687,31 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
 		}
+		isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
 		// 1. Poster / image L1+L2 cache (Emby, Jellyfin, FNTV)
-		if r.Method == http.MethodGet && mw.ImageCacheEnabled && (reEmbyImage.MatchString(r.URL.Path) || reFNTVImage.MatchString(r.URL.Path)) {
-			s.handleCachedImage(w, r, target, mw)
+		if isReadMethod && mw.ImageCacheEnabled && (reEmbyImage.MatchString(r.URL.Path) || reFNTVImage.MatchString(r.URL.Path)) {
+			s.handleCachedImage(w, r, target, rp, mw)
 			return
 		}
 		// 2. Subtitle cache & dynamic SRT/VTT -> ASS transcoding (Emby, Jellyfin, FNTV)
-		if r.Method == http.MethodGet && (reEmbySubtitle.MatchString(r.URL.Path) || reEmbySubtitleList.MatchString(r.URL.Path) || reFNTVSubtitle.MatchString(r.URL.Path)) {
+		// Note: subtitle listing endpoint (/subtitles) is NOT cached so newly added subtitles appear immediately.
+		if isReadMethod && (reEmbySubtitle.MatchString(r.URL.Path) || reFNTVSubtitle.MatchString(r.URL.Path)) {
 			if mw.SubtitleCacheEnabled || mw.SubtitleTranscodeEnabled {
-				s.handleSubtitle(w, r, target, mw)
+				s.handleSubtitle(w, r, target, rp, mw)
 				return
 			}
 		}
-		// 3. 302 hijack ONLY for paths cached from authenticated upstream PlaybackInfo responses.
-		isStreamReq := reEmbyStream.MatchString(r.URL.Path) || reEmbyDownload.MatchString(r.URL.Path) || strings.Contains(strings.ToLower(r.URL.Path), "/library/parts/")
-		if isStreamReq {
+		// 3. 302 hijack ONLY for GET/HEAD with valid media server credentials or trusted LAN bypass.
+		isStreamReq := isReadMethod && (reEmbyStream.MatchString(r.URL.Path) || reEmbyDownload.MatchString(r.URL.Path) || strings.Contains(strings.ToLower(r.URL.Path), "/library/parts/"))
+		if isStreamReq && (hasMediaServerCredential(r) || (mw.LanBypass && isPrivateIP(r.RemoteAddr))) {
 			msID := r.URL.Query().Get("MediaSourceId")
 			itemID := extractVideoItemID(r.URL.Path)
-			candidate := s.lookupMediaSource(itemID+"|"+msID, msID, itemID)
+			var candidate string
+			if msID != "" {
+				candidate = s.lookupMediaSource(itemID+"|"+msID, msID)
+			} else if itemID != "" {
+				candidate = s.lookupMediaSource(itemID)
+			}
 			if candidate != "" && !strings.Contains(candidate, "..") {
 				if u, ok := s.resolveStreamRedirect(r.Context(), candidate, mw); ok {
 					s.redirected302.Add(1)
@@ -653,16 +725,45 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 	})
 }
 
-func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *CachedResponse, cacheHeader string) {
-	if resp.ETag != "" {
-		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == resp.ETag {
-			w.Header().Set("ETag", resp.ETag)
-			if cacheHeader != "" {
-				w.Header().Set("X-Cirro-Cache", cacheHeader)
-			}
-			w.WriteHeader(http.StatusNotModified)
-			return
+func matchIfNoneMatch(headerVal, etag string) bool {
+	h := strings.TrimSpace(headerVal)
+	e := strings.TrimSpace(etag)
+	if h == "" || e == "" {
+		return false
+	}
+	if h == "*" {
+		return true
+	}
+	stripWeak := func(s string) string {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+			s = strings.TrimSpace(s[2:])
 		}
+		return s
+	}
+	targetTag := stripWeak(e)
+	for _, part := range strings.Split(h, ",") {
+		if stripWeak(part) == targetTag {
+			return true
+		}
+	}
+	return false
+}
+
+func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *CachedResponse, cacheHeader string) {
+	if resp.ETag != "" && matchIfNoneMatch(r.Header.Get("If-None-Match"), resp.ETag) {
+		w.Header().Set("ETag", resp.ETag)
+		if cc := resp.Header.Get("Cache-Control"); cc != "" {
+			w.Header().Set("Cache-Control", cc)
+		}
+		if vary := resp.Header.Get("Vary"); vary != "" {
+			w.Header().Set("Vary", vary)
+		}
+		if cacheHeader != "" {
+			w.Header().Set("X-Cirro-Cache", cacheHeader)
+		}
+		w.WriteHeader(http.StatusNotModified)
+		return
 	}
 	for k, vals := range resp.Header {
 		for _, v := range vals {
@@ -677,15 +778,30 @@ func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *Cache
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(resp.Body)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(resp.Body)
+	}
+}
+
+var errUpstreamTooLarge = fmt.Errorf("upstream response exceeds cache size limit")
+
+func joinUpstreamPath(basePath, reqPath string) string {
+	bp := strings.TrimSuffix(basePath, "/")
+	if bp == "" || bp == "/" {
+		return reqPath
+	}
+	if strings.HasPrefix(reqPath, bp+"/") || reqPath == bp {
+		return reqPath
+	}
+	return bp + "/" + strings.TrimPrefix(reqPath, "/")
 }
 
 func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *http.Request, overridePath string, overrideRawQuery string, forceIdentity bool) (*http.Response, []byte, error) {
 	u := *target
 	if overridePath != "" {
-		u.Path = overridePath
+		u.Path = joinUpstreamPath(target.Path, overridePath)
 	} else {
-		u.Path = origReq.URL.Path
+		u.Path = joinUpstreamPath(target.Path, origReq.URL.Path)
 	}
 	u.RawQuery = overrideRawQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -715,7 +831,8 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 	defer resp.Body.Close()
 
 	var reader io.Reader = resp.Body
-	if forceIdentity && strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if forceIdentity && enc == "gzip" {
 		gr, gerr := gzip.NewReader(resp.Body)
 		if gerr != nil {
 			return resp, nil, gerr
@@ -730,20 +847,45 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 		return resp, nil, rerr
 	}
 	if len(body) > maxBuf {
-		return resp, nil, fmt.Errorf("upstream response exceeds %d bytes", maxBuf)
+		return resp, nil, errUpstreamTooLarge
 	}
 	return resp, body, nil
 }
 
-func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, target *url.URL, mw store.MediaWarpSettings) {
-	cacheKey := BuildMediaCacheKey(r.URL, "")
+func stripImageResizeQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawQuery
+	}
+	for k := range q {
+		if imageResizeParams[strings.ToLower(k)] {
+			q.Del(k)
+		}
+	}
+	return q.Encode()
+}
+
+func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
+	rawQuery := r.URL.RawQuery
+	if mw.ImageOriginal {
+		rawQuery = stripImageResizeQuery(rawQuery)
+	}
+	normURL := *r.URL
+	normURL.RawQuery = rawQuery
+	cacheKey := BuildMediaCacheKey(&normURL, "")
 	if hit, status := s.imageCache.Get(cacheKey); hit != nil {
 		writeCachedHTTPResponse(w, r, hit, status)
 		return
 	}
 	ttl := ParseCacheDuration(mw.ImageCacheTTL, 72*time.Hour)
 	val, err, _ := s.cacheSF.Do("img|"+cacheKey, func() (any, error) {
-		upResp, body, ferr := s.fetchUpstream(r.Context(), target, r, r.URL.Path, r.URL.RawQuery, false)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// Always request identity/decompressed bytes so br/gzip never poisons other clients.
+		upResp, body, ferr := s.fetchUpstream(bgCtx, target, r, r.URL.Path, rawQuery, true)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -753,7 +895,9 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 			ETag:       strings.TrimSpace(upResp.Header.Get("ETag")),
 			Body:       body,
 		}
-		if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 {
+		enc := strings.ToLower(strings.TrimSpace(item.Header.Get("Content-Encoding")))
+		canCache := upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 && (enc == "" || enc == "identity")
+		if canCache {
 			if item.ETag == "" {
 				item.ETag = makeBodyETag(body)
 				item.Header.Set("ETag", item.ETag)
@@ -763,13 +907,18 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 		return item, nil
 	})
 	if err != nil {
+		if err == errUpstreamTooLarge {
+			r.Host = target.Host
+			rp.ServeHTTP(w, r)
+			return
+		}
 		http.Error(w, "image upstream failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	writeCachedHTTPResponse(w, r, val.(*CachedResponse), "MISS")
 }
 
-func rewriteUpstreamSubtitleTarget(r *http.Request) (upPath string, upQuery string) {
+func (s *Service) rewriteUpstreamSubtitleTarget(r *http.Request) (upPath string, upQuery string) {
 	upPath = r.URL.Path
 	q := r.URL.Query()
 	srcExt := strings.ToLower(strings.TrimSpace(q.Get(mwSrcExtQuery)))
@@ -779,12 +928,17 @@ func rewriteUpstreamSubtitleTarget(r *http.Request) (upPath string, upQuery stri
 			upPath = upPath[:len(upPath)-len(".ass")] + "." + srcExt
 		}
 		q.Del(mwSrcExtQuery)
+		return upPath, q.Encode()
+	}
+	// Fallback lookup if player stripped _mw_src_ext query parameter.
+	if orig := s.lookupSubtitleOrigPath(upPath); orig != "" {
+		return orig, q.Encode()
 	}
 	return upPath, q.Encode()
 }
 
-func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, mw store.MediaWarpSettings) {
-	upPath, upQuery := rewriteUpstreamSubtitleTarget(r)
+func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
+	upPath, upQuery := s.rewriteUpstreamSubtitleTarget(r)
 	normURL := *r.URL
 	normURL.Path = upPath
 	normURL.RawQuery = upQuery
@@ -805,13 +959,17 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	}
 
 	load := func() (*CachedResponse, error) {
-		upResp, body, ferr := s.fetchUpstream(r.Context(), target, r, upPath, upQuery, true)
+		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		upResp, body, ferr := s.fetchUpstream(bgCtx, target, r, upPath, upQuery, true)
 		if ferr != nil {
 			return nil, ferr
 		}
 		hdr := cloneCleanHeader(upResp.Header)
 		etag := strings.TrimSpace(upResp.Header.Get("ETag"))
-		if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && mw.SubtitleTranscodeEnabled {
+		enc := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Encoding")))
+		isPlain := enc == "" || enc == "identity"
+		if isPlain && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && mw.SubtitleTranscodeEnabled {
 			if transcoded, kind, changed := TranscodeSubtitleToASS(body, mw); changed {
 				body = transcoded
 				hdr.Set("Content-Type", "text/x-ssa; charset=utf-8")
@@ -829,7 +987,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			ETag:       etag,
 			Body:       body,
 		}
-		if mw.SubtitleCacheEnabled && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 {
+		if isPlain && mw.SubtitleCacheEnabled && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 {
 			if item.ETag == "" {
 				item.ETag = makeBodyETag(body)
 				item.Header.Set("ETag", item.ETag)
@@ -851,6 +1009,11 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		item, err = load()
 	}
 	if err != nil {
+		if err == errUpstreamTooLarge {
+			r.Host = target.Host
+			rp.ServeHTTP(w, r)
+			return
+		}
 		http.Error(w, "subtitle upstream failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -900,26 +1063,11 @@ func (s *Service) rewriteFNTVStream(resp *http.Response, mw store.MediaWarpSetti
 	}
 	redirectURL, matched := s.resolveStreamRedirect(resp.Request.Context(), filePath, mw)
 	if !matched || redirectURL == "" {
-		// Also check if direct_link_qualities[0].url itself points to our /play/ gateway or .strm URL
 		if qs, ok := data["direct_link_qualities"].([]any); ok && len(qs) > 0 {
 			if q0, ok := qs[0].(map[string]any); ok {
 				if uStr, _ := q0["url"].(string); strings.Contains(uStr, "/play/") {
-					if u, err := url.Parse(uStr); err == nil {
-						if strings.HasPrefix(u.Path, "/play/id/") {
-							parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/id/"), "/", 2)
-							if len(parts) == 2 {
-								if finalU, err := s.resolveCachedURL(resp.Request.Context(), parts[0], "", parts[1]); err == nil {
-									redirectURL, matched = finalU, true
-								}
-							}
-						} else if strings.HasPrefix(u.Path, "/play/path/") {
-							parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/path/"), "/", 2)
-							if len(parts) == 2 {
-								if finalU, err := s.resolveCachedURL(resp.Request.Context(), parts[0], "/"+parts[1], ""); err == nil {
-									redirectURL, matched = finalU, true
-								}
-							}
-						}
+					if finalU, ok := s.resolveOwnPlayURL(resp.Request.Context(), uStr); ok {
+						redirectURL, matched = finalU, true
 					}
 				}
 			}
@@ -954,42 +1102,115 @@ func extractVideoItemID(urlPath string) string {
 	return ""
 }
 
-// resolveStreamRedirect turns a .strm path (or mapped cloud path) into a final 302 URL.
-// Returns ("", false) for normal local media files so they proxy through untouched.
+func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	effPath := u.Path
+	if strings.HasPrefix(effPath, "/play/s/") {
+		segs := strings.SplitN(strings.TrimPrefix(effPath, "/play/s/"), "/", 4)
+		if len(segs) < 4 {
+			return "", false
+		}
+		effPath = "/play/" + segs[2] + "/" + segs[3]
+	}
+	if strings.HasPrefix(effPath, "/play/id/") {
+		parts := strings.SplitN(strings.TrimPrefix(effPath, "/play/id/"), "/", 3)
+		if len(parts) >= 2 {
+			if target, err := s.resolveCachedURL(ctx, parts[0], "", parts[1]); err == nil && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")) {
+				return target, true
+			}
+		}
+	} else if strings.HasPrefix(effPath, "/play/path/") {
+		parts := strings.SplitN(strings.TrimPrefix(effPath, "/play/path/"), "/", 2)
+		if len(parts) == 2 {
+			if target, err := s.resolveCachedURL(ctx, parts[0], "/"+parts[1], ""); err == nil && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")) {
+				return target, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string {
+	cur := rawURL
+	c := &http.Client{
+		Timeout: 6 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	for hop := 0; hop < 3; hop++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
+		if err != nil {
+			return cur
+		}
+		req.Header.Set("Range", "bytes=0-0")
+		resp, err := c.Do(req)
+		if err != nil {
+			return cur
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return cur
+			}
+			if u, perr := url.Parse(loc); perr == nil && (u.Scheme == "http" || u.Scheme == "https") {
+				cur = u.String()
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
 func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, mw store.MediaWarpSettings) (string, bool) {
 	if strings.HasSuffix(strings.ToLower(mediaPath), ".strm") {
 		if raw, err := os.ReadFile(mediaPath); err == nil {
 			line := strings.TrimSpace(string(raw))
 			if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
-				// If it points to our own /play/ gateway, resolve directly to avoid extra hop.
-				if u, err := url.Parse(line); err == nil && (strings.HasPrefix(u.Path, "/play/id/") || strings.HasPrefix(u.Path, "/play/path/")) {
-					if strings.HasPrefix(u.Path, "/play/id/") {
-						parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/id/"), "/", 2)
-						if len(parts) == 2 {
-							if target, err := s.resolveCachedURL(ctx, parts[0], "", parts[1]); err == nil && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")) {
-								return target, true
-							}
+				if strings.Contains(line, "/play/") {
+					if target, ok := s.resolveOwnPlayURL(ctx, line); ok {
+						if mw.StrmFinalURL {
+							return s.followFinalRedirect(ctx, target), true
 						}
-					} else {
-						parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/path/"), "/", 2)
-						if len(parts) == 2 {
-							if target, err := s.resolveCachedURL(ctx, parts[0], "/"+parts[1], ""); err == nil && (strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")) {
-								return target, true
-							}
-						}
+						return target, true
 					}
+				}
+				if mw.StrmFinalURL {
+					return s.followFinalRedirect(ctx, line), true
 				}
 				return line, true
 			}
 		}
 	}
-	// Try configured PathMappings for cloud-mapped paths.
+	// Boundary-aware longest-prefix matching for PathMappings.
+	var best store.PathMapping
+	bestLen := -1
+	normMedia := strings.ReplaceAll(mediaPath, "\\", "/")
 	for _, m := range mw.PathMappings {
-		if m.ServerPrefix != "" && strings.HasPrefix(mediaPath, m.ServerPrefix) {
-			rel := m.StoragePrefix + strings.TrimPrefix(mediaPath, m.ServerPrefix)
-			if u, err := s.resolveCachedURL(ctx, m.StorageID, rel, ""); err == nil && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
-				return u, true
+		sp := strings.TrimSuffix(strings.ReplaceAll(m.ServerPrefix, "\\", "/"), "/")
+		if sp == "" || m.StorageID == "" {
+			continue
+		}
+		if normMedia == sp || strings.HasPrefix(normMedia, sp+"/") {
+			if len(sp) > bestLen {
+				bestLen = len(sp)
+				best = m
 			}
+		}
+	}
+	if bestLen >= 0 {
+		sp := strings.TrimSuffix(strings.ReplaceAll(best.ServerPrefix, "\\", "/"), "/")
+		rel := path.Clean(strings.TrimSuffix(best.StoragePrefix, "/") + "/" + strings.TrimPrefix(strings.TrimPrefix(normMedia, sp), "/"))
+		if u, err := s.resolveCachedURL(ctx, best.StorageID, rel, ""); err == nil && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
+			if mw.StrmFinalURL {
+				return s.followFinalRedirect(ctx, u), true
+			}
+			return u, true
 		}
 	}
 	return "", false
@@ -998,24 +1219,51 @@ func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, m
 func readBody(resp *http.Response) ([]byte, bool, error) {
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	if enc != "" && enc != "gzip" && enc != "identity" {
-		// Leave unsupported encodings (br/zstd/deflate) untouched.
 		return nil, false, nil
 	}
-	defer resp.Body.Close()
-	var reader io.Reader = resp.Body
+	const maxBuf = 8 << 20
 	if enc == "gzip" {
-		gr, err := gzip.NewReader(resp.Body)
+		rawAll, err := io.ReadAll(io.LimitReader(resp.Body, maxBuf+1))
 		if err != nil {
+			_ = resp.Body.Close()
 			return nil, false, err
 		}
+		if len(rawAll) > maxBuf {
+			// Restore original gzip stream intact so ReverseProxy forwards it cleanly.
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(rawAll), resp.Body), resp.Body}
+			return nil, false, nil
+		}
+		_ = resp.Body.Close()
+		gr, err := gzip.NewReader(bytes.NewReader(rawAll))
+		if err != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(rawAll))
+			return nil, false, nil
+		}
 		defer gr.Close()
-		reader = gr
+		b, err := io.ReadAll(io.LimitReader(gr, maxBuf+1))
+		if err != nil || len(b) > maxBuf {
+			resp.Body = io.NopCloser(bytes.NewReader(rawAll))
+			return nil, false, nil
+		}
+		return b, true, nil
 	}
-	const maxBuf = 8 << 20
-	b, err := io.ReadAll(io.LimitReader(reader, maxBuf+1))
-	if err != nil || len(b) > maxBuf {
-		return nil, false, fmt.Errorf("response body too large or unreadable")
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBuf+1))
+	if err != nil {
+		_ = resp.Body.Close()
+		return nil, false, err
 	}
+	if len(b) > maxBuf {
+		// Restore full stream intact so ReverseProxy forwards oversized body cleanly.
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(b), resp.Body), resp.Body}
+		return nil, false, nil
+	}
+	_ = resp.Body.Close()
 	return b, true, nil
 }
 
@@ -1029,7 +1277,10 @@ func writeBody(resp *http.Response, body []byte) {
 
 func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings) error {
 	raw, modifiable, err := readBody(resp)
-	if err != nil || !modifiable {
+	if err != nil {
+		return err
+	}
+	if !modifiable {
 		return nil
 	}
 	var payload map[string]any
@@ -1038,6 +1289,10 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 		return nil
 	}
 	itemID := extractVideoItemID(resp.Request.URL.Path)
+	embyPrefix := ""
+	if strings.HasPrefix(strings.ToLower(resp.Request.URL.Path), "/emby/") {
+		embyPrefix = "/emby"
+	}
 	if sources, ok := payload["MediaSources"].([]any); ok {
 		for _, item := range sources {
 			ms, ok := item.(map[string]any)
@@ -1056,7 +1311,6 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 				if itemID != "" {
 					s.rememberMediaSource(itemID, msPath)
 				}
-				// Async prewarm caches direct URL WITHOUT sending playback progress (SmartStrm v0.4.9).
 				if mw.Prewarm && strings.HasSuffix(strings.ToLower(msPath), ".strm") {
 					go func(mp string) {
 						bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -1080,7 +1334,7 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 						q := u.Query()
 						q.Set("MediaSourceId", msID)
 						q.Set("Static", "true")
-						ms["DirectStreamUrl"] = fmt.Sprintf("/Videos/%s/stream?%s", itemID, q.Encode())
+						ms["DirectStreamUrl"] = fmt.Sprintf("%s/Videos/%s/stream?%s", embyPrefix, itemID, q.Encode())
 					}
 				}
 			}
@@ -1092,7 +1346,7 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 				}
 			}
 			if mw.SubtitleTranscodeEnabled && mw.SubtitleRewritePlaybackInfo {
-				rewriteSubtitleStreamsForASS(ms, mw)
+				s.rewriteSubtitleStreamsForASS(ms, mw)
 			}
 		}
 	}
@@ -1101,7 +1355,7 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 	return nil
 }
 
-func rewriteSubtitleStreamsForASS(ms map[string]any, mw store.MediaWarpSettings) {
+func (s *Service) rewriteSubtitleStreamsForASS(ms map[string]any, mw store.MediaWarpSettings) {
 	streams, ok := ms["MediaStreams"].([]any)
 	if !ok {
 		return
@@ -1132,7 +1386,10 @@ func rewriteSubtitleStreamsForASS(ms map[string]any, mw store.MediaWarpSettings)
 		default:
 			continue
 		}
-		u.Path = u.Path[:len(u.Path)-len("."+srcExt)] + ".ass"
+		origPath := u.Path
+		newPath := u.Path[:len(u.Path)-len("."+srcExt)] + ".ass"
+		s.rememberSubtitleOrigPath(newPath, origPath)
+		u.Path = newPath
 		q := u.Query()
 		q.Set(mwSrcExtQuery, srcExt)
 		u.RawQuery = q.Encode()

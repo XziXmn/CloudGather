@@ -49,6 +49,8 @@ export function FilesView() {
   const [storageId, setStorageId] = useState<string>(savedBrowse.storageId || 'st_123')
   const [pathSegs, setPathSegs] = useState<string[]>(Array.isArray(savedBrowse.pathSegs) ? savedBrowse.pathSegs : ['追番', '2026冬季'])
   const [liveEntries, setLiveEntries] = useState<FileEntry[] | null>(null)
+  const [dirLoading, setDirLoading] = useState(false)
+  const [dirError, setDirError] = useState('')
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<string>(savedBrowse.sortBy || 'name')
   const [typeFilter, setTypeFilter] = useState('all')
@@ -57,7 +59,7 @@ export function FilesView() {
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [mkdirName, setMkdirName] = useState('')
   const [moveOpen, setMoveOpen] = useState(false)
-  const [moveTargetStorage, setMoveTargetStorage] = useState('local-default')
+  const [moveTargetStorage, setMoveTargetStorage] = useState(savedBrowse.storageId || 'st_123')
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
 
@@ -77,10 +79,22 @@ export function FilesView() {
     }
   }, [storages, storageId])
 
+  React.useEffect(() => {
+    setMoveTargetStorage(storageId)
+  }, [storageId])
+
   const reloadLiveDir = React.useCallback(() => {
     if (!backendOnline || !storageId || !storages.some(s => s.id === storageId)) return
     const p = '/' + pathSegs.join('/')
-    api.listFiles(storageId, p).then(list => setLiveEntries(list || [])).catch(() => setLiveEntries([]))
+    setDirLoading(true)
+    setDirError('')
+    api.listFiles(storageId, p)
+      .then(list => setLiveEntries(list || []))
+      .catch((e: any) => {
+        setLiveEntries([])
+        setDirError(e?.message || '读取目录失败')
+      })
+      .finally(() => setDirLoading(false))
   }, [backendOnline, storageId, storages, pathSegs])
 
   React.useEffect(() => {
@@ -92,8 +106,6 @@ export function FilesView() {
   const [rnMode, setRnMode] = useState('meta')
   const [rnSource, setRnSource] = useState('tmdb')
   const [rnLang, setRnLang] = useState('zh-CN')
-  const [rnHideAdult, setRnHideAdult] = useState(true)
-  const [rnProxy, setRnProxy] = useState(true)
   const [rnTemplate, setRnTemplate] = useState('{title} ({year}) - S{season:2}E{episode:2}{ - ,ep_title}')
   const [rnRegexFind, setRnRegexFind] = useState('\\[.*?\\]\\s*')
   const [rnRegexRep, setRnRegexRep] = useState('')
@@ -126,8 +138,17 @@ export function FilesView() {
     try { new RegExp(rnRegexFind, 'g') } catch { regexError = '查找规则格式有误，请检查括号或转义符' }
   }
 
+  const getRenameTargets = () => {
+    const allVideos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    if (selected.size > 0) {
+      const picked = allVideos.filter(f => selected.has(f.id))
+      if (picked.length > 0) return picked
+    }
+    return allVideos
+  }
+
   const curRenamePayload = () => {
-    const videos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    const videos = getRenameTargets()
     return {
       storageId,
       dirPath: '/' + pathSegs.join('/'),
@@ -164,7 +185,7 @@ export function FilesView() {
 
   const computeRename = () => {
     if (backendOnline && serverPreview) return serverPreview
-    const videos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    const videos = getRenameTargets()
     const seen = new Map<string, number>()
     let seq = Number(rnStart) || 1
     const rows = videos.map(f => {
@@ -269,7 +290,7 @@ export function FilesView() {
             onValueChange={setRnMode}
             items={[
               { value: 'meta', label: '影视识别' },
-              { value: 'template', label: '魔法变量' },
+              { value: 'template', label: '模板命名' },
               { value: 'regex', label: '正则替换' },
               { value: 'seq', label: '顺序命名' },
             ]}
@@ -372,10 +393,6 @@ export function FilesView() {
                       { value: 'ja-JP', label: '日文原名' },
                     ]}
                   />
-                </div>
-                <div>
-                  <SwitchRow title="过滤成人内容" checked={rnHideAdult} onCheckedChange={setRnHideAdult} />
-                  <SwitchRow title="使用网络代理" checked={rnProxy} onCheckedChange={setRnProxy} />
                 </div>
               </>
             )}
@@ -568,14 +585,27 @@ export function FilesView() {
                   toast.success(`已运行「${matchedTask.name}」当前目录`)
                 }}
               >
-                运行当前
+                运行当前目录
               </KButton>
             ) : null
           })()}
+          <KButton variant="outline" size="sm" onClick={() => void copyText('/' + pathSegs.join('/'), '已复制当前路径')}>
+            复制路径
+          </KButton>
           <KButton variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>
             <Plus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
-          <KButton variant="outline" size="sm" onClick={() => setRenameOpen(true)}>
+          <KButton
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setRnSkipped(new Set())
+              setPickedMeta(null)
+              setIdResults([])
+              setServerPreview(null)
+              setRenameOpen(true)
+            }}
+          >
             <MagicWand className="h-3.5 w-3.5" /> 批量重命名
           </KButton>
           <KButton
@@ -589,7 +619,7 @@ export function FilesView() {
               })
             }
           >
-            设为任务
+            以此新建任务
           </KButton>
         </div>
       </div>
@@ -721,20 +751,36 @@ export function FilesView() {
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
-            {items.map(f => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => f.isDir && setPathSegs(p => [...p, f.name])}
-                className="flex flex-col gap-2 rounded-xl border border-border bg-subtle p-3 text-left transition-colors hover:border-primary/40"
-              >
-                <div className="grid h-20 place-items-center rounded-lg bg-card text-muted-foreground">
-                  {f.isDir ? <FolderSimple className="h-6 w-6 primary-text" weight="duotone" /> : f.kind === 'video' ? <FilmStrip className="h-6 w-6" weight="duotone" /> : <ClosedCaptioning className="h-6 w-6" />}
+            {items.map(f => {
+              const checked = selected.has(f.id)
+              return (
+                <div
+                  key={f.id}
+                  onClick={() => f.isDir ? setPathSegs(p => [...p, f.name]) : setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })}
+                  className={cn(
+                    'relative flex cursor-pointer flex-col gap-2 rounded-xl border bg-subtle p-3 text-left transition-colors hover:border-primary/40',
+                    checked ? 'border-primary bg-primary-soft/40' : 'border-border',
+                  )}
+                >
+                  <div className="absolute left-2.5 top-2.5 z-10" onClick={e => e.stopPropagation()}>
+                    <KCheckbox checked={checked} onCheckedChange={() => setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })} />
+                  </div>
+                  <div className="grid h-20 place-items-center overflow-hidden rounded-lg bg-card text-muted-foreground">
+                    {f.thumbUrl ? (
+                      <img src={f.thumbUrl} alt={f.name} className="h-full w-full object-cover" loading="lazy" />
+                    ) : f.isDir ? (
+                      <FolderSimple className="h-6 w-6 primary-text" weight="duotone" />
+                    ) : f.kind === 'video' ? (
+                      <FilmStrip className="h-6 w-6" weight="duotone" />
+                    ) : (
+                      <ClosedCaptioning className="h-6 w-6" />
+                    )}
+                  </div>
+                  <span className="truncate text-[13px] font-medium text-foreground">{f.name}</span>
+                  <span className="text-[11.5px] text-muted-foreground num">{f.size} · {f.mtime}</span>
                 </div>
-                <span className="truncate text-[13px] font-medium text-foreground">{f.name}</span>
-                <span className="text-[11.5px] text-muted-foreground num">{f.size} · {f.mtime}</span>
-              </button>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>
@@ -817,8 +863,9 @@ export function FilesView() {
       >
         <div className="space-y-3 p-5">
           <div className="space-y-1">
-            <label className="text-[12.5px] font-medium text-muted-foreground">目标存储</label>
+            <label className="text-[12.5px] font-medium text-muted-foreground">目标存储（当前仅支持在同一存储内移动）</label>
             <KSelect
+              disabled={backendOnline}
               value={moveTargetStorage}
               onValueChange={setMoveTargetStorage}
               options={storages.map(s => ({ value: s.id, label: s.name }))}

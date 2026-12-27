@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -426,7 +427,22 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			if strings.Contains(line, "/play/path/") {
 				parts := strings.SplitN(line[strings.Index(line, "/play/path/")+len("/play/path/"):], "/", 2)
 				if len(parts) == 2 {
-					remoteTarget = "/" + strings.Split(parts[1], "?")[0]
+					rawP := strings.Split(parts[1], "?")[0]
+					if unesc, uerr := url.PathUnescape(rawP); uerr == nil {
+						rawP = unesc
+					}
+					remoteTarget = "/" + strings.TrimPrefix(rawP, "/")
+				}
+			} else if strings.Contains(line, "/play/id/") {
+				// Lookup original remote path from file_states when possible in fileid mode.
+				parts := strings.SplitN(line[strings.Index(line, "/play/id/")+len("/play/id/"):], "/", 2)
+				if len(parts) == 2 {
+					fid := strings.Split(parts[1], "?")[0]
+					var foundRel string
+					_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
+					if foundRel != "" {
+						remoteTarget = filepath.ToSlash(filepath.Join(best.SrcPath, strings.TrimSuffix(strings.TrimPrefix(foundRel, best.DstPath), ".strm")))
+					}
 				}
 			}
 		}
@@ -561,7 +577,7 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 // @name         Cirro 助手 - 网盘转存自动触发任务
 // @namespace    https://github.com/XziXmn/CloudGather
 // @version      2.0.0
-// @description  在夸克/115/天翼网页端转存成功后自动推送 web_save 回调至 Cirro
+// @description  在夸克 / 115 / 天翼网页端转存后自动通知 Cirro 触发任务（可配合 OpenList 挂载使用）
 // @match        *://pan.quark.cn/*
 // @match        *://115.com/*
 // @match        *://cloud.189.cn/*

@@ -45,6 +45,8 @@ export function App() {
   } = useApp()
 
   const hasCleanupDot = cleanupQueue.some(c => c.status === 'ready')
+  const [authChecked, setAuthChecked] = React.useState(false)
+  const [authEnabled, setAuthEnabled] = React.useState(false)
   const [authNeeded, setAuthNeeded] = React.useState(false)
   const [loginPw, setLoginPw] = React.useState('')
   const [loginBusy, setLoginBusy] = React.useState(false)
@@ -52,10 +54,29 @@ export function App() {
   React.useEffect(() => {
     api.authMe()
       .then(res => {
+        setAuthEnabled(!!res.authEnabled)
         if (res.authEnabled && !res.authenticated) setAuthNeeded(true)
       })
       .catch(() => {})
+      .finally(() => setAuthChecked(true))
+    const onUnauthorized = () => {
+      setAuthEnabled(true)
+      setAuthNeeded(true)
+    }
+    window.addEventListener('cirro:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('cirro:unauthorized', onUnauthorized)
   }, [])
+
+  if (!authChecked) {
+    return (
+      <div className="grid min-h-dvh place-items-center bg-background text-muted-foreground">
+        <div className="flex items-center gap-2 text-[13.5px]">
+          <CloudFog className="h-5 w-5 animate-pulse primary-text" weight="duotone" />
+          <span>正在连接 Cirro 服务...</span>
+        </div>
+      </div>
+    )
+  }
 
   if (authNeeded) {
     return (
@@ -149,12 +170,26 @@ export function App() {
             })}
           </nav>
 
-          {/* Right: 4 Palette Swatches */}
-          <div
-            className="flex items-center gap-1.5 rounded-full border border-border bg-card px-2 py-1"
-            role="group"
-            aria-label="切换配色方案"
-          >
+          {/* Right: 4 Palette Swatches + optional Logout */}
+          <div className="flex items-center gap-2">
+            {authEnabled && (
+              <button
+                type="button"
+                title="退出登录"
+                onClick={async () => {
+                  try { await api.logout() } catch { /* ignore */ }
+                  setAuthNeeded(true)
+                }}
+                className="pressable rounded-lg border border-border bg-card px-2.5 py-1 text-[12px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                退出
+              </button>
+            )}
+            <div
+              className="flex items-center gap-1.5 rounded-full border border-border bg-card px-2 py-1"
+              role="group"
+              aria-label="切换配色方案"
+            >
             {PALETTES.map(p => {
               const active = palette === p.id
               return (
@@ -176,6 +211,7 @@ export function App() {
                 </button>
               )
             })}
+            </div>
           </div>
         </div>
       </header>
@@ -232,6 +268,8 @@ export function App() {
 
       <Toaster
         position="bottom-center"
+        richColors
+        closeButton
         toastOptions={{
           style: {
             background: 'hsl(var(--card))',

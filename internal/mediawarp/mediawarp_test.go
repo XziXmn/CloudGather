@@ -2,6 +2,7 @@ package mediawarp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -480,7 +481,7 @@ func TestSubtitleSRTAndVTT2ASSAndEncodings(t *testing.T) {
 	if !strings.Contains(ass, "Style: Default,楷体,20") {
 		t.Fatalf("expected default MediaWarp style in ASS, got:\n%s", ass)
 	}
-	if !strings.Contains(ass, `Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H332211&}第二行{\i0}`) {
+	if !strings.Contains(ass, `Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H332211&}第二行{\c}{\i0}`) {
 		t.Fatalf("unexpected converted SRT->ASS dialogue:\n%s", ass)
 	}
 
@@ -652,5 +653,188 @@ func TestMediaWarpSubtitleCacheTranscodeAndPlaybackInfo(t *testing.T) {
 	st := svc.Stats()
 	if st.SubtitleMemHits != 2 || st.SubtitleTranscoded != 3 || st.SubtitleMisses != 3 {
 		t.Fatalf("unexpected subtitle stats: %+v", st)
+	}
+}
+
+func TestMediaWarp302AuthGuard(t *testing.T) {
+	dir := t.TempDir()
+	strmFile := filepath.Join(dir, "Movie.strm")
+	_ = os.WriteFile(strmFile, []byte("https://cdn.example/secret.mkv"), 0o644)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "PlaybackInfo") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{{"Id": "ms1", "Path": strmFile}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(dir, "auth.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.LanBypass = false
+	mw.Prewarm = false
+	u, _ := url.Parse(upstream.URL)
+	h := svc.NewProxyHandler(u, mw)
+
+	// Warm msPaths via PlaybackInfo
+	recPB := httptest.NewRecorder()
+	reqPB := httptest.NewRequest(http.MethodGet, "/emby/Items/42/PlaybackInfo", nil)
+	h.ServeHTTP(recPB, reqPB)
+
+	// Anonymous public request WITHOUT credential MUST NOT receive 302 redirect
+	recAnon := httptest.NewRecorder()
+	reqAnon := httptest.NewRequest(http.MethodGet, "/emby/Videos/42/stream?MediaSourceId=ms1", nil)
+	reqAnon.RemoteAddr = "203.0.113.55:4444"
+	h.ServeHTTP(recAnon, reqAnon)
+	if recAnon.Code == http.StatusFound {
+		t.Fatalf("anonymous public request must NOT hijack 302 direct URL")
+	}
+
+	// Authenticated request WITH api_key gets 302
+	recAuth := httptest.NewRecorder()
+	reqAuth := httptest.NewRequest(http.MethodGet, "/emby/Videos/42/stream?MediaSourceId=ms1&api_key=valid", nil)
+	reqAuth.RemoteAddr = "203.0.113.55:4444"
+	h.ServeHTTP(recAuth, reqAuth)
+	if recAuth.Code != http.StatusFound || recAuth.Header().Get("Location") != "https://cdn.example/secret.mkv" {
+		t.Fatalf("expected 302 for authenticated request, got %d %q", recAuth.Code, recAuth.Header().Get("Location"))
+	}
+}
+
+func TestMediaWarpImageOriginalAndContentEncodingIsolation(t *testing.T) {
+	var calls atomic.Int32
+	var lastQuery atomic.Value
+	var lastAE atomic.Value
+	imgBytes := bytes.Repeat([]byte{0xFF, 0xD8, 0xFF, 0xE1}, 64)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		lastQuery.Store(r.URL.RawQuery)
+		lastAE.Store(r.Header.Get("Accept-Encoding"))
+		// Return gzip-encoded payload to verify transparent decompression before caching
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		_, _ = gw.Write(imgBytes)
+		_ = gw.Close()
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(t.TempDir(), "orig.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.ImageCacheEnabled = true
+	mw.ImageDiskEnabled = false
+	mw.ImageOriginal = true
+	u, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxy.Close()
+
+	// Client 1 requests br encoding with maxWidth=300
+	req1, _ := http.NewRequest(http.MethodGet, proxy.URL+"/Items/77/Images/Primary?maxWidth=300&quality=70", nil)
+	req1.Header.Set("Accept-Encoding", "br, gzip")
+	r1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if gotQ := lastQuery.Load().(string); strings.Contains(gotQ, "maxWidth") || strings.Contains(gotQ, "quality") {
+		t.Fatalf("ImageOriginal should strip resize query params, got %q", gotQ)
+	}
+	if gotAE := lastAE.Load().(string); gotAE != "identity" {
+		t.Fatalf("expected upstream Accept-Encoding=identity, got %q", gotAE)
+	}
+	if r1.Header.Get("Content-Encoding") != "" || !bytes.Equal(b1, imgBytes) {
+		t.Fatalf("expected decompressed plain image bytes cached, enc=%q len=%d", r1.Header.Get("Content-Encoding"), len(b1))
+	}
+
+	// Client 2 with different maxWidth & plain Accept-Encoding hits SAME cached original
+	req2, _ := http.NewRequest(http.MethodGet, proxy.URL+"/Items/77/Images/Primary?MaxWidth=1200", nil)
+	req2.Header.Set("Accept-Encoding", "identity")
+	r2, _ := http.DefaultClient.Do(req2)
+	b2, _ := io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if r2.Header.Get("X-Cirro-Cache") != "HIT-MEM" || calls.Load() != 1 || !bytes.Equal(b2, imgBytes) {
+		t.Fatalf("expected shared HIT-MEM original: cache=%s calls=%d", r2.Header.Get("X-Cirro-Cache"), calls.Load())
+	}
+}
+
+func TestMediaWarpHeadAndWeakETag304(t *testing.T) {
+	if !matchIfNoneMatch(`"other", W/"abc123"`, `"abc123"`) {
+		t.Fatalf("expected weak multi-value ETag match")
+	}
+	if !matchIfNoneMatch(`*`, `"xyz"`) {
+		t.Fatalf("expected wildcard ETag match")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("ETag", `W/"img-v1"`)
+		_, _ = w.Write([]byte("jpegdata"))
+	}))
+	defer upstream.Close()
+	db, _ := store.Open(filepath.Join(t.TempDir(), "etag.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.ImageDiskEnabled = false
+	u, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxy.Close()
+
+	// HEAD populates & returns empty body with Content-Length
+	reqH, _ := http.NewRequest(http.MethodHead, proxy.URL+"/Items/5/Images/Primary", nil)
+	rh, _ := http.DefaultClient.Do(reqH)
+	hb, _ := io.ReadAll(rh.Body)
+	_ = rh.Body.Close()
+	if len(hb) != 0 || rh.Header.Get("Content-Length") != "8" {
+		t.Fatalf("expected empty HEAD body with Content-Length=8, got len=%d cl=%s", len(hb), rh.Header.Get("Content-Length"))
+	}
+
+	// Weak ETag list returns 304
+	req304, _ := http.NewRequest(http.MethodGet, proxy.URL+"/Items/5/Images/Primary", nil)
+	req304.Header.Set("If-None-Match", `"old", "img-v1"`)
+	r304, _ := http.DefaultClient.Do(req304)
+	_ = r304.Body.Close()
+	if r304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 for weak ETag list, got %d", r304.StatusCode)
+	}
+}
+
+func TestSubtitleEdgeCases(t *testing.T) {
+	// 1. Unnumbered SRT with 1-digit millis, HTML entities, </font> reset
+	unnum := []byte("00:00:01,5 --> 00:00:03,20\n<font color='#FF0000'>A &amp; B</font> normal\n")
+	if !IsSRT(unnum) {
+		t.Fatalf("expected unnumbered SRT with 1-digit millis detected")
+	}
+	ass := string(SRT2ASS(unnum, nil))
+	if !strings.Contains(ass, `0:00:01.50,0:00:03.20,Default,,0,0,0,,{\c&H0000FF&}A & B{\c} normal`) {
+		t.Fatalf("unexpected unnumbered SRT->ASS:\n%s", ass)
+	}
+
+	// 2. UTF-16LE without BOM
+	plain := "1\n00:00:01,000 --> 00:00:02,000\nHello UTF16\n"
+	utf16NoBOM := make([]byte, 0, len(plain)*2)
+	for _, r := range plain {
+		utf16NoBOM = append(utf16NoBOM, byte(r), 0)
+	}
+	ass16 := string(SRT2ASS(utf16NoBOM, nil))
+	if !strings.Contains(ass16, "Hello UTF16") {
+		t.Fatalf("expected UTF-16LE no-BOM decoded, got:\n%s", ass16)
+	}
+
+	// 3. VTT inline voice/color tags stripped cleanly
+	vtt := []byte("WEBVTT\n\n00:01.000 --> 00:02.500\n<v Alice><c.yellow>Hi &lt;there&gt;</c></v>\n")
+	assVTT := string(VTT2ASS(vtt, nil))
+	if !strings.Contains(assVTT, "Hi <there>") || strings.Contains(assVTT, "<v Alice>") || strings.Contains(assVTT, "<c.yellow>") {
+		t.Fatalf("expected VTT tags stripped & entities unescaped, got:\n%s", assVTT)
 	}
 }

@@ -124,14 +124,14 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 		return err
 	}
 	if strings.ContainsAny(newName, `/\`) || newName == "" || newName == "." || newName == ".." {
-		return fmt.Errorf("invalid target name: %s", newName)
+		return fmt.Errorf("文件名不合法：%s", newName)
 	}
 	src, err := SafeJoin(l.root, relPath)
 	if err != nil {
 		return err
 	}
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
-		return fmt.Errorf("refusing to modify storage root directory")
+		return fmt.Errorf("安全保护：禁止修改存储根目录")
 	}
 	dstRel := filepath.ToSlash(filepath.Join(filepath.Dir(relPath), newName))
 	dst, err := SafeJoin(l.root, dstRel)
@@ -139,7 +139,7 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 		return err
 	}
 	if _, err := os.Stat(dst); err == nil && src != dst {
-		return fmt.Errorf("target already exists: %s", newName)
+		return fmt.Errorf("已存在同名文件或目录：%s", newName)
 	}
 	return os.Rename(src, dst)
 }
@@ -153,7 +153,7 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 		return err
 	}
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
-		return fmt.Errorf("refusing to modify storage root directory")
+		return fmt.Errorf("安全保护：禁止移动存储根目录")
 	}
 	dstDir, err := SafeJoin(l.root, dstDirRel)
 	if err != nil {
@@ -176,14 +176,14 @@ func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 	for _, rp := range relPaths {
 		trimmed := strings.TrimSpace(rp)
 		if trimmed == "" || trimmed == "/" || trimmed == "." {
-			return fmt.Errorf("refusing to remove storage root directory")
+			return fmt.Errorf("安全保护：禁止删除存储根目录")
 		}
 		full, err := SafeJoin(l.root, trimmed)
 		if err != nil {
 			return err
 		}
 		if full == absRoot {
-			return fmt.Errorf("refusing to remove storage root directory")
+			return fmt.Errorf("安全保护：禁止删除存储根目录")
 		}
 		if err := os.RemoveAll(full); err != nil {
 			return err

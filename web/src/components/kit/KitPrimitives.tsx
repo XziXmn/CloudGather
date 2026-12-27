@@ -75,6 +75,7 @@ export function KSelect(props: {
   options: SelectOption[]
   placeholder?: string
   className?: string
+  disabled?: boolean
   footerAction?: { label: string; onClick: () => void }
 }) {
   return <ShSelect {...props} />
@@ -172,22 +173,24 @@ export function SwitchRow({
   checked,
   onCheckedChange,
   danger,
+  disabled,
 }: {
   title: string
   desc?: string
   checked: boolean
   onCheckedChange: (v: boolean) => void
   danger?: boolean
+  disabled?: boolean
 }) {
   return (
-    <div className="flex items-center justify-between gap-4 border-b border-border/70 py-3 first:pt-0 last:border-b-0 last:pb-0">
+    <div className={cn('flex items-center justify-between gap-4 border-b border-border/70 py-3 last:border-b-0 last:pb-0', disabled && 'opacity-55')}>
       <div className="min-w-0">
         <div className={cn('text-[13.5px] font-medium', danger ? 'destructive-text' : 'text-foreground')}>
           {title}
         </div>
         {desc && <div className="mt-0.5 text-[12.5px] text-muted-foreground">{desc}</div>}
       </div>
-      <KSwitch checked={checked} onCheckedChange={onCheckedChange} aria-label={title} />
+      <KSwitch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} aria-label={title} />
     </div>
   )
 }
@@ -207,20 +210,35 @@ export function ConfirmModal({
   confirmText?: string
   danger?: boolean
   onCancel: () => void
-  onConfirm: () => void
+  onConfirm: () => void | Promise<void>
 }) {
+  const [busy, setBusy] = React.useState(false)
+  React.useEffect(() => {
+    if (!open) setBusy(false)
+  }, [open])
+  const handleConfirm = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await onConfirm()
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <KDialog
       open={open}
-      onOpenChange={v => !v && onCancel()}
+      onOpenChange={v => !v && !busy && onCancel()}
       title={title}
       className="!w-[min(420px,calc(100vw-24px))]"
       footer={
         <>
           <span />
           <div className="flex items-center gap-2">
-            <KButton variant="outline" onClick={onCancel}>取消</KButton>
-            <KButton variant={danger ? 'danger' : 'primary'} onClick={onConfirm}>{confirmText}</KButton>
+            <KButton variant="outline" disabled={busy} onClick={onCancel}>取消</KButton>
+            <KButton variant={danger ? 'danger' : 'primary'} disabled={busy} onClick={() => void handleConfirm()}>
+              {busy ? '处理中...' : confirmText}
+            </KButton>
           </div>
         </>
       }

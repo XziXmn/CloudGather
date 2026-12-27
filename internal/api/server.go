@@ -121,7 +121,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "webhook.test", Domain: "webhook", Summary: "干跑测试外部 Webhook 载荷与任务匹配结果", Perm: bus.PermRead,
+		ID: "webhook.test", Domain: "webhook", Summary: "模拟测试外部 Webhook 通知内容与任务匹配结果（不实际执行任务）", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var wp WebhookPayload
 			if err := json.Unmarshal(raw, &wp); err != nil {
@@ -263,7 +263,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "mediawarp.stats", Domain: "mediawarp", Summary: "查询 MediaWarp 302 命中率与反代状态", Perm: bus.PermRead,
+		ID: "mediawarp.stats", Domain: "mediawarp", Summary: "查询 302 直链命中率、图片/字幕缓存与反代状态", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			mw, _ := s.DB.GetMediaWarpSettings()
 			return map[string]any{"stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}, nil
@@ -292,9 +292,13 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "plugins.list", Domain: "plugin", Summary: "列出全部 9 款扩展插件与配置", Perm: bus.PermRead,
+		ID: "plugins.list", Domain: "plugin", Summary: "列出全部内置插件及其当前配置", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return s.DB.ListPlugins()
+			list, err := s.DB.ListPlugins()
+			for i := range list {
+				list[i].Config = store.MaskExtra(list[i].Config)
+			}
+			return list, err
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -403,6 +407,9 @@ func (s *Server) Handler() http.Handler {
 	// Plugins
 	mux.HandleFunc("/api/v2/plugins", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.DB.ListPlugins()
+		for i := range list {
+			list[i].Config = store.MaskExtra(list[i].Config)
+		}
 		writeResult(w, list, err)
 	})
 	mux.HandleFunc("/api/v2/plugins/", s.handlePluginUpdate)
@@ -439,7 +446,7 @@ func (s *Server) Handler() http.Handler {
 		fileSrv := http.FileServer(http.FS(s.WebFS))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
-				writeJSON(w, 404, map[string]string{"error": "not found"})
+				writeJSON(w, 404, map[string]string{"error": "请求的接口不存在"})
 				return
 			}
 			clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
@@ -559,7 +566,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	mwPublic.SignSecret = ""
 	assets, _ := s.DB.ListMediaAssets("", "")
 	for i := range servers {
+		servers[i].HasAPIKey = servers[i].APIKey != ""
 		servers[i].APIKey = ""
+	}
+	for i := range plugins {
+		plugins[i].Config = store.MaskExtra(plugins[i].Config)
 	}
 
 	writeJSON(w, 200, map[string]any{
@@ -685,6 +696,10 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct{ StorageID, Path string }
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
@@ -699,6 +714,10 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct{ StorageID, Path, NewName string }
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
@@ -713,6 +732,10 @@ func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct {
 		StorageID string   `json:"storageId"`
 		Paths     []string `json:"paths"`
@@ -859,6 +882,10 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 				writeResult(w, nil, err)
 				return
 			}
+			if st.DriverType != "local" {
+				writeJSON(w, 400, map[string]string{"error": "STRM 批量替换仅支持本地存储输出目录"})
+				return
+			}
 			fullDir, err := storage.SafeJoin(st.Config.RootPath, p.DstPath)
 			if err != nil {
 				writeResult(w, nil, err)
@@ -873,7 +900,7 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"replaced": n, "auditId": aid})
 			return
 		case "clear-output":
-		n, err := s.clearPipelineOutput(r.Context(), id)
+		n, err := s.clearPipelineOutput(r.Context(), "我", "human", id)
 		writeResult(w, map[string]any{"cleared": n}, err)
 		return
 		case "reconstruct-cache":
@@ -915,20 +942,32 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCleanupDismiss(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct{ ID int64 `json:"id"` }
 	_ = readJSON(r, &in)
 	writeResult(w, map[string]bool{"ok": true}, s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"))
 }
 
 func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct{ IDs []int64 `json:"ids"` }
 	_ = readJSON(r, &in)
 	del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "安全清源", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "延迟清理", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 	writeJSON(w, 200, map[string]int{"deleted": del, "blocked": blk})
 }
 
 func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	var in struct{ ID string `json:"id"` }
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
@@ -938,6 +977,10 @@ func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/v2/plugins/")
 	var in struct {
 		Enabled bool           `json:"enabled"`
@@ -958,18 +1001,33 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)})
 		return
 	}
-	var in store.MediaWarpSettings
-	if err := readJSON(r, &in); err != nil {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
+	defer r.Body.Close()
+	patchRaw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	if err := s.DB.SaveMediaWarpSettings(in); err != nil {
+	cur, err := s.DB.GetMediaWarpSettings()
+	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	proxyErr := s.MediaWarp.SyncProxy()
+	merged, err := mergeMediaWarpPatch(cur, patchRaw)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	if err := s.DB.SaveMediaWarpSettings(merged); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
 	mw, _ := s.DB.GetMediaWarpSettings()
 	s.MediaWarp.ConfigureCaches(mw)
+	proxyErr := s.MediaWarp.SyncProxy()
 	mwPublic := mw
 	mwPublic.SignSecret = ""
 	res := map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}
@@ -995,14 +1053,22 @@ func (s *Server) handleMediaWarpCacheClear(w http.ResponseWriter, r *http.Reques
 		writeResult(w, nil, err)
 		return
 	}
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "播放缓存", "清理了 MediaWarp 缓存（"+in.Scope+"）", "mediawarp.cache_clear", nil)
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "播放与代理", "清理了 MediaWarp 缓存（"+cacheScopeLabel(in.Scope)+"）", "mediawarp.cache_clear", nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "scope": in.Scope, "stats": s.MediaWarp.Stats()})
 }
 
 func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		list, err := s.DB.ListMediaServers()
+		for i := range list {
+			list[i].HasAPIKey = list[i].APIKey != ""
+			list[i].APIKey = ""
+		}
 		writeResult(w, list, err)
+		return
+	}
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		w.WriteHeader(405)
 		return
 	}
 	var list []store.MediaServer
@@ -1010,7 +1076,16 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	writeResult(w, list, s.DB.SaveMediaServers(list))
+	if err := s.DB.SaveMediaServers(list); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	saved, err := s.DB.ListMediaServers()
+	for i := range saved {
+		saved[i].HasAPIKey = saved[i].APIKey != ""
+		saved[i].APIKey = ""
+	}
+	writeResult(w, saved, err)
 }
 
 func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request) {

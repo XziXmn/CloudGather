@@ -126,10 +126,10 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		return map[string]any{
 			"resources": []map[string]string{
 				{"uri": "cirro://overview/pulse", "name": "运行概览", "description": "任务活跃数、存储健康与 MediaWarp 状态"},
-				{"uri": "cirro://storages/pool", "name": "存储连接池", "description": "已连接存储状态与延时"},
+				{"uri": "cirro://storages/pool", "name": "存储列表", "description": "已连接存储状态与延时"},
 				{"uri": "cirro://pipelines/issues", "name": "异常任务", "description": "离线与失败任务摘要"},
-				{"uri": "cirro://library/audit", "name": "媒体库巡检", "description": "缺集、重片与死链 STRM 摘要"},
-				{"uri": "cirro://mediawarp/stats", "name": "MediaWarp 状态", "description": "302 缓存命中率与反代运行态"},
+				{"uri": "cirro://library/audit", "name": "媒体库巡检", "description": "缺集、重片与失效 STRM 链接摘要"},
+				{"uri": "cirro://mediawarp/stats", "name": "MediaWarp 状态", "description": "302 缓存命中率、图片/字幕缓存与反代运行态"},
 			},
 		}, nil
 	case "resources/read":
@@ -224,6 +224,9 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			continue
 		}
 		resp := s.HandleRPC(ctx, bus.AdminPrincipal(), []byte(line))
+		if len(resp) == 0 {
+			continue
+		}
 		if _, err := fmt.Fprintf(w, "%s\n", resp); err != nil {
 			return err
 		}
@@ -264,6 +267,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := s.HandleRPC(r.Context(), p, body)
+	if len(resp) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(resp)
 }

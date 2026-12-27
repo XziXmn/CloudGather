@@ -133,7 +133,7 @@ export function TaskModal() {
       .listFiles(picker.storageId, picker.path)
       .then(items => {
         const dirs = items.filter(x => x.isDir).map(x => x.name)
-        setPickerDirs(prev => ({ ...prev, [picker.path]: dirs }))
+        setPickerDirs(prev => ({ ...prev, [`${picker.storageId}:${picker.path}`]: dirs }))
       })
       .catch(() => {})
   }, [picker?.storageId, picker?.path, backendOnline])
@@ -272,6 +272,11 @@ export function TaskModal() {
 
   const save = async () => {
     const finalName = draft.name.trim()
+    if (!draft.modules.some(m => m.enabled)) {
+      toast.error('请至少启用一个执行模块')
+      setTab('modules')
+      return
+    }
     if (!finalName) {
       setTab('basic')
       toast.error('请填写任务名称')
@@ -406,7 +411,7 @@ export function TaskModal() {
                     <ArrowLeft className="h-3.5 w-3.5" /> 返回上一级
                   </button>
                 )}
-                {(pickerDirs[picker.path] || (backendOnline ? [] : ['电影', '剧集', '番剧', '纪录片', '综艺'])).map(name => (
+                {(pickerDirs[`${picker.storageId}:${picker.path}`] || (backendOnline ? [] : ['电影', '剧集', '番剧', '纪录片', '综艺'])).map(name => (
                   <button
                     key={name}
                     type="button"
@@ -420,7 +425,7 @@ export function TaskModal() {
                     <CaretRight className="h-3.5 w-3.5 text-muted-foreground" />
                   </button>
                 ))}
-                {backendOnline && (pickerDirs[picker.path] || []).length === 0 && (
+                {backendOnline && (pickerDirs[`${picker.storageId}:${picker.path}`] || []).length === 0 && (
                   <div className="py-8 text-center text-[12.5px] text-muted-foreground">当前目录下暂无子文件夹</div>
                 )}
               </div>
@@ -575,6 +580,7 @@ export function TaskModal() {
                       onClick={() => {
                         const h = String(Math.floor(Math.random() * 4) + 1).padStart(2, '0')
                         const m = String(Math.floor(Math.random() * 59)).padStart(2, '0')
+                        setCronDay('每天')
                         setDraft(d => ({ ...d, scheduleText: `每天 ${h}:${m}`, cronExpr: `${Number(m)} ${Number(h)} * * *` }))
                         toast.success(`已生成错峰随机时间 ${h}:${m}`)
                       }}
@@ -594,8 +600,8 @@ export function TaskModal() {
                     <Info className="h-4 w-4 shrink-0 primary-text" />
                     <span>
                       {draft.scheduleMode === 'watch'
-                        ? '本地存储实时监听文件变更，自动防抖 5 秒后增量生成。'
-                        : '配合 QAS、CloudSaver、CloudDrive2、MoviePilot 或油猴脚本，转存即触发。'}
+                        ? '实时监测本地目录变化，等待 5 秒文件稳定后自动增量处理。'
+                        : '配合 Quark-Auto-Save (QAS)、CloudSaver、CloudDrive2、MoviePilot 或油猴脚本，转存即自动触发。'}
                     </span>
                   </div>
                 )}
@@ -908,8 +914,8 @@ export function TaskModal() {
 
                           {mod.type === 'cover_extract' && (
                             <div className="space-y-2.5">
-                              <SwitchRow title="优先使用网盘预览图" desc="支持夸克、天翼、光鸭等驱动" checked={mod.config.preferCloudThumb !== false} onCheckedChange={v => updateModuleConfig(mod.id, { preferCloudThumb: v })} />
-                              <SwitchRow title="无预览图时调用 ffmpeg 抽帧" checked={mod.config.ffmpegFallback !== false} onCheckedChange={v => updateModuleConfig(mod.id, { ffmpegFallback: v })} />
+                              <SwitchRow title="优先使用网盘缩略图" desc="支持光鸭云盘等带预览图的驱动" checked={mod.config.preferCloudThumb !== false} onCheckedChange={v => updateModuleConfig(mod.id, { preferCloudThumb: v })} />
+                              <SwitchRow title="无缩略图时自动截取视频画面" desc="需系统已安装 ffmpeg" checked={mod.config.ffmpegFallback !== false} onCheckedChange={v => updateModuleConfig(mod.id, { ffmpegFallback: v })} />
                               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                                 <div className="space-y-1">
                                   <label className="text-[12px] text-muted-foreground">截取秒数</label>
@@ -934,7 +940,7 @@ export function TaskModal() {
                                 <KInput className="w-32" value={mod.config.replace || '_'} onChange={e => updateModuleConfig(mod.id, { replace: e.target.value })} />
                               </div>
                               <SwitchRow title="自动去除首尾空格" checked={mod.config.trim !== false} onCheckedChange={v => updateModuleConfig(mod.id, { trim: v })} />
-                              <SwitchRow title="兼容性截断（230 字节）" desc="截断主干同时保留 -poster、-thumb、.zh-CN 等后缀" checked={mod.config.compatTruncate !== false} onCheckedChange={v => updateModuleConfig(mod.id, { compatTruncate: v })} />
+                              <SwitchRow title="超长文件名自动截断（230 字节内）" desc="自动缩短过长文件名，保留海报（-poster）与字幕语言（.zh-CN）后缀" checked={mod.config.compatTruncate !== false} onCheckedChange={v => updateModuleConfig(mod.id, { compatTruncate: v })} />
                             </div>
                           )}
 
@@ -1108,15 +1114,15 @@ export function TaskModal() {
               <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
                 <div className="space-y-1">
                   <label className="text-[12px] font-medium text-muted-foreground">扫描并发</label>
-                  <KInput type="number" className="num" value={draft.filter.scanConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: Number(e.target.value) } }))} />
+                  <KInput type="number" min={1} max={16} className="num" value={draft.filter.scanConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">附属并发</label>
-                  <KInput type="number" className="num" value={draft.filter.subConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, subConc: Number(e.target.value) } }))} />
+                  <label className="text-[12px] font-medium text-muted-foreground">伴随文件并发</label>
+                  <KInput type="number" min={1} max={16} className="num" value={draft.filter.subConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, subConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
                 </div>
                 <div className="space-y-1">
                   <label className="text-[12px] font-medium text-muted-foreground">请求延时 (ms)</label>
-                  <KInput type="number" className="num" value={draft.filter.delayMs} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, delayMs: Number(e.target.value) } }))} />
+                  <KInput type="number" min={0} max={10000} className="num" value={draft.filter.delayMs} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, delayMs: Math.max(0, Math.min(10000, Number(e.target.value) || 0)) } }))} />
                 </div>
               </div>
               <SwitchRow title="启用随机延时防风控" checked={draft.filter.jitter} onCheckedChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, jitter: v } }))} />
@@ -1125,13 +1131,13 @@ export function TaskModal() {
             <div className="space-y-3">
               <SwitchRow
                 title="防掉盘保护"
-                desc="本地挂载丢失标识文件时自动暂停任务，避免误删或写穿本地目录"
+                desc="本地挂载丢失标识文件时自动暂停任务，防止误删或误写入本地空目录"
                 checked={draft.mountCheck}
                 onCheckedChange={v => setDraft(d => ({ ...d, mountCheck: v }))}
               />
               {draft.mountCheck && (
                 <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">检测标记文件</label>
+                  <label className="text-[12.5px] font-medium text-muted-foreground">挂载标识文件</label>
                   <KInput className="font-mono text-[12.5px]" value={draft.mountFile} placeholder=".mount_ok" onChange={e => setDraft(d => ({ ...d, mountFile: e.target.value }))} />
                 </div>
               )}
@@ -1141,15 +1147,15 @@ export function TaskModal() {
               <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
                 <div className="space-y-1">
                   <label className="text-[12px] font-medium text-muted-foreground">单次最大删除比例 (%)</label>
-                  <KInput type="number" className="num" value={draft.safety.maxDeletePct} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Number(e.target.value) } }))} />
+                  <KInput type="number" min={1} max={100} className="num" value={draft.safety.maxDeletePct} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Math.max(1, Math.min(100, Number(e.target.value) || 30)) } }))} />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">触发保护的删除数量</label>
-                  <KInput type="number" className="num" value={draft.safety.minFileCount} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Number(e.target.value) } }))} />
+                  <label className="text-[12px] font-medium text-muted-foreground">触发保护的文件总数</label>
+                  <KInput type="number" min={1} max={100000} className="num" value={draft.safety.minFileCount} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Math.max(1, Number(e.target.value) || 100) } }))} />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">连续确认次数</label>
-                  <KInput type="number" className="num" value={draft.safety.graceRuns} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Number(e.target.value) } }))} />
+                  <label className="text-[12px] font-medium text-muted-foreground">连续缺失确认次数</label>
+                  <KInput type="number" min={1} max={20} className="num" value={draft.safety.graceRuns} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Math.max(1, Math.min(20, Number(e.target.value) || 3)) } }))} />
                 </div>
               </div>
             </div>

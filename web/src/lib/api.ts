@@ -23,6 +23,8 @@ export interface MediaWarpConfig {
   imageMemMaxMb: number
   imageDiskEnabled: boolean
   imageDiskMaxMb: number
+  imageOriginal?: boolean
+  strmFinalUrl?: boolean
   cacheDir?: string
   subtitleCacheEnabled: boolean
   subtitleCacheTtl: string
@@ -113,12 +115,29 @@ export interface MediaAssetRow {
 }
 
 async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
+  let resp: Response
+  try {
+    resp = await fetch(url, {
+      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+      ...init,
+    })
+  } catch {
+    throw new Error('无法连接到 Cirro 后台服务，请确认程序是否正在运行')
+  }
+  if (resp.status === 401 && !url.includes('/api/v2/auth/')) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cirro:unauthorized'))
+    }
+  }
   if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`
+    let msg =
+      resp.status === 401
+        ? '登录状态已过期，请重新登录'
+        : resp.status === 403
+          ? '权限不足，拒绝执行该操作'
+          : resp.status >= 500
+            ? `服务处理异常（HTTP ${resp.status}），请查看日志或稍后重试`
+            : `请求失败（HTTP ${resp.status}）`
     try {
       const err = await resp.json()
       if (err?.error) msg = err.error

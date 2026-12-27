@@ -29,7 +29,7 @@ func ModuleCatalog() []ModuleDescriptor {
 			Short:         "备份同步",
 			Category:      "core",
 			CategoryLabel: "核心处理",
-			Desc:          "将来源存储中的文件流式同步到目标存储，支持复制/硬链接/软链接与断点复核",
+			Desc:          "将来源存储中的文件同步到目标存储，支持复制、硬链接、软链接与校验续传",
 			Icon:          "CloudArrowUp",
 			DefaultConfig: map[string]any{
 				"writeMode":      "copy",
@@ -62,11 +62,11 @@ func ModuleCatalog() []ModuleDescriptor {
 		},
 		{
 			Type:          "sidecar_sync",
-			Name:          "刮削与字幕文件复制",
-			Short:         "附属复制",
+			Name:          "字幕与刮削文件复制",
+			Short:         "伴随文件",
 			Category:      "media",
 			CategoryLabel: "媒体加工",
-			Desc:          "复制同目录下的字幕、海报封面与 NFO 文件，支持同名多格式防冲突命名",
+			Desc:          "复制同目录下的字幕、海报封面与 NFO 文件，多版本同名时自动防冲突命名",
 			Icon:          "CopySimple",
 			DefaultConfig: map[string]any{
 				"sub":       true,
@@ -137,11 +137,11 @@ func ModuleCatalog() []ModuleDescriptor {
 		},
 		{
 			Type:          "source_cleanup",
-			Name:          "同步后延迟清理源文件",
+			Name:          "延迟清理源文件",
 			Short:         "延迟清理",
 			Category:      "cleanup",
 			CategoryLabel: "清理维护",
-			Desc:          "将已确认落盘的源文件加入复核队列，到期并双重校验后安全清理并清理空目录",
+			Desc:          "将已确认同步完成的本地源文件加入待清理队列，到期并双重校验无误后安全删除并清理空目录",
 			Icon:          "Broom",
 			DefaultConfig: map[string]any{
 				"cleanDays":           7,

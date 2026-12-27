@@ -276,14 +276,9 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 			p.Strm.UpdateMode = "incremental"
 		}
 	}
-	if p.Strm.UpdateMode == "sync" {
-		p.Strm.SyncDeleteCloud = true
-	}
-	if p.Strm.KeepLocalAsset {
-		p.Strm.KeepLocal = true
-	} else if p.Strm.KeepLocal {
-		p.Strm.KeepLocalAsset = true
-	}
+	// Single source of truth: UpdateMode controls SyncDeleteCloud; KeepLocalAsset controls KeepLocal.
+	p.Strm.SyncDeleteCloud = (p.Strm.UpdateMode == "sync")
+	p.Strm.KeepLocal = p.Strm.KeepLocalAsset
 	if p.Status == "" {
 		if p.Enabled {
 			p.Status = "idle"
@@ -679,6 +674,13 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	if cfg == nil {
 		cfg = map[string]any{}
 	}
+	var prevRaw string
+	if err := d.sql.QueryRow(`SELECT config_json FROM plugins WHERE id=?`, id).Scan(&prevRaw); err == nil && prevRaw != "" {
+		var prev map[string]any
+		if json.Unmarshal([]byte(prevRaw), &prev) == nil {
+			cfg = MergeExtraSecrets(prev, cfg)
+		}
+	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -908,7 +910,7 @@ func (d *DB) MarkAuditUndone(auditID, undoID string) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("undo entry already consumed")
+		return fmt.Errorf("该操作已撤销，无需重复操作")
 	}
 	return tx.Commit()
 }

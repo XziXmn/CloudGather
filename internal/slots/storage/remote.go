@@ -185,14 +185,14 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 			}
 		}
 		if resp.StatusCode >= 400 {
-			return fmt.Errorf("openlist HTTP %d", resp.StatusCode)
+			return fmt.Errorf("OpenList 请求失败（HTTP %d），请检查服务地址或访问令牌", resp.StatusCode)
 		}
 		if out != nil {
 			return json.Unmarshal(data, out)
 		}
 		return nil
 	}
-	return fmt.Errorf("openlist 鉴权失败")
+	return fmt.Errorf("OpenList 鉴权失败，请检查账号密码或访问令牌")
 }
 
 func (o *OpenListDriver) Ping(ctx context.Context) (int64, error) {
@@ -344,6 +344,11 @@ func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadC
 }
 
 func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
+	if !overwrite {
+		if existing, err := o.Stat(ctx, relPath); err == nil {
+			return existing, nil
+		}
+	}
 	tok, err := o.getToken(ctx)
 	if err != nil {
 		return Entry{}, err
@@ -358,22 +363,21 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 	if tok != "" {
 		req.Header.Set("Authorization", tok)
 	}
-	resp, err := o.client.Do(req)
+	resp, err := o.streamClient.Do(req)
 	if err != nil {
 		return Entry{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return Entry{}, fmt.Errorf("openlist put HTTP %d", resp.StatusCode)
+		return Entry{}, fmt.Errorf("OpenList 上传失败（HTTP %d）", resp.StatusCode)
 	}
-	// OpenList often returns HTTP 200 with a JSON error code on upload failure.
 	var bodyResp struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}
 	if raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096)); rerr == nil && len(raw) > 0 {
 		if json.Unmarshal(raw, &bodyResp) == nil && bodyResp.Code != 0 && bodyResp.Code != 200 {
-			return Entry{}, fmt.Errorf("openlist put error %d: %s", bodyResp.Code, bodyResp.Message)
+			return Entry{}, fmt.Errorf("OpenList 上传失败（错误码 %d）：%s", bodyResp.Code, bodyResp.Message)
 		}
 	}
 	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: size, Size: store.FormatBytes(size), Kind: DetectKind(path.Base(relPath), false)}, nil
@@ -398,12 +402,14 @@ func (o *OpenListDriver) ResolveDirectURL(ctx context.Context, relPath, fileID s
 /* ---------------- WebDAV Driver ---------------- */
 
 type WebDAVDriver struct {
-	base     string
-	user     string
-	pass     string
-	root     string
-	strmMode string // proxy | direct
-	client   *http.Client
+	base         string
+	basePath     string
+	user         string
+	pass         string
+	root         string
+	strmMode     string // proxy | direct
+	client       *http.Client
+	streamClient *http.Client
 }
 
 func NewWebDAVDriver(cfg store.StorageConfig) *WebDAVDriver {
@@ -411,13 +417,20 @@ func NewWebDAVDriver(cfg store.StorageConfig) *WebDAVDriver {
 	if mode != "direct" {
 		mode = "proxy"
 	}
+	base := strings.TrimRight(cfg.Host, "/")
+	basePath := ""
+	if u, err := url.Parse(base); err == nil {
+		basePath = strings.TrimSuffix(u.Path, "/")
+	}
 	return &WebDAVDriver{
-		base:     strings.TrimRight(cfg.Host, "/"),
-		user:     cfg.Username,
-		pass:     cfg.Password,
-		root:     cfg.RootPath,
-		strmMode: mode,
-		client:   httpClient(cfg.TimeoutSec),
+		base:         base,
+		basePath:     basePath,
+		user:         cfg.Username,
+		pass:         cfg.Password,
+		root:         cfg.RootPath,
+		strmMode:     mode,
+		client:       httpClient(cfg.TimeoutSec),
+		streamClient: streamHTTPClient(cfg.TimeoutSec),
 	}
 }
 
@@ -459,18 +472,22 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("webdav PROPFIND HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("WebDAV 读取目录失败（HTTP %d，请检查地址与账号密码）", resp.StatusCode)
+	}
+	type davProp struct {
+		DisplayName   string `xml:"displayname"`
+		ContentLength int64  `xml:"getcontentlength"`
+		LastModified  string `xml:"getlastmodified"`
+		ResourceType  struct {
+			Collection *struct{} `xml:"collection"`
+		} `xml:"resourcetype"`
 	}
 	var ms struct {
 		Responses []struct {
-			Href string `xml:"href"`
-			Prop struct {
-				DisplayName   string `xml:"prop>displayname"`
-				ContentLength int64  `xml:"prop>getcontentlength"`
-				LastModified  string `xml:"prop>getlastmodified"`
-				ResourceType  struct {
-					Collection *struct{} `xml:"collection"`
-				} `xml:"prop>resourcetype"`
+			Href      string `xml:"href"`
+			Propstats []struct {
+				Status string  `xml:"status"`
+				Prop   davProp `xml:"prop"`
 			} `xml:"propstat"`
 		} `xml:"response"`
 	}
@@ -479,37 +496,54 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 		return nil, err
 	}
 	if err := xml.Unmarshal(raw, &ms); err != nil {
-		return nil, fmt.Errorf("webdav invalid XML: %w", err)
+		return nil, fmt.Errorf("WebDAV 返回数据格式异常：%w", err)
 	}
 	out := make([]Entry, 0)
-	baseFull := strings.TrimSuffix(joinRemote(w.root, relPath), "/")
+	baseFull := strings.TrimSuffix(path.Clean(w.basePath+joinRemote(w.root, relPath)), "/")
 	if baseFull == "" {
 		baseFull = "/"
 	}
 	for _, r := range ms.Responses {
-		uHref, _ := url.PathUnescape(r.Href)
-		normHref := strings.TrimSuffix(uHref, "/")
+		uHref := r.Href
+		if parsed, perr := url.Parse(r.Href); perr == nil {
+			uHref = parsed.Path
+		}
+		if unesc, uerr := url.PathUnescape(uHref); uerr == nil {
+			uHref = unesc
+		}
+		normHref := strings.TrimSuffix(path.Clean("/"+strings.TrimPrefix(uHref, "/")), "/")
 		if normHref == "" {
 			normHref = "/"
 		}
-		if normHref == baseFull || strings.HasSuffix(normHref, baseFull) && len(r.Href) <= len(baseFull)+1 {
+		if normHref == baseFull {
 			continue
 		}
-		name := r.Prop.DisplayName
+		var chosen *davProp
+		for i := range r.Propstats {
+			st := strings.TrimSpace(r.Propstats[i].Status)
+			if st == "" || strings.Contains(st, " 200 ") || strings.HasSuffix(st, " 200") {
+				chosen = &r.Propstats[i].Prop
+				break
+			}
+		}
+		if chosen == nil {
+			continue
+		}
+		name := chosen.DisplayName
 		if name == "" {
 			name = path.Base(normHref)
 		}
-		isDir := r.Prop.ResourceType.Collection != nil
+		isDir := chosen.ResourceType.Collection != nil
 		child := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + name)
 		out = append(out, Entry{
 			ID:       "wd_" + name,
 			Name:     name,
 			Path:     child,
 			IsDir:    isDir,
-			SizeByte: r.Prop.ContentLength,
-			Size:     store.FormatBytes(r.Prop.ContentLength),
-			Mtime:    r.Prop.LastModified,
-			MtimeNs:  parseAnyTimeNs(r.Prop.LastModified),
+			SizeByte: chosen.ContentLength,
+			Size:     store.FormatBytes(chosen.ContentLength),
+			Mtime:    chosen.LastModified,
+			MtimeNs:  parseAnyTimeNs(chosen.LastModified),
 			Kind:     DetectKind(name, isDir),
 		})
 	}
@@ -523,14 +557,14 @@ func (w *WebDAVDriver) Mkdir(ctx context.Context, relPath string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 && resp.StatusCode != 405 {
-		return fmt.Errorf("webdav MKCOL HTTP %d", resp.StatusCode)
+		return fmt.Errorf("WebDAV 新建目录失败（HTTP %d）", resp.StatusCode)
 	}
 	return nil
 }
 
 func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) error {
 	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
-		return fmt.Errorf("非法文件名: %s", newName)
+		return fmt.Errorf("文件名不合法：%s", newName)
 	}
 	dstRel := path.Join(path.Dir(relPath), newName)
 	resp, err := w.do(ctx, "MOVE", relPath, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
@@ -539,7 +573,7 @@ func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("webdav MOVE HTTP %d", resp.StatusCode)
+		return fmt.Errorf("WebDAV 重命名失败（HTTP %d）", resp.StatusCode)
 	}
 	return nil
 }
@@ -552,7 +586,7 @@ func (w *WebDAVDriver) Move(ctx context.Context, srcRel, dstDirRel string) error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("webdav MOVE HTTP %d", resp.StatusCode)
+		return fmt.Errorf("WebDAV 移动失败（HTTP %d）", resp.StatusCode)
 	}
 	return nil
 }
@@ -565,7 +599,7 @@ func (w *WebDAVDriver) Remove(ctx context.Context, relPaths []string) error {
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode >= 400 && resp.StatusCode != 404 {
-			return fmt.Errorf("webdav DELETE HTTP %d", resp.StatusCode)
+			return fmt.Errorf("WebDAV 删除失败（HTTP %d）", resp.StatusCode)
 		}
 	}
 	return nil
@@ -578,31 +612,66 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return Entry{}, fmt.Errorf("webdav HEAD HTTP %d", resp.StatusCode)
+		return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败（HTTP %d）", resp.StatusCode)
 	}
 	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: resp.ContentLength, Size: store.FormatBytes(resp.ContentLength), Kind: DetectKind(path.Base(relPath), false)}, nil
 }
 
+func (w *WebDAVDriver) doStream(ctx context.Context, method, rel string, body io.Reader, hdr map[string]string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, w.reqURL(rel), body)
+	if err != nil {
+		return nil, err
+	}
+	if w.user != "" || w.pass != "" {
+		req.SetBasicAuth(w.user, w.pass)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return w.streamClient.Do(req)
+}
+
 func (w *WebDAVDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
-	resp, err := w.do(ctx, http.MethodGet, relPath, nil, nil)
+	resp, err := w.doStream(ctx, http.MethodGet, relPath, nil, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
-		return nil, 0, fmt.Errorf("webdav GET HTTP %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("WebDAV 下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil
 }
 
+func (w *WebDAVDriver) ensureParentDirs(ctx context.Context, relPath string) {
+	dir := path.Clean(path.Dir(relPath))
+	if dir == "." || dir == "/" || dir == "" {
+		return
+	}
+	cur := ""
+	for _, seg := range strings.Split(strings.Trim(dir, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		cur += "/" + seg
+		_ = w.Mkdir(ctx, cur)
+	}
+}
+
 func (w *WebDAVDriver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
-	resp, err := w.do(ctx, http.MethodPut, relPath, r, nil)
+	if !overwrite {
+		if existing, err := w.Stat(ctx, relPath); err == nil {
+			return existing, nil
+		}
+	}
+	w.ensureParentDirs(ctx, relPath)
+	resp, err := w.doStream(ctx, http.MethodPut, relPath, r, nil)
 	if err != nil {
 		return Entry{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return Entry{}, fmt.Errorf("webdav PUT HTTP %d", resp.StatusCode)
+		return Entry{}, fmt.Errorf("WebDAV 上传失败（HTTP %d）", resp.StatusCode)
 	}
 	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: size, Size: store.FormatBytes(size), Kind: DetectKind(path.Base(relPath), false)}, nil
 }
@@ -766,10 +835,21 @@ func (p *Pan123Driver) call(ctx context.Context, method, endpoint string, body a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("123pan HTTP %d", resp.StatusCode)
+		return fmt.Errorf("123 云盘请求失败（HTTP %d）", resp.StatusCode)
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	var status struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
+		return fmt.Errorf("123 云盘接口错误（错误码 %d）：%s", status.Code, status.Message)
 	}
 	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
+		return json.Unmarshal(rawResp, out)
 	}
 	return nil
 }
@@ -889,13 +969,36 @@ func (p *Pan123Driver) Mkdir(ctx context.Context, relPath string) error {
 	return p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": path.Base(relPath), "parentID": parentID}, nil)
 }
 func (p *Pan123Driver) Rename(ctx context.Context, relPath, newName string) error {
-	return p.call(ctx, http.MethodPut, "/api/v1/file/rename", map[string]any{"renameList": []string{relPath + "|" + newName}}, nil)
+	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
+		return fmt.Errorf("文件名不合法：%s", newName)
+	}
+	st, err := p.Stat(ctx, relPath)
+	if err != nil || st.FileID == "" {
+		return fmt.Errorf("123 云盘未找到目标文件：%s", relPath)
+	}
+	return p.call(ctx, http.MethodPut, "/api/v1/file/rename", map[string]any{"renameList": []string{st.FileID + "|" + newName}}, nil)
 }
 func (p *Pan123Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
-	return p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []string{srcRel}, "toParentFileID": dstDirRel}, nil)
+	st, err := p.Stat(ctx, srcRel)
+	if err != nil || st.FileID == "" {
+		return fmt.Errorf("123 云盘未找到源文件：%s", srcRel)
+	}
+	dstID, err := p.resolveDirID(ctx, dstDirRel)
+	if err != nil {
+		return err
+	}
+	return p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []string{st.FileID}, "toParentFileID": dstID}, nil)
 }
 func (p *Pan123Driver) Remove(ctx context.Context, relPaths []string) error {
-	return p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": relPaths}, nil)
+	ids := make([]string, 0, len(relPaths))
+	for _, rp := range relPaths {
+		st, err := p.Stat(ctx, rp)
+		if err != nil || st.FileID == "" {
+			return fmt.Errorf("123 云盘未找到待删除文件：%s", rp)
+		}
+		ids = append(ids, st.FileID)
+	}
+	return p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": ids}, nil)
 }
 func (p *Pan123Driver) Stat(ctx context.Context, relPath string) (Entry, error) {
 	parentItems, err := p.List(ctx, path.Dir(relPath))
@@ -911,7 +1014,7 @@ func (p *Pan123Driver) Stat(ctx context.Context, relPath string) (Entry, error) 
 	return Entry{}, os.ErrNotExist
 }
 func (p *Pan123Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
-	u, _, err := p.ResolveDirectURL(ctx, relPath, relPath)
+	u, _, err := p.ResolveDirectURL(ctx, relPath, "")
 	if err != nil {
 		return nil, 0, err
 	}
@@ -926,14 +1029,24 @@ func (p *Pan123Driver) OpenRead(ctx context.Context, relPath string) (io.ReadClo
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
-		return nil, 0, fmt.Errorf("123pan read HTTP %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("123 云盘下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil
 }
 func (p *Pan123Driver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
-	return Entry{}, fmt.Errorf("123pan OpenAPI streaming upload requires configured OSS presigned flow")
+	return Entry{}, fmt.Errorf("123 云盘开放接口暂不支持直接上传文件，请改用 OpenList 挂载或将其作为来源盘生成 STRM")
 }
 func (p *Pan123Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	if fileID == "" && relPath != "" {
+		st, err := p.Stat(ctx, relPath)
+		if err != nil {
+			return "", 0, fmt.Errorf("123 云盘未找到文件：%s (%w)", relPath, err)
+		}
+		fileID = st.FileID
+	}
+	if fileID == "" {
+		return "", 0, fmt.Errorf("123 云盘缺少有效文件 ID：%s", relPath)
+	}
 	var resp struct {
 		Code int `json:"code"`
 		Data struct {
@@ -944,7 +1057,7 @@ func (p *Pan123Driver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 		return "", 0, err
 	}
 	if resp.Data.DownloadURL == "" {
-		return "", 0, fmt.Errorf("123pan empty downloadUrl")
+		return "", 0, fmt.Errorf("123 云盘未返回有效直链，请检查授权令牌是否已过期")
 	}
 	return resp.Data.DownloadURL, 10 * time.Minute, nil
 }
@@ -1006,10 +1119,26 @@ func (g *GuangyaDriver) call(ctx context.Context, endpoint string, body any, out
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("guangya HTTP %d", resp.StatusCode)
+		return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	var status struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+	}
+	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
+		msg := status.Message
+		if msg == "" {
+			msg = status.Msg
+		}
+		return fmt.Errorf("光鸭云盘接口错误（错误码 %d）：%s", status.Code, msg)
 	}
 	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
+		return json.Unmarshal(rawResp, out)
 	}
 	return nil
 }
@@ -1096,7 +1225,7 @@ func (g *GuangyaDriver) resolveDirID(ctx context.Context, relPath string) (strin
 			}
 		}
 		if found == "" {
-			return "", fmt.Errorf("guangya 目录不存在: %s", nextPath)
+			return "", fmt.Errorf("光鸭云盘目录不存在：%s", nextPath)
 		}
 		g.setCache(nextPath, found)
 		curID = found
@@ -1139,7 +1268,7 @@ func (g *GuangyaDriver) Stat(ctx context.Context, relPath string) (Entry, error)
 	return Entry{}, os.ErrNotExist
 }
 func (g *GuangyaDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
-	u, _, err := g.ResolveDirectURL(ctx, relPath, relPath)
+	u, _, err := g.ResolveDirectURL(ctx, relPath, "")
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1154,7 +1283,7 @@ func (g *GuangyaDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCl
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
-		return nil, 0, fmt.Errorf("guangya read HTTP %d", resp.StatusCode)
+		return nil, 0, fmt.Errorf("光鸭云盘下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil
 }
@@ -1168,7 +1297,7 @@ func (g *GuangyaDriver) ResolveDirectURL(ctx context.Context, relPath, fileID st
 		}
 	}
 	if fileID == "" {
-		return "", 0, fmt.Errorf("guangya 未找到对应文件 ID: %s", relPath)
+		return "", 0, fmt.Errorf("光鸭云盘未找到对应文件 ID：%s", relPath)
 	}
 	for _, ep := range []string{"/openapi/v1/file/get_res_download_url", "/openapi/v1/file/get_vod_download_url"} {
 		var resp struct {
@@ -1180,5 +1309,5 @@ func (g *GuangyaDriver) ResolveDirectURL(ctx context.Context, relPath, fileID st
 			return resp.Data.URL, 10 * time.Minute, nil
 		}
 	}
-	return "", 0, fmt.Errorf("guangya 未返回有效下载或点播直链")
+	return "", 0, fmt.Errorf("光鸭云盘未返回有效下载或点播直链")
 }

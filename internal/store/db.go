@@ -155,7 +155,16 @@ func VerifyPassword(raw, stored string) bool {
 var sensitiveExtraKeys = map[string]bool{
 	"rmkey": true, "sid": true, "mobile_url": true,
 	"cookie": true, "token": true, "secret": true,
-	"password": true, "apikey": true, "access_token": true,
+	"client_secret": true, "refresh_token": true,
+	"password": true, "apikey": true, "api_key": true, "access_token": true,
+}
+
+func isSensitiveKey(k string) bool {
+	lk := strings.ToLower(k)
+	if sensitiveExtraKeys[lk] {
+		return true
+	}
+	return strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "password")
 }
 
 // MaskExtra returns a shallow copy of extra with sensitive secret keys masked/removed.
@@ -165,7 +174,7 @@ func MaskExtra(extra map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(extra))
 	for k, v := range extra {
-		if sensitiveExtraKeys[strings.ToLower(k)] {
+		if isSensitiveKey(k) {
 			if s, ok := v.(string); ok && s != "" {
 				out[k] = ""
 			}
@@ -186,7 +195,7 @@ func MergeExtraSecrets(prev, cur map[string]any) map[string]any {
 		out[k] = v
 	}
 	for k, pv := range prev {
-		if !sensitiveExtraKeys[strings.ToLower(k)] {
+		if !isSensitiveKey(k) {
 			continue
 		}
 		cv, exists := out[k]
@@ -452,9 +461,29 @@ func (d *DB) ListMediaServers() ([]MediaServer, error) {
 	}
 	var list []MediaServer
 	_ = json.Unmarshal([]byte(raw), &list)
+	for i := range list {
+		list[i].HasAPIKey = list[i].APIKey != ""
+	}
 	return list, nil
 }
 
 func (d *DB) SaveMediaServers(list []MediaServer) error {
-	return d.SetKV("media", "servers", list)
+	prev, _ := d.ListMediaServers()
+	prevKeys := make(map[string]string, len(prev))
+	for _, s := range prev {
+		if s.ID != "" && s.APIKey != "" {
+			prevKeys[s.ID] = s.APIKey
+		}
+	}
+	cleaned := make([]MediaServer, len(list))
+	for i, s := range list {
+		if s.APIKey == "" {
+			if oldKey, ok := prevKeys[s.ID]; ok {
+				s.APIKey = oldKey
+			}
+		}
+		s.HasAPIKey = false
+		cleaned[i] = s
+	}
+	return d.SetKV("media", "servers", cleaned)
 }

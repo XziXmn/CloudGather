@@ -22,10 +22,35 @@ func (s *Server) createSession() string {
 	b := make([]byte, 24)
 	_, _ = randRead(b)
 	sid := hexEncode(b)
+	now := time.Now()
 	s.sessMu.Lock()
-	s.sessions[sid] = time.Now().Add(7 * 24 * time.Hour)
+	for k, exp := range s.sessions {
+		if now.After(exp) {
+			delete(s.sessions, k)
+		}
+	}
+	if len(s.sessions) >= 256 {
+		// Evict earliest expiring session to keep memory bounded.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range s.sessions {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey, oldestExp = k, exp
+			}
+		}
+		if oldestKey != "" {
+			delete(s.sessions, oldestKey)
+		}
+	}
+	s.sessions[sid] = now.Add(7 * 24 * time.Hour)
 	s.sessMu.Unlock()
 	return sid
+}
+
+func (s *Server) clearSessions() {
+	s.sessMu.Lock()
+	s.sessions = make(map[string]time.Time)
+	s.sessMu.Unlock()
 }
 
 func (s *Server) validSession(r *http.Request) bool {
@@ -59,7 +84,11 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			return
 		}
 		sys, err := s.DB.GetSystemSettings()
-		if err != nil || !sys.AuthEnabled || sys.AdminPassword == "" {
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取安全配置失败，请稍后重试"})
+			return
+		}
+		if !sys.AuthEnabled || sys.AdminPassword == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -81,8 +110,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "无效请求"})
 		return
 	}
-	sys, _ := s.DB.GetSystemSettings()
-	if !sys.AuthEnabled || sys.AdminPassword == "" || store.VerifyPassword(in.Password, sys.AdminPassword) {
+	sys, err := s.DB.GetSystemSettings()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取安全配置失败"})
+		return
+	}
+	if !sys.AuthEnabled || sys.AdminPassword == "" {
+		writeJSON(w, 200, map[string]any{"ok": true, "authRequired": false})
+		return
+	}
+	if store.VerifyPassword(in.Password, sys.AdminPassword) {
 		sid := s.createSession()
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookieName,
@@ -99,6 +136,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	if c, err := r.Cookie(sessionCookieName); err == nil {
 		s.sessMu.Lock()
 		delete(s.sessions, c.Value)
@@ -405,6 +446,9 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			if st.DriverType != "local" {
+				return nil, fmt.Errorf("STRM 批量替换仅支持本地存储输出目录")
+			}
 			fullDir, err := storage.SafeJoin(st.Config.RootPath, pl.DstPath)
 			if err != nil {
 				return nil, err
@@ -425,12 +469,12 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			n, err := s.clearPipelineOutput(ctx, in.ID)
+			n, err := s.clearPipelineOutput(ctx, p.Name, p.Kind, in.ID)
 			return map[string]any{"cleared": n}, err
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "pipeline.reconstruct_cache", Domain: "pipeline", Summary: "重建本地 STRM 任务归属缓存", Perm: bus.PermRun,
+		ID: "pipeline.reconstruct_cache", Domain: "pipeline", Summary: "重建本地 STRM 任务归属索引", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
@@ -475,7 +519,7 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "plugins.update", Domain: "plugin", Summary: "启用/停用或修改 9 款内置插件配置", Perm: bus.PermConfig,
+		ID: "plugins.update", Domain: "plugin", Summary: "启用、停用或修改内置插件配置", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id","enabled"],"properties":{"id":{"type":"string"},"enabled":{"type":"boolean"},"config":{"type":"object"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -486,22 +530,32 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return map[string]bool{"ok": true}, s.DB.SavePlugin(in.ID, in.Enabled, in.Config)
+			if err := s.DB.SavePlugin(in.ID, in.Enabled, in.Config); err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "插件管理", "更新了插件「"+in.ID+"」", "plugins.update", nil)
+			return map[string]bool{"ok": true}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 302 网关、MediaWarp 图片/字幕缓存与动态转码配置", Perm: bus.PermConfig,
+		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 302 直链转发、MediaWarp 图片/字幕缓存与动态转码配置（支持局部字段更新）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageOriginal":{"type":"boolean"},"strmFinalUrl":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in store.MediaWarpSettings
-			if err := json.Unmarshal(raw, &in); err != nil {
+			cur, err := s.DB.GetMediaWarpSettings()
+			if err != nil {
 				return nil, err
 			}
-			if err := s.DB.SaveMediaWarpSettings(in); err != nil {
+			merged, err := mergeMediaWarpPatch(cur, raw)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.DB.SaveMediaWarpSettings(merged); err != nil {
 				return nil, err
 			}
 			mw, _ := s.DB.GetMediaWarpSettings()
 			s.MediaWarp.ConfigureCaches(mw)
 			warn := s.MediaWarp.SyncProxy()
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "播放与代理", "更新了 MediaWarp 播放代理与缓存配置", "mediawarp.update", nil)
 			res := map[string]any{"ok": true, "stats": s.MediaWarp.Stats()}
 			if warn != nil {
 				res["warning"] = warn.Error()
@@ -523,6 +577,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err := s.MediaWarp.ClearCache(in.Scope); err != nil {
 				return nil, err
 			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "播放与代理", "清理了 MediaWarp 缓存（"+cacheScopeLabel(in.Scope)+"）", "mediawarp.cache_clear", nil)
 			return map[string]any{"ok": true, "scope": in.Scope, "stats": s.MediaWarp.Stats()}, nil
 		},
 	})
@@ -583,7 +638,13 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			s.clearSessions()
+			if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
+				s.MediaWarp.ConfigureCaches(mw)
+			}
+			_ = s.MediaWarp.SyncProxy()
 			_ = s.Scheduler.Reload()
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "备份恢复", "从快照恢复了系统配置（"+in.ID+"）", "backup.restore", nil)
 			return map[string]any{"ok": true, "preBackup": pre}, nil
 		},
 	})
@@ -633,7 +694,48 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	return map[string]any{"applied": len(applied), "auditId": aid}, nil
 }
 
-func (s *Server) clearPipelineOutput(ctx context.Context, id string) (int, error) {
+func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage) (store.MediaWarpSettings, error) {
+	baseJSON, err := json.Marshal(cur)
+	if err != nil {
+		return cur, err
+	}
+	var merged map[string]any
+	if err := json.Unmarshal(baseJSON, &merged); err != nil {
+		return cur, err
+	}
+	var patch map[string]any
+	if err := json.Unmarshal(patchRaw, &patch); err != nil {
+		return cur, fmt.Errorf("无效的 MediaWarp 配置参数：%w", err)
+	}
+	for k, v := range patch {
+		merged[k] = v
+	}
+	outJSON, err := json.Marshal(merged)
+	if err != nil {
+		return cur, err
+	}
+	var out store.MediaWarpSettings
+	if err := json.Unmarshal(outJSON, &out); err != nil {
+		return cur, err
+	}
+	if out.SignSecret == "" {
+		out.SignSecret = cur.SignSecret
+	}
+	return out, nil
+}
+
+func cacheScopeLabel(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "image", "images":
+		return "图片"
+	case "subtitle", "subtitles", "sub":
+		return "字幕"
+	default:
+		return "全部"
+	}
+}
+
+func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id string) (int, error) {
 	p, err := s.DB.GetPipeline(id)
 	if err != nil {
 		return 0, err
@@ -665,6 +767,9 @@ func (s *Server) clearPipelineOutput(ctx context.Context, id string) (int, error
 			_ = os.Remove(filepath.Join(localDir, "strm_protection_state.json"))
 		}
 	}
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务管理", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, len(paths)), "pipeline.clear_output", nil)
+	if actor == "" {
+		actor, actorKind = "我", "human"
+	}
+	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "任务管理", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, len(paths)), "pipeline.clear_output", nil)
 	return len(paths), nil
 }

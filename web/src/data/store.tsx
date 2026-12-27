@@ -34,14 +34,14 @@ export interface ModuleDef {
 }
 
 export const MODULE_CATALOG: ModuleDef[] = [
-  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心处理', desc: '扫描视频并生成 .strm 播放文件，支持目录时间检查、BDMV 合并与五重防误删', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
-  { type: 'file_sync', name: '文件备份同步', short: '备份同步', category: 'core', categoryLabel: '核心处理', desc: '将源文件同步到目标存储，支持复制、硬链接与软链接', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
-  { type: 'sidecar_sync', name: '刮削与字幕文件复制', short: '附属复制', category: 'media', categoryLabel: '媒体加工', desc: '同步同目录字幕、海报与 NFO，避免同名多格式冲突', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
-  { type: 'metadata_scrape', name: '影视识别与刮削', short: '影视刮削', category: 'media', categoryLabel: '媒体加工', desc: '对接 TMDB / Bangumi 识别影片并写入标准 NFO 与封面', defaultConfig: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
-  { type: 'cover_extract', name: '提取视频封面', short: '提取封面', category: 'media', categoryLabel: '媒体加工', desc: '优先用网盘预览图，无图时调用 ffmpeg 抽帧生成封面', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
-  { type: 'filename_fix', name: '非法文件名修正', short: '名称修正', category: 'media', categoryLabel: '媒体加工', desc: '去除非法字符，支持 230 字节兼容性截断并保留海报与字幕后缀', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
-  { type: 'media_refresh', name: '媒体服务器刷新', short: '刷新影库', category: 'notify', categoryLabel: '后置联动', desc: '完成后自动通知飞牛影视 / Emby / Jellyfin / Plex 刷新', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
-  { type: 'source_cleanup', name: '同步后延迟清理源文件', short: '延迟清理', category: 'cleanup', categoryLabel: '清理维护', desc: '远端存在性与大小哈希双校验后，安全清理源文件与空目录', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
+  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心处理', desc: '扫描视频文件并生成轻量 .strm 播放链接，支持目录时间检查、BDMV 合并与五重防误删', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+  { type: 'file_sync', name: '文件备份同步', short: '备份同步', category: 'core', categoryLabel: '核心处理', desc: '将来源存储中的文件同步到目标存储，支持复制、硬链接、软链接与校验续传', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
+  { type: 'sidecar_sync', name: '字幕与刮削文件复制', short: '伴随文件', category: 'media', categoryLabel: '媒体加工', desc: '复制同目录下的字幕、海报封面与 NFO 文件，多版本同名时自动防冲突命名', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
+  { type: 'metadata_scrape', name: '影视识别与刮削', short: '影视刮削', category: 'media', categoryLabel: '媒体加工', desc: '对接 TMDB / Bangumi 自动识别影片，写入标准 NFO 并下载海报封面', defaultConfig: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
+  { type: 'cover_extract', name: '提取视频封面', short: '提取封面', category: 'media', categoryLabel: '媒体加工', desc: '优先获取网盘缩略图，无预览图时调用 ffmpeg 截取视频帧作为封面', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
+  { type: 'filename_fix', name: '非法文件名修正', short: '名称修正', category: 'media', categoryLabel: '媒体加工', desc: '自动修正不兼容字符，支持 230 字节兼容性截断并保留海报与字幕后缀', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
+  { type: 'media_refresh', name: '媒体服务器刷新', short: '刷新影库', category: 'notify', categoryLabel: '后置联动', desc: '任务完成后自动通知飞牛影视 / Emby / Jellyfin / Plex 定向刷新媒体库', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
+  { type: 'source_cleanup', name: '延迟清理源文件', short: '延迟清理', category: 'cleanup', categoryLabel: '清理维护', desc: '将已确认同步完成的本地源文件加入待清理队列，到期并双重校验无误后安全删除并清理空目录', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
 ]
 
 export const STRM_MODE_INFO: Record<'fileid' | 'path' | 'direct' | 'custom', { label: string; short: string; desc: string; example: string }> = {
@@ -239,7 +239,7 @@ export interface RunRecord {
   id: string
   taskId: string
   taskName: string
-  status: 'running' | 'ok' | 'error'
+  status: 'running' | 'queued' | 'ok' | 'error' | 'cancelled'
   start: string
   duration: string
   bytes: string
@@ -293,6 +293,8 @@ export interface MediaServer {
   name: string
   type: string
   host: string
+  apiKey?: string
+  hasApiKey?: boolean
   autoRefresh: boolean
   status: 'online' | 'idle'
 }
@@ -448,7 +450,7 @@ const initialTasks: TaskItem[] = [
   },
   {
     id: 't4',
-    name: '经典合集同步（115）',
+    name: '经典合集同步（OpenList）',
     steps: ['strm', 'refresh'],
     modules: [
       { id: 'm4_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'fileid', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
@@ -459,7 +461,7 @@ const initialTasks: TaskItem[] = [
     scheduleMode: 'cron',
     scheduleText: '每天 03:17',
     cronExpr: '17 3 * * *',
-    srcStorage: 'st_115',
+    srcStorage: 'st_openlist',
     srcPath: '/影视收藏/经典',
     midStorage: 'st_123',
     midPath: '',
@@ -473,11 +475,11 @@ const initialTasks: TaskItem[] = [
     skip: 0,
     fail: 0,
     speed: '',
-    currentFile: '存储「115 网盘」离线，已自动暂停防写穿',
+    currentFile: '存储离线，已自动暂停，防止误写入空目录',
     lastRun: '昨天 03:17',
     nextRun: '等待存储恢复',
     mountCheck: true,
-    mountFile: '.115_mount',
+    mountFile: '.mount_ok',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2, cleanEnabled: false, cleanDays: 0, cleanBase: 'synced', removeEmptyParent: false, maxParentDepth: 1, forceRemoveNonEmpty: false },
     strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'sync', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: true, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
@@ -574,15 +576,15 @@ const initialStorages: StorageConn[] = [
 ]
 
 const initialFilesTree: Record<string, FileEntry[]> = {
-  'st_guangya:/': [
-    { id: 'f_dir1', name: '追番', isDir: true, size: '18 项', mtime: '今天 02:14', kind: 'folder' },
-    { id: 'f_dir2', name: '电影收藏', isDir: true, size: '42 项', mtime: '昨天 19:08', kind: 'folder' },
+  'st_123:/': [
+    { id: 'f_dir_123_1', name: '追番', isDir: true, size: '18 项', mtime: '今天 02:14', kind: 'folder' },
+    { id: 'f_dir_123_2', name: '电影收藏', isDir: true, size: '42 项', mtime: '昨天 19:08', kind: 'folder' },
   ],
-  'st_guangya:/追番': [
-    { id: 'f_dir3', name: '2026冬季', isDir: true, size: '6 项', mtime: '今天 02:14', kind: 'folder' },
-    { id: 'f_dir4', name: '经典完结', isDir: true, size: '12 项', mtime: '04-12', kind: 'folder' },
+  'st_123:/追番': [
+    { id: 'f_dir_123_3', name: '2026冬季', isDir: true, size: '6 项', mtime: '今天 02:14', kind: 'folder' },
+    { id: 'f_dir_123_4', name: '经典完结', isDir: true, size: '12 项', mtime: '04-12', kind: 'folder' },
   ],
-  'st_guangya:/追番/2026冬季': [
+  'st_123:/追番/2026冬季': [
     { id: 'f1', name: '[Nekomoe] Frieren - 01 [1080p].mkv', isDir: false, size: '1.42 GB', mtime: '昨天 21:30', kind: 'video', ep: 1, title: '葬送的芙莉莲', year: '2023', epTitle: '冒险的终点', quality: '1080p' },
     { id: 'f2', name: '[Nekomoe] Frieren - 02 [1080p].mkv', isDir: false, size: '1.38 GB', mtime: '昨天 21:32', kind: 'video', ep: 2, title: '葬送的芙莉莲', year: '2023', epTitle: '没必要是魔法', quality: '1080p' },
     { id: 'f3', name: '[Nekomoe] Frieren - 03 [1080p].mkv', isDir: false, size: '1.51 GB', mtime: '今天 01:08', kind: 'video', ep: 3, title: '葬送的芙莉莲', year: '2023', epTitle: '杀人魔法', quality: '1080p' },
@@ -590,18 +592,21 @@ const initialFilesTree: Record<string, FileEntry[]> = {
     { id: 'f5', name: 'Frieren.S01E01.zh-Hans.ass', isDir: false, size: '128 KB', mtime: '今天 02:10', kind: 'sub' },
     { id: 'f6', name: '花絮与访谈', isDir: true, size: '3 项', mtime: '昨天 18:20', kind: 'folder' },
   ],
+  'st_guangya:/': [
+    { id: 'f_dir1', name: '电视剧', isDir: true, size: '12 项', mtime: '昨天 19:08', kind: 'folder' },
+  ],
 }
 
 const initialExtensions: ExtensionItem[] = [
   { id: 'ext_rewrite', name: 'STRM 内容替换', desc: '生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换', enabled: false, fields: [{ k: 'from', label: '查找内容', val: '' }, { k: 'to', label: '替换为', val: '' }, { k: 'regex', label: '启用正则表达式', type: 'bool', val: false }] },
-  { id: 'ext_clean', name: '非法文件名修正', desc: '去除非法字符，支持 230 字节兼容性截断并保留 -poster/-thumb/.zh-CN 后缀', enabled: false, fields: [{ k: 'replace', label: '非法字符替换为', val: '_' }, { k: 'trim', label: '自动去除首尾空格', type: 'bool', val: true }, { k: 'compatTruncate', label: '兼容性截断（230 字节）', type: 'bool', val: true }] },
-  { id: 'ext_fnos', name: '飞牛影视刷新', desc: '任务完成后通知飞牛影视增量扫描指定媒体库目录', enabled: true, fields: [{ k: 'debounce', label: '合并等待（秒）', val: '8' }, { k: 'host', label: '飞牛影视地址（可选）', val: '' }, { k: 'token', label: '访问令牌（可选）', val: '' }] },
+  { id: 'ext_clean', name: '非法文件名修正', desc: '去除非法字符，支持 230 字节超长截断并保留海报与字幕后缀', enabled: false, fields: [{ k: 'replace', label: '非法字符替换为', val: '_' }, { k: 'trim', label: '自动去除首尾空格', type: 'bool', val: true }, { k: 'compatTruncate', label: '超长文件名自动截断（230 字节内）', type: 'bool', val: true }] },
+  { id: 'ext_fnos', name: '飞牛影视刷新', desc: '任务完成后通知飞牛影视增量扫描指定媒体库目录', enabled: true, fields: [{ k: 'debounce', label: '重复通知合并等待（秒）', val: '8' }, { k: 'host', label: '飞牛影视地址（可选）', val: '' }, { k: 'token', label: '访问令牌（可选）', val: '' }] },
   { id: 'ext_iso', name: 'Infuse ISO 兼容', desc: '将蓝光原盘镜像输出为 .iso.strm，避免签名参数干扰 Infuse 识别', enabled: true, fields: [{ k: 'suffix', label: 'ISO 输出后缀', val: '.iso.strm' }, { k: 'stripSignQuery', label: '避开签名参数干扰', type: 'bool', val: true }] },
-  { id: 'ext_skip', name: '文件名关键词过滤', desc: '支持过滤/筛选双模式与正则匹配，作用于目录、视频和附属文件', enabled: true, fields: [{ k: 'mode', label: '模式（exclude 过滤 / include 筛选）', val: 'exclude' }, { k: 'words', label: '关键词列表', val: '预告片, 花絮, Sample, 广告, QQ群' }, { k: 'useRegex', label: '启用正则', type: 'bool', val: false }] },
-  { id: 'ext_name', name: '自定义 STRM 文件名', desc: '自定义输出文件名格式，如 {stem}.strm 或 {stem}.{ext}.strm', enabled: false, fields: [{ k: 'pattern', label: '文件名模板', val: '{stem}.strm' }] },
+  { id: 'ext_skip', name: '文件名关键词过滤', desc: '支持排除或仅保留双模式与正则匹配，作用于目录、视频和伴随文件', enabled: true, fields: [{ k: 'mode', label: '匹配模式（exclude 为排除 / include 为仅保留）', val: 'exclude' }, { k: 'words', label: '关键词列表', val: '预告片, 花絮, Sample, 广告, QQ群' }, { k: 'useRegex', label: '启用正则', type: 'bool', val: false }] },
+  { id: 'ext_name', name: '自定义 STRM 文件名', desc: '自定义输出文件名格式，如 {stem}.strm（片名）或 {stem}.{ext}.strm（含原后缀）', enabled: false, fields: [{ k: 'pattern', label: '文件名模板', val: '{stem}.strm' }] },
   { id: 'ext_delay', name: '任务请求延时', desc: '在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控', enabled: true, fields: [{ k: 'minMs', label: '最小延时（毫秒）', val: '180' }, { k: 'maxMs', label: '最大延时（毫秒）', val: '420' }] },
-  { id: 'ext_scan', name: '高级扫描过滤设置', desc: '覆盖全局媒体后缀、复制后缀与文件大小上下限（支持 .cas 自动豁免）', enabled: false, fields: [{ k: 'mediaExts', label: '媒体文件后缀', val: '' }, { k: 'copyExts', label: '复制到本地的后缀', val: '' }, { k: 'minSizeMB', label: '最小体积（MB）', val: '0' }, { k: 'maxSizeMB', label: '最大体积（MB）', val: '0' }, { k: 'ignoreRegex', label: '排除路径正则', val: '(^|/)@eaDir($|/)' }] },
-  { id: 'ext_thumb', name: '提取视频封面', desc: '优先下载网盘预览图，否则调用 ffmpeg 带 UA 抽帧保存到同目录', enabled: false, fields: [{ k: 'preferCloudThumb', label: '优先使用网盘预览图', type: 'bool', val: true }, { k: 'ffmpegFallback', label: '无预览图时调用 ffmpeg 抽帧', type: 'bool', val: true }, { k: 'sec', label: '截取时间点（秒）', val: '12' }, { k: 'width', label: '输出宽度', val: '640' }, { k: 'template', label: '封面文件名模板', val: '{name}.jpg' }] },
+  { id: 'ext_scan', name: '高级扫描过滤设置', desc: '覆盖全局视频后缀、伴随文件后缀与大小上下限（.cas 秒传文件不受限制）', enabled: false, fields: [{ k: 'mediaExts', label: '视频文件后缀', val: '' }, { k: 'copyExts', label: '伴随文件后缀', val: '' }, { k: 'minSizeMB', label: '最小体积（MB）', val: '0' }, { k: 'maxSizeMB', label: '最大体积（MB）', val: '0' }, { k: 'ignoreRegex', label: '排除路径正则', val: '(^|/)@eaDir($|/)' }] },
+  { id: 'ext_thumb', name: '提取视频封面', desc: '优先下载网盘缩略图，无图时调用 ffmpeg 截取视频画面作封面', enabled: false, fields: [{ k: 'preferCloudThumb', label: '优先使用网盘缩略图', type: 'bool', val: true }, { k: 'ffmpegFallback', label: '无缩略图时调用 ffmpeg 抽帧', type: 'bool', val: true }, { k: 'sec', label: '截取时间点（秒）', val: '12' }, { k: 'width', label: '输出宽度', val: '640' }, { k: 'template', label: '封面文件名模板', val: '{name}.jpg' }] },
 ]
 
 interface AppContextValue {
@@ -640,25 +645,16 @@ interface AppContextValue {
   addAudit: (action: string, scope: string, reversible?: boolean, undoFn?: () => void) => void
   undoAudit: (id: string) => void
 
-  playback: {
-    enabled: boolean
-    signEnabled: boolean
-    ttl: string
-    lanBypass: boolean
-    linkMode: string
-    cacheHit: string
-    baseUrl: string
-    proxyEnabled: boolean
-    proxyPort: string
-    proxyUpstream: string
-    prewarm: boolean
-    infuseIso: boolean
-  }
-  setPlayback: React.Dispatch<React.SetStateAction<AppContextValue['playback']>>
   mediaWarp: MediaWarpConfig
   setMediaWarp: React.Dispatch<React.SetStateAction<MediaWarpConfig>>
   mediaWarpStats: MediaWarpStats
   setMediaWarpStats: React.Dispatch<React.SetStateAction<MediaWarpStats>>
+  hasAdminPass: boolean
+  setHasAdminPass: (v: boolean) => void
+  hasTmdbKey: boolean
+  setHasTmdbKey: (v: boolean) => void
+  hasBangumiToken: boolean
+  setHasBangumiToken: (v: boolean) => void
   mediaAssets: MediaAssetRow[]
   setMediaAssets: React.Dispatch<React.SetStateAction<MediaAssetRow[]>>
   auditStats: LibraryAuditStats
@@ -700,9 +696,17 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null)
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [palette, setPaletteState] = useState<PaletteId>('sky')
+  const [palette, setPaletteState] = useState<PaletteId>(() => {
+    try {
+      const saved = localStorage.getItem('cirro_palette') as PaletteId | null
+      if (saved && ['sky', 'morandi', 'chinese', 'dark'].includes(saved)) return saved
+    } catch { /* ignore */ }
+    return 'sky'
+  })
   const [route, setRoute] = useState<RouteId>('tasks')
-  const [compact, setCompactState] = useState(false)
+  const [compact, setCompactState] = useState(() => {
+    try { return localStorage.getItem('cirro_compact') === 'true' } catch { return false }
+  })
   const [schedulerRunning, setSchedulerRunning] = useState(true)
   const [emptyDemo, setEmptyDemo] = useState(false)
 
@@ -724,34 +728,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     { t: '14:12:06', lvl: 'info', task: '4K 电影全流程归档', msg: '自动跳过 2 个未改动目录，节省 14 次远端请求' },
     { t: '14:13:18', lvl: 'ok', task: '4K 电影全流程归档', msg: '备份校验完成：Oppenheimer.2023.2160p.mkv（62.4 GB）' },
     { t: '14:13:19', lvl: 'ok', task: '4K 电影全流程归档', msg: '开始步骤 [STRM 生成] → [元数据更新] → [影库刷新]' },
-    { t: '14:13:45', lvl: 'warn', task: '夸克网盘', msg: '检测到响应略慢（184 ms），已自动启用请求微延时保护' },
+    { t: '14:13:45', lvl: 'warn', task: '123 云盘', msg: '检测到响应略慢（184 ms），已自动启用请求微延时保护' },
     { t: '14:14:02', lvl: 'err', task: '家庭录像异地冷备', msg: '远端写入超时：2026_spring_04.mp4，等待 14 分钟后自动重试' },
     { t: '14:14:11', lvl: 'info', task: 'MCP', msg: '外部客户端「Claude Desktop」查询了任务运行状态与待清理列表' },
   ])
   const [cleanupQueue, setCleanupQueue] = useState<CleanupItem[]>([
     { id: 1, file: 'Interstellar.2014.2160p.REMUX.mkv', task: '4K 电影全流程归档', size: '54.2 GB', due: '已到期（第 8 天）', status: 'ready', reason: '远端文件存在且大小一致，可复核清理' },
     { id: 2, file: 'Blade.Runner.2049.2160p.mkv', task: '4K 电影全流程归档', size: '38.7 GB', due: '明天到期', status: 'ready', reason: '远端已核验，到期后可执行清理' },
-    { id: 3, file: '2026_spring_04.mp4', task: '家庭录像异地冷备', size: '1.9 GB', due: '已暂停', status: 'blocked', reason: '远端尚未确认完整落盘，安全策略已拦截删除' },
+    { id: 3, file: '2026_spring_04.mp4', task: '家庭录像异地冷备', size: '1.9 GB', due: '已暂停', status: 'blocked', reason: '远端尚未确认完整同步，安全策略已拦截删除' },
   ])
   const [auditLog, setAuditLog] = useState<AuditEntry[]>([
-    { id: 'au1', actor: 'Claude Desktop', kind: 'ai', time: '今天 14:08', action: '创建了任务「新番每日同步」', scope: '任务调度', reversible: true, undone: false },
-    { id: 'au2', actor: '我', kind: 'human', time: '今天 11:24', action: '修改了直链防盗链有效期为 6 小时', scope: '播放网关', reversible: true, undone: false },
-    { id: 'au3', actor: '我', kind: 'human', time: '昨天 22:15', action: '批量重命名「经典完结」目录（12 项）', scope: '夸克网盘', reversible: true, undone: false },
+    { id: 'au1', actor: 'Claude Desktop', kind: 'ai', time: '今天 14:08', action: '创建了任务「新番每日同步」', scope: '任务管理', reversible: true, undone: false },
+    { id: 'au2', actor: '我', kind: 'human', time: '今天 11:24', action: '修改了直链防盗链有效期为 6 小时', scope: '播放与代理', reversible: true, undone: false },
+    { id: 'au3', actor: '我', kind: 'human', time: '昨天 22:15', action: '批量重命名「经典完结」目录（12 项）', scope: '123 云盘', reversible: true, undone: false },
   ])
-  const [playback, setPlayback] = useState({
-    enabled: true,
-    signEnabled: true,
-    ttl: '6h',
-    lanBypass: true,
-    linkMode: 'fileid',
-    cacheHit: '96.4%',
-    baseUrl: 'http://cirro.home.lan:8086',
-    proxyEnabled: true,
-    proxyPort: '8097',
-    proxyUpstream: 'http://127.0.0.1:8096',
-    prewarm: true,
-    infuseIso: true,
-  })
   const [mediaWarp, setMediaWarp] = useState<MediaWarpConfig>({
     enabled: true,
     signEnabled: true,
@@ -760,6 +750,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     linkMode: 'fileid',
     baseUrl: 'http://127.0.0.1:8086',
     proxyEnabled: false,
+    proxyBind: '0.0.0.0',
     proxyPort: 8097,
     proxyUpstream: 'http://127.0.0.1:8096',
     disableTranscode: true,
@@ -774,6 +765,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     imageMemMaxMb: 64,
     imageDiskEnabled: true,
     imageDiskMaxMb: 512,
+    imageOriginal: false,
+    strmFinalUrl: false,
     subtitleCacheEnabled: true,
     subtitleCacheTtl: '2h',
     subtitleMemMaxMb: 16,
@@ -820,7 +813,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [backendOnline, setBackendOnline] = useState(false)
   const [appVersion, setAppVersion] = useState('v2.0.0-beta.5')
   const [configPath, setConfigPath] = useState('v2-data')
-  const [capabilitiesCount, setCapabilitiesCount] = useState(18)
+  const [capabilitiesCount, setCapabilitiesCount] = useState(46)
+  const [hasAdminPass, setHasAdminPass] = useState(false)
+  const [hasTmdbKey, setHasTmdbKey] = useState(false)
+  const [hasBangumiToken, setHasBangumiToken] = useState(false)
   const [moduleCatalog, setModuleCatalog] = useState<ModuleDef[]>(MODULE_CATALOG)
   const [sampleUrl, setSampleUrl] = useState('')
   const [systemSettings, setSystemSettings] = useState<Record<string, any>>({
@@ -884,6 +880,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         if (data.mediawarp) setMediaWarp(data.mediawarp)
         if (data.mediawarpStats) setMediaWarpStats(data.mediawarpStats)
+        if (typeof data.hasAdminPass === 'boolean') setHasAdminPass(data.hasAdminPass)
+        if (typeof data.hasTmdbKey === 'boolean') setHasTmdbKey(data.hasTmdbKey)
+        if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
         if (Array.isArray(data.assets)) setMediaAssets(data.assets)
         try {
           es = new EventSource('/api/v2/events')
@@ -901,6 +900,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 setTasks(prev =>
                   prev.map(t => (t.id === p.id ? normalizePipeline({ ...t, ...p }) : t)),
                 )
+              }
+            } catch { /* ignore */ }
+          })
+          es.addEventListener('run', evt => {
+            try {
+              const parsed = JSON.parse((evt as MessageEvent).data)
+              const r = parsed?.data
+              if (r?.id) {
+                setRuns(prev => {
+                  const idx = prev.findIndex(x => x.id === r.id)
+                  if (idx >= 0) {
+                    const next = prev.slice()
+                    next[idx] = { ...next[idx], ...r }
+                    return next
+                  }
+                  return [r, ...prev].slice(0, 100)
+                })
+                if (r.taskId && r.status && r.status !== 'running' && r.status !== 'queued') {
+                  setTasks(prev =>
+                    prev.map(t =>
+                      t.id === r.taskId
+                        ? { ...t, status: r.status === 'ok' ? 'idle' : r.status === 'error' ? 'error' : t.status, ok: r.ok ?? t.ok, skip: r.skip ?? t.skip, fail: r.fail ?? t.fail, lastRun: r.start || t.lastRun }
+                        : t,
+                    ),
+                  )
+                }
               }
             } catch { /* ignore */ }
           })
@@ -937,6 +962,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const setPalette = (p: PaletteId) => {
     setPaletteState(p)
+    try { localStorage.setItem('cirro_palette', p) } catch { /* ignore */ }
     document.documentElement.dataset.palette = p
     document.documentElement.dataset.theme = p === 'dark' ? 'dark' : 'light'
     document.documentElement.classList.toggle('dark', p === 'dark')
@@ -944,8 +970,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const setCompact = (v: boolean) => {
     setCompactState(v)
+    try { localStorage.setItem('cirro_compact', v ? 'true' : 'false') } catch { /* ignore */ }
     document.documentElement.dataset.compact = v ? 'true' : 'false'
   }
+
+  useEffect(() => {
+    document.documentElement.dataset.palette = palette
+    document.documentElement.dataset.theme = palette === 'dark' ? 'dark' : 'light'
+    document.documentElement.classList.toggle('dark', palette === 'dark')
+    document.documentElement.dataset.compact = compact ? 'true' : 'false'
+  }, [])
 
   const storageName = (id: string) => storages.find(s => s.id === id)?.name || '未指定'
   const flowText = (storageId: string, path: string) => {
@@ -987,9 +1021,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         liveLogs, setLiveLogs,
         cleanupQueue, setCleanupQueue,
         auditLog, addAudit, undoAudit,
-        playback, setPlayback,
         mediaWarp, setMediaWarp,
         mediaWarpStats, setMediaWarpStats,
+        hasAdminPass, setHasAdminPass,
+        hasTmdbKey, setHasTmdbKey,
+        hasBangumiToken, setHasBangumiToken,
         mediaAssets, setMediaAssets,
         auditStats, setAuditStats,
         backendOnline,

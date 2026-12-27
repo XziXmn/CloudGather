@@ -47,13 +47,13 @@ type StrmRunStats struct {
 	GeneratedLocalPaths  []string
 }
 
-// ProcessBDMVFiles merges /BDMV/STREAM/*.m2ts entries per movie root, choosing the largest file
-// and naming the logical entry <MovieDirName>.m2ts (1:1 port of V1 core/strm_generator.py).
+// ProcessBDMVFiles merges /BDMV/STREAM/*.m2ts entries per movie root (case-insensitive),
+// choosing the largest file and placing the logical entry at <MovieRoot>/<MovieDirName>.m2ts.
 func ProcessBDMVFiles(files []storage.Entry) []storage.Entry {
 	var bdmv, nonBDMV []storage.Entry
 	for _, f := range files {
 		norm := strings.ReplaceAll(f.Path, "\\", "/")
-		if strings.Contains(norm, "/BDMV/STREAM/") && strings.EqualFold(filepath.Ext(f.Name), ".m2ts") {
+		if strings.Contains(strings.ToLower(norm), "/bdmv/stream/") && strings.EqualFold(filepath.Ext(f.Name), ".m2ts") {
 			bdmv = append(bdmv, f)
 		} else {
 			nonBDMV = append(nonBDMV, f)
@@ -65,9 +65,10 @@ func ProcessBDMVFiles(files []storage.Entry) []storage.Entry {
 	groups := make(map[string][]storage.Entry)
 	for _, f := range bdmv {
 		norm := strings.ReplaceAll(f.Path, "\\", "/")
-		parts := strings.SplitN(norm, "/BDMV/", 2)
-		if len(parts) == 2 {
-			groups[parts[0]] = append(groups[parts[0]], f)
+		low := strings.ToLower(norm)
+		if idx := strings.Index(low, "/bdmv/"); idx >= 0 {
+			movieRoot := norm[:idx]
+			groups[movieRoot] = append(groups[movieRoot], f)
 		}
 	}
 	selected := make([]storage.Entry, 0, len(groups))
@@ -80,6 +81,8 @@ func ProcessBDMVFiles(files []storage.Entry) []storage.Entry {
 		}
 		movieName := path.Base(movieRoot)
 		largest.Name = movieName + ".m2ts"
+		// Keep logical dir at movieRoot so tree output lands at Movie/Movie.m2ts.strm, not BDMV/STREAM/.
+		largest.ID = "bdmv_root:" + movieRoot
 		selected = append(selected, largest)
 	}
 	return append(nonBDMV, selected...)
@@ -208,12 +211,19 @@ func BuildStrmContent(
 		if u, err := url.Parse(content); err == nil {
 			// u.Path is already decoded once by net/url — do NOT call url.PathUnescape again!
 			canonicalRoute = path.Clean(u.Path)
-			if strings.HasPrefix(u.Path, "/play/id/") {
+			escaped := u.EscapedPath()
+			if strings.HasPrefix(escaped, "/play/id/") {
 				routeKind = "id"
-				routeTail = strings.TrimPrefix(u.Path, "/play/id/")
+				routeTail = strings.TrimPrefix(escaped, "/play/id/")
+			} else if strings.HasPrefix(escaped, "/play/path/") {
+				routeKind = "path"
+				routeTail = strings.TrimPrefix(escaped, "/play/path/")
+			} else if strings.HasPrefix(u.Path, "/play/id/") {
+				routeKind = "id"
+				routeTail = EncodeURLPath(strings.TrimPrefix(u.Path, "/play/id/"))
 			} else if strings.HasPrefix(u.Path, "/play/path/") {
 				routeKind = "path"
-				routeTail = strings.TrimPrefix(u.Path, "/play/path/")
+				routeTail = EncodeURLPath(strings.TrimPrefix(u.Path, "/play/path/"))
 			}
 			baseURL = u.Scheme + "://" + u.Host
 		}
@@ -631,7 +641,10 @@ func (r *Runner) ExecuteStrmModule(
 				for i, e := range walkRes.dirEntries[rp] {
 					if e.Name == oldName {
 						walkRes.dirEntries[rp][i] = fixed
-					} else if strings.HasPrefix(e.Name, oldStem) {
+					} else if strings.HasPrefix(e.Name, oldStem+".") || strings.HasPrefix(e.Name, oldStem+"-") {
+						if !IsLocalScrapedAsset(e.Name) {
+							continue
+						}
 						cand := newStem + strings.TrimPrefix(e.Name, oldStem)
 						if err := srcDrv.Rename(ctx, e.Path, cand); err == nil {
 							walkRes.dirEntries[rp][i].Name = cand
@@ -644,7 +657,12 @@ func (r *Runner) ExecuteStrmModule(
 			}
 		}
 
-		rel := relUnderRoot(f.Path, scanRoot, f.Name)
+		logicalPath := f.Path
+		if strings.HasPrefix(f.ID, "bdmv_root:") {
+			movieRoot := strings.TrimPrefix(f.ID, "bdmv_root:")
+			logicalPath = path.Join(movieRoot, f.Name)
+		}
+		rel := relUnderRoot(logicalPath, scanRoot, f.Name)
 		outName := BuildStrmFilename(f.Name, namePlugin, isoPlugin)
 		var outRel string
 		if p.Strm.Structure == "flat" {
@@ -664,38 +682,14 @@ func (r *Runner) ExecuteStrmModule(
 		if localTargetDir != "" {
 			localStrmPath = filepath.Join(localTargetDir, filepath.FromSlash(outRel))
 			generatedLocalSet[localStrmPath] = true
-			if !forceOverwrite && !p.Strm.Overwrite {
-				if _, err := os.Stat(localStrmPath); err == nil {
-					stats.Skipped++
-					_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, 0, f.MtimeNs, "", "STRM_SYNCED")
-					continue
-				}
-			}
 		}
 
-		content := BuildStrmContent(
-			p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
-			srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
-		)
-		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), forceOverwrite || p.Strm.Overwrite)
-		if werr != nil {
-			stats.Failed++
-			r.log(rec.ID, p.ID, p.Name, "err", "写入 STRM 失败："+outName+" ("+werr.Error()+")")
-			continue
-		}
-		stats.Created++
-		if localStrmPath != "" {
-			stats.GeneratedLocalPaths = append(stats.GeneratedLocalPaths, localStrmPath)
-			parent := filepath.Dir(localStrmPath)
-			remoteParent := path.Dir(f.Path)
-			if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
-				writtenLocalDirs[parent] = mt
-			}
-		}
-		_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
-
-		// Full-directory sidecar sync aligned with BuildStrmFilename output stem.
+		// Sync directory sidecars & extract cover BEFORE skipping existing .strm,
+		// so newly added subtitles/NFOs still sync in incremental mode.
 		remoteParent := path.Dir(f.Path)
+		if strings.HasPrefix(f.ID, "bdmv_root:") {
+			remoteParent = strings.TrimPrefix(f.ID, "bdmv_root:")
+		}
 		if len(copyExts) > 0 && !syncedSidecarDirs[remoteParent] {
 			syncedSidecarDirs[remoteParent] = true
 			dstDirRel := path.Dir(strmRel)
@@ -710,13 +704,39 @@ func (r *Runner) ExecuteStrmModule(
 			stats.ExtraFailed += extraFail
 			stats.Failed += extraFail
 		}
-
-		// Optional video cover extraction.
 		if thumbPlugin.Enabled && localStrmPath != "" {
 			if _, err := ExtractVideoCover(ctx, srcDrv, f, filepath.Dir(localStrmPath), thumbPlugin); err == nil {
 				stats.CoversExtracted++
 			}
 		}
+
+		if localStrmPath != "" && !forceOverwrite && !p.Strm.Overwrite {
+			if _, err := os.Stat(localStrmPath); err == nil {
+				stats.Skipped++
+				_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, 0, f.MtimeNs, "", "STRM_SYNCED")
+				continue
+			}
+		}
+
+		content := BuildStrmContent(
+			p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
+			srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
+		)
+		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), forceOverwrite || p.Strm.Overwrite)
+		if werr != nil {
+			stats.Failed++
+			r.log(rec.ID, p.ID, p.Name, "err", "写入 STRM 失败："+outName+" ("+sanitizeErrForLog(werr)+")")
+			continue
+		}
+		stats.Created++
+		if localStrmPath != "" {
+			stats.GeneratedLocalPaths = append(stats.GeneratedLocalPaths, localStrmPath)
+			parent := filepath.Dir(localStrmPath)
+			if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
+				writtenLocalDirs[parent] = mt
+			}
+		}
+		_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
 	}
 
 	// Write back remote directory mtime for accurate future dir_time_check pruning.
@@ -758,7 +778,13 @@ func (r *Runner) ExecuteStrmModule(
 			toDelete = append(toDelete, ep)
 		}
 
-		gateOK, gateReason := CheckSafetyGate(len(existingStrms), len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, p.Safety)
+		// Only hard-block on scan errors or flat collisions; ratio/grace-run protection
+		// is handled cleanly inside StrmProtectionManager so grace counters can advance & release.
+		hardSafety := store.SafetyOptions{
+			BlockOnError:      p.Safety.BlockOnError,
+			BlockFlatConflict: p.Safety.BlockFlatConflict,
+		}
+		gateOK, gateReason := CheckSafetyGate(len(existingStrms), len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardSafety)
 		if !gateOK {
 			stats.DeletionSkipReason = gateReason
 			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
@@ -767,6 +793,9 @@ func (r *Runner) ExecuteStrmModule(
 			approved, protCnt, retCnt := mgr.Process(toDelete, present, len(existingStrms), walkRes.complete)
 			stats.ProtectedKept = protCnt
 			stats.ProtectedReturned = retCnt
+			if protCnt > 0 {
+				r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("防误删宽限期保护已暂缓 %d 个待删除 STRM 文件（回归恢复 %d 个）", protCnt, retCnt))
+			}
 			for _, delPath := range approved {
 				if err := os.Remove(delPath); err == nil {
 					stats.Deleted++
@@ -780,10 +809,8 @@ func (r *Runner) ExecuteStrmModule(
 									continue
 								}
 								sn := sib.Name()
-								if strings.HasPrefix(sn, delStem+".") || strings.HasPrefix(sn, delStem+"-") {
-									if !strings.EqualFold(filepath.Ext(sn), ".strm") {
-										_ = os.Remove(filepath.Join(delDir, sn))
-									}
+								if (strings.HasPrefix(sn, delStem+".") || strings.HasPrefix(sn, delStem+"-")) && IsLocalScrapedAsset(sn) {
+									_ = os.Remove(filepath.Join(delDir, sn))
 								}
 							}
 						}

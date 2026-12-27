@@ -9,6 +9,7 @@ import {
   KButton,
   KDialog,
   KInput,
+  KSelect,
   KSwitch,
   KTabs,
   StatusText,
@@ -152,7 +153,7 @@ export function PluginsView() {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-[15px] font-semibold text-foreground">Webhook 地址</h3>
-                <p className="mt-0.5 text-[12.5px] text-muted-foreground">配合 QAS、CloudSaver、CloudDrive2、MoviePilot 与 Emby 实现转存即触发与删除同步。重置 Token 后旧地址立即失效。</p>
+                <p className="mt-0.5 text-[12.5px] text-muted-foreground">配合 Quark-Auto-Save (QAS)、CloudSaver、CloudDrive2、MoviePilot 与 Emby 实现转存即触发与删除同步。重置密钥后旧地址立即失效。</p>
               </div>
               <KButton variant="dangerSoft" size="sm" onClick={() => setResetConfirm(true)}>
                 重置 Webhook 密钥
@@ -166,7 +167,7 @@ export function PluginsView() {
             </div>
             <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">同路径防抖时间（秒）</label>
+                <label className="text-[12px] font-medium text-muted-foreground">重复通知合并等待（秒）</label>
                 <KInput type="number" min={0} className="num" value={whDebounce} onChange={e => setWhDebounce(e.target.value)} />
               </div>
               <div className="space-y-1">
@@ -227,8 +228,13 @@ body = '''
                     </div>
                     <div className="space-y-2">
                       {cd2Mappings.map((m, idx) => (
-                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_136px_1fr_auto]">
                           <KInput className="font-mono text-[12px]" placeholder="CD2 路径前缀" value={m.serverPrefix} onChange={e => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)))} />
+                          <KSelect
+                            value={m.storageId || '__any__'}
+                            onValueChange={v => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, storageId: v === '__any__' ? '' : v } : x)))}
+                            options={[{ value: '__any__', label: '不限存储' }, ...storages.map(s => ({ value: s.id, label: s.name }))]}
+                          />
                           <KInput className="font-mono text-[12px]" placeholder="映射目标路径" value={m.storagePrefix} onChange={e => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)))} />
                           <KButton variant="ghost" size="sm" onClick={() => setCd2Mappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
                         </div>
@@ -251,8 +257,13 @@ body = '''
                     </div>
                     <div className="space-y-2">
                       {mpMappings.map((m, idx) => (
-                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_136px_1fr_auto]">
                           <KInput className="font-mono text-[12px]" placeholder="MoviePilot 路径前缀" value={m.serverPrefix} onChange={e => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)))} />
+                          <KSelect
+                            value={m.storageId || '__any__'}
+                            onValueChange={v => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, storageId: v === '__any__' ? '' : v } : x)))}
+                            options={[{ value: '__any__', label: '不限存储' }, ...storages.map(s => ({ value: s.id, label: s.name }))]}
+                          />
                           <KInput className="font-mono text-[12px]" placeholder="映射目标路径" value={m.storagePrefix} onChange={e => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)))} />
                           <KButton variant="ghost" size="sm" onClick={() => setMpMappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
                         </div>
@@ -267,7 +278,7 @@ body = '''
                 status: <span className="text-[12px] text-muted-foreground">Quark-Auto-Save / CloudSaver</span>,
                 body: (
                   <div className="space-y-3">
-                    <p className="text-[12.5px] text-muted-foreground">安装油猴脚本后，夸克 / 115 / 天翼网页端转存完成即可自动触发任务（已预填当前 Webhook 地址）。</p>
+                    <p className="text-[12.5px] text-muted-foreground">安装浏览器油猴脚本后，在网盘网页端（如通过 OpenList 挂载的夸克 / 115 / 天翼网盘）转存完成即可自动触发对应任务（已预填当前 Webhook 地址）。</p>
                     <KButton
                       variant="primary"
                       size="sm"
@@ -298,18 +309,18 @@ body = '''
               {
                 key: 'playground',
                 title: 'Webhook 在线测试（模拟验证）',
-                status: <span className="text-[12px] text-muted-foreground">干跑验证任务匹配</span>,
+                status: <span className="text-[12px] text-muted-foreground">模拟验证匹配（不实际运行）</span>,
                 body: (
                   <div className="space-y-3">
                     <div className="flex flex-wrap gap-1.5 text-[11.5px]">
-                      <button type="button" onClick={() => setTestPayload('{"event":"a_task","task":{"name":"movie_task","storage_path":"/movie/Dune (2024)"}}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">a_task 示例</button>
-                      <button type="button" onClick={() => setTestPayload('{"event":"qas_strm","strmtask":"movie_task","savepath":"/quark/movie/Avatar","xlist_path_fix":"/quark:/"}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">QAS 示例</button>
+                      <button type="button" onClick={() => setTestPayload('{"event":"a_task","task":{"name":"movie_task","storage_path":"/movie/Dune (2024)"}}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">自定义任务 (a_task)</button>
+                      <button type="button" onClick={() => setTestPayload('{"event":"qas_strm","strmtask":"movie_task","savepath":"/quark/movie/Avatar","xlist_path_fix":"/quark:/"}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">Quark-Auto-Save (QAS)</button>
                       <button type="button" onClick={() => setTestPayload('{"data":{"transferinfo":{"target_path":"/media/movie/Oppenheimer"}}}')} className="rounded border border-border bg-card px-2 py-1 hover:bg-muted">MoviePilot 示例</button>
                     </div>
                     <textarea
                       value={testPayload}
                       onChange={e => setTestPayload(e.target.value)}
-                      className="min-h-[86px] w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none"
+                      className="min-h-[86px] w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
                     />
                     <div className="flex justify-end">
                       <KButton
@@ -324,7 +335,7 @@ body = '''
                             } else {
                               setTestResult(JSON.stringify({ accepted: true, dryRun: true, preview: parsed }, null, 2))
                             }
-                            toast.success('已完成 Webhook 干跑测试')
+                            toast.success('已完成 Webhook 模拟匹配测试')
                           } catch (e: any) {
                             toast.error(`测试失败：${e.message}`)
                           }
@@ -396,7 +407,7 @@ body = '''
         }
       >
         {activeExtDraft && (
-          <div className="space-y-4 p-5">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
             <p className="text-[12.5px] text-muted-foreground">{activeExtDraft.desc}</p>
             <div className="space-y-3">
               {activeExtDraft.fields.map((f, idx) =>
@@ -445,10 +456,10 @@ body = '''
             } catch (e: any) { toast.error(e.message); return }
           } else {
             setWebhookToken('wh_' + Math.random().toString(16).slice(2, 18))
-            addAudit('重置了回调安全密钥', '外部回调')
+            addAudit('重置了 Webhook 密钥', 'Webhook')
           }
           setResetConfirm(false)
-          toast.success('已生成新的回调安全密钥')
+          toast.success('已生成新的 Webhook 密钥')
         }}
       />
 
@@ -469,7 +480,7 @@ body = '''
           </>
         }
       >
-        <div className="p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
           <pre className="overflow-x-auto rounded-xl border border-border bg-subtle p-4 font-mono text-[12px] leading-relaxed text-foreground/85">
             {codeModal}
           </pre>

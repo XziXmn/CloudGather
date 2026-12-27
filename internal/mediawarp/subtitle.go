@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"html"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,18 +31,48 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 )
 
 var (
-	reSRTDetect     = regexp.MustCompile(`(?m)^\d+\s*\n-?\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*-?\d{1,2}:\d{2}:\d{2}[,.]\d{3}`)
-	reVTTTimeDetect = regexp.MustCompile(`(?m)^(?:\d{2}:)?\d{2}:\d{2}\.\d{3}\s*-->\s*(?:\d{2}:)?\d{2}:\d{2}\.\d{3}`)
-	reCueTimeRange  = regexp.MustCompile(`(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{3})\s*-->\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{3})`)
+	reSRTDetect     = regexp.MustCompile(`(?m)^(?:\d+\s*\n)?-?\d{1,2}:\d{2}:\d{2},\d{1,3}\s*-->\s*-?\d{1,2}:\d{2}:\d{2},\d{1,3}`)
+	reVTTTimeDetect = regexp.MustCompile(`(?m)^(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}`)
+	reCueTimeRange  = regexp.MustCompile(`(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})\s*-->\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})`)
 	reStyleTagStart = regexp.MustCompile(`(?i)<([ubis])>`)
 	reStyleTagEnd   = regexp.MustCompile(`(?i)</([ubis])>`)
-	reFontColor8    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*"?#?[\da-f]{2}([\da-f]{2})([\da-f]{2})([\da-f]{2})"?[^>]*>`)
-	reFontColor6    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*"?#?([\da-f]{2})([\da-f]{2})([\da-f]{2})"?[^>]*>`)
+	reFontColor8    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#?[\da-f]{2}([\da-f]{2})([\da-f]{2})([\da-f]{2})["']?[^>]*>`)
+	reFontColor6    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#?([\da-f]{2})([\da-f]{2})([\da-f]{2})["']?[^>]*>`)
 	reFontTagEnd    = regexp.MustCompile(`(?i)</font>`)
 	reBRTag         = regexp.MustCompile(`(?i)<br\s*/?>`)
+	reResidualVTT   = regexp.MustCompile(`(?i)</?(?:c(?:\.[^>\s]+)?|v(?:\s+[^>]*)?|lang(?:\s+[^>]*)?|font[^>]*)>|<\d{2}:\d{2}(?::\d{2})?\.\d{1,3}>`)
 )
 
-// DecodeSubtitleUTF8 decodes UTF-8 BOM, UTF-16LE/BE, or GB18030/GBK legacy subtitles to clean UTF-8.
+// detectUTF16NoBOM guesses UTF-16LE / UTF-16BE when NUL bytes dominate one parity position.
+func detectUTF16NoBOM(raw []byte) (unicode.Endianness, bool) {
+	sample := raw
+	if len(sample) > 512 {
+		sample = sample[:512]
+	}
+	if len(sample) < 4 {
+		return unicode.LittleEndian, false
+	}
+	var evenNul, oddNul int
+	for i, b := range sample {
+		if b == 0 {
+			if i%2 == 0 {
+				evenNul++
+			} else {
+				oddNul++
+			}
+		}
+	}
+	totalPairs := len(sample) / 2
+	if oddNul > totalPairs/4 && evenNul < totalPairs/16 {
+		return unicode.LittleEndian, true
+	}
+	if evenNul > totalPairs/4 && oddNul < totalPairs/16 {
+		return unicode.BigEndian, true
+	}
+	return unicode.LittleEndian, false
+}
+
+// DecodeSubtitleUTF8 decodes UTF-8 BOM, UTF-16LE/BE (with or without BOM), or GB18030/GBK legacy subtitles.
 func DecodeSubtitleUTF8(raw []byte) []byte {
 	if len(raw) == 0 {
 		return raw
@@ -63,6 +94,12 @@ func DecodeSubtitleUTF8(raw []byte) []byte {
 			}
 		}
 	}
+	if endian, ok := detectUTF16NoBOM(raw); ok {
+		dec := unicode.UTF16(endian, unicode.IgnoreBOM).NewDecoder()
+		if out, _, err := transform.Bytes(dec, raw); err == nil {
+			return out
+		}
+	}
 	if !utf8.Valid(raw) {
 		if out, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), raw); err == nil {
 			return out
@@ -82,7 +119,7 @@ func IsASS(content []byte) bool {
 	return strings.Contains(low, "[script info]") && strings.Contains(low, "[events]")
 }
 
-// IsSRT reports whether content matches standard SubRip cue structure (including no leading blank line).
+// IsSRT reports whether content matches standard or unnumbered SubRip cue structure.
 func IsSRT(content []byte) bool {
 	if len(content) == 0 || IsASS(content) {
 		return false
@@ -126,10 +163,9 @@ func formatASSTime(hourPart, mmss, millis string) string {
 			h = n
 		}
 	}
-	cs := "00"
-	if len(millis) >= 2 {
-		cs = millis[:2]
-	}
+	// Pad 1-2 digit milliseconds on the right so ".5" -> ".50", ".259" -> ".25".
+	padded := millis + "000"
+	cs := padded[:2]
 	return strconv.Itoa(h) + ":" + mmss + "." + cs
 }
 
@@ -149,7 +185,13 @@ func convertSubtitleTextToASS(text string) string {
 	})
 	text = reFontColor8.ReplaceAllString(text, `{\c&H$3$2$1&}`)
 	text = reFontColor6.ReplaceAllString(text, `{\c&H$3$2$1&}`)
-	text = reFontTagEnd.ReplaceAllString(text, "")
+	// Reset color back to style default so color doesn't bleed across remaining text.
+	text = reFontTagEnd.ReplaceAllString(text, `{\c}`)
+	// Strip remaining WebVTT / unknown font tags cleanly.
+	text = reResidualVTT.ReplaceAllString(text, "")
+	// Decode HTML entities (&amp;, &lt;, &gt;, &quot;, &#39;, &nbsp;).
+	text = html.UnescapeString(text)
+	text = strings.ReplaceAll(text, "\u00a0", " ")
 	return text
 }
 
@@ -186,55 +228,68 @@ func parseCueLine(line string) (startASS, endASS string, ok bool) {
 }
 
 // SRT2ASS converts SubRip subtitles to ASS with upstream MediaWarp default styling.
-// It safely handles missing leading blank lines, trailing orphan sequence numbers,
-// multi-line cues joined with \N, negative timestamps, and legacy encodings.
+// It splits cues cleanly on blank lines so numeric dialogue lines are preserved,
+// handles unnumbered SRT, trailing orphan sequence numbers, 1-3 digit millis,
+// negative timestamps, HTML entities, and legacy encodings (GB18030 / UTF-16).
 func SRT2ASS(srtText []byte, style []string) []byte {
 	norm := normalizeNewlines(srtText)
 	rawLines := strings.Split(norm, "\n")
-	lines := make([]string, 0, len(rawLines))
-	for _, ln := range rawLines {
-		trimmed := strings.TrimSpace(ln)
-		if trimmed != "" {
-			lines = append(lines, trimmed)
-		}
-	}
 
 	var dialogues [][3]string
-	var curStart, curEnd string
-	var curText []string
-	flush := func() {
-		if curStart != "" && len(curText) > 0 {
-			joined := convertSubtitleTextToASS(strings.Join(curText, `\N`))
-			dialogues = append(dialogues, [3]string{curStart, curEnd, joined})
+	var block []string
+	flushBlock := func() {
+		if len(block) == 0 {
+			return
 		}
-		curStart, curEnd = "", ""
-		curText = curText[:0]
-	}
-
-	for i := 0; i < len(lines); i++ {
-		ln := lines[i]
-		// Sequence number immediately followed by a time range line (bounds-checked).
-		if isAllDigits(ln) && i+1 < len(lines) {
-			if _, _, isTime := parseCueLine(lines[i+1]); isTime {
-				flush()
-				continue
+		startIdx := 0
+		if isAllDigits(block[0]) && len(block) > 1 {
+			if _, _, ok := parseCueLine(block[1]); ok {
+				startIdx = 1
 			}
 		}
-		if s, e, ok := parseCueLine(ln); ok {
-			flush()
-			curStart, curEnd = s, e
+		if startIdx >= len(block) {
+			block = block[:0]
+			return
+		}
+		s, e, ok := parseCueLine(block[startIdx])
+		if ok && startIdx+1 < len(block) {
+			joined := convertSubtitleTextToASS(strings.Join(block[startIdx+1:], `\N`))
+			dialogues = append(dialogues, [3]string{s, e, joined})
+		}
+		block = block[:0]
+	}
+
+	for _, raw := range rawLines {
+		ln := strings.TrimSpace(raw)
+		if ln == "" {
+			flushBlock()
 			continue
 		}
-		if curStart != "" {
-			curText = append(curText, ln)
+		// Handle compact SRT cues missing blank lines between entries when an index+timestamp starts.
+		if isAllDigits(ln) && len(block) > 0 {
+			block = append(block, ln)
+			continue
 		}
+		if _, _, ok := parseCueLine(ln); ok && len(block) > 0 {
+			if len(block) >= 2 && isAllDigits(block[len(block)-1]) {
+				seq := block[len(block)-1]
+				block = block[:len(block)-1]
+				flushBlock()
+				block = append(block, seq, ln)
+				continue
+			}
+			if !(len(block) == 1 && isAllDigits(block[0])) {
+				flushBlock()
+			}
+		}
+		block = append(block, ln)
 	}
-	flush()
+	flushBlock()
 	return buildASSDocument(dialogues, style)
 }
 
-// VTT2ASS converts WebVTT subtitles to ASS, stripping WEBVTT headers, NOTE/STYLE blocks,
-// and cue positioning settings while normalizing MM:SS.mmm timestamps.
+// VTT2ASS converts WebVTT subtitles to ASS, stripping WEBVTT headers, NOTE/STYLE/REGION blocks,
+// inline VTT cue tags, and cue positioning settings while normalizing MM:SS.mmm timestamps.
 func VTT2ASS(vttText []byte, style []string) []byte {
 	norm := normalizeNewlines(vttText)
 	rawLines := strings.Split(norm, "\n")
@@ -272,7 +327,6 @@ func VTT2ASS(vttText []byte, style []string) []byte {
 				curStart, curEnd = s, e
 				continue
 			}
-			// Optional cue identifier line before timestamp
 			continue
 		}
 		if s, e, ok := parseCueLine(ln); ok {

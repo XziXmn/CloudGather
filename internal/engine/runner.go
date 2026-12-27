@@ -519,8 +519,10 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 								return
 							}
 							rel := relUnderRoot(f.Path, scanRoot, f.Name)
+							// Keep file_states key stable relative to p.SrcPath even for subpath runs.
+							stateKey := relUnderRoot(f.Path, p.SrcPath, f.Name)
 							dstRel := filepath.ToSlash(filepath.Join(targetRoot, rel))
-							prevSize, prevMtime, seen := r.db.GetFileState(p.ID, rel)
+							prevSize, prevMtime, seen := r.db.GetFileState(p.ID, stateKey)
 							shouldSync := forceOverwrite || p.Backup.ForceOverwrite
 							if !shouldSync {
 								if p.Backup.IfMissing {
@@ -551,7 +553,10 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 							var done bool
 							if srcSt.DriverType == "local" {
 								if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-									localHash, _ = fileSHA256(resolvedSrc)
+									// Only hash local file when deferred cleanup verification is enabled.
+									if p.Backup.CleanEnabled {
+										localHash, _ = fileSHA256Ctx(ctx, resolvedSrc)
+									}
 									// Atomic temp-link + rename when both sides are local.
 									if dstSt.DriverType == "local" && (p.Backup.WriteMode == "hardlink" || p.Backup.WriteMode == "symlink") {
 										if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
@@ -601,18 +606,24 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 										break
 									}
 									if attempt < maxRetries {
-										time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+										timer := time.NewTimer(time.Duration(attempt+1) * 300 * time.Millisecond)
+										select {
+										case <-ctx.Done():
+											timer.Stop()
+											lastErr = ctx.Err()
+										case <-timer.C:
+										}
 									}
 								}
 							}
 							if !done {
-								r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+fmt.Sprint(lastErr)+")")
+								r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+sanitizeErrForLog(lastErr)+")")
 								resMu.Lock()
 								total.fail++
 								resMu.Unlock()
 								continue
 							}
-							_ = r.db.UpsertFileState(p.ID, rel, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
+							_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
 							if p.Backup.CleanEnabled && srcSt.DriverType == "local" {
 								baseTime := time.Now()
 								if p.Backup.CleanBase == "created" && f.MtimeNs > 0 {
@@ -980,13 +991,13 @@ func matchExtFilter(name, mode string, exts []string) bool {
 
 /* ---------------- Safety Gate & Verifier ---------------- */
 
-// CheckSafetyGate evaluates the 5-fold anti-accidental-deletion rule.
+// CheckSafetyGate evaluates the hard anti-accidental-deletion guardrails.
 func CheckSafetyGate(totalExisting, deleteCount int, scanHadError, flatConflict bool, opts store.SafetyOptions) (bool, string) {
 	if opts.BlockOnError && scanHadError {
 		return false, "本次扫描存在异常或部分失败，已拦截删除操作"
 	}
 	if opts.BlockFlatConflict && flatConflict {
-		return false, "检测到扁平化输出同名冲突，已拦截删除操作"
+		return false, "检测到平铺目录重名冲突，已拦截删除操作"
 	}
 	if totalExisting >= opts.MinFileCount && opts.MinFileCount > 0 && opts.MaxDeletePct > 0 {
 		pct := float64(deleteCount) * 100.0 / float64(totalExisting)
@@ -1001,17 +1012,18 @@ func CheckSafetyGate(totalExisting, deleteCount int, scanHadError, flatConflict 
 // before removing a source file, then optionally cleans empty parent directories up to maxParentDepth.
 // IMPORTANT: any failure reading/opening the remote target MUST block deletion (never fail-open).
 func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
 	now := time.Now()
 	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		item, err := db.GetCleanupItem(id)
 		if err != nil {
+			cancel()
 			continue
 		}
 		if item.Origin == "v1_legacy_frozen" {
-			_ = db.UpdateCleanupStatus(id, "blocked", "来自旧版冻结队列，需先人工确认")
+			_ = db.UpdateCleanupStatus(id, "blocked", "来自旧版暂缓队列，需先人工确认")
 			blocked++
+			cancel()
 			continue
 		}
 		// Enforce real RFC3339 due_at gating when set.
@@ -1101,8 +1113,10 @@ func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int
 			cur := filepath.Dir(item.File)
 			for i := 0; i < depth; i++ {
 				absCur, _ := filepath.Abs(cur)
-				if srcRoot != "" && absCur == srcRoot {
-					break
+				if srcRoot != "" {
+					if rel, rerr := filepath.Rel(strings.ToLower(srcRoot), strings.ToLower(absCur)); rerr == nil && (rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+						break
+					}
 				}
 				entries, err := os.ReadDir(cur)
 				if err != nil || len(entries) > 0 {
@@ -1114,21 +1128,39 @@ func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int
 				cur = filepath.Dir(cur)
 			}
 		}
+		cancel()
 	}
 	return deleted, blocked
 }
 
-func fileSHA256(p string) (string, error) {
+func fileSHA256Ctx(ctx context.Context, p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	buf := make([]byte, 64*1024)
+	for {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", rerr
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileSHA256(p string) (string, error) {
+	return fileSHA256Ctx(context.Background(), p)
 }
 
 /* ---------------- Local Media Library Auditor (MediaAssetGraph) ---------------- */
@@ -1294,13 +1326,22 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 		}
 	case "plex":
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/library/sections/all/refresh", nil)
+	case "fnos":
+		body, _ := json.Marshal(map[string]any{"path": targetPath})
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/library/refresh", bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			if srv.APIKey != "" {
+				req.Header.Set("Authorization", "Bearer "+srv.APIKey)
+			}
+		}
 	default:
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/library/refresh", nil)
 	}
 	if err != nil {
 		return err
 	}
-	if srv.APIKey != "" {
+	if srv.APIKey != "" && srv.Type != "fnos" {
 		req.Header.Set("X-Emby-Token", srv.APIKey)
 		req.Header.Set("X-Plex-Token", srv.APIKey)
 	}
@@ -1310,7 +1351,7 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("%s refresh HTTP %d", srv.Name, resp.StatusCode)
+		return fmt.Errorf("「%s」刷新失败（HTTP %d），请检查地址与 API 密钥", srv.Name, resp.StatusCode)
 	}
 	return nil
 }
@@ -1432,16 +1473,10 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 		return store.BackupSnapshot{}, err
 	}
 	// Always create a safety backup before modifying current state.
-	preSnap, err := CreateBackup(db, backupDir, version, "pre-restore:"+id)
+	preSnap, err := CreateBackup(db, backupDir, version, "恢复前自动保护快照（"+id+"）")
 	if err != nil {
-		return store.BackupSnapshot{}, fmt.Errorf("创建恢复前安全快照失败: %w", err)
+		return store.BackupSnapshot{}, fmt.Errorf("创建恢复前安全快照失败：%w", err)
 	}
-
-	roDB, err := sql.Open("sqlite", b.Path+"?mode=ro&immutable=1")
-	if err != nil {
-		return preSnap, err
-	}
-	defer roDB.Close()
 
 	escaped := strings.ReplaceAll(filepath.ToSlash(b.Path), "'", "''")
 	if _, err := db.SQL().Exec(fmt.Sprintf("ATTACH DATABASE '%s' AS restore_src", escaped)); err != nil {

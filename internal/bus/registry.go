@@ -117,12 +117,12 @@ func (r *Registry) Get(id string) (Operation, bool) {
 func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs json.RawMessage) (any, error) {
 	op, ok := r.Get(id)
 	if !ok {
-		return nil, fmt.Errorf("unknown operation: %s", id)
+		return nil, fmt.Errorf("未知操作：%s", id)
 	}
 	if !p.HasPerm(op.Perm) {
-		return nil, fmt.Errorf("permission denied: operation %s requires '%s'", id, op.Perm)
+		return nil, fmt.Errorf("当前密钥权限不足，操作「%s」需要「%s」权限", id, op.Perm)
 	}
-	if len(rawArgs) == 0 {
+	if len(rawArgs) == 0 || string(rawArgs) == "null" {
 		rawArgs = json.RawMessage(`{}`)
 	}
 	return op.Handler(ctx, p, rawArgs)
@@ -131,20 +131,20 @@ func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs jso
 // Undo reverses a previously recorded audit entry via its UndoJournal payload.
 func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) error {
 	if !p.HasPerm(PermClean) && !p.HasPerm(PermConfig) {
-		return fmt.Errorf("permission denied: undo requires 'config' or 'clean'")
+		return fmt.Errorf("当前密钥权限不足，撤销操作需要「config」或「clean」权限")
 	}
 	entry, err := r.db.GetUndoByAuditID(auditID)
 	if err != nil {
-		return fmt.Errorf("no reversible record for audit %s: %w", auditID, err)
+		return fmt.Errorf("未找到可撤销的记录（%s）：%w", auditID, err)
 	}
 	if entry.UndoneAt != "" {
-		return fmt.Errorf("audit %s has already been undone", auditID)
+		return fmt.Errorf("该操作已撤销，无需重复操作")
 	}
 	r.mu.RLock()
 	fn, ok := r.rollback[entry.OperationID]
 	r.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("no rollback handler registered for %s", entry.OperationID)
+		return fmt.Errorf("该操作类型不支持自动撤销：%s", entry.OperationID)
 	}
 	if err := fn(ctx, p, entry); err != nil {
 		return err

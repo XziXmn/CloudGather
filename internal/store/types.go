@@ -310,6 +310,7 @@ type MediaServer struct {
 	Type        string `json:"type"` // fnos|emby|jellyfin|plex
 	Host        string `json:"host"`
 	APIKey      string `json:"apiKey,omitempty"`
+	HasAPIKey   bool   `json:"hasApiKey,omitempty"`
 	AutoRefresh bool   `json:"autoRefresh"`
 	Status      string `json:"status"` // online|idle|error
 }
@@ -353,7 +354,11 @@ type MediaWarpSettings struct {
 	ImageMemMaxMB     int    `json:"imageMemMaxMb"`
 	ImageDiskEnabled  bool   `json:"imageDiskEnabled"`
 	ImageDiskMaxMB    int    `json:"imageDiskMaxMb"`
+	ImageOriginal     bool   `json:"imageOriginal"`      // strip maxWidth/quality params to cache single original
 	CacheDir          string `json:"cacheDir,omitempty"` // empty -> <dataDir>/mediawarp-cache
+
+	// STRM direct-link optimization
+	StrmFinalURL bool `json:"strmFinalUrl"` // follow intermediate HTTP 302 hops before returning CDN URL
 
 	// Subtitle cache & dynamic transcode (SRT/VTT -> ASS)
 	SubtitleCacheEnabled        bool     `json:"subtitleCacheEnabled"`
