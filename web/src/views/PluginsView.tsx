@@ -25,7 +25,7 @@ import {
 import { toast } from 'sonner'
 import { STRM_RENAME_PRESETS, previewStrmRename, useApp } from '@/data/store'
 import { api } from '@/lib/api'
-import { copyText, cn } from '@/lib/utils'
+import { copyText, cn, splitRegexTerms } from '@/lib/utils'
 import {
   ConfirmModal,
   KButton,
@@ -240,8 +240,32 @@ export function PluginsView() {
       }
     }
     if (draft.id === 'ext_skip' && Boolean(map.useRegex) && String(map.words || '').trim()) {
-      for (const w of String(map.words).split(/[,，]/).map(s => s.trim()).filter(Boolean)) {
+      for (const w of splitRegexTerms(String(map.words))) {
         try { new RegExp(w) } catch { return `过滤正则「${w}」语法有误` }
+      }
+    }
+    if (draft.id === 'ext_name') {
+      const mlRaw = String(map.maxTitleLen ?? '24').trim()
+      const ml = mlRaw === '' ? 0 : Number(mlRaw)
+      if (!Number.isFinite(ml) || !Number.isInteger(ml) || ml < 0 || ml > 200) {
+        return '片名最大字数须为 0–200 的整数'
+      }
+    }
+    if (draft.id === 'ext_fnos') {
+      const dbRaw = String(map.debounce ?? '8').trim()
+      const db = dbRaw === '' ? 0 : Number(dbRaw)
+      if (!Number.isFinite(db) || db < 0 || db > 3600) {
+        return '飞牛刷新合并等待时间须在 0–3600 秒之间'
+      }
+    }
+    if (draft.id === 'ext_scan') {
+      const mn = String(map.minSizeMB ?? '0').trim() === '' ? 0 : Number(map.minSizeMB)
+      const mx = String(map.maxSizeMB ?? '0').trim() === '' ? 0 : Number(map.maxSizeMB)
+      if (!Number.isFinite(mn) || !Number.isFinite(mx) || mn < 0 || mx < 0) {
+        return '文件大小限制必须为非负数字'
+      }
+      if (mx > 0 && mx < mn) {
+        return '最大体积不能小于最小体积（设为 0 表示不限）'
       }
     }
     return ''
@@ -400,8 +424,37 @@ export function PluginsView() {
         </div>
       )}
 
-      {tab === 'audit' && (
+      {tab === 'audit' && (() => {
+        const auditPlugin = extensions.find(e => e.id === 'ext_audit')
+        return (
         <div className="space-y-4">
+          {auditPlugin && !auditPlugin.enabled && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-4 py-3 text-[12.5px] warning-text">
+              <span>「健康巡检」插件当前已停用，启用后可执行本地媒体库巡检与自动记录。</span>
+              <KButton
+                variant="outline"
+                size="sm"
+                disabled={savingPluginId === 'ext_audit'}
+                onClick={async () => {
+                  const cfg = Object.fromEntries(auditPlugin.fields.map(f => [f.k, f.val]))
+                  setSavingPluginId('ext_audit')
+                  try {
+                    if (backendOnline) {
+                      await api.savePlugin('ext_audit', true, cfg)
+                    }
+                    setExtensions(prev => prev.map(x => (x.id === 'ext_audit' ? { ...x, enabled: true } : x)))
+                    toast.success('已启用「健康巡检」插件')
+                  } catch (e: any) {
+                    toast.error(e.message)
+                  } finally {
+                    setSavingPluginId(null)
+                  }
+                }}
+              >
+                {savingPluginId === 'ext_audit' ? '启用中...' : '一键启用'}
+              </KButton>
+            </div>
+          )}
           <div className="soft-card p-5">
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-[220px] flex-1 space-y-1">
@@ -497,16 +550,17 @@ export function PluginsView() {
                           {ASSET_STATE_LABEL[a.state] || a.state}
                         </span>
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground">{a.localPath}</div>
+                      <div className="mt-0.5 break-all font-mono text-[11.5px] text-muted-foreground">{a.localPath}</div>
                     </div>
-                    {a.detail && <span className="shrink-0 text-[12px] text-muted-foreground">{a.detail}</span>}
+                    {a.detail && <span className="max-w-full break-words text-[12px] text-muted-foreground sm:shrink-0">{a.detail}</span>}
                   </div>
                 ))}
               </div>
             )}
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {tab === 'webhook' && (
         <div className="space-y-4">
@@ -549,7 +603,17 @@ export function PluginsView() {
                 status: cd2On ? <StatusText tone="success">已启用</StatusText> : <StatusText tone="muted">未启用</StatusText>,
                 body: (
                   <div className="space-y-3">
-                    <SwitchRow title="启用事件接收" desc="收到上传或移动通知后自动增量入库" checked={cd2On} onCheckedChange={v => { setCd2On(v); void saveWebhookPatch({ cd2Enabled: v }) }} />
+                    <SwitchRow
+                      title="启用事件接收"
+                      desc="收到上传或移动通知后自动增量入库"
+                      checked={cd2On}
+                      onCheckedChange={async v => {
+                        const prev = cd2On
+                        setCd2On(v)
+                        const ok = await saveWebhookPatch({ cd2Enabled: v })
+                        if (!ok) setCd2On(prev)
+                      }}
+                    />
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[12.5px] font-medium text-muted-foreground">路径映射（CD2 前缀 → 限定存储 → 目标路径）</span>
                       <div className="flex gap-2">
@@ -622,7 +686,16 @@ body = '''
                 status: mpOn ? <StatusText tone="success">已启用</StatusText> : <StatusText tone="muted">未启用</StatusText>,
                 body: (
                   <div className="space-y-3">
-                    <SwitchRow title="接收整理完成回调" checked={mpOn} onCheckedChange={v => { setMpOn(v); void saveWebhookPatch({ mpEnabled: v }) }} />
+                    <SwitchRow
+                      title="接收整理完成回调"
+                      checked={mpOn}
+                      onCheckedChange={async v => {
+                        const prev = mpOn
+                        setMpOn(v)
+                        const ok = await saveWebhookPatch({ mpEnabled: v })
+                        if (!ok) setMpOn(prev)
+                      }}
+                    />
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[12.5px] font-medium text-muted-foreground">路径映射（MP 前缀 → 限定存储 → 目标路径）</span>
                       <KButton variant="outline" size="sm" onClick={() => setMpMappings(p => [...p, { serverPrefix: '', storageId: '', storagePrefix: '/' }])}>
@@ -727,9 +800,13 @@ body = '''
                       desc="在 Emby 中删除影片后，同步删除网盘对应源文件与双方均已空的电影目录"
                       danger
                       checked={embyDelOn}
-                      onCheckedChange={v => {
+                      onCheckedChange={async v => {
                         if (v) setEmbyDelConfirmOpen(true)
-                        else { setEmbyDelOn(false); void saveWebhookPatch({ embyDeleteSync: false }) }
+                        else {
+                          setEmbyDelOn(false)
+                          const ok = await saveWebhookPatch({ embyDeleteSync: false })
+                          if (!ok) setEmbyDelOn(true)
+                        }
                       }}
                     />
                     <div className="space-y-1">

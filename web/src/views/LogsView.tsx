@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { IconClose, IconSearch, IconUndo } from '@/components/icons/AppIcons'
+import { IconClose, IconRefresh, IconSearch, IconUndo } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { normalizePipeline, useApp } from '@/data/store'
 import { api } from '@/lib/api'
@@ -61,6 +61,8 @@ export function LogsView() {
   const [cleanConfirm, setCleanConfirm] = useState(false)
   const [dismissingIds, setDismissingIds] = useState<Set<number>>(new Set())
   const [undoingIds, setUndoingIds] = useState<Set<string>>(new Set())
+  const [tabLoading, setTabLoading] = useState(false)
+  const [tabError, setTabError] = useState('')
   const logBoxRef = React.useRef<HTMLDivElement | null>(null)
 
   const latestLogKey = liveLogs[0] ? `${liveLogs[0].id ?? ''}-${liveLogs[0].t}-${liveLogs.length}` : '0'
@@ -85,18 +87,26 @@ export function LogsView() {
     setCleanSel(prev => new Set([...prev].filter(id => selectableIds.has(id))))
   }, [setCleanupQueue])
 
-  React.useEffect(() => {
+  const reloadActiveTab = React.useCallback(() => {
     if (!backendOnline) return
-    if (logTab === 'runs') {
-      api.listRuns().then(r => Array.isArray(r) && setRuns(r)).catch(() => {})
-    } else if (logTab === 'live') {
-      api.listLogs().then(l => Array.isArray(l) && setLiveLogs(l)).catch(() => {})
-    } else if (logTab === 'cleanup') {
-      api.listCleanup().then(c => Array.isArray(c) && syncCleanupQueue(c)).catch(() => {})
-    } else if (logTab === 'audit') {
-      api.listAudit().then(a => Array.isArray(a) && setAuditLog(a)).catch(() => {})
-    }
+    setTabLoading(true)
+    setTabError('')
+    const task =
+      logTab === 'runs'
+        ? api.listRuns().then(r => Array.isArray(r) && setRuns(r))
+        : logTab === 'live'
+          ? api.listLogs().then(l => Array.isArray(l) && setLiveLogs(l))
+          : logTab === 'cleanup'
+            ? api.listCleanup().then(c => Array.isArray(c) && syncCleanupQueue(c))
+            : api.listAudit().then(a => Array.isArray(a) && setAuditLog(a))
+    task
+      .catch((e: any) => setTabError(e?.message || '加载失败，请重试'))
+      .finally(() => setTabLoading(false))
   }, [logTab, backendOnline, syncCleanupQueue, setAuditLog, setRuns, setLiveLogs])
+
+  React.useEffect(() => {
+    reloadActiveTab()
+  }, [reloadActiveTab])
 
   const readyItems = useMemo(() => cleanupQueue.filter(c => isCleanupDue(c)), [cleanupQueue])
   const readyClean = readyItems.length
@@ -132,7 +142,7 @@ export function LogsView() {
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">日志</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground">运行记录、实时日志、延迟清理复核与操作记录</p>
         </div>
-        <div className="overflow-x-auto pb-0.5">
+        <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
           <KTabs
             value={logTab}
             onValueChange={setLogTab}
@@ -143,8 +153,21 @@ export function LogsView() {
               { value: 'audit', label: '操作记录' },
             ]}
           />
+          {backendOnline && (
+            <KButton variant="outline" size="sm" disabled={tabLoading} onClick={reloadActiveTab} className="shrink-0">
+              <IconRefresh className={cn('h-3.5 w-3.5', tabLoading && 'animate-spin')} />
+              刷新
+            </KButton>
+          )}
         </div>
       </div>
+
+      {tabError && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--destructive)/0.35)] bg-[hsl(var(--destructive-soft))] px-4 py-2.5 text-[12.5px] destructive-text">
+          <span className="min-w-0 break-words">加载失败：{tabError}</span>
+          <KButton variant="outline" size="sm" onClick={reloadActiveTab}>重新加载</KButton>
+        </div>
+      )}
 
       {logTab === 'runs' && (
         <div className="space-y-3">
@@ -234,6 +257,8 @@ export function LogsView() {
                                 const res = await api.stopPipeline(r.taskId)
                                 const fresh = await api.listRuns().catch(() => null)
                                 if (Array.isArray(fresh)) setRuns(fresh)
+                                const boot = await api.bootstrap().catch(() => null)
+                                if (boot && Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
                                 if (res?.stopped) toast.success('已请求终止该任务及排队运行')
                                 else toast.info('该运行已结束，已刷新最新状态')
                               } else {
@@ -248,7 +273,7 @@ export function LogsView() {
                         </KButton>
                       )}
                     </div>
-                    <p className="mt-2 text-foreground/85">{r.detail}</p>
+                    <p className="mt-2 break-words text-foreground/85">{r.detail}</p>
                   </div>
                 )}
               </div>
@@ -451,7 +476,7 @@ export function LogsView() {
                       {au.kind === 'ai' ? 'AI' : au.kind === 'system' ? '系统' : '人工'}
                     </span>
                     <span className="text-[12.5px] font-medium text-muted-foreground">{au.actor}</span>
-                    <span className={cn('text-[13.5px]', au.undone ? 'text-muted-foreground line-through' : 'text-foreground')}>
+                    <span className={cn('min-w-0 break-words text-[13.5px]', au.undone ? 'text-muted-foreground line-through' : 'text-foreground')}>
                       {au.action}
                     </span>
                   </div>

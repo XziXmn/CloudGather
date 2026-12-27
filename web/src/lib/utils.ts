@@ -27,3 +27,49 @@ export async function copyText(text: string, okMsg = '已复制到剪贴板') {
     return false
   }
 }
+
+export function splitRegexTerms(raw: string): string[] {
+  const out: string[] = []
+  let buf = ''
+  let brace = 0
+  let bracket = 0
+  let esc = false
+  for (const ch of raw) {
+    if (esc) {
+      buf += ch
+      esc = false
+      continue
+    }
+    if (ch === '\\') {
+      buf += ch
+      esc = true
+      continue
+    }
+    if (ch === '[') bracket++
+    else if (ch === ']' && bracket > 0) bracket--
+    else if (bracket === 0 && ch === '{') brace++
+    else if (bracket === 0 && ch === '}' && brace > 0) brace--
+    if ((ch === ',' || ch === '，') && brace === 0 && bracket === 0) {
+      const t = buf.trim()
+      if (t) out.push(t)
+      buf = ''
+      continue
+    }
+    buf += ch
+  }
+  const tail = buf.trim()
+  if (tail) out.push(tail)
+  return out
+}
+
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  try {
+    const u = new URL(trimmed)
+    const p = u.pathname.replace(/\/+$/, '')
+    return `${u.protocol}//${u.host}${p}`.toLowerCase()
+  } catch {
+    return trimmed.toLowerCase()
+  }
+}

@@ -330,6 +330,7 @@ export function TasksView() {
     setTasks,
     storages,
     setStorages,
+    setAuditLog,
     storageName,
     flowText,
     liveLogs,
@@ -345,6 +346,7 @@ export function TasksView() {
   const [search, setSearch] = useState('')
   const [rechecking, setRechecking] = useState(false)
   const [stoppingIds, setStoppingIds] = useState<string[]>([])
+  const [maintBusy, setMaintBusy] = useState<'' | 'reconstruct' | 'subdir' | 'replace'>('')
 
   // Centered detail dialog (replaces right-side drawer)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null)
@@ -454,24 +456,25 @@ export function TasksView() {
             setStoppingIds(prev => prev.filter(x => x !== id))
           }
         } else {
-          await api.runPipeline(id)
+          const rec = await api.runPipeline(id)
+          const isQueued = rec?.status === 'queued'
           setTasks(prev =>
             prev.map(t =>
               t.id === id
                 ? {
                     ...t,
-                    status: 'running',
-                    activeStep: t.steps[0],
+                    status: isQueued ? 'queued' : 'running',
+                    activeStep: isQueued ? undefined : t.steps[0],
                     progress: 0,
                     done: 0,
                     total: 0,
                     speed: '',
-                    currentFile: '正在初始化扫描...',
+                    currentFile: isQueued ? '正在排队等待运行槽位...' : '正在初始化扫描...',
                   }
                 : t,
             ),
           )
-          toast.success(`已开始运行「${target.name}」`)
+          toast.success(isQueued ? `已加入运行队列「${target.name}」（等待并发槽位）` : `已开始运行「${target.name}」`)
         }
       } catch (e: any) { toast.error(`操作失败：${e.message}`) }
       return
@@ -960,11 +963,11 @@ export function TasksView() {
                       const ep = resolveWorkflowEndpoints(detailTask)
                       return (
                         <>
-                          <div>来源：{flowText(ep.srcStorage, ep.srcPath)}</div>
+                          <div className="break-all">来源：{flowText(ep.srcStorage, ep.srcPath)}</div>
                           {!detailTask.workflow?.nodes?.length && detailTask.steps.includes('backup') && detailTask.steps.includes('strm') && (
-                            <div>中转云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
+                            <div className="break-all">中转云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
                           )}
-                          <div>目标：{flowText(ep.dstStorage, ep.dstPath)}</div>
+                          <div className="break-all">目标：{flowText(ep.dstStorage, ep.dstPath)}</div>
                         </>
                       )
                     })()}
@@ -1028,19 +1031,23 @@ export function TasksView() {
                   </button>
                   <button
                     type="button"
+                    disabled={maintBusy === 'reconstruct'}
                     onClick={async () => {
+                      if (maintBusy === 'reconstruct') return
                       if (backendOnline) {
+                        setMaintBusy('reconstruct')
                         try {
                           const res = await api.reconstructCache(detailTask.id)
                           toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 归属索引`)
                         } catch (e: any) { toast.error(e.message) }
+                        finally { setMaintBusy('') }
                       } else {
                         toast.success('已模拟重建 36 条 STRM 归属索引')
                       }
                     }}
-                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
+                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle disabled:opacity-60"
                   >
-                    <span>重建 STRM 归属索引</span>
+                    <span>{maintBusy === 'reconstruct' ? '重建索引中...' : '重建 STRM 归属索引'}</span>
                     <IconChevronRight className="h-4 w-4 text-muted-foreground" />
                   </button>
                   <div className="my-2 h-px bg-border" />
@@ -1079,12 +1086,33 @@ export function TasksView() {
                         confirmText: '删除任务',
                         danger: true,
                         action: async () => {
+                          let auditId = ''
                           if (backendOnline) {
-                            try { await api.deletePipeline(detailTask.id) } catch (e: any) { toast.error(e.message); return }
+                            try {
+                              const res = await api.deletePipeline(detailTask.id)
+                              auditId = res?.auditId || ''
+                            } catch (e: any) { toast.error(e.message); return }
                           }
                           setTasks(prev => prev.filter(x => x.id !== detailTask.id))
                           setDetailTaskId(null)
-                          toast.success('已删除任务配置')
+                          toast.success('已删除任务配置', {
+                            action: auditId
+                              ? {
+                                  label: '一键撤销',
+                                  onClick: () => {
+                                    void (async () => {
+                                      try {
+                                        await api.undoAudit(auditId)
+                                        const boot = await api.bootstrap().catch(() => null)
+                                        if (boot && Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
+                                        if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
+                                        toast.success('已撤销任务删除')
+                                      } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
+                                    })()
+                                  },
+                                }
+                              : undefined,
+                          })
                         },
                       })
                     }
@@ -1105,17 +1133,23 @@ export function TasksView() {
                   <div className="flex justify-end">
                     <KButton
                       variant="primary"
+                      disabled={maintBusy === 'subdir'}
                       onClick={async () => {
+                        if (maintBusy === 'subdir') return
                         const sub = subdirInput.trim()
                         if (!sub) { toast.error('请先填写子目录路径'); return }
-                        if (backendOnline) {
-                          try { await api.runPipeline(detailTask.id, { subpath: sub }) } catch (e: any) { toast.error(e.message); return }
-                        }
-                        toast.success(`已针对子目录「${sub}」启动增量运行`)
-                        setInlineTool(null)
+                        setMaintBusy('subdir')
+                        try {
+                          if (backendOnline) {
+                            await api.runPipeline(detailTask.id, { subpath: sub })
+                          }
+                          toast.success(`已针对子目录「${sub}」启动增量运行`)
+                          setInlineTool(null)
+                        } catch (e: any) { toast.error(e.message) }
+                        finally { setMaintBusy('') }
                       }}
                     >
-                      立即运行此目录
+                      {maintBusy === 'subdir' ? '启动中...' : '立即运行此目录'}
                     </KButton>
                   </div>
                 </div>
@@ -1140,19 +1174,40 @@ export function TasksView() {
                   <div className="flex justify-end">
                     <KButton
                       variant="primary"
+                      disabled={maintBusy === 'replace'}
                       onClick={async () => {
+                        if (maintBusy === 'replace') return
                         if (!findAddr.trim()) { toast.error('请填写需要查找的旧内容'); return }
                         if (backendOnline) {
+                          setMaintBusy('replace')
                           try {
                             const res = await api.replaceStrm(detailTask.id, findAddr, repAddr)
-                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接内容`)
-                          } catch (e: any) { toast.error(e.message); return }
+                            const auditId = res?.auditId || ''
+                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接内容`, {
+                              action: auditId
+                                ? {
+                                    label: '一键撤销',
+                                    onClick: () => {
+                                      void (async () => {
+                                        try {
+                                          await api.undoAudit(auditId)
+                                          const boot = await api.bootstrap().catch(() => null)
+                                          if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
+                                          toast.success('已撤销 STRM 内容替换')
+                                        } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
+                                      })()
+                                    },
+                                  }
+                                : undefined,
+                            })
+                          } catch (e: any) { toast.error(e.message) }
+                          finally { setMaintBusy('') }
                         } else {
                           toast.success('已替换 36 个 STRM 链接内容')
                         }
                       }}
                     >
-                      确认替换
+                      {maintBusy === 'replace' ? '替换中...' : '确认替换'}
                     </KButton>
                   </div>
                 </div>

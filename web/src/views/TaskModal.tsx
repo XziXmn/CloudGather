@@ -63,7 +63,7 @@ import {
   KTabs,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
-import { cn, copyText } from '@/lib/utils'
+import { cn, copyText, splitRegexTerms } from '@/lib/utils'
 
 const SERVER_OPTIONS = ['飞牛影视', 'Emby', 'Jellyfin', 'Plex']
 
@@ -131,38 +131,18 @@ function isValidCron5(expr: string): boolean {
   })
 }
 
-function splitRegexTerms(raw: string): string[] {
-  const out: string[] = []
-  let buf = ''
-  let brace = 0
-  let bracket = 0
-  let esc = false
-  for (const ch of raw) {
-    if (esc) {
-      buf += ch
-      esc = false
-      continue
-    }
-    if (ch === '\\') {
-      buf += ch
-      esc = true
-      continue
-    }
-    if (ch === '[') bracket++
-    else if (ch === ']' && bracket > 0) bracket--
-    else if (bracket === 0 && ch === '{') brace++
-    else if (bracket === 0 && ch === '}' && brace > 0) brace--
-    if ((ch === ',' || ch === '，') && brace === 0 && bracket === 0) {
-      const t = buf.trim()
-      if (t) out.push(t)
-      buf = ''
-      continue
-    }
-    buf += ch
+function resolveNodeSourceStorageId(nodes: WorkflowNode[], nodeId: string): string {
+  const idx = nodes.findIndex(n => n.id === nodeId)
+  if (idx < 0) return ''
+  const cur = nodes[idx]
+  if (cur.input?.mode === 'explicit' && cur.input.storageId) return cur.input.storageId
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = nodes[i]
+    if (!prev.enabled) continue
+    if (prev.output?.mode === 'explicit' && prev.output.storageId) return prev.output.storageId
+    if (prev.input?.mode === 'explicit' && prev.input.storageId) return prev.input.storageId
   }
-  const tail = buf.trim()
-  if (tail) out.push(tail)
-  return out
+  return ''
 }
 
 function makeNodeId(type: string) {
@@ -214,6 +194,7 @@ export function TaskModal() {
   const [pickerError, setPickerError] = useState('')
   const [pickerReloadTick, setPickerReloadTick] = useState(0)
   const [newDirName, setNewDirName] = useState('')
+  const [creatingDir, setCreatingDir] = useState(false)
   const [saving, setSaving] = useState(false)
   const [jsonOpen, setJsonOpen] = useState(false)
   const [jsonText, setJsonText] = useState('')
@@ -605,12 +586,12 @@ export function TaskModal() {
         return
       }
     }
-    const firstEnabledIdx = wf.nodes.findIndex(n => n.enabled)
+    let hasPrevOutput = false
     for (let i = 0; i < wf.nodes.length; i++) {
       const n = wf.nodes[i]
       if (!n.enabled) continue
-      if (i === firstEnabledIdx && n.type !== 'media_refresh' && n.input?.mode === 'prev') {
-        failWith(`首个启用节点「${defOf(n.type).name}」不能设为承接上一步，请指定输入目录`, { kind: 'node', nodeId: n.id })
+      if (n.type !== 'media_refresh' && n.input?.mode === 'prev' && !hasPrevOutput) {
+        failWith(`节点 ${i + 1}「${defOf(n.type).name}」不能设为承接上一步，上游暂无可用输出目录`, { kind: 'node', nodeId: n.id })
         return
       }
       if (['file_sync', 'strm_gen', 'metadata_scrape', 'metadata_complete', 'metadata_zh'].includes(n.type)) {
@@ -622,6 +603,9 @@ export function TaskModal() {
           failWith(`节点 ${i + 1}「${defOf(n.type).name}」请选择输出存储与目录`, { kind: 'node', nodeId: n.id })
           return
         }
+      }
+      if (n.type !== 'media_refresh') {
+        hasPrevOutput = true
       }
       if (n.type === 'strm_gen' && (n.config.format || 'fileid') === 'custom' && !String(n.config.customBase || '').trim()) {
         failWith('选择「自定义地址前缀」时请填写前缀地址', { kind: 'node', nodeId: n.id })
@@ -928,25 +912,34 @@ export function TaskModal() {
             <KInput className="min-w-[140px] flex-1" placeholder="新建子目录名" value={newDirName} onChange={e => setNewDirName(e.target.value)} />
             <KButton
               variant="outline"
+              disabled={creatingDir}
               onClick={async () => {
+                if (creatingDir) return
                 const nm = newDirName.trim()
                 if (!nm) return
+                if (nm === '.' || nm === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(nm)) {
+                  toast.error('目录名称不能包含非法字符或 ..')
+                  return
+                }
                 const parentKey = `${picker.storageId}:${picker.path}`
                 const np = picker.path === '/' ? `/${nm}` : `${picker.path}/${nm}`
-                if (backendOnline) {
-                  try {
+                setCreatingDir(true)
+                try {
+                  if (backendOnline) {
                     await api.mkdir(picker.storageId, np)
                     setPickerDirs(prev => { const next = { ...prev }; delete next[parentKey]; return next })
-                    setPicker(p => (p ? { ...p, path: np } : null))
-                  } catch (e: any) { toast.error(e.message); return }
-                } else {
+                  }
                   setPicker(p => (p ? { ...p, path: np } : null))
+                  setNewDirName('')
+                  toast.success(`已创建目录 ${np}`)
+                } catch (e: any) {
+                  toast.error(e.message)
+                } finally {
+                  setCreatingDir(false)
                 }
-                setNewDirName('')
-                toast.success(`已创建目录 ${np}`)
               }}
             >
-              新建
+              {creatingDir ? '创建中...' : '新建'}
             </KButton>
             <KButton
               variant="primary"
@@ -1171,7 +1164,7 @@ export function TaskModal() {
           )}
 
           {activeModObj.type === 'strm_rename' && (() => {
-            const ownerStId = activeNodeObj?.input?.mode === 'explicit' ? activeNodeObj.input.storageId : ''
+            const ownerStId = activeNodeObj ? resolveNodeSourceStorageId(wf.nodes, activeNodeObj.id) : ''
             const ownerSt = storages.find(s => s.id === ownerStId)
             const autoCloud = ownerSt?.type === 'pan123' || ownerSt?.type === 'pan123_oauth' ? '123pan' : ownerSt?.type === 'guangya' ? '光鸭' : (ownerSt?.name || '123pan')
             const pvCfg = {
@@ -1864,7 +1857,7 @@ export function TaskModal() {
         {/* Mobile Inspector Overlay Drawer */}
         {mobileInspectorOpen && (
           <div
-            className="fixed inset-0 z-[95] flex flex-col justify-end bg-slate-950/35 dark:bg-black/60 lg:hidden"
+            className="fixed inset-0 z-[105] flex flex-col justify-end bg-slate-950/35 dark:bg-black/60 lg:hidden"
             onClick={() => setMobileInspectorOpen(false)}
           >
             <div

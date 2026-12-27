@@ -18,7 +18,7 @@ import {
 import { toast } from 'sonner'
 import { PALETTES, useApp } from '@/data/store'
 import { api, type ProxyInstance } from '@/lib/api'
-import { copyText, cn } from '@/lib/utils'
+import { copyText, cn, normalizeBaseUrl } from '@/lib/utils'
 import {
   ConfirmModal,
   KButton,
@@ -287,6 +287,22 @@ export function SettingsView() {
   const [migratePreview, setMigratePreview] = useState<null | { importedStorages: number; importedTasks: number; frozenCleanups: number }>(null)
   const [migrateErr, setMigrateErr] = useState('')
   const [mcpCaps, setMcpCaps] = useState<Array<{ id: string; domain: string; summary: string; perm: string }>>([])
+  const [capsLoading, setCapsLoading] = useState(false)
+  const [capsError, setCapsError] = useState('')
+  const loadMcpCaps = React.useCallback(() => {
+    if (!backendOnline) return
+    setCapsLoading(true)
+    setCapsError('')
+    api.listMcpCapabilities()
+      .then(list => {
+        if (Array.isArray(list)) setMcpCaps(list)
+        setCapsError('')
+      })
+      .catch((e: any) => {
+        setCapsError(e?.message || '读取能力清单失败')
+      })
+      .finally(() => setCapsLoading(false))
+  }, [backendOnline])
   const [msAddOpen, setMsAddOpen] = useState(false)
   const [msEditingId, setMsEditingId] = useState<string | null>(null)
   const [msEditingHasKey, setMsEditingHasKey] = useState(false)
@@ -757,6 +773,10 @@ export function SettingsView() {
                     disabled={savingSection === 'strm'}
                     onClick={async () => {
                       const parseCSV = (s: string) => s.split(/[,，]/).map(x => x.trim().replace(/^\./, '')).filter(Boolean)
+                      const rx = defIgnoreRegex.trim()
+                      if (rx) {
+                        try { new RegExp(rx) } catch { toast.error('默认排除路径正则表达式语法有误'); return }
+                      }
                       const patch = {
                         strmRootDir: strmRootDir.trim() || '/strm',
                         mediaExts: parseCSV(mediaExtsText),
@@ -767,7 +787,7 @@ export function SettingsView() {
                         defaultSubConc: Math.max(1, Math.min(16, Number(defSubConc) || 2)),
                         defaultDelayMs: Math.max(0, Math.min(10000, Number(defDelayMs) || 0)),
                         defaultJitter: defJitter,
-                        defaultIgnoreRegex: defIgnoreRegex.trim(),
+                        defaultIgnoreRegex: rx,
                         defaultBlockOnError: defBlockOnError,
                         defaultBlockFlatConflict: defBlockFlatConflict,
                         defaultMaxDeletePct: Math.max(1, Math.min(100, Number(defMaxDeletePct) || 30)),
@@ -902,6 +922,27 @@ export function SettingsView() {
               {playbackSub === 'proxy' && (() => {
                 const instances = mwDraft.proxyInstances || []
                 const anyProxyEnabled = instances.some(pi => pi.enabled)
+                const savedInstances = normalizeProxyInstances(mediaWarp)
+                const draftClientList = clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+                const proxyDirty = JSON.stringify({
+                  proxyInstances: instances,
+                  disableTranscode: mwDraft.disableTranscode,
+                  forceDirectPlay: mwDraft.forceDirectPlay,
+                  prewarm: mwDraft.prewarm,
+                  infuseIsoFix: mwDraft.infuseIsoFix,
+                  pathMappings: mwDraft.pathMappings || [],
+                  clientFilterMode: mwDraft.clientFilterMode,
+                  clientFilterList: draftClientList,
+                }) !== JSON.stringify({
+                  proxyInstances: savedInstances,
+                  disableTranscode: mediaWarp.disableTranscode,
+                  forceDirectPlay: mediaWarp.forceDirectPlay,
+                  prewarm: mediaWarp.prewarm,
+                  infuseIsoFix: mediaWarp.infuseIsoFix,
+                  pathMappings: mediaWarp.pathMappings || [],
+                  clientFilterMode: mediaWarp.clientFilterMode,
+                  clientFilterList: (mediaWarp.clientFilterList || []).map(s => s.trim()).filter(Boolean),
+                })
                 const pickNextPort = () => {
                   const used = new Set(instances.map(pi => Number(pi.port)))
                   let port = 8097
@@ -1079,7 +1120,7 @@ export function SettingsView() {
                                           try {
                                             const target = mediaServers.find(ms =>
                                               (inst.mediaServerId && ms.id === inst.mediaServerId) ||
-                                              inst.upstream.trim().startsWith(ms.host.replace(/\/$/, '')),
+                                              normalizeBaseUrl(inst.upstream) === normalizeBaseUrl(ms.host),
                                             )
                                             if (backendOnline && target) {
                                               const res = await api.testMediaServer(target.id)
@@ -1153,12 +1194,20 @@ export function SettingsView() {
                           onChange={e => setClientFilterText(e.target.value)}
                         />
                       )}
-                      <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
-                        <span className="text-[12px] text-muted-foreground num">已拦截 {mediaWarpStats.blockedClients} 次 · 直链解析 {mediaWarpStats.redirected302} 次</span>
-                        <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarpSegment('proxy')}>
-                          {savingMw ? '应用中...' : '保存并应用反代'}
-                        </KButton>
+                    </div>
+
+                    <div className="soft-card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+                      <div className="flex flex-wrap items-center gap-2.5 text-[12px] text-muted-foreground num">
+                        <span>已拦截 {mediaWarpStats.blockedClients} 次 · 直链解析 {mediaWarpStats.redirected302} 次</span>
+                        {proxyDirty && (
+                          <span className="rounded bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[11px] font-medium warning-text">
+                            有未保存更改，保存后增量热重载
+                          </span>
+                        )}
                       </div>
+                      <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarpSegment('proxy')}>
+                        {savingMw ? '应用中...' : '保存并应用反代'}
+                      </KButton>
                     </div>
                   </div>
                 )
@@ -1369,7 +1418,7 @@ export function SettingsView() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[14px] font-medium text-foreground">{ms.name}</span>
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">{MS_TYPE_LABEL[ms.type] || ms.type}</span>
-                        {ms.status === 'online' ? <StatusText tone="success">已连接</StatusText> : <StatusText tone="muted">待配置</StatusText>}
+                        {ms.status === 'online' ? <StatusText tone="success">已连接</StatusText> : ms.status === 'error' ? <StatusText tone="danger">连接异常</StatusText> : <StatusText tone="muted">待配置</StatusText>}
                         {ms.hasApiKey && <span className="text-[11px] text-muted-foreground">已配密钥</span>}
                       </div>
                       <div className="truncate font-mono text-[12px] text-muted-foreground">{ms.host}</div>
@@ -1400,7 +1449,7 @@ export function SettingsView() {
                               setMediaServers(p => p.map(x => (x.id === ms.id ? { ...x, status: 'online' } : x)))
                               toast.success(`「${ms.name}」连通正常，延时 ${res.latency}`)
                             } else {
-                              setMediaServers(p => p.map(x => (x.id === ms.id ? { ...x, status: 'idle' } : x)))
+                              setMediaServers(p => p.map(x => (x.id === ms.id ? { ...x, status: 'error' } : x)))
                               toast.warning(`「${ms.name}」连接失败：${res.error}`)
                             }
                           } catch (e: any) { toast.error(e.message) }
@@ -1501,8 +1550,8 @@ export function SettingsView() {
                     onClick={() => {
                       const next = !showCaps
                       setShowCaps(next)
-                      if (next && backendOnline && mcpCaps.length === 0) {
-                        api.listMcpCapabilities().then(list => Array.isArray(list) && setMcpCaps(list)).catch(() => {})
+                      if (next && backendOnline && mcpCaps.length === 0 && !capsLoading) {
+                        loadMcpCaps()
                       }
                     }}
                   >
@@ -1510,7 +1559,16 @@ export function SettingsView() {
                   </KButton>
                   {showCaps && (
                     <div className="mt-3 grid max-h-64 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
-                      {mcpCaps.length > 0 ? mcpCaps.map(c => (
+                      {capsLoading ? (
+                        <div className="col-span-full rounded-lg border border-border bg-subtle px-3 py-4 text-center text-[12.5px] text-muted-foreground">
+                          正在读取真实能力清单...
+                        </div>
+                      ) : capsError ? (
+                        <div className="col-span-full flex flex-wrap items-center justify-center gap-3 rounded-lg border border-[hsl(var(--destructive)/0.35)] bg-[hsl(var(--destructive-soft))] px-3 py-3 text-[12.5px] destructive-text">
+                          <span>读取能力清单失败：{capsError}</span>
+                          <KButton variant="outline" size="sm" onClick={loadMcpCaps}>重新加载</KButton>
+                        </div>
+                      ) : mcpCaps.length > 0 ? mcpCaps.map(c => (
                         <div key={c.id} className="rounded-lg border border-border bg-subtle px-3 py-2">
                           <div className="flex items-center justify-between gap-2 text-[12px]">
                             <code className="font-mono font-medium text-foreground">{c.id}</code>
@@ -1520,7 +1578,7 @@ export function SettingsView() {
                         </div>
                       )) : (
                         <div className="col-span-full rounded-lg border border-border bg-subtle px-3 py-4 text-center text-[12.5px] text-muted-foreground">
-                          {backendOnline ? '正在读取真实能力清单...' : '离线预览态（连接后端后动态加载全部 MCP 工具）'}
+                          {backendOnline ? '暂无已加载的能力清单' : '离线预览态（连接后端后动态加载全部 MCP 工具）'}
                         </div>
                       )}
                     </div>
@@ -2090,6 +2148,7 @@ export function SettingsView() {
                 onClick={async () => {
                   const host = msDraft.host.trim()
                   if (!host) { toast.error('请填写服务器地址'); return }
+                  if (!/^https?:\/\/\S+/i.test(host)) { toast.error('服务器地址须以 http:// 或 https:// 开头'); return }
                   const prevItem = msEditingId ? mediaServers.find(x => x.id === msEditingId) : null
                   const item = {
                     id: msEditingId || 'ms_' + Date.now(),

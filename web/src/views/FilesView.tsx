@@ -72,6 +72,7 @@ export function FilesView() {
   const [moveTargetStorage, setMoveTargetStorage] = useState(savedBrowse.storageId || 'st_123')
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
+  const [fsBusy, setFsBusy] = useState<'' | 'mkdir' | 'rename' | 'move' | 'delete'>('')
   const listReqRef = React.useRef(0)
   const previewReqRef = React.useRef(0)
   const identifyReqRef = React.useRef(0)
@@ -155,6 +156,9 @@ export function FilesView() {
   const [idResults, setIdResults] = useState<MediaIdentifyResult[]>([])
   const [pickedMeta, setPickedMeta] = useState<MediaIdentifyResult | null>(null)
   const [serverPreview, setServerPreview] = useState<Array<{ id: string; path: string; oldName: string; newName: string; conflict: boolean }> | null>(null)
+  const [previewPending, setPreviewPending] = useState(false)
+  const [previewError, setPreviewError] = useState('')
+  const [applyingRename, setApplyingRename] = useState(false)
 
   const openRenameWorkbench = () => {
     const allVideos = rawItems.filter(f => !f.isDir && f.kind === 'video')
@@ -167,6 +171,9 @@ export function FilesView() {
     setIdSearched(false)
     setIdMissingKey(false)
     setServerPreview(null)
+    setPreviewPending(false)
+    setPreviewError('')
+    setApplyingRename(false)
     setRenameOpen(true)
   }
 
@@ -223,22 +230,53 @@ export function FilesView() {
   React.useEffect(() => {
     if (!renameOpen || !backendOnline || regexError) {
       setServerPreview(null)
+      setPreviewPending(false)
+      setPreviewError('')
       return
     }
     const reqId = ++previewReqRef.current
+    setPreviewPending(true)
+    setPreviewError('')
     const timer = setTimeout(() => {
       api.renamePreview(curRenamePayload())
         .then(rows => {
           if (previewReqRef.current !== reqId) return
           setServerPreview(Array.isArray(rows) ? rows : [])
+          setPreviewError('')
+          setPreviewPending(false)
         })
-        .catch(() => {})
+        .catch((e: any) => {
+          if (previewReqRef.current !== reqId) return
+          setServerPreview(null)
+          setPreviewError(e?.message || '预览计算失败，请检查规则')
+          setPreviewPending(false)
+        })
     }, 180)
     return () => clearTimeout(timer)
   }, [renameOpen, backendOnline, storageId, pathSegs, selectedKey, rawSig, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, regexError])
 
+  // Narrow selected IDs to currently visible rows whenever filter or directory contents change.
+  React.useEffect(() => {
+    const q = search.trim().toLowerCase()
+    const visibleIds = new Set(
+      rawItems
+        .filter(i => (typeFilter === 'all' || (typeFilter === 'folder' ? i.isDir : i.kind === typeFilter)))
+        .filter(i => !q || i.name.toLowerCase().includes(q))
+        .map(i => i.id),
+    )
+    setSelected(prev => {
+      if (prev.size === 0) return prev
+      const next = new Set([...prev].filter(id => visibleIds.has(id)))
+      return next.size === prev.size ? prev : next
+    })
+  }, [search, typeFilter, rawSig])
+
   const computeRename = () => {
-    if (backendOnline && serverPreview) return serverPreview
+    if (backendOnline) {
+      if (previewError || regexError) return []
+      if (serverPreview !== null) return serverPreview
+      return []
+    }
     const videos = getRenameTargets()
     const seen = new Map<string, number>()
     let seq = Number.isFinite(Number(rnStart)) ? Math.max(0, Number(rnStart)) : 1
@@ -290,7 +328,9 @@ export function FilesView() {
     const applyList = preview.filter(p => !p.conflict && !rnSkipped.has(p.id) && p.oldName !== p.newName)
 
     const applyRename = async () => {
+      if (applyingRename || previewPending || previewError || regexError) return
       if (backendOnline) {
+        setApplyingRename(true)
         try {
           const res = await api.renameApply(curRenamePayload())
           reloadLiveDir()
@@ -308,6 +348,8 @@ export function FilesView() {
           })
         } catch (e: any) {
           toast.error(`重命名失败：${e.message}`)
+        } finally {
+          setApplyingRename(false)
         }
         return
       }
@@ -331,11 +373,11 @@ export function FilesView() {
     return (
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <KButton variant="outline" size="sm" onClick={() => setRenameOpen(false)}>
               <IconArrowLeft className="h-3.5 w-3.5" /> 返回文件
             </KButton>
-            <h1 className="truncate text-[17px] font-semibold text-foreground">
+            <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold text-foreground" title={`批量重命名 · ${curStorageName} / ${pathSegs.join(' / ') || '根目录'}`}>
               批量重命名 · {curStorageName} / {pathSegs.join(' / ') || '根目录'}
             </h1>
           </div>
@@ -571,13 +613,23 @@ export function FilesView() {
 
           <div className="flex min-w-0 flex-col">
             <div className="flex items-center justify-between border-b border-border px-5 py-3 text-[13px]">
-              <span className="font-medium text-foreground">前后对比预览（{preview.length} 项）</span>
-              <span className={cn('text-[12.5px] font-medium', conflicts ? 'warning-text' : 'success-text')}>
-                {conflicts ? `${conflicts} 处重名冲突` : '无冲突'}
+              <span className="font-medium text-foreground">
+                {previewPending ? '预览计算中...' : `前后对比预览（${preview.length} 项）`}
+              </span>
+              <span className={cn('text-[12.5px] font-medium', previewError ? 'destructive-text' : previewPending ? 'text-muted-foreground' : conflicts ? 'warning-text' : 'success-text')}>
+                {previewError ? '规则有误' : previewPending ? '正在请求后端' : conflicts ? `${conflicts} 处重名冲突` : '无冲突'}
               </span>
             </div>
             <div className="max-h-[520px] flex-1 divide-y divide-border/70 overflow-y-auto">
-              {preview.length === 0 ? (
+              {previewError ? (
+                <div className="m-5 rounded-xl border border-[hsl(var(--destructive)/0.35)] bg-[hsl(var(--destructive-soft))] px-4 py-4 text-[13px] destructive-text break-words">
+                  预览计算失败：{previewError}
+                </div>
+              ) : previewPending ? (
+                <div className="px-5 py-14 text-center text-[13px] text-muted-foreground">
+                  正在根据当前规则计算重命名预览...
+                </div>
+              ) : preview.length === 0 ? (
                 <div className="px-5 py-14 text-center text-[13px] text-muted-foreground">
                   当前范围暂无可重命名的视频文件
                 </div>
@@ -617,8 +669,8 @@ export function FilesView() {
               <span className="text-[12px] text-muted-foreground">失败自动回滚 · 执行后支持一键撤销</span>
               <div className="flex items-center gap-2">
                 <KButton variant="outline" onClick={() => setRenameOpen(false)}>取消</KButton>
-                <KButton variant="primary" disabled={applyList.length === 0 || Boolean(regexError)} onClick={applyRename}>
-                  应用重命名 ({applyList.length})
+                <KButton variant="primary" disabled={applyList.length === 0 || Boolean(regexError) || previewPending || Boolean(previewError) || applyingRename} onClick={applyRename}>
+                  {applyingRename ? '应用中...' : `应用重命名 (${applyList.length})`}
                 </KButton>
               </div>
             </div>
@@ -644,10 +696,119 @@ export function FilesView() {
     else { setSortBy(col); setSortDir('asc') }
   }
 
+  const submitMkdir = async () => {
+    if (fsBusy === 'mkdir') return
+    const v = mkdirName.trim()
+    if (!v) { toast.error('请输入文件夹名称'); return }
+    if (v === '.' || v === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(v)) {
+      toast.error('文件夹名称不能包含非法字符或 ..')
+      return
+    }
+    setFsBusy('mkdir')
+    try {
+      if (backendOnline) {
+        await api.mkdir(storageId, '/' + [...pathSegs, v].join('/'))
+        reloadLiveDir()
+      } else {
+        setFilesTree(prev => ({
+          ...prev,
+          [dirKey]: [{ id: 'f_' + Date.now(), name: v, isDir: true, size: '0 项', mtime: '刚刚', kind: 'folder' }, ...(prev[dirKey] || rawItems)],
+        }))
+      }
+      toast.success(`已创建「${v}」`)
+      setMkdirName('')
+      setMkdirOpen(false)
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setFsBusy('')
+    }
+  }
+
+  const submitSingleRename = async () => {
+    if (!singleRenameTarget || fsBusy === 'rename') return
+    const nextName = singleRenameVal.trim()
+    if (!nextName || nextName === '.' || nextName === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(nextName)) {
+      toast.error('请输入合法的新名称（不能包含非法字符或 ..）')
+      return
+    }
+    if (nextName === singleRenameTarget.name) {
+      setSingleRenameTarget(null)
+      return
+    }
+    const oldPath = singleRenameTarget.path || '/' + [...pathSegs, singleRenameTarget.name].join('/')
+    setFsBusy('rename')
+    try {
+      if (backendOnline) {
+        await api.renameFile(storageId, oldPath, nextName)
+        reloadLiveDir()
+        setSelected(new Set())
+      } else {
+        setFilesTree(prev => ({
+          ...prev,
+          [dirKey]: (prev[dirKey] || rawItems).map(x => (x.id === singleRenameTarget.id ? { ...x, name: nextName } : x)),
+        }))
+      }
+      toast.success(`已重命名为「${nextName}」`)
+      setSingleRenameTarget(null)
+      setSingleRenameVal('')
+    } catch (e: any) {
+      toast.error(`重命名失败：${e.message}`)
+    } finally {
+      setFsBusy('')
+    }
+  }
+
+  const submitMove = async () => {
+    if (fsBusy === 'move') return
+    const chosen = items.filter(f => selected.has(f.id))
+    if (chosen.length === 0) {
+      toast.warning('当前没有可移动的可见选中项')
+      return
+    }
+    if (backendOnline && moveTargetStorage !== storageId) {
+      toast.warning('当前仅支持在同一存储内移动文件，请保持目标存储与当前存储一致')
+      return
+    }
+    setFsBusy('move')
+    try {
+      if (backendOnline) {
+        const paths = chosen.map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
+        await api.moveFiles(storageId, paths, moveTargetPath || '/')
+        reloadLiveDir()
+        setSelected(new Set())
+        setMoveOpen(false)
+        toast.success(`已移动 ${paths.length} 项至 ${moveTargetPath}`)
+        return
+      }
+      const snap = [...rawItems]
+      const movingCount = chosen.length
+      const destName = storages.find(s => s.id === moveTargetStorage)?.name || '目标存储'
+      setFilesTree(prev => ({
+        ...prev,
+        [dirKey]: (prev[dirKey] || rawItems).filter(f => !selected.has(f.id)),
+      }))
+      const undo = () => {
+        setFilesTree(prev => ({ ...prev, [dirKey]: snap }))
+        toast.success('已撤销文件移动')
+      }
+      addAudit(`移动了 ${movingCount} 项至 ${destName} ${moveTargetPath}`, curStorageName, true, undo)
+      setSelected(new Set())
+      setMoveOpen(false)
+      toast.success(`已移动 ${movingCount} 项至 ${destName}`, {
+        action: { label: '一键撤销', onClick: undo },
+      })
+    } catch (e: any) {
+      toast.error(`移动失败：${e.message}`)
+    } finally {
+      setFsBusy('')
+    }
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3 pt-2">
-        <div>
+        <div className="min-w-0 flex-1">
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">文件</h1>
           <div className="mt-1 flex flex-wrap items-center gap-1 text-[13px] text-muted-foreground">
             <button
@@ -663,7 +824,7 @@ export function FilesView() {
                 <button
                   type="button"
                   onClick={() => { setPathSegs(pathSegs.slice(0, i + 1)); setSelected(new Set()) }}
-                  className={cn(i === pathSegs.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground')}
+                  className={cn('min-w-0 break-all text-left', i === pathSegs.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground')}
                 >
                   {seg}
                 </button>
@@ -982,63 +1143,29 @@ export function FilesView() {
       {/* Move to Folder Dialog */}
       <KDialog
         open={moveOpen}
-        onOpenChange={setMoveOpen}
+        onOpenChange={v => { if (fsBusy !== 'move') setMoveOpen(v) }}
         title={`移动 ${selected.size} 个项目`}
         className="!w-[min(440px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => setMoveOpen(false)}>取消</KButton>
-              <KButton
-                variant="primary"
-                onClick={async () => {
-                  const chosen = items.filter(f => selected.has(f.id))
-                  if (backendOnline) {
-                    if (moveTargetStorage !== storageId) {
-                      toast.warning('当前仅支持在同一存储内移动文件，请保持目标存储与当前存储一致')
-                      return
-                    }
-                    try {
-                      const paths = chosen.map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
-                      await api.moveFiles(storageId, paths, moveTargetPath || '/')
-                      reloadLiveDir()
-                      setSelected(new Set())
-                      setMoveOpen(false)
-                      toast.success(`已移动 ${paths.length} 项至 ${moveTargetPath}`)
-                    } catch (e: any) { toast.error(`移动失败：${e.message}`) }
-                    return
-                  }
-                  const snap = [...rawItems]
-                  const movingCount = selected.size
-                  const destName = storages.find(s => s.id === moveTargetStorage)?.name || '目标存储'
-                  setFilesTree(prev => ({
-                    ...prev,
-                    [dirKey]: (prev[dirKey] || rawItems).filter(f => !selected.has(f.id)),
-                  }))
-                  const undo = () => {
-                    setFilesTree(prev => ({ ...prev, [dirKey]: snap }))
-                    toast.success('已撤销文件移动')
-                  }
-                  addAudit(`移动了 ${movingCount} 项至 ${destName} ${moveTargetPath}`, curStorageName, true, undo)
-                  setSelected(new Set())
-                  setMoveOpen(false)
-                  toast.success(`已移动 ${movingCount} 项至 ${destName}`, {
-                    action: { label: '一键撤销', onClick: undo },
-                  })
-                }}
-              >
-                确认移动
+              <KButton variant="outline" disabled={fsBusy === 'move'} onClick={() => setMoveOpen(false)}>取消</KButton>
+              <KButton variant="primary" disabled={fsBusy === 'move'} onClick={() => void submitMove()}>
+                {fsBusy === 'move' ? '移动中...' : '确认移动'}
               </KButton>
             </div>
           </>
         }
       >
-        <div className="space-y-3 p-5">
+        <form
+          onSubmit={e => { e.preventDefault(); void submitMove() }}
+          className="space-y-3 p-5"
+        >
           <div className="space-y-1">
             <label className="text-[12.5px] font-medium text-muted-foreground">目标存储（当前仅支持在同一存储内移动）</label>
             <KSelect
-              disabled={backendOnline}
+              disabled={backendOnline || fsBusy === 'move'}
               value={moveTargetStorage}
               onValueChange={setMoveTargetStorage}
               options={storages.map(s => ({ value: s.id, label: s.name }))}
@@ -1052,12 +1179,13 @@ export function FilesView() {
               onChange={e => setMoveTargetPath(e.target.value)}
             />
           </div>
-        </div>
+        </form>
       </KDialog>
 
       <KDialog
         open={mkdirOpen}
         onOpenChange={v => {
+          if (fsBusy === 'mkdir') return
           setMkdirOpen(v)
           if (!v) setMkdirName('')
         }}
@@ -1067,66 +1195,15 @@ export function FilesView() {
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => { setMkdirOpen(false); setMkdirName('') }}>取消</KButton>
-              <KButton
-                variant="primary"
-                onClick={async () => {
-                  const v = mkdirName.trim()
-                  if (!v) { toast.error('请输入文件夹名称'); return }
-                  if (v === '.' || v === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(v)) {
-                    toast.error('文件夹名称不能包含非法字符或 ..')
-                    return
-                  }
-                  if (backendOnline) {
-                    try {
-                      await api.mkdir(storageId, '/' + [...pathSegs, v].join('/'))
-                      reloadLiveDir()
-                      toast.success(`已创建「${v}」`)
-                    } catch (e: any) { toast.error(e.message); return }
-                  } else {
-                    setFilesTree(prev => ({
-                      ...prev,
-                      [dirKey]: [{ id: 'f_' + Date.now(), name: v, isDir: true, size: '0 项', mtime: '刚刚', kind: 'folder' }, ...(prev[dirKey] || rawItems)],
-                    }))
-                    toast.success(`已创建「${v}」`)
-                  }
-                  setMkdirName('')
-                  setMkdirOpen(false)
-                }}
-              >
-                创建
+              <KButton variant="outline" disabled={fsBusy === 'mkdir'} onClick={() => { setMkdirOpen(false); setMkdirName('') }}>取消</KButton>
+              <KButton variant="primary" disabled={fsBusy === 'mkdir'} onClick={() => void submitMkdir()}>
+                {fsBusy === 'mkdir' ? '创建中...' : '创建'}
               </KButton>
             </div>
           </>
         }
       >
-        <form
-          onSubmit={async e => {
-            e.preventDefault()
-            const v = mkdirName.trim()
-            if (!v) { toast.error('请输入文件夹名称'); return }
-            if (v === '.' || v === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(v)) {
-              toast.error('文件夹名称不能包含非法字符或 ..')
-              return
-            }
-            if (backendOnline) {
-              try {
-                await api.mkdir(storageId, '/' + [...pathSegs, v].join('/'))
-                reloadLiveDir()
-                toast.success(`已创建「${v}」`)
-              } catch (err: any) { toast.error(err.message); return }
-            } else {
-              setFilesTree(prev => ({
-                ...prev,
-                [dirKey]: [{ id: 'f_' + Date.now(), name: v, isDir: true, size: '0 项', mtime: '刚刚', kind: 'folder' }, ...(prev[dirKey] || rawItems)],
-              }))
-              toast.success(`已创建「${v}」`)
-            }
-            setMkdirName('')
-            setMkdirOpen(false)
-          }}
-          className="px-5 py-5"
-        >
+        <form onSubmit={e => { e.preventDefault(); void submitMkdir() }} className="px-5 py-5">
           <KInput value={mkdirName} onChange={e => setMkdirName(e.target.value)} placeholder="输入文件夹名称（按回车创建）" autoFocus />
         </form>
       </KDialog>
@@ -1134,6 +1211,7 @@ export function FilesView() {
       <KDialog
         open={Boolean(singleRenameTarget)}
         onOpenChange={v => {
+          if (fsBusy === 'rename') return
           if (!v) {
             setSingleRenameTarget(null)
             setSingleRenameVal('')
@@ -1145,80 +1223,59 @@ export function FilesView() {
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => { setSingleRenameTarget(null); setSingleRenameVal('') }}>取消</KButton>
-              <KButton
-                variant="primary"
-                onClick={async () => {
-                  if (!singleRenameTarget) return
-                  const nextName = singleRenameVal.trim()
-                  if (!nextName || nextName === '.' || nextName === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(nextName)) {
-                    toast.error('请输入合法的新名称（不能包含非法字符或 ..）')
-                    return
-                  }
-                  if (nextName === singleRenameTarget.name) {
-                    setSingleRenameTarget(null)
-                    return
-                  }
-                  const oldPath = singleRenameTarget.path || '/' + [...pathSegs, singleRenameTarget.name].join('/')
-                  if (backendOnline) {
-                    try {
-                      await api.renameFile(storageId, oldPath, nextName)
-                      reloadLiveDir()
-                      setSelected(new Set())
-                      toast.success(`已重命名为「${nextName}」`)
-                    } catch (e: any) { toast.error(`重命名失败：${e.message}`); return }
-                  } else {
-                    setFilesTree(prev => ({
-                      ...prev,
-                      [dirKey]: (prev[dirKey] || rawItems).map(x => (x.id === singleRenameTarget.id ? { ...x, name: nextName } : x)),
-                    }))
-                    toast.success(`已重命名为「${nextName}」`)
-                  }
-                  setSingleRenameTarget(null)
-                  setSingleRenameVal('')
-                }}
-              >
-                确认重命名
+              <KButton variant="outline" disabled={fsBusy === 'rename'} onClick={() => { setSingleRenameTarget(null); setSingleRenameVal('') }}>取消</KButton>
+              <KButton variant="primary" disabled={fsBusy === 'rename'} onClick={() => void submitSingleRename()}>
+                {fsBusy === 'rename' ? '保存中...' : '确认重命名'}
               </KButton>
             </div>
           </>
         }
       >
-        <div className="space-y-2 p-5">
-          <div className="truncate font-mono text-[12px] text-muted-foreground">原名称：{singleRenameTarget?.name}</div>
-          <KInput value={singleRenameVal} onChange={e => setSingleRenameVal(e.target.value)} placeholder="输入新名称" autoFocus />
-        </div>
+        <form onSubmit={e => { e.preventDefault(); void submitSingleRename() }} className="space-y-2 p-5">
+          <div className="min-w-0 break-all font-mono text-[12px] text-muted-foreground">原名称：{singleRenameTarget?.name}</div>
+          <KInput value={singleRenameVal} onChange={e => setSingleRenameVal(e.target.value)} placeholder="输入新名称（按回车确认）" autoFocus />
+        </form>
       </KDialog>
 
       <ConfirmModal
         open={delConfirm}
         title="确认安全删除"
         desc={`将删除选中的 ${selected.size} 个文件/文件夹。请确认影响范围后再执行。`}
-        confirmText={`删除 ${selected.size} 项`}
+        confirmText={fsBusy === 'delete' ? '删除中...' : `删除 ${selected.size} 项`}
         danger
-        onCancel={() => setDelConfirm(false)}
+        onCancel={() => { if (fsBusy !== 'delete') setDelConfirm(false) }}
         onConfirm={async () => {
-          const chosen = rawItems.filter(f => selected.has(f.id))
-          if (backendOnline) {
-            try {
+          if (fsBusy === 'delete') return
+          const chosen = items.filter(f => selected.has(f.id))
+          if (chosen.length === 0) {
+            setDelConfirm(false)
+            return
+          }
+          setFsBusy('delete')
+          try {
+            if (backendOnline) {
               const paths = chosen.map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
               await api.removeFiles(storageId, paths)
               reloadLiveDir()
               setSelected(new Set())
               setDelConfirm(false)
               toast.success(`已删除 ${paths.length} 项`)
-            } catch (e: any) { toast.error(`删除失败：${e.message}`) }
-            return
+              return
+            }
+            const n = chosen.length
+            setFilesTree(prev => ({
+              ...prev,
+              [dirKey]: (prev[dirKey] || rawItems).filter(f => !selected.has(f.id)),
+            }))
+            setSelected(new Set())
+            setDelConfirm(false)
+            addAudit(`删除了 ${n} 个文件项`, curStorageName)
+            toast.success(`已删除 ${n} 项`)
+          } catch (e: any) {
+            toast.error(`删除失败：${e.message}`)
+          } finally {
+            setFsBusy('')
           }
-          const n = selected.size
-          setFilesTree(prev => ({
-            ...prev,
-            [dirKey]: (prev[dirKey] || rawItems).filter(f => !selected.has(f.id)),
-          }))
-          setSelected(new Set())
-          setDelConfirm(false)
-          addAudit(`删除了 ${n} 个文件项`, curStorageName)
-          toast.success(`已删除 ${n} 项`)
         }}
       />
     </div>

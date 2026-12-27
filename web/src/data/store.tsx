@@ -533,7 +533,7 @@ export interface MediaServer {
   apiKey?: string
   hasApiKey?: boolean
   autoRefresh: boolean
-  status: 'online' | 'idle'
+  status: 'online' | 'idle' | 'error'
 }
 
 export interface BackupSnapshot {
