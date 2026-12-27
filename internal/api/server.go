@@ -503,6 +503,13 @@ func (s *Server) Handler() http.Handler {
 			}
 			if _, err := fs.Stat(s.WebFS, clean); err != nil {
 				r.URL.Path = "/"
+				clean = "index.html"
+			}
+			if strings.HasPrefix(clean, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+				w.Header().Set("Pragma", "no-cache")
 			}
 			fileSrv.ServeHTTP(w, r)
 		})

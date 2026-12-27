@@ -6,6 +6,7 @@ import {
   IconMonitorPlay,
   IconPlug,
   IconPlus,
+  IconProxy,
   IconRefresh,
   IconShield,
   IconSliders,
@@ -35,7 +36,7 @@ import {
 const SUB_TABS = [
   { id: 'storage', label: '存储管理', Icon: IconStorage },
   { id: 'strm', label: '默认策略', Icon: IconStrm },
-  { id: 'playback', label: 'STRM 与反代', Icon: IconTv },
+  { id: 'playback', label: 'STRM 与反代', Icon: IconProxy },
   { id: 'servers', label: '媒体服务器', Icon: IconMonitorPlay },
   { id: 'mcp', label: 'MCP', Icon: IconPlug },
   { id: 'general', label: '常规', Icon: IconSliders },
@@ -209,8 +210,6 @@ export function SettingsView() {
     setCompact,
     palette,
     setPalette,
-    iconPack,
-    setIconPack,
     backups,
     setBackups,
     setRoute,
@@ -1904,33 +1903,6 @@ export function SettingsView() {
                           <div className="text-[13px] font-medium text-foreground">{p.label}</div>
                           <div className="truncate text-[11.5px] text-muted-foreground">{p.desc}</div>
                         </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="space-y-2 border-t border-border/70 pt-3">
-                  <div className="text-[13px] font-medium text-muted-foreground">图标风格</div>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {([
-                      { id: 'lucide', label: 'Lucide', desc: '1.75px · shadcn/ui 官方几何细线' },
-                      { id: 'tabler', label: 'Tabler Icons', desc: '1.5px · 纤细锐利工具风' },
-                    ] as const).map(opt => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setIconPack(opt.id)}
-                        className={cn(
-                          'flex items-center justify-between gap-2.5 rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
-                          iconPack === opt.id ? 'border-primary bg-primary-soft' : 'border-border bg-card hover:bg-subtle',
-                        )}
-                      >
-                        <div className="min-w-0">
-                          <div className="text-[13px] font-medium text-foreground">{opt.label}</div>
-                          <div className="truncate text-[11.5px] text-muted-foreground">{opt.desc}</div>
-                        </div>
-                        <span className={cn('text-[11.5px] font-medium', iconPack === opt.id ? 'primary-text' : 'text-muted-foreground')}>
-                          {iconPack === opt.id ? '使用中' : '切换'}
-                        </span>
                       </button>
                     ))}
                   </div>

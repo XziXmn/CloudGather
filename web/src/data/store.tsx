@@ -3,7 +3,6 @@ import { toast } from 'sonner'
 import { api, type LibraryAuditStats, type MediaAssetRow, type MediaWarpConfig, type MediaWarpStats } from '@/lib/api'
 
 export type PaletteId = 'sky' | 'morandi' | 'chinese' | 'dark'
-export type IconPack = 'lucide' | 'tabler'
 export type RouteId = 'tasks' | 'files' | 'plugins' | 'logs' | 'settings'
 export type TaskStep = 'backup' | 'strm' | 'metadata' | 'refresh'
 export type TaskModuleType =
@@ -680,8 +679,6 @@ const initialExtensions: ExtensionItem[] = [
 interface AppContextValue {
   palette: PaletteId
   setPalette: (p: PaletteId) => void
-  iconPack: IconPack
-  setIconPack: (p: IconPack) => void
   route: RouteId
   setRoute: (r: RouteId) => void
   compact: boolean
@@ -777,13 +774,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (saved && ['sky', 'morandi', 'chinese', 'dark'].includes(saved)) return saved
     } catch { /* ignore */ }
     return 'sky'
-  })
-  const [iconPack, setIconPackState] = useState<IconPack>(() => {
-    try {
-      const saved = localStorage.getItem('cirro_icon_pack') as IconPack | null
-      if (saved === 'lucide' || saved === 'tabler') return saved
-    } catch { /* ignore */ }
-    return 'lucide'
   })
   const [route, setRoute] = useState<RouteId>('tasks')
   const [compact, setCompactState] = useState(() => {
@@ -1100,11 +1090,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.classList.toggle('dark', p === 'dark')
   }
 
-  const setIconPack = (p: IconPack) => {
-    setIconPackState(p)
-    try { localStorage.setItem('cirro_icon_pack', p) } catch { /* ignore */ }
-  }
-
   const setCompact = (v: boolean) => {
     setCompactState(v)
     try { localStorage.setItem('cirro_compact', v ? 'true' : 'false') } catch { /* ignore */ }
@@ -1144,7 +1129,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider
       value={{
         palette, setPalette,
-        iconPack, setIconPack,
         route, setRoute,
         compact, setCompact,
         schedulerRunning, setSchedulerRunning,

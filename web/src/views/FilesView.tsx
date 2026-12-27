@@ -1,15 +1,19 @@
 import React, { useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
+  IconArrowDown,
   IconArrowLeft,
+  IconArrowUp,
+  IconChevronRight,
   IconClose,
+  IconCornerDownRight,
   IconFiles,
   IconLink,
   IconPlus,
   IconRename,
   IconSearch,
-  IconStrm,
   IconSubtitle,
+  IconVideoFile,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { useApp, type FileEntry } from '@/data/store'
@@ -425,9 +429,10 @@ export function FilesView() {
                     <button
                       type="button"
                       onClick={() => { setRenameOpen(false); setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
-                      className="mt-1 font-medium underline"
+                      className="mt-1 inline-flex items-center gap-0.5 font-medium underline"
                     >
-                      前往「插件 → 媒体刮削」启用或填写密钥 →
+                      前往「插件 → 媒体刮削」启用或填写密钥
+                      <IconChevronRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 )}
@@ -460,7 +465,7 @@ export function FilesView() {
                             />
                           ) : (
                             <div className="grid h-12 w-8 shrink-0 place-items-center rounded bg-muted text-muted-foreground">
-                              <IconStrm className="h-4 w-4" />
+                              <IconVideoFile className="h-4 w-4" />
                             </div>
                           )}
                           <div className="min-w-0 flex-1">
@@ -598,9 +603,9 @@ export function FilesView() {
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-mono text-[12px] text-muted-foreground">{p.oldName}</div>
-                      <div className={cn('mt-0.5 truncate font-mono text-[12.5px]', p.conflict ? 'warning-text' : 'text-foreground')}>
-                        ↳ {p.newName}
-                        {p.conflict ? '（重名）' : ''}
+                      <div className={cn('mt-0.5 flex items-center gap-1 truncate font-mono text-[12.5px]', p.conflict ? 'warning-text' : 'text-foreground')}>
+                        <IconCornerDownRight className="h-3.5 w-3.5 shrink-0 opacity-65" />
+                        <span className="truncate">{p.newName}{p.conflict ? '（重名）' : ''}</span>
                       </div>
                     </div>
                   </div>
@@ -799,14 +804,14 @@ export function FilesView() {
                 }}
               />
               <span />
-              <button type="button" onClick={() => toggleSort('name')} className="text-left hover:text-foreground">
-                名称 {sortBy === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+              <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-0.5 text-left hover:text-foreground">
+                名称 {sortBy === 'name' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
               </button>
-              <button type="button" onClick={() => toggleSort('size')} className="hidden text-right hover:text-foreground sm:block">
-                大小 {sortBy === 'size' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+              <button type="button" onClick={() => toggleSort('size')} className="hidden items-center justify-end gap-0.5 text-right hover:text-foreground sm:inline-flex">
+                大小 {sortBy === 'size' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
               </button>
-              <button type="button" onClick={() => toggleSort('mtime')} className="hidden text-right hover:text-foreground sm:block">
-                时间 {sortBy === 'mtime' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+              <button type="button" onClick={() => toggleSort('mtime')} className="hidden items-center justify-end gap-0.5 text-right hover:text-foreground sm:inline-flex">
+                时间 {sortBy === 'mtime' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
               </button>
               <span />
             </div>
@@ -832,7 +837,7 @@ export function FilesView() {
                     }
                   />
                   <div className="grid h-8 w-8 place-items-center text-muted-foreground">
-                    {f.isDir ? <IconFiles className="h-[18px] w-[18px] text-foreground/75" /> : f.kind === 'video' ? <IconStrm className="h-[17px] w-[17px] text-muted-foreground" /> : <IconSubtitle className="h-[17px] w-[17px] text-muted-foreground" />}
+                    {f.isDir ? <IconFiles className="h-[18px] w-[18px] text-foreground/75" /> : f.kind === 'video' ? <IconVideoFile className="h-[17px] w-[17px] text-muted-foreground" /> : <IconSubtitle className="h-[17px] w-[17px] text-muted-foreground" />}
                   </div>
                   <button
                     type="button"
@@ -923,7 +928,7 @@ export function FilesView() {
                     ) : f.isDir ? (
                       <IconFiles className="h-6 w-6 text-foreground/75" />
                     ) : f.kind === 'video' ? (
-                      <IconStrm className="h-6 w-6 text-muted-foreground" />
+                      <IconVideoFile className="h-6 w-6 text-muted-foreground" />
                     ) : (
                       <IconSubtitle className="h-6 w-6 text-muted-foreground" />
                     )}

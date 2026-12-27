@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import {
   IconAudit,
   IconChevronDown,
+  IconChevronRight,
   IconComplete,
   IconCopy,
   IconCover,
@@ -304,7 +305,10 @@ export function PluginsView() {
         </div>
         <div className="flex items-center justify-between pt-0.5 text-[12px]">
           <StatusText tone={ext.enabled ? 'success' : 'muted'}>{ext.enabled ? '已启用' : '已停用'}</StatusText>
-          <span className="text-muted-foreground">{isAudit ? '打开巡检 →' : '点击配置 →'}</span>
+          <span className="inline-flex items-center gap-0.5 text-muted-foreground">
+            <span>{isAudit ? '打开巡检' : '点击配置'}</span>
+            <IconChevronRight className="h-3.5 w-3.5" />
+          </span>
         </div>
       </div>
     )
