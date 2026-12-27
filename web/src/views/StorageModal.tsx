@@ -124,7 +124,7 @@ export function StorageModal() {
           },
         }
         const saved = await api.saveStorage(payload)
-        setStorages(prev => (storageModal.editing ? prev.map(s => (s.id === saved.id ? saved : s)) : [...prev, saved]))
+        setStorages(prev => (prev.some(s => s.id === saved.id) ? prev.map(s => (s.id === saved.id ? saved : s)) : [...prev, saved]))
         toast.success('存储连接已保存')
         closeStorageModal()
       } catch (e: any) {

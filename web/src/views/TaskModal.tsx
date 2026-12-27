@@ -675,7 +675,7 @@ export function TaskModal() {
     try {
       if (backendOnline) {
         const saved = normalizePipeline(await api.savePipeline(projected))
-        setTasks(prev => (taskModal.editing ? prev.map(x => (x.id === saved.id ? saved : x)) : [saved, ...prev]))
+        setTasks(prev => (prev.some(x => x.id === saved.id) ? prev.map(x => (x.id === saved.id ? saved : x)) : [saved, ...prev]))
         toast.success(taskModal.editing ? `已保存工作流「${saved.name}」` : `已创建工作流「${saved.name}」`)
       } else {
         setTasks(prev => {
