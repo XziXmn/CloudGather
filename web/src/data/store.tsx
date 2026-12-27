@@ -652,8 +652,6 @@ interface AppContextValue {
     proxyPort: string
     proxyUpstream: string
     prewarm: boolean
-    extPlayer: boolean
-    hideTips: boolean
     infuseIso: boolean
   }
   setPlayback: React.Dispatch<React.SetStateAction<AppContextValue['playback']>>
@@ -752,8 +750,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     proxyPort: '8097',
     proxyUpstream: 'http://127.0.0.1:8096',
     prewarm: true,
-    extPlayer: true,
-    hideTips: true,
     infuseIso: true,
   })
   const [mediaWarp, setMediaWarp] = useState<MediaWarpConfig>({
@@ -773,26 +769,51 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     pathMappings: [{ serverPrefix: '/media', storageId: 'local-default', storagePrefix: '/' }],
     clientFilterMode: 'off',
     clientFilterList: ['Infuse', 'VidHub', 'SenPlayer', 'Fileball', 'PotPlayer'],
-    webEnhanceEnabled: true,
-    extPlayerScript: true,
-    actorPlus: true,
-    fanartShow: false,
-    beautifyCss: true,
-    hideTips: true,
-    danmakuEnabled: false,
-    danmakuUrl: '',
+    imageCacheEnabled: true,
+    imageCacheTtl: '72h',
+    imageMemMaxMb: 64,
+    imageDiskEnabled: true,
+    imageDiskMaxMb: 512,
+    subtitleCacheEnabled: true,
+    subtitleCacheTtl: '2h',
+    subtitleMemMaxMb: 16,
+    subtitleDiskEnabled: true,
+    subtitleDiskMaxMb: 128,
+    subtitleTranscodeEnabled: true,
+    subtitleSrt2Ass: true,
+    subtitleVtt2Ass: true,
+    subtitleRewritePlaybackInfo: true,
+    subtitleAssStyle: [
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Default,楷体,20,&H03FFFFFF,&H00FFFFFF,&H00000000,&H02000000,-1,0,0,0,100,100,0,0,1,1.5,0.5,2,10,10,12,1',
+    ],
   })
   const [mediaWarpStats, setMediaWarpStats] = useState<MediaWarpStats>({
     totalRequests: 0,
     cacheHits: 0,
     cacheMisses: 0,
-    cacheHitRate: '96.4%',
+    cacheHitRate: '0.0%',
     redirected302: 0,
     blockedClients: 0,
     proxyRunning: false,
     proxyListenAddr: '',
     proxyUpstream: 'http://127.0.0.1:8096',
     savedApiCalls: 0,
+    imageMemHits: 0,
+    imageDiskHits: 0,
+    imageMisses: 0,
+    imageHitRate: '0.0%',
+    imageMemBytes: 0,
+    imageDiskBytes: 0,
+    imageEntries: 0,
+    subtitleMemHits: 0,
+    subtitleDiskHits: 0,
+    subtitleMisses: 0,
+    subtitleHitRate: '0.0%',
+    subtitleTranscoded: 0,
+    subtitleMemBytes: 0,
+    subtitleDiskBytes: 0,
+    subtitleEntries: 0,
   })
   const [mediaAssets, setMediaAssets] = useState<MediaAssetRow[]>([])
   const [auditStats, setAuditStats] = useState<LibraryAuditStats>({ total: 0, ok: 0, duplicate: 0, deadLink: 0, unmatched: 0, missing: 0 })

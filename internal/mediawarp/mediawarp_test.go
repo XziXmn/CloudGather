@@ -1,8 +1,10 @@
 package mediawarp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
@@ -132,15 +137,16 @@ func TestMediaWarpClientFilterRewriteAndInject(t *testing.T) {
 		t.Fatalf("expected transcode disabled & iso fix, got %+v", ms)
 	}
 
-	// HTML enhanced
-	r3, _ := http.Get(proxySrv.URL + "/web/index.html")
+	// HTML must pass through untouched (Web enhancement injection removed).
+	r3, err := http.Get(proxySrv.URL + "/web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer r3.Body.Close()
-	buf := new(strings.Builder)
-	_, _ = buf.Write([]byte{})
-	raw := make([]byte, 2048)
-	n, _ := r3.Body.Read(raw)
-	if !strings.Contains(string(raw[:n]), "__CIRRO_MEDIAWARP__") {
-		t.Fatalf("expected MediaWarp script injection, got %s", string(raw[:n]))
+	raw, _ := io.ReadAll(r3.Body)
+	expectedHTML := `<html><head><title>Emby</title></head><body>hi</body></html>`
+	if string(raw) != expectedHTML || strings.Contains(string(raw), "__CIRRO_MEDIAWARP__") {
+		t.Fatalf("expected HTML passthrough without injection, got %s", string(raw))
 	}
 }
 
@@ -233,13 +239,10 @@ func TestMediaWarpMultiVersionAuto302AndLocalPassthrough(t *testing.T) {
 	}
 }
 
-func TestMediaWarpFNTVStreamAndCustomAssets(t *testing.T) {
+func TestMediaWarpFNTVStreamAndHTMLPassthrough(t *testing.T) {
 	dir := t.TempDir()
 	strmFile := filepath.Join(dir, "Movie.strm")
 	_ = os.WriteFile(strmFile, []byte("https://cdn.fntv.example/dune.mkv"), 0o644)
-	customDir := filepath.Join(dir, "custom")
-	_ = os.MkdirAll(customDir, 0o755)
-	_ = os.WriteFile(filepath.Join(customDir, "theme.js"), []byte("console.log('ok')"), 0o644)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v/api/v1/stream" {
@@ -253,6 +256,11 @@ func TestMediaWarpFNTVStreamAndCustomAssets(t *testing.T) {
 			})
 			return
 		}
+		if r.URL.Path == "/web/modules/htmlvideoplayer/basehtmlplayer.js" {
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`cors=mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous";`))
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte("<html><head></head><body>ok</body></html>"))
 	}))
@@ -262,8 +270,6 @@ func TestMediaWarpFNTVStreamAndCustomAssets(t *testing.T) {
 	defer db.Close()
 	svc := NewService(db)
 	mw := store.DefaultMediaWarpSettings()
-	mw.CustomDir = customDir
-	mw.CustomHead = `<script src="/MediaWarp/custom/theme.js"></script>`
 	u, _ := url.Parse(upstream.URL)
 	proxySrv := httptest.NewServer(svc.NewProxyHandler(u, mw))
 	defer proxySrv.Close()
@@ -281,19 +287,370 @@ func TestMediaWarpFNTVStreamAndCustomAssets(t *testing.T) {
 		t.Fatalf("FNTV stream rewrite failed: %+v", q0)
 	}
 
-	// 2. /MediaWarp/custom/theme.js served cleanly
-	r2, err := http.Get(proxySrv.URL + "/MediaWarp/custom/theme.js")
-	if err != nil || r2.StatusCode != 200 {
-		t.Fatalf("custom asset failed: err=%v status=%v", err, r2)
+	// 2. HTML passed through untouched
+	r2, err := http.Get(proxySrv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = r2.Body.Close()
+	defer r2.Body.Close()
+	body2, _ := io.ReadAll(r2.Body)
+	if string(body2) != "<html><head></head><body>ok</body></html>" {
+		t.Fatalf("expected clean HTML passthrough, got %s", string(body2))
+	}
 
-	// 3. Custom <head> injected into HTML
-	r3, _ := http.Get(proxySrv.URL + "/")
+	// 3. basehtmlplayer.js CORS patch still works for 302 direct play
+	r3, err := http.Get(proxySrv.URL + "/web/modules/htmlvideoplayer/basehtmlplayer.js")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer r3.Body.Close()
-	buf := make([]byte, 4096)
-	n, _ := r3.Body.Read(buf)
-	if !strings.Contains(string(buf[:n]), "/MediaWarp/custom/theme.js") {
-		t.Fatalf("custom head not injected: %s", string(buf[:n]))
+	js, _ := io.ReadAll(r3.Body)
+	if string(js) != "cors=null;" {
+		t.Fatalf("expected basehtmlplayer.js patched, got %s", string(js))
+	}
+}
+
+func TestMediaWarpImageTieredCacheMemoryDiskAndETag(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "mw-cache")
+	var upCalls atomic.Int32
+	imgPayload := bytes.Repeat([]byte{0xFF, 0xD8, 0xFF, 0xE0}, 128)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upCalls.Add(1)
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(imgPayload)
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(dir, "img.db"))
+	defer db.Close()
+	mw := store.DefaultMediaWarpSettings()
+	mw.CacheDir = cacheDir
+	mw.ImageCacheEnabled = true
+	mw.ImageCacheTTL = "24h"
+	mw.ImageMemMaxMB = 8
+	mw.ImageDiskEnabled = true
+	mw.ImageDiskMaxMB = 32
+
+	svc := NewService(db)
+	u, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxy.Close()
+
+	// 1. First fetch -> MISS
+	r1, err := http.Get(proxy.URL + "/emby/Items/123/Images/Primary?maxWidth=300&tag=v1&api_key=aaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag := r1.Header.Get("ETag")
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.Header.Get("X-Cirro-Cache") != "MISS" || !bytes.Equal(b1, imgPayload) || etag == "" || upCalls.Load() != 1 {
+		t.Fatalf("unexpected 1st image fetch: cache=%s etag=%s calls=%d", r1.Header.Get("X-Cirro-Cache"), etag, upCalls.Load())
+	}
+
+	// 2. Different tag/api_key -> HIT-MEM (same cache key)
+	r2, _ := http.Get(proxy.URL + "/emby/Items/123/Images/Primary?maxWidth=300&tag=v2&api_key=bbb")
+	_, _ = io.ReadAll(r2.Body)
+	_ = r2.Body.Close()
+	if r2.Header.Get("X-Cirro-Cache") != "HIT-MEM" || upCalls.Load() != 1 {
+		t.Fatalf("expected HIT-MEM ignoring tag/api_key: cache=%s calls=%d", r2.Header.Get("X-Cirro-Cache"), upCalls.Load())
+	}
+
+	// 3. ETag negotiation -> 304 Not Modified
+	req304, _ := http.NewRequest(http.MethodGet, proxy.URL+"/emby/Items/123/Images/Primary?maxWidth=300", nil)
+	req304.Header.Set("If-None-Match", etag)
+	r304, _ := http.DefaultClient.Do(req304)
+	_ = r304.Body.Close()
+	if r304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", r304.StatusCode)
+	}
+
+	// 4. Different maxWidth -> MISS
+	r3, _ := http.Get(proxy.URL + "/emby/Items/123/Images/Primary?maxWidth=600")
+	_, _ = io.ReadAll(r3.Body)
+	_ = r3.Body.Close()
+	if r3.Header.Get("X-Cirro-Cache") != "MISS" || upCalls.Load() != 2 {
+		t.Fatalf("expected MISS for different maxWidth: cache=%s calls=%d", r3.Header.Get("X-Cirro-Cache"), upCalls.Load())
+	}
+
+	// 5. FNTV image route cached too
+	rf1, _ := http.Get(proxy.URL + "/v/api/v1/sys/img/ab/cd/poster123.jpg")
+	_, _ = io.ReadAll(rf1.Body)
+	_ = rf1.Body.Close()
+	rf2, _ := http.Get(proxy.URL + "/v/api/v1/sys/img/ab/cd/poster123.jpg")
+	_, _ = io.ReadAll(rf2.Body)
+	_ = rf2.Body.Close()
+	if rf1.Header.Get("X-Cirro-Cache") != "MISS" || rf2.Header.Get("X-Cirro-Cache") != "HIT-MEM" || upCalls.Load() != 3 {
+		t.Fatalf("expected FNTV image MISS then HIT-MEM: %s %s calls=%d", rf1.Header.Get("X-Cirro-Cache"), rf2.Header.Get("X-Cirro-Cache"), upCalls.Load())
+	}
+
+	// 6. Simulate service restart (fresh empty memory cache pointing to same disk cache dir)
+	svc2 := NewService(db)
+	proxy2 := httptest.NewServer(svc2.NewProxyHandler(u, mw))
+	defer proxy2.Close()
+
+	rd1, _ := http.Get(proxy2.URL + "/emby/Items/123/Images/Primary?maxWidth=300")
+	_, _ = io.ReadAll(rd1.Body)
+	_ = rd1.Body.Close()
+	if rd1.Header.Get("X-Cirro-Cache") != "HIT-DISK" || upCalls.Load() != 3 {
+		t.Fatalf("expected HIT-DISK after restart without upstream call: cache=%s calls=%d", rd1.Header.Get("X-Cirro-Cache"), upCalls.Load())
+	}
+	rd2, _ := http.Get(proxy2.URL + "/emby/Items/123/Images/Primary?maxWidth=300")
+	_, _ = io.ReadAll(rd2.Body)
+	_ = rd2.Body.Close()
+	if rd2.Header.Get("X-Cirro-Cache") != "HIT-MEM" {
+		t.Fatalf("expected L1 backfill HIT-MEM after HIT-DISK, got %s", rd2.Header.Get("X-Cirro-Cache"))
+	}
+
+	// 7. ClearCache("image") wipes both memory and disk
+	if err := svc2.ClearCache("image"); err != nil {
+		t.Fatal(err)
+	}
+	ra, _ := http.Get(proxy2.URL + "/emby/Items/123/Images/Primary?maxWidth=300")
+	_, _ = io.ReadAll(ra.Body)
+	_ = ra.Body.Close()
+	if ra.Header.Get("X-Cirro-Cache") != "MISS" || upCalls.Load() != 4 {
+		t.Fatalf("expected MISS after ClearCache(image): cache=%s calls=%d", ra.Header.Get("X-Cirro-Cache"), upCalls.Load())
+	}
+}
+
+func TestMediaWarpImageCacheSingleflightAndLRUEviction(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(bytes.Repeat([]byte{0x89, 0x50}, 256))
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(t.TempDir(), "sf.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.ImageCacheEnabled = true
+	mw.ImageDiskEnabled = false
+	mw.ImageMemMaxMB = 4
+	u, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxy.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Get(proxy.URL + "/Items/99/Images/Primary")
+			if err == nil {
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	if hits.Load() != 1 {
+		t.Fatalf("expected singleflight to collapse 8 image fetches into 1, got %d", hits.Load())
+	}
+
+	// Verify LRU eviction stays within maxMemBytes
+	lru := NewTieredCache("lru-test", 1, false, "", 0)
+	big := bytes.Repeat([]byte("x"), 600*1024)
+	lru.Set("k1", &CachedResponse{StatusCode: 200, Body: big}, time.Hour)
+	lru.Set("k2", &CachedResponse{StatusCode: 200, Body: big}, time.Hour)
+	if lru.Stats().MemBytes > (1 << 20) {
+		t.Fatalf("LRU exceeded 1 MiB budget: %d", lru.Stats().MemBytes)
+	}
+	if resp, _ := lru.Get("k1"); resp != nil {
+		t.Fatalf("expected oldest key k1 evicted")
+	}
+	if resp, status := lru.Get("k2"); resp == nil || status != "HIT-MEM" {
+		t.Fatalf("expected newest key k2 retained in memory")
+	}
+}
+
+func TestSubtitleSRTAndVTT2ASSAndEncodings(t *testing.T) {
+	// 1. Standard SRT with UTF-8 BOM, no leading blank line, multi-line cue, HTML tags, negative timestamp, trailing orphan number
+	rawSRT := append([]byte{0xEF, 0xBB, 0xBF}, []byte("1\r\n-0:00:01,500 --> 00:00:03,259\r\n<b>第一行</b>\r\n<i><font color=\"#FF112233\">第二行</font></i>\r\n\r\n2\r\n")...)
+	if !IsSRT(rawSRT) {
+		t.Fatalf("expected IsSRT=true")
+	}
+	ass := string(SRT2ASS(rawSRT, nil))
+	if !strings.Contains(ass, "Style: Default,楷体,20") {
+		t.Fatalf("expected default MediaWarp style in ASS, got:\n%s", ass)
+	}
+	if !strings.Contains(ass, `Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H332211&}第二行{\i0}`) {
+		t.Fatalf("unexpected converted SRT->ASS dialogue:\n%s", ass)
+	}
+
+	// 2. GB18030 Chinese SRT
+	gbkSRT, _, err := transform.Bytes(simplifiedchinese.GB18030.NewEncoder(), []byte("1\n00:00:02,000 --> 00:00:04,500\n你好世界\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assGBK := string(SRT2ASS(gbkSRT, nil))
+	if !strings.Contains(assGBK, "你好世界") {
+		t.Fatalf("expected GB18030 decoded Chinese text, got:\n%s", assGBK)
+	}
+
+	// 3. WebVTT with NOTE block and MM:SS.mmm timestamps
+	vtt := []byte("WEBVTT\n\nNOTE ignore this comment\n\n01:02.345 --> 01:05.678 align:start position:10%\nHello\nWorld\n")
+	if !IsVTT(vtt) {
+		t.Fatalf("expected IsVTT=true")
+	}
+	assVTT := string(VTT2ASS(vtt, nil))
+	if !strings.Contains(assVTT, `Dialogue: 0,0:01:02.34,0:01:05.67,Default,,0,0,0,,Hello\NWorld`) {
+		t.Fatalf("unexpected VTT->ASS dialogue:\n%s", assVTT)
+	}
+
+	// 4. Existing ASS must pass through untouched
+	existingASS := []byte("[Script Info]\nTitle: test\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n")
+	mw := store.DefaultMediaWarpSettings()
+	out, kind, changed := TranscodeSubtitleToASS(existingASS, mw)
+	if changed || kind != "" || !bytes.Equal(out, existingASS) {
+		t.Fatalf("existing ASS must not be re-transcoded: changed=%v kind=%s", changed, kind)
+	}
+}
+
+func TestMediaWarpSubtitleCacheTranscodeAndPlaybackInfo(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "sub-cache")
+	var subCalls atomic.Int32
+	var lastSubPath atomic.Value
+	var lastSubQuery atomic.Value
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "PlaybackInfo") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{
+					{
+						"Id":   "ms1",
+						"Path": "/media/demo.mkv",
+						"MediaStreams": []map[string]any{
+							{
+								"Type":        "Subtitle",
+								"IsExternal":  true,
+								"Codec":       "subrip",
+								"DeliveryUrl": "/Videos/10/ms1/Subtitles/2/0/Stream.srt?api_key=tok1",
+							},
+							{
+								"Type":        "Subtitle",
+								"IsExternal":  false,
+								"Codec":       "pgssub",
+								"DeliveryUrl": "/Videos/10/ms1/Subtitles/3/0/Stream.sup",
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if strings.Contains(r.URL.Path, "/Subtitles/") || strings.HasPrefix(r.URL.Path, "/v/api/v1/subtitle/dl/") {
+			subCalls.Add(1)
+			lastSubPath.Store(r.URL.Path)
+			lastSubQuery.Store(r.URL.RawQuery)
+			w.Header().Set("Content-Type", "application/x-subrip")
+			_, _ = w.Write([]byte("1\n00:00:01,000 --> 00:00:03,000\n测试字幕\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(dir, "sub.db"))
+	defer db.Close()
+	mw := store.DefaultMediaWarpSettings()
+	mw.CacheDir = cacheDir
+	mw.SubtitleCacheEnabled = true
+	mw.SubtitleCacheTTL = "2h"
+	mw.SubtitleTranscodeEnabled = true
+	mw.SubtitleSRT2ASS = true
+	mw.SubtitleVTT2ASS = true
+	mw.SubtitleRewritePlaybackInfo = true
+
+	svc := NewService(db)
+	u, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxy.Close()
+
+	// 1. PlaybackInfo rewrites external SRT stream -> ASS with _mw_src_ext=srt, leaves PGS untouched
+	pbResp, err := http.Get(proxy.URL + "/Items/10/PlaybackInfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pbResp.Body.Close()
+	var pb map[string]any
+	_ = json.NewDecoder(pbResp.Body).Decode(&pb)
+	streams := pb["MediaSources"].([]any)[0].(map[string]any)["MediaStreams"].([]any)
+	s0 := streams[0].(map[string]any)
+	s1 := streams[1].(map[string]any)
+	if s0["Codec"] != "ass" || !strings.Contains(s0["DeliveryUrl"].(string), "/Stream.ass") || !strings.Contains(s0["DeliveryUrl"].(string), "_mw_src_ext=srt") {
+		t.Fatalf("expected external SRT rewritten to ASS, got %+v", s0)
+	}
+	if s1["Codec"] != "pgssub" {
+		t.Fatalf("internal PGS subtitle must stay untouched, got %+v", s1)
+	}
+
+	// 2. Request rewritten DeliveryUrl -> upstream fetches /Stream.srt without _mw_src_ext, client gets ASS
+	subURL := proxy.URL + s0["DeliveryUrl"].(string)
+	sr1, err := http.Get(subURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb1, _ := io.ReadAll(sr1.Body)
+	_ = sr1.Body.Close()
+	if gotPath := lastSubPath.Load().(string); !strings.HasSuffix(gotPath, "/Stream.srt") {
+		t.Fatalf("expected upstream path restored to .srt, got %s", gotPath)
+	}
+	if gotQ := lastSubQuery.Load().(string); strings.Contains(gotQ, "_mw_src_ext") || !strings.Contains(gotQ, "api_key=tok1") {
+		t.Fatalf("expected _mw_src_ext stripped while keeping api_key, got %s", gotQ)
+	}
+	if sr1.Header.Get("X-Cirro-Cache") != "MISS" || sr1.Header.Get("X-Cirro-Subtitle-Transcoded") != "srt2ass" || !strings.Contains(sr1.Header.Get("Content-Type"), "text/x-ssa") {
+		t.Fatalf("unexpected subtitle transcode headers: cache=%s tx=%s ct=%s", sr1.Header.Get("X-Cirro-Cache"), sr1.Header.Get("X-Cirro-Subtitle-Transcoded"), sr1.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(sb1), "Style: Default,楷体,20") || !strings.Contains(string(sb1), "测试字幕") {
+		t.Fatalf("unexpected ASS body:\n%s", string(sb1))
+	}
+
+	// 3. Second fetch -> HIT-MEM (upstream call count stays 1)
+	sr2, _ := http.Get(subURL)
+	_, _ = io.ReadAll(sr2.Body)
+	_ = sr2.Body.Close()
+	if sr2.Header.Get("X-Cirro-Cache") != "HIT-MEM" || subCalls.Load() != 1 {
+		t.Fatalf("expected subtitle HIT-MEM: cache=%s calls=%d", sr2.Header.Get("X-Cirro-Cache"), subCalls.Load())
+	}
+
+	// 4. Changing ASS style invalidates cache via fingerprint
+	mwCustom := mw
+	mwCustom.SubtitleASSStyle = []string{
+		"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+		"Style: Default,微软雅黑,24,&H00FFFFFF,&H00FFFFFF,&H00000000,&H02000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,15,1",
+	}
+	proxyCustom := httptest.NewServer(svc.NewProxyHandler(u, mwCustom))
+	defer proxyCustom.Close()
+	sr3, _ := http.Get(proxyCustom.URL + s0["DeliveryUrl"].(string))
+	sb3, _ := io.ReadAll(sr3.Body)
+	_ = sr3.Body.Close()
+	if sr3.Header.Get("X-Cirro-Cache") != "MISS" || subCalls.Load() != 2 || !strings.Contains(string(sb3), "微软雅黑") {
+		t.Fatalf("expected style change cache invalidation: cache=%s calls=%d", sr3.Header.Get("X-Cirro-Cache"), subCalls.Load())
+	}
+
+	// 5. FNTV subtitle route (/v/api/v1/subtitle/dl/sub01) transcodes & caches
+	fn1, _ := http.Get(proxyCustom.URL + "/v/api/v1/subtitle/dl/sub01")
+	fnb1, _ := io.ReadAll(fn1.Body)
+	_ = fn1.Body.Close()
+	fn2, _ := http.Get(proxyCustom.URL + "/v/api/v1/subtitle/dl/sub01")
+	_, _ = io.ReadAll(fn2.Body)
+	_ = fn2.Body.Close()
+	if fn1.Header.Get("X-Cirro-Cache") != "MISS" || fn2.Header.Get("X-Cirro-Cache") != "HIT-MEM" || !strings.Contains(string(fnb1), "Dialogue: 0,0:00:01.00") {
+		t.Fatalf("FNTV subtitle transcode/cache failed: h1=%s h2=%s", fn1.Header.Get("X-Cirro-Cache"), fn2.Header.Get("X-Cirro-Cache"))
+	}
+
+	// 6. Verify Stats() counters
+	st := svc.Stats()
+	if st.SubtitleMemHits != 2 || st.SubtitleTranscoded != 3 || st.SubtitleMisses != 3 {
+		t.Fatalf("unexpected subtitle stats: %+v", st)
 	}
 }

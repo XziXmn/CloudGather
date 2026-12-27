@@ -18,16 +18,22 @@ export interface MediaWarpConfig {
   pathMappings: Array<{ serverPrefix: string; storageId: string; storagePrefix: string }>
   clientFilterMode: 'off' | 'whitelist' | 'blacklist'
   clientFilterList: string[]
-  webEnhanceEnabled: boolean
-  extPlayerScript: boolean
-  actorPlus: boolean
-  fanartShow: boolean
-  beautifyCss: boolean
-  hideTips: boolean
-  danmakuEnabled: boolean
-  danmakuUrl: string
-  customHead?: string
-  customDir?: string
+  imageCacheEnabled: boolean
+  imageCacheTtl: string
+  imageMemMaxMb: number
+  imageDiskEnabled: boolean
+  imageDiskMaxMb: number
+  cacheDir?: string
+  subtitleCacheEnabled: boolean
+  subtitleCacheTtl: string
+  subtitleMemMaxMb: number
+  subtitleDiskEnabled: boolean
+  subtitleDiskMaxMb: number
+  subtitleTranscodeEnabled: boolean
+  subtitleSrt2Ass: boolean
+  subtitleVtt2Ass: boolean
+  subtitleRewritePlaybackInfo: boolean
+  subtitleAssStyle: string[]
 }
 
 export interface MediaWarpStats {
@@ -41,6 +47,21 @@ export interface MediaWarpStats {
   proxyListenAddr: string
   proxyUpstream: string
   savedApiCalls: number
+  imageMemHits: number
+  imageDiskHits: number
+  imageMisses: number
+  imageHitRate: string
+  imageMemBytes: number
+  imageDiskBytes: number
+  imageEntries: number
+  subtitleMemHits: number
+  subtitleDiskHits: number
+  subtitleMisses: number
+  subtitleHitRate: string
+  subtitleTranscoded: number
+  subtitleMemBytes: number
+  subtitleDiskBytes: number
+  subtitleEntries: number
 }
 
 export interface LibraryAuditStats {
@@ -158,6 +179,11 @@ export const api = {
     reqJSON<{ settings: MediaWarpConfig; stats: MediaWarpStats; sampleUrl: string; warning?: string }>('/api/v2/mediawarp', {
       method: 'PUT',
       body: JSON.stringify(cfg),
+    }),
+  clearMediaWarpCache: (scope: 'all' | 'image' | 'subtitle') =>
+    reqJSON<{ ok: boolean; scope: string; stats: MediaWarpStats }>('/api/v2/mediawarp/cache/clear', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
     }),
   runLibraryAudit: (dir?: string) =>
     reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[] }>(

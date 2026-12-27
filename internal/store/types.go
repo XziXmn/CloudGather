@@ -347,17 +347,33 @@ type MediaWarpSettings struct {
 	ClientFilterMode string   `json:"clientFilterMode"` // off|whitelist|blacklist
 	ClientFilterList []string `json:"clientFilterList"`
 
-	// Web frontend enhancement modules
-	WebEnhanceEnabled bool `json:"webEnhanceEnabled"`
-	ExtPlayerScript   bool `json:"extPlayerScript"`
-	ActorPlus         bool `json:"actorPlus"`
-	FanartShow        bool `json:"fanartShow"`
-	BeautifyCSS       bool   `json:"beautifyCss"`
-	HideTips          bool   `json:"hideTips"`
-	DanmakuEnabled    bool   `json:"danmakuEnabled"`
-	DanmakuURL        string `json:"danmakuUrl"`
-	CustomHead        string `json:"customHead,omitempty"`
-	CustomDir         string `json:"customDir,omitempty"`
+	// Image cache (L1 memory LRU + L2 disk persistence)
+	ImageCacheEnabled bool   `json:"imageCacheEnabled"`
+	ImageCacheTTL     string `json:"imageCacheTtl"` // e.g. 10m|24h|72h|7d
+	ImageMemMaxMB     int    `json:"imageMemMaxMb"`
+	ImageDiskEnabled  bool   `json:"imageDiskEnabled"`
+	ImageDiskMaxMB    int    `json:"imageDiskMaxMb"`
+	CacheDir          string `json:"cacheDir,omitempty"` // empty -> <dataDir>/mediawarp-cache
+
+	// Subtitle cache & dynamic transcode (SRT/VTT -> ASS)
+	SubtitleCacheEnabled        bool     `json:"subtitleCacheEnabled"`
+	SubtitleCacheTTL            string   `json:"subtitleCacheTtl"` // e.g. 30m|2h|24h|7d
+	SubtitleMemMaxMB            int      `json:"subtitleMemMaxMb"`
+	SubtitleDiskEnabled         bool     `json:"subtitleDiskEnabled"`
+	SubtitleDiskMaxMB           int      `json:"subtitleDiskMaxMb"`
+	SubtitleTranscodeEnabled    bool     `json:"subtitleTranscodeEnabled"`
+	SubtitleSRT2ASS             bool     `json:"subtitleSrt2Ass"`
+	SubtitleVTT2ASS             bool     `json:"subtitleVtt2Ass"`
+	SubtitleRewritePlaybackInfo bool     `json:"subtitleRewritePlaybackInfo"`
+	SubtitleASSStyle            []string `json:"subtitleAssStyle"`
+}
+
+// DefaultSubtitleASSStyle returns the upstream MediaWarp default ASS style lines.
+func DefaultSubtitleASSStyle() []string {
+	return []string{
+		"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+		"Style: Default,楷体,20,&H03FFFFFF,&H00FFFFFF,&H00000000,&H02000000,-1,0,0,0,100,100,0,0,1,1.5,0.5,2,10,10,12,1",
+	}
 }
 
 // SystemSettings stores global scheduler, STRM, metadata, webhook, concurrency and appearance prefs.
@@ -419,14 +435,23 @@ func DefaultMediaWarpSettings() MediaWarpSettings {
 		},
 		ClientFilterMode: "off",
 		ClientFilterList: []string{"Infuse", "VidHub", "SenPlayer", "Fileball", "PotPlayer"},
-		WebEnhanceEnabled: true,
-		ExtPlayerScript:  true,
-		ActorPlus:        true,
-		FanartShow:       false,
-		BeautifyCSS:      true,
-		HideTips:         true,
-		DanmakuEnabled:   false,
-		DanmakuURL:       "",
+
+		ImageCacheEnabled: true,
+		ImageCacheTTL:     "72h",
+		ImageMemMaxMB:     64,
+		ImageDiskEnabled:  true,
+		ImageDiskMaxMB:    512,
+
+		SubtitleCacheEnabled:        true,
+		SubtitleCacheTTL:            "2h",
+		SubtitleMemMaxMB:            16,
+		SubtitleDiskEnabled:         true,
+		SubtitleDiskMaxMB:           128,
+		SubtitleTranscodeEnabled:    true,
+		SubtitleSRT2ASS:             true,
+		SubtitleVTT2ASS:             true,
+		SubtitleRewritePlaybackInfo: true,
+		SubtitleASSStyle:            DefaultSubtitleASSStyle(),
 	}
 }
 

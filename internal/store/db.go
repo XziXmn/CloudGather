@@ -383,6 +383,27 @@ func (d *DB) GetMediaWarpSettings() (MediaWarpSettings, error) {
 	if out.ProxyPort <= 0 {
 		out.ProxyPort = 8097
 	}
+	if out.ImageCacheTTL == "" {
+		out.ImageCacheTTL = "72h"
+	}
+	if out.SubtitleCacheTTL == "" {
+		out.SubtitleCacheTTL = "2h"
+	}
+	if len(out.SubtitleASSStyle) == 0 {
+		out.SubtitleASSStyle = DefaultSubtitleASSStyle()
+	}
+	if out.ImageMemMaxMB < 0 {
+		out.ImageMemMaxMB = 0
+	}
+	if out.ImageDiskMaxMB < 0 {
+		out.ImageDiskMaxMB = 0
+	}
+	if out.SubtitleMemMaxMB < 0 {
+		out.SubtitleMemMaxMB = 0
+	}
+	if out.SubtitleDiskMaxMB < 0 {
+		out.SubtitleDiskMaxMB = 0
+	}
 	return out, nil
 }
 
@@ -396,6 +417,27 @@ func (d *DB) SaveMediaWarpSettings(s MediaWarpSettings) error {
 	}
 	if s.ProxyPort <= 0 || s.ProxyPort > 65535 {
 		s.ProxyPort = 8097
+	}
+	if s.ImageMemMaxMB < 0 {
+		s.ImageMemMaxMB = 0
+	}
+	if s.ImageDiskMaxMB < 0 {
+		s.ImageDiskMaxMB = 0
+	}
+	if s.SubtitleMemMaxMB < 0 {
+		s.SubtitleMemMaxMB = 0
+	}
+	if s.SubtitleDiskMaxMB < 0 {
+		s.SubtitleDiskMaxMB = 0
+	}
+	if s.ImageCacheTTL == "" {
+		s.ImageCacheTTL = "72h"
+	}
+	if s.SubtitleCacheTTL == "" {
+		s.SubtitleCacheTTL = "2h"
+	}
+	if len(s.SubtitleASSStyle) == 0 {
+		s.SubtitleASSStyle = DefaultSubtitleASSStyle()
 	}
 	return d.SetKV("mediawarp", "settings", s)
 }

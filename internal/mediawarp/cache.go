@@ -1,0 +1,605 @@
+package mediawarp
+
+import (
+	"bytes"
+	"container/list"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	diskCacheMagic        = "CMW1"
+	diskCacheExt          = ".mwcache"
+	defaultMaxItemBytes   = 16 << 20 // 16 MiB per cached image/subtitle
+	diskMetaMaxBytes      = 1 << 20  // 1 MiB header metadata guard
+	cacheEvictTargetRatio = 85       // evict down to 85% of maxDiskBytes
+)
+
+var cacheKeyIgnoreQuery = map[string]bool{
+	"api_key":               true,
+	"x-emby-token":          true,
+	"starttimeticks":        true,
+	"x-playback-session-id": true,
+	"playsessionid":         true,
+	"tag":                   true,
+}
+
+var hopByHopHeaders = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Te":                  true,
+	"Trailers":            true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+	"Set-Cookie":          true,
+	"Content-Length":      true,
+}
+
+// ParseCacheDuration parses durations including day suffix (e.g. "7d") and Go standard syntax ("72h", "30m").
+func ParseCacheDuration(raw string, fallback time.Duration) time.Duration {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return fallback
+	}
+	if strings.HasSuffix(s, "d") {
+		numStr := strings.TrimSpace(strings.TrimSuffix(s, "d"))
+		if days, err := strconv.ParseFloat(numStr, 64); err == nil && days >= 0 {
+			return time.Duration(days * float64(24*time.Hour))
+		}
+		return fallback
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return fallback
+	}
+	return d
+}
+
+// BuildMediaCacheKey reproduces upstream MediaWarp cache key normalization,
+// stripping ephemeral/auth query params (api_key, x-emby-token, tag, playsessionid, etc.)
+// and sorting remaining query values deterministically.
+func BuildMediaCacheKey(u *url.URL, variant string) string {
+	if u == nil {
+		if variant != "" {
+			return "|v=" + variant
+		}
+		return ""
+	}
+	q := u.Query()
+	filtered := make(url.Values)
+	for k, vals := range q {
+		if cacheKeyIgnoreQuery[strings.ToLower(k)] {
+			continue
+		}
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		sort.Strings(cp)
+		filtered[k] = cp
+	}
+	encoded := filtered.Encode()
+	base := u.Path
+	if encoded != "" {
+		base += "?" + encoded
+	}
+	if variant != "" {
+		base += "|v=" + variant
+	}
+	return base
+}
+
+// CachedResponse stores an HTTP response payload ready for memory and binary disk persistence.
+type CachedResponse struct {
+	StatusCode int
+	Header     http.Header
+	ETag       string
+	Body       []byte
+	StoredAt   time.Time
+	ExpiresAt  time.Time
+}
+
+type diskCacheMeta struct {
+	StatusCode int         `json:"statusCode"`
+	Header     http.Header `json:"header"`
+	ETag       string      `json:"etag"`
+	StoredAt   int64       `json:"storedAt"`
+	ExpiresAt  int64       `json:"expiresAt"`
+}
+
+func encodeDiskCache(resp *CachedResponse) ([]byte, error) {
+	meta := diskCacheMeta{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header,
+		ETag:       resp.ETag,
+		StoredAt:   resp.StoredAt.UnixNano(),
+		ExpiresAt:  resp.ExpiresAt.UnixNano(),
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(8 + len(metaBytes) + len(resp.Body))
+	buf.WriteString(diskCacheMagic)
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(metaBytes)))
+	buf.Write(lenBuf[:])
+	buf.Write(metaBytes)
+	buf.Write(resp.Body)
+	return buf.Bytes(), nil
+}
+
+func decodeDiskCache(raw []byte) (*CachedResponse, error) {
+	if len(raw) < 8 || string(raw[:4]) != diskCacheMagic {
+		return nil, fmt.Errorf("invalid cache magic")
+	}
+	metaLen := binary.BigEndian.Uint32(raw[4:8])
+	if metaLen == 0 || metaLen > diskMetaMaxBytes || int64(8)+int64(metaLen) > int64(len(raw)) {
+		return nil, fmt.Errorf("invalid cache metadata length")
+	}
+	var meta diskCacheMeta
+	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
+		return nil, err
+	}
+	if meta.Header == nil {
+		meta.Header = make(http.Header)
+	}
+	body := make([]byte, len(raw)-int(8+metaLen))
+	copy(body, raw[8+metaLen:])
+	return &CachedResponse{
+		StatusCode: meta.StatusCode,
+		Header:     meta.Header,
+		ETag:       meta.ETag,
+		Body:       body,
+		StoredAt:   time.Unix(0, meta.StoredAt),
+		ExpiresAt:  time.Unix(0, meta.ExpiresAt),
+	}, nil
+}
+
+func cloneCleanHeader(h http.Header) http.Header {
+	out := make(http.Header)
+	for k, vals := range h {
+		canon := http.CanonicalHeaderKey(k)
+		if hopByHopHeaders[canon] {
+			continue
+		}
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		out[canon] = cp
+	}
+	return out
+}
+
+func makeBodyETag(body []byte) string {
+	sum := sha256.Sum256(body)
+	return fmt.Sprintf(`"mw-%s"`, hex.EncodeToString(sum[:8]))
+}
+
+// CacheBucketStats summarizes hit/miss counts and resource usage for a TieredCache.
+type CacheBucketStats struct {
+	MemHits   int64  `json:"memHits"`
+	DiskHits  int64  `json:"diskHits"`
+	Misses    int64  `json:"misses"`
+	HitRate   string `json:"hitRate"`
+	MemBytes  int64  `json:"memBytes"`
+	DiskBytes int64  `json:"diskBytes"`
+	Entries   int64  `json:"entries"`
+}
+
+type lruEntry struct {
+	key  string
+	resp *CachedResponse
+	size int64
+}
+
+// TieredCache implements a thread-safe L1 LRU memory cache backed by an L2 sharded disk store.
+type TieredCache struct {
+	name string
+
+	mu           sync.Mutex
+	lru          *list.List
+	items        map[string]*list.Element
+	memBytes     int64
+	maxMemBytes  int64
+	diskEnabled  bool
+	diskDir      string
+	maxDiskBytes int64
+	maxItemBytes int64
+
+	diskBytes   atomic.Int64
+	diskEntries atomic.Int64
+	memHits     atomic.Int64
+	diskHits    atomic.Int64
+	misses      atomic.Int64
+	evicting    atomic.Bool
+}
+
+func NewTieredCache(name string, maxMemMB int, diskEnabled bool, diskDir string, maxDiskMB int) *TieredCache {
+	c := &TieredCache{
+		name:         name,
+		lru:          list.New(),
+		items:        make(map[string]*list.Element),
+		maxItemBytes: defaultMaxItemBytes,
+	}
+	c.Configure(maxMemMB, diskEnabled, diskDir, maxDiskMB)
+	return c
+}
+
+// Configure dynamically updates memory/disk limits and directory, trimming L1 and rescanning L2.
+func (c *TieredCache) Configure(maxMemMB int, diskEnabled bool, diskDir string, maxDiskMB int) {
+	if maxMemMB < 0 {
+		maxMemMB = 0
+	}
+	if maxDiskMB < 0 {
+		maxDiskMB = 0
+	}
+	cleanDir := strings.TrimSpace(diskDir)
+	c.mu.Lock()
+	c.maxMemBytes = int64(maxMemMB) << 20
+	c.diskEnabled = diskEnabled && cleanDir != "" && maxDiskMB > 0
+	c.diskDir = cleanDir
+	c.maxDiskBytes = int64(maxDiskMB) << 20
+	c.evictMemLocked()
+	enabled := c.diskEnabled
+	dir := c.diskDir
+	c.mu.Unlock()
+
+	if enabled && dir != "" {
+		_ = os.MkdirAll(dir, 0o755)
+		c.scanDiskStats(dir)
+	} else {
+		c.diskBytes.Store(0)
+		c.diskEntries.Store(0)
+	}
+}
+
+func (c *TieredCache) scanDiskStats(dir string) {
+	var totalBytes, totalCount int64
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), diskCacheExt) {
+			return nil
+		}
+		if info, serr := d.Info(); serr == nil {
+			totalBytes += info.Size()
+			totalCount++
+		}
+		return nil
+	})
+	c.diskBytes.Store(totalBytes)
+	c.diskEntries.Store(totalCount)
+}
+
+func (c *TieredCache) diskPathFor(dir, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	h := hex.EncodeToString(sum[:])
+	return filepath.Join(dir, h[:2], h[2:4], h+diskCacheExt)
+}
+
+func (c *TieredCache) evictMemLocked() {
+	for c.memBytes > c.maxMemBytes && c.lru.Len() > 0 {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		c.removeElemLocked(back)
+	}
+}
+
+func (c *TieredCache) removeElemLocked(el *list.Element) {
+	ent := el.Value.(*lruEntry)
+	c.lru.Remove(el)
+	delete(c.items, ent.key)
+	c.memBytes -= ent.size
+	if c.memBytes < 0 {
+		c.memBytes = 0
+	}
+}
+
+func (c *TieredCache) putMemLocked(key string, resp *CachedResponse) {
+	if c.maxMemBytes <= 0 {
+		return
+	}
+	sz := int64(len(resp.Body)) + 256
+	if sz > c.maxMemBytes {
+		return
+	}
+	if el, exists := c.items[key]; exists {
+		c.removeElemLocked(el)
+	}
+	el := c.lru.PushFront(&lruEntry{key: key, resp: resp, size: sz})
+	c.items[key] = el
+	c.memBytes += sz
+	c.evictMemLocked()
+}
+
+func cloneCachedResp(resp *CachedResponse) *CachedResponse {
+	if resp == nil {
+		return nil
+	}
+	bodyCopy := make([]byte, len(resp.Body))
+	copy(bodyCopy, resp.Body)
+	return &CachedResponse{
+		StatusCode: resp.StatusCode,
+		Header:     cloneCleanHeader(resp.Header),
+		ETag:       resp.ETag,
+		Body:       bodyCopy,
+		StoredAt:   resp.StoredAt,
+		ExpiresAt:  resp.ExpiresAt,
+	}
+}
+
+// Get looks up key in L1 memory first, then L2 disk, returning (resp, "HIT-MEM"|"HIT-DISK") or (nil, "").
+func (c *TieredCache) Get(key string) (*CachedResponse, string) {
+	now := time.Now()
+	c.mu.Lock()
+	if el, ok := c.items[key]; ok {
+		ent := el.Value.(*lruEntry)
+		if now.Before(ent.resp.ExpiresAt) {
+			c.lru.MoveToFront(el)
+			res := cloneCachedResp(ent.resp)
+			c.mu.Unlock()
+			c.memHits.Add(1)
+			return res, "HIT-MEM"
+		}
+		c.removeElemLocked(el)
+	}
+	diskEnabled := c.diskEnabled
+	diskDir := c.diskDir
+	c.mu.Unlock()
+
+	if diskEnabled && diskDir != "" {
+		fp := c.diskPathFor(diskDir, key)
+		raw, err := os.ReadFile(fp)
+		if err == nil {
+			resp, derr := decodeDiskCache(raw)
+			if derr != nil || !now.Before(resp.ExpiresAt) {
+				if info, serr := os.Stat(fp); serr == nil {
+					if os.Remove(fp) == nil {
+						c.diskBytes.Add(-info.Size())
+						c.diskEntries.Add(-1)
+					}
+				}
+			} else {
+				_ = os.Chtimes(fp, now, now)
+				c.mu.Lock()
+				c.putMemLocked(key, cloneCachedResp(resp))
+				c.mu.Unlock()
+				c.diskHits.Add(1)
+				return resp, "HIT-DISK"
+			}
+		}
+	}
+
+	c.misses.Add(1)
+	return nil, ""
+}
+
+// RecordMiss increments the miss counter without performing a lookup.
+func (c *TieredCache) RecordMiss() {
+	c.misses.Add(1)
+}
+
+// Set stores resp in L1 memory and atomically persists it to L2 disk if enabled.
+func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
+	if resp == nil || ttl <= 0 || len(resp.Body) == 0 || int64(len(resp.Body)) > c.maxItemBytes {
+		return
+	}
+	now := time.Now()
+	clean := &CachedResponse{
+		StatusCode: resp.StatusCode,
+		Header:     cloneCleanHeader(resp.Header),
+		ETag:       strings.TrimSpace(resp.ETag),
+		Body:       make([]byte, len(resp.Body)),
+		StoredAt:   now,
+		ExpiresAt:  now.Add(ttl),
+	}
+	copy(clean.Body, resp.Body)
+	if clean.ETag == "" {
+		clean.ETag = strings.TrimSpace(clean.Header.Get("ETag"))
+	}
+	if clean.ETag == "" {
+		clean.ETag = makeBodyETag(clean.Body)
+		clean.Header.Set("ETag", clean.ETag)
+	}
+
+	c.mu.Lock()
+	c.putMemLocked(key, clean)
+	diskEnabled := c.diskEnabled
+	diskDir := c.diskDir
+	maxDiskBytes := c.maxDiskBytes
+	c.mu.Unlock()
+
+	if !diskEnabled || diskDir == "" || maxDiskBytes <= 0 {
+		return
+	}
+	encoded, err := encodeDiskCache(clean)
+	if err != nil {
+		return
+	}
+	fp := c.diskPathFor(diskDir, key)
+	parent := filepath.Dir(fp)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return
+	}
+	var oldSize int64
+	existed := false
+	if info, serr := os.Stat(fp); serr == nil {
+		oldSize = info.Size()
+		existed = true
+	}
+	tmp, err := os.CreateTemp(parent, ".mw-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, fp); err != nil {
+		// Windows fallback when destination already exists.
+		_ = os.Remove(fp)
+		if rerr := os.Rename(tmpPath, fp); rerr != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+	}
+	if existed {
+		c.diskBytes.Add(int64(len(encoded)) - oldSize)
+	} else {
+		c.diskBytes.Add(int64(len(encoded)))
+		c.diskEntries.Add(1)
+	}
+
+	if c.diskBytes.Load() > maxDiskBytes {
+		c.evictDiskIfNeeded(diskDir, maxDiskBytes)
+	}
+}
+
+func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
+	if !c.evicting.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.evicting.Store(false)
+
+	target := maxDiskBytes * cacheEvictTargetRatio / 100
+	now := time.Now()
+	type fileMeta struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []fileMeta
+	var totalBytes int64
+	var totalCount int64
+
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), diskCacheExt) {
+			return nil
+		}
+		info, serr := d.Info()
+		if serr != nil {
+			return nil
+		}
+		// Remove expired entries first during sweep.
+		if raw, rerr := os.ReadFile(p); rerr == nil {
+			if len(raw) >= 8 && string(raw[:4]) == diskCacheMagic {
+				metaLen := binary.BigEndian.Uint32(raw[4:8])
+				if metaLen > 0 && metaLen <= diskMetaMaxBytes && int64(8)+int64(metaLen) <= int64(len(raw)) {
+					var meta diskCacheMeta
+					if json.Unmarshal(raw[8:8+metaLen], &meta) == nil && !now.Before(time.Unix(0, meta.ExpiresAt)) {
+						if os.Remove(p) == nil {
+							return nil
+						}
+					}
+				}
+			} else {
+				if os.Remove(p) == nil {
+					return nil
+				}
+			}
+		}
+		files = append(files, fileMeta{path: p, size: info.Size(), modTime: info.ModTime()})
+		totalBytes += info.Size()
+		totalCount++
+		return nil
+	})
+
+	if totalBytes > target {
+		sort.Slice(files, func(i, j int) bool {
+			return files[i].modTime.Before(files[j].modTime)
+		})
+		for _, f := range files {
+			if totalBytes <= target {
+				break
+			}
+			if os.Remove(f.path) == nil {
+				totalBytes -= f.size
+				totalCount--
+			}
+		}
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
+	}
+	if totalCount < 0 {
+		totalCount = 0
+	}
+	c.diskBytes.Store(totalBytes)
+	c.diskEntries.Store(totalCount)
+}
+
+// Clear wipes both L1 memory and L2 disk entries.
+func (c *TieredCache) Clear() error {
+	c.mu.Lock()
+	c.lru.Init()
+	c.items = make(map[string]*list.Element)
+	c.memBytes = 0
+	dir := c.diskDir
+	c.mu.Unlock()
+
+	if dir != "" {
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), diskCacheExt) {
+				_ = os.Remove(p)
+			}
+			return nil
+		})
+	}
+	c.diskBytes.Store(0)
+	c.diskEntries.Store(0)
+	return nil
+}
+
+// Stats returns live hit/miss and usage counters.
+func (c *TieredCache) Stats() CacheBucketStats {
+	c.mu.Lock()
+	memBytes := c.memBytes
+	memLen := int64(len(c.items))
+	c.mu.Unlock()
+
+	mh := c.memHits.Load()
+	dh := c.diskHits.Load()
+	ms := c.misses.Load()
+	total := mh + dh + ms
+	rate := "0.0%"
+	if total > 0 {
+		rate = fmt.Sprintf("%.1f%%", float64(mh+dh)*100/float64(total))
+	}
+	diskEntries := c.diskEntries.Load()
+	entries := diskEntries
+	if memLen > entries {
+		entries = memLen
+	}
+	return CacheBucketStats{
+		MemHits:   mh,
+		DiskHits:  dh,
+		Misses:    ms,
+		HitRate:   rate,
+		MemBytes:  memBytes,
+		DiskBytes: c.diskBytes.Load(),
+		Entries:   entries,
+	}
+}

@@ -35,26 +35,47 @@ type cacheItem struct {
 	expiresAt time.Time
 }
 
-// Stats captures live 302 gateway and MediaWarp reverse proxy metrics.
+// Stats captures live 302 gateway, MediaWarp reverse proxy, image cache, and subtitle metrics.
 type Stats struct {
-	TotalRequests    int64  `json:"totalRequests"`
-	CacheHits        int64  `json:"cacheHits"`
-	CacheMisses      int64  `json:"cacheMisses"`
-	CacheHitRate     string `json:"cacheHitRate"`
-	Redirected302    int64  `json:"redirected302"`
-	BlockedClients   int64  `json:"blockedClients"`
-	ProxyRunning     bool   `json:"proxyRunning"`
-	ProxyListenAddr  string `json:"proxyListenAddr"`
-	ProxyUpstream    string `json:"proxyUpstream"`
-	SavedAPICalls    int64  `json:"savedApiCalls"`
+	TotalRequests      int64  `json:"totalRequests"`
+	CacheHits          int64  `json:"cacheHits"`
+	CacheMisses        int64  `json:"cacheMisses"`
+	CacheHitRate       string `json:"cacheHitRate"`
+	Redirected302      int64  `json:"redirected302"`
+	BlockedClients     int64  `json:"blockedClients"`
+	ProxyRunning       bool   `json:"proxyRunning"`
+	ProxyListenAddr    string `json:"proxyListenAddr"`
+	ProxyUpstream      string `json:"proxyUpstream"`
+	SavedAPICalls      int64  `json:"savedApiCalls"`
+	ImageMemHits       int64  `json:"imageMemHits"`
+	ImageDiskHits      int64  `json:"imageDiskHits"`
+	ImageMisses        int64  `json:"imageMisses"`
+	ImageHitRate       string `json:"imageHitRate"`
+	ImageMemBytes      int64  `json:"imageMemBytes"`
+	ImageDiskBytes     int64  `json:"imageDiskBytes"`
+	ImageEntries       int64  `json:"imageEntries"`
+	SubtitleMemHits    int64  `json:"subtitleMemHits"`
+	SubtitleDiskHits   int64  `json:"subtitleDiskHits"`
+	SubtitleMisses     int64  `json:"subtitleMisses"`
+	SubtitleHitRate    string `json:"subtitleHitRate"`
+	SubtitleTranscoded int64  `json:"subtitleTranscoded"`
+	SubtitleMemBytes   int64  `json:"subtitleMemBytes"`
+	SubtitleDiskBytes  int64  `json:"subtitleDiskBytes"`
+	SubtitleEntries    int64  `json:"subtitleEntries"`
 }
 
-// Service unifies the 302 direct-link gateway and the full MediaWarp reverse proxy.
+// Service unifies the 302 direct-link gateway and the MediaWarp reverse proxy with tiered caches.
 type Service struct {
 	db      *store.DB
 	sf      singleflight.Group
+	cacheSF singleflight.Group
 	cacheMu sync.RWMutex
 	cache   map[string]cacheItem
+
+	defaultCacheDir string
+	imageCache      *TieredCache
+	subtitleCache   *TieredCache
+	upstreamClient  *http.Client
 
 	msMu    sync.RWMutex
 	msPaths map[string]string // itemID|sourceID or sourceID -> MediaSource.Path
@@ -64,6 +85,7 @@ type Service struct {
 	cacheMisses   atomic.Int64
 	redirected302 atomic.Int64
 	blocked       atomic.Int64
+	subTranscoded atomic.Int64
 
 	proxyMu     sync.Mutex
 	proxyServer *http.Server
@@ -71,10 +93,64 @@ type Service struct {
 }
 
 func NewService(db *store.DB) *Service {
-	return &Service{
-		db:      db,
-		cache:   make(map[string]cacheItem),
-		msPaths: make(map[string]string),
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	s := &Service{
+		db:             db,
+		cache:          make(map[string]cacheItem),
+		msPaths:        make(map[string]string),
+		imageCache:     NewTieredCache("image", 64, false, "", 512),
+		subtitleCache:  NewTieredCache("subtitle", 16, false, "", 128),
+		upstreamClient: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	return s
+}
+
+// SetCacheDir sets the default root directory for L2 disk caches (<cacheDir>/images & /subtitles).
+func (s *Service) SetCacheDir(dir string) {
+	s.proxyMu.Lock()
+	s.defaultCacheDir = strings.TrimSpace(dir)
+	s.proxyMu.Unlock()
+}
+
+func (s *Service) resolveCacheRoot(mw store.MediaWarpSettings) string {
+	if d := strings.TrimSpace(mw.CacheDir); d != "" {
+		return d
+	}
+	s.proxyMu.Lock()
+	def := s.defaultCacheDir
+	s.proxyMu.Unlock()
+	return def
+}
+
+// ConfigureCaches applies live memory/disk cache limits and directories from settings.
+func (s *Service) ConfigureCaches(mw store.MediaWarpSettings) {
+	root := s.resolveCacheRoot(mw)
+	imgDir, subDir := "", ""
+	if root != "" {
+		imgDir = filepath.Join(root, "images")
+		subDir = filepath.Join(root, "subtitles")
+	}
+	s.imageCache.Configure(mw.ImageMemMaxMB, mw.ImageDiskEnabled, imgDir, mw.ImageDiskMaxMB)
+	s.subtitleCache.Configure(mw.SubtitleMemMaxMB, mw.SubtitleDiskEnabled, subDir, mw.SubtitleDiskMaxMB)
+}
+
+// ClearCache wipes image, subtitle, or all cached L1/L2 entries.
+func (s *Service) ClearCache(scope string) error {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "image", "images":
+		return s.imageCache.Clear()
+	case "subtitle", "subtitles", "sub":
+		return s.subtitleCache.Clear()
+	case "", "all":
+		err1 := s.imageCache.Clear()
+		err2 := s.subtitleCache.Clear()
+		if err1 != nil {
+			return err1
+		}
+		return err2
+	default:
+		return fmt.Errorf("无效的缓存清理范围: %s", scope)
 	}
 }
 
@@ -116,17 +192,34 @@ func (s *Service) Stats() Stats {
 	if hits+misses > 0 {
 		rate = fmt.Sprintf("%.1f%%", float64(hits)*100/float64(hits+misses))
 	}
+	imgStats := s.imageCache.Stats()
+	subStats := s.subtitleCache.Stats()
 	return Stats{
-		TotalRequests:   s.totalReqs.Load(),
-		CacheHits:       hits,
-		CacheMisses:     misses,
-		CacheHitRate:    rate,
-		Redirected302:   s.redirected302.Load(),
-		BlockedClients:  s.blocked.Load(),
-		ProxyRunning:    running,
-		ProxyListenAddr: addr,
-		ProxyUpstream:   mw.ProxyUpstream,
-		SavedAPICalls:   hits,
+		TotalRequests:      s.totalReqs.Load(),
+		CacheHits:          hits,
+		CacheMisses:        misses,
+		CacheHitRate:       rate,
+		Redirected302:      s.redirected302.Load(),
+		BlockedClients:     s.blocked.Load(),
+		ProxyRunning:       running,
+		ProxyListenAddr:    addr,
+		ProxyUpstream:      mw.ProxyUpstream,
+		SavedAPICalls:      hits,
+		ImageMemHits:       imgStats.MemHits,
+		ImageDiskHits:      imgStats.DiskHits,
+		ImageMisses:        imgStats.Misses,
+		ImageHitRate:       imgStats.HitRate,
+		ImageMemBytes:      imgStats.MemBytes,
+		ImageDiskBytes:     imgStats.DiskBytes,
+		ImageEntries:       imgStats.Entries,
+		SubtitleMemHits:    subStats.MemHits,
+		SubtitleDiskHits:   subStats.DiskHits,
+		SubtitleMisses:     subStats.Misses,
+		SubtitleHitRate:    subStats.HitRate,
+		SubtitleTranscoded: s.subTranscoded.Load(),
+		SubtitleMemBytes:   subStats.MemBytes,
+		SubtitleDiskBytes:  subStats.DiskBytes,
+		SubtitleEntries:    subStats.Entries,
 	}
 }
 
@@ -408,6 +501,7 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		return fmt.Errorf("无效的上游媒体服务器地址: %s", mw.ProxyUpstream)
 	}
+	s.ConfigureCaches(mw)
 	bind := strings.TrimSpace(mw.ProxyBind)
 	if bind == "" {
 		bind = "0.0.0.0"
@@ -481,19 +575,31 @@ func ClientAllowed(ua, clientHeader, mode string, list []string) bool {
 }
 
 var (
-	reEmbyPlaybackInfo = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/PlaybackInfo$`)
-	reEmbyStream       = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+/(stream|original)(\.\w+)?$`)
-	reEmbyDownload     = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Download$`)
-	reFNTVStream       = regexp.MustCompile(`^/v/api/v1/stream$`)
+	reEmbyPlaybackInfo   = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/PlaybackInfo$`)
+	reEmbyStream         = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+/(stream|original)(\.\w+)?$`)
+	reEmbyDownload       = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Download$`)
+	reEmbyBaseHTMLPlayer = regexp.MustCompile(`(?i)^/web/modules/htmlvideoplayer/basehtmlplayer\.js$`)
+	reFNTVStream         = regexp.MustCompile(`^/v/api/v1/stream$`)
+
+	reEmbyImage        = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Images(/.*)?$`)
+	reFNTVImage        = regexp.MustCompile(`^/v/api/v1/sys/img/[\d\w]{2}/[\d\w]{2}/[\d\w]+\.[\d\w]+$`)
+	reEmbySubtitle     = regexp.MustCompile(`(?i)^(/emby)?/Videos/.+/Subtitles/.+/Stream\.(ass|ssa|srt|vtt)?$`)
+	reEmbySubtitleList = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+/[\w-]+/subtitles$`)
+	reFNTVSubtitle     = regexp.MustCompile(`^/v/api/v1/subtitle/dl/[\d\w]+$`)
 )
 
-// NewProxyHandler returns the full MediaWarp-compatible HTTP handler (Emby / Jellyfin / FNTV / Plex).
+const mwSrcExtQuery = "_mw_src_ext"
+
+// NewProxyHandler returns the full MediaWarp-compatible HTTP handler (Emby / Jellyfin / FNTV / Plex)
+// with 302 hijacking, L1/L2 image & subtitle caches, and dynamic SRT/VTT -> ASS subtitle transcoding.
 func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) http.Handler {
+	s.ConfigureCaches(mw)
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.ModifyResponse = func(resp *http.Response) error {
+		resp.Header.Del("Referrer-Policy")
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		reqPath := resp.Request.URL.Path
-		// 1. Rewrite Emby/Jellyfin PlaybackInfo JSON (all media versions + strip transcoding fields + cache paths)
+		// 1. Rewrite Emby/Jellyfin PlaybackInfo JSON (direct play, disable transcode, optional subtitle ASS rewrite)
 		if strings.Contains(ct, "application/json") && reEmbyPlaybackInfo.MatchString(reqPath) {
 			return s.rewritePlaybackInfo(resp, mw)
 		}
@@ -501,37 +607,34 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		if strings.Contains(ct, "application/json") && reFNTVStream.MatchString(reqPath) {
 			return s.rewriteFNTVStream(resp, mw)
 		}
-		// 3. Inject Web enhancement CSS/JS modules & custom <head> into HTML UI responses
-		if mw.WebEnhanceEnabled && strings.Contains(ct, "text/html") {
-			return injectWebEnhancements(resp, mw)
+		// 3. Patch Emby Web basehtmlplayer.js to allow cross-origin 302 direct-link playback
+		if mw.ForceDirectPlay && reEmbyBaseHTMLPlayer.MatchString(reqPath) {
+			return rewriteBaseHTMLPlayer(resp)
 		}
 		return nil
 	}
 
-	var customFS http.Handler
-	if strings.TrimSpace(mw.CustomDir) != "" {
-		if info, err := os.Stat(mw.CustomDir); err == nil && info.IsDir() {
-			customFS = http.StripPrefix("/MediaWarp/custom/", http.FileServer(http.Dir(mw.CustomDir)))
-		}
-	}
-
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.totalReqs.Add(1)
+		w.Header().Set("Referrer-Policy", "same-origin")
 		if !ClientAllowed(r.UserAgent(), r.Header.Get("X-Emby-Client"), mw.ClientFilterMode, mw.ClientFilterList) {
 			s.blocked.Add(1)
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
 		}
-		// Serve custom static JS/CSS assets mounted at /MediaWarp/custom/
-		if customFS != nil && strings.HasPrefix(r.URL.Path, "/MediaWarp/custom/") {
-			if strings.Contains(r.URL.Path, "..") {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
-			customFS.ServeHTTP(w, r)
+		// 1. Poster / image L1+L2 cache (Emby, Jellyfin, FNTV)
+		if r.Method == http.MethodGet && mw.ImageCacheEnabled && (reEmbyImage.MatchString(r.URL.Path) || reFNTVImage.MatchString(r.URL.Path)) {
+			s.handleCachedImage(w, r, target, mw)
 			return
 		}
-		// 302 hijack ONLY for paths cached from authenticated upstream PlaybackInfo responses.
+		// 2. Subtitle cache & dynamic SRT/VTT -> ASS transcoding (Emby, Jellyfin, FNTV)
+		if r.Method == http.MethodGet && (reEmbySubtitle.MatchString(r.URL.Path) || reEmbySubtitleList.MatchString(r.URL.Path) || reFNTVSubtitle.MatchString(r.URL.Path)) {
+			if mw.SubtitleCacheEnabled || mw.SubtitleTranscodeEnabled {
+				s.handleSubtitle(w, r, target, mw)
+				return
+			}
+		}
+		// 3. 302 hijack ONLY for paths cached from authenticated upstream PlaybackInfo responses.
 		isStreamReq := reEmbyStream.MatchString(r.URL.Path) || reEmbyDownload.MatchString(r.URL.Path) || strings.Contains(strings.ToLower(r.URL.Path), "/library/parts/")
 		if isStreamReq {
 			msID := r.URL.Query().Get("MediaSourceId")
@@ -548,6 +651,224 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		r.Host = target.Host
 		rp.ServeHTTP(w, r)
 	})
+}
+
+func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *CachedResponse, cacheHeader string) {
+	if resp.ETag != "" {
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && inm == resp.ETag {
+			w.Header().Set("ETag", resp.ETag)
+			if cacheHeader != "" {
+				w.Header().Set("X-Cirro-Cache", cacheHeader)
+			}
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	if resp.ETag != "" && w.Header().Get("ETag") == "" {
+		w.Header().Set("ETag", resp.ETag)
+	}
+	if cacheHeader != "" {
+		w.Header().Set("X-Cirro-Cache", cacheHeader)
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(resp.Body)
+}
+
+func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *http.Request, overridePath string, overrideRawQuery string, forceIdentity bool) (*http.Response, []byte, error) {
+	u := *target
+	if overridePath != "" {
+		u.Path = overridePath
+	} else {
+		u.Path = origReq.URL.Path
+	}
+	u.RawQuery = overrideRawQuery
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	for k, vals := range origReq.Header {
+		canon := http.CanonicalHeaderKey(k)
+		if hopByHopHeaders[canon] || canon == "Host" || canon == "If-None-Match" || canon == "If-Modified-Since" {
+			continue
+		}
+		if forceIdentity && canon == "Accept-Encoding" {
+			continue
+		}
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
+	}
+	if forceIdentity {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
+	req.Host = target.Host
+	resp, err := s.upstreamClient.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+
+	var reader io.Reader = resp.Body
+	if forceIdentity && strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gr, gerr := gzip.NewReader(resp.Body)
+		if gerr != nil {
+			return resp, nil, gerr
+		}
+		defer gr.Close()
+		reader = gr
+		resp.Header.Del("Content-Encoding")
+	}
+	const maxBuf = 16 << 20
+	body, rerr := io.ReadAll(io.LimitReader(reader, maxBuf+1))
+	if rerr != nil {
+		return resp, nil, rerr
+	}
+	if len(body) > maxBuf {
+		return resp, nil, fmt.Errorf("upstream response exceeds %d bytes", maxBuf)
+	}
+	return resp, body, nil
+}
+
+func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, target *url.URL, mw store.MediaWarpSettings) {
+	cacheKey := BuildMediaCacheKey(r.URL, "")
+	if hit, status := s.imageCache.Get(cacheKey); hit != nil {
+		writeCachedHTTPResponse(w, r, hit, status)
+		return
+	}
+	ttl := ParseCacheDuration(mw.ImageCacheTTL, 72*time.Hour)
+	val, err, _ := s.cacheSF.Do("img|"+cacheKey, func() (any, error) {
+		upResp, body, ferr := s.fetchUpstream(r.Context(), target, r, r.URL.Path, r.URL.RawQuery, false)
+		if ferr != nil {
+			return nil, ferr
+		}
+		item := &CachedResponse{
+			StatusCode: upResp.StatusCode,
+			Header:     cloneCleanHeader(upResp.Header),
+			ETag:       strings.TrimSpace(upResp.Header.Get("ETag")),
+			Body:       body,
+		}
+		if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 {
+			if item.ETag == "" {
+				item.ETag = makeBodyETag(body)
+				item.Header.Set("ETag", item.ETag)
+			}
+			s.imageCache.Set(cacheKey, item, ttl)
+		}
+		return item, nil
+	})
+	if err != nil {
+		http.Error(w, "image upstream failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeCachedHTTPResponse(w, r, val.(*CachedResponse), "MISS")
+}
+
+func rewriteUpstreamSubtitleTarget(r *http.Request) (upPath string, upQuery string) {
+	upPath = r.URL.Path
+	q := r.URL.Query()
+	srcExt := strings.ToLower(strings.TrimSpace(q.Get(mwSrcExtQuery)))
+	if srcExt == "srt" || srcExt == "vtt" {
+		low := strings.ToLower(upPath)
+		if strings.HasSuffix(low, "/stream.ass") {
+			upPath = upPath[:len(upPath)-len(".ass")] + "." + srcExt
+		}
+		q.Del(mwSrcExtQuery)
+	}
+	return upPath, q.Encode()
+}
+
+func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, mw store.MediaWarpSettings) {
+	upPath, upQuery := rewriteUpstreamSubtitleTarget(r)
+	normURL := *r.URL
+	normURL.Path = upPath
+	normURL.RawQuery = upQuery
+	variant := SubtitleStyleFingerprint(mw)
+	cacheKey := BuildMediaCacheKey(&normURL, variant)
+
+	if mw.SubtitleCacheEnabled {
+		if hit, status := s.subtitleCache.Get(cacheKey); hit != nil {
+			writeCachedHTTPResponse(w, r, hit, status)
+			return
+		}
+	}
+
+	ttl := ParseCacheDuration(mw.SubtitleCacheTTL, 2*time.Hour)
+	sfKey := "sub|" + cacheKey
+	if !mw.SubtitleCacheEnabled {
+		sfKey = ""
+	}
+
+	load := func() (*CachedResponse, error) {
+		upResp, body, ferr := s.fetchUpstream(r.Context(), target, r, upPath, upQuery, true)
+		if ferr != nil {
+			return nil, ferr
+		}
+		hdr := cloneCleanHeader(upResp.Header)
+		etag := strings.TrimSpace(upResp.Header.Get("ETag"))
+		if upResp.StatusCode >= 200 && upResp.StatusCode < 300 && mw.SubtitleTranscodeEnabled {
+			if transcoded, kind, changed := TranscodeSubtitleToASS(body, mw); changed {
+				body = transcoded
+				hdr.Set("Content-Type", "text/x-ssa; charset=utf-8")
+				hdr.Del("Content-Encoding")
+				hdr.Del("ETag")
+				hdr.Set("X-Cirro-Subtitle-Transcoded", kind)
+				etag = makeBodyETag(body)
+				hdr.Set("ETag", etag)
+				s.subTranscoded.Add(1)
+			}
+		}
+		item := &CachedResponse{
+			StatusCode: upResp.StatusCode,
+			Header:     hdr,
+			ETag:       etag,
+			Body:       body,
+		}
+		if mw.SubtitleCacheEnabled && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 {
+			if item.ETag == "" {
+				item.ETag = makeBodyETag(body)
+				item.Header.Set("ETag", item.ETag)
+			}
+			s.subtitleCache.Set(cacheKey, item, ttl)
+		}
+		return item, nil
+	}
+
+	var item *CachedResponse
+	var err error
+	if sfKey != "" {
+		var val any
+		val, err, _ = s.cacheSF.Do(sfKey, func() (any, error) { return load() })
+		if err == nil {
+			item = val.(*CachedResponse)
+		}
+	} else {
+		item, err = load()
+	}
+	if err != nil {
+		http.Error(w, "subtitle upstream failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	hdrState := "BYPASS"
+	if mw.SubtitleCacheEnabled {
+		hdrState = "MISS"
+	}
+	writeCachedHTTPResponse(w, r, item, hdrState)
+}
+
+func rewriteBaseHTMLPlayer(resp *http.Response) error {
+	raw, modifiable, err := readBody(resp)
+	if err != nil || !modifiable {
+		return nil
+	}
+	updated := bytes.ReplaceAll(raw, []byte(`mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"`), []byte("null"))
+	writeBody(resp, updated)
+	return nil
 }
 
 // rewriteFNTVStream implements Wzq-MediaWarp's exact FNTV ^/v/api/v1/stream$ protocol.
@@ -770,6 +1091,9 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 					ms["IsRemote"] = true
 				}
 			}
+			if mw.SubtitleTranscodeEnabled && mw.SubtitleRewritePlaybackInfo {
+				rewriteSubtitleStreamsForASS(ms, mw)
+			}
 		}
 	}
 	updated, _ := json.Marshal(payload)
@@ -777,50 +1101,42 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 	return nil
 }
 
-func injectWebEnhancements(resp *http.Response, mw store.MediaWarpSettings) error {
-	raw, modifiable, err := readBody(resp)
-	if err != nil || !modifiable {
-		return nil
+func rewriteSubtitleStreamsForASS(ms map[string]any, mw store.MediaWarpSettings) {
+	streams, ok := ms["MediaStreams"].([]any)
+	if !ok {
+		return
 	}
-	safeDanmaku := ""
-	if strings.HasPrefix(mw.DanmakuURL, "http://") || strings.HasPrefix(mw.DanmakuURL, "https://") {
-		safeDanmaku = mw.DanmakuURL
-	}
-	var buf strings.Builder
-	buf.WriteString("\n<!-- Cirro MediaWarp Enhancements -->\n")
-	if mw.BeautifyCSS || mw.HideTips {
-		buf.WriteString("<style>")
-		if mw.HideTips {
-			buf.WriteString(".trialBanner,.premiereBtn,.emby-premiere-banner{display:none!important;}")
+	for _, st := range streams {
+		m, ok := st.(map[string]any)
+		if !ok {
+			continue
 		}
-		if mw.BeautifyCSS {
-			buf.WriteString(":root{--theme-primary-color:#55B7F5;}")
+		t, _ := m["Type"].(string)
+		isExt, _ := m["IsExternal"].(bool)
+		delivery, _ := m["DeliveryUrl"].(string)
+		if !strings.EqualFold(t, "Subtitle") || !isExt || delivery == "" {
+			continue
 		}
-		buf.WriteString("</style>\n")
+		codec := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["Codec"])))
+		u, err := url.Parse(delivery)
+		if err != nil {
+			continue
+		}
+		lowPath := strings.ToLower(u.Path)
+		srcExt := ""
+		switch {
+		case mw.SubtitleSRT2ASS && (codec == "subrip" || codec == "srt") && strings.HasSuffix(lowPath, "/stream.srt"):
+			srcExt = "srt"
+		case mw.SubtitleVTT2ASS && (codec == "vtt" || codec == "webvtt") && strings.HasSuffix(lowPath, "/stream.vtt"):
+			srcExt = "vtt"
+		default:
+			continue
+		}
+		u.Path = u.Path[:len(u.Path)-len("."+srcExt)] + ".ass"
+		q := u.Query()
+		q.Set(mwSrcExtQuery, srcExt)
+		u.RawQuery = q.Encode()
+		m["Codec"] = "ass"
+		m["DeliveryUrl"] = u.String()
 	}
-	if mw.ExtPlayerScript || mw.ActorPlus || mw.FanartShow || (mw.DanmakuEnabled && safeDanmaku != "") {
-		buf.WriteString("<script>window.__CIRRO_MEDIAWARP__=")
-		meta, _ := json.Marshal(map[string]any{
-			"extPlayer":  mw.ExtPlayerScript,
-			"actorPlus":  mw.ActorPlus,
-			"fanart":     mw.FanartShow,
-			"danmaku":    mw.DanmakuEnabled && safeDanmaku != "",
-			"danmakuUrl": safeDanmaku,
-		})
-		buf.Write(meta)
-		buf.WriteString(`;(function(){const c=window.__CIRRO_MEDIAWARP__||{};function run(){if(c.actorPlus){document.querySelectorAll('.personCard').forEach(el=>{const img=el.querySelector('img');if(!img||!img.getAttribute('src'))el.style.display='none';});}if(c.extPlayer&&!document.getElementById('cirro-ext-bar')){const host=document.querySelector('.mainDetailButtons,.detailButtons');if(host){const b=document.createElement('div');b.id='cirro-ext-bar';b.style.cssText='display:inline-flex;gap:6px;margin-left:8px;align-items:center;';const src=location.href;[['PotPlayer','potplayer://'],['VLC','vlc://'],['IINA','iina://weblink?url='],['Infuse','infuse://x-callback-url/play?url=']].forEach(([n,p])=>{const a=document.createElement('a');a.textContent=n;a.href=p+encodeURIComponent(src);a.style.cssText='padding:4px 10px;border-radius:6px;font-size:12px;background:rgba(85,183,245,.18);color:inherit;text-decoration:none;';b.appendChild(a);});host.appendChild(b);}}}const mo=new MutationObserver(run);document.addEventListener('DOMContentLoaded',()=>{run();mo.observe(document.body,{childList:true,subtree:true});});})();</script>`)
-		buf.WriteString("\n")
-	}
-	if mw.CustomHead != "" {
-		buf.WriteString(mw.CustomHead)
-		buf.WriteString("\n")
-	}
-	html := string(raw)
-	if idx := strings.LastIndex(strings.ToLower(html), "</head>"); idx >= 0 {
-		html = html[:idx] + buf.String() + html[idx:]
-	} else {
-		html += buf.String()
-	}
-	writeBody(resp, []byte(html))
-	return nil
 }

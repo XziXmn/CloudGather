@@ -490,7 +490,7 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 302 网关与 MediaWarp 代理配置", Perm: bus.PermConfig,
+		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 302 网关、MediaWarp 图片/字幕缓存与动态转码配置", Perm: bus.PermConfig,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in store.MediaWarpSettings
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -499,12 +499,31 @@ func (s *Server) registerExtendedBusOps() {
 			if err := s.DB.SaveMediaWarpSettings(in); err != nil {
 				return nil, err
 			}
+			mw, _ := s.DB.GetMediaWarpSettings()
+			s.MediaWarp.ConfigureCaches(mw)
 			warn := s.MediaWarp.SyncProxy()
 			res := map[string]any{"ok": true, "stats": s.MediaWarp.Stats()}
 			if warn != nil {
 				res["warning"] = warn.Error()
 			}
 			return res, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "mediawarp.cache_clear", Domain: "mediawarp", Summary: "清空 MediaWarp 图片/字幕内存与磁盘缓存", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["all","image","subtitle"]}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				Scope string `json:"scope"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.Scope == "" {
+				in.Scope = "all"
+			}
+			if err := s.MediaWarp.ClearCache(in.Scope); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "scope": in.Scope, "stats": s.MediaWarp.Stats()}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{

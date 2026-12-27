@@ -59,6 +59,10 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 		sseSubs:   make(map[chan string]struct{}),
 		sessions:  make(map[string]time.Time),
 	}
+	s.MediaWarp.SetCacheDir(filepath.Join(dataDir, "mediawarp-cache"))
+	if mw, err := db.GetMediaWarpSettings(); err == nil {
+		s.MediaWarp.ConfigureCaches(mw)
+	}
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
 	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
@@ -405,6 +409,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Playback / MediaWarp / Media Servers / Library Audit
 	mux.HandleFunc("/api/v2/mediawarp", s.handleMediaWarp)
+	mux.HandleFunc("/api/v2/mediawarp/cache/clear", s.handleMediaWarpCacheClear)
 	mux.HandleFunc("/api/v2/media-servers", s.handleMediaServers)
 	mux.HandleFunc("/api/v2/media-servers/refresh", s.handleMediaServerRefresh)
 	mux.HandleFunc("/api/v2/media-servers/test", s.handleMediaServerTest)
@@ -964,6 +969,7 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 	}
 	proxyErr := s.MediaWarp.SyncProxy()
 	mw, _ := s.DB.GetMediaWarpSettings()
+	s.MediaWarp.ConfigureCaches(mw)
 	mwPublic := mw
 	mwPublic.SignSecret = ""
 	res := map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}
@@ -971,6 +977,26 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		res["warning"] = proxyErr.Error()
 	}
 	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleMediaWarpCacheClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
+	var in struct {
+		Scope string `json:"scope"`
+	}
+	_ = readJSON(r, &in)
+	if in.Scope == "" {
+		in.Scope = "all"
+	}
+	if err := s.MediaWarp.ClearCache(in.Scope); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "播放缓存", "清理了 MediaWarp 缓存（"+in.Scope+"）", "mediawarp.cache_clear", nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "scope": in.Scope, "stats": s.MediaWarp.Stats()})
 }
 
 func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
