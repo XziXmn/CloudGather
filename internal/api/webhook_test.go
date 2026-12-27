@@ -146,4 +146,24 @@ func TestWebhookEcosystemAndUserscript(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"strm_gen"`) || !strings.Contains(w.Body.String(), `"source_cleanup"`) {
 		t.Fatalf("modules catalog failed: code=%d body=%s", w.Code, w.Body.String())
 	}
+
+	// 6. Round 7 regressions: mapWithMappings root "/" & miss behavior, Emby /.strm traversal, dryRun doesn't pollute logs
+	if _, got, ok := mapWithMappings("/movies/a.mkv", []store.PathMapping{{ServerPrefix: "/", StoragePrefix: "/cloud"}}); !ok || got != "/cloud/movies/a.mkv" {
+		t.Fatalf("root mapping failed: ok=%v got=%s", ok, got)
+	}
+	if _, _, ok := mapWithMappings("/other/a.mkv", []store.PathMapping{{ServerPrefix: "/media", StoragePrefix: "/cloud"}}); ok {
+		t.Fatalf("unmatched non-empty mappings must return ok=false")
+	}
+	logsBefore, _ := db.ListLogs(50)
+	embyRoot := `{"event":"library.deleted","Item":{"Path":"/strm/movie/.strm","Type":"Movie"}}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/webhook/test", strings.NewReader(embyRoot))
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if !strings.Contains(w.Body.String(), `"accepted":false`) {
+		t.Fatalf("emby /.strm must not resolve to SrcPath: %s", w.Body.String())
+	}
+	logsAfter, _ := db.ListLogs(50)
+	if len(logsAfter) != len(logsBefore) {
+		t.Fatalf("dryRun webhook test must not append formal logs: before=%d after=%d", len(logsBefore), len(logsAfter))
+	}
 }

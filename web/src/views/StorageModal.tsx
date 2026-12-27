@@ -50,33 +50,76 @@ export function StorageModal() {
 
   const save = async () => {
     const finalName = name.trim() || drv.name
+    const isEditing = Boolean(storageModal.editing)
+    const sameDriver = isEditing && storageModal.editing?.type === driver
+
+    if (driver === 'local') {
+      if (!rootPath.trim()) {
+        toast.error('请填写本地存储根目录路径')
+        return
+      }
+      if (mountGuard && !mountFile.trim()) {
+        toast.error('开启防掉盘保护时请填写挂载标识文件名')
+        return
+      }
+    } else {
+      const h = host.trim()
+      if (!h || !/^https?:\/\/.+/i.test(h)) {
+        toast.error('请填写以 http:// 或 https:// 开头的有效服务地址')
+        return
+      }
+      if (!sameDriver) {
+        if (driver === 'openlist') {
+          const hasCred = Boolean(user.trim() && password)
+          if (!hasCred && !token.trim()) {
+            toast.error('OpenList 请填写「用户名 + 密码」或「静态访问令牌」')
+            return
+          }
+        } else if (driver === 'webdav') {
+          if (user.trim() && !password) {
+            toast.error('填写 WebDAV 账号时请同时填写密码')
+            return
+          }
+        } else if (driver === 'pan123') {
+          const hasClient = Boolean(clientId.trim() && clientSecret.trim())
+          if (!hasClient && !token.trim()) {
+            toast.error('123 云盘请填写「Client ID + Client Secret」或「AccessToken」')
+            return
+          }
+        } else if ((driver === 'pan123_oauth' || driver === 'guangya') && !token.trim()) {
+          toast.error(`请填写 ${drv.name} 的 OAuth AccessToken`)
+          return
+        }
+      }
+    }
+
     if (backendOnline) {
       setSaving(true)
       try {
-        const prevExtra = storageModal.editing?.config?.extra || {}
-        const nextExtra: Record<string, any> = { ...prevExtra }
+        const nextExtra: Record<string, any> = {}
         if (driver === 'webdav') nextExtra.strm_mode = extraMode
         if (driver === 'pan123') {
           if (clientId.trim()) nextExtra.client_id = clientId.trim()
           if (clientSecret.trim()) nextExtra.client_secret = clientSecret.trim()
         }
+        const safeRoot = rootPath.trim() || '/'
         const payload = {
           id: storageModal.editing?.id || '',
           name: finalName,
           type: driver,
           enabled: true,
           status: storageModal.editing?.status || 'online',
-          mountGuard,
-          rootPath: rootPath || '/',
+          mountGuard: driver === 'local' ? mountGuard : false,
+          rootPath: safeRoot,
           host: driver === 'local' ? '本地目录' : host.trim(),
           config: {
-            root_path: rootPath || '/',
+            root_path: safeRoot,
             host: driver === 'local' ? '本地目录' : host.trim(),
-            public_url: publicUrl.trim(),
-            username: user.trim(),
-            password,
-            token,
-            mount_file: mountGuard ? mountFile.trim() : '',
+            public_url: driver === 'openlist' ? publicUrl.trim() : '',
+            username: driver === 'openlist' || driver === 'webdav' ? user.trim() : '',
+            password: driver === 'openlist' || driver === 'webdav' ? password : '',
+            token: driver !== 'local' && driver !== 'webdav' ? token : '',
+            mount_file: driver === 'local' && mountGuard ? mountFile.trim() : '',
             extra: nextExtra,
           },
         }
@@ -91,10 +134,11 @@ export function StorageModal() {
       }
       return
     }
+    const safeRoot = rootPath.trim() || '/'
     if (storageModal.editing) {
       const eid = storageModal.editing.id
       setStorages(prev =>
-        prev.map(s => (s.id === eid ? { ...s, name: finalName, rootPath, host: host || s.host, mountGuard } : s)),
+        prev.map(s => (s.id === eid ? { ...s, name: finalName, type: driver, typeLabel: drv.name, rootPath: safeRoot, host: driver === 'local' ? '本地目录' : (host.trim() || s.host), mountGuard: driver === 'local' ? mountGuard : false } : s)),
       )
     } else {
       setStorages(prev => [
@@ -108,9 +152,10 @@ export function StorageModal() {
           latency: '44 ms',
           usedPct: 14,
           usedLabel: '0.7 TB / 5 TB',
-          mountGuard,
-          rootPath: rootPath || '/',
-          host: host || '已配置',
+          mountGuard: driver === 'local' ? mountGuard : false,
+          rootPath: safeRoot,
+          host: driver === 'local' ? '本地目录' : (host.trim() || '已配置'),
+          config: { root_path: safeRoot, host: driver === 'local' ? '本地目录' : host.trim(), username: user.trim(), mount_file: mountGuard ? mountFile.trim() : '' },
         },
       ])
     }
@@ -151,7 +196,21 @@ export function StorageModal() {
                 <button
                   key={d.id}
                   type="button"
-                  onClick={() => setDriver(d.id)}
+                  onClick={() => {
+                    if (d.id !== driver) {
+                      setDriver(d.id)
+                      setHost('')
+                      setPublicUrl('')
+                      setUser('')
+                      setPassword('')
+                      setToken('')
+                      setClientId('')
+                      setClientSecret('')
+                      setExtraMode('proxy')
+                      setMountGuard(false)
+                      setMountFile('.mount_ok')
+                    }
+                  }}
                   className={cn(
                     'flex flex-col gap-0.5 rounded-xl border p-3 text-left transition-colors',
                     driver === d.id
@@ -221,8 +280,8 @@ export function StorageModal() {
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">静态访问令牌（可选）</label>
-                    <KInput type="password" value={token} onChange={e => setToken(e.target.value)} placeholder={storageModal.editing ? '留空保持原有令牌' : '与账密二选一'} />
+                    <label className="text-[12.5px] font-medium text-muted-foreground">静态访问令牌（优先于账密）</label>
+                    <KInput type="password" value={token} onChange={e => setToken(e.target.value)} placeholder={storageModal.editing?.type === 'openlist' ? '留空保持原有令牌' : '可选，与账密二选一'} />
                   </div>
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">外网直链地址（可选）</label>
@@ -302,7 +361,7 @@ export function StorageModal() {
                 />
                 {mountGuard && (
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">挂载标识文件</label>
+                    <label className="text-[12.5px] font-medium text-muted-foreground">挂载标识文件（相对于上述根目录）</label>
                     <KInput className="font-mono text-[12px]" value={mountFile} onChange={e => setMountFile(e.target.value)} placeholder=".mount_ok" />
                   </div>
                 )}

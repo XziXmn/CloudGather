@@ -115,8 +115,8 @@ func (r *Registry) Get(id string) (Operation, bool) {
 	return op, ok
 }
 
-// Call executes an operation with 4-level permission enforcement.
-func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs json.RawMessage) (any, error) {
+// Call executes an operation with 4-level permission enforcement and panic recovery.
+func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs json.RawMessage) (res any, err error) {
 	op, ok := r.Get(id)
 	if !ok {
 		return nil, fmt.Errorf("未知操作：%s", id)
@@ -127,15 +127,18 @@ func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs jso
 	if len(rawArgs) == 0 || string(rawArgs) == "null" {
 		rawArgs = json.RawMessage(`{}`)
 	}
+	defer func() {
+		if pv := recover(); pv != nil {
+			res = nil
+			err = fmt.Errorf("操作「%s」执行异常：%v", id, pv)
+		}
+	}()
 	return op.Handler(ctx, p, rawArgs)
 }
 
 // Undo reverses a previously recorded audit entry via its UndoJournal payload.
-// Uses per-registry serialization on undoMu so concurrent clicks never replay side effects twice.
-func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) error {
-	if !p.HasPerm(PermClean) && !p.HasPerm(PermConfig) {
-		return fmt.Errorf("当前密钥权限不足，撤销操作需要「config」或「clean」权限")
-	}
+// Enforces the permission tier of the original operation to prevent cross-tier privilege escalation.
+func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) (err error) {
 	r.mu.Lock()
 	if r.undoing == nil {
 		r.undoing = make(map[string]bool)
@@ -150,6 +153,9 @@ func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) error 
 		r.mu.Lock()
 		delete(r.undoing, auditID)
 		r.mu.Unlock()
+		if pv := recover(); pv != nil {
+			err = fmt.Errorf("撤销操作执行异常：%v", pv)
+		}
 	}()
 
 	entry, err := r.db.GetUndoByAuditID(auditID)
@@ -158,6 +164,15 @@ func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) error 
 	}
 	if entry.UndoneAt != "" {
 		return fmt.Errorf("该操作已撤销，无需重复操作")
+	}
+	requiredPerm := PermClean
+	if op, ok := r.Get(entry.OperationID); ok && op.Perm != "" {
+		requiredPerm = op.Perm
+	} else if entry.OperationID == "pipeline.delete" || entry.OperationID == "storage.delete" {
+		requiredPerm = PermConfig
+	}
+	if !p.HasPerm(requiredPerm) {
+		return fmt.Errorf("当前密钥权限不足，撤销「%s」需要「%s」权限", entry.OperationID, requiredPerm)
 	}
 	r.mu.RLock()
 	fn, ok := r.rollback[entry.OperationID]

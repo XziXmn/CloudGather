@@ -96,7 +96,7 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 	if s.Status == "" {
 		s.Status = "online"
 	}
-	if prev, err := d.GetStorage(s.ID, true); err == nil {
+	if prev, err := d.GetStorage(s.ID, true); err == nil && prev.DriverType == s.DriverType {
 		if s.Config.Password == "" {
 			s.Config.Password = prev.Config.Password
 		}

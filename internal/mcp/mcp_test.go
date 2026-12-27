@@ -70,4 +70,18 @@ func TestMCPPermissionsAndHTTP(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"isError":true`) && !strings.Contains(rec.Body.String(), `permission denied`) {
 		t.Fatalf("expected permission denial, got %s", rec.Body.String())
 	}
+
+	// JSON-RPC 2.0 standard error codes (-32600 / -32601 / -32602)
+	checkCode := func(body string, want string) {
+		r := httptest.NewRecorder()
+		q := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		q.Header.Set("Authorization", "Bearer "+rawKey)
+		srv.ServeHTTP(r, q)
+		if !strings.Contains(r.Body.String(), want) {
+			t.Fatalf("expected %s for %s, got %s", want, body, r.Body.String())
+		}
+	}
+	checkCode(`{"jsonrpc":"1.0","id":3,"method":"tools/list"}`, `-32600`)
+	checkCode(`{"jsonrpc":"2.0","id":4,"method":"no_such_method"}`, `-32601`)
+	checkCode(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":"bad"}`, `-32602`)
 }

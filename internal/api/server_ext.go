@@ -355,11 +355,18 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if err := storage.ValidateRemovePaths(in.Paths); err != nil {
+				return nil, err
+			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"removed": len(in.Paths)}, drv.Remove(ctx, in.Paths)
+			if err := drv.Remove(ctx, in.Paths); err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("删除了 %d 项", len(in.Paths)), "fs.remove", nil)
+			return map[string]any{"removed": len(in.Paths)}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{

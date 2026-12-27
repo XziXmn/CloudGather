@@ -42,10 +42,25 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+type rpcStatusError struct {
+	code int
+	msg  string
+}
+
+func (e *rpcStatusError) Error() string { return e.msg }
+
 func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []byte {
 	var req rpcReq
 	if err := json.Unmarshal(raw, &req); err != nil {
 		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+		return out
+	}
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "invalid jsonrpc version"}})
+		return out
+	}
+	if strings.TrimSpace(req.Method) == "" {
+		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "empty method"}})
 		return out
 	}
 	// JSON-RPC 2.0 notifications (no id) must not emit a response payload.
@@ -55,7 +70,11 @@ func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []b
 	res, err := s.dispatch(ctx, p, req)
 	resp := rpcResp{JSONRPC: "2.0", ID: req.ID}
 	if err != nil {
-		resp.Error = &rpcError{Code: -32000, Message: err.Error()}
+		code := -32000
+		if se, ok := err.(*rpcStatusError); ok {
+			code = se.code
+		}
+		resp.Error = &rpcError{Code: code, Message: err.Error()}
 	} else {
 		resp.Result = res
 	}
@@ -97,7 +116,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return nil, err
+			return nil, &rpcStatusError{code: -32602, msg: "invalid tool call params: " + err.Error()}
 		}
 		opID := params.Name
 		if _, ok := s.bus.Get(opID); !ok {
@@ -139,7 +158,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		var params struct {
 			URI string `json:"uri"`
 		}
-		_ = json.Unmarshal(req.Params, &params)
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return nil, &rpcStatusError{code: -32602, msg: "invalid resource read params: " + err.Error()}
+		}
 		payload, err := s.readResource(params.URI)
 		if err != nil {
 			return nil, err
@@ -160,7 +181,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		var params struct {
 			Name string `json:"name"`
 		}
-		_ = json.Unmarshal(req.Params, &params)
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return nil, &rpcStatusError{code: -32602, msg: "invalid prompt params: " + err.Error()}
+		}
 		msg := ""
 		switch params.Name {
 		case "diagnose_failed_runs":
@@ -179,7 +202,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			},
 		}, nil
 	default:
-		return nil, fmt.Errorf("method not found: %s", req.Method)
+		return nil, &rpcStatusError{code: -32601, msg: fmt.Sprintf("method not found: %s", req.Method)}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -70,11 +71,35 @@ type OpenListDriver struct {
 	username     string
 	password     string
 	mu           sync.Mutex
+	loginMu      sync.Mutex
 	token        string
 	publicURL    string
 	root         string
 	client       *http.Client
 	streamClient *http.Client
+}
+
+func sanitizeNetErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		clean := ue.URL
+		if parsed, perr := url.Parse(ue.URL); perr == nil {
+			if parsed.User != nil {
+				parsed.User = url.User("<redacted>")
+			}
+			hadQuery := parsed.RawQuery != ""
+			parsed.RawQuery = ""
+			clean = parsed.String()
+			if hadQuery {
+				clean += "?<redacted>"
+			}
+		}
+		return fmt.Errorf("%s %q: %v", ue.Op, clean, ue.Err)
+	}
+	return err
 }
 
 func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
@@ -94,21 +119,23 @@ func (o *OpenListDriver) Type() string { return "openlist" }
 
 func (o *OpenListDriver) login(ctx context.Context) (string, error) {
 	if o.username == "" || o.password == "" {
-		return "", fmt.Errorf("openlist 未配置访问令牌或用户名/密码")
+		return "", fmt.Errorf("OpenList 未配置访问令牌或用户名/密码")
 	}
+	o.loginMu.Lock()
+	defer o.loginMu.Unlock()
 	raw, _ := json.Marshal(map[string]string{"username": o.username, "password": o.password})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+"/api/auth/login", bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return "", sanitizeNetErr(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", sanitizeNetErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("openlist 登录失败 HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("OpenList 登录失败（HTTP %d）", resp.StatusCode)
 	}
 	var out struct {
 		Code    int    `json:"code"`
@@ -117,11 +144,11 @@ func (o *OpenListDriver) login(ctx context.Context) (string, error) {
 			Token string `json:"token"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return "", err
 	}
 	if out.Code != 200 || out.Data.Token == "" {
-		return "", fmt.Errorf("openlist 登录失败 (%d): %s", out.Code, out.Message)
+		return "", fmt.Errorf("OpenList 登录失败（错误码 %d）：%s", out.Code, out.Message)
 	}
 	o.mu.Lock()
 	o.token = out.Data.Token
@@ -161,34 +188,36 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		}
 		resp, err := o.client.Do(req)
 		if err != nil {
-			return err
+			return sanitizeNetErr(err)
 		}
 		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		_ = resp.Body.Close()
 		if rerr != nil {
 			return rerr
 		}
-		needRefresh := resp.StatusCode == http.StatusUnauthorized
-		if !needRefresh && len(data) > 0 {
-			var probe struct {
-				Code int `json:"code"`
-			}
-			if json.Unmarshal(data, &probe) == nil && probe.Code == 401 {
-				needRefresh = true
-			}
+		var probe struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
 		}
+		parsedProbe := len(data) > 0 && json.Unmarshal(data, &probe) == nil
+		needRefresh := resp.StatusCode == http.StatusUnauthorized || (parsedProbe && probe.Code == 401)
 		if needRefresh && attempt == 0 && o.username != "" && o.password != "" {
 			newTok, lerr := o.login(ctx)
-			if lerr == nil {
-				tok = newTok
-				continue
+			if lerr != nil {
+				return fmt.Errorf("OpenList 令牌已失效且自动重新登录失败：%w", lerr)
 			}
+			tok = newTok
+			continue
 		}
 		if resp.StatusCode >= 400 {
 			return fmt.Errorf("OpenList 请求失败（HTTP %d），请检查服务地址或访问令牌", resp.StatusCode)
 		}
 		if out != nil {
 			return json.Unmarshal(data, out)
+		}
+		// Even when out == nil (Mkdir/Rename/Move/Remove/RefreshDir), verify OpenList business code.
+		if parsedProbe && probe.Code != 0 && probe.Code != 200 {
+			return fmt.Errorf("OpenList 操作失败（错误码 %d）：%s", probe.Code, probe.Message)
 		}
 		return nil
 	}
@@ -241,8 +270,18 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 				Kind:     DetectKind(it.Name, it.IsDir),
 			})
 		}
-		if len(resp.Data.Content) < perPage || (resp.Data.Total > 0 && len(out) >= resp.Data.Total) {
+		if len(resp.Data.Content) == 0 {
 			break
+		}
+		if resp.Data.Total > 0 {
+			if len(out) >= resp.Data.Total {
+				break
+			}
+		} else if len(resp.Data.Content) < perPage {
+			break
+		}
+		if page == 49 {
+			return nil, fmt.Errorf("OpenList 目录条目过多（超过 %d 页），为防漏项已中止扫描", 50)
 		}
 	}
 	return out, nil
@@ -731,6 +770,7 @@ type Pan123Driver struct {
 	root         string
 	client       *http.Client
 	streamClient *http.Client
+	tokenMu      sync.Mutex
 	mu           sync.RWMutex
 	token        string
 	tokenExp     time.Time
@@ -764,18 +804,30 @@ func (p *Pan123Driver) ensureToken(ctx context.Context) (string, error) {
 	if p.clientID == "" || p.clientSecret == "" {
 		return tok, nil
 	}
+	p.tokenMu.Lock()
+	defer p.tokenMu.Unlock()
+	// Double-check after acquiring refresh lock.
+	p.mu.RLock()
+	tok, exp = p.token, p.tokenExp
+	p.mu.RUnlock()
+	if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+		return tok, nil
+	}
 	raw, _ := json.Marshal(map[string]string{"clientID": p.clientID, "clientSecret": p.clientSecret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/api/v1/access_token", bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return "", sanitizeNetErr(err)
 	}
 	req.Header.Set("Platform", "open_platform")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", sanitizeNetErr(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("123 云盘获取令牌失败（HTTP %d）", resp.StatusCode)
+	}
 	var out struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -784,11 +836,11 @@ func (p *Pan123Driver) ensureToken(ctx context.Context) (string, error) {
 			ExpiredAt   string `json:"expiredAt"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return "", err
 	}
 	if out.Code != 0 || out.Data.AccessToken == "" {
-		return "", fmt.Errorf("123pan 获取令牌失败 (%d): %s", out.Code, out.Message)
+		return "", fmt.Errorf("123 云盘获取令牌失败（错误码 %d）：%s", out.Code, out.Message)
 	}
 	expTime := time.Now().Add(2 * time.Hour)
 	if ns := parseAnyTimeNs(out.Data.ExpiredAt); ns > 0 {
@@ -817,47 +869,61 @@ func (p *Pan123Driver) setCache(key, val string) {
 func (p *Pan123Driver) Type() string { return "pan123" }
 
 func (p *Pan123Driver) call(ctx context.Context, method, endpoint string, body any, out any) error {
-	tok, err := p.ensureToken(ctx)
-	if err != nil {
-		return err
-	}
-	var r io.Reader
+	var bodyBytes []byte
 	if body != nil {
-		raw, _ := json.Marshal(body)
-		r = bytes.NewReader(raw)
+		bodyBytes, _ = json.Marshal(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, p.base+endpoint, r)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := p.ensureToken(ctx)
+		if err != nil {
+			return err
+		}
+		var r io.Reader
+		if bodyBytes != nil {
+			r = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, p.base+endpoint, r)
+		if err != nil {
+			return sanitizeNetErr(err)
+		}
+		req.Header.Set("Platform", "open_platform")
+		req.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := p.client.Do(req)
+		if err != nil {
+			return sanitizeNetErr(err)
+		}
+		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		var status struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}
+		parsedStatus := json.Unmarshal(rawResp, &status) == nil
+		if (resp.StatusCode == http.StatusUnauthorized || (parsedStatus && status.Code == 401)) && attempt == 0 && p.clientID != "" && p.clientSecret != "" {
+			p.mu.Lock()
+			p.token = ""
+			p.tokenExp = time.Time{}
+			p.mu.Unlock()
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("123 云盘请求失败（HTTP %d）", resp.StatusCode)
+		}
+		if parsedStatus && status.Code != 0 {
+			return fmt.Errorf("123 云盘接口错误（错误码 %d）：%s", status.Code, status.Message)
+		}
+		if out != nil {
+			return json.Unmarshal(rawResp, out)
+		}
+		return nil
 	}
-	req.Header.Set("Platform", "open_platform")
-	req.Header.Set("Content-Type", "application/json")
-	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("123 云盘请求失败（HTTP %d）", resp.StatusCode)
-	}
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
-	var status struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
-		return fmt.Errorf("123 云盘接口错误（错误码 %d）：%s", status.Code, status.Message)
-	}
-	if out != nil {
-		return json.Unmarshal(rawResp, out)
-	}
-	return nil
+	return fmt.Errorf("123 云盘鉴权失败，请检查 Client ID / Client Secret 或 AccessToken")
 }
 
 func (p *Pan123Driver) Ping(ctx context.Context) (int64, error) {
@@ -869,6 +935,7 @@ func (p *Pan123Driver) Ping(ctx context.Context) (int64, error) {
 func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath string) ([]Entry, error) {
 	var out []Entry
 	lastFileID := int64(0)
+	seenCursors := make(map[int64]bool)
 	for page := 0; page < 50; page++ {
 		var resp struct {
 			Code int `json:"code"`
@@ -913,7 +980,14 @@ func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath str
 		if resp.Data.LastFileID <= 0 || resp.Data.LastFileID == -1 || len(resp.Data.FileList) < 100 {
 			break
 		}
+		if resp.Data.LastFileID == lastFileID || seenCursors[resp.Data.LastFileID] {
+			break
+		}
+		seenCursors[resp.Data.LastFileID] = true
 		lastFileID = resp.Data.LastFileID
+		if page == 49 {
+			return nil, fmt.Errorf("123 云盘目录条目过多（超过 50 页），为防漏项已中止扫描")
+		}
 	}
 	return out, nil
 }
@@ -1308,6 +1382,7 @@ func (g *GuangyaDriver) ResolveDirectURL(ctx context.Context, relPath, fileID st
 	if fileID == "" {
 		return "", 0, fmt.Errorf("光鸭云盘未找到对应文件 ID：%s", relPath)
 	}
+	var lastErr error
 	for _, ep := range []string{"/openapi/v1/file/get_res_download_url", "/openapi/v1/file/get_vod_download_url"} {
 		var resp struct {
 			Data struct {
@@ -1316,7 +1391,12 @@ func (g *GuangyaDriver) ResolveDirectURL(ctx context.Context, relPath, fileID st
 		}
 		if err := g.call(ctx, ep, map[string]any{"file_id": fileID}, &resp); err == nil && resp.Data.URL != "" {
 			return resp.Data.URL, 10 * time.Minute, nil
+		} else if err != nil {
+			lastErr = err
 		}
+	}
+	if lastErr != nil {
+		return "", 0, fmt.Errorf("光鸭云盘获取直链失败：%w", lastErr)
 	}
 	return "", 0, fmt.Errorf("光鸭云盘未返回有效下载或点播直链")
 }

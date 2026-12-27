@@ -6,9 +6,11 @@ import {
   ArrowUp,
   ArrowsClockwise,
   ArrowsLeftRight,
+  BracketsCurly,
   Broom,
   CaretDown,
   CloudArrowUp,
+  Copy,
   CopySimple,
   DiceFive,
   Disc,
@@ -52,7 +54,7 @@ import {
   KTabs,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
-import { cn } from '@/lib/utils'
+import { cn, copyText } from '@/lib/utils'
 
 const SERVER_OPTIONS = ['飞牛影视', 'Emby', 'Jellyfin', 'Plex']
 
@@ -164,6 +166,8 @@ export function TaskModal() {
   const [pickerReloadTick, setPickerReloadTick] = useState(0)
   const [newDirName, setNewDirName] = useState('')
   const [saving, setSaving] = useState(false)
+  const [jsonOpen, setJsonOpen] = useState(false)
+  const [jsonText, setJsonText] = useState('')
 
   useEffect(() => {
     if (taskModal.open) {
@@ -758,6 +762,31 @@ export function TaskModal() {
             </span>
           </div>
           <div className="flex items-center gap-2">
+            <KButton
+              variant="ghost"
+              size="sm"
+              title="查看、复制或导入工作流 JSON（方便 AI 编排）"
+              onClick={() => {
+                const payload = {
+                  name: draft.name,
+                  scheduleMode: draft.scheduleMode,
+                  cronExpr: draft.cronExpr,
+                  srcStorage: draft.srcStorage,
+                  srcPath: draft.srcPath,
+                  midStorage: draft.midStorage,
+                  midPath: draft.midPath,
+                  dstStorage: draft.dstStorage,
+                  dstPath: draft.dstPath,
+                  modules: draft.modules.map((m, i) => ({ type: m.type, enabled: m.enabled, order: i, config: m.config })),
+                  filter: draft.filter,
+                  safety: draft.safety,
+                }
+                setJsonText(JSON.stringify(payload, null, 2))
+                setJsonOpen(true)
+              }}
+            >
+              <BracketsCurly className="h-3.5 w-3.5" /> JSON
+            </KButton>
             <KButton variant="outline" onClick={closeTaskModal}>取消</KButton>
             <KButton variant="primary" disabled={saving} onClick={save}>
               {saving ? '保存中...' : '保存任务'}
@@ -1787,6 +1816,87 @@ export function TaskModal() {
           ) : null}
         </div>
       </div>
+
+      {/* Lightweight Workflow JSON Export / Import Dialog (AI & ComfyUI-style workflow friendly) */}
+      <KDialog
+        open={jsonOpen}
+        onOpenChange={setJsonOpen}
+        title="工作流 JSON（导出 / 导入）"
+        className="!w-[min(560px,calc(100vw-24px))]"
+        footer={
+          <>
+            <KButton variant="outline" size="sm" onClick={() => void copyText(jsonText, '已复制工作流 JSON')}>
+              <Copy className="h-3.5 w-3.5" /> 复制 JSON
+            </KButton>
+            <div className="flex items-center gap-2">
+              <KButton variant="outline" size="sm" onClick={() => setJsonOpen(false)}>关闭</KButton>
+              <KButton
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  try {
+                    const obj = JSON.parse(jsonText)
+                    if (!obj || typeof obj !== 'object') throw new Error('顶层必须是 JSON 对象')
+                    const validTypes = new Set(catalog.map(c => c.type))
+                    let nextMods = draft.modules
+                    if (Array.isArray(obj.modules)) {
+                      const imported: TaskModule[] = []
+                      for (let i = 0; i < obj.modules.length; i++) {
+                        const raw = obj.modules[i]
+                        if (!raw || !validTypes.has(raw.type)) {
+                          throw new Error(`未知模块类型：${raw?.type ?? '(空)'}`)
+                        }
+                        const def = catalog.find(c => c.type === raw.type)
+                        imported.push({
+                          id: raw.id || `mod_${raw.type}_${i}_${Date.now().toString(36)}`,
+                          type: raw.type,
+                          enabled: raw.enabled !== false,
+                          order: i,
+                          config: { ...(def?.defaultConfig || {}), ...(raw.config || {}) },
+                        })
+                      }
+                      const actions = imported.filter(m => ACTION_MODULE_TYPES.has(m.type))
+                      const rules = imported.filter(m => !ACTION_MODULE_TYPES.has(m.type))
+                      nextMods = [...actions, ...rules].map((m, i) => ({ ...m, order: i }))
+                    }
+                    setDraft(d => ({
+                      ...d,
+                      ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
+                      ...(obj.scheduleMode ? { scheduleMode: obj.scheduleMode } : {}),
+                      ...(typeof obj.cronExpr === 'string' ? { cronExpr: obj.cronExpr } : {}),
+                      ...(typeof obj.srcStorage === 'string' ? { srcStorage: obj.srcStorage } : {}),
+                      ...(typeof obj.srcPath === 'string' ? { srcPath: obj.srcPath } : {}),
+                      ...(typeof obj.midStorage === 'string' ? { midStorage: obj.midStorage } : {}),
+                      ...(typeof obj.midPath === 'string' ? { midPath: obj.midPath } : {}),
+                      ...(typeof obj.dstStorage === 'string' ? { dstStorage: obj.dstStorage } : {}),
+                      ...(typeof obj.dstPath === 'string' ? { dstPath: obj.dstPath } : {}),
+                      ...(obj.filter && typeof obj.filter === 'object' ? { filter: { ...d.filter, ...obj.filter } } : {}),
+                      ...(obj.safety && typeof obj.safety === 'object' ? { safety: { ...d.safety, ...obj.safety } } : {}),
+                      modules: nextMods,
+                    }))
+                    setJsonOpen(false)
+                    toast.success('已导入工作流 JSON，确认无误后点击「保存任务」')
+                  } catch (e: any) {
+                    toast.error(`导入失败：${e.message}`)
+                  }
+                }}
+              >
+                应用到当前任务
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-5">
+          <p className="text-[12.5px] text-muted-foreground">可直接复制给 AI（或与 MCP `pipeline_create` 契约无缝互通），也可粘贴修改后的 JSON 校验并应用。</p>
+          <textarea
+            value={jsonText}
+            onChange={e => setJsonText(e.target.value)}
+            className="min-h-[280px] w-full rounded-xl border border-input bg-subtle p-3 font-mono text-[12px] leading-relaxed focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+            spellCheck={false}
+          />
+        </div>
+      </KDialog>
     </KDialog>
   )
 }

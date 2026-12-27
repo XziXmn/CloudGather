@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -161,6 +162,11 @@ func applyXListFix(savePath, fix string) string {
 func relativeSubpath(taskSrcPath, incomingPath string) (string, bool) {
 	src := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(taskSrcPath), "\\", "/"), "/")
 	inc := strings.ReplaceAll(strings.TrimSpace(incomingPath), "\\", "/")
+	for _, seg := range strings.Split(inc, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
 	if inc == "" {
 		return "", true
 	}
@@ -174,6 +180,16 @@ func relativeSubpath(taskSrcPath, incomingPath string) (string, bool) {
 		return strings.TrimPrefix(inc, src+"/"), true
 	}
 	return "", false
+}
+
+func clampWebhookSec(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 3600 {
+		return 3600
+	}
+	return v
 }
 
 func (s *Server) matchPipelineByNameOrID(nameOrID string) (store.Pipeline, bool) {
@@ -228,10 +244,27 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 
 	// 1. Direct pipelineId trigger
 	if p.PipelineID != "" {
-		if !dryRun {
-			s.WebhookDisp.Schedule(p.PipelineID, "webhook", p.Subpath, p.Delay, p.Debounce, nil)
+		pl, err := s.DB.GetPipeline(p.PipelineID)
+		if err != nil || !pl.Enabled {
+			return map[string]any{"accepted": false, "adapter": "direct", "error": "任务不存在或已停用"}
 		}
-		return map[string]any{"accepted": true, "adapter": "direct", "matched": []string{p.PipelineID}, "subpath": p.Subpath}
+		for _, seg := range strings.Split(strings.ReplaceAll(p.Subpath, "\\", "/"), "/") {
+			if seg == ".." {
+				return map[string]any{"accepted": false, "adapter": "direct", "error": "子目录包含非法穿越段"}
+			}
+		}
+		delay := clampWebhookSec(p.Delay)
+		if delay == 0 {
+			delay = clampWebhookSec(sys.WebhookDelaySec)
+		}
+		debounce := clampWebhookSec(p.Debounce)
+		if debounce == 0 {
+			debounce = clampWebhookSec(sys.WebhookDebounceSec)
+		}
+		if !dryRun {
+			s.WebhookDisp.Schedule(pl.ID, "webhook", p.Subpath, delay, debounce, nil)
+		}
+		return map[string]any{"accepted": true, "adapter": "direct", "matched": []string{pl.Name}, "subpath": p.Subpath}
 	}
 
 	// 2. SmartStrm developer interface: a_task
@@ -259,9 +292,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			MediaSizeMB:    p.Strm.MediaSize,
 		}
 		if !dryRun {
-			s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, p.Delay, p.Debounce, ov)
+			s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, clampWebhookSec(p.Delay), clampWebhookSec(p.Debounce), ov)
+			_, _ = s.DB.AppendLog("", pl.ID, "Webhook", "info", fmt.Sprintf("收到 a_task 回调触发「%s」（子目录：%s）", pl.Name, sub))
 		}
-		_, _ = s.DB.AppendLog("", pl.ID, "Webhook", "info", fmt.Sprintf("收到 a_task 回调触发「%s」（子目录：%s）", pl.Name, sub))
 		return map[string]any{"accepted": true, "adapter": "a_task", "matched": []string{pl.Name}, "subpath": sub}
 	}
 
@@ -292,18 +325,20 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					}
 					_ = ol.RefreshDir(ctx, targetDir)
 				}
-				delay := p.Delay
+				delay := clampWebhookSec(p.Delay)
 				if delay == 0 {
-					delay = sys.WebhookDelaySec
+					delay = clampWebhookSec(sys.WebhookDelaySec)
 				}
-				debounce := p.Debounce
+				debounce := clampWebhookSec(p.Debounce)
 				if debounce == 0 {
-					debounce = sys.WebhookDebounceSec
+					debounce = clampWebhookSec(sys.WebhookDebounceSec)
 				}
 				s.WebhookDisp.Schedule(pl.ID, "webhook:"+event, sub, delay, debounce, nil)
 			}
 		}
-		_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 %s 回调，匹配任务：%v（路径：%s）", event, matched, fixedPath))
+		if !dryRun {
+			_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 %s 回调，匹配任务：%v（路径：%s）", event, matched, fixedPath))
+		}
 		return map[string]any{"accepted": len(matched) > 0, "adapter": event, "matched": matched, "resolvedPath": fixedPath}
 	}
 
@@ -311,19 +346,28 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 	if event == "web_save" {
 		matched := make([]string, 0)
 		pipelines, _ := s.DB.ListPipelines()
+		dt := strings.ToLower(strings.TrimSpace(p.DriveType))
+		delay := clampWebhookSec(p.Delay)
+		if delay == 0 {
+			delay = clampWebhookSec(sys.WebhookDelaySec)
+		}
+		debounce := clampWebhookSec(p.Debounce)
+		if debounce == 0 {
+			debounce = clampWebhookSec(sys.WebhookDebounceSec)
+		}
 		for _, pl := range pipelines {
 			if !pl.Enabled {
 				continue
 			}
-			if p.DriveType != "" {
-				if st, err := s.DB.GetStorage(pl.SrcStorage, false); err == nil && !strings.Contains(st.DriverType, p.DriveType) {
+			if dt != "" {
+				if st, err := s.DB.GetStorage(pl.SrcStorage, false); err == nil && strings.ToLower(st.DriverType) != dt {
 					continue
 				}
 			}
 			if rel, ok := relativeSubpath(pl.SrcPath, p.SavePath); ok {
 				matched = append(matched, pl.Name)
 				if !dryRun {
-					s.WebhookDisp.Schedule(pl.ID, "webhook:web_save", rel, p.Delay, sys.WebhookDebounceSec, nil)
+					s.WebhookDisp.Schedule(pl.ID, "webhook:web_save", rel, delay, debounce, nil)
 				}
 			}
 		}
@@ -341,7 +385,17 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			SourceFile      string `json:"source_file"`
 			DestinationFile string `json:"destination_file"`
 		}
-		_ = json.Unmarshal(p.Data, &items)
+		if err := json.Unmarshal(p.Data, &items); err != nil || len(items) == 0 {
+			return map[string]any{"accepted": false, "adapter": "clouddrive2", "reason": "CloudDrive2 data 为空或格式无效"}
+		}
+		delay := clampWebhookSec(p.Delay)
+		if delay == 0 {
+			delay = clampWebhookSec(sys.WebhookDelaySec)
+		}
+		debounce := clampWebhookSec(p.Debounce)
+		if debounce == 0 {
+			debounce = clampWebhookSec(sys.WebhookDebounceSec)
+		}
 		matched := make([]string, 0)
 		pipelines, _ := s.DB.ListPipelines()
 		for _, it := range items {
@@ -349,7 +403,10 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			if candidate == "" {
 				candidate = it.SourceFile
 			}
-			targetStID, mappedPath := mapWithMappings(candidate, sys.Cd2Mappings)
+			targetStID, mappedPath, okMap := mapWithMappings(candidate, sys.Cd2Mappings)
+			if !okMap {
+				continue
+			}
 			for _, pl := range pipelines {
 				if !pl.Enabled {
 					continue
@@ -360,24 +417,27 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				if rel, ok := relativeSubpath(pl.SrcPath, mappedPath); ok {
 					matched = append(matched, pl.Name)
 					if !dryRun {
-						s.WebhookDisp.Schedule(pl.ID, "webhook:cd2", rel, p.Delay, sys.WebhookDebounceSec, nil)
+						s.WebhookDisp.Schedule(pl.ID, "webhook:cd2", rel, delay, debounce, nil)
 					}
 				}
 			}
 		}
-		_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 CloudDrive2 文件变更通知，匹配任务：%v", matched))
-		return map[string]any{"accepted": true, "adapter": "clouddrive2", "matched": matched}
+		if !dryRun {
+			_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 CloudDrive2 文件变更通知，匹配任务：%v", matched))
+		}
+		return map[string]any{"accepted": len(matched) > 0, "adapter": "clouddrive2", "matched": matched}
 	}
 
-	// 6. Emby delete sync (strictly validates .strm suffix, prefix boundary, longest DstPath match & local dir safety)
+	// 6. Emby delete sync (strictly validates .strm suffix, prefix boundary, remote containment & empty dir check)
 	if (event == "library.deleted" || strings.Contains(event, "delete")) && p.Item.Path != "" {
 		if !sys.EmbyDeleteSync {
 			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "Emby 删除同步未启用"}
 		}
-		prefix := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(sys.EmbyStrmPrefix), "\\", "/"), "/")
-		if prefix == "" {
-			prefix = "/strm"
+		rawPrefix := strings.TrimSpace(strings.ReplaceAll(sys.EmbyStrmPrefix, "\\", "/"))
+		if rawPrefix == "" || rawPrefix == "/" || !strings.HasPrefix(rawPrefix, "/") || strings.Contains(rawPrefix, "..") {
+			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "Emby STRM 根前缀配置不安全或为空"}
 		}
+		prefix := strings.TrimRight(rawPrefix, "/")
 		itemPath := strings.ReplaceAll(strings.TrimSpace(p.Item.Path), "\\", "/")
 		for _, seg := range strings.Split(itemPath, "/") {
 			if seg == ".." {
@@ -417,8 +477,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		if best == nil {
 			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "未匹配到对应的已启用 STRM 任务"}
 		}
-		// Resolve exact remote path via local .strm content or file_states lookup (never blindly strip .strm).
-		deletedTargets := make([]string, 0)
+		cleanSrc := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(best.SrcPath, "\\", "/"), "/"))
 		localStrmRoot := strings.TrimRight(strings.ReplaceAll(sys.StrmRootDir, "\\", "/"), "/")
 		localStrmPath := filepath.Join(filepath.FromSlash(localStrmRoot), filepath.FromSlash(strings.TrimPrefix(relFromStrm, "/")))
 		var remoteTarget string
@@ -434,14 +493,18 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					remoteTarget = "/" + strings.TrimPrefix(rawP, "/")
 				}
 			} else if strings.Contains(line, "/play/id/") {
-				// Lookup original remote path from file_states when possible in fileid mode.
 				parts := strings.SplitN(line[strings.Index(line, "/play/id/")+len("/play/id/"):], "/", 2)
 				if len(parts) == 2 {
 					fid := strings.Split(parts[1], "?")[0]
 					var foundRel string
 					_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
 					if foundRel != "" {
-						remoteTarget = filepath.ToSlash(filepath.Join(best.SrcPath, strings.TrimSuffix(strings.TrimPrefix(foundRel, best.DstPath), ".strm")))
+						cleanDst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
+						trimmedRel := strings.TrimPrefix(strings.TrimPrefix(foundRel, cleanDst), "/")
+						trimmedRel = strings.TrimSuffix(trimmedRel, ".strm")
+						if trimmedRel != "" {
+							remoteTarget = path.Join(cleanSrc, trimmedRel)
+						}
 					}
 				}
 			}
@@ -449,35 +512,69 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		if remoteTarget == "" {
 			dst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
 			subRel := strings.TrimPrefix(strings.TrimPrefix(relFromStrm, dst), "/")
-			remoteTarget = filepath.ToSlash(filepath.Join(best.SrcPath, strings.TrimSuffix(subRel, ".strm")))
+			subRel = strings.TrimSuffix(subRel, ".strm")
+			if subRel == "" || subRel == "." || subRel == ".." {
+				return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "解析出的远端目标路径为空或非法"}
+			}
+			remoteTarget = path.Join(cleanSrc, subRel)
 		}
-		deletedTargets = append(deletedTargets, best.Name+":"+remoteTarget)
+		// Strictly ensure remoteTarget is a proper child inside cleanSrc (never equal to cleanSrc or root).
+		for _, seg := range strings.Split(strings.ReplaceAll(remoteTarget, "\\", "/"), "/") {
+			if seg == ".." {
+				return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "远端目标路径包含非法穿越段"}
+			}
+		}
+		remoteTarget = path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(remoteTarget, "\\", "/"), "/"))
+		if remoteTarget == "/" || remoteTarget == cleanSrc || (cleanSrc != "/" && !strings.HasPrefix(remoteTarget, cleanSrc+"/")) {
+			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "远端目标路径超出任务源目录安全范围"}
+		}
+
+		deletedTargets := make([]string, 0)
+		failedTargets := make([]string, 0)
 		if !dryRun {
-			if st, err := s.DB.GetStorage(best.SrcStorage, true); err == nil && !storage.IsReadOnlyDriver(st.DriverType) {
-				if drv, err := storage.OpenDriver(st); err == nil {
-					if err := drv.Remove(ctx, []string{remoteTarget}); err == nil {
-						_, _ = s.DB.RecordAuditAndUndo("Emby 删除同步", "system", "Webhook", "删除远端文件 "+remoteTarget, "webhook.emby_delete", nil)
-					}
-					// Only remove remote parent movie folder if LOCAL mapped folder explicitly EXISTS and is empty,
-					// and remote parent is strictly inside best.SrcPath.
-					if strings.EqualFold(p.Item.Type, "Movie") && localStrmRoot != "" {
-						parentLocal := filepath.Dir(localStrmPath)
-						if entries, err := os.ReadDir(parentLocal); err == nil && len(entries) == 0 {
-							remoteParent := filepath.ToSlash(filepath.Dir(remoteTarget))
-							cleanSrc := strings.TrimRight(strings.ReplaceAll(best.SrcPath, "\\", "/"), "/")
-							if remoteParent != "" && remoteParent != "/" && remoteParent != cleanSrc && strings.HasPrefix(remoteParent, cleanSrc+"/") {
+			st, err := s.DB.GetStorage(best.SrcStorage, true)
+			if err != nil {
+				failedTargets = append(failedTargets, "存储不存在")
+			} else if storage.IsReadOnlyDriver(st.DriverType) {
+				failedTargets = append(failedTargets, "源存储为只读驱动，跳过删除")
+			} else if drv, err := storage.OpenDriver(st); err != nil {
+				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))
+			} else if err := drv.Remove(ctx, []string{remoteTarget}); err != nil {
+				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))
+			} else {
+				deletedTargets = append(deletedTargets, best.Name+":"+remoteTarget)
+				_, _ = s.DB.RecordAuditAndUndo("Emby 删除同步", "system", "Webhook", "删除远端文件 "+remoteTarget, "webhook.emby_delete", nil)
+				// Only remove remote parent movie folder if BOTH local AND remote folders are confirmed empty.
+				if strings.EqualFold(p.Item.Type, "Movie") && localStrmRoot != "" {
+					parentLocal := filepath.Dir(localStrmPath)
+					if entries, err := os.ReadDir(parentLocal); err == nil && len(entries) == 0 {
+						remoteParent := path.Dir(remoteTarget)
+						if remoteParent != "" && remoteParent != "/" && remoteParent != cleanSrc && strings.HasPrefix(remoteParent, cleanSrc+"/") {
+							if remItems, lerr := drv.List(ctx, remoteParent); lerr == nil && len(remItems) == 0 {
 								_ = drv.Remove(ctx, []string{remoteParent})
 							}
 						}
 					}
 				}
 			}
+			lvl := "warn"
+			if len(failedTargets) > 0 {
+				lvl = "err"
+			}
+			_, _ = s.DB.AppendLog("", best.ID, "Webhook", lvl, fmt.Sprintf("Emby 删除同步：已删 %v 失败 %v", deletedTargets, failedTargets))
+			return map[string]any{
+				"accepted":       len(failedTargets) == 0,
+				"adapter":        "emby_delete",
+				"deletedTargets": deletedTargets,
+				"failedTargets":  failedTargets,
+				"dryRun":         false,
+			}
 		}
-		_, _ = s.DB.AppendLog("", best.ID, "Webhook", "warn", fmt.Sprintf("Emby 删除同步处理：%v", deletedTargets))
-		return map[string]any{"accepted": true, "adapter": "emby_delete", "deletedTargets": deletedTargets, "dryRun": dryRun}
+		deletedTargets = append(deletedTargets, best.Name+":"+remoteTarget)
+		return map[string]any{"accepted": true, "adapter": "emby_delete", "deletedTargets": deletedTargets, "dryRun": true}
 	}
 
-	// 7. MoviePilot transfer complete (defaults to 2s debounce per SmartStrm v0.5.1)
+	// 7. MoviePilot transfer complete (respects global delay/debounce settings)
 	if len(p.Data) > 0 {
 		var mp struct {
 			TransferInfo struct {
@@ -496,9 +593,19 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				if !sys.MpEnabled {
 					return map[string]any{"accepted": false, "adapter": "moviepilot", "reason": "MoviePilot 回调联动未启用"}
 				}
-				targetStID, mapped := mapWithMappings(target, sys.MpMappings)
-				debounce := p.Debounce
-				if debounce <= 0 {
+				targetStID, mapped, okMap := mapWithMappings(target, sys.MpMappings)
+				if !okMap {
+					return map[string]any{"accepted": false, "adapter": "moviepilot", "reason": "未命中任何 MoviePilot 路径映射规则"}
+				}
+				delay := clampWebhookSec(p.Delay)
+				if delay == 0 {
+					delay = clampWebhookSec(sys.WebhookDelaySec)
+				}
+				debounce := clampWebhookSec(p.Debounce)
+				if debounce == 0 {
+					debounce = clampWebhookSec(sys.WebhookDebounceSec)
+				}
+				if debounce == 0 {
 					debounce = 2
 				}
 				matched := make([]string, 0)
@@ -513,40 +620,60 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					if rel, ok := relativeSubpath(pl.SrcPath, mapped); ok {
 						matched = append(matched, pl.Name)
 						if !dryRun {
-							s.WebhookDisp.Schedule(pl.ID, "webhook:moviepilot", rel, p.Delay, debounce, nil)
+							s.WebhookDisp.Schedule(pl.ID, "webhook:moviepilot", rel, delay, debounce, nil)
 						}
 					}
 				}
-				_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 MoviePilot 整理完成通知，匹配任务：%v（防抖 %ds）", matched, debounce))
-				return map[string]any{"accepted": true, "adapter": "moviepilot", "matched": matched, "mappedPath": mapped, "debounce": debounce}
+				if !dryRun {
+					_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 MoviePilot 整理完成通知，匹配任务：%v（防抖 %ds）", matched, debounce))
+				}
+				return map[string]any{"accepted": len(matched) > 0, "adapter": "moviepilot", "matched": matched, "mappedPath": mapped, "debounce": debounce}
 			}
 		}
 	}
 
-	_, _ = s.DB.AppendLog("", "", "Webhook", "info", "收到通用回调通知："+event)
+	if !dryRun {
+		_, _ = s.DB.AppendLog("", "", "Webhook", "info", "收到通用回调通知："+event)
+	}
 	return map[string]any{"accepted": true, "adapter": "generic", "event": event}
 }
 
-func mapWithMappings(rawPath string, mappings []store.PathMapping) (storageID string, mappedPath string) {
-	norm := strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/")
+func mapWithMappings(rawPath string, mappings []store.PathMapping) (storageID string, mappedPath string, matched bool) {
+	norm := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"), "/"))
+	if len(mappings) == 0 {
+		return "", norm, true
+	}
 	bestLen := -1
-	mappedPath = norm
 	for _, m := range mappings {
-		sp := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(m.ServerPrefix), "\\", "/"), "/")
-		if sp == "" {
+		rawSP := strings.TrimSpace(strings.ReplaceAll(m.ServerPrefix, "\\", "/"))
+		if rawSP == "" {
 			continue
 		}
-		if (norm == sp || strings.HasPrefix(norm, sp+"/")) && len(sp) > bestLen {
-			tp := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(m.StoragePrefix), "\\", "/"), "/")
-			mappedPath = tp + strings.TrimPrefix(norm, sp)
-			if mappedPath == "" {
+		sp := path.Clean("/" + strings.TrimPrefix(strings.TrimRight(rawSP, "/"), "/"))
+		hit := false
+		var tail string
+		if sp == "/" {
+			hit = true
+			tail = norm
+		} else if norm == sp || strings.HasPrefix(norm, sp+"/") {
+			hit = true
+			tail = strings.TrimPrefix(norm, sp)
+		}
+		if hit && len(sp) > bestLen {
+			tp := strings.TrimRight(strings.TrimSpace(strings.ReplaceAll(m.StoragePrefix, "\\", "/")), "/")
+			if tp != "" && !strings.HasPrefix(tp, "/") {
+				tp = "/" + tp
+			}
+			mappedPath = path.Clean(tp + "/" + strings.TrimPrefix(tail, "/"))
+			if mappedPath == "." || mappedPath == "" {
 				mappedPath = "/"
 			}
 			storageID = strings.TrimSpace(m.StorageID)
 			bestLen = len(sp)
+			matched = true
 		}
 	}
-	return storageID, mappedPath
+	return storageID, mappedPath, matched
 }
 
 func (s *Server) handleWebhookTest(w http.ResponseWriter, r *http.Request) {
@@ -559,18 +686,31 @@ func (s *Server) handleWebhookTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "JSON 格式错误：" + err.Error()})
 		return
 	}
+	sub := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sub")))
 	sys, _ := s.DB.GetSystemSettings()
-	res := s.processWebhookPayload(r.Context(), sys, "", p, true)
+	res := s.processWebhookPayload(r.Context(), sys, sub, p, true)
 	res["dryRun"] = true
 	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(405)
+		return
+	}
 	sys, _ := s.DB.GetSystemSettings()
 	mw, _ := s.DB.GetMediaWarpSettings()
 	base := strings.TrimRight(mw.BaseURL, "/")
 	if base == "" {
-		base = "http://" + r.Host
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		host := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(r.Host, "\r", ""), "\n", ""))
+		if host == "" {
+			host = "127.0.0.1:8086"
+		}
+		base = scheme + "://" + host
 	}
 	whURL := base + "/webhook/" + sys.WebhookToken
 	script := fmt.Sprintf(`// ==UserScript==
@@ -581,6 +721,7 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 // @match        *://pan.quark.cn/*
 // @match        *://115.com/*
 // @match        *://cloud.189.cn/*
+// @connect      *
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -604,8 +745,6 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
       onload: () => console.log('[Cirro] 已自动触发任务更新：', driveType, savePath)
     });
   }
-  window.cirroNotifySave = notifySave;
-  // Auto-hook fetch responses for Quark / 115 / Cloud189 save endpoints
   const origFetch = window.fetch;
   if (origFetch) {
     window.fetch = async function(...args) {
@@ -627,6 +766,7 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
   }
 })();
 `, whURL)
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="cirro-autosave-helper.user.js"`)
 	_, _ = w.Write([]byte(script))

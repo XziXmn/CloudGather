@@ -158,7 +158,8 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "pipeline.create", Domain: "pipeline", Summary: "创建或更新一条积木步骤组合任务", Perm: bus.PermConfig,
+		ID: "pipeline.create", Domain: "pipeline", Summary: "创建或更新一条工作流任务（支持 15 项模块自由编排）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["name","dstStorage","dstPath"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"scheduleMode":{"type":"string","enum":["interval","cron","watch","webhook"]},"cronExpr":{"type":"string"},"srcStorage":{"type":"string"},"srcPath":{"type":"string"},"midStorage":{"type":"string"},"midPath":{"type":"string"},"dstStorage":{"type":"string"},"dstPath":{"type":"string"},"modules":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["file_sync","strm_gen","sidecar_sync","metadata_scrape","metadata_complete","metadata_zh","cover_extract","strm_rename","strm_rewrite","iso_compat","filename_fix","keyword_filter","rate_limit","media_refresh","source_cleanup"]},"enabled":{"type":"boolean"},"order":{"type":"integer"},"config":{"type":"object"}}}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in store.Pipeline
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -269,6 +270,7 @@ func (s *Server) registerBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "cleanup.execute", Domain: "cleanup", Summary: "校验并执行选定的本地源文件清理", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"integer"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ IDs []int64 `json:"ids"` }
 			_ = json.Unmarshal(raw, &in)
@@ -311,7 +313,7 @@ func (s *Server) registerBusOps() {
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			list, err := s.DB.ListPlugins()
 			for i := range list {
-				list[i].Config = store.MaskExtra(list[i].Config)
+				maskPluginItem(&list[i])
 			}
 			return list, err
 		},
@@ -423,7 +425,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/plugins", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.DB.ListPlugins()
 		for i := range list {
-			list[i].Config = store.MaskExtra(list[i].Config)
+			maskPluginItem(&list[i])
 		}
 		writeResult(w, list, err)
 	})
@@ -482,6 +484,7 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" && !strings.HasPrefix(r.URL.Path, "/mcp") && !strings.HasPrefix(r.URL.Path, "/webhook/") {
+			w.Header().Add("Vary", "Origin")
 			if u, err := url.Parse(origin); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 				h := strings.ToLower(u.Hostname())
 				if h == "127.0.0.1" || h == "localhost" {
@@ -585,7 +588,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		servers[i].APIKey = ""
 	}
 	for i := range plugins {
-		plugins[i].Config = store.MaskExtra(plugins[i].Config)
+		maskPluginItem(&plugins[i])
 	}
 
 	writeJSON(w, 200, map[string]any{
@@ -634,6 +637,7 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
 		}
 		saved, err := s.DB.SaveStorage(in)
 		if err == nil {
+			s.MediaWarp.InvalidateStorage(saved.ID)
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "保存了存储「"+saved.Name+"」", "storage.save", nil)
 		}
 		writeResult(w, saved, err)
@@ -1219,6 +1223,10 @@ func (s *Server) handleMcpClients(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, list, err)
 		return
 	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	var in struct {
 		Name  string   `json:"name"`
 		Perms []string `json:"perms"`
@@ -1267,6 +1275,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		sys.TmdbAPIKey = ""
 		sys.BangumiToken = ""
 		writeResult(w, sys, err)
+		return
+	}
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	var patch map[string]json.RawMessage
@@ -1320,13 +1332,23 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, in)
 }
 
+func maskPluginItem(item *store.PluginItem) {
+	item.Config = store.MaskExtra(item.Config)
+	for i := range item.Fields {
+		k := strings.ToLower(item.Fields[i].Key)
+		if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
+			item.Fields[i].Val = ""
+		}
+	}
+}
+
 func (s *Server) handleWebhookReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(405)
 		return
 	}
 	sys, _ := s.DB.GetSystemSettings()
-	b := make([]byte, 8)
+	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	sys.WebhookToken = "wh_" + hex.EncodeToString(b)
 	_ = s.DB.SaveSystemSettings(sys)
@@ -1433,6 +1455,10 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		list, err := s.DB.ListBackups()
 		writeResult(w, list, err)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	var in struct{ Note string `json:"note"` }

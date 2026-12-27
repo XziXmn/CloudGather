@@ -192,3 +192,44 @@ func TestCloudDriversAndDirectoryResolution(t *testing.T) {
 		t.Fatalf("poll QR session failed: ok=%v", ok)
 	}
 }
+
+func TestRound8StorageHardening(t *testing.T) {
+	// 1. ValidateSafeFilename & ValidateRemovePaths
+	if err := ValidateSafeFilename("bad:name.mkv"); err == nil {
+		t.Fatalf("expected illegal char rejected")
+	}
+	if err := ValidateSafeFilename("good.name.mkv"); err != nil {
+		t.Fatalf("unexpected error for valid name: %v", err)
+	}
+	if err := ValidateRemovePaths([]string{"/"}); err == nil {
+		t.Fatalf("expected root remove rejected")
+	}
+
+	// 2. OpenList HTTP 200 with business code != 200 must return error even when out == nil
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/fs/mkdir":
+			_, _ = w.Write([]byte(`{"code":403,"message":"permission denied"}`))
+		case "/api/fs/list":
+			var req struct {
+				Page int `json:"page"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Page == 1 {
+				_, _ = w.Write([]byte(`{"code":200,"data":{"total":2,"content":[{"name":"a.mkv","is_dir":false,"size":10}]}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"code":200,"data":{"total":2,"content":[{"name":"b.mkv","is_dir":false,"size":20}]}}`))
+			}
+		}
+	}))
+	defer srv.Close()
+	ol := NewOpenListDriver(store.StorageConfig{Host: srv.URL, Token: "tok", RootPath: "/"})
+	if err := ol.Mkdir(context.Background(), "/newdir"); err == nil {
+		t.Fatalf("expected OpenList business error 403 to fail Mkdir")
+	}
+	// OpenList pagination must not break early when page size < perPage if len(out) < Total
+	items, err := ol.List(context.Background(), "/")
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected 2 paginated items, got len=%d err=%v", len(items), err)
+	}
+}
