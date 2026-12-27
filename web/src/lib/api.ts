@@ -26,6 +26,8 @@ export interface MediaWarpConfig {
   hideTips: boolean
   danmakuEnabled: boolean
   danmakuUrl: string
+  customHead?: string
+  customDir?: string
 }
 
 export interface MediaWarpStats {

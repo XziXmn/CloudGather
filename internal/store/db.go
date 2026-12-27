@@ -211,7 +211,7 @@ func FormatBytes(b int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
-// DriverLabel maps internal driver type to readable Chinese name (aligned with SmartStrm).
+// DriverLabel maps internal driver type to readable Chinese name.
 func DriverLabel(t string) string {
 	switch t {
 	case "local":
@@ -220,28 +220,14 @@ func DriverLabel(t string) string {
 		return "OpenList"
 	case "webdav":
 		return "WebDAV"
-	case "quark":
-		return "夸克网盘"
-	case "quark_tv":
-		return "夸克网盘 TV"
-	case "pan115":
-		return "115 开放平台"
 	case "pan123_oauth":
 		return "123 云盘第三方挂载"
 	case "pan123":
 		return "123 云盘开发者"
-	case "cloud189":
-		return "天翼云盘"
-	case "cmcc":
-		return "移动云盘"
 	case "guangya":
 		return "光鸭云盘"
-	case "xunlei":
-		return "迅雷网盘"
-	case "ani":
-		return "ANi Open"
 	default:
-		return "动态扩展插槽"
+		return "未支持驱动"
 	}
 }
 

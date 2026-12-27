@@ -17,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -479,20 +480,39 @@ func ClientAllowed(ua, clientHeader, mode string, list []string) bool {
 	return !matched
 }
 
-// NewProxyHandler returns the full MediaWarp HTTP handler (testable with httptest).
+var (
+	reEmbyPlaybackInfo = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/PlaybackInfo$`)
+	reEmbyStream       = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+/(stream|original)(\.\w+)?$`)
+	reEmbyDownload     = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Download$`)
+	reFNTVStream       = regexp.MustCompile(`^/v/api/v1/stream$`)
+)
+
+// NewProxyHandler returns the full MediaWarp-compatible HTTP handler (Emby / Jellyfin / FNTV / Plex).
 func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) http.Handler {
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.ModifyResponse = func(resp *http.Response) error {
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		// 1. Rewrite PlaybackInfo JSON (all media versions) & populate 302 path cache
-		if strings.Contains(ct, "application/json") && strings.Contains(strings.ToLower(resp.Request.URL.Path), "playbackinfo") {
+		reqPath := resp.Request.URL.Path
+		// 1. Rewrite Emby/Jellyfin PlaybackInfo JSON (all media versions + strip transcoding fields + cache paths)
+		if strings.Contains(ct, "application/json") && reEmbyPlaybackInfo.MatchString(reqPath) {
 			return s.rewritePlaybackInfo(resp, mw)
 		}
-		// 2. Inject Web enhancement CSS/JS modules into HTML UI responses
+		// 2. Rewrite FNTV (飞牛影视) ^/v/api/v1/stream$ JSON response (direct_link_qualities.0.url)
+		if strings.Contains(ct, "application/json") && reFNTVStream.MatchString(reqPath) {
+			return s.rewriteFNTVStream(resp, mw)
+		}
+		// 3. Inject Web enhancement CSS/JS modules & custom <head> into HTML UI responses
 		if mw.WebEnhanceEnabled && strings.Contains(ct, "text/html") {
 			return injectWebEnhancements(resp, mw)
 		}
 		return nil
+	}
+
+	var customFS http.Handler
+	if strings.TrimSpace(mw.CustomDir) != "" {
+		if info, err := os.Stat(mw.CustomDir); err == nil && info.IsDir() {
+			customFS = http.StripPrefix("/MediaWarp/custom/", http.FileServer(http.Dir(mw.CustomDir)))
+		}
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -502,13 +522,17 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
 		}
+		// Serve custom static JS/CSS assets mounted at /MediaWarp/custom/
+		if customFS != nil && strings.HasPrefix(r.URL.Path, "/MediaWarp/custom/") {
+			if strings.Contains(r.URL.Path, "..") {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			customFS.ServeHTTP(w, r)
+			return
+		}
 		// 302 hijack ONLY for paths cached from authenticated upstream PlaybackInfo responses.
-		// Never trust untrusted client query ?mediaPath= (prevents arbitrary .strm read & signature bypass).
-		lowPath := strings.ToLower(r.URL.Path)
-		isStreamReq := (strings.Contains(lowPath, "/videos/") && (strings.Contains(lowPath, "/stream") || strings.Contains(lowPath, "/original"))) ||
-			(strings.Contains(lowPath, "/items/") && strings.Contains(lowPath, "/download")) ||
-			strings.Contains(lowPath, "/library/parts/") ||
-			strings.Contains(lowPath, "/v/api/v1/media/range")
+		isStreamReq := reEmbyStream.MatchString(r.URL.Path) || reEmbyDownload.MatchString(r.URL.Path) || strings.Contains(strings.ToLower(r.URL.Path), "/library/parts/")
 		if isStreamReq {
 			msID := r.URL.Query().Get("MediaSourceId")
 			itemID := extractVideoItemID(r.URL.Path)
@@ -524,6 +548,76 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		r.Host = target.Host
 		rp.ServeHTTP(w, r)
 	})
+}
+
+// rewriteFNTVStream implements Wzq-MediaWarp's exact FNTV ^/v/api/v1/stream$ protocol.
+func (s *Service) rewriteFNTVStream(resp *http.Response, mw store.MediaWarpSettings) error {
+	raw, modifiable, err := readBody(resp)
+	if err != nil || !modifiable {
+		return nil
+	}
+	var payload map[string]any
+	if json.Unmarshal(raw, &payload) != nil {
+		writeBody(resp, raw)
+		return nil
+	}
+	code, ok := payload["code"].(float64)
+	if !ok || int(code) != 0 {
+		writeBody(resp, raw)
+		return nil
+	}
+	data, ok := payload["data"].(map[string]any)
+	if !ok {
+		writeBody(resp, raw)
+		return nil
+	}
+	fsMap, _ := data["file_stream"].(map[string]any)
+	filePath, _ := fsMap["path"].(string)
+	if filePath == "" {
+		writeBody(resp, raw)
+		return nil
+	}
+	redirectURL, matched := s.resolveStreamRedirect(resp.Request.Context(), filePath, mw)
+	if !matched || redirectURL == "" {
+		// Also check if direct_link_qualities[0].url itself points to our /play/ gateway or .strm URL
+		if qs, ok := data["direct_link_qualities"].([]any); ok && len(qs) > 0 {
+			if q0, ok := qs[0].(map[string]any); ok {
+				if uStr, _ := q0["url"].(string); strings.Contains(uStr, "/play/") {
+					if u, err := url.Parse(uStr); err == nil {
+						if strings.HasPrefix(u.Path, "/play/id/") {
+							parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/id/"), "/", 2)
+							if len(parts) == 2 {
+								if finalU, err := s.resolveCachedURL(resp.Request.Context(), parts[0], "", parts[1]); err == nil {
+									redirectURL, matched = finalU, true
+								}
+							}
+						} else if strings.HasPrefix(u.Path, "/play/path/") {
+							parts := strings.SplitN(strings.TrimPrefix(u.Path, "/play/path/"), "/", 2)
+							if len(parts) == 2 {
+								if finalU, err := s.resolveCachedURL(resp.Request.Context(), parts[0], "/"+parts[1], ""); err == nil {
+									redirectURL, matched = finalU, true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if !matched || redirectURL == "" {
+		writeBody(resp, raw)
+		return nil
+	}
+	if qs, ok := data["direct_link_qualities"].([]any); ok && len(qs) > 0 {
+		if q0, ok := qs[0].(map[string]any); ok {
+			q0["url"] = redirectURL
+			q0["resolution"] = "Cirro 直链 302"
+			s.redirected302.Add(1)
+		}
+	}
+	updated, _ := json.Marshal(payload)
+	writeBody(resp, updated)
+	return nil
 }
 
 func extractVideoItemID(urlPath string) string {
@@ -652,10 +746,22 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 			}
 			if mw.DisableTranscode {
 				ms["SupportsTranscoding"] = false
+				delete(ms, "TranscodingUrl")
+				delete(ms, "TranscodingContainer")
+				delete(ms, "TranscodingSubProtocol")
+				delete(ms, "TrancodeLiveStartIndex")
 			}
 			if mw.ForceDirectPlay {
 				ms["SupportsDirectPlay"] = true
 				ms["SupportsDirectStream"] = true
+				if origDirect, ok := ms["DirectStreamUrl"].(string); ok && origDirect != "" && itemID != "" && msID != "" {
+					if u, err := url.Parse(origDirect); err == nil {
+						q := u.Query()
+						q.Set("MediaSourceId", msID)
+						q.Set("Static", "true")
+						ms["DirectStreamUrl"] = fmt.Sprintf("/Videos/%s/stream?%s", itemID, q.Encode())
+					}
+				}
 			}
 			if mw.InfuseIsoFix {
 				lowP := strings.ToLower(msPath)
@@ -703,6 +809,10 @@ func injectWebEnhancements(resp *http.Response, mw store.MediaWarpSettings) erro
 		})
 		buf.Write(meta)
 		buf.WriteString(`;(function(){const c=window.__CIRRO_MEDIAWARP__||{};function run(){if(c.actorPlus){document.querySelectorAll('.personCard').forEach(el=>{const img=el.querySelector('img');if(!img||!img.getAttribute('src'))el.style.display='none';});}if(c.extPlayer&&!document.getElementById('cirro-ext-bar')){const host=document.querySelector('.mainDetailButtons,.detailButtons');if(host){const b=document.createElement('div');b.id='cirro-ext-bar';b.style.cssText='display:inline-flex;gap:6px;margin-left:8px;align-items:center;';const src=location.href;[['PotPlayer','potplayer://'],['VLC','vlc://'],['IINA','iina://weblink?url='],['Infuse','infuse://x-callback-url/play?url=']].forEach(([n,p])=>{const a=document.createElement('a');a.textContent=n;a.href=p+encodeURIComponent(src);a.style.cssText='padding:4px 10px;border-radius:6px;font-size:12px;background:rgba(85,183,245,.18);color:inherit;text-decoration:none;';b.appendChild(a);});host.appendChild(b);}}}const mo=new MutationObserver(run);document.addEventListener('DOMContentLoaded',()=>{run();mo.observe(document.body,{childList:true,subtree:true});});})();</script>`)
+		buf.WriteString("\n")
+	}
+	if mw.CustomHead != "" {
+		buf.WriteString(mw.CustomHead)
 		buf.WriteString("\n")
 	}
 	html := string(raw)

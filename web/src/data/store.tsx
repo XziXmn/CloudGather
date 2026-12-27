@@ -307,19 +307,12 @@ export interface BackupSnapshot {
 }
 
 export const STORAGE_DRIVERS = [
-  { id: 'local', name: '本地存储', sub: '实时监听与防掉盘保护', auth: 'form' as const },
-  { id: 'openlist', name: 'OpenList', sub: '转接各类网盘与远程资源', auth: 'form' as const },
+  { id: 'local', name: '本地存储', sub: '支持实时监听与防掉盘保护', auth: 'form' as const },
+  { id: 'openlist', name: 'OpenList', sub: '账密自动登录与令牌，转接各类网盘', auth: 'form' as const },
   { id: 'webdav', name: 'WebDAV', sub: '支持代理解析 / 直链模式', auth: 'form' as const },
-  { id: 'quark', name: '夸克网盘', sub: '原画代理与移动端转码 302', auth: 'form' as const },
-  { id: 'quark_tv', name: '夸克网盘 TV', sub: 'TV 端扫码（只读）', auth: 'qr' as const },
-  { id: 'pan115', name: '115 开放平台', sub: '官方接口扫码，可设限频', auth: 'qr' as const },
-  { id: 'pan123_oauth', name: '123 云盘第三方挂载', sub: 'OAuth2 授权，免开发者包', auth: 'oauth' as const },
-  { id: 'pan123', name: '123 云盘开发者', sub: '官方开放平台接口', auth: 'oauth' as const },
-  { id: 'cloud189', name: '天翼云盘', sub: '账号/扫码，支持 .cas 秒传', auth: 'qr' as const },
-  { id: 'cmcc', name: '移动云盘', sub: '139 邮箱 Cookie / .cas', auth: 'form' as const },
+  { id: 'pan123_oauth', name: '123 云盘第三方挂载', sub: '官方 OAuth2 授权，免开发者包', auth: 'oauth' as const },
+  { id: 'pan123', name: '123 云盘开发者', sub: 'ClientID+Secret 自动换取 Token', auth: 'oauth' as const },
   { id: 'guangya', name: '光鸭云盘', sub: 'OAuth 点播直链（只读）', auth: 'oauth' as const },
-  { id: 'xunlei', name: '迅雷网盘', sub: '原画优先 / 速度优先', auth: 'qr' as const },
-  { id: 'ani', name: 'ANi Open', sub: '公益番剧直链源（只读）', auth: 'form' as const },
 ]
 
 export const PALETTES: Array<{ id: PaletteId; label: string; desc: string; swatch: string }> = [
@@ -573,11 +566,10 @@ const initialTasks: TaskItem[] = [
 ]
 
 const initialStorages: StorageConn[] = [
-  { id: 'st_local', name: '本地存储', type: 'local', typeLabel: '本地 / 挂载', status: 'online', latency: '1 ms', usedPct: 46, usedLabel: '6.4 TB / 14 TB', mountGuard: true, rootPath: '/vol1', host: '本地目录' },
-  { id: 'st_123', name: '123 云盘', type: 'pan123', typeLabel: '123 云盘', status: 'online', latency: '68 ms', usedPct: 31, usedLabel: '6.2 TB / 20 TB', mountGuard: false, rootPath: '/影视库', host: '官方开放授权' },
-  { id: 'st_guangya', name: '光鸭云盘', type: 'guangya', typeLabel: '光鸭云盘', status: 'online', latency: '92 ms', usedPct: 18, usedLabel: '1.8 TB / 10 TB', mountGuard: false, rootPath: '/归档', host: '官方开放授权' },
-  { id: 'st_quark', name: '夸克网盘', type: 'quark', typeLabel: '夸克网盘', status: 'limited', latency: '184 ms', usedPct: 72, usedLabel: '4.3 TB / 6 TB', mountGuard: false, rootPath: '/追番', host: 'TV 扫码已授权' },
-  { id: 'st_115', name: '115 网盘', type: 'pan115', typeLabel: '115 网盘', status: 'offline', latency: '超时', usedPct: 58, usedLabel: '29 TB / 50 TB', mountGuard: true, rootPath: '/影视收藏', host: '等待挂载恢复' },
+  { id: 'st_local', name: '本地存储', type: 'local', typeLabel: '本地存储', status: 'online', latency: '1 ms', usedPct: 46, usedLabel: '6.4 TB / 14 TB', mountGuard: true, rootPath: '/vol1', host: '本地目录' },
+  { id: 'st_openlist', name: 'OpenList', type: 'openlist', typeLabel: 'OpenList', status: 'online', latency: '12 ms', usedPct: 31, usedLabel: '已连接', mountGuard: false, rootPath: '/', host: 'http://192.168.31.160:5244' },
+  { id: 'st_123', name: '123 云盘', type: 'pan123', typeLabel: '123 云盘开发者', status: 'online', latency: '68 ms', usedPct: 31, usedLabel: '6.2 TB / 20 TB', mountGuard: false, rootPath: '/影视库', host: '官方开放平台' },
+  { id: 'st_guangya', name: '光鸭云盘', type: 'guangya', typeLabel: '光鸭云盘', status: 'online', latency: '92 ms', usedPct: 18, usedLabel: '1.8 TB / 10 TB', mountGuard: false, rootPath: '/归档', host: '官方开放平台（只读）' },
   { id: 'st_webdav', name: '家宽 WebDAV', type: 'webdav', typeLabel: 'WebDAV', status: 'online', latency: '39 ms', usedPct: 54, usedLabel: '2.2 TB / 4 TB', mountGuard: false, rootPath: '/Backup', host: 'https://dav.home.lan' },
 ]
 

@@ -83,15 +83,44 @@ func TestOpenListMockDriver(t *testing.T) {
 
 func TestCloudDriversAndDirectoryResolution(t *testing.T) {
 	drivers := ListDrivers()
-	if len(drivers) != 13 {
-		t.Fatalf("expected 13 SmartStrm drivers, got %d", len(drivers))
+	if len(drivers) != 6 {
+		t.Fatalf("expected 6 kept drivers (local/openlist/webdav/pan123_oauth/pan123/guangya), got %d", len(drivers))
 	}
-	if !IsReadOnlyDriver("guangya") || !IsReadOnlyDriver("quark_tv") || !IsReadOnlyDriver("ani") {
-		t.Fatalf("expected guangya/quark_tv/ani to be marked read-only")
+	if !IsReadOnlyDriver("guangya") {
+		t.Fatalf("expected guangya to be marked read-only")
 	}
 
-	// Pan123Driver recursive directory ID resolution: /Movies/2026
+	// OpenListDriver username/password auto-login + 401 refresh
+	loginCalls := 0
+	olAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/login" {
+			loginCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"token": "tok_login"}})
+			return
+		}
+		if r.URL.Path == "/api/fs/list" {
+			if r.Header.Get("Authorization") != "tok_login" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "expired"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"content": []map[string]any{{"id": "f1", "name": "Dune.mkv", "size": 100, "is_dir": false}}}})
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	defer olAuthSrv.Close()
+	olDrv := NewOpenListDriver(store.StorageConfig{Host: olAuthSrv.URL, Username: "admin", Password: "pw", RootPath: "/"})
+	olItems, err := olDrv.List(context.Background(), "/")
+	if err != nil || len(olItems) != 1 || loginCalls != 1 {
+		t.Fatalf("openlist login list failed: items=%+v err=%v logins=%d", olItems, err, loginCalls)
+	}
+
+	// Pan123Driver clientID+clientSecret token exchange + recursive directory ID resolution: /Movies/2026
 	p123Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/access_token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"accessToken": "p123_tok"}})
+			return
+		}
 		pid := r.URL.Query().Get("parentFileId")
 		switch pid {
 		case "0":
@@ -105,10 +134,35 @@ func TestCloudDriversAndDirectoryResolution(t *testing.T) {
 		}
 	}))
 	defer p123Srv.Close()
-	p123 := NewPan123Driver(store.StorageConfig{Host: p123Srv.URL, Token: "tok", RootPath: "/"})
+	p123 := NewPan123Driver(store.StorageConfig{
+		Host:     p123Srv.URL,
+		RootPath: "/",
+		Extra:    map[string]any{"client_id": "cid", "client_secret": "csec"},
+	})
 	items, err := p123.List(context.Background(), "/Movies/2026")
 	if err != nil || len(items) != 1 || items[0].Name != "Dune.mkv" || items[0].FileID != "33" {
 		t.Fatalf("pan123 recursive list failed: %+v err=%v", items, err)
+	}
+
+	// GuangyaDriver sends W3C traceparent header and falls back to vod download url.
+	var sawTrace string
+	gySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawTrace = r.Header.Get("traceparent")
+		if r.URL.Path == "/openapi/v1/file/get_res_download_url" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"download_url": ""}})
+			return
+		}
+		if r.URL.Path == "/openapi/v1/file/get_vod_download_url" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"download_url": "https://vod.guangya.example/play.m3u8"}})
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	defer gySrv.Close()
+	gy := NewGuangyaDriver(store.StorageConfig{Host: gySrv.URL, Token: "gy_tok"})
+	vodURL, _, err := gy.ResolveDirectURL(context.Background(), "/a.mkv", "fid_99")
+	if err != nil || vodURL != "https://vod.guangya.example/play.m3u8" || !strings.HasPrefix(sawTrace, "00-") {
+		t.Fatalf("guangya traceparent/vod failed: url=%s trace=%q err=%v", vodURL, sawTrace, err)
 	}
 
 	// WebDAV proxy mode resolves 302 CDN Location without following redirect.
@@ -127,23 +181,9 @@ func TestCloudDriversAndDirectoryResolution(t *testing.T) {
 		t.Fatalf("webdav proxy resolve failed: %s err=%v", cdnURL, err)
 	}
 
-	// Pan115Driver rejects missing directory when API silently returns root path.
-	p115Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"state": true,
-			"path":  []map[string]any{{"cid": "0"}},
-			"data":  []map[string]any{},
-		})
-	}))
-	defer p115Srv.Close()
-	p115 := NewPan115Driver(store.StorageConfig{Host: p115Srv.URL, Token: "tok"})
-	if _, err := p115.List(context.Background(), "/999999"); err == nil {
-		t.Fatalf("expected 115open missing-dir guard to return error")
-	}
-
-	// AuthSessionManager creates and polls QR session cleanly.
+	// AuthSessionManager creates and polls session cleanly.
 	mgr := NewAuthSessionManager()
-	sess := mgr.Start("pan115", "我的115")
+	sess := mgr.Start("pan123_oauth", "我的123")
 	if sess.ID == "" || sess.Status != "pending" {
 		t.Fatalf("unexpected QR session: %+v", sess)
 	}

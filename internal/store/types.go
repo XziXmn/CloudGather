@@ -352,10 +352,12 @@ type MediaWarpSettings struct {
 	ExtPlayerScript   bool `json:"extPlayerScript"`
 	ActorPlus         bool `json:"actorPlus"`
 	FanartShow        bool `json:"fanartShow"`
-	BeautifyCSS       bool `json:"beautifyCss"`
-	HideTips          bool `json:"hideTips"`
-	DanmakuEnabled    bool `json:"danmakuEnabled"`
+	BeautifyCSS       bool   `json:"beautifyCss"`
+	HideTips          bool   `json:"hideTips"`
+	DanmakuEnabled    bool   `json:"danmakuEnabled"`
 	DanmakuURL        string `json:"danmakuUrl"`
+	CustomHead        string `json:"customHead,omitempty"`
+	CustomDir         string `json:"customDir,omitempty"`
 }
 
 // SystemSettings stores global scheduler, STRM, metadata, webhook, concurrency and appearance prefs.

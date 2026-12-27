@@ -227,7 +227,7 @@ export function SettingsView() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-[16px] font-semibold text-foreground">存储管理</h2>
-                  <p className="text-[12.5px] text-muted-foreground">支持 13 类本地与主流网盘存储，掉盘自动暂停保护关联任务。</p>
+                  <p className="text-[12.5px] text-muted-foreground">当前保留 本地存储 / OpenList / WebDAV 及 123 云盘 / 光鸭云盘。</p>
                 </div>
                 <KButton variant="primary" size="sm" onClick={openNewStorage}>
                   <Plus className="h-3.5 w-3.5" /> 添加存储
@@ -698,6 +698,26 @@ export function SettingsView() {
                           onChange={e => setMediaWarp(p => ({ ...p, danmakuUrl: e.target.value }))}
                         />
                       )}
+                      <div className="space-y-2 border-t border-border/70 pt-3">
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">自定义静态脚本目录（挂载到 /MediaWarp/custom/）</label>
+                          <KInput
+                            className="font-mono text-[12px]"
+                            placeholder="例如：/vol1/cirro/custom"
+                            value={mediaWarp.customDir || ''}
+                            onChange={e => setMediaWarp(p => ({ ...p, customDir: e.target.value }))}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">自定义 &lt;head&gt; 注入代码片段（可选）</label>
+                          <textarea
+                            value={mediaWarp.customHead || ''}
+                            onChange={e => setMediaWarp(p => ({ ...p, customHead: e.target.value }))}
+                            placeholder={'<script src="/MediaWarp/custom/my-theme.js"></script>'}
+                            className="min-h-[60px] w-full rounded-lg border border-input bg-subtle p-2.5 font-mono text-[11.5px] focus:border-primary focus:outline-none"
+                          />
+                        </div>
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2">

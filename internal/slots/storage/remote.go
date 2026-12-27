@@ -49,10 +49,13 @@ func joinRemote(root, rel string) string {
 	return joined
 }
 
-/* ---------------- OpenList Driver ---------------- */
+/* ---------------- OpenList Driver (with username/password login & 401 refresh) ---------------- */
 
 type OpenListDriver struct {
 	base      string
+	username  string
+	password  string
+	mu        sync.Mutex
 	token     string
 	publicURL string
 	root      string
@@ -62,6 +65,8 @@ type OpenListDriver struct {
 func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
 	return &OpenListDriver{
 		base:      strings.TrimRight(cfg.Host, "/"),
+		username:  cfg.Username,
+		password:  cfg.Password,
 		token:     cfg.Token,
 		publicURL: strings.TrimRight(cfg.PublicURL, "/"),
 		root:      cfg.RootPath,
@@ -71,29 +76,107 @@ func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
 
 func (o *OpenListDriver) Type() string { return "openlist" }
 
-func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any, out any) error {
-	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+endpoint, bytes.NewReader(raw))
+func (o *OpenListDriver) login(ctx context.Context) (string, error) {
+	if o.username == "" || o.password == "" {
+		return "", fmt.Errorf("openlist 未配置访问令牌或用户名/密码")
+	}
+	raw, _ := json.Marshal(map[string]string{"username": o.username, "password": o.password})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+"/api/auth/login", bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if o.token != "" {
-		// OpenList expects the raw token without Bearer prefix.
-		req.Header.Set("Authorization", o.token)
-	}
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("openlist HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("openlist 登录失败 HTTP %d", resp.StatusCode)
 	}
-	if out != nil {
-		return json.NewDecoder(resp.Body).Decode(out)
+	var out struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			Token string `json:"token"`
+		} `json:"data"`
 	}
-	return nil
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if out.Code != 200 || out.Data.Token == "" {
+		return "", fmt.Errorf("openlist 登录失败 (%d): %s", out.Code, out.Message)
+	}
+	o.mu.Lock()
+	o.token = out.Data.Token
+	o.mu.Unlock()
+	return out.Data.Token, nil
+}
+
+func (o *OpenListDriver) getToken(ctx context.Context) (string, error) {
+	o.mu.Lock()
+	tok := o.token
+	hasCreds := o.username != "" && o.password != ""
+	o.mu.Unlock()
+	if tok != "" {
+		return tok, nil
+	}
+	if hasCreds {
+		return o.login(ctx)
+	}
+	return "", nil
+}
+
+func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any, out any) error {
+	tok, err := o.getToken(ctx)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(body)
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tok != "" {
+			// OpenList expects the raw token without Bearer prefix.
+			req.Header.Set("Authorization", tok)
+		}
+		resp, err := o.client.Do(req)
+		if err != nil {
+			return err
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		needRefresh := resp.StatusCode == http.StatusUnauthorized
+		if !needRefresh && len(data) > 0 {
+			var probe struct {
+				Code int `json:"code"`
+			}
+			if json.Unmarshal(data, &probe) == nil && probe.Code == 401 {
+				needRefresh = true
+			}
+		}
+		if needRefresh && attempt == 0 && o.username != "" && o.password != "" {
+			newTok, lerr := o.login(ctx)
+			if lerr == nil {
+				tok = newTok
+				continue
+			}
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("openlist HTTP %d", resp.StatusCode)
+		}
+		if out != nil {
+			return json.Unmarshal(data, out)
+		}
+		return nil
+	}
+	return fmt.Errorf("openlist 鉴权失败")
 }
 
 func (o *OpenListDriver) Ping(ctx context.Context) (int64, error) {
@@ -245,6 +328,10 @@ func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadC
 }
 
 func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
+	tok, err := o.getToken(ctx)
+	if err != nil {
+		return Entry{}, err
+	}
 	full := joinRemote(o.root, relPath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, o.base+"/api/fs/put", r)
 	if err != nil {
@@ -252,8 +339,8 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 	}
 	req.ContentLength = size
 	req.Header.Set("File-Path", url.PathEscape(full))
-	if o.token != "" {
-		req.Header.Set("Authorization", o.token)
+	if tok != "" {
+		req.Header.Set("Authorization", tok)
 	}
 	resp, err := o.client.Do(req)
 	if err != nil {
@@ -547,12 +634,15 @@ func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 /* ---------------- 123 OpenAPI & Guangya OpenAPI Drivers ---------------- */
 
 type Pan123Driver struct {
-	base    string
-	token   string
-	root    string
-	client  *http.Client
-	mu      sync.RWMutex
-	idCache map[string]string
+	base         string
+	clientID     string
+	clientSecret string
+	root         string
+	client       *http.Client
+	mu           sync.RWMutex
+	token        string
+	tokenExp     time.Time
+	idCache      map[string]string
 }
 
 func NewPan123Driver(cfg store.StorageConfig) *Pan123Driver {
@@ -560,7 +650,62 @@ func NewPan123Driver(cfg store.StorageConfig) *Pan123Driver {
 	if base == "" {
 		base = "https://open-api.123pan.com"
 	}
-	return &Pan123Driver{base: base, token: cfg.Token, root: cfg.RootPath, client: httpClient(cfg.TimeoutSec), idCache: map[string]string{"/": "0", "": "0"}}
+	return &Pan123Driver{
+		base:         base,
+		clientID:     cfgExtraStr(cfg, "client_id", ""),
+		clientSecret: cfgExtraStr(cfg, "client_secret", ""),
+		token:        cfg.Token,
+		root:         cfg.RootPath,
+		client:       httpClient(cfg.TimeoutSec),
+		idCache:      map[string]string{"/": "0", "": "0"},
+	}
+}
+
+func (p *Pan123Driver) ensureToken(ctx context.Context) (string, error) {
+	p.mu.RLock()
+	tok, exp := p.token, p.tokenExp
+	p.mu.RUnlock()
+	if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+		return tok, nil
+	}
+	if p.clientID == "" || p.clientSecret == "" {
+		return tok, nil
+	}
+	raw, _ := json.Marshal(map[string]string{"clientID": p.clientID, "clientSecret": p.clientSecret})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/api/v1/access_token", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Platform", "open_platform")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			AccessToken string `json:"accessToken"`
+			ExpiredAt   string `json:"expiredAt"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if out.Code != 0 || out.Data.AccessToken == "" {
+		return "", fmt.Errorf("123pan 获取令牌失败 (%d): %s", out.Code, out.Message)
+	}
+	expTime := time.Now().Add(2 * time.Hour)
+	if ns := parseAnyTimeNs(out.Data.ExpiredAt); ns > 0 {
+		expTime = time.Unix(0, ns).Add(-5 * time.Minute)
+	}
+	p.mu.Lock()
+	p.token = out.Data.AccessToken
+	p.tokenExp = expTime
+	p.mu.Unlock()
+	return out.Data.AccessToken, nil
 }
 
 func (p *Pan123Driver) getCache(key string) (string, bool) {
@@ -579,6 +724,10 @@ func (p *Pan123Driver) setCache(key, val string) {
 func (p *Pan123Driver) Type() string { return "pan123" }
 
 func (p *Pan123Driver) call(ctx context.Context, method, endpoint string, body any, out any) error {
+	tok, err := p.ensureToken(ctx)
+	if err != nil {
+		return err
+	}
 	var r io.Reader
 	if body != nil {
 		raw, _ := json.Marshal(body)
@@ -590,8 +739,8 @@ func (p *Pan123Driver) call(ctx context.Context, method, endpoint string, body a
 	}
 	req.Header.Set("Platform", "open_platform")
 	req.Header.Set("Content-Type", "application/json")
-	if p.token != "" {
-		req.Header.Set("Authorization", "Bearer "+p.token)
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -817,6 +966,7 @@ func (g *GuangyaDriver) call(ctx context.Context, endpoint string, body any, out
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("traceparent", newTraceparent())
 	if g.token != "" {
 		req.Header.Set("Authorization", "Bearer "+g.token)
 	}
@@ -978,16 +1128,23 @@ func (g *GuangyaDriver) WriteStream(ctx context.Context, relPath string, size in
 	return Entry{}, fmt.Errorf("光鸭云盘目前仅支持只读访问")
 }
 func (g *GuangyaDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
-	var resp struct {
-		Data struct {
-			URL string `json:"download_url"`
-		} `json:"data"`
+	if fileID == "" {
+		if st, err := g.Stat(ctx, relPath); err == nil && st.FileID != "" {
+			fileID = st.FileID
+		}
 	}
-	if err := g.call(ctx, "/openapi/v1/file/get_res_download_url", map[string]any{"file_id": fileID}, &resp); err != nil {
-		return "", 0, err
+	if fileID == "" {
+		return "", 0, fmt.Errorf("guangya 未找到对应文件 ID: %s", relPath)
 	}
-	if resp.Data.URL == "" {
-		return "", 0, fmt.Errorf("guangya empty download_url")
+	for _, ep := range []string{"/openapi/v1/file/get_res_download_url", "/openapi/v1/file/get_vod_download_url"} {
+		var resp struct {
+			Data struct {
+				URL string `json:"download_url"`
+			} `json:"data"`
+		}
+		if err := g.call(ctx, ep, map[string]any{"file_id": fileID}, &resp); err == nil && resp.Data.URL != "" {
+			return resp.Data.URL, 10 * time.Minute, nil
+		}
 	}
-	return resp.Data.URL, 10 * time.Minute, nil
+	return "", 0, fmt.Errorf("guangya 未返回有效下载或点播直链")
 }

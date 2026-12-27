@@ -232,3 +232,68 @@ func TestMediaWarpMultiVersionAuto302AndLocalPassthrough(t *testing.T) {
 		t.Fatalf("expected local file passthrough 200, got %d", rLocal.StatusCode)
 	}
 }
+
+func TestMediaWarpFNTVStreamAndCustomAssets(t *testing.T) {
+	dir := t.TempDir()
+	strmFile := filepath.Join(dir, "Movie.strm")
+	_ = os.WriteFile(strmFile, []byte("https://cdn.fntv.example/dune.mkv"), 0o644)
+	customDir := filepath.Join(dir, "custom")
+	_ = os.MkdirAll(customDir, 0o755)
+	_ = os.WriteFile(filepath.Join(customDir, "theme.js"), []byte("console.log('ok')"), 0o644)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v/api/v1/stream" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"file_stream":           map[string]any{"path": strmFile},
+					"direct_link_qualities": []map[string]any{{"resolution": "原画", "url": "http://fntv/raw"}},
+				},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><head></head><body>ok</body></html>"))
+	}))
+	defer upstream.Close()
+
+	db, _ := store.Open(filepath.Join(dir, "fntv.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.CustomDir = customDir
+	mw.CustomHead = `<script src="/MediaWarp/custom/theme.js"></script>`
+	u, _ := url.Parse(upstream.URL)
+	proxySrv := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxySrv.Close()
+
+	// 1. FNTV /v/api/v1/stream rewrites direct_link_qualities.0.url
+	r1, err := http.Get(proxySrv.URL + "/v/api/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1.Body.Close()
+	var fnResp map[string]any
+	_ = json.NewDecoder(r1.Body).Decode(&fnResp)
+	q0 := fnResp["data"].(map[string]any)["direct_link_qualities"].([]any)[0].(map[string]any)
+	if q0["url"] != "https://cdn.fntv.example/dune.mkv" {
+		t.Fatalf("FNTV stream rewrite failed: %+v", q0)
+	}
+
+	// 2. /MediaWarp/custom/theme.js served cleanly
+	r2, err := http.Get(proxySrv.URL + "/MediaWarp/custom/theme.js")
+	if err != nil || r2.StatusCode != 200 {
+		t.Fatalf("custom asset failed: err=%v status=%v", err, r2)
+	}
+	_ = r2.Body.Close()
+
+	// 3. Custom <head> injected into HTML
+	r3, _ := http.Get(proxySrv.URL + "/")
+	defer r3.Body.Close()
+	buf := make([]byte, 4096)
+	n, _ := r3.Body.Read(buf)
+	if !strings.Contains(string(buf[:n]), "/MediaWarp/custom/theme.js") {
+		t.Fatalf("custom head not injected: %s", string(buf[:n]))
+	}
+}
