@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -486,18 +487,23 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.rename_preview", Domain: "fs", Summary: "预览 4 模式批量重命名结果", Perm: bus.PermRead,
-		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"},"pickedTitle":{"type":"string"},"pickedOriginalTitle":{"type":"string"},"pickedYear":{"type":"string"},"pickedTmdbId":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var req engine.RenameRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return nil, err
+			}
+			if req.Mode == "regex" && req.RegexFind != "" {
+				if _, err := regexp.Compile(req.RegexFind); err != nil {
+					return nil, fmt.Errorf("正则表达式无效：%w", err)
+				}
 			}
 			return engine.ComputeRenamePreview(req), nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.rename_apply", Domain: "fs", Summary: "执行批量重命名事务（支持一键撤销）", Perm: bus.PermClean,
-		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"skipIds":{"type":"array","items":{"type":"string"}}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"skipIds":{"type":"array","items":{"type":"string"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"},"pickedTitle":{"type":"string"},"pickedOriginalTitle":{"type":"string"},"pickedYear":{"type":"string"},"pickedTmdbId":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var req engine.RenameRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
@@ -508,12 +514,13 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.strm_url", Domain: "fs", Summary: "为指定存储文件生成 302 播放/STRM 直链", Perm: bus.PermRead,
-		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"},"format":{"type":"string","enum":["fileid","path","direct","custom"]}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"},"format":{"type":"string","enum":["fileid","path","direct","custom"]},"customBase":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
-				StorageID string `json:"storageId"`
-				Path      string `json:"path"`
-				Format    string `json:"format"`
+				StorageID  string `json:"storageId"`
+				Path       string `json:"path"`
+				Format     string `json:"format"`
+				CustomBase string `json:"customBase"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -528,11 +535,13 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			mw, _ := s.DB.GetMediaWarpSettings()
 			sys, _ := s.DB.GetSystemSettings()
+			globalPlugins, _ := s.DB.ListPlugins()
+			eff := engine.EffectivePlugins(globalPlugins, nil)
 			fmtMode := in.Format
 			if fmtMode == "" {
 				fmtMode = mw.LinkMode
 			}
-			u := engine.BuildStrmContent(fmtMode, "", "", in.StorageID, entry, strings.TrimPrefix(in.Path, "/"), drv, mw, sys.URLEncode, engine.ResolvedPlugin{}, engine.ResolvedPlugin{})
+			u := engine.BuildStrmContent(fmtMode, "", in.CustomBase, in.StorageID, entry, strings.TrimPrefix(in.Path, "/"), drv, mw, sys.URLEncode, eff["ext_rewrite"], eff["ext_iso"])
 			return map[string]string{"url": u}, nil
 		},
 	})
@@ -559,6 +568,9 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			if s.Runner.IsRunning(in.ID) || pl.Status == "running" || pl.Status == "queued" {
+				return nil, fmt.Errorf("任务运行或排队中，请先停止后再启用/暂停")
+			}
 			pl.Enabled = !pl.Enabled
 			if pl.Enabled {
 				pl.Status = "idle"
@@ -567,6 +579,9 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			saved, err := s.DB.SavePipeline(pl)
 			_ = s.Scheduler.Reload()
+			if err == nil {
+				s.Broadcast("pipeline", saved)
+			}
 			return saved, err
 		},
 	})
@@ -693,7 +708,7 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 STRM 代理、多端口播放反代、图片/字幕缓存与动态转码配置（支持局部字段更新）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"signEnabled":{"type":"boolean"},"ttl":{"type":"string"},"lanBypass":{"type":"boolean"},"linkMode":{"type":"string","enum":["fileid","path"]},"baseUrl":{"type":"string"},"strmFinalUrl":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyBind":{"type":"string"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"proxyInstances":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"bind":{"type":"string"},"port":{"type":"integer"},"mediaServerId":{"type":"string"},"upstream":{"type":"string"},"serverType":{"type":"string"}}}},"disableTranscode":{"type":"boolean"},"forceDirectPlay":{"type":"boolean"},"prewarm":{"type":"boolean"},"infuseIsoFix":{"type":"boolean"},"clientFilterMode":{"type":"string","enum":["off","whitelist","blacklist"]},"clientFilterList":{"type":"array","items":{"type":"string"}},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageMemMaxMb":{"type":"integer"},"imageDiskEnabled":{"type":"boolean"},"imageDiskMaxMb":{"type":"integer"},"imageOriginal":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleCacheTtl":{"type":"string"},"subtitleMemMaxMb":{"type":"integer"},"subtitleDiskEnabled":{"type":"boolean"},"subtitleDiskMaxMb":{"type":"integer"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"},"subtitleRewritePlaybackInfo":{"type":"boolean"},"subtitleAssStyle":{"type":"array","items":{"type":"string"}}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"signEnabled":{"type":"boolean"},"ttl":{"type":"string"},"lanBypass":{"type":"boolean"},"linkMode":{"type":"string","enum":["fileid","path"]},"baseUrl":{"type":"string"},"strmFinalUrl":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyBind":{"type":"string"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"pathMappings":{"type":"array","items":{"type":"object","properties":{"serverPrefix":{"type":"string"},"storageId":{"type":"string"},"storagePrefix":{"type":"string"}}}},"proxyInstances":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"bind":{"type":"string"},"port":{"type":"integer"},"mediaServerId":{"type":"string"},"upstream":{"type":"string"},"serverType":{"type":"string"}}}},"disableTranscode":{"type":"boolean"},"forceDirectPlay":{"type":"boolean"},"prewarm":{"type":"boolean"},"infuseIsoFix":{"type":"boolean"},"clientFilterMode":{"type":"string","enum":["off","whitelist","blacklist"]},"clientFilterList":{"type":"array","items":{"type":"string"}},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageMemMaxMb":{"type":"integer"},"imageDiskEnabled":{"type":"boolean"},"imageDiskMaxMb":{"type":"integer"},"imageOriginal":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleCacheTtl":{"type":"string"},"subtitleMemMaxMb":{"type":"integer"},"subtitleDiskEnabled":{"type":"boolean"},"subtitleDiskMaxMb":{"type":"integer"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"},"subtitleRewritePlaybackInfo":{"type":"boolean"},"subtitleAssStyle":{"type":"array","items":{"type":"string"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			s.mwMu.Lock()
 			defer s.mwMu.Unlock()
@@ -902,6 +917,9 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			saved, err := s.DB.ListMediaServers()
+			if err == nil {
+				s.syncProxyWithMediaServers(saved)
+			}
 			for i := range saved {
 				saved[i].HasAPIKey = saved[i].APIKey != ""
 				saved[i].APIKey = ""

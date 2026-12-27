@@ -18,10 +18,18 @@ type Server struct {
 	bus           *bus.Registry
 	db            *store.DB
 	statsProvider func() any
+	version       string
 }
 
 func NewServer(reg *bus.Registry, db *store.DB) *Server {
-	return &Server{bus: reg, db: db}
+	return &Server{bus: reg, db: db, version: "2.0.0"}
+}
+
+// SetVersion injects the host application version reported in MCP initialize.
+func (s *Server) SetVersion(v string) {
+	if strings.TrimSpace(v) != "" {
+		s.version = strings.TrimSpace(v)
+	}
 }
 
 // SetMediaWarpStatsProvider attaches a live runtime stats provider for cirro://mediawarp/stats.
@@ -93,7 +101,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 	case "initialize":
 		return map[string]any{
 			"protocolVersion": "2025-03-26",
-			"serverInfo":      map[string]string{"name": "cirro", "version": "2.0.0"},
+			"serverInfo":      map[string]string{"name": "cirro", "version": s.version},
 			"capabilities": map[string]any{
 				"tools":     map[string]any{},
 				"resources": map[string]any{},

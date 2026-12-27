@@ -19,30 +19,51 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
+const (
+	maxPendingWebhookTimers = 1024
+	maxQASBatchTasks        = 16
+)
+
 // WebhookDispatcher handles delay and per-(task, subpath) debounce scheduling
 // matching SmartStrm v0.5.1 (MoviePilot defaults to 2s debounce).
 type WebhookDispatcher struct {
-	mu      sync.Mutex
-	stopped bool
-	timers  map[string]*time.Timer
-	runner  *engine.Runner
+	mu         sync.Mutex
+	stopped    bool
+	timers     map[string]*time.Timer
+	runner     *engine.Runner
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 func NewWebhookDispatcher(runner *engine.Runner) *WebhookDispatcher {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &WebhookDispatcher{
-		timers: make(map[string]*time.Timer),
-		runner: runner,
+		timers:     make(map[string]*time.Timer),
+		runner:     runner,
+		baseCtx:    ctx,
+		baseCancel: cancel,
 	}
 }
 
 // Stop cancels all pending debounced/delayed webhook triggers cleanly before DB shutdown.
 func (d *WebhookDispatcher) Stop() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.stopped = true
+	d.baseCancel()
 	for k, t := range d.timers {
 		t.Stop()
 		delete(d.timers, k)
+	}
+	d.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
 	}
 }
 
@@ -51,17 +72,27 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 	if debounceSec > wait {
 		wait = debounceSec
 	}
+	normSub := ""
+	if strings.TrimSpace(subpath) != "" {
+		normSub = strings.Trim(path.Clean("/"+strings.ReplaceAll(subpath, "\\", "/")), "/")
+		if normSub == "." {
+			normSub = ""
+		}
+	}
 	if wait <= 0 {
 		d.mu.Lock()
-		stopped := d.stopped
-		d.mu.Unlock()
-		if stopped {
+		if d.stopped {
+			d.mu.Unlock()
 			return
 		}
-		_, _ = d.runner.RunWithOverrides(context.Background(), pipelineID, triggerSource, subpath, false, false, overrides)
+		ctx := d.baseCtx
+		d.wg.Add(1)
+		d.mu.Unlock()
+		defer d.wg.Done()
+		_, _ = d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
 		return
 	}
-	key := pipelineID + "|" + subpath
+	key := pipelineID + "|" + normSub
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
@@ -69,6 +100,9 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 	}
 	if old, ok := d.timers[key]; ok {
 		old.Stop()
+	} else if len(d.timers) >= maxPendingWebhookTimers {
+		d.mu.Unlock()
+		return
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(time.Duration(wait)*time.Second, func() {
@@ -78,8 +112,11 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 			return
 		}
 		delete(d.timers, key)
+		ctx := d.baseCtx
+		d.wg.Add(1)
 		d.mu.Unlock()
-		_, _ = d.runner.RunWithOverrides(context.Background(), pipelineID, triggerSource, subpath, false, false, overrides)
+		defer d.wg.Done()
+		_, _ = d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
 	})
 	d.timers[key] = timer
 	d.mu.Unlock()
@@ -318,11 +355,16 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		names := strings.Split(p.StrmTask, ",")
 		fixedPath := applyXListFix(p.SavePath, p.XListPathFix)
 		matched := make([]string, 0)
+		seenIDs := make(map[string]bool)
 		for _, nm := range names {
+			if len(matched) >= maxQASBatchTasks {
+				break
+			}
 			pl, ok := s.matchPipelineByNameOrID(nm)
-			if !ok || !pl.Enabled {
+			if !ok || !pl.Enabled || seenIDs[pl.ID] {
 				continue
 			}
+			seenIDs[pl.ID] = true
 			sub := ""
 			if fixedPath != "" {
 				rel, okRel := relativeSubpath(pl.SrcPath, fixedPath)
@@ -333,14 +375,18 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			}
 			matched = append(matched, pl.Name)
 			if !dryRun {
-				// Force OpenList refresh before running task so newly saved files appear immediately.
+				// Force OpenList refresh asynchronously so webhook responds quickly.
 				if st, err := s.DB.GetStorage(pl.SrcStorage, true); err == nil && st.DriverType == "openlist" {
-					ol := storage.NewOpenListDriver(st.Config)
+					cfgCopy := st.Config
 					targetDir := pl.SrcPath
 					if sub != "" {
 						targetDir = filepath.ToSlash(filepath.Join(pl.SrcPath, sub))
 					}
-					_ = ol.RefreshDir(ctx, targetDir)
+					go func() {
+						rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer rCancel()
+						_ = storage.NewOpenListDriver(cfgCopy).RefreshDir(rCtx, targetDir)
+					}()
 				}
 				delay := clampWebhookSec(p.Delay)
 				if delay == 0 {
@@ -776,8 +822,15 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			scheme = "https"
 		}
-		host := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(r.Host, "\r", ""), "\n", ""))
-		if host == "" {
+		host := strings.TrimSpace(r.Host)
+		validHost := host != ""
+		for _, rCh := range host {
+			if !((rCh >= 'a' && rCh <= 'z') || (rCh >= 'A' && rCh <= 'Z') || (rCh >= '0' && rCh <= '9') || rCh == '.' || rCh == '-' || rCh == ':' || rCh == '[' || rCh == ']') {
+				validHost = false
+				break
+			}
+		}
+		if !validHost {
 			host = "127.0.0.1:8086"
 		}
 		base = scheme + "://" + host

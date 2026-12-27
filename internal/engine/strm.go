@@ -1611,23 +1611,29 @@ func relUnderRootStrm(fullPath, scanRoot, fallbackName string) string {
 	return fallbackName
 }
 
-func hasAnyStrmHistory(db *store.DB, pipelineID string) bool {
-	var cnt int
-	_ = db.SQL().QueryRow(`SELECT COUNT(*) FROM file_states WHERE pipeline_id=? AND status='STRM_SYNCED'`, pipelineID).Scan(&cnt)
-	return cnt > 0
-}
-
-// ReconstructStrmCache scans an existing local STRM output directory and registers
-// all .strm files in file_states so sync-mode deletion knows task ownership (V1 port).
+// ReconstructStrmCache scans an existing local STRM output directory (adapting Workflow v2 strm_gen output)
+// and registers all .strm files in file_states so sync-mode deletion knows task ownership (V1 port).
 func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
-	dstSt, err := db.GetStorage(p.DstStorage, true)
+	dstID, dstPath := p.DstStorage, p.DstPath
+	if p.Workflow != nil {
+		for _, n := range p.Workflow.Nodes {
+			if n.Enabled && n.Type == "strm_gen" && n.Output != nil && n.Output.StorageID != "" {
+				dstID = n.Output.StorageID
+				if n.Output.Path != "" {
+					dstPath = n.Output.Path
+				}
+				break
+			}
+		}
+	}
+	dstSt, err := db.GetStorage(dstID, true)
 	if err != nil {
 		return 0, err
 	}
 	if dstSt.DriverType != "local" {
 		return 0, fmt.Errorf("缓存重构仅支持本地 STRM 输出目录")
 	}
-	localDir, err := storage.SafeJoin(dstSt.Config.RootPath, p.DstPath)
+	localDir, err := storage.SafeJoin(dstSt.Config.RootPath, dstPath)
 	if err != nil {
 		return 0, err
 	}
@@ -1642,7 +1648,7 @@ func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
 		if err != nil {
 			continue
 		}
-		stateKey := filepath.ToSlash(filepath.Join(p.DstPath, filepath.ToSlash(relFromTarget)))
+		stateKey := filepath.ToSlash(filepath.Join(dstPath, filepath.ToSlash(relFromTarget)))
 		if err := db.UpsertFileState(p.ID, stateKey, "", info.Size(), info.ModTime().UnixNano(), "", "STRM_SYNCED"); err == nil {
 			count++
 		}

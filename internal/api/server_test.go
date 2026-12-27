@@ -2,13 +2,18 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
@@ -412,5 +417,111 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "proxyUpstream") {
 		t.Fatalf("/api/v2/health leaked internal proxy info: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestNight3WebhookAndMCPContracts(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "n3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := NewServer(db, dir, nil)
+	h := srv.Handler()
+
+	// 1. WebhookDispatcher subpath normalization dedup + hard cap 1024 + safe Stop
+	d := NewWebhookDispatcher(srv.Runner)
+	d.Schedule("p1", "webhook", "/a//b/", 60, 0, nil)
+	d.Schedule("p1", "webhook", "a/b", 60, 0, nil)
+	d.mu.Lock()
+	if len(d.timers) != 1 {
+		d.mu.Unlock()
+		t.Fatalf("expected normalized subpath timers deduplicated to 1, got %d", len(d.timers))
+	}
+	d.mu.Unlock()
+	for i := 0; i < 1100; i++ {
+		d.Schedule("p1", "webhook", fmt.Sprintf("sub_%d", i), 60, 0, nil)
+	}
+	d.mu.Lock()
+	gotTimers := len(d.timers)
+	d.mu.Unlock()
+	if gotTimers > maxPendingWebhookTimers {
+		t.Fatalf("expected timers capped at %d, got %d", maxPendingWebhookTimers, gotTimers)
+	}
+	d.Stop()
+
+	// 2. Malformed JSON on /pipelines/{id}/run & /backups returns 400; empty body allowed
+	_, _ = db.SavePipeline(store.Pipeline{ID: "p_json", Name: "JSONTest", Enabled: true, SrcStorage: "local-default", DstStorage: "local-default"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/pipelines/p_json/run", strings.NewReader("{bad"))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 on malformed JSON /run, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/backups", strings.NewReader("{bad"))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 on malformed JSON /backups, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/backups", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 on empty body /backups, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. MCP fs.rename_preview rejects invalid regex
+	_, err = srv.Bus.Call(context.Background(), bus.AdminPrincipal(), "fs.rename_preview", json.RawMessage(`{"storageId":"local-default","dirPath":"/","mode":"regex","regexFind":"[unclosed","files":[{"id":"1","name":"a.mkv","path":"/a.mkv"}]}`))
+	if err == nil {
+		t.Fatalf("expected fs.rename_preview to reject invalid regex")
+	}
+
+	// 4. MCP media_servers.save syncs bound ProxyInstances upstream
+	mw, _ := db.GetMediaWarpSettings()
+	mw.ProxyInstances = []store.ProxyInstance{{ID: "px1", Name: "PX1", Enabled: false, Bind: "127.0.0.1", Port: 18999, MediaServerID: "ms1", Upstream: "http://old:8096", ServerType: "emby"}}
+	_ = db.SaveMediaWarpSettings(mw)
+	_, err = srv.Bus.Call(context.Background(), bus.AdminPrincipal(), "media_servers.save", json.RawMessage(`{"servers":[{"id":"ms1","name":"Emby","type":"emby","host":"http://new:8096","apiKey":"k"}]}`))
+	if err != nil {
+		t.Fatalf("media_servers.save failed: %v", err)
+	}
+	mwAfter, _ := db.GetMediaWarpSettings()
+	if mwAfter.ProxyInstances[0].Upstream != "http://new:8096" {
+		t.Fatalf("expected bound proxy upstream synced to http://new:8096, got %q", mwAfter.ProxyInstances[0].Upstream)
+	}
+
+	// 5. PermConfig AI can undo its own pipeline.delete; PermRead AI is denied
+	cfgAI := bus.Principal{ID: "ai_cfg", Name: "ConfigAI", Kind: "ai", Perms: []string{bus.PermRead, bus.PermConfig}}
+	readAI := bus.Principal{ID: "ai_read", Name: "ReadAI", Kind: "ai", Perms: []string{bus.PermRead}}
+	delOut, err := srv.Bus.Call(context.Background(), cfgAI, "pipeline.delete", json.RawMessage(`{"id":"p_json"}`))
+	if err != nil {
+		t.Fatalf("cfgAI pipeline.delete failed: %v", err)
+	}
+	aid := delOut.(map[string]any)["auditId"].(string)
+	if _, err := srv.Bus.Call(context.Background(), readAI, "audit.undo", json.RawMessage(`{"id":"`+aid+`"}`)); err == nil {
+		t.Fatalf("readAI must NOT be allowed to undo pipeline.delete")
+	}
+	if _, err := srv.Bus.Call(context.Background(), cfgAI, "audit.undo", json.RawMessage(`{"id":"`+aid+`"}`)); err != nil {
+		t.Fatalf("cfgAI should be allowed to undo its own pipeline.delete: %v", err)
+	}
+
+	// 6. ReconstructStrmCache adapts Workflow v2 strm_gen output directory
+	wfDst := filepath.Join(dir, "wf_strm_out")
+	_ = os.MkdirAll(wfDst, 0o755)
+	_ = os.WriteFile(filepath.Join(wfDst, "Movie.strm"), []byte("http://x/1"), 0o644)
+	stDst, _ := db.SaveStorage(store.Storage{Name: "WFDST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: wfDst}})
+	wfPl, _ := db.SavePipeline(store.Pipeline{
+		Name: "WFRecon", Enabled: true, SrcStorage: "local-default", DstStorage: "local-default", DstPath: "/unused",
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{ID: "n1", Type: "strm_gen", Enabled: true, Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: stDst.ID, Path: "/"}},
+			},
+		},
+	})
+	rebuilt, err := engine.ReconstructStrmCache(db, wfPl)
+	if err != nil || rebuilt != 1 {
+		t.Fatalf("expected ReconstructStrmCache to index 1 workflow v2 strm, got %d err=%v", rebuilt, err)
 	}
 }

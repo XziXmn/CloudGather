@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -90,6 +91,7 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
 	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
 	s.MCP = mcp.NewServer(s.Bus, db)
+	s.MCP.SetVersion(AppVersion)
 	s.MCP.SetMediaWarpStatsProvider(func() any { return s.MediaWarp.Stats() })
 	s.registerBusOps()
 	return s
@@ -214,10 +216,12 @@ func (s *Server) registerBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			_ = s.Runner.Cancel(in.ID)
 			if err := s.DB.DeletePipeline(in.ID); err != nil {
 				return nil, err
 			}
 			_ = s.Scheduler.Reload()
+			s.Broadcast("pipeline", map[string]any{"id": in.ID, "deleted": true})
 			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "删除了任务「"+prev.Name+"」", "pipeline.delete", prev)
 			return map[string]any{"deleted": in.ID, "auditId": aid}, nil
 		},
@@ -372,7 +376,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "audit.undo", Domain: "audit", Summary: "按操作账本 ID 一键撤销变更", Perm: bus.PermClean,
+		ID: "audit.undo", Domain: "audit", Summary: "按操作账本 ID 一键撤销变更", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
@@ -580,6 +584,18 @@ func writeResult(w http.ResponseWriter, v any, err error) {
 func readJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(dst)
+}
+
+func readJSONOptional(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -1000,7 +1016,10 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 				Subpath        string `json:"subpath"`
 				ForceOverwrite bool   `json:"forceOverwrite"`
 			}
-			_ = readJSON(r, &in)
+			if err := readJSONOptional(r, &in); err != nil {
+				writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
+				return
+			}
 			rec, err := s.Runner.Run(context.Background(), id, "manual", in.Subpath, in.ForceOverwrite, false)
 			writeResult(w, rec, err)
 			return
@@ -1261,44 +1280,47 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := s.DB.ListMediaServers()
-	// Sync proxyInstances bound to modified/deleted media servers.
 	if err == nil {
-		srvByID := make(map[string]store.MediaServer, len(saved))
-		for _, ms := range saved {
-			srvByID[ms.ID] = ms
-		}
-		s.mwMu.Lock()
-		if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil && len(mw.ProxyInstances) > 0 {
-			changed := false
-			for i := range mw.ProxyInstances {
-				msID := mw.ProxyInstances[i].MediaServerID
-				if msID == "" {
-					continue
-				}
-				if ms, ok := srvByID[msID]; ok {
-					if mw.ProxyInstances[i].Upstream != ms.Host || mw.ProxyInstances[i].ServerType != ms.Type {
-						mw.ProxyInstances[i].Upstream = ms.Host
-						mw.ProxyInstances[i].ServerType = ms.Type
-						changed = true
-					}
-				} else {
-					mw.ProxyInstances[i].MediaServerID = ""
-					mw.ProxyInstances[i].ServerType = "custom"
-					changed = true
-				}
-			}
-			if changed {
-				_ = s.DB.SaveMediaWarpSettings(mw)
-				_ = s.MediaWarp.SyncProxy()
-			}
-		}
-		s.mwMu.Unlock()
+		s.syncProxyWithMediaServers(saved)
 	}
 	for i := range saved {
 		saved[i].HasAPIKey = saved[i].APIKey != ""
 		saved[i].APIKey = ""
 	}
 	writeResult(w, saved, err)
+}
+
+func (s *Server) syncProxyWithMediaServers(saved []store.MediaServer) {
+	srvByID := make(map[string]store.MediaServer, len(saved))
+	for _, ms := range saved {
+		srvByID[ms.ID] = ms
+	}
+	s.mwMu.Lock()
+	defer s.mwMu.Unlock()
+	if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil && len(mw.ProxyInstances) > 0 {
+		changed := false
+		for i := range mw.ProxyInstances {
+			msID := mw.ProxyInstances[i].MediaServerID
+			if msID == "" {
+				continue
+			}
+			if ms, ok := srvByID[msID]; ok {
+				if mw.ProxyInstances[i].Upstream != ms.Host || mw.ProxyInstances[i].ServerType != ms.Type {
+					mw.ProxyInstances[i].Upstream = ms.Host
+					mw.ProxyInstances[i].ServerType = ms.Type
+					changed = true
+				}
+			} else {
+				mw.ProxyInstances[i].MediaServerID = ""
+				mw.ProxyInstances[i].ServerType = "custom"
+				changed = true
+			}
+		}
+		if changed {
+			_ = s.DB.SaveMediaWarpSettings(mw)
+			_ = s.MediaWarp.SyncProxy()
+		}
+	}
 }
 
 func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request) {
@@ -1656,7 +1678,10 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ Note string `json:"note"` }
-	_ = readJSON(r, &in)
+	if err := readJSONOptional(r, &in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
 	snap, err := engine.CreateBackup(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note)
 	writeResult(w, snap, err)
 }
@@ -1676,11 +1701,23 @@ func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 }
 
 func isSafeRelativeMigrateDir(from string) bool {
-	if strings.TrimSpace(from) == "" {
+	trimmed := strings.TrimSpace(from)
+	if trimmed == "" || strings.Contains(trimmed, "..") || filepath.IsAbs(trimmed) || filepath.VolumeName(trimmed) != "" || strings.HasPrefix(trimmed, "\\") || strings.HasPrefix(trimmed, "/") {
 		return false
 	}
-	if strings.Contains(from, "..") || filepath.IsAbs(from) || filepath.VolumeName(from) != "" || strings.HasPrefix(from, "\\") || strings.HasPrefix(from, "/") {
+	cwd, err := os.Getwd()
+	if err != nil {
 		return false
+	}
+	joined := filepath.Join(cwd, trimmed)
+	realCwd := cwd
+	if rc, e := filepath.EvalSymlinks(cwd); e == nil {
+		realCwd = rc
+	}
+	if rj, e := filepath.EvalSymlinks(joined); e == nil {
+		if rel, rerr := filepath.Rel(realCwd, rj); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
 	}
 	return true
 }
@@ -1708,7 +1745,10 @@ func (s *Server) handleMigrateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ From string `json:"from"` }
-	_ = readJSON(r, &in)
+	if err := readJSONOptional(r, &in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
 	if in.From == "" {
 		in.From = "config"
 	}
