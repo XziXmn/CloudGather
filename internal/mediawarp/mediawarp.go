@@ -91,9 +91,75 @@ type Service struct {
 	blocked       atomic.Int64
 	subTranscoded atomic.Int64
 
+	proxyLifeMu sync.Mutex
 	proxyMu     sync.Mutex
 	proxyServer *http.Server
 	proxyAddr   string
+}
+
+var mediaWarpURLQueryRe = regexp.MustCompile(`https?://[^\s"']+`)
+
+func redactSensitiveURL(raw string) string {
+	return mediaWarpURLQueryRe.ReplaceAllStringFunc(raw, func(s string) string {
+		if u, err := url.Parse(s); err == nil {
+			changed := false
+			if u.User != nil {
+				u.User = url.User("<redacted>")
+				changed = true
+			}
+			hadQuery := u.RawQuery != ""
+			if hadQuery {
+				u.RawQuery = ""
+				changed = true
+			}
+			if changed {
+				out := u.String()
+				if hadQuery {
+					out += "?<redacted>"
+				}
+				return out
+			}
+		}
+		if idx := strings.IndexByte(s, '?'); idx >= 0 {
+			return s[:idx] + "?<redacted>"
+		}
+		return s
+	})
+}
+
+func isBlockedSSRFIp(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func newSSRFSafeRedirectClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 4 * time.Second}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("DNS lookup failed")
+		}
+		for _, ip := range ips {
+			if isBlockedSSRFIp(ip.IP) {
+				return nil, fmt.Errorf("blocked private or local redirect target")
+			}
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
+	return &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func NewService(db *store.DB) *Service {
@@ -346,9 +412,17 @@ func (s *Service) verifySignature(r *http.Request, mw store.MediaWarpSettings, r
 //   - /play/s/{exp}/{sig}/path/{storageID}/{rel...}
 func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 	s.totalReqs.Add(1)
-	mw, _ := s.db.GetMediaWarpSettings()
+	mw, dbErr := s.db.GetMediaWarpSettings()
+	if dbErr != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if !mw.Enabled {
 		http.Error(w, "302 direct-link gateway disabled", http.StatusServiceUnavailable)
+		return
+	}
+	if mw.SignEnabled && strings.TrimSpace(mw.SignSecret) == "" {
+		http.Error(w, "play signing secret not configured", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -361,6 +435,16 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		expStr, sig, kind, rest := segs[0], segs[1], segs[2], segs[3]
+		if (kind != "id" && kind != "path") || strings.Contains(rest, "\\") {
+			http.Error(w, "invalid signed play kind", http.StatusBadRequest)
+			return
+		}
+		for _, seg := range strings.Split(rest, "/") {
+			if seg == ".." {
+				http.Error(w, "invalid signed play path", http.StatusBadRequest)
+				return
+			}
+		}
 		innerPath := "/play/" + kind + "/" + rest
 		// For ISO path-signed /play/s/.../id/{sid}/{fid}/{filename.iso}, drop trailing filename for canonical check.
 		if kind == "id" {
@@ -370,6 +454,10 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		canonical := path.Clean(innerPath)
+		if !strings.HasPrefix(canonical, "/play/"+kind+"/") {
+			http.Error(w, "invalid signed play canonical path", http.StatusBadRequest)
+			return
+		}
 		if mw.SignEnabled && !(mw.LanBypass && isPrivateIP(r.RemoteAddr)) {
 			exp, err := strconv.ParseInt(expStr, 10, 64)
 			if err != nil || time.Now().Unix() > exp {
@@ -416,12 +504,16 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 
 	target, driverType, rootPath, err := s.resolveCachedURLWithMeta(r.Context(), storageID, relPath, fileID)
 	if err != nil {
-		http.Error(w, "resolve failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "resolve failed: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
 		return
 	}
 	if strings.HasPrefix(target, "file://") {
 		if driverType != "local" {
 			http.Error(w, "remote driver returned disallowed local file scheme", http.StatusBadGateway)
+			return
+		}
+		if strings.TrimSpace(rootPath) == "" {
+			http.Error(w, "local storage root path is empty", http.StatusForbidden)
 			return
 		}
 		lp := strings.TrimPrefix(target, "file://")
@@ -442,12 +534,13 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, safe)
 		return
 	}
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		http.Error(w, "unsupported redirect scheme", http.StatusBadGateway)
+	parsedTarget, perr := url.Parse(target)
+	if perr != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" || strings.ContainsAny(target, "\r\n") {
+		http.Error(w, "unsupported redirect target", http.StatusBadGateway)
 		return
 	}
 	s.redirected302.Add(1)
-	http.Redirect(w, r, target, http.StatusFound)
+	http.Redirect(w, r, parsedTarget.String(), http.StatusFound)
 }
 
 // InvalidateStorage clears cached direct links belonging to a storage ID.
@@ -504,11 +597,22 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 			cacheTTL = 15 * time.Minute
 		}
 		s.cacheMu.Lock()
-		if len(s.cache) > 4096 {
+		if len(s.cache) >= 4096 {
 			now := time.Now()
 			for k, v := range s.cache {
 				if now.After(v.expiresAt) {
 					delete(s.cache, k)
+				}
+			}
+			// Hard cap even if all entries are unexpired to prevent unbounded memory growth.
+			if len(s.cache) >= 4096 {
+				removed := 0
+				for k := range s.cache {
+					delete(s.cache, k)
+					removed++
+					if removed >= 512 {
+						break
+					}
 				}
 			}
 		}
@@ -554,7 +658,10 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 	}
 	addr := fmt.Sprintf("%s:%d", bind, mw.ProxyPort)
 
-	// Swap out old server under lock, then shut down OUTSIDE lock so Stats() never blocks.
+	// Serialize proxy lifecycle transitions cleanly without blocking Stats().
+	s.proxyLifeMu.Lock()
+	defer s.proxyLifeMu.Unlock()
+
 	s.proxyMu.Lock()
 	oldSrv := s.proxyServer
 	s.proxyServer = nil
@@ -581,7 +688,15 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 	s.proxyServer = srv
 	s.proxyAddr = ln.Addr().String()
 	s.proxyMu.Unlock()
-	go func() { _ = srv.Serve(ln) }()
+	go func() {
+		_ = srv.Serve(ln)
+		s.proxyMu.Lock()
+		if s.proxyServer == srv {
+			s.proxyServer = nil
+			s.proxyAddr = ""
+		}
+		s.proxyMu.Unlock()
+	}()
 	return nil
 }
 
@@ -628,9 +743,9 @@ var (
 	reFNTVStream         = regexp.MustCompile(`^/v/api/v1/stream$`)
 
 	reEmbyImage    = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Images(/.*)?$`)
-	reFNTVImage    = regexp.MustCompile(`^/v/api/v1/sys/img/[\d\w]{2}/[\d\w]{2}/[\d\w]+\.[\d\w]+$`)
-	reEmbySubtitle = regexp.MustCompile(`(?i)^(/emby)?/Videos/.+/Subtitles/.+/Stream(\.(ass|ssa|srt|vtt))?$`)
-	reFNTVSubtitle = regexp.MustCompile(`^/v/api/v1/subtitle/dl/[\d\w]+$`)
+	reFNTVImage    = regexp.MustCompile(`^/v/api/v1/sys/img/[\w-]{2}/[\w-]{2}/[\w-]+\.[\w]+$`)
+	reEmbySubtitle = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+(?:/[\w-]+)?/Subtitles/\d+(?:/\d+)?/Stream(\.(ass|ssa|srt|vtt))?$`)
+	reFNTVSubtitle = regexp.MustCompile(`^/v/api/v1/subtitle/dl/[\w-]+$`)
 )
 
 const mwSrcExtQuery = "_mw_src_ext"
@@ -660,8 +775,14 @@ func hasMediaServerCredential(r *http.Request) bool {
 func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) http.Handler {
 	s.ConfigureCaches(mw)
 	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		http.Error(w, "upstream unavailable: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
+	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		resp.Header.Del("Referrer-Policy")
+		if resp.StatusCode != http.StatusOK {
+			return nil
+		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		reqPath := resp.Request.URL.Path
 		// 1. Rewrite Emby/Jellyfin PlaybackInfo JSON (direct play, disable transcode, optional subtitle ASS rewrite)
@@ -670,10 +791,13 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		}
 		// 2. Rewrite FNTV (飞牛影视) ^/v/api/v1/stream$ JSON response (direct_link_qualities.0.url)
 		if strings.Contains(ct, "application/json") && reFNTVStream.MatchString(reqPath) {
-			return s.rewriteFNTVStream(resp, mw)
+			if hasMediaServerCredential(resp.Request) || (mw.LanBypass && isPrivateIP(resp.Request.RemoteAddr)) {
+				return s.rewriteFNTVStream(resp, mw)
+			}
+			return nil
 		}
 		// 3. Patch Emby Web basehtmlplayer.js to allow cross-origin 302 direct-link playback
-		if mw.ForceDirectPlay && reEmbyBaseHTMLPlayer.MatchString(reqPath) {
+		if mw.ForceDirectPlay && strings.Contains(ct, "javascript") && reEmbyBaseHTMLPlayer.MatchString(reqPath) {
 			return rewriteBaseHTMLPlayer(resp)
 		}
 		return nil
@@ -912,7 +1036,7 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 			rp.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "image upstream failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "image upstream failed: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
 		return
 	}
 	writeCachedHTTPResponse(w, r, val.(*CachedResponse), "MISS")
@@ -1010,11 +1134,13 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	}
 	if err != nil {
 		if err == errUpstreamTooLarge {
+			r.URL.Path = upPath
+			r.URL.RawQuery = upQuery
 			r.Host = target.Host
 			rp.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "subtitle upstream failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "subtitle upstream failed: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
 		return
 	}
 	hdrState := "BYPASS"
@@ -1066,7 +1192,7 @@ func (s *Service) rewriteFNTVStream(resp *http.Response, mw store.MediaWarpSetti
 		if qs, ok := data["direct_link_qualities"].([]any); ok && len(qs) > 0 {
 			if q0, ok := qs[0].(map[string]any); ok {
 				if uStr, _ := q0["url"].(string); strings.Contains(uStr, "/play/") {
-					if finalU, ok := s.resolveOwnPlayURL(resp.Request.Context(), uStr); ok {
+					if finalU, ok := s.resolveOwnPlayURL(resp.Request.Context(), uStr, mw); ok {
 						redirectURL, matched = finalU, true
 					}
 				}
@@ -1091,7 +1217,7 @@ func (s *Service) rewriteFNTVStream(resp *http.Response, mw store.MediaWarpSetti
 
 func extractVideoItemID(urlPath string) string {
 	low := strings.ToLower(urlPath)
-	for _, marker := range []string{"/videos/", "/items/"} {
+	for _, marker := range []string{"/videos/", "/items/", "/library/parts/"} {
 		if idx := strings.Index(low, marker); idx >= 0 {
 			rest := urlPath[idx+len(marker):]
 			if slash := strings.Index(rest, "/"); slash > 0 {
@@ -1102,18 +1228,72 @@ func extractVideoItemID(urlPath string) string {
 	return ""
 }
 
-func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string) (string, bool) {
+func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store.MediaWarpSettings) (string, bool) {
+	if !mw.Enabled {
+		return "", false
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return "", false
 	}
-	effPath := u.Path
-	if strings.HasPrefix(effPath, "/play/s/") {
-		segs := strings.SplitN(strings.TrimPrefix(effPath, "/play/s/"), "/", 4)
-		if len(segs) < 4 {
+	// Require matching own BaseURL host (or relative path) so external domains cannot trigger local storage lookups.
+	if u.Host != "" {
+		baseU, berr := url.Parse(strings.TrimSpace(mw.BaseURL))
+		if berr != nil || baseU.Host == "" || !strings.EqualFold(u.Host, baseU.Host) {
 			return "", false
 		}
-		effPath = "/play/" + segs[2] + "/" + segs[3]
+	}
+	effPath := u.Path
+	pathSigned := false
+	if strings.HasPrefix(effPath, "/play/s/") {
+		segs := strings.SplitN(strings.TrimPrefix(effPath, "/play/s/"), "/", 4)
+		if len(segs) < 4 || (segs[2] != "id" && segs[2] != "path") || strings.Contains(segs[3], "\\") {
+			return "", false
+		}
+		for _, seg := range strings.Split(segs[3], "/") {
+			if seg == ".." {
+				return "", false
+			}
+		}
+		innerPath := "/play/" + segs[2] + "/" + segs[3]
+		if segs[2] == "id" {
+			parts := strings.SplitN(segs[3], "/", 3)
+			if len(parts) >= 2 {
+				innerPath = "/play/id/" + parts[0] + "/" + parts[1]
+			}
+		}
+		canonical := path.Clean(innerPath)
+		if !strings.HasPrefix(canonical, "/play/"+segs[2]+"/") {
+			return "", false
+		}
+		if mw.SignEnabled {
+			if strings.TrimSpace(mw.SignSecret) == "" {
+				return "", false
+			}
+			exp, perr := strconv.ParseInt(segs[0], 10, 64)
+			if perr != nil || time.Now().Unix() > exp {
+				return "", false
+			}
+			if !hmac.Equal([]byte(segs[1]), []byte(SignPlayPath(mw.SignSecret, canonical, exp))) {
+				return "", false
+			}
+		}
+		effPath = canonical
+		pathSigned = true
+	}
+	if !pathSigned && mw.SignEnabled {
+		if strings.TrimSpace(mw.SignSecret) == "" {
+			return "", false
+		}
+		expStr := u.Query().Get("exp")
+		sig := u.Query().Get("sig")
+		exp, perr := strconv.ParseInt(expStr, 10, 64)
+		if perr != nil || sig == "" || time.Now().Unix() > exp {
+			return "", false
+		}
+		if !hmac.Equal([]byte(sig), []byte(SignPlayPath(mw.SignSecret, path.Clean(effPath), exp))) {
+			return "", false
+		}
 	}
 	if strings.HasPrefix(effPath, "/play/id/") {
 		parts := strings.SplitN(strings.TrimPrefix(effPath, "/play/id/"), "/", 3)
@@ -1135,13 +1315,13 @@ func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string) (string,
 
 func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string {
 	cur := rawURL
-	c := &http.Client{
-		Timeout: 6 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	visited := map[string]bool{cur: true}
+	c := newSSRFSafeRedirectClient()
 	for hop := 0; hop < 3; hop++ {
+		curURL, err := url.Parse(cur)
+		if err != nil || (curURL.Scheme != "http" && curURL.Scheme != "https") || curURL.User != nil {
+			return cur
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
 		if err != nil {
 			return cur
@@ -1157,23 +1337,53 @@ func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string
 			if loc == "" {
 				return cur
 			}
-			if u, perr := url.Parse(loc); perr == nil && (u.Scheme == "http" || u.Scheme == "https") {
-				cur = u.String()
-				continue
+			locURL, perr := url.Parse(loc)
+			if perr != nil {
+				return cur
 			}
+			nextURL := curURL.ResolveReference(locURL)
+			if (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.Host == "" || nextURL.User != nil {
+				return cur
+			}
+			nextStr := nextURL.String()
+			if visited[nextStr] {
+				return cur
+			}
+			visited[nextStr] = true
+			cur = nextStr
+			continue
 		}
 		break
 	}
 	return cur
 }
 
+func readSafeStrmFirstLine(mediaPath string) (string, bool) {
+	if strings.Contains(mediaPath, "..") {
+		return "", false
+	}
+	info, err := os.Lstat(mediaPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 64<<10 {
+		return "", false
+	}
+	f, err := os.Open(mediaPath)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(raw)), true
+}
+
 func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, mw store.MediaWarpSettings) (string, bool) {
 	if strings.HasSuffix(strings.ToLower(mediaPath), ".strm") {
-		if raw, err := os.ReadFile(mediaPath); err == nil {
-			line := strings.TrimSpace(string(raw))
+		if line, ok := readSafeStrmFirstLine(mediaPath); ok {
 			if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
 				if strings.Contains(line, "/play/") {
-					if target, ok := s.resolveOwnPlayURL(ctx, line); ok {
+					if target, ok := s.resolveOwnPlayURL(ctx, line, mw); ok {
 						if mw.StrmFinalURL {
 							return s.followFinalRedirect(ctx, target), true
 						}
@@ -1187,13 +1397,13 @@ func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, m
 			}
 		}
 	}
-	// Boundary-aware longest-prefix matching for PathMappings.
+	// Boundary-aware longest-prefix matching for PathMappings with traversal guard.
 	var best store.PathMapping
 	bestLen := -1
-	normMedia := strings.ReplaceAll(mediaPath, "\\", "/")
+	normMedia := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(mediaPath, "\\", "/"), "/"))
 	for _, m := range mw.PathMappings {
-		sp := strings.TrimSuffix(strings.ReplaceAll(m.ServerPrefix, "\\", "/"), "/")
-		if sp == "" || m.StorageID == "" {
+		sp := path.Clean("/" + strings.TrimPrefix(strings.TrimSuffix(strings.ReplaceAll(m.ServerPrefix, "\\", "/"), "/"), "/"))
+		if sp == "/" && m.ServerPrefix == "" || m.StorageID == "" {
 			continue
 		}
 		if normMedia == sp || strings.HasPrefix(normMedia, sp+"/") {
@@ -1204,8 +1414,13 @@ func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, m
 		}
 	}
 	if bestLen >= 0 {
-		sp := strings.TrimSuffix(strings.ReplaceAll(best.ServerPrefix, "\\", "/"), "/")
-		rel := path.Clean(strings.TrimSuffix(best.StoragePrefix, "/") + "/" + strings.TrimPrefix(strings.TrimPrefix(normMedia, sp), "/"))
+		sp := path.Clean("/" + strings.TrimPrefix(strings.TrimSuffix(strings.ReplaceAll(best.ServerPrefix, "\\", "/"), "/"), "/"))
+		basePrefix := path.Clean("/" + strings.TrimPrefix(strings.TrimSuffix(strings.ReplaceAll(best.StoragePrefix, "\\", "/"), "/"), "/"))
+		suffix := strings.TrimPrefix(strings.TrimPrefix(normMedia, sp), "/")
+		rel := path.Clean(basePrefix + "/" + suffix)
+		if basePrefix != "/" && rel != basePrefix && !strings.HasPrefix(rel, basePrefix+"/") {
+			return "", false
+		}
 		if u, err := s.resolveCachedURL(ctx, best.StorageID, rel, ""); err == nil && (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) {
 			if mw.StrmFinalURL {
 				return s.followFinalRedirect(ctx, u), true

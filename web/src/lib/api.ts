@@ -194,7 +194,9 @@ export const api = {
   savePlugin: (id: string, enabled: boolean, config: Record<string, any>) =>
     reqJSON<any>(`/api/v2/plugins/${id}`, { method: 'PUT', body: JSON.stringify({ enabled, config }) }),
 
-  saveMediaWarp: (cfg: MediaWarpConfig) =>
+  getMediaWarp: () =>
+    reqJSON<{ settings: MediaWarpConfig; stats: MediaWarpStats; sampleUrl: string }>('/api/v2/mediawarp'),
+  saveMediaWarp: (cfg: Partial<MediaWarpConfig>) =>
     reqJSON<{ settings: MediaWarpConfig; stats: MediaWarpStats; sampleUrl: string; warning?: string }>('/api/v2/mediawarp', {
       method: 'PUT',
       body: JSON.stringify(cfg),

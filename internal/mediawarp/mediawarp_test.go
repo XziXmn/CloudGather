@@ -3,9 +3,11 @@ package mediawarp
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -481,8 +483,11 @@ func TestSubtitleSRTAndVTT2ASSAndEncodings(t *testing.T) {
 	if !strings.Contains(ass, "Style: Default,楷体,20") {
 		t.Fatalf("expected default MediaWarp style in ASS, got:\n%s", ass)
 	}
-	if !strings.Contains(ass, `Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H332211&}第二行{\c}{\i0}`) {
+	if !strings.Contains(ass, `Dialogue: 0,0:00:00.00,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H332211&}第二行{\c}{\i0}`) {
 		t.Fatalf("unexpected converted SRT->ASS dialogue:\n%s", ass)
+	}
+	if !strings.Contains(ass, "PlayResX: 1920") || !strings.Contains(ass, "ScaledBorderAndShadow: yes") {
+		t.Fatalf("missing PlayRes/ScaledBorderAndShadow header in ASS:\n%s", ass)
 	}
 
 	// 2. GB18030 Chinese SRT
@@ -836,5 +841,95 @@ func TestSubtitleEdgeCases(t *testing.T) {
 	assVTT := string(VTT2ASS(vtt, nil))
 	if !strings.Contains(assVTT, "Hi <there>") || strings.Contains(assVTT, "<v Alice>") || strings.Contains(assVTT, "<c.yellow>") {
 		t.Fatalf("expected VTT tags stripped & entities unescaped, got:\n%s", assVTT)
+	}
+}
+
+func TestRound4SecurityAndConcurrencyRegressions(t *testing.T) {
+	// 1. ASS injection & entity newline forgery must be neutralized
+	malicious := []byte("1\n00:00:01,000 --> 00:00:03,000\n{\\p1}fake &#123;\\fnBad&#125;&#10;Dialogue: 0,0:00:00.00,9:00:00.00,Default,,0,0,0,,INJECTED\n")
+	ass := string(SRT2ASS(malicious, []string{"Style: Default,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1", "[Events]\nInjected: 1"}))
+	if strings.Contains(ass, `{\p1}`) || strings.Contains(ass, `{\fnBad}`) || strings.Count(ass, "\nDialogue: ") != 1 || strings.Contains(ass, "Injected: 1") {
+		t.Fatalf("ASS injection/forgery was not blocked:\n%s", ass)
+	}
+
+	// 2. Empty/NOTE-only VTT returns changed=false; STYLE1 cue ID is NOT skipped
+	mw := store.DefaultMediaWarpSettings()
+	mw.SubtitleTranscodeEnabled = true
+	mw.SubtitleVTT2ASS = true
+	if _, _, changed := TranscodeSubtitleToASS([]byte("WEBVTT\n\nNOTE just a comment\n"), mw); changed {
+		t.Fatalf("NOTE-only VTT must not transcode")
+	}
+	vttCueID := []byte("WEBVTT\n\nSTYLE1\n00:01.000 --> 00:02.000\nValid cue\n")
+	if out, _, changed := TranscodeSubtitleToASS(vttCueID, mw); !changed || !strings.Contains(string(out), "Valid cue") {
+		t.Fatalf("STYLE1 cue identifier must not be skipped: changed=%v out=%s", changed, string(out))
+	}
+
+	// 3. Invalid timecodes (mm>=60 or end<=start) are skipped
+	badTime := []byte("1\n00:99:01,000 --> 00:00:02,000\nBad\n\n2\n00:00:05,000 --> 00:00:02,000\nRev\n")
+	if _, _, changed := TranscodeSubtitleToASS(badTime, mw); changed {
+		t.Fatalf("invalid/reversed timecodes must not produce dialogues")
+	}
+
+	// 4. SSRF private IP blocker
+	if !isBlockedSSRFIp(net.ParseIP("127.0.0.1")) || !isBlockedSSRFIp(net.ParseIP("169.254.169.254")) || !isBlockedSSRFIp(net.ParseIP("10.0.0.5")) {
+		t.Fatalf("expected private/link-local IPs to be blocked")
+	}
+	if isBlockedSSRFIp(net.ParseIP("1.1.1.1")) {
+		t.Fatalf("expected public IP 1.1.1.1 to be allowed")
+	}
+
+	// 5. readSafeStrmFirstLine rejects '..' and oversized files
+	if _, ok := readSafeStrmFirstLine("/tmp/../etc/passwd.strm"); ok {
+		t.Fatalf("expected .. path rejected")
+	}
+	bigFile := filepath.Join(t.TempDir(), "big.strm")
+	_ = os.WriteFile(bigFile, bytes.Repeat([]byte("a"), 70<<10), 0o644)
+	if _, ok := readSafeStrmFirstLine(bigFile); ok {
+		t.Fatalf("expected >64KiB .strm rejected")
+	}
+
+	// 6. TieredCache concurrent Get/Set/Clear/Configure under -race & orphaned .tmp cleanup
+	cdir := t.TempDir()
+	tc := NewTieredCache("r4-race", 2, true, cdir, 4)
+	tmpFile := filepath.Join(cdir, ".mw-orphan.tmp")
+	_ = os.WriteFile(tmpFile, []byte("junk"), 0o644)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				k := fmt.Sprintf("k-%d-%d", id, i%8)
+				tc.Set(k, &CachedResponse{StatusCode: 200, Body: []byte("hello"), Header: http.Header{"Content-Type": {"image/jpeg"}}}, time.Hour)
+				_, _ = tc.Get(k)
+				if i%17 == 0 {
+					_ = tc.Clear()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	_ = tc.Clear()
+	if _, err := os.Stat(tmpFile); err == nil {
+		t.Fatalf("expected Clear() to remove orphaned .mw-*.tmp file")
+	}
+
+	// 7. resolveOwnPlayURL blocks external host & invalid signature
+	db, err := store.Open(filepath.Join(t.TempDir(), "mw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := NewService(db)
+	mwOwn := store.DefaultMediaWarpSettings()
+	mwOwn.Enabled = true
+	mwOwn.BaseURL = "http://cirro.local:8086"
+	mwOwn.SignEnabled = true
+	mwOwn.SignSecret = "test-secret"
+	if _, ok := svc.resolveOwnPlayURL(context.Background(), "https://evil.example/play/id/s1/f1", mwOwn); ok {
+		t.Fatalf("external host /play/ URL must not be resolved")
+	}
+	if _, ok := svc.resolveOwnPlayURL(context.Background(), "http://cirro.local:8086/play/s/0/BAD/id/s1/f1", mwOwn); ok {
+		t.Fatalf("expired/invalid signed /play/ URL must not be resolved")
 	}
 }

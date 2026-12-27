@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,6 +35,7 @@ var cacheKeyIgnoreQuery = map[string]bool{
 	"starttimeticks":        true,
 	"x-playback-session-id": true,
 	"playsessionid":         true,
+	"x-plex-token":          true,
 	"tag":                   true,
 }
 
@@ -227,7 +229,9 @@ type TieredCache struct {
 	memHits      atomic.Int64
 	diskHits     atomic.Int64
 	misses       atomic.Int64
+	epoch        atomic.Uint64
 	evicting     atomic.Bool
+	needReEvict  atomic.Bool
 }
 
 func NewTieredCache(name string, maxMemMB int, diskEnabled bool, diskDir string, maxDiskMB int) *TieredCache {
@@ -251,18 +255,23 @@ func (c *TieredCache) Configure(maxMemMB int, diskEnabled bool, diskDir string, 
 	}
 	cleanDir := strings.TrimSpace(diskDir)
 	c.mu.Lock()
+	c.epoch.Add(1)
 	c.maxMemBytes = int64(maxMemMB) << 20
 	c.diskEnabled = diskEnabled && cleanDir != "" && maxDiskMB > 0
 	c.diskDir = cleanDir
 	c.maxDiskBytes = int64(maxDiskMB) << 20
+	maxDisk := c.maxDiskBytes
 	c.evictMemLocked()
 	enabled := c.diskEnabled
 	dir := c.diskDir
 	c.mu.Unlock()
 
 	if enabled && dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+		_ = os.MkdirAll(dir, 0o700)
 		c.scanDiskStats(dir)
+		if maxDisk > 0 && c.diskBytes.Load() > maxDisk {
+			go c.evictDiskIfNeeded()
+		}
 	} else {
 		c.diskBytes.Store(0)
 		c.diskEntries.Store(0)
@@ -369,6 +378,7 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 	}
 	diskEnabled := c.diskEnabled
 	diskDir := c.diskDir
+	startEpoch := c.epoch.Load()
 	c.mu.Unlock()
 
 	if diskEnabled && diskDir != "" {
@@ -380,19 +390,30 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 			resp, derr := decodeDiskCache(raw)
 			if derr != nil || !now.Before(resp.ExpiresAt) {
 				c.diskMu.Lock()
-				if info, serr := os.Stat(fp); serr == nil {
-					if os.Remove(fp) == nil {
-						c.addDiskDelta(-info.Size(), -1)
+				if c.epoch.Load() == startEpoch {
+					if info, serr := os.Stat(fp); serr == nil {
+						if os.Remove(fp) == nil {
+							c.addDiskDelta(-info.Size(), -1)
+						}
 					}
 				}
 				c.diskMu.Unlock()
-			} else {
+			} else if c.epoch.Load() == startEpoch {
 				_ = os.Chtimes(fp, now, now)
 				c.mu.Lock()
-				c.putMemLocked(key, resp)
+				if c.epoch.Load() == startEpoch {
+					c.putMemLocked(key, resp)
+				}
 				c.mu.Unlock()
 				c.diskHits.Add(1)
-				return resp, "HIT-DISK"
+				return &CachedResponse{
+					StatusCode: resp.StatusCode,
+					Header:     cloneCleanHeader(resp.Header),
+					ETag:       resp.ETag,
+					Body:       resp.Body,
+					StoredAt:   resp.StoredAt,
+					ExpiresAt:  resp.ExpiresAt,
+				}, "HIT-DISK"
 			}
 		}
 	}
@@ -441,6 +462,7 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	}
 
 	c.mu.Lock()
+	startEpoch := c.epoch.Load()
 	c.putMemLocked(key, clean)
 	diskEnabled := c.diskEnabled
 	diskDir := c.diskDir
@@ -456,10 +478,14 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	}
 	fp := c.diskPathFor(diskDir, key)
 	parent := filepath.Dir(fp)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return
 	}
 	c.diskMu.Lock()
+	if c.epoch.Load() != startEpoch {
+		c.diskMu.Unlock()
+		return
+	}
 	var oldSize int64
 	existed := false
 	if info, serr := os.Stat(fp); serr == nil {
@@ -505,7 +531,7 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	c.diskMu.Unlock()
 
 	if needEvict {
-		go c.evictDiskIfNeeded(diskDir, maxDiskBytes)
+		go c.evictDiskIfNeeded()
 	}
 }
 
@@ -515,30 +541,50 @@ func readDiskCacheMetaOnly(p string) (diskCacheMeta, bool) {
 		return diskCacheMeta{}, false
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < 8 {
+		return diskCacheMeta{}, false
+	}
 	var hdr [8]byte
-	if _, err := f.Read(hdr[:]); err != nil || string(hdr[:4]) != diskCacheMagic {
+	if _, err := io.ReadFull(f, hdr[:]); err != nil || string(hdr[:4]) != diskCacheMagic {
 		return diskCacheMeta{}, false
 	}
 	metaLen := binary.BigEndian.Uint32(hdr[4:8])
-	if metaLen == 0 || metaLen > diskMetaMaxBytes {
+	if metaLen == 0 || metaLen > diskMetaMaxBytes || info.Size() < int64(8+metaLen) {
 		return diskCacheMeta{}, false
 	}
 	metaBytes := make([]byte, metaLen)
-	if n, err := f.Read(metaBytes); err != nil || uint32(n) != metaLen {
+	if _, err := io.ReadFull(f, metaBytes); err != nil {
 		return diskCacheMeta{}, false
 	}
 	var meta diskCacheMeta
-	if json.Unmarshal(metaBytes, &meta) != nil {
+	if json.Unmarshal(metaBytes, &meta) != nil || meta.StatusCode < 100 || meta.StatusCode > 599 {
 		return diskCacheMeta{}, false
 	}
 	return meta, true
 }
 
-func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
+func (c *TieredCache) evictDiskIfNeeded() {
 	if !c.evicting.CompareAndSwap(false, true) {
+		c.needReEvict.Store(true)
 		return
 	}
-	defer c.evicting.Store(false)
+	defer func() {
+		c.evicting.Store(false)
+		if c.needReEvict.Swap(false) {
+			go c.evictDiskIfNeeded()
+		}
+	}()
+
+	c.mu.Lock()
+	dir := c.diskDir
+	maxDiskBytes := c.maxDiskBytes
+	enabled := c.diskEnabled
+	startEpoch := c.epoch.Load()
+	c.mu.Unlock()
+	if !enabled || dir == "" || maxDiskBytes <= 0 {
+		return
+	}
 
 	target := maxDiskBytes * cacheEvictTargetRatio / 100
 	now := time.Now()
@@ -549,13 +595,26 @@ func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
 	}
 	c.diskMu.Lock()
 	defer c.diskMu.Unlock()
+	if c.epoch.Load() != startEpoch {
+		return
+	}
 
 	var files []fileMeta
 	var totalBytes int64
 	var totalCount int64
 
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), diskCacheExt) {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		nm := d.Name()
+		if strings.HasPrefix(nm, ".mw-") && strings.HasSuffix(nm, ".tmp") {
+			if info, serr := d.Info(); serr == nil && now.Sub(info.ModTime()) > 5*time.Minute {
+				_ = os.Remove(p)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(nm, diskCacheExt) {
 			return nil
 		}
 		info, serr := d.Info()
@@ -598,9 +657,10 @@ func (c *TieredCache) evictDiskIfNeeded(dir string, maxDiskBytes int64) {
 	c.diskEntries.Store(totalCount)
 }
 
-// Clear wipes both L1 memory and L2 disk entries.
+// Clear wipes both L1 memory and L2 disk entries (including orphaned .mw-*.tmp files).
 func (c *TieredCache) Clear() error {
 	c.mu.Lock()
+	c.epoch.Add(1)
 	c.lru.Init()
 	c.items = make(map[string]*list.Element)
 	c.memBytes = 0
@@ -613,7 +673,8 @@ func (c *TieredCache) Clear() error {
 			if err != nil || d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(d.Name(), diskCacheExt) {
+			nm := d.Name()
+			if strings.HasSuffix(nm, diskCacheExt) || (strings.HasPrefix(nm, ".mw-") && strings.HasSuffix(nm, ".tmp")) {
 				_ = os.Remove(p)
 			}
 			return nil

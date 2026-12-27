@@ -42,6 +42,8 @@ export function App() {
     setRoute,
     schedulerRunning,
     cleanupQueue,
+    systemSettings,
+    backendOnline,
   } = useApp()
 
   const hasCleanupDot = cleanupQueue.some(c => c.status === 'ready')
@@ -84,6 +86,10 @@ export function App() {
         <form
           onSubmit={async e => {
             e.preventDefault()
+            if (!loginPw.trim()) {
+              toast.error('请输入管理密码')
+              return
+            }
             setLoginBusy(true)
             try {
               await api.login(loginPw)
@@ -106,7 +112,19 @@ export function App() {
             {loginBusy ? '验证中...' : '登录'}
           </KButton>
         </form>
-        <Toaster position="bottom-center" richColors closeButton />
+        <Toaster
+          position="bottom-center"
+          theme={palette === 'dark' ? 'dark' : 'light'}
+          richColors
+          closeButton
+          toastOptions={{
+            style: {
+              background: 'hsl(var(--card))',
+              color: 'hsl(var(--foreground))',
+              border: '1px solid hsl(var(--border))',
+            },
+          }}
+        />
       </div>
     )
   }
@@ -137,6 +155,14 @@ export function App() {
                 )}
               />
             </span>
+            {!backendOnline && (
+              <span
+                title="未连接到后端服务，当前展示为本地演示数据"
+                className="hidden rounded-md border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[11px] font-medium warning-text sm:inline-flex"
+              >
+                演示模式
+              </span>
+            )}
           </div>
 
           {/* Center: 5 Minimalist Nav Tabs with Spring Sliding Indicator */}
@@ -172,13 +198,13 @@ export function App() {
 
           {/* Right: 4 Palette Swatches + optional Logout */}
           <div className="flex items-center gap-2">
-            {authEnabled && (
+            {(authEnabled || Boolean(systemSettings.authEnabled)) && (
               <button
                 type="button"
                 title="退出登录"
                 onClick={async () => {
                   try { await api.logout() } catch { /* ignore */ }
-                  setAuthNeeded(true)
+                  window.location.reload()
                 }}
                 className="pressable rounded-lg border border-border bg-card px-2.5 py-1 text-[12px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
               >
@@ -205,7 +231,7 @@ export function App() {
                   )}
                 >
                   <span
-                    className="h-3.5 w-3.5 rounded-full border border-black/10"
+                    className="h-3.5 w-3.5 rounded-full border border-foreground/20 dark:border-white/25"
                     style={{ background: p.swatch }}
                   />
                 </button>
@@ -268,6 +294,8 @@ export function App() {
 
       <Toaster
         position="bottom-center"
+        theme={palette === 'dark' ? 'dark' : 'light'}
+        mobileOffset={{ bottom: 72 }}
         richColors
         closeButton
         toastOptions={{

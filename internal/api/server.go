@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -1045,9 +1046,16 @@ func (s *Server) handleMediaWarpCacheClear(w http.ResponseWriter, r *http.Reques
 	var in struct {
 		Scope string `json:"scope"`
 	}
-	_ = readJSON(r, &in)
+	if err := readJSON(r, &in); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
 	if in.Scope == "" {
 		in.Scope = "all"
+	}
+	if in.Scope != "all" && in.Scope != "image" && in.Scope != "subtitle" {
+		writeJSON(w, 400, map[string]string{"error": "无效的清理范围，仅支持 all/image/subtitle"})
+		return
 	}
 	if err := s.MediaWarp.ClearCache(in.Scope); err != nil {
 		writeResult(w, nil, err)
@@ -1216,12 +1224,28 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	if in.AdminPassword != "" && in.AdminPassword != prev.AdminPassword {
+	in.AdminPassword = strings.TrimSpace(in.AdminPassword)
+	pwChanged := in.AdminPassword != "" && in.AdminPassword != prev.AdminPassword
+	if pwChanged {
 		in.AdminPassword = store.HashPassword(in.AdminPassword)
 	}
 	if err := s.DB.SaveSystemSettings(in); err != nil {
 		writeResult(w, nil, err)
 		return
+	}
+	if pwChanged {
+		s.clearSessions()
+	}
+	if in.AuthEnabled && in.AdminPassword != "" && (pwChanged || !prev.AuthEnabled) {
+		sid := s.createSession()
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    sid,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   7 * 24 * 3600,
+		})
 	}
 	_ = s.Scheduler.Reload()
 	in.AdminPassword = ""
@@ -1320,7 +1344,11 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Source == "bangumi" {
 		res, err := engine.IdentifyBangumi(r.Context(), sys.BangumiToken, sys.ProxyURL, in.Query)
-		writeResult(w, map[string]any{"results": res}, err)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"results": res})
 		return
 	}
 	res, err := engine.IdentifyTMDB(r.Context(), sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
@@ -1329,7 +1357,7 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"missingKey": true, "error": err.Error(), "results": []any{}})
 			return
 		}
-		writeResult(w, nil, err)
+		writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 		return
 	}
 	writeJSON(w, 200, map[string]any{"results": res})

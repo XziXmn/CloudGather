@@ -18,11 +18,15 @@ import (
 )
 
 const (
-	ASSHeader1 = `[Script Info]
+	maxSubtitleTranscodeBytes = 16 << 20
+	ASSHeader1                = `[Script Info]
 ; This is an Advanced Sub Station Alpha v4+ script.
 Title:
 ScriptType: v4.00+
 Collisions: Normal
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
 PlayDepth: 0
 
 [V4+ Styles]`
@@ -31,6 +35,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 )
 
 var (
+	reASSInfoHead   = regexp.MustCompile(`(?im)^\[script info\]`)
+	reASSEventsHead = regexp.MustCompile(`(?im)^\[events\]`)
 	reSRTDetect     = regexp.MustCompile(`(?m)^(?:\d+\s*\n)?-?\d{1,2}:\d{2}:\d{2},\d{1,3}\s*-->\s*-?\d{1,2}:\d{2}:\d{2},\d{1,3}`)
 	reVTTTimeDetect = regexp.MustCompile(`(?m)^(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}`)
 	reCueTimeRange  = regexp.MustCompile(`(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})\s*-->\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})`)
@@ -113,34 +119,54 @@ func normalizeNewlines(b []byte) string {
 	return strings.ReplaceAll(s, "\r", "\n")
 }
 
-// IsASS reports whether content already appears to be an ASS/SSA script.
-func IsASS(content []byte) bool {
-	low := strings.ToLower(normalizeNewlines(content))
-	return strings.Contains(low, "[script info]") && strings.Contains(low, "[events]")
+func isASSNorm(norm string) bool {
+	head := norm
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	return reASSInfoHead.MatchString(head) && reASSEventsHead.MatchString(norm)
 }
 
-// IsSRT reports whether content matches standard or unnumbered SubRip cue structure.
-func IsSRT(content []byte) bool {
-	if len(content) == 0 || IsASS(content) {
+// IsASS reports whether content already appears to be an ASS/SSA script.
+func IsASS(content []byte) bool {
+	return isASSNorm(normalizeNewlines(content))
+}
+
+func isSRTNorm(norm string) bool {
+	if norm == "" || isASSNorm(norm) {
 		return false
 	}
-	norm := normalizeNewlines(content)
 	if strings.HasPrefix(strings.TrimSpace(norm), "WEBVTT") {
 		return false
 	}
 	return reSRTDetect.MatchString(norm)
 }
 
-// IsVTT reports whether content matches WebVTT structure.
-func IsVTT(content []byte) bool {
-	if len(content) == 0 || IsASS(content) {
+// IsSRT reports whether content matches standard or unnumbered SubRip cue structure.
+func IsSRT(content []byte) bool {
+	if len(content) == 0 {
 		return false
 	}
-	norm := strings.TrimSpace(normalizeNewlines(content))
-	if strings.HasPrefix(norm, "WEBVTT") {
+	return isSRTNorm(normalizeNewlines(content))
+}
+
+func isVTTNorm(norm string) bool {
+	if norm == "" || isASSNorm(norm) {
+		return false
+	}
+	trimmed := strings.TrimSpace(norm)
+	if strings.HasPrefix(trimmed, "WEBVTT") {
 		return true
 	}
-	return reVTTTimeDetect.MatchString(norm)
+	return reVTTTimeDetect.MatchString(trimmed)
+}
+
+// IsVTT reports whether content matches WebVTT structure.
+func IsVTT(content []byte) bool {
+	if len(content) == 0 {
+		return false
+	}
+	return isVTTNorm(normalizeNewlines(content))
 }
 
 func isAllDigits(s string) bool {
@@ -155,21 +181,48 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func formatASSTime(hourPart, mmss, millis string) string {
+func parseASSTimeToCS(hourPart, mmss, millis string) (csTotal int, formatted string, ok bool) {
+	negative := strings.HasPrefix(hourPart, "-")
 	h := 0
 	if hourPart != "" {
-		hp := strings.TrimSuffix(hourPart, ":")
-		if n, err := strconv.Atoi(hp); err == nil && n > 0 {
+		hp := strings.TrimPrefix(strings.TrimSuffix(hourPart, ":"), "-")
+		if n, err := strconv.Atoi(hp); err == nil {
 			h = n
 		}
 	}
-	// Pad 1-2 digit milliseconds on the right so ".5" -> ".50", ".259" -> ".25".
+	parts := strings.Split(mmss, ":")
+	if len(parts) != 2 {
+		return 0, "", false
+	}
+	mm, err1 := strconv.Atoi(parts[0])
+	ss, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || mm < 0 || mm >= 60 || ss < 0 || ss >= 60 {
+		return 0, "", false
+	}
+	if negative {
+		return 0, "0:00:00.00", true
+	}
 	padded := millis + "000"
-	cs := padded[:2]
-	return strconv.Itoa(h) + ":" + mmss + "." + cs
+	cs, _ := strconv.Atoi(padded[:2])
+	total := ((h*60+mm)*60+ss)*100 + cs
+	return total, strconv.Itoa(h) + ":" + mmss + "." + padded[:2], true
 }
 
 func convertSubtitleTextToASS(text string) string {
+	// Strip literal control characters and escape ASS override braces BEFORE generating trusted tags.
+	text = strings.ReplaceAll(text, "\x00", "")
+	text = strings.ReplaceAll(text, "{", "｛")
+	text = strings.ReplaceAll(text, "}", "｝")
+	// Decode HTML entities first so encoded braces/newlines cannot bypass sanitization.
+	text = html.UnescapeString(text)
+	text = strings.ReplaceAll(text, "\u00a0", " ")
+	text = strings.ReplaceAll(text, "\x00", "")
+	text = strings.ReplaceAll(text, "\r\n", `\N`)
+	text = strings.ReplaceAll(text, "\n", `\N`)
+	text = strings.ReplaceAll(text, "\r", `\N`)
+	text = strings.ReplaceAll(text, "{", "｛")
+	text = strings.ReplaceAll(text, "}", "｝")
+
 	text = reBRTag.ReplaceAllString(text, `\N`)
 	text = reStyleTagStart.ReplaceAllStringFunc(text, func(m string) string {
 		if len(m) < 3 {
@@ -185,20 +238,34 @@ func convertSubtitleTextToASS(text string) string {
 	})
 	text = reFontColor8.ReplaceAllString(text, `{\c&H$3$2$1&}`)
 	text = reFontColor6.ReplaceAllString(text, `{\c&H$3$2$1&}`)
-	// Reset color back to style default so color doesn't bleed across remaining text.
 	text = reFontTagEnd.ReplaceAllString(text, `{\c}`)
-	// Strip remaining WebVTT / unknown font tags cleanly.
 	text = reResidualVTT.ReplaceAllString(text, "")
-	// Decode HTML entities (&amp;, &lt;, &gt;, &quot;, &#39;, &nbsp;).
-	text = html.UnescapeString(text)
-	text = strings.ReplaceAll(text, "\u00a0", " ")
 	return text
 }
 
-func buildASSDocument(dialogues [][3]string, style []string) []byte {
+func sanitizeASSStyleLines(style []string) []string {
 	if len(style) == 0 {
-		style = store.DefaultSubtitleASSStyle()
+		return store.DefaultSubtitleASSStyle()
 	}
+	safe := make([]string, 0, len(style))
+	for _, raw := range style {
+		ln := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", ""), "\n", ""))
+		if ln == "" || strings.Contains(ln, "[") {
+			continue
+		}
+		low := strings.ToLower(ln)
+		if strings.HasPrefix(low, "format:") || strings.HasPrefix(low, "style:") || strings.HasPrefix(ln, ";") {
+			safe = append(safe, ln)
+		}
+	}
+	if len(safe) == 0 {
+		return store.DefaultSubtitleASSStyle()
+	}
+	return safe
+}
+
+func buildASSDocument(dialogues [][3]string, style []string) []byte {
+	style = sanitizeASSStyleLines(style)
 	var out bytes.Buffer
 	out.Grow(16 * 1024)
 	out.WriteString(ASSHeader1)
@@ -224,15 +291,15 @@ func parseCueLine(line string) (startASS, endASS string, ok bool) {
 	if m == nil {
 		return "", "", false
 	}
-	return formatASSTime(m[1], m[2], m[3]), formatASSTime(m[4], m[5], m[6]), true
+	sCS, sStr, ok1 := parseASSTimeToCS(m[1], m[2], m[3])
+	eCS, eStr, ok2 := parseASSTimeToCS(m[4], m[5], m[6])
+	if !ok1 || !ok2 || eCS <= sCS {
+		return "", "", false
+	}
+	return sStr, eStr, true
 }
 
-// SRT2ASS converts SubRip subtitles to ASS with upstream MediaWarp default styling.
-// It splits cues cleanly on blank lines so numeric dialogue lines are preserved,
-// handles unnumbered SRT, trailing orphan sequence numbers, 1-3 digit millis,
-// negative timestamps, HTML entities, and legacy encodings (GB18030 / UTF-16).
-func SRT2ASS(srtText []byte, style []string) []byte {
-	norm := normalizeNewlines(srtText)
+func srt2ASSFromNorm(norm string, style []string) ([]byte, int) {
 	rawLines := strings.Split(norm, "\n")
 
 	var dialogues [][3]string
@@ -265,7 +332,6 @@ func SRT2ASS(srtText []byte, style []string) []byte {
 			flushBlock()
 			continue
 		}
-		// Handle compact SRT cues missing blank lines between entries when an index+timestamp starts.
 		if isAllDigits(ln) && len(block) > 0 {
 			block = append(block, ln)
 			continue
@@ -285,13 +351,25 @@ func SRT2ASS(srtText []byte, style []string) []byte {
 		block = append(block, ln)
 	}
 	flushBlock()
-	return buildASSDocument(dialogues, style)
+	return buildASSDocument(dialogues, style), len(dialogues)
 }
 
-// VTT2ASS converts WebVTT subtitles to ASS, stripping WEBVTT headers, NOTE/STYLE/REGION blocks,
-// inline VTT cue tags, and cue positioning settings while normalizing MM:SS.mmm timestamps.
-func VTT2ASS(vttText []byte, style []string) []byte {
-	norm := normalizeNewlines(vttText)
+// SRT2ASS converts SubRip subtitles to ASS with upstream MediaWarp default styling.
+func SRT2ASS(srtText []byte, style []string) []byte {
+	out, _ := srt2ASSFromNorm(normalizeNewlines(srtText), style)
+	return out
+}
+
+func isVTTHeaderBlock(ln string) bool {
+	for _, kw := range []string{"WEBVTT", "NOTE", "STYLE", "REGION"} {
+		if ln == kw || strings.HasPrefix(ln, kw+" ") || strings.HasPrefix(ln, kw+"\t") {
+			return true
+		}
+	}
+	return false
+}
+
+func vtt2ASSFromNorm(norm string, style []string) ([]byte, int) {
 	rawLines := strings.Split(norm, "\n")
 
 	var dialogues [][3]string
@@ -319,7 +397,7 @@ func VTT2ASS(vttText []byte, style []string) []byte {
 			continue
 		}
 		if curStart == "" {
-			if strings.HasPrefix(ln, "WEBVTT") || strings.HasPrefix(ln, "NOTE") || strings.HasPrefix(ln, "STYLE") || strings.HasPrefix(ln, "REGION") {
+			if isVTTHeaderBlock(ln) {
 				skipBlock = true
 				continue
 			}
@@ -337,20 +415,39 @@ func VTT2ASS(vttText []byte, style []string) []byte {
 		curText = append(curText, ln)
 	}
 	flush()
-	return buildASSDocument(dialogues, style)
+	return buildASSDocument(dialogues, style), len(dialogues)
+}
+
+// VTT2ASS converts WebVTT subtitles to ASS, stripping WEBVTT headers, NOTE/STYLE/REGION blocks,
+// inline VTT cue tags, and cue positioning settings while normalizing MM:SS.mmm timestamps.
+func VTT2ASS(vttText []byte, style []string) []byte {
+	out, _ := vtt2ASSFromNorm(normalizeNewlines(vttText), style)
+	return out
 }
 
 // TranscodeSubtitleToASS converts SRT/VTT payloads to ASS when enabled by settings.
 // Returns (output, "srt2ass"|"vtt2ass"|"", changed).
 func TranscodeSubtitleToASS(raw []byte, mw store.MediaWarpSettings) ([]byte, string, bool) {
-	if !mw.SubtitleTranscodeEnabled || len(raw) == 0 || IsASS(raw) {
+	if !mw.SubtitleTranscodeEnabled || len(raw) == 0 || len(raw) > maxSubtitleTranscodeBytes {
 		return raw, "", false
 	}
-	if mw.SubtitleSRT2ASS && IsSRT(raw) {
-		return SRT2ASS(raw, mw.SubtitleASSStyle), "srt2ass", true
+	norm := normalizeNewlines(raw)
+	if isASSNorm(norm) {
+		return raw, "", false
 	}
-	if mw.SubtitleVTT2ASS && IsVTT(raw) {
-		return VTT2ASS(raw, mw.SubtitleASSStyle), "vtt2ass", true
+	if mw.SubtitleSRT2ASS && isSRTNorm(norm) {
+		out, n := srt2ASSFromNorm(norm, mw.SubtitleASSStyle)
+		if n == 0 {
+			return raw, "", false
+		}
+		return out, "srt2ass", true
+	}
+	if mw.SubtitleVTT2ASS && isVTTNorm(norm) {
+		out, n := vtt2ASSFromNorm(norm, mw.SubtitleASSStyle)
+		if n == 0 {
+			return raw, "", false
+		}
+		return out, "vtt2ass", true
 	}
 	return raw, "", false
 }

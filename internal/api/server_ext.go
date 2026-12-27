@@ -175,13 +175,17 @@ func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	servers, _ := s.DB.ListMediaServers()
-	for _, srv := range servers {
+	for i, srv := range servers {
 		if srv.ID == in.ID {
 			ms, err := engine.TestMediaServer(r.Context(), srv)
 			if err != nil {
-				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+				servers[i].Status = "idle"
+				_ = s.DB.SaveMediaServers(servers)
+				writeJSON(w, 200, map[string]any{"ok": false, "error": engine.SanitizeErrForLog(err)})
 				return
 			}
+			servers[i].Status = "online"
+			_ = s.DB.SaveMediaServers(servers)
 			writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)})
 			return
 		}
@@ -570,9 +574,16 @@ func (s *Server) registerExtendedBusOps() {
 			var in struct {
 				Scope string `json:"scope"`
 			}
-			_ = json.Unmarshal(raw, &in)
+			if len(raw) > 0 && string(raw) != "null" {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, fmt.Errorf("参数 JSON 格式无效：%w", err)
+				}
+			}
 			if in.Scope == "" {
 				in.Scope = "all"
+			}
+			if in.Scope != "all" && in.Scope != "image" && in.Scope != "subtitle" {
+				return nil, fmt.Errorf("无效的清理范围，仅支持 all/image/subtitle")
 			}
 			if err := s.MediaWarp.ClearCache(in.Scope); err != nil {
 				return nil, err
