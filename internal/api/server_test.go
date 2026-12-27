@@ -56,6 +56,12 @@ func TestAPISecurityAndEndToEndFlows(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/v2/library/audit?dir=../../etc", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET library audit, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/library/audit?dir=../../etc", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on library audit traversal, got %d", rec.Code)
 	}
@@ -294,7 +300,7 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPut, "/api/v2/plugins/ext_audit", strings.NewReader(`{"enabled":false,"config":{"auditDir":""}}`))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	req = httptest.NewRequest(http.MethodGet, "/api/v2/library/audit", nil)
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/library/audit", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -383,5 +389,28 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after lowercase bearer logout, got %d", rec.Code)
+	}
+
+	// 11. Unicode case-fold bypass ("adminPa\u017fsword") must NOT clear AdminPassword
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"BearerCaseTest123"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
+
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", strings.NewReader("{\"adminPa\u017fsword\":\"\"}"))
+	req.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	sysAfterFold, _ := db.GetSystemSettings()
+	if sysAfterFold.AdminPassword == "" || !store.VerifyPassword("BearerCaseTest123", sysAfterFold.AdminPassword) {
+		t.Fatalf("Unicode long-s bypass cleared AdminPassword!")
+	}
+
+	// 12. /api/v2/health must NOT leak mediawarp proxy topology when unauthenticated
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/health", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), "proxyUpstream") {
+		t.Fatalf("/api/v2/health leaked internal proxy info: %d %s", rec.Code, rec.Body.String())
 	}
 }

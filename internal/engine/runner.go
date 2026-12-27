@@ -67,6 +67,7 @@ type Runner struct {
 	db      *store.DB
 	emit    EventFunc
 	mu      sync.Mutex
+	wg      sync.WaitGroup
 	running map[string]context.CancelFunc
 	queues  map[string][]queuedRun
 }
@@ -111,6 +112,39 @@ func (r *Runner) Cancel(pipelineID string) bool {
 	return len(dropped) > 0
 }
 
+// Shutdown cancels all running and queued pipelines and waits until active runs persist their final state.
+func (r *Runner) Shutdown(ctx context.Context) {
+	r.mu.Lock()
+	var dropped []queuedRun
+	for pid, q := range r.queues {
+		dropped = append(dropped, q...)
+		delete(r.queues, pid)
+	}
+	cancels := make([]context.CancelFunc, 0, len(r.running))
+	for _, cancel := range r.running {
+		cancels = append(cancels, cancel)
+	}
+	r.mu.Unlock()
+
+	for _, qr := range dropped {
+		qr.rec.Status = "cancelled"
+		qr.rec.Detail = "服务停止，排队任务已取消"
+		_ = r.db.FinishRun(qr.rec)
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 // HasActiveRuns returns true if any pipeline is currently executing.
 func (r *Runner) HasActiveRuns() bool {
 	r.mu.Lock()
@@ -151,18 +185,19 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		}
 		rec.Status = "queued"
 		rec.Detail = "任务运行中，已自动加入串行队列"
-		_ = r.db.CreateRun(rec)
 		r.queues[pipelineID] = append(r.queues[pipelineID], queuedRun{
 			ctx: ctx, pipelineID: pipelineID, triggerSource: triggerSource,
 			subpath: subpath, forceOverwrite: forceOverwrite, overrides: overrides, rec: rec,
 		})
 		r.mu.Unlock()
+		_ = r.db.CreateRun(rec)
+		r.emit("run", rec)
 		return rec, nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.running[pipelineID] = cancel
-	_ = r.db.CreateRun(rec)
 	r.mu.Unlock()
+	_ = r.db.CreateRun(rec)
 
 	drainNext := func() {
 		r.mu.Lock()
@@ -197,7 +232,11 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		}
 		next.rec.Status = "running"
 		_ = r.db.MarkRunRunning(next.rec.ID)
-		go r.runLoop(nextCtx, nextCancel, nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides)
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			r.runLoop(nextCtx, nextCancel, nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides)
+		}()
 	}
 
 	if syncMode {
@@ -206,7 +245,9 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		drainNext()
 		return res, nil
 	}
+	r.wg.Add(1)
 	go func() {
+		defer r.wg.Done()
 		_ = r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
 		cancel()
 		drainNext()
@@ -663,32 +704,40 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 							if srcSt.DriverType == "local" {
 								if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
 									// Only hash local file when deferred cleanup verification is enabled.
+									var hashErr error
 									if p.Backup.CleanEnabled {
-										localHash, _ = fileSHA256Ctx(ctx, resolvedSrc)
+										localHash, hashErr = fileSHA256Ctx(ctx, resolvedSrc)
+										if hashErr != nil {
+											r.log(rec.ID, p.ID, p.Name, "warn", "计算源文件校验哈希失败，已跳过延迟清理入队："+f.Name)
+										}
 									}
-									// Atomic temp-link + rename when both sides are local.
+									// Atomic temp-link + rename when both sides are local (re-verify MountGuard).
 									if dstSt.DriverType == "local" && (p.Backup.WriteMode == "hardlink" || p.Backup.WriteMode == "symlink") {
-										if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
-											_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
-											tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
-											_ = os.Remove(tmpDst)
-											var linkErr error
-											if p.Backup.WriteMode == "hardlink" {
-												linkErr = os.Link(resolvedSrc, tmpDst)
-											} else {
-												linkErr = os.Symlink(resolvedSrc, tmpDst)
-											}
-											if linkErr == nil {
-												if err := os.Rename(tmpDst, resolvedDst); err == nil {
-													sz = f.SizeByte
-													done = true
+										if _, pingErr := dstDrv.Ping(ctx); pingErr == nil {
+											if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
+												_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
+												tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
+												_ = os.Remove(tmpDst)
+												var linkErr error
+												if p.Backup.WriteMode == "hardlink" {
+													linkErr = os.Link(resolvedSrc, tmpDst)
 												} else {
-													_ = os.Remove(tmpDst)
+													linkErr = os.Symlink(resolvedSrc, tmpDst)
+												}
+												if linkErr == nil {
+													if err := os.Rename(tmpDst, resolvedDst); err == nil {
+														sz = f.SizeByte
+														done = true
+													} else {
+														_ = os.Remove(tmpDst)
+													}
+												}
+												if !done {
+													r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
 												}
 											}
-											if !done {
-												r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
-											}
+										} else {
+											r.log(rec.ID, p.ID, p.Name, "warn", "目标存储挂载校验失败，跳过硬链/软链写入："+f.Name)
 										}
 									}
 								}
@@ -705,7 +754,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 										lastErr = err
 									} else {
 										sz = readSz
-										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, forceOverwrite || p.Backup.ForceOverwrite)
+										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, forceOverwrite || p.Backup.ForceOverwrite || p.Backup.IfSizeDiff || p.Backup.IfNewer)
 										_ = rc.Close()
 										lastErr = werr
 									}
@@ -737,6 +786,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 							if p.Backup.CleanEnabled && srcSt.DriverType == "local" {
 								if p.Backup.WriteMode == "symlink" {
 									r.log(rec.ID, p.ID, p.Name, "warn", "软链接模式下已跳过源盘延迟清理入队，防止生成死链："+f.Name)
+								} else if localHash == "" {
+									r.log(rec.ID, p.ID, p.Name, "warn", "缺少源文件校验哈希，已拒绝入队延迟清理："+f.Name)
 								} else {
 									baseTime := time.Now()
 									if p.Backup.CleanBase == "created" && f.MtimeNs > 0 {
@@ -1257,19 +1308,71 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		_ = db.UpdateCleanupStatus(id, "blocked", "来自旧版暂缓队列，需先人工确认")
 		return false, true
 	}
-	// Verify item.File is strictly contained inside its source pipeline's local storage root.
-	if pl, perr := db.GetPipeline(item.TaskID); perr == nil && pl.SrcStorage != "" {
-		if srcSt, serr := db.GetStorage(pl.SrcStorage, false); serr == nil && srcSt.DriverType == "local" && srcSt.Config.RootPath != "" {
-			if absRoot, aerr := filepath.Abs(srcSt.Config.RootPath); aerr == nil {
-				if absFile, ferr := filepath.Abs(item.File); ferr == nil {
-					relCheck, rerr := filepath.Rel(absRoot, absFile)
-					if rerr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-						_ = db.UpdateCleanupStatus(id, "blocked", "本地待清理文件路径超出任务源存储根目录，已拦截删除")
-						return false, true
-					}
+	// Verify item.File is strictly contained inside its pipeline's local source storage root (FAIL-CLOSED).
+	pl, perr := db.GetPipeline(item.TaskID)
+	if perr != nil {
+		_ = db.UpdateCleanupStatus(id, "blocked", "所属任务不存在或已删除，已拦截删除")
+		return false, true
+	}
+	candidateSrcIDs := make([]string, 0, 4)
+	if pl.SrcStorage != "" {
+		candidateSrcIDs = append(candidateSrcIDs, pl.SrcStorage)
+	}
+	if pl.Workflow != nil {
+		for _, n := range pl.Workflow.Nodes {
+			if n.Type == "file_sync" && n.Input != nil && n.Input.StorageID != "" {
+				if !slices.Contains(candidateSrcIDs, n.Input.StorageID) {
+					candidateSrcIDs = append(candidateSrcIDs, n.Input.StorageID)
 				}
 			}
 		}
+	}
+	srcBound := ""
+	matchedSrcStorage := false
+	for _, sid := range candidateSrcIDs {
+		srcSt, serr := db.GetStorage(sid, false)
+		if serr != nil || srcSt.DriverType != "local" || srcSt.Config.RootPath == "" {
+			continue
+		}
+		drv, derr := storage.OpenDriver(srcSt)
+		if derr != nil {
+			continue
+		}
+		if _, pingErr := drv.Ping(ctx); pingErr != nil {
+			continue
+		}
+		absRoot, aerr := filepath.Abs(srcSt.Config.RootPath)
+		if aerr != nil {
+			continue
+		}
+		absFile, ferr := filepath.Abs(item.File)
+		if ferr != nil {
+			continue
+		}
+		baseCmp, fileCmp := absRoot, absFile
+		if er, e1 := filepath.EvalSymlinks(absRoot); e1 == nil {
+			baseCmp = er
+		}
+		if ef, e2 := filepath.EvalSymlinks(filepath.Dir(absFile)); e2 == nil {
+			fileCmp = filepath.Join(ef, filepath.Base(absFile))
+		}
+		if runtime.GOOS == "windows" {
+			baseCmp = strings.ToLower(baseCmp)
+			fileCmp = strings.ToLower(fileCmp)
+		}
+		relCheck, rerr := filepath.Rel(baseCmp, fileCmp)
+		if rerr == nil && relCheck != "." && relCheck != ".." && !strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+			matchedSrcStorage = true
+			srcBound = absRoot
+			if joined, jerr := storage.SafeJoin(srcSt.Config.RootPath, pl.SrcPath); jerr == nil && sid == pl.SrcStorage {
+				srcBound, _ = filepath.Abs(joined)
+			}
+			break
+		}
+	}
+	if !matchedSrcStorage {
+		_ = db.UpdateCleanupStatus(id, "blocked", "本地待清理文件路径超出任务源存储根目录或源存储掉盘，已拦截删除")
+		return false, true
 	}
 	// Enforce real RFC3339 due_at gating while keeping status "ready" so scheduler can execute once due.
 	if item.DueAtISO != "" {
@@ -1302,8 +1405,8 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			return false, true
 		}
 	}
-	// Verify remote target exists and matches size — FAIL CLOSED on any error.
-	if parts := strings.SplitN(item.TargetRef, ":", 2); len(parts) == 2 && parts[0] != "" {
+	// Verify remote target exists and matches size — FAIL CLOSED on any error or malformed TargetRef.
+	if parts := strings.SplitN(item.TargetRef, ":", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
 		dstSt, err := db.GetStorage(parts[0], true)
 		if err != nil {
 			_ = db.UpdateCleanupStatus(id, "blocked", "目标存储不存在或已移除，已拦截删除")
@@ -1319,12 +1422,12 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件无法确认存在，已拦截删除："+SanitizeErrForLog(serr))
 			return false, true
 		}
-		if item.ExpectedSize > 0 && remoteEntry.SizeByte > 0 && remoteEntry.SizeByte != item.ExpectedSize {
-			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件大小与源文件不一致，已拦截删除")
+		if item.ExpectedSize > 0 && remoteEntry.SizeByte != item.ExpectedSize {
+			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件大小与源文件不一致（或为 0 字节），已拦截删除")
 			return false, true
 		}
-	} else if item.TargetRef == "" {
-		_ = db.UpdateCleanupStatus(id, "blocked", "缺少远端目标引用信息，已拦截删除")
+	} else {
+		_ = db.UpdateCleanupStatus(id, "blocked", "远端目标引用信息缺失或格式非法，已拦截删除")
 		return false, true
 	}
 	if err := os.Remove(item.File); err != nil {
@@ -1343,28 +1446,18 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 				depth = cfgInt(cleanupMod.Config, "maxParentDepth", depth)
 			}
 		}
-		if removeParent && depth > 0 {
-			srcBound := ""
-			if srcSt, err := db.GetStorage(p.SrcStorage, false); err == nil && srcSt.DriverType == "local" {
-				if joined, jerr := storage.SafeJoin(srcSt.Config.RootPath, p.SrcPath); jerr == nil {
-					srcBound, _ = filepath.Abs(joined)
-				} else {
-					srcBound, _ = filepath.Abs(srcSt.Config.RootPath)
-				}
-			}
+		if removeParent && depth > 0 && srcBound != "" {
 			cur := filepath.Dir(item.File)
 			for i := 0; i < depth; i++ {
 				absCur, _ := filepath.Abs(cur)
-				if srcBound != "" {
-					baseCmp, curCmp := srcBound, absCur
-					if runtime.GOOS == "windows" {
-						baseCmp = strings.ToLower(baseCmp)
-						curCmp = strings.ToLower(curCmp)
-					}
-					rel, rerr := filepath.Rel(baseCmp, curCmp)
-					if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-						break
-					}
+				baseCmp, curCmp := srcBound, absCur
+				if runtime.GOOS == "windows" {
+					baseCmp = strings.ToLower(baseCmp)
+					curCmp = strings.ToLower(curCmp)
+				}
+				rel, rerr := filepath.Rel(baseCmp, curCmp)
+				if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					break
 				}
 				entries, err := os.ReadDir(cur)
 				if err != nil || len(entries) > 0 {
@@ -1490,8 +1583,16 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 		mtype := "movie"
 		if ep > 0 {
 			mtype = "episode"
-			tk := fmt.Sprintf("%s|%d|S%02d", strings.ToLower(title), year, season)
-			epTracker[tk] = append(epTracker[tk], ep)
+			if season > 0 {
+				tk := fmt.Sprintf("%s|%d|S%02d", strings.ToLower(title), year, season)
+				endEp := ep
+				if info.EpisodeEnd > ep {
+					endEp = info.EpisodeEnd
+				}
+				for e := ep; e <= endEp; e++ {
+					epTracker[tk] = append(epTracker[tk], e)
+				}
+			}
 		}
 		if ext == ".strm" {
 			raw, rerr := readFileLimited(p, 64<<10)
@@ -1524,7 +1625,7 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 			State:      state,
 			Detail:     detail,
 		})
-		key := fmt.Sprintf("%s|%d|%d|%d", strings.ToLower(title), year, season, ep)
+		key := fmt.Sprintf("%s|%d|%d|%d|%s", strings.ToLower(title), year, season, ep, strings.ToLower(info.PartTag))
 		byTitleKey[key] = append(byTitleKey[key], idx)
 		return nil
 	})
@@ -1693,16 +1794,20 @@ func TestMediaServer(ctx context.Context, srv store.MediaServer) (int64, error) 
 
 /* ---------------- Hot SQLite Backup & Verify ---------------- */
 
+var restoreMu sync.Mutex
+
 func CreateBackup(db *store.DB, backupDir, version, note string) (store.BackupSnapshot, error) {
-	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		return store.BackupSnapshot{}, err
 	}
-	id := fmt.Sprintf("bk_%d_%d", time.Now().Unix(), time.Now().UnixNano()%100000)
+	rb := make([]byte, 4)
+	_, _ = rand.Read(rb)
+	id := fmt.Sprintf("bk_%d_%s", time.Now().Unix(), hex.EncodeToString(rb))
 	dst := filepath.Join(backupDir, id+".db")
-	escaped := strings.ReplaceAll(filepath.ToSlash(dst), "'", "''")
-	if _, err := db.SQL().Exec(fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+	if _, err := db.SQL().Exec(`VACUUM INTO ?`, filepath.ToSlash(dst)); err != nil {
 		return store.BackupSnapshot{}, fmt.Errorf("vacuum into backup: %w", err)
 	}
+	_ = os.Chmod(dst, 0o600)
 	info, err := os.Stat(dst)
 	if err != nil {
 		return store.BackupSnapshot{}, err
@@ -1726,6 +1831,7 @@ func CreateBackup(db *store.DB, backupDir, version, note string) (store.BackupSn
 		Size:     store.FormatBytes(info.Size()),
 	}
 	if err := db.SaveBackupMeta(snap); err != nil {
+		_ = os.Remove(dst)
 		return snap, err
 	}
 	return snap, nil
@@ -1787,8 +1893,10 @@ func VerifyBackupInDir(db *store.DB, backupDir, id string) (bool, string, error)
 }
 
 // RestoreBackup validates the target snapshot, creates a pre-restore safety backup,
-// and restores core configuration/data tables atomically without dropping backup history.
+// and restores core configuration/data tables atomically on a dedicated SQLite connection.
 func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) (store.BackupSnapshot, error) {
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
 	if runner != nil && runner.HasActiveRuns() {
 		return store.BackupSnapshot{}, fmt.Errorf("当前有正在运行的任务，请等待完成后再恢复备份")
 	}
@@ -1809,27 +1917,66 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 		return store.BackupSnapshot{}, fmt.Errorf("创建恢复前安全快照失败：%w", err)
 	}
 
-	escaped := strings.ReplaceAll(filepath.ToSlash(b.Path), "'", "''")
-	if _, err := db.SQL().Exec(fmt.Sprintf("ATTACH DATABASE '%s' AS restore_src", escaped)); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := db.SQL().Conn(ctx)
+	if err != nil {
+		return preSnap, fmt.Errorf("获取独占数据库连接失败: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS restore_src`, filepath.ToSlash(b.Path)); err != nil {
 		return preSnap, fmt.Errorf("挂载备份快照失败: %w", err)
 	}
-	defer func() { _, _ = db.SQL().Exec("DETACH DATABASE restore_src") }()
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `DETACH DATABASE restore_src`)
+	}()
 
-	tx, err := db.SQL().Begin()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return preSnap, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	tables := []string{"kv_config", "storages", "pipelines", "plugins", "media_assets", "deletion_queue", "file_states"}
 	for _, tbl := range tables {
-		if _, err := tx.Exec("DELETE FROM main." + tbl); err != nil {
+		// Copy intersection of columns so older backups remain restorable across schema additions.
+		mainCols := make(map[string]bool)
+		if rows, qerr := tx.QueryContext(ctx, "PRAGMA main.table_info("+tbl+")"); qerr == nil {
+			for rows.Next() {
+				var cid int
+				var name, ctype string
+				var notnull, pk int
+				var dflt sql.NullString
+				if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+					mainCols[name] = true
+				}
+			}
+			_ = rows.Close()
+		}
+		common := make([]string, 0, len(mainCols))
+		if rows, qerr := tx.QueryContext(ctx, "PRAGMA restore_src.table_info("+tbl+")"); qerr == nil {
+			for rows.Next() {
+				var cid int
+				var name, ctype string
+				var notnull, pk int
+				var dflt sql.NullString
+				if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && mainCols[name] {
+					common = append(common, name)
+				}
+			}
+			_ = rows.Close()
+		}
+		if len(common) == 0 {
+			continue
+		}
+		colList := strings.Join(common, ",")
+		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+tbl); err != nil {
 			return preSnap, fmt.Errorf("清空表 %s 失败: %w", tbl, err)
 		}
-		if _, err := tx.Exec(fmt.Sprintf("INSERT INTO main.%s SELECT * FROM restore_src.%s", tbl, tbl)); err != nil {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO main.%s(%s) SELECT %s FROM restore_src.%s", tbl, colList, colList, tbl)); err != nil {
 			return preSnap, fmt.Errorf("恢复表 %s 失败: %w", tbl, err)
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
 		return preSnap, err
 	}
 	if err := tx.Commit(); err != nil {

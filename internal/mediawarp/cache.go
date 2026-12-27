@@ -91,8 +91,10 @@ func BuildMediaCacheKey(u *url.URL, variant string) string {
 		}
 		cp := make([]string, len(vals))
 		copy(cp, vals)
-		sort.Strings(cp)
 		filtered[lk] = append(filtered[lk], cp...)
+	}
+	for lk := range filtered {
+		sort.Strings(filtered[lk])
 	}
 	encoded := filtered.Encode()
 	base := u.Path
@@ -135,6 +137,9 @@ func encodeDiskCache(resp *CachedResponse) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(metaBytes) == 0 || len(metaBytes) > diskMetaMaxBytes {
+		return nil, fmt.Errorf("cache metadata size out of bounds: %d", len(metaBytes))
+	}
 	var buf bytes.Buffer
 	buf.Grow(8 + len(metaBytes) + len(resp.Body))
 	buf.WriteString(diskCacheMagic)
@@ -157,6 +162,9 @@ func decodeDiskCache(raw []byte) (*CachedResponse, error) {
 	var meta diskCacheMeta
 	if err := json.Unmarshal(raw[8:8+metaLen], &meta); err != nil {
 		return nil, err
+	}
+	if meta.StatusCode < 100 || meta.StatusCode > 599 {
+		return nil, fmt.Errorf("invalid cached status code: %d", meta.StatusCode)
 	}
 	if meta.Header == nil {
 		meta.Header = make(http.Header)
@@ -263,7 +271,7 @@ func (c *TieredCache) Configure(maxMemMB int, diskEnabled bool, diskDir string, 
 		c.mu.Unlock()
 		return
 	}
-	c.epoch.Add(1)
+	newEpoch := c.epoch.Add(1)
 	c.maxMemBytes = wantMemBytes
 	c.diskEnabled = wantDiskEnabled
 	c.diskDir = cleanDir
@@ -276,18 +284,21 @@ func (c *TieredCache) Configure(maxMemMB int, diskEnabled bool, diskDir string, 
 
 	if enabled && dir != "" {
 		_ = os.MkdirAll(dir, 0o700)
-		c.scanDiskStats(dir)
+		c.scanDiskStats(dir, newEpoch)
 		if maxDisk > 0 && c.diskBytes.Load() > maxDisk {
 			go c.evictDiskIfNeeded()
 		}
 	} else {
-		c.diskBytes.Store(0)
-		c.diskEntries.Store(0)
+		c.diskMu.Lock()
+		if c.epoch.Load() == newEpoch {
+			c.diskBytes.Store(0)
+			c.diskEntries.Store(0)
+		}
+		c.diskMu.Unlock()
 	}
 }
 
-func (c *TieredCache) scanDiskStats(dir string) {
-	startEpoch := c.epoch.Load()
+func (c *TieredCache) scanDiskStats(dir string, startEpoch uint64) {
 	var totalBytes, totalCount int64
 	c.diskMu.Lock()
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {

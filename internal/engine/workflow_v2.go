@@ -239,17 +239,33 @@ func (r *Runner) executeWorkflowV2(
 			}
 		}
 
-		// Apply single-run Webhook overrides after node modifiers (highest priority).
+		// Apply single-run Webhook overrides after node modifiers (highest priority, merge without wiping existing keys).
 		nodeP := p
 		var overridePlugins map[string]map[string]any
 		if overrides != nil {
 			overridePlugins = overrides.Plugins
 			for k, v := range overrides.Plugins {
-				en := true
-				if b, ok := v["enabled"].(bool); ok {
-					en = b
+				base := nodePlugins[k]
+				merged := make(map[string]any, len(base.Config)+len(v))
+				for ck, cv := range base.Config {
+					merged[ck] = cv
 				}
-				nodePlugins[k] = ResolvedPlugin{ID: k, Enabled: en, Config: v}
+				for ck, cv := range v {
+					// Block Webhook overrides from injecting remote hosts, proxies, or credentials.
+					lk := strings.ToLower(strings.TrimSpace(ck))
+					if lk == "host" || lk == "proxyurl" || lk == "proxy_url" || lk == "token" || lk == "apikey" || lk == "api_key" || lk == "secret" || lk == "password" {
+						continue
+					}
+					merged[ck] = cv
+				}
+				en := base.Enabled
+				if b, ok := v["enabled"].(bool); ok {
+					// Allow Webhook to disable an enabled plugin, never re-enable a globally disabled one.
+					if !b || base.Enabled {
+						en = b
+					}
+				}
+				nodePlugins[k] = ResolvedPlugin{ID: k, Enabled: en, Config: merged}
 			}
 			if overrides.MediaSizeMB != nil {
 				nodeP.Filter.MinSize = strconv.Itoa(*overrides.MediaSizeMB)
@@ -380,30 +396,38 @@ func (r *Runner) executeWorkflowV2(
 						if srcSt.DriverType == "local" {
 							if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
 								if hasCleanup {
-									localHash, _ = fileSHA256Ctx(ctx, resolvedSrc)
+									var herr error
+									localHash, herr = fileSHA256Ctx(ctx, resolvedSrc)
+									if herr != nil {
+										r.log(rec.ID, p.ID, p.Name, "warn", "计算源文件校验哈希失败，已跳过延迟清理入队："+f.Name)
+									}
 								}
 								if dstSt.DriverType == "local" && (writeMode == "hardlink" || writeMode == "symlink") {
-									if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
-										_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
-										tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
-										_ = os.Remove(tmpDst)
-										var linkErr error
-										if writeMode == "hardlink" {
-											linkErr = os.Link(resolvedSrc, tmpDst)
-										} else {
-											linkErr = os.Symlink(resolvedSrc, tmpDst)
-										}
-										if linkErr == nil {
-											if err := os.Rename(tmpDst, resolvedDst); err == nil {
-												sz = f.SizeByte
-												done = true
+									if _, pingErr := dstDrv.Ping(ctx); pingErr == nil {
+										if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
+											_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
+											tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
+											_ = os.Remove(tmpDst)
+											var linkErr error
+											if writeMode == "hardlink" {
+												linkErr = os.Link(resolvedSrc, tmpDst)
 											} else {
-												_ = os.Remove(tmpDst)
+												linkErr = os.Symlink(resolvedSrc, tmpDst)
+											}
+											if linkErr == nil {
+												if err := os.Rename(tmpDst, resolvedDst); err == nil {
+													sz = f.SizeByte
+													done = true
+												} else {
+													_ = os.Remove(tmpDst)
+												}
+											}
+											if !done {
+												r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
 											}
 										}
-										if !done {
-											r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
-										}
+									} else {
+										r.log(rec.ID, p.ID, p.Name, "warn", "目标存储挂载校验失败，跳过硬链/软链写入："+f.Name)
 									}
 								}
 							}
@@ -688,6 +712,17 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "err", "扫描刮削输入目录失败："+SanitizeErrForLog(ferr))
 				continue
 			}
+			if src == "tmdb" && strings.TrimSpace(cfgNonEmptyStr(scrapeCfg, "tmdbApiKey", sys.TmdbAPIKey)) == "" {
+				r.log(rec.ID, p.ID, p.Name, "warn", "自动刮削已跳过：未配置 TMDB API Key")
+				continue
+			}
+			tmdbKey := cfgNonEmptyStr(scrapeCfg, "tmdbApiKey", sys.TmdbAPIKey)
+			bangumiTok := cfgNonEmptyStr(scrapeCfg, "bangumiToken", sys.BangumiToken)
+			proxyURL := cfgNonEmptyStr(scrapeCfg, "proxyUrl", sys.ProxyURL)
+			scrapeCache := make(map[string]struct {
+				meta MediaIdentifyResult
+				ok   bool
+			})
 			filtered := filterEntries(files, nodeP.Filter, nodePlugins["ext_skip"])
 			for _, f := range filtered {
 				if ctx.Err() != nil {
@@ -698,9 +733,8 @@ func (r *Runner) executeWorkflowV2(
 				}
 				rel := relUnderRoot(f.Path, inPath, f.Name)
 				relDir := path.Dir(rel)
-				normBase := normalizeMediaFilenameForParse(path.Base(rel))
-				normStem := strings.TrimSuffix(normBase, path.Ext(normBase))
-				stemRel := path.Join(relDir, normStem)
+				origStem, _ := StripMediaCompoundExt(path.Base(rel))
+				stemRel := path.Join(relDir, origStem)
 				nfoRel := cleanSlashPath(path.Join(outPath, stemRel+".nfo"))
 				posterRel := cleanSlashPath(path.Join(outPath, stemRel+"-poster.jpg"))
 				needNfo := writeNfo
@@ -721,42 +755,55 @@ func (r *Runner) executeWorkflowV2(
 				}
 				title, year, season, ep, _ := ParseMediaInfo(normalizeMediaFilenameForParse(f.Name))
 				mediaType := map[bool]string{true: "tv", false: "movie"}[ep > 0]
+				cacheKey := src + "|" + mediaType + "|" + strings.ToLower(strings.TrimSpace(title)) + "|" + year
 				var meta MediaIdentifyResult
 				matched := false
-				if src == "tmdb" {
-					if res, err := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, title, year); err == nil && len(res) > 0 {
-						meta, matched = res[0], true
+				if cached, ok := scrapeCache[cacheKey]; ok {
+					meta, matched = cached.meta, cached.ok
+				} else {
+					if src == "tmdb" {
+						if res, err := IdentifyTMDB(ctx, tmdbKey, lang, proxyURL, mediaType, title, year); err == nil && len(res) > 0 {
+							meta, matched = res[0], true
+						}
+					} else if src == "bangumi" {
+						if res, err := IdentifyBangumi(ctx, bangumiTok, proxyURL, title); err == nil && len(res) > 0 {
+							meta, matched = res[0], true
+						}
 					}
-				} else if src == "bangumi" {
-					if res, err := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, title); err == nil && len(res) > 0 {
-						meta, matched = res[0], true
-					}
+					scrapeCache[cacheKey] = struct {
+						meta MediaIdentifyResult
+						ok   bool
+					}{meta: meta, ok: matched}
 				}
 				if !matched {
 					rec.Fail++
 					continue
 				}
 				didOK := false
+				hadErr := false
 				if needNfo {
 					nfo := FormatStandardNFO(meta, season, ep)
 					if _, werr := dstDrv.WriteStream(ctx, nfoRel, int64(len(nfo)), strings.NewReader(nfo), !keepExisting); werr != nil {
 						rec.Fail++
+						hadErr = true
 					} else {
 						didOK = true
 					}
 				}
 				if needPoster && meta.PosterURL != "" {
-					if imgData, derr := DownloadPosterImage(ctx, meta.PosterURL, sys.ProxyURL); derr != nil || len(imgData) == 0 {
+					if imgData, derr := DownloadPosterImage(ctx, meta.PosterURL, proxyURL); derr != nil || len(imgData) == 0 {
 						rec.Fail++
+						hadErr = true
 					} else if _, werr := dstDrv.WriteStream(ctx, posterRel, int64(len(imgData)), bytes.NewReader(imgData), !keepExisting); werr != nil {
 						rec.Fail++
+						hadErr = true
 					} else {
 						didOK = true
 					}
 				}
 				if didOK {
 					rec.OK++
-				} else {
+				} else if !hadErr {
 					rec.Skip++
 				}
 			}

@@ -75,23 +75,40 @@ func runServe(args []string) {
 	}
 
 	httpSrv := &http.Server{
-		Addr:    *addr,
-		Handler: srv.Handler(),
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
+	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("Cirro %s listening on http://%s (data: %s)", api.AppVersion, *addr, *dataDir)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http server error: %v", err)
+			errCh <- err
 		}
 	}()
 
-	<-ctx.Done()
-	srv.WebhookDisp.Stop()
-	srv.Scheduler.Stop()
-	srv.MediaWarp.StopProxy()
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		log.Printf("http server error: %v", err)
+	}
+	// Graceful shutdown order:
+	// 1. Stop accepting new HTTP/SSE/MediaWarp traffic immediately
+	srv.BeginShutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		_ = httpSrv.Close()
+	}
+	srv.MediaWarp.StopProxy()
+	// 2. Halt event/cron triggers so no new runs start
+	srv.WebhookDisp.Stop()
+	srv.Scheduler.Stop()
+	// 3. Cancel & wait for active pipeline runs before closing DB
+	runStopCtx, runCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer runCancel()
+	srv.Runner.Shutdown(runStopCtx)
 }
 
 func runMCP(args []string) {
@@ -99,27 +116,33 @@ func runMCP(args []string) {
 	dataDir := fs.String("data", "v2-data", "Data directory")
 	_ = fs.Parse(args)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	srv, err := openServer(*dataDir)
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}
 	defer srv.DB.Close()
-	if err := srv.MCP.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
+	if err := srv.MCP.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
 		log.Fatalf("mcp stdio error: %v", err)
 	}
 }
 
 func runCLI(args []string) {
-	if len(args) == 0 {
-		fmt.Println("usage: cirro cli <operation.id> [json-args]")
+	fs := flag.NewFlagSet("cli", flag.ExitOnError)
+	dataDir := fs.String("data", "v2-data", "Data directory")
+	_ = fs.Parse(args)
+	pos := fs.Args()
+	if len(pos) == 0 {
+		fmt.Println("usage: cirro cli [-data dir] <operation.id> [json-args]")
 		return
 	}
-	opID := args[0]
+	opID := pos[0]
 	rawArgs := json.RawMessage(`{}`)
-	if len(args) > 1 {
-		rawArgs = json.RawMessage(args[1])
+	if len(pos) > 1 {
+		rawArgs = json.RawMessage(pos[1])
 	}
-	srv, err := openServer("v2-data")
+	srv, err := openServer(*dataDir)
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}

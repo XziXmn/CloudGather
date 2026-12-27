@@ -120,19 +120,48 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "authRequired": false})
 		return
 	}
+	if len(in.Password) > 256 {
+		writeJSON(w, 400, map[string]string{"error": "密码长度超出限制"})
+		return
+	}
+	clientIP := r.RemoteAddr
+	if host, _, err := strings.Cut(clientIP, ":"); err && host != "" {
+		clientIP = host
+	}
+	s.loginMu.Lock()
+	if st, ok := s.loginFails[clientIP]; ok && time.Now().Before(st.lockedUntil) {
+		s.loginMu.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试次数过多，请 5 分钟后再试"})
+		return
+	}
+	s.loginMu.Unlock()
+
 	if store.VerifyPassword(in.Password, sys.AdminPassword) {
+		s.loginMu.Lock()
+		delete(s.loginFails, clientIP)
+		s.loginMu.Unlock()
 		sid := s.createSession()
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookieName,
 			Value:    sid,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   7 * 24 * 3600,
 		})
 		writeJSON(w, 200, map[string]any{"ok": true, "token": sid})
 		return
 	}
+	s.loginMu.Lock()
+	st := s.loginFails[clientIP]
+	st.count++
+	if st.count >= 5 {
+		st.lockedUntil = time.Now().Add(5 * time.Minute)
+		st.count = 0
+	}
+	s.loginFails[clientIP] = st
+	s.loginMu.Unlock()
 	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "密码不正确"})
 }
 
@@ -164,7 +193,11 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	sys, _ := s.DB.GetSystemSettings()
+	sys, err := s.DB.GetSystemSettings()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取安全配置失败"})
+		return
+	}
 	required := sys.AuthEnabled && sys.AdminPassword != ""
 	writeJSON(w, 200, map[string]any{
 		"authEnabled":   required,
@@ -183,17 +216,29 @@ func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	servers, _ := s.DB.ListMediaServers()
-	for i, srv := range servers {
+	for _, srv := range servers {
 		if srv.ID == in.ID {
 			ms, err := engine.TestMediaServer(r.Context(), srv)
+			newStatus := "online"
 			if err != nil {
-				servers[i].Status = "idle"
-				_ = s.DB.SaveMediaServers(servers)
+				newStatus = "error"
+			}
+			// Re-read under lock so a concurrent edit is never clobbered by a stale snapshot.
+			s.msMu.Lock()
+			if latest, lerr := s.DB.ListMediaServers(); lerr == nil {
+				for j := range latest {
+					if latest[j].ID == in.ID {
+						latest[j].Status = newStatus
+						_ = s.DB.SaveMediaServers(latest)
+						break
+					}
+				}
+			}
+			s.msMu.Unlock()
+			if err != nil {
 				writeJSON(w, 200, map[string]any{"ok": false, "error": engine.SanitizeErrForLog(err)})
 				return
 			}
-			servers[i].Status = "online"
-			_ = s.DB.SaveMediaServers(servers)
 			writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)})
 			return
 		}
@@ -235,7 +280,29 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.DB.SaveStorage(in)
+			if in.Config.RootPath == "" && in.RootPath != "" {
+				in.Config.RootPath = in.RootPath
+			}
+			if in.Config.Host == "" && in.Host != "" {
+				in.Config.Host = in.Host
+			}
+			if p.Kind != "human" && strings.EqualFold(in.DriverType, "local") {
+				absTarget, aerr := filepath.Abs(in.Config.RootPath)
+				absData, derr := filepath.Abs(s.DataDir)
+				if aerr == nil && derr == nil {
+					if rel, rerr := filepath.Rel(absData, absTarget); rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端挂载程序数据目录")
+					}
+					if rel, rerr := filepath.Rel(absTarget, absData); rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端挂载包含程序数据目录的父级路径")
+					}
+				}
+			}
+			saved, err := s.DB.SaveStorage(in)
+			if err == nil {
+				s.MediaWarp.InvalidateStorage(saved.ID)
+			}
+			return saved, err
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -343,12 +410,23 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			cleanDst, err := storage.ValidateRemotePath(in.DstDir, true)
+			if err != nil {
+				return nil, err
+			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
 				return nil, err
 			}
 			for _, pathItem := range in.Paths {
-				if err := drv.Move(ctx, pathItem, in.DstDir); err != nil {
+				cleanSrc, err := storage.ValidateRemotePath(pathItem, false)
+				if err != nil {
+					return nil, err
+				}
+				if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
+					return nil, fmt.Errorf("不能将目录移动到自身或其子目录内")
+				}
+				if err := drv.Move(ctx, cleanSrc, cleanDst); err != nil {
 					return nil, err
 				}
 			}
@@ -571,6 +649,8 @@ func (s *Server) registerExtendedBusOps() {
 			_ = json.Unmarshal(raw, &in)
 			if in.Limit <= 0 {
 				in.Limit = 100
+			} else if in.Limit > 1000 {
+				in.Limit = 1000
 			}
 			return s.DB.ListLogs(in.Limit)
 		},
@@ -705,7 +785,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			ok, hash, err := engine.VerifyBackup(s.DB, in.ID)
+			ok, hash, err := engine.VerifyBackupInDir(s.DB, filepath.Join(s.DataDir, "backups"), in.ID)
 			return map[string]any{"ok": ok, "sha256": hash}, err
 		},
 	})
@@ -716,6 +796,9 @@ func (s *Server) registerExtendedBusOps() {
 			var in struct{ ID string `json:"id"` }
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if p.Kind != "human" {
+				return nil, fmt.Errorf("安全保护：恢复备份快照仅限人类管理员在 Web 端操作")
 			}
 			pre, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, in.ID)
 			if err != nil {
@@ -750,23 +833,34 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &patch); err != nil {
 				return nil, err
 			}
-			prev, _ := s.DB.GetSystemSettings()
+			s.settingsMu.Lock()
+			prev, err := s.DB.GetSystemSettings()
+			if err != nil {
+				s.settingsMu.Unlock()
+				return nil, fmt.Errorf("读取系统配置失败: %w", err)
+			}
 			baseRaw, _ := json.Marshal(prev)
 			var merged map[string]json.RawMessage
 			_ = json.Unmarshal(baseRaw, &merged)
 			for k, v := range patch {
-				lk := strings.ToLower(k)
-				// Disallow changing auth/password via MCP tool; preserve blank secret keys.
-				if lk == "adminpassword" || lk == "authenabled" || lk == "webhooktoken" {
+				// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
+				if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "authEnabled") || strings.EqualFold(k, "webhookToken") ||
+					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") {
 					continue
 				}
-				if lk == "tmdbapikey" || lk == "bangumitoken" {
+				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") {
 					var sv string
 					if err := json.Unmarshal(v, &sv); err != nil || strings.TrimSpace(sv) == "" {
 						continue
 					}
 					for mk := range merged {
-						if strings.ToLower(mk) == lk {
+						if strings.EqualFold(mk, k) {
+							delete(merged, mk)
+						}
+					}
+				} else {
+					for mk := range merged {
+						if strings.EqualFold(mk, k) && mk != k {
 							delete(merged, mk)
 						}
 					}
@@ -776,9 +870,12 @@ func (s *Server) registerExtendedBusOps() {
 			mergedRaw, _ := json.Marshal(merged)
 			var in store.SystemSettings
 			if err := json.Unmarshal(mergedRaw, &in); err != nil {
+				s.settingsMu.Unlock()
 				return nil, err
 			}
-			if err := s.DB.SaveSystemSettings(in); err != nil {
+			err = s.DB.SaveSystemSettings(in)
+			s.settingsMu.Unlock()
+			if err != nil {
 				return nil, err
 			}
 			_ = s.Scheduler.Reload()
@@ -786,6 +883,7 @@ func (s *Server) registerExtendedBusOps() {
 			in.AdminPassword = ""
 			in.TmdbAPIKey = ""
 			in.BangumiToken = ""
+			in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
 			in.WebhookToken = "[REDACTED]"
 			return in, nil
 		},
@@ -953,7 +1051,19 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 	if err != nil {
 		return 0, err
 	}
-	st, err := s.DB.GetStorage(p.DstStorage, true)
+	dstID, dstPath := p.DstStorage, p.DstPath
+	if p.Workflow != nil {
+		for _, n := range p.Workflow.Nodes {
+			if n.Enabled && n.Type == "strm_gen" && n.Output != nil && n.Output.StorageID != "" {
+				dstID = n.Output.StorageID
+				if n.Output.Path != "" {
+					dstPath = n.Output.Path
+				}
+				break
+			}
+		}
+	}
+	st, err := s.DB.GetStorage(dstID, true)
 	if err != nil {
 		return 0, err
 	}
@@ -961,7 +1071,7 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 	if err != nil {
 		return 0, err
 	}
-	items, err := drv.List(ctx, p.DstPath)
+	items, err := drv.List(ctx, dstPath)
 	if err != nil {
 		return 0, err
 	}
@@ -976,8 +1086,10 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 	}
 	_ = s.DB.ClearPipelineFileStates(id)
 	if st.DriverType == "local" {
-		if localDir, serr := storage.SafeJoin(st.Config.RootPath, p.DstPath); serr == nil {
+		if localDir, serr := storage.SafeJoin(st.Config.RootPath, dstPath); serr == nil {
 			_ = os.Remove(filepath.Join(localDir, "strm_protection_state.json"))
+			safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(id)
+			_ = os.Remove(filepath.Join(localDir, ".cirro_protect_"+safeID+".json"))
 		}
 	}
 	if actor == "" {

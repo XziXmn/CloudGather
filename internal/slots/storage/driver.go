@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -168,6 +169,9 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 				return "", fmt.Errorf("符号链接超出存储根目录范围，出于安全已拒绝访问：%s", relPath)
 			}
 			break
+		}
+		if info, lerr := os.Lstat(probe); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("检测到悬空符号链接，出于安全已拒绝访问：%s", relPath)
 		}
 		parent := filepath.Dir(probe)
 		if parent == probe {

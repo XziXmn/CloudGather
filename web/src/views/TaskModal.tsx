@@ -308,7 +308,10 @@ export function TaskModal() {
   useEffect(() => {
     if (!taskModal.open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !jsonOpen && insertAt === null && !attachModNodeId) {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // Never dismiss the workflow editor when Escape is closing an open dropdown/popover.
+      if (document.querySelector('[data-state="open"][role="listbox"], [data-radix-popper-content-wrapper]')) return
+      if (!jsonOpen && insertAt === null && !attachModNodeId) {
         if (picker) setPicker(null)
         else if (mobileInspectorOpen) setMobileInspectorOpen(false)
         else closeTaskModal()
@@ -1170,7 +1173,7 @@ export function TaskModal() {
           {activeModObj.type === 'strm_rename' && (() => {
             const ownerStId = activeNodeObj?.input?.mode === 'explicit' ? activeNodeObj.input.storageId : ''
             const ownerSt = storages.find(s => s.id === ownerStId)
-            const autoCloud = ownerSt?.type === 'pan123' ? '123pan' : ownerSt?.type === 'guangya' ? '光鸭' : (ownerSt?.name || '123pan')
+            const autoCloud = ownerSt?.type === 'pan123' || ownerSt?.type === 'pan123_oauth' ? '123pan' : ownerSt?.type === 'guangya' ? '光鸭' : (ownerSt?.name || '123pan')
             const pvCfg = {
               pattern: String(activeModObj.config.pattern ?? '{short}{(,cloud,)}.strm'),
               cloudLabel: String(activeModObj.config.cloudLabel ?? ''),
@@ -1239,7 +1242,7 @@ export function TaskModal() {
                     {customRenameSample.trim() && (
                       <div className="flex items-start justify-between gap-2">
                         <span className="shrink-0 text-muted-foreground">试算结果</span>
-                        <code className="break-all text-right font-mono text-primary">{previewStrmRename(customRenameSample.trim(), pvCfg, autoCloud)}</code>
+                        <code className="break-all text-right font-mono primary-text">{previewStrmRename(customRenameSample.trim(), pvCfg, autoCloud)}</code>
                       </div>
                     )}
                   </div>

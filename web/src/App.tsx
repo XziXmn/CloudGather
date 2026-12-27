@@ -46,7 +46,12 @@ export function App() {
     backendOnline,
   } = useApp()
 
-  const hasCleanupDot = cleanupQueue.some(c => c.status === 'ready')
+  const hasCleanupDot = cleanupQueue.some(c => {
+    if (c.status !== 'ready') return false
+    if (!c.dueAtIso) return true
+    const t = Date.parse(c.dueAtIso)
+    return Number.isNaN(t) || t <= Date.now()
+  })
   const [authChecked, setAuthChecked] = React.useState(false)
   const [authEnabled, setAuthEnabled] = React.useState(false)
   const [authNeeded, setAuthNeeded] = React.useState(false)
@@ -198,7 +203,7 @@ export function App() {
 
           {/* Right: 4 Palette Swatches + optional Logout */}
           <div className="flex items-center gap-2">
-            {(authEnabled || Boolean(systemSettings.authEnabled)) && (
+            {(backendOnline ? Boolean(systemSettings.authEnabled) : authEnabled) && (
               <button
                 type="button"
                 title="退出登录"

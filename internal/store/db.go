@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,11 +51,50 @@ func Open(path string) (*DB, error) {
 	}
 
 	db := &DB{sql: sqldb, path: path}
+	if err := db.runIncrementalMigrations(); err != nil {
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("incremental migrations: %w", err)
+	}
 	if err := db.seedDefaults(); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("seed defaults: %w", err)
 	}
 	return db, nil
+}
+
+func (d *DB) runIncrementalMigrations() error {
+	// Ensure remote_path exists on older file_states tables.
+	var hasRemotePath bool
+	if rows, err := d.sql.Query(`PRAGMA table_info(file_states)`); err == nil {
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "remote_path" {
+				hasRemotePath = true
+			}
+		}
+		_ = rows.Close()
+	}
+	if !hasRemotePath {
+		if _, err := d.sql.Exec(`ALTER TABLE file_states ADD COLUMN remote_path TEXT NOT NULL DEFAULT ''`); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return err
+			}
+		}
+	}
+	_, _ = d.sql.Exec(`DROP INDEX IF EXISTS idx_run_logs_id`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`)
+
+	// Recover stale 'running' rows left over after an ungraceful shutdown/crash.
+	now := nowISO()
+	_, _ = d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status='running'`, now)
+	_, _ = d.sql.Exec(`UPDATE pipelines SET status='idle', active_step='' WHERE status='running'`)
+	return nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -167,7 +207,63 @@ func isSensitiveKey(k string) bool {
 	return strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "password") || strings.Contains(lk, "apikey") || strings.Contains(lk, "api_key")
 }
 
-// MaskExtra returns a shallow copy of extra with sensitive secret keys masked/removed.
+// SanitizeURLSecrets masks embedded Basic Auth credentials and query/fragment tokens in URLs.
+func SanitizeURLSecrets(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		if idx := strings.IndexByte(s, '?'); idx >= 0 {
+			s = s[:idx] + "?<redacted>"
+		}
+		if idx := strings.IndexByte(s, '#'); idx >= 0 {
+			s = s[:idx]
+		}
+		return s
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.User("<redacted>")
+		changed = true
+	}
+	hadQuery := u.RawQuery != ""
+	if hadQuery {
+		u.RawQuery = ""
+		changed = true
+	}
+	if u.Fragment != "" {
+		u.Fragment = ""
+		changed = true
+	}
+	if !changed {
+		return s
+	}
+	out := u.String()
+	if hadQuery {
+		out += "?<redacted>"
+	}
+	return out
+}
+
+func maskValueRecursive(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return MaskExtra(tv)
+	case []any:
+		out := make([]any, len(tv))
+		for i, it := range tv {
+			out[i] = maskValueRecursive(it)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// MaskExtra returns a deep copy of extra with sensitive secret keys masked/removed
+// and embedded URL credentials sanitized.
 func MaskExtra(extra map[string]any) map[string]any {
 	if extra == nil {
 		return nil
@@ -180,9 +276,56 @@ func MaskExtra(extra map[string]any) map[string]any {
 			}
 			continue
 		}
-		out[k] = v
+		if strings.Contains(strings.ToLower(k), "proxyurl") || strings.EqualFold(k, "proxy_url") {
+			if s, ok := v.(string); ok && s != "" {
+				out[k] = SanitizeURLSecrets(s)
+				continue
+			}
+		}
+		out[k] = maskValueRecursive(v)
 	}
 	return out
+}
+
+// MaskPipelineSecrets returns a copy of p with secret keys removed from PluginOverrides,
+// Modules, and Workflow node/modifier configs.
+func MaskPipelineSecrets(p Pipeline) Pipeline {
+	if len(p.PluginOverrides) > 0 {
+		ov := make(map[string]map[string]any, len(p.PluginOverrides))
+		for k, v := range p.PluginOverrides {
+			ov[k] = MaskExtra(v)
+		}
+		p.PluginOverrides = ov
+	}
+	if len(p.Modules) > 0 {
+		mods := make([]TaskModule, len(p.Modules))
+		for i, m := range p.Modules {
+			m.Config = MaskExtra(m.Config)
+			mods[i] = m
+		}
+		p.Modules = mods
+	}
+	if p.Workflow != nil {
+		wfCopy := *p.Workflow
+		if len(p.Workflow.Nodes) > 0 {
+			nodes := make([]WorkflowNode, len(p.Workflow.Nodes))
+			for i, n := range p.Workflow.Nodes {
+				n.Config = MaskExtra(n.Config)
+				if len(n.Modifiers) > 0 {
+					ms := make([]WorkflowModifier, len(n.Modifiers))
+					for j, md := range n.Modifiers {
+						md.Config = MaskExtra(md.Config)
+						ms[j] = md
+					}
+					n.Modifiers = ms
+				}
+				nodes[i] = n
+			}
+			wfCopy.Nodes = nodes
+		}
+		p.Workflow = &wfCopy
+	}
+	return p
 }
 
 // MergeExtraSecrets preserves existing secret keys in Extra when incoming omits or blanks them.
@@ -376,7 +519,9 @@ func (d *DB) GetSystemSettings() (SystemSettings, error) {
 	if err != nil || !ok {
 		return out, err
 	}
-	_ = json.Unmarshal([]byte(raw), &out)
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return out, fmt.Errorf("system settings json corrupted: %w", err)
+	}
 	if out.DefaultScanConc <= 0 {
 		out.DefaultScanConc = 3
 	}
@@ -414,6 +559,21 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 	if s.MaxTasks < 1 {
 		s.MaxTasks = 1
 	}
+	// Preserve existing secrets if caller passes a masked/blank struct.
+	if prev, err := d.GetSystemSettings(); err == nil {
+		if strings.TrimSpace(s.AdminPassword) == "" && prev.AdminPassword != "" && s.AuthEnabled {
+			s.AdminPassword = prev.AdminPassword
+		}
+		if strings.TrimSpace(s.TmdbAPIKey) == "" && prev.TmdbAPIKey != "" {
+			s.TmdbAPIKey = prev.TmdbAPIKey
+		}
+		if strings.TrimSpace(s.BangumiToken) == "" && prev.BangumiToken != "" {
+			s.BangumiToken = prev.BangumiToken
+		}
+		if strings.TrimSpace(s.WebhookToken) == "" && prev.WebhookToken != "" {
+			s.WebhookToken = prev.WebhookToken
+		}
+	}
 	if strings.TrimSpace(s.WebhookToken) == "" {
 		s.WebhookToken = "wh_" + randomHex(8)
 	}
@@ -426,7 +586,9 @@ func (d *DB) GetMediaWarpSettings() (MediaWarpSettings, error) {
 	if err != nil || !ok {
 		return out, err
 	}
-	_ = json.Unmarshal([]byte(raw), &out)
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return out, fmt.Errorf("mediawarp settings json corrupted: %w", err)
+	}
 	if out.ProxyPort <= 0 {
 		out.ProxyPort = 8097
 	}

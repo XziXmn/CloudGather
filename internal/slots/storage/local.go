@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -38,18 +39,47 @@ func (l *LocalDriver) checkMount() error {
 		return ErrMountOffline
 	}
 	if l.mountGuard {
-		if strings.TrimSpace(l.mountFile) == "" {
+		mf := strings.TrimSpace(l.mountFile)
+		if mf == "" {
 			return ErrMountOffline
 		}
-		markerPath, err := SafeJoin(l.root, l.mountFile)
+		absRoot, err := filepath.Abs(l.root)
 		if err != nil {
 			return ErrMountOffline
 		}
-		if _, err := os.Stat(markerPath); err != nil {
+		markerPath, err := SafeJoin(l.root, mf)
+		if err != nil || filepath.Clean(markerPath) == filepath.Clean(absRoot) {
+			return ErrMountOffline
+		}
+		mInfo, err := os.Stat(markerPath)
+		if err != nil || mInfo.IsDir() {
 			return ErrMountOffline
 		}
 	}
 	return nil
+}
+
+func (l *LocalDriver) isMountMarker(fullPath string) bool {
+	if !l.mountGuard || strings.TrimSpace(l.mountFile) == "" {
+		return false
+	}
+	markerPath, err := SafeJoin(l.root, l.mountFile)
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(fullPath) == filepath.Clean(markerPath)
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func (l *LocalDriver) Ping(ctx context.Context) (int64, error) {
@@ -72,9 +102,15 @@ func (l *LocalDriver) List(ctx context.Context, relPath string) ([]Entry, error)
 	if err != nil {
 		return nil, err
 	}
-	cleanBase := strings.TrimSuffix("/"+strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/"), "/")
+	cleanBase := path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
+	if cleanBase == "/" {
+		cleanBase = ""
+	}
 	out := make([]Entry, 0, len(items))
 	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		info, err := it.Info()
 		if err != nil {
 			continue
@@ -86,8 +122,7 @@ func (l *LocalDriver) List(ctx context.Context, relPath string) ([]Entry, error)
 		sum := sha1.Sum([]byte(childRel))
 		sizeStr := store.FormatBytes(info.Size())
 		if it.IsDir() {
-			sub, _ := os.ReadDir(filepath.Join(full, it.Name()))
-			sizeStr = fmt.Sprintf("%d 项", len(sub))
+			sizeStr = "-"
 		}
 		out = append(out, Entry{
 			ID:       "f_" + hex.EncodeToString(sum[:6]),
@@ -140,6 +175,9 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
 		return fmt.Errorf("安全保护：禁止修改存储根目录")
 	}
+	if l.isMountMarker(src) {
+		return fmt.Errorf("安全保护：禁止修改防掉盘标识文件")
+	}
 	srcInfo, err := os.Stat(src)
 	if err != nil {
 		return err
@@ -181,6 +219,9 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
 		return fmt.Errorf("安全保护：禁止移动存储根目录")
 	}
+	if l.isMountMarker(src) {
+		return fmt.Errorf("安全保护：禁止移动防掉盘标识文件")
+	}
 	dstDir, err := SafeJoin(l.root, dstDirRel)
 	if err != nil {
 		return err
@@ -218,6 +259,9 @@ func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 		if full == absRoot {
 			return fmt.Errorf("安全保护：禁止删除存储根目录")
 		}
+		if l.isMountMarker(full) {
+			return fmt.Errorf("安全保护：禁止删除防掉盘标识文件")
+		}
 		if err := os.RemoveAll(full); err != nil {
 			return err
 		}
@@ -229,7 +273,8 @@ func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 	if err := l.checkMount(); err != nil {
 		return Entry{}, err
 	}
-	full, err := SafeJoin(l.root, relPath)
+	normRel := path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
+	full, err := SafeJoin(l.root, normRel)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -237,12 +282,12 @@ func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	sum := sha1.Sum([]byte(relPath))
+	sum := sha1.Sum([]byte(normRel))
 	return Entry{
 		ID:       "f_" + hex.EncodeToString(sum[:6]),
 		FileID:   hex.EncodeToString(sum[:8]),
 		Name:     info.Name(),
-		Path:     relPath,
+		Path:     normRel,
 		IsDir:    info.IsDir(),
 		SizeByte: info.Size(),
 		Size:     store.FormatBytes(info.Size()),
@@ -276,9 +321,16 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 	if err := l.checkMount(); err != nil {
 		return Entry{}, err
 	}
+	absRoot, err := filepath.Abs(l.root)
+	if err != nil {
+		return Entry{}, err
+	}
 	full, err := SafeJoin(l.root, relPath)
 	if err != nil {
 		return Entry{}, err
+	}
+	if filepath.Clean(full) == filepath.Clean(absRoot) {
+		return Entry{}, fmt.Errorf("拒绝写入存储根目录")
 	}
 	if !overwrite {
 		if _, err := os.Stat(full); err == nil {
@@ -293,7 +345,7 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 		return Entry{}, err
 	}
 	tmp := out.Name()
-	if _, err := io.Copy(out, r); err != nil {
+	if _, err := io.Copy(out, ctxReader{ctx: ctx, r: r}); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
 		return Entry{}, err

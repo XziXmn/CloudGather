@@ -1416,3 +1416,93 @@ func TestStrmRenameCompletenessAndLinkage(t *testing.T) {
 		}
 	}
 }
+
+func TestFullAuditRegressions(t *testing.T) {
+	// 1. ext_clean replace="" removes illegal chars cleanly; preserves .iso.strm on compatTruncate
+	if got := SanitizeFilenameText("Dune: Part? Two.mkv", "", true, false); got != "Dune Part Two.mkv" {
+		t.Fatalf("expected illegal chars removed when replace is empty, got %q", got)
+	}
+	longISO := strings.Repeat("a", 240) + ".iso.strm"
+	if got := SanitizeFilenameText(longISO, "_", true, true); len(got) > 230 || !strings.HasSuffix(got, ".iso.strm") {
+		t.Fatalf("expected .iso.strm suffix preserved under 230B truncate, got len=%d %q", len(got), got)
+	}
+
+	// 2. splitRegexTerms keeps quantifier commas like \d{1,3} intact
+	skipP := ResolvedPlugin{Enabled: true, Config: map[string]any{"mode": "exclude", "useRegex": true, "words": `EP\d{1,3},Sample`}}
+	if ShouldKeepByKeywordFilter("Show.EP12.mkv", skipP, nil) || ShouldKeepByKeywordFilter("Movie.Sample.mkv", skipP, nil) {
+		t.Fatalf("expected quantifier regex EP\\d{1,3} and Sample to be excluded")
+	}
+
+	// 3. Date filename Concert 2024-05-12 1080p.mp4 must NOT be misclassified as S01E05
+	dInfo := ParseMediaInfoFull("Concert 2024-05-12 1080p.mp4")
+	if dInfo.Episode != 0 {
+		t.Fatalf("expected date filename not classified as episode, got %+v", dInfo)
+	}
+
+	// 4. BDMV + ext_clean MUST NOT rename remote BDMV/STREAM/00001.m2ts
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	dstDir := filepath.Join(dir, "dst")
+	streamDir := filepath.Join(srcDir, "Avatar 2009 Extended", "BDMV", "STREAM")
+	_ = os.MkdirAll(streamDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+	_ = os.WriteFile(filepath.Join(streamDir, "00001.m2ts"), []byte("bigstream"), 0o644)
+
+	db, err := store.Open(filepath.Join(dir, "audit_reg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "SRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "DST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+	p, _ := db.SavePipeline(store.Pipeline{
+		Name: "BDMVGuard", Enabled: true, SrcStorage: srcSt.ID, SrcPath: "/", DstStorage: dstSt.ID, DstPath: "/",
+		Strm: store.StrmOptions{BDMVMerge: true, Format: "path", Structure: "tree"},
+	})
+	rec := store.RunRecord{ID: "bdmv_reg", TaskID: p.ID, TaskName: p.Name, Status: "running"}
+	_ = db.CreateRun(rec)
+	NewRunner(db, nil).ExecuteStrmModule(
+		context.Background(), p, &rec, srcSt.ID,
+		storage.NewLocalDriver(srcDir, false, ""), dstSt, storage.NewLocalDriver(dstDir, false, ""),
+		"/", "/", map[string]ResolvedPlugin{"ext_clean": {ID: "ext_clean", Enabled: true, Config: map[string]any{"replace": "_", "trim": true, "compatTruncate": true}}},
+		false, nil, false, nil, false,
+	)
+	if _, err := os.Stat(filepath.Join(streamDir, "00001.m2ts")); err != nil {
+		t.Fatalf("BDMV/STREAM/00001.m2ts was illegally renamed: %v", err)
+	}
+
+	// 5. NotifyFnosRefresh with empty default strings MUST fall back to fallbackServer
+	var fnosCalled bool
+	var gotAuth string
+	fnosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fnosCalled = true
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(200)
+	}))
+	defer fnosSrv.Close()
+	if err := NotifyFnosRefresh(context.Background(), ResolvedPlugin{ID: "ext_fnos", Enabled: true, Config: map[string]any{"host": "", "token": ""}}, store.MediaServer{Host: fnosSrv.URL, APIKey: "tok_fallback"}, "/movies"); err != nil {
+		t.Fatalf("NotifyFnosRefresh fallback failed: %v", err)
+	}
+	if !fnosCalled || gotAuth != "Bearer tok_fallback" {
+		t.Fatalf("expected fnOS fallback call with Bearer tok_fallback, called=%v auth=%q", fnosCalled, gotAuth)
+	}
+
+	// 6. verifyOneCleanupItem fail-closed on malformed TargetRef & 0-byte remote
+	cFile := filepath.Join(srcDir, "keepme.mkv")
+	_ = os.WriteFile(cFile, []byte("hello"), 0o644)
+	badID, _ := db.EnqueueCleanup(store.CleanupItem{
+		TaskID: p.ID, Task: p.Name, File: cFile, TargetRef: "malformed_no_colon", ExpectedSize: 5,
+		Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready",
+	})
+	if del, blk := VerifyAndDeleteCleanup(db, []int64{badID}); del != 0 || blk != 1 {
+		t.Fatalf("expected malformed TargetRef blocked, got del=%d blk=%d", del, blk)
+	}
+	_ = os.WriteFile(filepath.Join(dstDir, "zero.mkv"), []byte{}, 0o644)
+	zeroID, _ := db.EnqueueCleanup(store.CleanupItem{
+		TaskID: p.ID, Task: p.Name, File: cFile, TargetRef: dstSt.ID + ":/zero.mkv", ExpectedSize: 5,
+		Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready",
+	})
+	if del, blk := VerifyAndDeleteCleanup(db, []int64{zeroID}); del != 0 || blk != 1 {
+		t.Fatalf("expected 0-byte remote target blocked, got del=%d blk=%d", del, blk)
+	}
+}

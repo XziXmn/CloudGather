@@ -36,8 +36,15 @@ func NewScheduler(db *store.DB, runner *Runner) *Scheduler {
 func (s *Scheduler) Start(parent context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
 	if s.cancel != nil {
 		s.cancel()
+	}
+	if s.cron != nil {
+		s.cron.Stop()
 	}
 	s.ctx, s.cancel = context.WithCancel(parent)
 	s.cron = cron.New()
@@ -98,9 +105,14 @@ func (s *Scheduler) reloadLocked() error {
 			if st, err := s.db.GetStorage(p.SrcStorage, false); err == nil && st.DriverType == "local" {
 				if dir, serr := storage.SafeJoin(st.Config.RootPath, p.SrcPath); serr == nil {
 					pid := p.ID
-					_ = StartWatchPath(wCtx, dir, func() {
-						_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
-					})
+					pName := p.Name
+					go func() {
+						if err := StartWatchPath(wCtx, dir, func() {
+							_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
+						}); err != nil {
+							_, _ = s.db.AppendLog("", pid, pName, "warn", "启动实时目录监听失败："+err.Error())
+						}
+					}()
 				}
 			}
 		}
@@ -128,6 +140,11 @@ func (s *Scheduler) reloadLocked() error {
 		})
 	}
 
+	// Daily SQLite table pruning to keep DB & hot backups bounded.
+	_, _ = s.cron.AddFunc("17 4 * * *", func() {
+		s.db.PruneOldRecords()
+	})
+
 	// Background offline storage health recovery probe
 	_, _ = s.cron.AddFunc("*/5 * * * *", func() {
 		storages, err := s.db.ListStorages(true)
@@ -139,7 +156,7 @@ func (s *Scheduler) reloadLocked() error {
 				continue
 			}
 			if drv, err := storage.OpenDriver(st); err == nil {
-				probeCtx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+				probeCtx, cancel := context.WithTimeout(runCtx, 8*time.Second)
 				ms, perr := drv.Ping(probeCtx)
 				cancel()
 				if perr == nil {
@@ -151,10 +168,9 @@ func (s *Scheduler) reloadLocked() error {
 	return nil
 }
 
-// Stop halts cron jobs and watchers cleanly.
+// Stop halts cron jobs and watchers cleanly and waits for in-flight cron callbacks.
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.watchCancel != nil {
 		s.watchCancel()
 		s.watchCancel = nil
@@ -163,8 +179,15 @@ func (s *Scheduler) Stop() {
 		s.cancel()
 		s.cancel = nil
 	}
-	if s.cron != nil {
-		s.cron.Stop()
+	c := s.cron
+	s.cron = nil
+	s.mu.Unlock()
+	if c != nil {
+		done := c.Stop()
+		select {
+		case <-done.Done():
+		case <-time.After(3 * time.Second):
+		}
 	}
 }
 

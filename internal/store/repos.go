@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 /* ---------------- Storages ---------------- */
@@ -41,6 +43,9 @@ func (d *DB) ListStorages(includeSecrets bool) ([]Storage, error) {
 			s.Latency = "-"
 		}
 		if !includeSecrets {
+			s.Host = SanitizeURLSecrets(s.Host)
+			s.Config.Host = SanitizeURLSecrets(s.Config.Host)
+			s.Config.PublicURL = SanitizeURLSecrets(s.Config.PublicURL)
 			s.Config.Password = ""
 			s.Config.Token = ""
 			s.Config.Extra = MaskExtra(s.Config.Extra)
@@ -86,6 +91,16 @@ func (d *DB) GetStorage(id string, includeSecrets bool) (Storage, error) {
 	return s, nil
 }
 
+func sameStorageFamily(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if (a == "pan123" && b == "pan123_oauth") || (a == "pan123_oauth" && b == "pan123") {
+		return true
+	}
+	return false
+}
+
 func (d *DB) SaveStorage(s Storage) (Storage, error) {
 	if s.ID == "" {
 		s.ID = "st_" + randomHex(5)
@@ -96,14 +111,29 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 	if s.Status == "" {
 		s.Status = "online"
 	}
-	if prev, err := d.GetStorage(s.ID, true); err == nil && prev.DriverType == s.DriverType {
-		if s.Config.Password == "" {
-			s.Config.Password = prev.Config.Password
+	if prev, err := d.GetStorage(s.ID, true); err == nil {
+		// Preserve measured health & capacity stats on regular metadata edits.
+		if s.LatencyMs == 0 && prev.LatencyMs > 0 {
+			s.LatencyMs = prev.LatencyMs
 		}
-		if s.Config.Token == "" {
-			s.Config.Token = prev.Config.Token
+		if s.UsedPct == 0 && prev.UsedPct > 0 {
+			s.UsedPct = prev.UsedPct
 		}
-		s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+		if s.UsedLabel == "" && prev.UsedLabel != "" {
+			s.UsedLabel = prev.UsedLabel
+		}
+		if s.LastError == "" && prev.LastError != "" && s.Status == prev.Status {
+			s.LastError = prev.LastError
+		}
+		if sameStorageFamily(prev.DriverType, s.DriverType) {
+			if s.Config.Password == "" {
+				s.Config.Password = prev.Config.Password
+			}
+			if s.Config.Token == "" {
+				s.Config.Token = prev.Config.Token
+			}
+			s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+		}
 	}
 	if s.Config.RootPath == "" {
 		s.Config.RootPath = "/"
@@ -367,8 +397,18 @@ func (d *DB) UpdatePipelineStatus(id, status, activeStep, lastRun, nextRun strin
 }
 
 func (d *DB) DeletePipeline(id string) error {
-	_, err := d.sql.Exec(`DELETE FROM pipelines WHERE id=?`, id)
-	return err
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pipelines WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 /* ---------------- Runs & Logs ---------------- */
@@ -487,13 +527,19 @@ func (d *DB) ClearLogs() error {
 /* ---------------- File States & Deletion Queue ---------------- */
 
 func (d *DB) UpsertFileState(pipelineID, relPath, remoteFID string, size, mtimeNs int64, hash, status string) error {
+	return d.UpsertFileStateWithRemote(pipelineID, relPath, remoteFID, "", size, mtimeNs, hash, status)
+}
+
+func (d *DB) UpsertFileStateWithRemote(pipelineID, relPath, remoteFID, remotePath string, size, mtimeNs int64, hash, status string) error {
 	_, err := d.sql.Exec(
-		`INSERT INTO file_states(pipeline_id,rel_path,remote_fid,size,mtime_ns,content_hash,status,updated_at)
-		 VALUES(?,?,?,?,?,?,?,?)
+		`INSERT INTO file_states(pipeline_id,rel_path,remote_fid,remote_path,size,mtime_ns,content_hash,status,updated_at)
+		 VALUES(?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(pipeline_id,rel_path) DO UPDATE SET
-		   remote_fid=excluded.remote_fid, size=excluded.size, mtime_ns=excluded.mtime_ns,
+		   remote_fid=excluded.remote_fid,
+		   remote_path=CASE WHEN excluded.remote_path != '' THEN excluded.remote_path ELSE file_states.remote_path END,
+		   size=excluded.size, mtime_ns=excluded.mtime_ns,
 		   content_hash=excluded.content_hash, status=excluded.status, updated_at=excluded.updated_at`,
-		pipelineID, relPath, remoteFID, size, mtimeNs, hash, status, nowISO(),
+		pipelineID, relPath, remoteFID, remotePath, size, mtimeNs, hash, status, nowISO(),
 	)
 	return err
 }
@@ -503,6 +549,52 @@ func (d *DB) GetFileState(pipelineID, relPath string) (size, mtimeNs int64, ok b
 	return size, mtimeNs, err == nil
 }
 
+// GetFileStateErr distinguishes "row not found" from real DB errors (fail-closed deletion support).
+func (d *DB) GetFileStateErr(pipelineID, relPath string) (size, mtimeNs int64, exists bool, err error) {
+	err = d.sql.QueryRow(`SELECT size, mtime_ns FROM file_states WHERE pipeline_id=? AND rel_path=?`, pipelineID, relPath).Scan(&size, &mtimeNs)
+	if err == sql.ErrNoRows {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return size, mtimeNs, true, nil
+}
+
+// GetRemotePathForFileState looks up the original remote video path persisted when a .strm was generated.
+func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (string, error) {
+	var rp string
+	if relPath != "" {
+		err := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id=? AND rel_path=?`, pipelineID, relPath).Scan(&rp)
+		if err == nil && rp != "" {
+			return rp, nil
+		}
+		if err != nil && err != sql.ErrNoRows {
+			return "", err
+		}
+	}
+	if remoteFID != "" {
+		err := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id=? AND remote_fid=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, pipelineID, remoteFID).Scan(&rp)
+		if err == nil && rp != "" {
+			return rp, nil
+		}
+		if err != nil && err != sql.ErrNoRows {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
+// HasAnyStrmHistory reports whether this pipeline has ever persisted a STRM_SYNCED entry.
+func (d *DB) HasAnyStrmHistory(pipelineID string) (bool, error) {
+	var cnt int
+	err := d.sql.QueryRow(`SELECT COUNT(1) FROM file_states WHERE pipeline_id=? AND status='STRM_SYNCED'`, pipelineID).Scan(&cnt)
+	if err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
+}
+
 func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	if item.Status == "" {
 		item.Status = "ready"
@@ -510,19 +602,32 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	if item.Origin == "" {
 		item.Origin = "v2_verified"
 	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var existingID int64
-	err := d.sql.QueryRow(
+	err = tx.QueryRow(
 		`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') ORDER BY id DESC LIMIT 1`,
 		item.TaskID, item.File,
 	).Scan(&existingID)
 	if err == nil && existingID > 0 {
-		_, uerr := d.sql.Exec(
+		if _, uerr := tx.Exec(
 			`UPDATE deletion_queue SET pipeline_name=?, target_ref=?, expected_size=?, expected_hash=?, due_at=?, status=?, reason=?, origin=?, updated_at=? WHERE id=?`,
 			item.Task, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(), existingID,
-		)
-		return existingID, uerr
+		); uerr != nil {
+			return 0, uerr
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			return 0, cerr
+		}
+		return existingID, nil
 	}
-	res, err := d.sql.Exec(
+	if err != nil && err != sql.ErrNoRows {
+		return 0, err
+	}
+	res, err := tx.Exec(
 		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		item.TaskID, item.Task, item.File, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(),
@@ -530,7 +635,14 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return 0, cerr
+	}
+	return id, nil
 }
 
 func (d *DB) MarkRunRunning(id string) error {
@@ -729,10 +841,21 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 }
 
 func strDefault(v any, def string) string {
-	if s, ok := v.(string); ok {
-		return s
+	switch tv := v.(type) {
+	case string:
+		return tv
+	case int:
+		return strconv.Itoa(tv)
+	case int64:
+		return strconv.FormatInt(tv, 10)
+	case float64:
+		if tv == float64(int64(tv)) {
+			return strconv.FormatInt(int64(tv), 10)
+		}
+		return strconv.FormatFloat(tv, 'f', -1, 64)
+	default:
+		return def
 	}
-	return def
 }
 func boolDefault(v any, def bool) bool {
 	if b, ok := v.(bool); ok {
@@ -744,6 +867,27 @@ func boolDefault(v any, def bool) bool {
 func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	if cfg == nil {
 		cfg = map[string]any{}
+	}
+	// For ext_scrape, SystemSettings is the single source of truth for secrets & proxyUrl.
+	// Never keep stale plaintext secret copies in plugins.config_json to prevent rollback overwrites.
+	var newTmdbKey, newBangumiTok, newLang, newProxy string
+	hasProxyField := false
+	if id == "ext_scrape" {
+		newTmdbKey = strings.TrimSpace(strDefault(cfg["tmdbApiKey"], ""))
+		newBangumiTok = strings.TrimSpace(strDefault(cfg["bangumiToken"], ""))
+		newLang = strings.TrimSpace(strDefault(cfg["lang"], ""))
+		if _, ok := cfg["proxyUrl"]; ok {
+			hasProxyField = true
+			newProxy = strings.TrimSpace(strDefault(cfg["proxyUrl"], ""))
+		}
+		clean := make(map[string]any, len(cfg))
+		for k, v := range cfg {
+			if k == "tmdbApiKey" || k == "bangumiToken" || k == "proxyUrl" {
+				continue
+			}
+			clean[k] = v
+		}
+		cfg = clean
 	}
 	var prevRaw string
 	if err := d.sql.QueryRow(`SELECT config_json FROM plugins WHERE id=?`, id).Scan(&prevRaw); err == nil && prevRaw != "" {
@@ -763,22 +907,25 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	if aff, aerr := res.RowsAffected(); aerr == nil && aff == 0 {
 		return fmt.Errorf("内置插件不存在：%s", id)
 	}
-	// Sync ext_scrape credentials & proxy back into SystemSettings (single source of truth).
 	if id == "ext_scrape" {
-		if sys, serr := d.GetSystemSettings(); serr == nil {
-			if k := strings.TrimSpace(strDefault(cfg["tmdbApiKey"], "")); k != "" {
-				sys.TmdbAPIKey = k
-			}
-			if tok := strings.TrimSpace(strDefault(cfg["bangumiToken"], "")); tok != "" {
-				sys.BangumiToken = tok
-			}
-			if lang := strings.TrimSpace(strDefault(cfg["lang"], "")); lang != "" {
-				sys.TmdbLang = lang
-			}
-			if _, ok := cfg["proxyUrl"]; ok {
-				sys.ProxyURL = strings.TrimSpace(strDefault(cfg["proxyUrl"], ""))
-			}
-			_ = d.SaveSystemSettings(sys)
+		sys, serr := d.GetSystemSettings()
+		if serr != nil {
+			return serr
+		}
+		if newTmdbKey != "" {
+			sys.TmdbAPIKey = newTmdbKey
+		}
+		if newBangumiTok != "" {
+			sys.BangumiToken = newBangumiTok
+		}
+		if newLang != "" {
+			sys.TmdbLang = newLang
+		}
+		if hasProxyField {
+			sys.ProxyURL = newProxy
+		}
+		if serr := d.SaveSystemSettings(sys); serr != nil {
+			return serr
 		}
 	}
 	return nil
@@ -793,9 +940,6 @@ func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
 		return err
 	}
 	now := nowISO()
@@ -817,18 +961,58 @@ func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
 	return tx.Commit()
 }
 
+// GetMediaAssetStats returns full aggregate counts across all media_assets rows (unbounded by LIMIT 200).
+func (d *DB) GetMediaAssetStats() (map[string]int, error) {
+	stats := map[string]int{"total": 0, "ok": 0, "duplicate": 0, "deadLink": 0, "unmatched": 0, "missing": 0}
+	rows, err := d.sql.Query(`SELECT state, COUNT(*) FROM media_assets GROUP BY state`)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return stats, err
+		}
+		stats["total"] += cnt
+		switch st {
+		case "OK":
+			stats["ok"] += cnt
+		case "DUPLICATE":
+			stats["duplicate"] += cnt
+		case "DEAD_LINK":
+			stats["deadLink"] += cnt
+		case "UNMATCHED":
+			stats["unmatched"] += cnt
+		case "MISSING":
+			stats["missing"] += cnt
+		}
+	}
+	return stats, rows.Err()
+}
+
 func (d *DB) ListMediaAssets(stateFilter, query string) ([]MediaAsset, error) {
 	var rows *sql.Rows
 	var err error
 	q := strings.TrimSpace(query)
 	if q != "" {
 		safeQ := `"` + strings.ReplaceAll(q, `"`, `""`) + `"*`
-		rows, err = d.sql.Query(
-			`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
-			 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
-			 WHERE media_assets_fts MATCH ? ORDER BY m.state DESC, m.title ASC LIMIT 200`,
-			safeQ,
-		)
+		if stateFilter != "" && stateFilter != "ALL" {
+			rows, err = d.sql.Query(
+				`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
+				 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
+				 WHERE media_assets_fts MATCH ? AND m.state=? ORDER BY m.title ASC LIMIT 200`,
+				safeQ, stateFilter,
+			)
+		} else {
+			rows, err = d.sql.Query(
+				`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
+				 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
+				 WHERE media_assets_fts MATCH ? ORDER BY m.state DESC, m.title ASC LIMIT 200`,
+				safeQ,
+			)
+		}
 	} else if stateFilter != "" && stateFilter != "ALL" {
 		rows, err = d.sql.Query(
 			`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
@@ -1000,7 +1184,7 @@ func (d *DB) MarkAuditUndone(auditID, undoID string) error {
 	if _, err := tx.Exec(`UPDATE audit_logs SET undone=1 WHERE id=?`, auditID); err != nil {
 		return err
 	}
-	res, err := tx.Exec(`UPDATE undo_journal SET undone_at=? WHERE id=? AND undone_at=''`, now, undoID)
+	res, err := tx.Exec(`UPDATE undo_journal SET undone_at=?, payload_json='{}' WHERE id=? AND undone_at=''`, now, undoID)
 	if err != nil {
 		return err
 	}
@@ -1008,6 +1192,23 @@ func (d *DB) MarkAuditUndone(auditID, undoID string) error {
 		return fmt.Errorf("该操作已撤销，无需重复操作")
 	}
 	return tx.Commit()
+}
+
+// PruneOldRecords trims unbounded operational tables to prevent SQLite & backup bloat.
+func (d *DB) PruneOldRecords() {
+	now := time.Now()
+	logCutoff := now.AddDate(0, 0, -14).Format(time.RFC3339)
+	queueCutoff := now.AddDate(0, 0, -30).Format(time.RFC3339)
+	auditCutoff := now.AddDate(0, 0, -90).Format(time.RFC3339)
+	undoPayloadCutoff := now.AddDate(0, 0, -7).Format(time.RFC3339)
+
+	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE created_at < ?`, logCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE id NOT IN (SELECT id FROM run_logs ORDER BY id DESC LIMIT 10000)`)
+	_, _ = d.sql.Exec(`DELETE FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500)`, queueCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
+	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
 }
 
 /* ---------------- Backups ---------------- */

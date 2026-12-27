@@ -103,12 +103,16 @@ export function StorageModal() {
           if (clientSecret.trim()) nextExtra.client_secret = clientSecret.trim()
         }
         const safeRoot = rootPath.trim() || '/'
+        const editing = storageModal.editing
         const payload = {
-          id: storageModal.editing?.id || '',
+          id: editing?.id || '',
           name: finalName,
           type: driver,
-          enabled: true,
-          status: storageModal.editing?.status || 'online',
+          enabled: editing?.enabled ?? true,
+          status: editing?.status || 'online',
+          usedPct: editing?.usedPct ?? 0,
+          usedLabel: editing?.usedLabel ?? '',
+          lastError: editing?.lastError ?? '',
           mountGuard: driver === 'local' ? mountGuard : false,
           rootPath: safeRoot,
           host: driver === 'local' ? '本地目录' : host.trim(),

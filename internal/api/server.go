@@ -30,6 +30,11 @@ import (
 
 const AppVersion = "v2.0.0-beta.5"
 
+type loginFailState struct {
+	count       int
+	lockedUntil time.Time
+}
+
 // Server coordinates DB, Bus, Runner, Scheduler, MediaWarp, MCP and embedded Web UI.
 type Server struct {
 	DB          *store.DB
@@ -43,26 +48,39 @@ type Server struct {
 	DataDir     string
 	WebFS       fs.FS
 
-	sseMu   sync.Mutex
-	sseSubs map[chan string]struct{}
+	sseMu        sync.Mutex
+	sseSubs      map[chan string]struct{}
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 
-	sessMu   sync.Mutex
-	sessions map[string]time.Time
+	sessMu     sync.Mutex
+	sessions   map[string]time.Time
+	loginMu    sync.Mutex
+	loginFails map[string]loginFailState
 
-	mwMu sync.Mutex
+	mwMu       sync.Mutex
+	settingsMu sync.Mutex
+	msMu       sync.Mutex
+}
+
+// BeginShutdown closes shutdownCh so active SSE streams disconnect immediately on shutdown.
+func (s *Server) BeginShutdown() {
+	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 }
 
 // NewServer wires every subsystem together cleanly.
 func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	s := &Server{
-		DB:        db,
-		Bus:       bus.NewRegistry(db),
-		MediaWarp: mediawarp.NewService(db),
-		AuthSess:  storage.NewAuthSessionManager(),
-		DataDir:   dataDir,
-		WebFS:     webFS,
-		sseSubs:   make(map[chan string]struct{}),
-		sessions:  make(map[string]time.Time),
+		DB:         db,
+		Bus:        bus.NewRegistry(db),
+		MediaWarp:  mediawarp.NewService(db),
+		AuthSess:   storage.NewAuthSessionManager(),
+		DataDir:    dataDir,
+		WebFS:      webFS,
+		sseSubs:    make(map[chan string]struct{}),
+		shutdownCh: make(chan struct{}),
+		sessions:   make(map[string]time.Time),
+		loginFails: make(map[string]loginFailState),
 	}
 	s.MediaWarp.SetCacheDir(filepath.Join(dataDir, "mediawarp-cache"))
 	if mw, err := db.GetMediaWarpSettings(); err == nil {
@@ -301,7 +319,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "library.audit", Domain: "library", Summary: "巡检本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRead,
+		ID: "library.audit", Domain: "library", Summary: "巡检本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"dir":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ Dir string `json:"dir"` }
@@ -400,7 +418,7 @@ func (s *Server) Handler() http.Handler {
 	// Bootstrap snapshot for instant frontend load
 	mux.HandleFunc("/api/v2/bootstrap", s.handleBootstrap)
 	mux.HandleFunc("/api/v2/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "version": AppVersion, "mediawarp": s.MediaWarp.Stats()})
+		writeJSON(w, 200, map[string]any{"ok": true, "version": AppVersion})
 	})
 
 	// Storages & QR Auth Sessions
@@ -553,7 +571,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeResult(w http.ResponseWriter, v any, err error) {
 	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		writeJSON(w, 400, map[string]string{"error": engine.SanitizeErrForLog(err)})
 		return
 	}
 	writeJSON(w, 200, v)
@@ -570,11 +588,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	ch := make(chan string, 32)
 	s.sseMu.Lock()
+	if len(s.sseSubs) >= 128 {
+		s.sseMu.Unlock()
+		http.Error(w, "too many SSE connections", http.StatusTooManyRequests)
+		return
+	}
+	ch := make(chan string, 32)
 	s.sseSubs[ch] = struct{}{}
 	s.sseMu.Unlock()
 	defer func() {
@@ -582,7 +602,14 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		delete(s.sseSubs, ch)
 		s.sseMu.Unlock()
 	}()
-	_, _ = fmt.Fprintf(w, "event: ready\ndata: {\"ok\":true}\n\n")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(w, "event: ready\ndata: {\"ok\":true}\n\n"); err != nil {
+		return
+	}
 	fl.Flush()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
@@ -590,11 +617,19 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.shutdownCh:
+			return
 		case msg := <-ch:
-			_, _ = w.Write([]byte(msg))
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := w.Write([]byte(msg)); err != nil {
+				return
+			}
 			fl.Flush()
 		case <-ping.C:
-			_, _ = w.Write([]byte(": ping\n\n"))
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
+				return
+			}
 			fl.Flush()
 		}
 	}
@@ -603,6 +638,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	storages, _ := s.DB.ListStorages(false)
 	pipelines, _ := s.DB.ListPipelines()
+	for i := range pipelines {
+		pipelines[i] = store.MaskPipelineSecrets(pipelines[i])
+	}
 	plugins, _ := s.DB.ListPlugins()
 	runs, _ := s.DB.ListRuns(60)
 	logs, _ := s.DB.ListLogs(120)
@@ -618,10 +656,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	sys.AdminPassword = ""
 	sys.TmdbAPIKey = ""
 	sys.BangumiToken = ""
+	sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
 	mw, _ := s.DB.GetMediaWarpSettings()
 	mwPublic := mw
 	mwPublic.SignSecret = ""
 	assets, _ := s.DB.ListMediaAssets("", "")
+	auditStats, _ := s.DB.GetMediaAssetStats()
 	for i := range servers {
 		servers[i].HasAPIKey = servers[i].APIKey != ""
 		servers[i].APIKey = ""
@@ -654,6 +694,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"modules":      engine.ModuleCatalog(),
 		"capabilities": len(s.Bus.List()),
 		"assets":       assets,
+		"auditStats":   auditStats,
 	})
 }
 
@@ -1020,11 +1061,13 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			writeResult(w, nil, err)
 			return
 		}
+		_ = s.Runner.Cancel(id)
 		if err := s.DB.DeletePipeline(id); err != nil {
 			writeResult(w, nil, err)
 			return
 		}
 		_ = s.Scheduler.Reload()
+		s.Broadcast("pipeline", map[string]any{"id": id, "deleted": true})
 		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "任务调度", "删除了任务「"+prev.Name+"」", "pipeline.delete", prev)
 		writeJSON(w, 200, map[string]any{"deleted": id, "auditId": aid})
 		return
@@ -1286,6 +1329,10 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	if plugins, perr := s.DB.ListPlugins(); perr == nil {
 		for _, pl := range plugins {
@@ -1379,10 +1426,15 @@ func (s *Server) handleMcpClientDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		sys, err := s.DB.GetSystemSettings()
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取系统配置失败"})
+			return
+		}
 		sys.AdminPassword = ""
 		sys.TmdbAPIKey = ""
 		sys.BangumiToken = ""
-		writeResult(w, sys, err)
+		sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
+		writeJSON(w, 200, sys)
 		return
 	}
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
@@ -1394,20 +1446,31 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	prev, _ := s.DB.GetSystemSettings()
+	s.settingsMu.Lock()
+	prev, err := s.DB.GetSystemSettings()
+	if err != nil {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取系统配置失败"})
+		return
+	}
 	baseRaw, _ := json.Marshal(prev)
 	var merged map[string]json.RawMessage
 	_ = json.Unmarshal(baseRaw, &merged)
 	for k, v := range patch {
-		lk := strings.ToLower(k)
-		if lk == "adminpassword" || lk == "tmdbapikey" || lk == "bangumitoken" {
+		// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
+		if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") {
 			var strVal string
 			if err := json.Unmarshal(v, &strVal); err != nil || strings.TrimSpace(strVal) == "" {
 				continue
 			}
-			// Remove any existing case-variant duplicate before setting canonical field.
 			for mk := range merged {
-				if strings.ToLower(mk) == lk {
+				if strings.EqualFold(mk, k) {
+					delete(merged, mk)
+				}
+			}
+		} else {
+			for mk := range merged {
+				if strings.EqualFold(mk, k) && mk != k {
 					delete(merged, mk)
 				}
 			}
@@ -1417,6 +1480,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	mergedRaw, _ := json.Marshal(merged)
 	var in store.SystemSettings
 	if err := json.Unmarshal(mergedRaw, &in); err != nil {
+		s.settingsMu.Unlock()
 		writeResult(w, nil, err)
 		return
 	}
@@ -1425,7 +1489,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if pwChanged {
 		in.AdminPassword = store.HashPassword(in.AdminPassword)
 	}
-	if err := s.DB.SaveSystemSettings(in); err != nil {
+	err = s.DB.SaveSystemSettings(in)
+	s.settingsMu.Unlock()
+	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
@@ -1439,6 +1505,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			Value:    sid,
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   7 * 24 * 3600,
 		})
@@ -1447,6 +1514,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	in.AdminPassword = ""
 	in.TmdbAPIKey = ""
 	in.BangumiToken = ""
+	in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
 	writeJSON(w, 200, in)
 }
 

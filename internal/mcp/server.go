@@ -176,6 +176,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			"contents": []map[string]string{{"uri": params.URI, "mimeType": "application/json", "text": string(txt)}},
 		}, nil
 	case "prompts/list":
+		if !p.HasPerm(bus.PermRead) {
+			return nil, fmt.Errorf("permission denied: requires read")
+		}
 		return map[string]any{
 			"prompts": []map[string]string{
 				{"name": "diagnose_failed_runs", "description": "分析失败或离线任务并给出修复建议"},
@@ -184,6 +187,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			},
 		}, nil
 	case "prompts/get":
+		if !p.HasPerm(bus.PermRead) {
+			return nil, fmt.Errorf("permission denied: requires read")
+		}
 		var params struct {
 			Name string `json:"name"`
 		}
@@ -217,7 +223,32 @@ func (s *Server) readResource(uri string) (any, error) {
 	case "cirro://overview/pulse":
 		ps, _ := s.db.ListPipelines()
 		st, _ := s.db.ListStorages(false)
-		return map[string]any{"tasks": len(ps), "storages": len(st)}, nil
+		active := 0
+		errored := 0
+		for _, pl := range ps {
+			if pl.Status == "running" {
+				active++
+			} else if pl.Status == "error" || pl.Status == "offline" {
+				errored++
+			}
+		}
+		onlineSt := 0
+		for _, sg := range st {
+			if sg.Status == "online" {
+				onlineSt++
+			}
+		}
+		res := map[string]any{
+			"tasks":          len(ps),
+			"activeTasks":    active,
+			"erroredTasks":   errored,
+			"storages":       len(st),
+			"onlineStorages": onlineSt,
+		}
+		if s.statsProvider != nil {
+			res["mediawarp"] = s.statsProvider()
+		}
+		return res, nil
 	case "cirro://storages/pool":
 		return s.db.ListStorages(false)
 	case "cirro://pipelines/issues":
@@ -225,7 +256,7 @@ func (s *Server) readResource(uri string) (any, error) {
 		out := make([]store.Pipeline, 0)
 		for _, p := range ps {
 			if p.Status == "error" || p.Status == "offline" {
-				out = append(out, p)
+				out = append(out, store.MaskPipelineSecrets(p))
 			}
 		}
 		return out, nil
@@ -272,7 +303,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sys, _ := s.db.GetSystemSettings()
+	sys, err := s.db.GetSystemSettings()
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if !sys.McpEnabled {
 		http.Error(w, "MCP service is disabled", http.StatusForbidden)
 		return

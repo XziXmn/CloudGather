@@ -107,14 +107,20 @@ type Service struct {
 	proxyLifeMu  sync.Mutex
 	proxyMu      sync.Mutex
 	proxyServers map[string]*http.Server
-	proxyAddrs   map[string]string
-	proxyStatus  map[string]ProxyInstanceStatus
+	proxyAddrs     map[string]string
+	proxyStatus    map[string]ProxyInstanceStatus
+	redirectClient *http.Client
+	subTransSem    chan struct{}
+	prewarmSem     chan struct{}
 }
 
-var mediaWarpURLQueryRe = regexp.MustCompile(`https?://[^\s"']+`)
+var (
+	mediaWarpURLQueryRe = regexp.MustCompile(`https?://[^\s"']+`)
+	mediaWarpUserInfoRe = regexp.MustCompile(`://[^/@\s]+@`)
+)
 
 func redactSensitiveURL(raw string) string {
-	return mediaWarpURLQueryRe.ReplaceAllStringFunc(raw, func(s string) string {
+	out := mediaWarpURLQueryRe.ReplaceAllStringFunc(raw, func(s string) string {
 		if u, err := url.Parse(s); err == nil {
 			changed := false
 			if u.User != nil {
@@ -126,19 +132,28 @@ func redactSensitiveURL(raw string) string {
 				u.RawQuery = ""
 				changed = true
 			}
+			if u.Fragment != "" {
+				u.Fragment = ""
+				changed = true
+			}
 			if changed {
-				out := u.String()
+				res := u.String()
 				if hadQuery {
-					out += "?<redacted>"
+					res += "?<redacted>"
 				}
-				return out
+				return res
 			}
 		}
-		if idx := strings.IndexByte(s, '?'); idx >= 0 {
-			return s[:idx] + "?<redacted>"
+		res := mediaWarpUserInfoRe.ReplaceAllString(s, "://<redacted>@")
+		if idx := strings.IndexByte(res, '#'); idx >= 0 {
+			res = res[:idx]
 		}
-		return s
+		if idx := strings.IndexByte(res, '?'); idx >= 0 {
+			res = res[:idx] + "?<redacted>"
+		}
+		return res
 	})
+	return mediaWarpUserInfoRe.ReplaceAllString(out, "://<redacted>@")
 }
 
 var blockedSSRFPrefixes = func() []netip.Prefix {
@@ -157,10 +172,17 @@ var blockedSSRFPrefixes = func() []netip.Prefix {
 		"203.0.113.0/24",
 		"224.0.0.0/4",
 		"240.0.0.0/4",
+		"::/96",
 		"::/128",
 		"::1/128",
+		"64:ff9b::/96",
+		"64:ff9b:1::/48",
+		"100::/64",
+		"2001::/32",
+		"2002::/16",
 		"fc00::/7",
 		"fe80::/10",
+		"fec0::/10",
 		"ff00::/8",
 	}
 	out := make([]netip.Prefix, 0, len(cidrs))
@@ -227,6 +249,9 @@ func NewService(db *store.DB) *Service {
 		imageCache:     NewTieredCache("image", 64, false, "", 512),
 		subtitleCache:  NewTieredCache("subtitle", 16, false, "", 128),
 		upstreamClient: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		redirectClient: newSSRFSafeRedirectClient(),
+		subTransSem:    make(chan struct{}, 8),
+		prewarmSem:     make(chan struct{}, 12),
 	}
 	return s
 }
@@ -447,11 +472,21 @@ func isPrivateIP(remoteAddr string) bool {
 	return ip.IsLoopback() || ip.IsPrivate()
 }
 
+func isTrustedDirectLAN(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != "" {
+		return false
+	}
+	return isPrivateIP(r.RemoteAddr)
+}
+
 func (s *Service) verifySignature(r *http.Request, mw store.MediaWarpSettings, route string) bool {
 	if !mw.SignEnabled {
 		return true
 	}
-	if mw.LanBypass && isPrivateIP(r.RemoteAddr) {
+	if mw.LanBypass && isTrustedDirectLAN(r) {
 		return true
 	}
 	expStr := r.URL.Query().Get("exp")
@@ -522,7 +557,7 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid signed play canonical path", http.StatusBadRequest)
 			return
 		}
-		if mw.SignEnabled && !(mw.LanBypass && isPrivateIP(r.RemoteAddr)) {
+		if mw.SignEnabled && !(mw.LanBypass && isTrustedDirectLAN(r)) {
 			exp, err := strconv.ParseInt(expStr, 10, 64)
 			if err != nil || time.Now().Unix() > exp {
 				http.Error(w, "expired play signature", http.StatusForbidden)
@@ -568,7 +603,7 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 
 	target, driverType, rootPath, err := s.resolveCachedURLWithMeta(r.Context(), storageID, relPath, fileID)
 	if err != nil {
-		http.Error(w, "resolve failed: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
+		http.Error(w, "resolve failed", http.StatusBadGateway)
 		return
 	}
 	if strings.HasPrefix(target, "file://") {
@@ -595,6 +630,12 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
 		}
+		info, serr := os.Stat(safe)
+		if serr != nil || info.IsDir() {
+			http.Error(w, "local play target is not a file", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		http.ServeFile(w, r, safe)
 		return
 	}
@@ -652,6 +693,9 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 		if err != nil {
 			return "", err
 		}
+		if !st.Enabled {
+			return "", fmt.Errorf("storage is disabled")
+		}
 		drv, err := storage.OpenDriver(st)
 		if err != nil {
 			return "", err
@@ -705,8 +749,11 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 /* ---------------- MediaWarp Reverse Proxy ---------------- */
 
 // SyncProxy starts, stops, or restarts all configured playback reverse-proxy instances.
+// Reads the latest DB configuration while holding proxyLifeMu so concurrent reloads never race.
 func (s *Service) SyncProxy() error {
+	s.proxyLifeMu.Lock()
 	mw, err := s.db.GetMediaWarpSettings()
+	s.proxyLifeMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -828,7 +875,7 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 		st := ProxyInstanceStatus{
 			ID:         inst.ID,
 			Name:       inst.Name,
-			Upstream:   inst.Upstream,
+			Upstream:   redactSensitiveURL(inst.Upstream),
 			ServerType: inst.ServerType,
 			Running:    false,
 		}
@@ -855,7 +902,7 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 			s.proxyMu.Unlock()
 			continue
 		}
-		addr := fmt.Sprintf("%s:%d", inst.Bind, inst.Port)
+		addr := net.JoinHostPort(inst.Bind, strconv.Itoa(inst.Port))
 		if prevName, dup := usedPorts[inst.Port]; dup {
 			st.Error = fmt.Sprintf("端口 %d 与「%s」冲突", inst.Port, prevName)
 			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
@@ -933,8 +980,13 @@ func (s *Service) StopProxy() {
 
 // ClientAllowed evaluates MediaWarp's whitelist/blacklist client filter.
 func ClientAllowed(ua, clientHeader, mode string, list []string) bool {
-	if mode == "" || mode == "off" {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" || m == "off" {
 		return true
+	}
+	if m != "whitelist" && m != "blacklist" {
+		// Fail-closed for unknown filter mode.
+		return false
 	}
 	cleanList := make([]string, 0, len(list))
 	for _, pat := range list {
@@ -944,7 +996,7 @@ func ClientAllowed(ua, clientHeader, mode string, list []string) bool {
 	}
 	if len(cleanList) == 0 {
 		// Fail-closed for empty whitelist; allow all for empty blacklist.
-		return mode != "whitelist"
+		return m != "whitelist"
 	}
 	hay := strings.ToLower(ua + " " + clientHeader)
 	matched := false
@@ -954,7 +1006,7 @@ func ClientAllowed(ua, clientHeader, mode string, list []string) bool {
 			break
 		}
 	}
-	if mode == "whitelist" {
+	if m == "whitelist" {
 		return matched
 	}
 	return !matched
@@ -995,14 +1047,60 @@ func hasMediaServerCredential(r *http.Request) bool {
 	return false
 }
 
+func mediaWarpNamespace(target *url.URL) string {
+	return strings.ToLower(target.Scheme+"://"+target.Host) + strings.TrimRight(target.Path, "/")
+}
+
+func collectClientHeaderText(r *http.Request) string {
+	var parts []string
+	for _, h := range []string{"X-Emby-Client", "X-Plex-Product", "X-Emby-Authorization", "Authorization"} {
+		parts = append(parts, r.Header.Values(h)...)
+	}
+	if q := r.URL.Query().Get("X-Emby-Client"); q != "" {
+		parts = append(parts, q)
+	}
+	return strings.Join(parts, " ")
+}
+
+func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig *http.Request) bool {
+	probeURL := *target
+	probeURL.Path = joinUpstreamPath(target.Path, orig.URL.Path)
+	probeURL.RawQuery = orig.URL.RawQuery
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, probeURL.String(), nil)
+	if err != nil {
+		return false
+	}
+	for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie"} {
+		for _, v := range orig.Header.Values(h) {
+			req.Header.Add(h, v)
+		}
+	}
+	c := &http.Client{
+		Timeout:       3 * time.Second,
+		Transport:     s.upstreamClient.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return false
+	}
+	return resp.StatusCode < 500
+}
+
+type directLANCtxKey struct{}
+
 // NewProxyHandler returns the full MediaWarp-compatible HTTP handler (Emby / Jellyfin / FNTV / Plex)
 // with 302 hijacking, L1/L2 image & subtitle caches, and dynamic SRT/VTT -> ASS subtitle transcoding.
 func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) http.Handler {
 	s.ConfigureCaches(mw)
-	ns := strings.ToLower(target.Host)
+	ns := mediaWarpNamespace(target)
 	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		http.Error(w, "upstream unavailable: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
+	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		resp.Header.Del("Referrer-Policy")
@@ -1017,7 +1115,8 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		}
 		// 2. Rewrite FNTV (飞牛影视) ^/v/api/v1/stream$ JSON response (direct_link_qualities.0.url)
 		if strings.Contains(ct, "application/json") && reFNTVStream.MatchString(reqPath) {
-			if hasMediaServerCredential(resp.Request) || (mw.LanBypass && isPrivateIP(resp.Request.RemoteAddr)) {
+			trustedLAN, _ := resp.Request.Context().Value(directLANCtxKey{}).(bool)
+			if hasMediaServerCredential(resp.Request) || (mw.LanBypass && trustedLAN) {
 				return s.rewriteFNTVStream(resp, mw)
 			}
 			return nil
@@ -1032,7 +1131,11 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.totalReqs.Add(1)
 		w.Header().Set("Referrer-Policy", "same-origin")
-		if !ClientAllowed(r.UserAgent(), r.Header.Get("X-Emby-Client"), mw.ClientFilterMode, mw.ClientFilterList) {
+		// Record direct-LAN status BEFORE ReverseProxy appends X-Forwarded-For to the outbound request.
+		directLAN := isTrustedDirectLAN(r)
+		r = r.WithContext(context.WithValue(r.Context(), directLANCtxKey{}, directLAN))
+		ua := strings.Join(r.Header.Values("User-Agent"), " ")
+		if !ClientAllowed(ua, collectClientHeaderText(r), mw.ClientFilterMode, mw.ClientFilterList) {
 			s.blocked.Add(1)
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
@@ -1051,9 +1154,14 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 				return
 			}
 		}
-		// 3. 302 hijack ONLY for GET/HEAD with valid media server credentials or trusted LAN bypass.
+		// 3. 302 hijack ONLY for GET/HEAD with verified media server credentials or trusted direct LAN bypass.
 		isStreamReq := isReadMethod && (reEmbyStream.MatchString(r.URL.Path) || reEmbyDownload.MatchString(r.URL.Path) || strings.Contains(strings.ToLower(r.URL.Path), "/library/parts/"))
-		if isStreamReq && (hasMediaServerCredential(r) || (mw.LanBypass && isPrivateIP(r.RemoteAddr))) {
+		lanOK := mw.LanBypass && directLAN
+		credOK := false
+		if isStreamReq && !lanOK && hasMediaServerCredential(r) {
+			credOK = s.verifyUpstreamCred(r.Context(), target, r)
+		}
+		if isStreamReq && (lanOK || credOK) {
 			msID := r.URL.Query().Get("MediaSourceId")
 			itemID := extractVideoItemID(r.URL.Path)
 			var candidate string
@@ -1116,6 +1224,9 @@ func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *Cache
 		return
 	}
 	for k, vals := range resp.Header {
+		if strings.EqualFold(k, "Referrer-Policy") {
+			continue
+		}
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
@@ -1160,7 +1271,8 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 	}
 	for k, vals := range origReq.Header {
 		canon := http.CanonicalHeaderKey(k)
-		if hopByHopHeaders[canon] || canon == "Host" || canon == "If-None-Match" || canon == "If-Modified-Since" {
+		if hopByHopHeaders[canon] || canon == "Host" || canon == "If-None-Match" || canon == "If-Modified-Since" ||
+			canon == "Range" || canon == "If-Range" || canon == "If-Match" || canon == "If-Unmodified-Since" {
 			continue
 		}
 		if forceIdentity && canon == "Accept-Encoding" {
@@ -1190,8 +1302,12 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 		defer gr.Close()
 		reader = gr
 		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("ETag")
 	}
 	const maxBuf = 16 << 20
+	if resp.ContentLength > maxBuf {
+		return resp, nil, errUpstreamTooLarge
+	}
 	body, rerr := io.ReadAll(io.LimitReader(reader, maxBuf+1))
 	if rerr != nil {
 		return resp, nil, rerr
@@ -1225,7 +1341,7 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 	}
 	normURL := *r.URL
 	normURL.RawQuery = rawQuery
-	cacheKey := BuildMediaCacheKey(&normURL, strings.ToLower(target.Host))
+	cacheKey := BuildMediaCacheKey(&normURL, mediaWarpNamespace(target))
 	if hit, status := s.imageCache.Get(cacheKey); hit != nil {
 		writeCachedHTTPResponse(w, r, hit, status)
 		return
@@ -1246,7 +1362,9 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 			Body:       body,
 		}
 		enc := strings.ToLower(strings.TrimSpace(item.Header.Get("Content-Encoding")))
-		canCache := upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 && (enc == "" || enc == "identity")
+		cc := strings.ToLower(item.Header.Get("Cache-Control"))
+		noCache := strings.Contains(cc, "no-store") || strings.Contains(cc, "private")
+		canCache := upResp.StatusCode == http.StatusOK && !noCache && len(body) > 0 && ttl > 0 && (enc == "" || enc == "identity")
 		if canCache {
 			if item.ETag == "" {
 				item.ETag = makeBodyETag(body)
@@ -1305,9 +1423,6 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 
 	ttl := ParseCacheDuration(mw.SubtitleCacheTTL, 2*time.Hour)
 	sfKey := "sub|" + cacheKey
-	if !mw.SubtitleCacheEnabled {
-		sfKey = ""
-	}
 
 	load := func() (*CachedResponse, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1319,17 +1434,24 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		hdr := cloneCleanHeader(upResp.Header)
 		etag := strings.TrimSpace(upResp.Header.Get("ETag"))
 		enc := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Encoding")))
+		cc := strings.ToLower(hdr.Get("Cache-Control"))
+		noCache := strings.Contains(cc, "no-store") || strings.Contains(cc, "private")
 		isPlain := enc == "" || enc == "identity"
-		if isPlain && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && mw.SubtitleTranscodeEnabled {
-			if transcoded, kind, changed := TranscodeSubtitleToASS(body, mw); changed {
-				body = transcoded
-				hdr.Set("Content-Type", "text/x-ssa; charset=utf-8")
-				hdr.Del("Content-Encoding")
-				hdr.Del("ETag")
-				hdr.Set("X-Cirro-Subtitle-Transcoded", kind)
-				etag = makeBodyETag(body)
-				hdr.Set("ETag", etag)
-				s.subTranscoded.Add(1)
+		if isPlain && upResp.StatusCode == http.StatusOK && mw.SubtitleTranscodeEnabled {
+			select {
+			case s.subTransSem <- struct{}{}:
+				if transcoded, kind, changed := TranscodeSubtitleToASS(body, mw); changed {
+					body = transcoded
+					hdr.Set("Content-Type", "text/x-ssa; charset=utf-8")
+					hdr.Del("Content-Encoding")
+					hdr.Del("ETag")
+					hdr.Set("X-Cirro-Subtitle-Transcoded", kind)
+					etag = makeBodyETag(body)
+					hdr.Set("ETag", etag)
+					s.subTranscoded.Add(1)
+				}
+				<-s.subTransSem
+			default:
 			}
 		}
 		item := &CachedResponse{
@@ -1338,7 +1460,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			ETag:       etag,
 			Body:       body,
 		}
-		if isPlain && mw.SubtitleCacheEnabled && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && len(body) > 0 && ttl > 0 {
+		if isPlain && !noCache && mw.SubtitleCacheEnabled && upResp.StatusCode == http.StatusOK && len(body) > 0 && ttl > 0 {
 			if item.ETag == "" {
 				item.ETag = makeBodyETag(body)
 				item.Header.Set("ETag", item.ETag)
@@ -1509,19 +1631,29 @@ func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store
 		pathSigned = true
 	}
 	if !pathSigned && mw.SignEnabled {
-		if strings.TrimSpace(mw.SignSecret) == "" {
+		if strings.TrimSpace(mw.SignSecret) == "" || strings.Contains(effPath, "\\") {
 			return "", false
 		}
+		for _, seg := range strings.Split(effPath, "/") {
+			if seg == ".." {
+				return "", false
+			}
+		}
+		effPath = path.Clean(effPath)
 		expStr := u.Query().Get("exp")
 		sig := u.Query().Get("sig")
 		exp, perr := strconv.ParseInt(expStr, 10, 64)
 		if perr != nil || sig == "" || time.Now().Unix() > exp {
 			return "", false
 		}
-		if !hmac.Equal([]byte(sig), []byte(SignPlayPath(mw.SignSecret, path.Clean(effPath), exp))) {
+		if !hmac.Equal([]byte(sig), []byte(SignPlayPath(mw.SignSecret, effPath, exp))) {
 			return "", false
 		}
 	}
+	if strings.Contains(effPath, "\\") {
+		return "", false
+	}
+	effPath = path.Clean(effPath)
 	if strings.HasPrefix(effPath, "/play/id/") {
 		parts := strings.SplitN(strings.TrimPrefix(effPath, "/play/id/"), "/", 3)
 		if len(parts) >= 2 {
@@ -1541,40 +1673,49 @@ func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store
 }
 
 func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string {
+	lastSafe := rawURL
 	cur := rawURL
 	visited := map[string]bool{cur: true}
-	c := newSSRFSafeRedirectClient()
+	c := s.redirectClient
+	if c == nil {
+		c = newSSRFSafeRedirectClient()
+	}
 	for hop := 0; hop < 3; hop++ {
 		curURL, err := url.Parse(cur)
 		if err != nil || (curURL.Scheme != "http" && curURL.Scheme != "https") || curURL.User != nil {
-			return cur
+			return lastSafe
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
 		if err != nil {
-			return cur
+			return lastSafe
 		}
 		req.Header.Set("Range", "bytes=0-0")
 		resp, err := c.Do(req)
 		if err != nil {
-			return cur
+			// Target blocked by SSRF dialer or unreachable — return last verified safe URL, NOT cur.
+			return lastSafe
 		}
 		_ = resp.Body.Close()
+		lastSafe = cur
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			loc := strings.TrimSpace(resp.Header.Get("Location"))
 			if loc == "" {
-				return cur
+				return lastSafe
 			}
 			locURL, perr := url.Parse(loc)
 			if perr != nil {
-				return cur
+				return lastSafe
 			}
 			nextURL := curURL.ResolveReference(locURL)
 			if (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.Host == "" || nextURL.User != nil {
-				return cur
+				return lastSafe
+			}
+			if ip := net.ParseIP(nextURL.Hostname()); ip != nil && isBlockedSSRFIp(ip) {
+				return lastSafe
 			}
 			nextStr := nextURL.String()
 			if visited[nextStr] {
-				return cur
+				return lastSafe
 			}
 			visited[nextStr] = true
 			cur = nextStr
@@ -1582,7 +1723,7 @@ func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string
 		}
 		break
 	}
-	return cur
+	return lastSafe
 }
 
 func readSafeStrmFirstLine(mediaPath string) (string, bool) {
@@ -1648,7 +1789,7 @@ func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, m
 		if (sp == "/" && rawSP == "") || m.StorageID == "" {
 			continue
 		}
-		if normMedia == sp || strings.HasPrefix(normMedia, sp+"/") {
+		if sp == "/" || normMedia == sp || strings.HasPrefix(normMedia, sp+"/") {
 			if len(sp) > bestLen {
 				bestLen = len(sp)
 				best = m
@@ -1769,11 +1910,16 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 					s.rememberMediaSource(ns+"|"+itemID, msPath)
 				}
 				if mw.Prewarm && strings.HasSuffix(strings.ToLower(msPath), ".strm") {
-					go func(mp string) {
-						bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-						defer cancel()
-						_, _ = s.resolveStreamRedirect(bgCtx, mp, mw)
-					}(msPath)
+					select {
+					case s.prewarmSem <- struct{}{}:
+						go func(mp string) {
+							defer func() { <-s.prewarmSem }()
+							bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+							defer cancel()
+							_, _ = s.resolveStreamRedirect(bgCtx, mp, mw)
+						}(msPath)
+					default:
+					}
 				}
 			}
 			if mw.DisableTranscode {

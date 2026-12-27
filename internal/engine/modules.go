@@ -59,6 +59,8 @@ func ModuleCatalog() []ModuleDescriptor {
 				"bdmvMerge":      true,
 				"overwrite":      false,
 				"keepLocalAsset": true,
+				"overrideServer": "",
+				"customBase":     "",
 			},
 		},
 		{
@@ -516,11 +518,14 @@ func NormalizePipelineWorkflow(p store.Pipeline) store.WorkflowSpec {
 				nodes[firstStrmIdx].Modifiers = append(nodes[firstStrmIdx].Modifiers, mod)
 			}
 		default:
-			// Shared rules (filename_fix / keyword_filter / rate_limit) attach to strm_gen if present, else file_sync.
+			// Shared rules (filename_fix / keyword_filter / rate_limit) apply to BOTH file_sync and strm_gen when present.
+			if firstSyncIdx >= 0 {
+				syncMod := mod
+				syncMod.Config = cloneMap(ex.Config)
+				nodes[firstSyncIdx].Modifiers = append(nodes[firstSyncIdx].Modifiers, syncMod)
+			}
 			if firstStrmIdx >= 0 {
 				nodes[firstStrmIdx].Modifiers = append(nodes[firstStrmIdx].Modifiers, mod)
-			} else if firstSyncIdx >= 0 {
-				nodes[firstSyncIdx].Modifiers = append(nodes[firstSyncIdx].Modifiers, mod)
 			}
 		}
 	}

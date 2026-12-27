@@ -228,6 +228,7 @@ export const api = {
   runLibraryAudit: (dir?: string) =>
     reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[] }>(
       `/api/v2/library/audit${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,
+      { method: 'POST' },
     ),
 
   createMcpClient: (name: string, perms: string[]) =>

@@ -151,6 +151,63 @@ func ApplyDelay(ctx context.Context, delayPlugin ResolvedPlugin, fallbackMs int,
 	}
 }
 
+// splitRegexTerms splits comma/semicolon-separated regex terms without breaking
+// quantifiers like \d{1,3}, character classes like [a,b], or escaped commas.
+func splitRegexTerms(raw string) []string {
+	var out []string
+	var buf strings.Builder
+	braceDepth := 0
+	bracketDepth := 0
+	escaped := false
+	for _, r := range raw {
+		if escaped {
+			buf.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			buf.WriteRune(r)
+			escaped = true
+			continue
+		}
+		switch r {
+		case '[':
+			bracketDepth++
+			buf.WriteRune(r)
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			buf.WriteRune(r)
+		case '{':
+			if bracketDepth == 0 {
+				braceDepth++
+			}
+			buf.WriteRune(r)
+		case '}':
+			if bracketDepth == 0 && braceDepth > 0 {
+				braceDepth--
+			}
+			buf.WriteRune(r)
+		case ',', '，', ';', '；':
+			if braceDepth == 0 && bracketDepth == 0 {
+				if t := strings.TrimSpace(buf.String()); t != "" {
+					out = append(out, t)
+				}
+				buf.Reset()
+				continue
+			}
+			buf.WriteRune(r)
+		default:
+			buf.WriteRune(r)
+		}
+	}
+	if t := strings.TrimSpace(buf.String()); t != "" {
+		out = append(out, t)
+	}
+	return out
+}
+
 // ShouldKeepByKeywordFilter evaluates task exclude keywords first, then ext_skip (exclude or include mode, optional regex).
 func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywords []string) bool {
 	low := strings.ToLower(name)
@@ -169,7 +226,12 @@ func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywo
 		mode = "include"
 	}
 	useRegex := cfgBool(skipPlugin.Config, "useRegex", false)
-	words := splitCSV(cfgStr(skipPlugin.Config, "words", ""))
+	var words []string
+	if useRegex {
+		words = splitRegexTerms(cfgStr(skipPlugin.Config, "words", ""))
+	} else {
+		words = splitCSV(cfgStr(skipPlugin.Config, "words", ""))
+	}
 	if len(words) == 0 {
 		return true
 	}
@@ -191,12 +253,9 @@ func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywo
 	return !matched
 }
 
-// SanitizeFilenameText removes illegal characters and applies SmartStrm's 230-byte
-// compatibility truncation (preserving -poster/-thumb/-fanart/.zh-CN/.forced suffixes).
+// SanitizeFilenameText removes illegal characters (replace="" removes them cleanly) and applies SmartStrm's 230-byte
+// compatibility truncation (preserving compound .iso.strm and -poster/-thumb/-fanart/.zh-CN/.forced suffixes).
 func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) string {
-	if replace == "" {
-		replace = "_"
-	}
 	illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
 	clean := illegal.ReplaceAllString(name, replace)
 	if trim {
@@ -210,8 +269,7 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 		return clean
 	}
 
-	ext := filepath.Ext(clean)
-	stem := strings.TrimSuffix(clean, ext)
+	stem, ext := StripMediaCompoundExt(clean)
 	preservedSuffix := ""
 	if compatTruncate {
 		knownSuffixes := []string{
@@ -305,7 +363,7 @@ func resolveCloudLabel(ctx StrmNameContext, custom string) string {
 		return c
 	}
 	switch strings.ToLower(strings.TrimSpace(ctx.DriverType)) {
-	case "pan123":
+	case "pan123", "pan123_oauth":
 		return "123pan"
 	case "guangya":
 		return "光鸭"
@@ -394,7 +452,7 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 	}
 
 	if namePlugin.Enabled {
-		pattern := strings.TrimSpace(cfgStr(namePlugin.Config, "pattern", "{stem}.strm"))
+		pattern := strings.TrimSpace(cfgStr(namePlugin.Config, "pattern", "{short}{(,cloud,)}.strm"))
 		if pattern != "" {
 			stripEn := cfgBool(namePlugin.Config, "stripEnglishAlias", true)
 			maxLen := cfgInt(namePlugin.Config, "maxTitleLen", 24)
@@ -564,8 +622,13 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if err != nil || srcURL == "" {
 		return "", false, err
 	}
+	protoWhitelist := "http,https,tcp,tls,crypto"
 	if strings.HasPrefix(srcURL, "file://") {
+		if drv.Type() != "local" {
+			return "", false, fmt.Errorf("安全保护：禁止远端驱动返回 file:// 协议提取封面")
+		}
 		srcURL = strings.TrimPrefix(srcURL, "file://")
+		protoWhitelist = "file"
 	} else if !strings.HasPrefix(srcURL, "http://") && !strings.HasPrefix(srcURL, "https://") {
 		return "", false, fmt.Errorf("不支持的封面提取源协议")
 	}
@@ -577,7 +640,7 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if widthInt < 64 || widthInt > 3840 {
 		widthInt = 640
 	}
-	args := []string{"-y", "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-ss", strconv.Itoa(secInt)}
+	args := []string{"-y", "-protocol_whitelist", protoWhitelist, "-ss", strconv.Itoa(secInt)}
 	if ua != "" && (strings.HasPrefix(srcURL, "http://") || strings.HasPrefix(srcURL, "https://")) {
 		args = append(args, "-user_agent", ua)
 	}
@@ -593,11 +656,11 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 
 // NotifyFnosRefresh calls fnOS media server refresh and surfaces token expiration explicitly.
 func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackServer store.MediaServer, targetPath string) error {
-	host := strings.TrimRight(cfgStr(fnosPlugin.Config, "host", fallbackServer.Host), "/")
+	host := strings.TrimRight(cfgNonEmptyStr(fnosPlugin.Config, "host", fallbackServer.Host), "/")
 	if host == "" {
-		return nil
+		return fmt.Errorf("未配置飞牛影视服务地址")
 	}
-	token := cfgStr(fnosPlugin.Config, "token", fallbackServer.APIKey)
+	token := cfgNonEmptyStr(fnosPlugin.Config, "token", fallbackServer.APIKey)
 	endpoint := host + "/api/v1/library/refresh"
 	body := bytes.NewBufferString(fmt.Sprintf(`{"path":%q}`, targetPath))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)

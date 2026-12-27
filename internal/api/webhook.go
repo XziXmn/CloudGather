@@ -214,7 +214,11 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	sys, _ := s.DB.GetSystemSettings()
+	sys, err := s.DB.GetSystemSettings()
+	if err != nil {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	rest := strings.TrimPrefix(r.URL.Path, "/webhook/")
 	parts := strings.Split(rest, "/")
 	if sys.WebhookToken == "" || len(parts) == 0 || !hmac.Equal([]byte(parts[0]), []byte(sys.WebhookToken)) {
@@ -534,14 +538,24 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 							if unesc, uerr := url.PathUnescape(fid); uerr == nil {
 								fid = unesc
 							}
-							var foundRel string
-							_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
-							if foundRel != "" {
-								cleanDst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
-								trimmedRel := strings.TrimPrefix(strings.TrimPrefix(foundRel, cleanDst), "/")
-								trimmedRel = strings.TrimSuffix(trimmedRel, ".strm")
-								if trimmedRel != "" {
-									remoteTarget = path.Join(cleanSrc, trimmedRel)
+							// Prefer persisted remote_path (accurate even under fileid mode + strm_rename + disambiguation).
+							if rp, rerr := s.DB.GetRemotePathForFileState(best.ID, "", fid); rerr == nil && rp != "" {
+								remoteTarget = rp
+							} else {
+								var foundRel string
+								_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
+								if foundRel != "" {
+									cleanDst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
+									trimmedRel := strings.TrimPrefix(foundRel, cleanDst)
+									if cleanDst == "/" || trimmedRel == "" || strings.HasPrefix(trimmedRel, "/") {
+										trimmedRel = strings.TrimPrefix(trimmedRel, "/")
+										if strings.HasSuffix(strings.ToLower(trimmedRel), ".strm") {
+											trimmedRel = trimmedRel[:len(trimmedRel)-len(".strm")]
+										}
+										if trimmedRel != "" {
+											remoteTarget = path.Join(cleanSrc, trimmedRel)
+										}
+									}
 								}
 							}
 						}
@@ -550,9 +564,21 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			}
 		}
 		if remoteTarget == "" {
+			if rp, rerr := s.DB.GetRemotePathForFileState(best.ID, relFromStrm, ""); rerr == nil && rp != "" {
+				remoteTarget = rp
+			}
+		}
+		if remoteTarget == "" {
 			dst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
-			subRel := strings.TrimPrefix(strings.TrimPrefix(relFromStrm, dst), "/")
-			subRel = strings.TrimSuffix(subRel, ".strm")
+			subRel := relFromStrm
+			if dst != "/" && strings.HasPrefix(subRel, dst+"/") {
+				subRel = strings.TrimPrefix(subRel, dst+"/")
+			} else if dst == "/" {
+				subRel = strings.TrimPrefix(subRel, "/")
+			}
+			if strings.HasSuffix(strings.ToLower(subRel), ".strm") {
+				subRel = subRel[:len(subRel)-len(".strm")]
+			}
 			if subRel == "" || subRel == "." || subRel == ".." {
 				return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "解析出的远端目标路径为空或非法"}
 			}
@@ -579,6 +605,10 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				failedTargets = append(failedTargets, "源存储为只读驱动，跳过删除")
 			} else if drv, err := storage.OpenDriver(st); err != nil {
 				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))
+			} else if info, serr := drv.Stat(ctx, remoteTarget); serr != nil {
+				failedTargets = append(failedTargets, "无法确认远端目标存在或非目录："+engine.SanitizeErrForLog(serr))
+			} else if info.IsDir {
+				failedTargets = append(failedTargets, "安全保护：拒绝通过 Emby 删除同步移除远端目录："+remoteTarget)
 			} else if err := drv.Remove(ctx, []string{remoteTarget}); err != nil {
 				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))
 			} else {

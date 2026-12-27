@@ -542,7 +542,7 @@ func DefaultSystemSettings() SystemSettings {
 		TmdbLang:           "zh-CN",
 		AuthEnabled:        false,
 		McpEnabled:         true,
-		WebhookToken:       "wh_cirro_default",
+		WebhookToken:       "",
 		WebhookDebounceSec: 2,
 		WebhookDelaySec:    0,
 		EmbyStrmPrefix:     "/strm",

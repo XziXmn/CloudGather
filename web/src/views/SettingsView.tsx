@@ -987,7 +987,7 @@ export function SettingsView() {
                                     ) : live?.error ? (
                                       <StatusText tone="danger">{live.error}</StatusText>
                                     ) : inst.enabled ? (
-                                      <StatusText tone="warning">待启动 :{inst.port}</StatusText>
+                                      <StatusText tone="warning">{inst.port > 0 ? `待启动 :${inst.port}` : '待填端口'}</StatusText>
                                     ) : (
                                       <StatusText tone="muted">已停用</StatusText>
                                     )}
@@ -1430,7 +1430,10 @@ export function SettingsView() {
                         action: async () => {
                           const next = mediaServers.filter(x => x.id !== ms.id)
                           if (backendOnline) {
-                            try { setMediaServers(await api.saveMediaServers(next)) } catch (e: any) { toast.error(e.message); return }
+                            try {
+                              setMediaServers(await api.saveMediaServers(next))
+                              api.getMediaWarp().then(r => { if (r?.settings) setMediaWarp(r.settings); if (r?.stats) setMediaWarpStats(r.stats) }).catch(() => {})
+                            } catch (e: any) { toast.error(e.message); return }
                           } else setMediaServers(next)
                           toast.success(`已移除「${ms.name}」`)
                         },
@@ -1481,7 +1484,7 @@ export function SettingsView() {
                       setMcpEnabled(v)
                       if (backendOnline) {
                         try {
-                          const updated = await api.saveSettings({ ...systemSettings, mcpEnabled: v })
+                          const updated = await api.saveSettings({ mcpEnabled: v })
                           setSystemSettings(updated)
                         } catch (e: any) {
                           setMcpEnabled(prev)
@@ -1932,8 +1935,24 @@ export function SettingsView() {
                     variant="outline"
                     onClick={() => {
                       if (backendOnline) {
-                        window.open('/api/v2/diagnostics', '_blank')
-                        toast.success('已开始下载脱敏诊断包')
+                        void (async () => {
+                          try {
+                            const resp = await fetch('/api/v2/diagnostics')
+                            if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+                            const blob = await resp.blob()
+                            const url = URL.createObjectURL(blob)
+                            const a = document.createElement('a')
+                            a.href = url
+                            a.download = `cirro-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`
+                            document.body.appendChild(a)
+                            a.click()
+                            a.remove()
+                            URL.revokeObjectURL(url)
+                            toast.success('已导出脱敏诊断包')
+                          } catch (e: any) {
+                            toast.error(`导出失败：${e?.message || '请稍后重试'}`)
+                          }
+                        })()
                       } else {
                         toast.success('已导出脱敏诊断包（不含任何密钥与密码）')
                       }
@@ -2088,6 +2107,7 @@ export function SettingsView() {
                   try {
                     if (backendOnline) {
                       setMediaServers(await api.saveMediaServers(next))
+                      api.getMediaWarp().then(r => { if (r?.settings) setMediaWarp(r.settings); if (r?.stats) setMediaWarpStats(r.stats) }).catch(() => {})
                     } else {
                       setMediaServers(next.map(x => ({ ...x, hasApiKey: Boolean(x.apiKey || (prevItem && x.id === prevItem.id ? prevItem.hasApiKey : (x as any).hasApiKey)), apiKey: '' })))
                     }

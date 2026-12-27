@@ -217,6 +217,7 @@ type parsedNFO struct {
 	Year          string
 	TMDBID        int
 	Season        int
+	HasSeason     bool
 	Episode       int
 }
 
@@ -293,6 +294,7 @@ func parseNFODirectFields(raw []byte) parsedNFO {
 				case "season":
 					if n, err := strconv.Atoi(val); err == nil && n >= 0 {
 						out.Season = n
+						out.HasSeason = true
 					}
 				case "episode":
 					if n, err := strconv.Atoi(val); err == nil && n > 0 {
@@ -358,8 +360,20 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 				if openEnd >= 0 {
 					endPos := before + int64(openEnd) + 1
 					if endPos >= 2 && src[endPos-2] == '/' {
-						// Self-closing tag like <plot/>: skip safely.
-						continue
+						// Expand self-closing tag like <plot/> into <plot>escaped</plot>.
+						escVal := escapeXMLText(newVal)
+						out := make([]byte, 0, len(raw)+len(escVal)+len(targetTag)+4)
+						if hasBOM {
+							out = append(out, raw[:3]...)
+						}
+						out = append(out, src[:endPos-2]...)
+						out = append(out, '>')
+						out = append(out, escVal...)
+						out = append(out, "</"...)
+						out = append(out, targetTag...)
+						out = append(out, '>')
+						out = append(out, src[endPos:]...)
+						return out, true
 					}
 					matchOpenEnd = endPos
 					inTarget = true
@@ -718,26 +732,41 @@ func RunMetadataZh(
 
 		var zhMeta MediaIdentifyResult
 		var ok bool
+		var apiErr error
 		if lookupFn != nil {
 			zhMeta, ok = lookupFn(ctx, mediaType, parsed.TMDBID, query, parsed.Year)
 		} else if sys.TmdbAPIKey != "" {
 			if parsed.RootTag == "episodedetails" && parsed.Episode > 0 {
+				if !parsed.HasSeason {
+					skipped++
+					continue
+				}
 				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
 				if showID > 0 {
 					if m, ferr := fetchTMDBEpisodeByID(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, showID, parsed.Season, parsed.Episode); ferr == nil {
 						zhMeta, ok = m, true
+					} else {
+						apiErr = ferr
 					}
 				}
 			} else if parsed.TMDBID > 0 {
 				if m, ferr := fetchTMDBByID(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, parsed.TMDBID); ferr == nil {
 					zhMeta, ok = m, true
+				} else {
+					apiErr = ferr
 				}
 			}
-			if !ok && parsed.RootTag != "episodedetails" && query != "" {
+			if !ok && parsed.RootTag != "episodedetails" && query != "" && apiErr == nil {
 				if res, serr := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, query, parsed.Year); serr == nil && len(res) > 0 {
 					zhMeta, ok = res[0], true
+				} else if serr != nil {
+					apiErr = serr
 				}
 			}
+		}
+		if apiErr != nil {
+			failed++
+			continue
 		}
 		if !ok {
 			skipped++

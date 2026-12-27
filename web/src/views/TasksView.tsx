@@ -878,10 +878,14 @@ export function TasksView() {
               >
                 编辑配置
               </KButton>
-              <KButton variant="primary" onClick={() => toggleRun(detailTask.id)}>
+              <KButton variant="primary" disabled={stoppingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
                 {detailTask.status === 'running' ? (
                   <>
                     <IconStop className="h-3.5 w-3.5" /> 停止运行
+                  </>
+                ) : detailTask.status === 'queued' ? (
+                  <>
+                    <IconStop className="h-3.5 w-3.5" /> 取消排队
                   </>
                 ) : (
                   <>

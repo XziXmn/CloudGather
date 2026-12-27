@@ -37,9 +37,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 var (
 	reASSInfoHead   = regexp.MustCompile(`(?im)^\[script info\]`)
 	reASSEventsHead = regexp.MustCompile(`(?im)^\[events\]`)
-	reSRTDetect     = regexp.MustCompile(`(?m)^(?:\d+\s*\n)?-?\d{1,2}:\d{2}:\d{2},\d{1,3}\s*-->\s*-?\d{1,2}:\d{2}:\d{2},\d{1,3}`)
-	reVTTTimeDetect = regexp.MustCompile(`(?m)^(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}`)
-	reCueTimeRange  = regexp.MustCompile(`(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})\s*-->\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})`)
+	reSRTDetect     = regexp.MustCompile(`(?m)^\s*(?:\d+\s*\n\s*)?-?\d{1,2}:\d{2}:\d{2},\d{1,3}\s*-->\s*-?\d{1,2}:\d{2}:\d{2},\d{1,3}`)
+	reVTTTimeDetect = regexp.MustCompile(`(?m)^\s*(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}\.\d{1,3}`)
+	reCueTimeRange  = regexp.MustCompile(`^\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})\s*-->\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})`)
 	reStyleTagStart = regexp.MustCompile(`(?i)<([ubis])>`)
 	reStyleTagEnd   = regexp.MustCompile(`(?i)</([ubis])>`)
 	reFontColor8    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#?[\da-f]{2}([\da-f]{2})([\da-f]{2})([\da-f]{2})["']?[^>]*>`)
@@ -85,6 +85,13 @@ func DecodeSubtitleUTF8(raw []byte) []byte {
 	}
 	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
 		return raw[3:]
+	}
+	if len(raw) >= 4 {
+		// Exclude UTF-32 BOM before checking UTF-16 BOM.
+		if (raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0x00 && raw[3] == 0x00) ||
+			(raw[0] == 0x00 && raw[1] == 0x00 && raw[2] == 0xFE && raw[3] == 0xFF) {
+			return raw
+		}
 	}
 	if len(raw) >= 2 {
 		if raw[0] == 0xFF && raw[1] == 0xFE {
@@ -209,37 +216,59 @@ func parseASSTimeToCS(hourPart, mmss, millis string) (csTotal int, formatted str
 }
 
 func convertSubtitleTextToASS(text string) string {
-	// Strip literal control characters and escape ASS override braces BEFORE generating trusted tags.
+	// Protect genuine HTML/VTT styling tags BEFORE html.UnescapeString so escaped literals
+	// like &lt;b&gt;text&lt;/b&gt; are preserved as visible text instead of becoming ASS tags.
 	text = strings.ReplaceAll(text, "\x00", "")
 	text = strings.ReplaceAll(text, "{", "｛")
 	text = strings.ReplaceAll(text, "}", "｝")
-	// Decode HTML entities first so encoded braces/newlines cannot bypass sanitization.
-	text = html.UnescapeString(text)
-	text = strings.ReplaceAll(text, "\u00a0", " ")
-	text = strings.ReplaceAll(text, "\x00", "")
-	text = strings.ReplaceAll(text, "\r\n", `\N`)
-	text = strings.ReplaceAll(text, "\n", `\N`)
-	text = strings.ReplaceAll(text, "\r", `\N`)
-	text = strings.ReplaceAll(text, "{", "｛")
-	text = strings.ReplaceAll(text, "}", "｝")
-
-	text = reBRTag.ReplaceAllString(text, `\N`)
+	var tokens []string
+	stash := func(ass string) string {
+		ph := "\x01" + strconv.Itoa(len(tokens)) + "\x02"
+		tokens = append(tokens, ass)
+		return ph
+	}
+	text = reBRTag.ReplaceAllStringFunc(text, func(string) string { return stash(`\N`) })
 	text = reStyleTagStart.ReplaceAllStringFunc(text, func(m string) string {
 		if len(m) < 3 {
 			return m
 		}
-		return `{\` + strings.ToLower(m[1:2]) + `1}`
+		return stash(`{\` + strings.ToLower(m[1:2]) + `1}`)
 	})
 	text = reStyleTagEnd.ReplaceAllStringFunc(text, func(m string) string {
 		if len(m) < 4 {
 			return m
 		}
-		return `{\` + strings.ToLower(m[2:3]) + `0}`
+		return stash(`{\` + strings.ToLower(m[2:3]) + `0}`)
 	})
-	text = reFontColor8.ReplaceAllString(text, `{\c&H$3$2$1&}`)
-	text = reFontColor6.ReplaceAllString(text, `{\c&H$3$2$1&}`)
-	text = reFontTagEnd.ReplaceAllString(text, `{\c}`)
+	text = reFontColor8.ReplaceAllStringFunc(text, func(m string) string {
+		sm := reFontColor8.FindStringSubmatch(m)
+		if len(sm) == 4 {
+			return stash(`{\c&H` + sm[3] + sm[2] + sm[1] + `&}`)
+		}
+		return m
+	})
+	text = reFontColor6.ReplaceAllStringFunc(text, func(m string) string {
+		sm := reFontColor6.FindStringSubmatch(m)
+		if len(sm) == 4 {
+			return stash(`{\c&H` + sm[3] + sm[2] + sm[1] + `&}`)
+		}
+		return m
+	})
+	text = reFontTagEnd.ReplaceAllStringFunc(text, func(string) string { return stash(`{\c}`) })
 	text = reResidualVTT.ReplaceAllString(text, "")
+
+	// Decode HTML entities safely, escape any decoded braces, and restore protected ASS tokens.
+	text = html.UnescapeString(text)
+	text = strings.ReplaceAll(text, "\u00a0", " ")
+	text = strings.ReplaceAll(text, "\x00", "")
+	text = strings.ReplaceAll(text, "{", "｛")
+	text = strings.ReplaceAll(text, "}", "｝")
+	text = strings.ReplaceAll(text, "\r\n", `\N`)
+	text = strings.ReplaceAll(text, "\n", `\N`)
+	text = strings.ReplaceAll(text, "\r", `\N`)
+	for i, ass := range tokens {
+		text = strings.ReplaceAll(text, "\x01"+strconv.Itoa(i)+"\x02", ass)
+	}
 	return text
 }
 
@@ -248,17 +277,27 @@ func sanitizeASSStyleLines(style []string) []string {
 		return store.DefaultSubtitleASSStyle()
 	}
 	safe := make([]string, 0, len(style))
+	hasFormat := false
+	hasDefault := false
 	for _, raw := range style {
 		ln := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", ""), "\n", ""))
 		if ln == "" || strings.Contains(ln, "[") {
 			continue
 		}
 		low := strings.ToLower(ln)
-		if strings.HasPrefix(low, "format:") || strings.HasPrefix(low, "style:") || strings.HasPrefix(ln, ";") {
+		if strings.HasPrefix(low, "format:") {
+			hasFormat = true
+			safe = append(safe, ln)
+		} else if strings.HasPrefix(low, "style:") {
+			if strings.HasPrefix(low, "style: default,") || strings.HasPrefix(low, "style:default,") {
+				hasDefault = true
+			}
+			safe = append(safe, ln)
+		} else if strings.HasPrefix(ln, ";") {
 			safe = append(safe, ln)
 		}
 	}
-	if len(safe) == 0 {
+	if len(safe) == 0 || !hasFormat || !hasDefault {
 		return store.DefaultSubtitleASSStyle()
 	}
 	return safe

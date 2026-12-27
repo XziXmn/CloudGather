@@ -249,4 +249,34 @@ func TestRound8StorageHardening(t *testing.T) {
 	if _, _, err := ld.ResolveDirectURL(context.Background(), "/a.mkv", ""); err == nil {
 		t.Fatalf("expected ResolveDirectURL fail-closed when mountGuard=true and mountFile empty")
 	}
+
+	// 5. LocalDriver mountFile="." must fail-closed; WriteStream "/" must be rejected
+	ldDot := NewLocalDriver(tmpDir, true, ".")
+	if _, err := ldDot.Ping(context.Background()); err == nil {
+		t.Fatalf("expected Ping fail-closed when mountFile is '.'")
+	}
+	ldPlain := NewLocalDriver(tmpDir, false, "")
+	if _, err := ldPlain.WriteStream(context.Background(), "/", 3, strings.NewReader("abc"), true); err == nil {
+		t.Fatalf("expected WriteStream '/' rejected")
+	}
+
+	// 6. Pan123 trashed filtering & pagination must NOT stop early when page size < 100
+	p123Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/file/list" {
+			http.NotFound(w, r)
+			return
+		}
+		lastID := r.URL.Query().Get("lastFileId")
+		if lastID == "" {
+			_, _ = w.Write([]byte(`{"code":0,"data":{"lastFileId":101,"fileList":[{"fileId":100,"filename":"keep1.mkv","type":0,"trashed":0,"size":10},{"fileId":101,"filename":"deleted.mkv","type":0,"trashed":1,"size":10}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"lastFileId":-1,"fileList":[{"fileId":102,"filename":"keep2.mkv","type":0,"trashed":0,"size":20}]}}`))
+	}))
+	defer p123Srv.Close()
+	p123 := NewPan123Driver(store.StorageConfig{Host: p123Srv.URL, Token: "tok", RootPath: "/"})
+	got, err := p123.List(context.Background(), "/")
+	if err != nil || len(got) != 2 || got[0].Name != "keep1.mkv" || got[1].Name != "keep2.mkv" {
+		t.Fatalf("unexpected Pan123 list result (trashed/pagination): %+v err=%v", got, err)
+	}
 }

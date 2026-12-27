@@ -83,12 +83,13 @@ CREATE TABLE IF NOT EXISTS run_logs (
   message     TEXT NOT NULL,
   created_at  TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_run_logs_id ON run_logs(id DESC);
+CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id);
 
 CREATE TABLE IF NOT EXISTS file_states (
   pipeline_id  TEXT NOT NULL,
   rel_path     TEXT NOT NULL,
   remote_fid   TEXT NOT NULL DEFAULT '',
+  remote_path  TEXT NOT NULL DEFAULT '',
   size         INTEGER NOT NULL DEFAULT 0,
   mtime_ns     INTEGER NOT NULL DEFAULT 0,
   content_hash TEXT NOT NULL DEFAULT '',
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS file_states (
   updated_at   TEXT NOT NULL,
   PRIMARY KEY (pipeline_id, rel_path)
 );
+CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid);
 
 CREATE TABLE IF NOT EXISTS deletion_queue (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,6 +113,8 @@ CREATE TABLE IF NOT EXISTS deletion_queue (
   origin        TEXT NOT NULL DEFAULT 'v2_verified', -- v1_legacy_frozen|v2_verified
   updated_at    TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status);
+CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at);
 
 CREATE TABLE IF NOT EXISTS plugins (
   id          TEXT PRIMARY KEY,

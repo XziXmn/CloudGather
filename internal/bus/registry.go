@@ -37,9 +37,13 @@ func AdminPrincipal() Principal {
 }
 
 // HasPerm checks whether the principal holds the requested permission tier.
+// Fail-closed: empty perm is only allowed for human/system operators.
 func (p Principal) HasPerm(perm string) bool {
-	if perm == "" || p.Kind == "human" || p.Kind == "system" {
+	if p.Kind == "human" || p.Kind == "system" {
 		return true
+	}
+	if perm == "" {
+		return false
 	}
 	return slices.Contains(p.Perms, perm)
 }

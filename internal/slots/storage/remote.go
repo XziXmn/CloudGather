@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,17 +28,44 @@ func httpClient(timeoutSec int) *http.Client {
 	return &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
 }
 
+var (
+	streamTrMu    sync.Mutex
+	streamTrCache = make(map[int]*http.Transport)
+)
+
 // streamHTTPClient removes whole-request Client.Timeout while keeping native HTTP/2 enabled so
 // cloud CDN downloads are not aborted mid-body and work reliably with HTTP/2-capable edge nodes.
+// Transports are pooled by timeoutSec to avoid leaking idle connection pools per OpenDriver call.
 func streamHTTPClient(timeoutSec int) *http.Client {
 	if timeoutSec <= 0 {
 		timeoutSec = 30
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	tr.TLSHandshakeTimeout = 15 * time.Second
-	tr.ResponseHeaderTimeout = time.Duration(timeoutSec) * time.Second
+	streamTrMu.Lock()
+	tr, ok := streamTrCache[timeoutSec]
+	if !ok {
+		tr = http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.TLSHandshakeTimeout = 15 * time.Second
+		tr.ResponseHeaderTimeout = time.Duration(timeoutSec) * time.Second
+		streamTrCache[timeoutSec] = tr
+	}
+	streamTrMu.Unlock()
 	return &http.Client{Transport: tr}
+}
+
+// ValidateRemotePath rejects path traversal segments ("..") and optionally root paths.
+func ValidateRemotePath(rel string, allowRoot bool) (string, error) {
+	norm := strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("安全保护：路径包含非法上级引用（..）：%s", rel)
+		}
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(norm, "/"))
+	if !allowRoot && (cleaned == "/" || cleaned == "" || cleaned == ".") {
+		return "", fmt.Errorf("安全保护：禁止操作存储根目录")
+	}
+	return cleaned, nil
 }
 
 func joinRemote(root, rel string) string {
@@ -117,12 +145,19 @@ func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
 
 func (o *OpenListDriver) Type() string { return "openlist" }
 
-func (o *OpenListDriver) login(ctx context.Context) (string, error) {
+func (o *OpenListDriver) login(ctx context.Context, failedTok string) (string, error) {
 	if o.username == "" || o.password == "" {
 		return "", fmt.Errorf("OpenList 未配置访问令牌或用户名/密码")
 	}
 	o.loginMu.Lock()
 	defer o.loginMu.Unlock()
+	// Double-check after acquiring login lock so concurrent 401s share one refresh.
+	o.mu.Lock()
+	curTok := o.token
+	o.mu.Unlock()
+	if curTok != "" && curTok != failedTok {
+		return curTok, nil
+	}
 	raw, _ := json.Marshal(map[string]string{"username": o.username, "password": o.password})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+"/api/auth/login", bytes.NewReader(raw))
 	if err != nil {
@@ -165,7 +200,7 @@ func (o *OpenListDriver) getToken(ctx context.Context) (string, error) {
 		return tok, nil
 	}
 	if hasCreds {
-		return o.login(ctx)
+		return o.login(ctx, "")
 	}
 	return "", nil
 }
@@ -202,7 +237,7 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		parsedProbe := len(data) > 0 && json.Unmarshal(data, &probe) == nil
 		needRefresh := resp.StatusCode == http.StatusUnauthorized || (parsedProbe && probe.Code == 401)
 		if needRefresh && attempt == 0 && o.username != "" && o.password != "" {
-			newTok, lerr := o.login(ctx)
+			newTok, lerr := o.login(ctx, tok)
 			if lerr != nil {
 				return fmt.Errorf("OpenList 令牌已失效且自动重新登录失败：%w", lerr)
 			}
@@ -234,6 +269,7 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 	full := joinRemote(o.root, relPath)
 	const perPage = 200
 	out := make([]Entry, 0)
+	seenKeys := make(map[string]bool)
 	for page := 1; page <= 50; page++ {
 		var resp struct {
 			Code    int    `json:"code"`
@@ -255,7 +291,14 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 		if resp.Code != 200 {
 			return nil, fmt.Errorf("openlist error %d: %s", resp.Code, resp.Message)
 		}
+		added := 0
 		for _, it := range resp.Data.Content {
+			key := it.ID + "|" + it.Name + "|" + fmt.Sprintf("%t", it.IsDir)
+			if seenKeys[key] {
+				continue
+			}
+			seenKeys[key] = true
+			added++
 			child := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
 			out = append(out, Entry{
 				ID:       "ol_" + it.Name,
@@ -270,7 +313,7 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 				Kind:     DetectKind(it.Name, it.IsDir),
 			})
 		}
-		if len(resp.Data.Content) == 0 {
+		if len(resp.Data.Content) == 0 || (page > 1 && added == 0) {
 			break
 		}
 		if resp.Data.Total > 0 {
@@ -295,14 +338,29 @@ func (o *OpenListDriver) Rename(ctx context.Context, relPath, newName string) er
 	if err := ValidateSafeFilename(newName); err != nil {
 		return err
 	}
-	return o.postJSON(ctx, "/api/fs/rename", map[string]any{"path": joinRemote(o.root, relPath), "name": newName}, nil)
+	cleanRel, err := ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	return o.postJSON(ctx, "/api/fs/rename", map[string]any{"path": joinRemote(o.root, cleanRel), "name": newName}, nil)
 }
 
 func (o *OpenListDriver) Move(ctx context.Context, srcRel, dstDirRel string) error {
+	cleanSrc, err := ValidateRemotePath(srcRel, false)
+	if err != nil {
+		return err
+	}
+	cleanDst, err := ValidateRemotePath(dstDirRel, true)
+	if err != nil {
+		return err
+	}
+	if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
+		return fmt.Errorf("不能将目录移动到自身或其子目录内")
+	}
 	return o.postJSON(ctx, "/api/fs/move", map[string]any{
-		"src_dir": path.Dir(joinRemote(o.root, srcRel)),
-		"dst_dir": joinRemote(o.root, dstDirRel),
-		"names":   []string{path.Base(srcRel)},
+		"src_dir": path.Dir(joinRemote(o.root, cleanSrc)),
+		"dst_dir": joinRemote(o.root, cleanDst),
+		"names":   []string{path.Base(cleanSrc)},
 	}, nil)
 }
 
@@ -407,9 +465,17 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 	}
 	resp, err := o.streamClient.Do(req)
 	if err != nil {
-		return Entry{}, err
+		return Entry{}, sanitizeNetErr(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		o.mu.Lock()
+		if o.token == tok {
+			o.token = ""
+		}
+		o.mu.Unlock()
+		return Entry{}, fmt.Errorf("OpenList 令牌已失效（HTTP 401）")
+	}
 	if resp.StatusCode >= 400 {
 		return Entry{}, fmt.Errorf("OpenList 上传失败（HTTP %d）", resp.StatusCode)
 	}
@@ -419,6 +485,13 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 	}
 	if raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096)); rerr == nil && len(raw) > 0 {
 		if json.Unmarshal(raw, &bodyResp) == nil && bodyResp.Code != 0 && bodyResp.Code != 200 {
+			if bodyResp.Code == 401 {
+				o.mu.Lock()
+				if o.token == tok {
+					o.token = ""
+				}
+				o.mu.Unlock()
+			}
 			return Entry{}, fmt.Errorf("OpenList 上传失败（错误码 %d）：%s", bodyResp.Code, bodyResp.Message)
 		}
 	}
@@ -498,7 +571,11 @@ func (w *WebDAVDriver) do(ctx context.Context, method, rel string, body io.Reade
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
-	return w.client.Do(req)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return nil, sanitizeNetErr(err)
+	}
+	return resp, nil
 }
 
 func (w *WebDAVDriver) Ping(ctx context.Context) (int64, error) {
@@ -549,8 +626,7 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 		uHref := r.Href
 		if parsed, perr := url.Parse(r.Href); perr == nil {
 			uHref = parsed.Path
-		}
-		if unesc, uerr := url.PathUnescape(uHref); uerr == nil {
+		} else if unesc, uerr := url.PathUnescape(uHref); uerr == nil {
 			uHref = unesc
 		}
 		normHref := strings.TrimSuffix(path.Clean("/"+strings.TrimPrefix(uHref, "/")), "/")
@@ -571,9 +647,13 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 		if chosen == nil {
 			continue
 		}
-		name := chosen.DisplayName
-		if name == "" {
-			name = path.Base(normHref)
+		// Prefer canonical href basename to avoid displayname path pollution/traversal.
+		name := path.Base(normHref)
+		if name == "" || name == "." || name == "/" || strings.ContainsAny(name, "/\\") {
+			name = chosen.DisplayName
+		}
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			continue
 		}
 		isDir := chosen.ResourceType.Collection != nil
 		child := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + name)
@@ -608,8 +688,12 @@ func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) erro
 	if err := ValidateSafeFilename(newName); err != nil {
 		return err
 	}
-	dstRel := path.Join(path.Dir(relPath), newName)
-	resp, err := w.do(ctx, "MOVE", relPath, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
+	cleanRel, err := ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	dstRel := path.Join(path.Dir(cleanRel), newName)
+	resp, err := w.do(ctx, "MOVE", cleanRel, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
 	if err != nil {
 		return err
 	}
@@ -621,8 +705,19 @@ func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) erro
 }
 
 func (w *WebDAVDriver) Move(ctx context.Context, srcRel, dstDirRel string) error {
-	dstRel := path.Join(dstDirRel, path.Base(srcRel))
-	resp, err := w.do(ctx, "MOVE", srcRel, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
+	cleanSrc, err := ValidateRemotePath(srcRel, false)
+	if err != nil {
+		return err
+	}
+	cleanDst, err := ValidateRemotePath(dstDirRel, true)
+	if err != nil {
+		return err
+	}
+	if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
+		return fmt.Errorf("不能将目录移动到自身或其子目录内")
+	}
+	dstRel := path.Join(cleanDst, path.Base(cleanSrc))
+	resp, err := w.do(ctx, "MOVE", cleanSrc, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
 	if err != nil {
 		return err
 	}
@@ -665,10 +760,13 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: resp.ContentLength, Size: store.FormatBytes(resp.ContentLength), Kind: DetectKind(path.Base(relPath), false)}, nil
 }
 
-func (w *WebDAVDriver) doStream(ctx context.Context, method, rel string, body io.Reader, hdr map[string]string) (*http.Response, error) {
+func (w *WebDAVDriver) doStream(ctx context.Context, method, rel string, body io.Reader, contentLength int64, hdr map[string]string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, w.reqURL(rel), body)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeNetErr(err)
+	}
+	if contentLength >= 0 {
+		req.ContentLength = contentLength
 	}
 	if w.user != "" || w.pass != "" {
 		req.SetBasicAuth(w.user, w.pass)
@@ -676,11 +774,15 @@ func (w *WebDAVDriver) doStream(ctx context.Context, method, rel string, body io
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
-	return w.streamClient.Do(req)
+	resp, err := w.streamClient.Do(req)
+	if err != nil {
+		return nil, sanitizeNetErr(err)
+	}
+	return resp, nil
 }
 
 func (w *WebDAVDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
-	resp, err := w.doStream(ctx, http.MethodGet, relPath, nil, nil)
+	resp, err := w.doStream(ctx, http.MethodGet, relPath, nil, -1, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -713,7 +815,7 @@ func (w *WebDAVDriver) WriteStream(ctx context.Context, relPath string, size int
 		}
 	}
 	w.ensureParentDirs(ctx, relPath)
-	resp, err := w.doStream(ctx, http.MethodPut, relPath, r, nil)
+	resp, err := w.doStream(ctx, http.MethodPut, relPath, r, size, nil)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -742,9 +844,12 @@ func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 			return http.ErrUseLastResponse
 		},
 	}
+	var lastStatus int
+	var lastErr error
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
 		req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 		if err != nil {
+			lastErr = sanitizeNetErr(err)
 			continue
 		}
 		if method == http.MethodGet {
@@ -753,13 +858,26 @@ func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 		if w.user != "" || w.pass != "" {
 			req.SetBasicAuth(w.user, w.pass)
 		}
-		if resp, err := probeClient.Do(req); err == nil {
-			loc := resp.Header.Get("Location")
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 300 && resp.StatusCode < 400 && (strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://")) {
-				return loc, 10 * time.Minute, nil
-			}
+		resp, err := probeClient.Do(req)
+		if err != nil {
+			lastErr = sanitizeNetErr(err)
+			continue
 		}
+		loc := resp.Header.Get("Location")
+		lastStatus = resp.StatusCode
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 && (strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://")) {
+			return loc, 10 * time.Minute, nil
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return rawURL, 15 * time.Minute, nil
+		}
+	}
+	if lastStatus >= 400 {
+		return "", 0, fmt.Errorf("WebDAV 解析直链失败（HTTP %d）", lastStatus)
+	}
+	if lastErr != nil {
+		return "", 0, lastErr
 	}
 	return rawURL, 15 * time.Minute, nil
 }
@@ -865,7 +983,22 @@ func (p *Pan123Driver) getCache(key string) (string, bool) {
 
 func (p *Pan123Driver) setCache(key, val string) {
 	p.mu.Lock()
+	if len(p.idCache) >= 4096 {
+		p.idCache = map[string]string{"/": "0", "": "0"}
+	}
 	p.idCache[key] = val
+	p.mu.Unlock()
+}
+
+func (p *Pan123Driver) invalidateCachePrefix(fullPath string) {
+	clean := path.Clean("/" + strings.TrimPrefix(fullPath, "/"))
+	p.mu.Lock()
+	delete(p.idCache, clean)
+	for k := range p.idCache {
+		if k != "/" && k != "" && strings.HasPrefix(k, clean+"/") {
+			delete(p.idCache, k)
+		}
+	}
 	p.mu.Unlock()
 }
 
@@ -937,7 +1070,7 @@ func (p *Pan123Driver) Ping(ctx context.Context) (int64, error) {
 	return maxInt64(1, time.Since(start).Milliseconds()), err
 }
 
-func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath string) ([]Entry, error) {
+func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath string) ([]Entry, error) {
 	var out []Entry
 	lastFileID := int64(0)
 	seenCursors := make(map[int64]bool)
@@ -951,6 +1084,7 @@ func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath str
 					Filename string `json:"filename"`
 					Type     int    `json:"type"` // 1=dir
 					Size     int64  `json:"size"`
+					Trashed  int    `json:"trashed"`
 					UpdateAt string `json:"updateAt"`
 				} `json:"fileList"`
 			} `json:"data"`
@@ -963,11 +1097,15 @@ func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath str
 			return nil, err
 		}
 		for _, f := range resp.Data.FileList {
+			if f.Trashed != 0 {
+				continue
+			}
 			isDir := f.Type == 1
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + f.Filename)
+			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + f.Filename)
 			fid := fmt.Sprintf("%d", f.FileID)
 			if isDir {
-				p.setCache(joinRemote(p.root, childPath), fid)
+				p.setCache(cacheKey, fid)
 			}
 			out = append(out, Entry{
 				ID:       "p123_" + fid,
@@ -982,11 +1120,11 @@ func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath str
 				Kind:     DetectKind(f.Filename, isDir),
 			})
 		}
-		if resp.Data.LastFileID <= 0 || resp.Data.LastFileID == -1 || len(resp.Data.FileList) < 100 {
+		if resp.Data.LastFileID <= 0 || resp.Data.LastFileID == -1 {
 			break
 		}
 		if resp.Data.LastFileID == lastFileID || seenCursors[resp.Data.LastFileID] {
-			break
+			return nil, fmt.Errorf("123 云盘分页游标重复（lastFileId=%d），为防漏项已中止扫描", resp.Data.LastFileID)
 		}
 		seenCursors[resp.Data.LastFileID] = true
 		lastFileID = resp.Data.LastFileID
@@ -1017,7 +1155,7 @@ func (p *Pan123Driver) resolveDirID(ctx context.Context, relPath string) (string
 			curPath = nextPath
 			continue
 		}
-		items, err := p.listByParentID(ctx, curID, curPath)
+		items, err := p.listByParentID(ctx, curID, curPath, curPath)
 		if err != nil {
 			return "", err
 		}
@@ -1039,57 +1177,115 @@ func (p *Pan123Driver) resolveDirID(ctx context.Context, relPath string) (string
 }
 
 func (p *Pan123Driver) List(ctx context.Context, relPath string) ([]Entry, error) {
-	parentID, err := p.resolveDirID(ctx, relPath)
+	cleanRel, err := ValidateRemotePath(relPath, true)
 	if err != nil {
 		return nil, err
 	}
-	return p.listByParentID(ctx, parentID, relPath)
+	parentID, err := p.resolveDirID(ctx, cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	return p.listByParentID(ctx, parentID, joinRemote(p.root, cleanRel), cleanRel)
 }
 
 func (p *Pan123Driver) Mkdir(ctx context.Context, relPath string) error {
-	parentID, err := p.resolveDirID(ctx, path.Dir(relPath))
+	cleanRel, err := ValidateRemotePath(relPath, false)
 	if err != nil {
 		return err
 	}
-	return p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": path.Base(relPath), "parentID": parentID}, nil)
+	parentID, err := p.resolveDirID(ctx, path.Dir(cleanRel))
+	if err != nil {
+		return err
+	}
+	pidInt, _ := strconv.ParseInt(parentID, 10, 64)
+	if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": path.Base(cleanRel), "parentID": pidInt}, nil); err != nil {
+		return err
+	}
+	p.invalidateCachePrefix(joinRemote(p.root, cleanRel))
+	return nil
 }
 func (p *Pan123Driver) Rename(ctx context.Context, relPath, newName string) error {
 	if err := ValidateSafeFilename(newName); err != nil {
 		return err
 	}
-	st, err := p.Stat(ctx, relPath)
-	if err != nil || st.FileID == "" {
-		return fmt.Errorf("123 云盘未找到目标文件：%s", relPath)
-	}
-	return p.call(ctx, http.MethodPut, "/api/v1/file/rename", map[string]any{"renameList": []string{st.FileID + "|" + newName}}, nil)
-}
-func (p *Pan123Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
-	st, err := p.Stat(ctx, srcRel)
-	if err != nil || st.FileID == "" {
-		return fmt.Errorf("123 云盘未找到源文件：%s", srcRel)
-	}
-	dstID, err := p.resolveDirID(ctx, dstDirRel)
+	cleanRel, err := ValidateRemotePath(relPath, false)
 	if err != nil {
 		return err
 	}
-	return p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []string{st.FileID}, "toParentFileID": dstID}, nil)
+	st, err := p.Stat(ctx, cleanRel)
+	if err != nil || st.FileID == "" {
+		return fmt.Errorf("123 云盘未找到目标文件：%s", cleanRel)
+	}
+	if err := p.call(ctx, http.MethodPut, "/api/v1/file/rename", map[string]any{"renameList": []string{st.FileID + "|" + newName}}, nil); err != nil {
+		return err
+	}
+	p.invalidateCachePrefix(joinRemote(p.root, cleanRel))
+	return nil
+}
+func (p *Pan123Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
+	cleanSrc, err := ValidateRemotePath(srcRel, false)
+	if err != nil {
+		return err
+	}
+	cleanDst, err := ValidateRemotePath(dstDirRel, true)
+	if err != nil {
+		return err
+	}
+	if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
+		return fmt.Errorf("不能将目录移动到自身或其子目录内")
+	}
+	st, err := p.Stat(ctx, cleanSrc)
+	if err != nil || st.FileID == "" {
+		return fmt.Errorf("123 云盘未找到源文件：%s", cleanSrc)
+	}
+	dstID, err := p.resolveDirID(ctx, cleanDst)
+	if err != nil {
+		return err
+	}
+	fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
+	dstIDInt, _ := strconv.ParseInt(dstID, 10, 64)
+	if err := p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []int64{fidInt}, "toParentFileID": dstIDInt}, nil); err != nil {
+		return err
+	}
+	p.invalidateCachePrefix(joinRemote(p.root, cleanSrc))
+	return nil
 }
 func (p *Pan123Driver) Remove(ctx context.Context, relPaths []string) error {
 	if err := ValidateRemovePaths(relPaths); err != nil {
 		return err
 	}
-	ids := make([]string, 0, len(relPaths))
+	ids := make([]int64, 0, len(relPaths))
+	cleanPaths := make([]string, 0, len(relPaths))
 	for _, rp := range relPaths {
-		st, err := p.Stat(ctx, rp)
-		if err != nil || st.FileID == "" {
-			return fmt.Errorf("123 云盘未找到待删除文件：%s", rp)
+		cleanRP, err := ValidateRemotePath(rp, false)
+		if err != nil {
+			return err
 		}
-		ids = append(ids, st.FileID)
+		st, err := p.Stat(ctx, cleanRP)
+		if err != nil || st.FileID == "" {
+			return fmt.Errorf("123 云盘未找到待删除文件：%s", cleanRP)
+		}
+		fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
+		ids = append(ids, fidInt)
+		cleanPaths = append(cleanPaths, cleanRP)
 	}
-	return p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": ids}, nil)
+	if err := p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": ids}, nil); err != nil {
+		return err
+	}
+	for _, cp := range cleanPaths {
+		p.invalidateCachePrefix(joinRemote(p.root, cp))
+	}
+	return nil
 }
 func (p *Pan123Driver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	parentItems, err := p.List(ctx, path.Dir(relPath))
+	cleanRel, err := ValidateRemotePath(relPath, true)
+	if err != nil {
+		return Entry{}, err
+	}
+	if cleanRel == "/" {
+		return Entry{FileID: "0", Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
+	}
+	parentItems, err := p.List(ctx, path.Dir(cleanRel))
 	if err != nil {
 		return Entry{}, err
 	}
@@ -1184,6 +1380,9 @@ func (g *GuangyaDriver) getCache(key string) (string, bool) {
 
 func (g *GuangyaDriver) setCache(key, val string) {
 	g.mu.Lock()
+	if len(g.idCache) >= 4096 {
+		g.idCache = map[string]string{"/": "", "": ""}
+	}
 	g.idCache[key] = val
 	g.mu.Unlock()
 }
@@ -1194,7 +1393,7 @@ func (g *GuangyaDriver) call(ctx context.Context, endpoint string, body any, out
 	raw, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.base+endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return sanitizeNetErr(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("traceparent", newTraceparent())
@@ -1203,7 +1402,7 @@ func (g *GuangyaDriver) call(ctx context.Context, endpoint string, body any, out
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return err
+		return sanitizeNetErr(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
@@ -1237,46 +1436,90 @@ func (g *GuangyaDriver) Ping(ctx context.Context) (int64, error) {
 	return maxInt64(1, time.Since(start).Milliseconds()), err
 }
 
-func (g *GuangyaDriver) listByParentID(ctx context.Context, parentID, relPath string) ([]Entry, error) {
-	var resp struct {
-		Data struct {
-			Items []struct {
-				FileID     string `json:"file_id"`
-				Name       string `json:"name"`
-				Size       int64  `json:"size"`
-				IsDir      bool   `json:"is_dir"`
-				UpdatedAt  string `json:"updated_at"`
-				ModifyTime string `json:"modify_time"`
-				Thumb      string `json:"thumb_url"`
-			} `json:"items"`
-		} `json:"data"`
-	}
-	if err := g.call(ctx, "/openapi/v1/file/get_file_list", map[string]any{"parent_id": parentID}, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]Entry, 0, len(resp.Data.Items))
-	for _, it := range resp.Data.Items {
-		childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
-		if it.IsDir {
-			g.setCache(joinRemote(g.root, childPath), it.FileID)
+func (g *GuangyaDriver) listByParentID(ctx context.Context, parentID, fullPath, relPath string) ([]Entry, error) {
+	const pageSize = 200
+	out := make([]Entry, 0)
+	seenIDs := make(map[string]bool)
+	seenCursors := make(map[string]bool)
+	cursor := ""
+	for page := 1; page <= 50; page++ {
+		var resp struct {
+			Data struct {
+				Items []struct {
+					FileID     string `json:"file_id"`
+					Name       string `json:"name"`
+					Size       int64  `json:"size"`
+					IsDir      bool   `json:"is_dir"`
+					UpdatedAt  string `json:"updated_at"`
+					ModifyTime string `json:"modify_time"`
+					Thumb      string `json:"thumb_url"`
+				} `json:"items"`
+				NextCursor string `json:"next_cursor"`
+				Marker     string `json:"marker"`
+				HasMore    bool   `json:"has_more"`
+				Total      int    `json:"total"`
+			} `json:"data"`
 		}
-		mt := it.ModifyTime
-		if mt == "" {
-			mt = it.UpdatedAt
+		payload := map[string]any{"parent_id": parentID, "page": page, "page_size": pageSize}
+		if cursor != "" {
+			payload["cursor"] = cursor
+			payload["marker"] = cursor
 		}
-		out = append(out, Entry{
-			ID:       "gy_" + it.FileID,
-			FileID:   it.FileID,
-			Name:     it.Name,
-			Path:     childPath,
-			IsDir:    it.IsDir,
-			SizeByte: it.Size,
-			Size:     store.FormatBytes(it.Size),
-			Mtime:    mt,
-			MtimeNs:  parseAnyTimeNs(mt),
-			ThumbURL: it.Thumb,
-			Kind:     DetectKind(it.Name, it.IsDir),
-		})
+		if err := g.call(ctx, "/openapi/v1/file/get_file_list", payload, &resp); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, it := range resp.Data.Items {
+			key := it.FileID + "|" + it.Name
+			if seenIDs[key] {
+				continue
+			}
+			seenIDs[key] = true
+			added++
+			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
+			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + it.Name)
+			if it.IsDir {
+				g.setCache(cacheKey, it.FileID)
+			}
+			mt := it.ModifyTime
+			if mt == "" {
+				mt = it.UpdatedAt
+			}
+			out = append(out, Entry{
+				ID:       "gy_" + it.FileID,
+				FileID:   it.FileID,
+				Name:     it.Name,
+				Path:     childPath,
+				IsDir:    it.IsDir,
+				SizeByte: it.Size,
+				Size:     store.FormatBytes(it.Size),
+				Mtime:    mt,
+				MtimeNs:  parseAnyTimeNs(mt),
+				ThumbURL: it.Thumb,
+				Kind:     DetectKind(it.Name, it.IsDir),
+			})
+		}
+		nextCur := strings.TrimSpace(resp.Data.NextCursor)
+		if nextCur == "" {
+			nextCur = strings.TrimSpace(resp.Data.Marker)
+		}
+		if nextCur != "" {
+			if seenCursors[nextCur] {
+				return nil, fmt.Errorf("光鸭云盘分页游标重复，为防漏项已中止扫描")
+			}
+			seenCursors[nextCur] = true
+			cursor = nextCur
+			continue
+		}
+		if !resp.Data.HasMore && (resp.Data.Total <= 0 || len(out) >= resp.Data.Total) {
+			break
+		}
+		if len(resp.Data.Items) == 0 || (page > 1 && added == 0) {
+			break
+		}
+		if page == 50 {
+			return nil, fmt.Errorf("光鸭云盘目录条目过多（超过 50 页），为防漏项已中止扫描")
+		}
 	}
 	return out, nil
 }
@@ -1301,7 +1544,7 @@ func (g *GuangyaDriver) resolveDirID(ctx context.Context, relPath string) (strin
 			curPath = nextPath
 			continue
 		}
-		items, err := g.listByParentID(ctx, curID, curPath)
+		items, err := g.listByParentID(ctx, curID, curPath, curPath)
 		if err != nil {
 			return "", err
 		}
@@ -1323,11 +1566,15 @@ func (g *GuangyaDriver) resolveDirID(ctx context.Context, relPath string) (strin
 }
 
 func (g *GuangyaDriver) List(ctx context.Context, relPath string) ([]Entry, error) {
-	parentID, err := g.resolveDirID(ctx, relPath)
+	cleanRel, err := ValidateRemotePath(relPath, true)
 	if err != nil {
 		return nil, err
 	}
-	return g.listByParentID(ctx, parentID, relPath)
+	parentID, err := g.resolveDirID(ctx, cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	return g.listByParentID(ctx, parentID, joinRemote(g.root, cleanRel), cleanRel)
 }
 
 func (g *GuangyaDriver) Mkdir(ctx context.Context, relPath string) error {
@@ -1343,11 +1590,18 @@ func (g *GuangyaDriver) Remove(ctx context.Context, relPaths []string) error {
 	return fmt.Errorf("光鸭云盘目前仅支持只读访问")
 }
 func (g *GuangyaDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	parentItems, err := g.List(ctx, path.Dir(relPath))
+	cleanRel, err := ValidateRemotePath(relPath, true)
 	if err != nil {
 		return Entry{}, err
 	}
-	base := path.Base(relPath)
+	if cleanRel == "/" {
+		return Entry{FileID: "", Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
+	}
+	parentItems, err := g.List(ctx, path.Dir(cleanRel))
+	if err != nil {
+		return Entry{}, err
+	}
+	base := path.Base(cleanRel)
 	for _, it := range parentItems {
 		if it.Name == base {
 			return it, nil
@@ -1362,12 +1616,12 @@ func (g *GuangyaDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCl
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, sanitizeNetErr(err)
 	}
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
 	resp, err := g.streamClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, sanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()

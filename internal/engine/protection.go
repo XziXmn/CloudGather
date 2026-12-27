@@ -165,8 +165,10 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 	if baseTotal > 0 {
 		ratio = float64(len(toDelete)) / float64(baseTotal)
 	}
-	// If MinFileCount is explicitly configured, skip ratio protection for tiny libraries below that floor.
-	if m.MinFileCount > 0 && baseTotal < m.MinFileCount {
+	// If MinFileCount is explicitly configured, skip ratio protection for tiny libraries below that floor,
+	// EXCEPT when deleting 100% of files (len(toDelete) >= baseTotal), which MUST still honor GraceScans
+	// to prevent accidental empty-listing wipes.
+	if m.MinFileCount > 0 && baseTotal < m.MinFileCount && len(toDelete) < baseTotal {
 		released := false
 		for _, p := range toDelete {
 			rel := m.toRel(p)
@@ -183,8 +185,9 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 
 	overThreshold := len(toDelete) >= m.Threshold && m.Threshold > 0
 	overRatio := baseTotal > 0 && ratio > m.MaxDeleteRatio
+	fullWipe := baseTotal > 0 && len(toDelete) >= baseTotal
 
-	if !overThreshold && !overRatio {
+	if !overThreshold && !overRatio && !fullWipe {
 		released := false
 		for _, p := range toDelete {
 			rel := m.toRel(p)
@@ -211,7 +214,10 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 			delete(m.Protected, rel)
 		}
 	}
-	_ = m.save()
+	if err := m.save(); err != nil {
+		// Fail-closed: if grace-run counters cannot be persisted, do not release deletions.
+		return nil, len(m.Protected), returnedCount
+	}
 	return approved, len(m.Protected), returnedCount
 }
 
@@ -246,7 +252,7 @@ func IsLocalScrapedAsset(name string) bool {
 	case ".nfo", ".srt", ".ass", ".ssa", ".vtt", ".sup":
 		return true
 	case ".jpg", ".jpeg", ".png", ".webp":
-		for _, sfx := range []string{"-poster", "-fanart", "-thumb", "-banner", "-clearlogo", "-landscape", "-backdrop", "-disc"} {
+		for _, sfx := range []string{"-poster", "-fanart", "-thumb", "-banner", "-clearlogo", "-clearart", "-logo", "-landscape", "-backdrop", "-disc"} {
 			if strings.HasSuffix(stem, sfx) {
 				return true
 			}

@@ -674,6 +674,10 @@ func TestMediaWarp302AuthGuard(t *testing.T) {
 			})
 			return
 		}
+		if r.URL.Query().Get("api_key") == "valid" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer upstream.Close()

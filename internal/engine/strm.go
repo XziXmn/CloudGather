@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,6 +82,12 @@ func ProcessBDMVFiles(files []storage.Entry) []storage.Entry {
 			}
 		}
 		movieName := path.Base(movieRoot)
+		if movieRoot == "" || movieRoot == "/" || movieName == "." || movieName == "/" {
+			movieName = strings.TrimSuffix(largest.Name, filepath.Ext(largest.Name))
+			if movieName == "" {
+				movieName = "BDMV"
+			}
+		}
 		largest.Name = movieName + ".m2ts"
 		// Keep logical dir at movieRoot so tree output lands at Movie/Movie.m2ts.strm, not BDMV/STREAM/.
 		largest.ID = "bdmv_root:" + movieRoot
@@ -682,7 +689,7 @@ func disambiguateStrmOutputs(
 		ctx := StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: rel}
 		outName := BuildStrmFilenameWithContext(f.Name, ctx, namePlugin, isoPlugin)
 		wasRemoteRenamed := remoteRenamed[f.Path]
-		if cleanPlugin.Enabled && !wasRemoteRenamed {
+		if cleanPlugin.Enabled {
 			outName = sanitizeLocal(outName)
 		}
 		cloud := resolveCloudLabel(ctx, cfgStr(namePlugin.Config, "cloudLabel", ""))
@@ -717,7 +724,7 @@ func disambiguateStrmOutputs(
 				continue
 			}
 			cand := insertBeforeCloudSuffix(planned[idx].outName, " ["+tag+"]", planned[idx].cloud)
-			if cleanPlugin.Enabled && !planned[idx].remoteRenamed {
+			if cleanPlugin.Enabled {
 				cand = sanitizeLocal(cand)
 			}
 			planned[idx].outName = cand
@@ -747,7 +754,7 @@ func disambiguateStrmOutputs(
 		}
 		for n := 2; ; n++ {
 			cand := insertBeforeCloudSuffix(baseName, fmt.Sprintf(" (%d)", n), planned[idx].cloud)
-			if cleanPlugin.Enabled && !planned[idx].remoteRenamed {
+			if cleanPlugin.Enabled {
 				cand = sanitizeLocal(cand)
 			}
 			candRel := buildPlannedOutRel(structure, planned[idx].rel, cand)
@@ -908,18 +915,30 @@ func (r *Runner) ExecuteStrmModule(
 	stats.Total = len(videos)
 
 	// Flatten collision protection: abort deletion if two remote files map to one .strm.
+	// Flatten collision protection: abort deletion if two remote files map to one .strm.
 	generatedRelSet := make(map[string]bool)
 	generatedLocalSet := make(map[string]bool)
+	normLocalKey := func(p string) string {
+		c := filepath.Clean(p)
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+			return strings.ToLower(c)
+		}
+		return c
+	}
 	r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("扫描到 %d 个待生成视频（过滤后）", len(videos)))
 
 	// Optional remote filename sanitization runs BEFORE disambiguation & sidecar mapping
 	// so every downstream lookup uses the final remote name and path.
+	// Never rename logical BDMV entries in-place on remote storage (would corrupt BDMV/STREAM/*.m2ts).
 	remoteRenamed := make(map[string]bool)
 	if cleanPlugin.Enabled {
 		for i, f := range videos {
 			if ctx.Err() != nil {
 				rec.Status = "cancelled"
 				break
+			}
+			if strings.HasPrefix(f.ID, "bdmv_root:") {
+				continue
 			}
 			oldName := f.Name
 			if fixed, changed, err := SanitizeRemoteFilename(ctx, srcDrv, f, cleanPlugin); err == nil && changed {
@@ -961,6 +980,15 @@ func (r *Runner) ExecuteStrmModule(
 	// Group videos by parent dir for sidecar sync + Chtimes.
 	syncedSidecarDirs := make(map[string]bool)
 	writtenLocalDirs := make(map[string]int64)
+	failedLocalDirs := make(map[string]bool)
+	bdmvLocalDirs := make(map[string]bool)
+	extraVideosByDir := make(map[string][]storage.Entry)
+	for _, pl := range plannedOutputs {
+		if strings.HasPrefix(pl.entry.ID, "bdmv_root:") {
+			mr := strings.TrimPrefix(pl.entry.ID, "bdmv_root:")
+			extraVideosByDir[mr] = append(extraVideosByDir[mr], pl.entry)
+		}
+	}
 
 	for _, pl := range plannedOutputs {
 		if ctx.Err() != nil {
@@ -977,7 +1005,10 @@ func (r *Runner) ExecuteStrmModule(
 		localStrmPath := ""
 		if localTargetDir != "" {
 			localStrmPath = filepath.Join(localTargetDir, filepath.FromSlash(outRel))
-			generatedLocalSet[localStrmPath] = true
+			generatedLocalSet[normLocalKey(localStrmPath)] = true
+			if strings.HasPrefix(f.ID, "bdmv_root:") {
+				bdmvLocalDirs[filepath.Dir(localStrmPath)] = true
+			}
 		}
 
 		// Sync directory sidecars & extract cover BEFORE skipping existing .strm,
@@ -990,11 +1021,18 @@ func (r *Runner) ExecuteStrmModule(
 		if len(copyExts) > 0 && !syncedSidecarDirs[remoteParent] {
 			syncedSidecarDirs[remoteParent] = true
 			dstDirRel := path.Dir(strmRel)
+			dirEntries := walkRes.dirEntries[remoteParent]
+			if extraVids := extraVideosByDir[remoteParent]; len(extraVids) > 0 {
+				merged := make([]storage.Entry, len(dirEntries)+len(extraVids))
+				copy(merged, dirEntries)
+				copy(merged[len(dirEntries):], extraVids)
+				dirEntries = merged
+			}
 			extraOK, extraFail := r.syncDirSidecars(
 				ctx, rec.ID, p.ID, p.Name,
-				srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel,
+				srcDrv, dstDrv, dirEntries, dstDirRel,
 				copyExts, mediaExts, p.Strm.Structure == "flat",
-				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin,
+				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin, cleanPlugin,
 				StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType}, scanRoot,
 				videoOutNameByPath,
 				sidecarOverwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
@@ -1013,7 +1051,7 @@ func (r *Runner) ExecuteStrmModule(
 		if localStrmPath != "" && !forceOverwrite && !p.Strm.Overwrite {
 			if _, err := os.Stat(localStrmPath); err == nil {
 				stats.Skipped++
-				_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, 0, f.MtimeNs, "", "STRM_SYNCED")
+				_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
 				continue
 			}
 		}
@@ -1027,7 +1065,9 @@ func (r *Runner) ExecuteStrmModule(
 		if werr != nil {
 			stats.Failed++
 			if localStrmPath != "" {
-				delete(writtenLocalDirs, filepath.Dir(localStrmPath))
+				pDir := filepath.Dir(localStrmPath)
+				delete(writtenLocalDirs, pDir)
+				failedLocalDirs[pDir] = true
 			}
 			r.log(rec.ID, p.ID, p.Name, "err", "写入 STRM 失败："+outName+" ("+SanitizeErrForLog(werr)+")")
 			continue
@@ -1036,27 +1076,37 @@ func (r *Runner) ExecuteStrmModule(
 		if localStrmPath != "" {
 			stats.GeneratedLocalPaths = append(stats.GeneratedLocalPaths, localStrmPath)
 			parent := filepath.Dir(localStrmPath)
-			if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
-				writtenLocalDirs[parent] = mt
+			if !bdmvLocalDirs[parent] && !failedLocalDirs[parent] {
+				if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
+					writtenLocalDirs[parent] = mt
+				}
 			}
 		}
-		_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
+		_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
 	}
 
-	// Write back remote directory mtime only when run wasn't cancelled.
+	// Write back remote directory mtime only when run wasn't cancelled;
+	// rewind failed directories to epoch so dir_time_check retries them next run.
 	if ctx.Err() == nil {
 		for lDir, mtNs := range writtenLocalDirs {
+			if failedLocalDirs[lDir] || bdmvLocalDirs[lDir] {
+				continue
+			}
 			t := time.Unix(0, mtNs)
 			_ = os.Chtimes(lDir, t, t)
+		}
+		epoch := time.Unix(0, 1)
+		for lDir := range failedLocalDirs {
+			_ = os.Chtimes(lDir, epoch, epoch)
 		}
 	}
 
 	// Sync-mode deletion with 5-fold anti-accidental-deletion guardrails.
 	// Cancelled runs MUST NEVER trigger deletion or advance grace-run counters.
 	isUnderPrunedDir := func(fp string) bool {
-		cleanFP := filepath.Clean(fp)
+		cleanFP := normLocalKey(fp)
 		for _, pd := range walkRes.prunedLocalDirs {
-			cleanPD := filepath.Clean(pd)
+			cleanPD := normLocalKey(pd)
 			if cleanFP == cleanPD || strings.HasPrefix(cleanFP, cleanPD+string(filepath.Separator)) {
 				return true
 			}
@@ -1067,84 +1117,111 @@ func (r *Runner) ExecuteStrmModule(
 	if ctx.Err() != nil {
 		stats.DeletionSkipReason = "cancelled"
 	} else if updateMode == "sync" && localTargetDir != "" {
-		existingStrms := collectExistingStrms(localTargetDir)
-		toDelete := make([]string, 0)
-		present := make([]string, 0)
-		for _, ep := range existingStrms {
-			if generatedLocalSet[ep] || isUnderPrunedDir(ep) {
-				present = append(present, ep)
-				continue
-			}
-			relFromTarget, _ := filepath.Rel(localTargetDir, ep)
-			stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relFromTarget)))
-			// Only allow deleting files proven to be created by this task if history exists.
-			if _, _, seen := r.db.GetFileState(p.ID, stateKey); !seen {
-				if hasAnyStrmHistory(r.db, p.ID) {
+		// Re-verify destination MountGuard before performing any local deletions.
+		if _, perr := dstDrv.Ping(ctx); perr != nil {
+			stats.DeletionSkipReason = "dst_offline"
+			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除：目标存储掉盘或不可用")
+		} else if hasHist, herr := r.db.HasAnyStrmHistory(p.ID); herr != nil {
+			stats.DeletionSkipReason = "db_error"
+			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除：读取历史归属索引失败")
+		} else if !hasHist {
+			// Never wipe pre-existing files in a directory before this task has completed at least one sync.
+			stats.DeletionSkipReason = "no_history"
+		} else {
+			existingStrms := collectExistingStrms(localTargetDir)
+			toDelete := make([]string, 0)
+			present := make([]string, 0)
+			dbFailed := false
+			for _, ep := range existingStrms {
+				if generatedLocalSet[normLocalKey(ep)] || isUnderPrunedDir(ep) {
+					present = append(present, ep)
 					continue
 				}
-			}
-			toDelete = append(toDelete, ep)
-		}
-		managedTotal := len(toDelete) + len(present)
-
-		// Only hard-block on scan errors or flat collisions; ratio/grace-run protection
-		// is handled cleanly inside StrmProtectionManager so grace counters can advance & release.
-		hardSafety := store.SafetyOptions{
-			BlockOnError:      p.Safety.BlockOnError,
-			BlockFlatConflict: p.Safety.BlockFlatConflict,
-		}
-		gateOK, gateReason := CheckSafetyGate(managedTotal, len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardSafety)
-		if !gateOK {
-			stats.DeletionSkipReason = gateReason
-			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
-		} else if len(toDelete) > 0 {
-			mgr := NewStrmProtectionManagerForPipeline(localTargetDir, p.ID, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
-			mgr.SetMinFileCount(p.Safety.MinFileCount)
-			approved, protCnt, retCnt := mgr.Process(toDelete, present, managedTotal, walkRes.complete)
-			stats.ProtectedKept = protCnt
-			stats.ProtectedReturned = retCnt
-			if protCnt > 0 {
-				r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("防误删宽限期保护已暂缓 %d 个待删除 STRM 文件（回归恢复 %d 个）", protCnt, retCnt))
-			}
-			absTargetRoot := filepath.Clean(localTargetDir)
-			for _, delPath := range approved {
-				if ctx.Err() != nil {
-					stats.DeletionSkipReason = "cancelled"
+				relFromTarget, _ := filepath.Rel(localTargetDir, ep)
+				stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relFromTarget)))
+				// Only allow deleting files proven to be created by this task.
+				_, _, seen, serr := r.db.GetFileStateErr(p.ID, stateKey)
+				if serr != nil {
+					dbFailed = true
 					break
 				}
-				if err := os.Remove(delPath); err == nil {
-					stats.Deleted++
-					if relDel, rerr := filepath.Rel(absTargetRoot, delPath); rerr == nil {
-						stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relDel)))
-						_ = r.db.DeleteFileState(p.ID, stateKey)
+				if !seen {
+					continue
+				}
+				toDelete = append(toDelete, ep)
+			}
+			if dbFailed {
+				stats.DeletionSkipReason = "db_error"
+				r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除：校验文件归属状态失败")
+			} else {
+				managedTotal := len(toDelete) + len(present)
+				hardSafety := store.SafetyOptions{
+					BlockOnError:      p.Safety.BlockOnError,
+					BlockFlatConflict: p.Safety.BlockFlatConflict,
+				}
+				gateOK, gateReason := CheckSafetyGate(managedTotal, len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardSafety)
+				if !gateOK {
+					stats.DeletionSkipReason = gateReason
+					r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
+				} else if len(toDelete) > 0 {
+					// Anchor protection state file to pipeline root output directory (independent of subpath).
+					stateRootDir := localTargetDir
+					if dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {
+						if j, jerr := storage.SafeJoin(dstSt.Config.RootPath, p.DstPath); jerr == nil {
+							stateRootDir = j
+						}
 					}
-					// Clean orphaned sidecar files strictly matching exact stem suffixes.
-					delDir := filepath.Dir(delPath)
-					if !keepLocalAsset {
-						delStem, _ := StripMediaCompoundExt(filepath.Base(delPath))
-						if sibs, err := os.ReadDir(delDir); err == nil {
-							for _, sib := range sibs {
-								if sib.IsDir() {
-									continue
-								}
-								sn := sib.Name()
-								if isExactSidecarOfStem(sn, delStem) && IsLocalScrapedAsset(sn) {
-									_ = os.Remove(filepath.Join(delDir, sn))
+					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, p.ID, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
+					mgr.SetMinFileCount(p.Safety.MinFileCount)
+					approved, protCnt, retCnt := mgr.Process(toDelete, present, managedTotal, walkRes.complete)
+					stats.ProtectedKept = protCnt
+					stats.ProtectedReturned = retCnt
+					if protCnt > 0 {
+						r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("防误删宽限期保护已暂缓 %d 个待删除 STRM 文件（回归恢复 %d 个）", protCnt, retCnt))
+					}
+					absTargetRoot := filepath.Clean(localTargetDir)
+					for _, delPath := range approved {
+						if ctx.Err() != nil {
+							stats.DeletionSkipReason = "cancelled"
+							break
+						}
+						if err := os.Remove(delPath); err == nil {
+							stats.Deleted++
+							if relDel, rerr := filepath.Rel(absTargetRoot, delPath); rerr == nil {
+								stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relDel)))
+								_ = r.db.DeleteFileState(p.ID, stateKey)
+							}
+							// Clean orphaned sidecar files strictly matching exact stem suffixes (incl. extracted cover .jpg/.png/.webp).
+							delDir := filepath.Dir(delPath)
+							if !keepLocalAsset {
+								delStem, _ := StripMediaCompoundExt(filepath.Base(delPath))
+								if sibs, err := os.ReadDir(delDir); err == nil {
+									for _, sib := range sibs {
+										if sib.IsDir() {
+											continue
+										}
+										sn := sib.Name()
+										snExt := strings.ToLower(filepath.Ext(sn))
+										isDirectCover := strings.EqualFold(strings.TrimSuffix(sn, snExt), delStem) && (snExt == ".jpg" || snExt == ".jpeg" || snExt == ".png" || snExt == ".webp")
+										if isExactSidecarOfStem(sn, delStem) && (IsLocalScrapedAsset(sn) || isDirectCover) {
+											_ = os.Remove(filepath.Join(delDir, sn))
+										}
+									}
 								}
 							}
+							// Safely prune now-empty subdirectories strictly inside absTargetRoot.
+							curDir := filepath.Clean(delDir)
+							for curDir != absTargetRoot && strings.HasPrefix(curDir, absTargetRoot+string(filepath.Separator)) {
+								entries, rerr := os.ReadDir(curDir)
+								if rerr != nil || len(entries) > 0 {
+									break
+								}
+								if err := os.Remove(curDir); err != nil {
+									break
+								}
+								curDir = filepath.Dir(curDir)
+							}
 						}
-					}
-					// Safely prune now-empty subdirectories strictly inside absTargetRoot.
-					curDir := filepath.Clean(delDir)
-					for curDir != absTargetRoot && strings.HasPrefix(curDir, absTargetRoot+string(filepath.Separator)) {
-						entries, rerr := os.ReadDir(curDir)
-						if rerr != nil || len(entries) > 0 {
-							break
-						}
-						if err := os.Remove(curDir); err != nil {
-							break
-						}
-						curDir = filepath.Dir(curDir)
 					}
 				}
 			}
@@ -1166,6 +1243,7 @@ func (r *Runner) syncDirSidecars(
 	taskKeywords []string,
 	namePlugin ResolvedPlugin,
 	isoPlugin ResolvedPlugin,
+	cleanPlugin ResolvedPlugin,
 	srcCtxBase StrmNameContext,
 	scanRoot string,
 	videoOutNameByPath map[string]string,
@@ -1265,6 +1343,14 @@ func (r *Runner) syncDirSidecars(
 					targetName = strmStem + suffix
 				}
 			}
+		}
+		if cleanPlugin.Enabled {
+			targetName = SanitizeFilenameText(
+				targetName,
+				cfgStr(cleanPlugin.Config, "replace", "_"),
+				cfgBool(cleanPlugin.Config, "trim", true),
+				cfgBool(cleanPlugin.Config, "compatTruncate", true),
+			)
 		}
 		dstRel := filepath.ToSlash(filepath.Join(dstDirRel, targetName))
 		if !overwrite {

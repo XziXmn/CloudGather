@@ -941,7 +941,7 @@ body = '''
                       {customRenameSample.trim() && (
                         <div className="flex items-start justify-between gap-2">
                           <span className="shrink-0 text-muted-foreground">试算结果</span>
-                          <code className="break-all text-right font-mono text-primary">{previewStrmRename(customRenameSample.trim(), pvCfg, '123pan')}</code>
+                          <code className="break-all text-right font-mono primary-text">{previewStrmRename(customRenameSample.trim(), pvCfg, '123pan')}</code>
                         </div>
                       )}
                     </div>
@@ -1057,8 +1057,8 @@ body = '''
         danger
         onCancel={() => setEmbyDelConfirmOpen(false)}
         onConfirm={async () => {
-          setEmbyDelOn(true)
-          await saveWebhookPatch({ embyDeleteSync: true })
+          const ok = await saveWebhookPatch({ embyDeleteSync: true })
+          if (ok) setEmbyDelOn(true)
           setEmbyDelConfirmOpen(false)
         }}
       />

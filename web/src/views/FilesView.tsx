@@ -576,7 +576,7 @@ export function FilesView() {
                 {conflicts ? `${conflicts} 处重名冲突` : '无冲突'}
               </span>
             </div>
-            <div className="flex-1 divide-y divide-border/70">
+            <div className="max-h-[520px] flex-1 divide-y divide-border/70 overflow-y-auto">
               {preview.length === 0 ? (
                 <div className="px-5 py-14 text-center text-[13px] text-muted-foreground">
                   当前范围暂无可重命名的视频文件
@@ -993,7 +993,7 @@ export function FilesView() {
               <KButton
                 variant="primary"
                 onClick={async () => {
-                  const chosen = rawItems.filter(f => selected.has(f.id))
+                  const chosen = items.filter(f => selected.has(f.id))
                   if (backendOnline) {
                     if (moveTargetStorage !== storageId) {
                       toast.warning('当前仅支持在同一存储内移动文件，请保持目标存储与当前存储一致')

@@ -215,7 +215,8 @@ export function previewStrmRename(
     if (cm && cm[1].trim()) title = cm[1].trim()
   }
   title = title.replace(/^[\s.\-_·:：]+|[\s.\-_·:：&]+$/g, '')
-  const maxLen = Math.max(0, Number(cfg.maxTitleLen ?? 24) || 0)
+  const maxLenRaw = String(cfg.maxTitleLen ?? '').trim()
+  const maxLen = maxLenRaw === '' ? 24 : Math.max(0, Number(maxLenRaw) || 0)
   if (maxLen > 0) {
     const chars = Array.from(title)
     if (chars.length > maxLen) {
@@ -427,6 +428,9 @@ export interface StorageConn {
   mountGuard: boolean
   rootPath: string
   host: string
+  enabled?: boolean
+  lastError?: string
+  latencyMs?: number
   config?: {
     root_path?: string
     host?: string
@@ -1138,6 +1142,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
         if (Array.isArray(data.assets)) {
           setMediaAssets(data.assets)
+        }
+        if (data.auditStats && typeof data.auditStats === 'object') {
+          setAuditStats(data.auditStats as LibraryAuditStats)
+        } else if (Array.isArray(data.assets)) {
           const st: LibraryAuditStats = { total: data.assets.length, ok: 0, duplicate: 0, deadLink: 0, unmatched: 0, missing: 0 }
           for (const a of data.assets as MediaAssetRow[]) {
             if (a.state === 'OK') st.ok++
@@ -1148,8 +1156,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           setAuditStats(st)
         }
+        let sawReadyOnce = false
         try {
           es = new EventSource('/api/v2/events')
+          const onUnauth = () => {
+            es?.close()
+            es = null
+          }
+          window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
+          es.addEventListener('ready', () => {
+            if (sawReadyOnce) {
+              // Re-sync pipelines & runs after SSE reconnect so cards never stay stuck in 'running'.
+              api.bootstrap()
+                .then(fresh => {
+                  if (Array.isArray(fresh.pipelines)) setTasks(fresh.pipelines.map(normalizePipeline))
+                  if (Array.isArray(fresh.runs)) setRuns(fresh.runs)
+                })
+                .catch(() => {})
+            }
+            sawReadyOnce = true
+          })
           es.addEventListener('log', evt => {
             try {
               const parsed = JSON.parse((evt as MessageEvent).data)
@@ -1205,11 +1231,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                       t.id === r.taskId
                         ? {
                             ...t,
-                            status: r.status === 'ok' ? (t.enabled ? 'idle' : 'paused') : r.status === 'error' ? 'error' : r.status === 'cancelled' ? (t.enabled ? 'idle' : 'paused') : t.status,
+                            status:
+                              r.status === 'ok'
+                                ? (t.enabled ? 'idle' : 'paused')
+                                : r.status === 'error'
+                                  ? 'error'
+                                  : r.status === 'offline'
+                                    ? 'offline'
+                                    : r.status === 'cancelled'
+                                      ? (t.enabled ? 'idle' : 'paused')
+                                      : t.status,
                             ok: r.ok ?? t.ok,
                             skip: r.skip ?? t.skip,
                             fail: r.fail ?? t.fail,
                             lastRun: r.start || t.lastRun,
+                            currentFile: '',
                             speed: '',
                           }
                         : t,
