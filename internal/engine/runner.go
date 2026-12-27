@@ -1816,8 +1816,19 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	}
 	for i := range plugins {
 		if plugins[i].Config != nil {
-			if tok, ok := plugins[i].Config["token"].(string); ok && tok != "" {
-				plugins[i].Config["token"] = "[REDACTED]"
+			plugins[i].Config = store.MaskExtra(plugins[i].Config)
+			if pURL, ok := plugins[i].Config["proxyUrl"].(string); ok && strings.Contains(pURL, "@") {
+				plugins[i].Config["proxyUrl"] = "[REDACTED_PROXY]"
+			}
+		}
+		for j := range plugins[i].Fields {
+			k := strings.ToLower(plugins[i].Fields[j].Key)
+			if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
+				plugins[i].Fields[j].Val = ""
+			} else if k == "proxyurl" {
+				if pURL, ok := plugins[i].Fields[j].Val.(string); ok && strings.Contains(pURL, "@") {
+					plugins[i].Fields[j].Val = "[REDACTED_PROXY]"
+				}
 			}
 		}
 	}

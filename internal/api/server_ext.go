@@ -377,6 +377,13 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if plugins, perr := s.DB.ListPlugins(); perr == nil {
+				for _, pl := range plugins {
+					if pl.ID == "ext_scrape" && !pl.Enabled {
+						return nil, fmt.Errorf("「媒体刮削」插件已停用，请先在插件页启用")
+					}
+				}
+			}
 			sys, _ := s.DB.GetSystemSettings()
 			lang := in.Lang
 			if lang == "" {

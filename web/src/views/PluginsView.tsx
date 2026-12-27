@@ -165,8 +165,9 @@ export function PluginsView() {
   const rulePlugins = extensions.filter(e => !MEDIA_PLUGIN_IDS.has(e.id))
 
   const saveWebhookPatch = async (patch: Record<string, any>) => {
+    const touchingEmby = 'embyDeleteSync' in patch || 'embyStrmPrefix' in patch
     const targetPrefix = String(patch.embyStrmPrefix ?? embyPrefix).trim()
-    if (patch.embyDeleteSync || embyDelOn) {
+    if (touchingEmby && (patch.embyDeleteSync || embyDelOn)) {
       if (!targetPrefix || targetPrefix === '/' || !targetPrefix.startsWith('/') || targetPrefix.includes('..')) {
         toast.error('Emby STRM 根路径必须以 / 开头，且不能为根目录 / 或包含 ..')
         return false
@@ -217,6 +218,19 @@ export function PluginsView() {
     }
     if (draft.id === 'ext_rewrite' && Boolean(map.regex) && String(map.from || '').trim()) {
       try { new RegExp(String(map.from)) } catch { return '链接替换正则表达式语法有误' }
+    }
+    if (draft.id === 'ext_scrape' && String(map.proxyUrl || '').trim()) {
+      const pu = String(map.proxyUrl).trim()
+      if (!/^(https?|socks5h?):\/\/\S+$/i.test(pu)) {
+        return '网络代理地址需以 http://、https:// 或 socks5:// 开头'
+      }
+    }
+    if (draft.id === 'ext_thumb') {
+      const sec = Number(map.sec ?? 0)
+      const width = Number(map.width ?? 0)
+      if (!Number.isFinite(sec) || sec < 0 || !Number.isFinite(width) || width < 0) {
+        return '抽帧时间点与输出宽度必须为非负数字'
+      }
     }
     if (draft.id === 'ext_skip' && Boolean(map.useRegex) && String(map.words || '').trim()) {
       for (const w of String(map.words).split(/[,，]/).map(s => s.trim()).filter(Boolean)) {
@@ -688,8 +702,8 @@ body = '''
                     <div className="space-y-1">
                       <label className="text-[12.5px] font-medium text-muted-foreground">Emby 容器内的 STRM 根路径</label>
                       <div className="flex gap-2">
-                        <KInput className="font-mono text-[12.5px]" value={embyPrefix} onChange={e => setEmbyPrefix(e.target.value)} placeholder="/strm" />
-                        <KButton variant="outline" disabled={savingWh} onClick={() => void saveWebhookPatch({ embyStrmPrefix: embyPrefix.trim() })}>
+                        <KInput className="min-w-0 flex-1 font-mono text-[12.5px]" value={embyPrefix} onChange={e => setEmbyPrefix(e.target.value)} placeholder="/strm" />
+                        <KButton className="shrink-0" variant="outline" disabled={savingWh} onClick={() => void saveWebhookPatch({ embyStrmPrefix: embyPrefix.trim() })}>
                           保存路径
                         </KButton>
                       </div>

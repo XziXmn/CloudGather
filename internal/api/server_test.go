@@ -267,4 +267,61 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	if sysAfter.TmdbAPIKey != "tmdb_secret_xyz" || sysAfter.BangumiToken != "bgm_tok_123" || sysAfter.TmdbLang != "ja-JP" {
 		t.Fatalf("re-saving ext_scrape with blank secrets clobbered credentials: %+v", sysAfter)
 	}
+
+	// 5. Diagnostics endpoint must redact all secrets including plugin Fields and proxy credentials
+	putFnos := `{"enabled":true,"config":{"debounce":"8","host":"http://fnos.local","token":"fnos_secret_tok"}}`
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/plugins/ext_fnos", strings.NewReader(putFnos))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", strings.NewReader(`{"proxyUrl":"http://user:pass_secret@127.0.0.1:7890"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/diagnostics", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("diagnostics failed: %d", rec.Code)
+	}
+	diag := rec.Body.String()
+	for _, secret := range []string{"tmdb_secret_xyz", "bgm_tok_123", "fnos_secret_tok", "pass_secret"} {
+		if strings.Contains(diag, secret) {
+			t.Fatalf("diagnostics leaked secret %q", secret)
+		}
+	}
+
+	// 6. Disabling ext_audit / ext_scrape blocks /api/v2/library/audit & /api/v2/fs/identify with 403
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/plugins/ext_audit", strings.NewReader(`{"enabled":false,"config":{"auditDir":""}}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/library/audit", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when ext_audit disabled, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/plugins/ext_scrape", strings.NewReader(`{"enabled":false,"config":{"source":"tmdb","lang":"zh-CN"}}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/fs/identify", strings.NewReader(`{"source":"tmdb","query":"Dune"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when ext_scrape disabled, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. CD2 webhook accepts boolean is_dir=false and resolves parent directory
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", strings.NewReader(`{"cd2Enabled":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/pipelines", strings.NewReader(`{"id":"cd2_pl","name":"CD2Task","steps":["strm"],"enabled":true,"srcStorage":"local-default","srcPath":"/movie","dstStorage":"local-default","dstPath":"/out"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/webhook/test", strings.NewReader(`{"event_category":"file","data":[{"action":"create","is_dir":false,"destination_file":"/movie/Dune (2024)/Dune.mkv"}]}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"accepted":true`) {
+		t.Fatalf("CD2 boolean is_dir=false webhook failed: %d %s", rec.Code, rec.Body.String())
+	}
 }

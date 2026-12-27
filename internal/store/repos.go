@@ -613,18 +613,12 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 		}
 		// Keep ext_scrape aligned with SystemSettings as single source of truth.
 		if p.ID == "ext_scrape" {
-			if strDefault(p.Config["lang"], "") == "" && sys.TmdbLang != "" {
+			if sys.TmdbLang != "" {
 				p.Config["lang"] = sys.TmdbLang
 			}
-			if strDefault(p.Config["proxyUrl"], "") == "" && sys.ProxyURL != "" {
-				p.Config["proxyUrl"] = sys.ProxyURL
-			}
-			if strDefault(p.Config["tmdbApiKey"], "") == "" && sys.TmdbAPIKey != "" {
-				p.Config["tmdbApiKey"] = sys.TmdbAPIKey
-			}
-			if strDefault(p.Config["bangumiToken"], "") == "" && sys.BangumiToken != "" {
-				p.Config["bangumiToken"] = sys.BangumiToken
-			}
+			p.Config["proxyUrl"] = sys.ProxyURL
+			p.Config["tmdbApiKey"] = sys.TmdbAPIKey
+			p.Config["bangumiToken"] = sys.BangumiToken
 		}
 		p.Fields = buildPluginFields(p.ID, p.Config)
 		out = append(out, p)

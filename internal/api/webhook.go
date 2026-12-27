@@ -273,6 +273,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		if !ok {
 			return map[string]any{"accepted": false, "adapter": "a_task", "error": "未找到任务：" + p.Task.Name}
 		}
+		if !pl.Enabled {
+			return map[string]any{"accepted": false, "adapter": "a_task", "reason": "目标任务已暂停：" + pl.Name}
+		}
 		sub := ""
 		if p.Task.StoragePath != "" {
 			rel, ok := relativeSubpath(pl.SrcPath, p.Task.StoragePath)
@@ -280,6 +283,14 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				return map[string]any{"accepted": false, "adapter": "a_task", "error": "storage_path 不属于该任务的扫描路径范围"}
 			}
 			sub = rel
+		}
+		delay := clampWebhookSec(p.Delay)
+		if delay == 0 {
+			delay = clampWebhookSec(sys.WebhookDelaySec)
+		}
+		debounce := clampWebhookSec(p.Debounce)
+		if debounce == 0 {
+			debounce = clampWebhookSec(sys.WebhookDebounceSec)
 		}
 		ov := &engine.RunOverrides{
 			DirTimeCheck:   p.Task.DirTimeCheck,
@@ -292,7 +303,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			MediaSizeMB:    p.Strm.MediaSize,
 		}
 		if !dryRun {
-			s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, clampWebhookSec(p.Delay), clampWebhookSec(p.Debounce), ov)
+			s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, delay, debounce, ov)
 			_, _ = s.DB.AppendLog("", pl.ID, "Webhook", "info", fmt.Sprintf("收到 a_task 回调触发「%s」（子目录：%s）", pl.Name, sub))
 		}
 		return map[string]any{"accepted": true, "adapter": "a_task", "matched": []string{pl.Name}, "subpath": sub}
@@ -305,16 +316,18 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		matched := make([]string, 0)
 		for _, nm := range names {
 			pl, ok := s.matchPipelineByNameOrID(nm)
-			if !ok {
+			if !ok || !pl.Enabled {
 				continue
 			}
-			matched = append(matched, pl.Name)
 			sub := ""
 			if fixedPath != "" {
-				if rel, ok := relativeSubpath(pl.SrcPath, fixedPath); ok {
-					sub = rel
+				rel, okRel := relativeSubpath(pl.SrcPath, fixedPath)
+				if !okRel {
+					continue
 				}
+				sub = rel
 			}
+			matched = append(matched, pl.Name)
 			if !dryRun {
 				// Force OpenList refresh before running task so newly saved files appear immediately.
 				if st, err := s.DB.GetStorage(pl.SrcStorage, true); err == nil && st.DriverType == "openlist" {
@@ -381,7 +394,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		}
 		var items []struct {
 			Action          string `json:"action"`
-			IsDir           string `json:"is_dir"`
+			IsDir           any    `json:"is_dir"`
 			SourceFile      string `json:"source_file"`
 			DestinationFile string `json:"destination_file"`
 		}
@@ -402,6 +415,19 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			candidate := it.DestinationFile
 			if candidate == "" {
 				candidate = it.SourceFile
+			}
+			isDirFlag := true
+			switch v := it.IsDir.(type) {
+			case bool:
+				isDirFlag = v
+			case string:
+				lv := strings.ToLower(strings.TrimSpace(v))
+				if lv == "false" || lv == "0" || lv == "no" {
+					isDirFlag = false
+				}
+			}
+			if !isDirFlag && candidate != "" {
+				candidate = path.Dir(strings.ReplaceAll(candidate, "\\", "/"))
 			}
 			targetStID, mappedPath, okMap := mapWithMappings(candidate, sys.Cd2Mappings)
 			if !okMap {
@@ -479,31 +505,45 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		}
 		cleanSrc := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(best.SrcPath, "\\", "/"), "/"))
 		localStrmRoot := strings.TrimRight(strings.ReplaceAll(sys.StrmRootDir, "\\", "/"), "/")
-		localStrmPath := filepath.Join(filepath.FromSlash(localStrmRoot), filepath.FromSlash(strings.TrimPrefix(relFromStrm, "/")))
+		localStrmPath := ""
 		var remoteTarget string
-		if raw, err := os.ReadFile(localStrmPath); err == nil {
-			line := strings.TrimSpace(string(raw))
-			if strings.Contains(line, "/play/path/") {
-				parts := strings.SplitN(line[strings.Index(line, "/play/path/")+len("/play/path/"):], "/", 2)
-				if len(parts) == 2 {
-					rawP := strings.Split(parts[1], "?")[0]
-					if unesc, uerr := url.PathUnescape(rawP); uerr == nil {
-						rawP = unesc
-					}
-					remoteTarget = "/" + strings.TrimPrefix(rawP, "/")
-				}
-			} else if strings.Contains(line, "/play/id/") {
-				parts := strings.SplitN(line[strings.Index(line, "/play/id/")+len("/play/id/"):], "/", 2)
-				if len(parts) == 2 {
-					fid := strings.Split(parts[1], "?")[0]
-					var foundRel string
-					_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
-					if foundRel != "" {
-						cleanDst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
-						trimmedRel := strings.TrimPrefix(strings.TrimPrefix(foundRel, cleanDst), "/")
-						trimmedRel = strings.TrimSuffix(trimmedRel, ".strm")
-						if trimmedRel != "" {
-							remoteTarget = path.Join(cleanSrc, trimmedRel)
+		if localStrmRoot != "" {
+			if joined, jerr := storage.SafeJoin(localStrmRoot, relFromStrm); jerr == nil {
+				localStrmPath = joined
+				if raw, err := os.ReadFile(localStrmPath); err == nil {
+					line := strings.TrimSpace(string(raw))
+					if strings.Contains(line, "/play/path/") {
+						parts := strings.SplitN(line[strings.Index(line, "/play/path/")+len("/play/path/"):], "/", 2)
+						if len(parts) == 2 {
+							if parts[0] != best.SrcStorage {
+								return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "STRM 文件指向其他存储（" + parts[0] + "），已拦截删除"}
+							}
+							rawP := strings.Split(parts[1], "?")[0]
+							if unesc, uerr := url.PathUnescape(rawP); uerr == nil {
+								rawP = unesc
+							}
+							remoteTarget = "/" + strings.TrimPrefix(rawP, "/")
+						}
+					} else if strings.Contains(line, "/play/id/") {
+						parts := strings.SplitN(line[strings.Index(line, "/play/id/")+len("/play/id/"):], "/", 2)
+						if len(parts) == 2 {
+							if parts[0] != best.SrcStorage {
+								return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "STRM 文件指向其他存储（" + parts[0] + "），已拦截删除"}
+							}
+							fid := strings.Split(parts[1], "?")[0]
+							if unesc, uerr := url.PathUnescape(fid); uerr == nil {
+								fid = unesc
+							}
+							var foundRel string
+							_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
+							if foundRel != "" {
+								cleanDst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
+								trimmedRel := strings.TrimPrefix(strings.TrimPrefix(foundRel, cleanDst), "/")
+								trimmedRel = strings.TrimSuffix(trimmedRel, ".strm")
+								if trimmedRel != "" {
+									remoteTarget = path.Join(cleanSrc, trimmedRel)
+								}
+							}
 						}
 					}
 				}
@@ -545,7 +585,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				deletedTargets = append(deletedTargets, best.Name+":"+remoteTarget)
 				_, _ = s.DB.RecordAuditAndUndo("Emby 删除同步", "system", "Webhook", "删除远端文件 "+remoteTarget, "webhook.emby_delete", nil)
 				// Only remove remote parent movie folder if BOTH local AND remote folders are confirmed empty.
-				if strings.EqualFold(p.Item.Type, "Movie") && localStrmRoot != "" {
+				if strings.EqualFold(p.Item.Type, "Movie") && localStrmPath != "" {
 					parentLocal := filepath.Dir(localStrmPath)
 					if entries, err := os.ReadDir(parentLocal); err == nil && len(entries) == 0 {
 						remoteParent := path.Dir(remoteTarget)

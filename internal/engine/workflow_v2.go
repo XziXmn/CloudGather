@@ -622,8 +622,12 @@ func (r *Runner) executeWorkflowV2(
 					outPath = joinSubpath(outPath, subpath)
 				}
 			}
-			// Inherit defaults from ext_scrape plugin; honor webhook overrides highest.
+			// Inherit defaults from ext_scrape plugin; honor enabled switch & webhook overrides highest.
 			scrapePlug := nodePlugins["ext_scrape"]
+			if _, hasOverride := overridePlugins["ext_scrape"]; !hasOverride && scrapePlug.ID != "" && !scrapePlug.Enabled {
+				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「媒体刮削」已停用，跳过自动刮削节点")
+				continue
+			}
 			scrapeCfg := cloneMap(scrapePlug.Config)
 			for k, v := range node.Config {
 				scrapeCfg[k] = v
@@ -754,7 +758,12 @@ func (r *Runner) executeWorkflowV2(
 				prevFailed = true
 				break
 			}
-			mergedCfg := cloneMap(nodePlugins["ext_complete"].Config)
+			compPlug := nodePlugins["ext_complete"]
+			if _, hasOverride := overridePlugins["ext_complete"]; !hasOverride && compPlug.ID != "" && !compPlug.Enabled {
+				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「刮削补全」已停用，跳过刮削补全节点")
+				continue
+			}
+			mergedCfg := cloneMap(compPlug.Config)
 			for k, v := range node.Config {
 				mergedCfg[k] = v
 			}
@@ -786,7 +795,12 @@ func (r *Runner) executeWorkflowV2(
 				prevFailed = true
 				break
 			}
-			mergedCfg := cloneMap(nodePlugins["ext_zh"].Config)
+			zhPlug := nodePlugins["ext_zh"]
+			if _, hasOverride := overridePlugins["ext_zh"]; !hasOverride && zhPlug.ID != "" && !zhPlug.Enabled {
+				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「元数据汉化」已停用，跳过元数据汉化节点")
+				continue
+			}
+			mergedCfg := cloneMap(zhPlug.Config)
 			for k, v := range node.Config {
 				mergedCfg[k] = v
 			}

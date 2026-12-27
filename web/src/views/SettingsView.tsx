@@ -378,12 +378,17 @@ export function SettingsView() {
   const persistMediaWarpSegment = async (segment: 'gateway' | 'proxy' | 'cache') => {
     let patch: Record<string, any> = {}
     if (segment === 'gateway') {
+      const nextBase = mwDraft.baseUrl.trim() || 'http://127.0.0.1:8086'
+      if (!/^https?:\/\/\S+$/i.test(nextBase)) {
+        toast.error('对外服务地址必须以 http:// 或 https:// 开头')
+        return
+      }
       patch = {
         enabled: mwDraft.enabled,
         signEnabled: mwDraft.signEnabled,
         lanBypass: mwDraft.lanBypass,
         strmFinalUrl: Boolean(mwDraft.strmFinalUrl),
-        baseUrl: mwDraft.baseUrl.trim() || 'http://127.0.0.1:8086',
+        baseUrl: nextBase,
         linkMode: mwDraft.linkMode,
         ttl: mwDraft.ttl,
       }
@@ -407,11 +412,16 @@ export function SettingsView() {
             return
           }
           usedPorts.add(pi.port)
-          if (!pi.upstream) {
-            toast.error(`请为启用的反代实例「${pi.name}」选择媒体服务器或填写上游地址`)
+          if (!pi.upstream || !/^https?:\/\/\S+$/i.test(pi.upstream)) {
+            toast.error(`请为启用的反代实例「${pi.name}」填写合法的 http:// 或 https:// 上游地址`)
             return
           }
         }
+      }
+      const cleanedFilterList = clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+      if (mwDraft.clientFilterMode === 'whitelist' && cleanedFilterList.length === 0) {
+        toast.error('「仅白名单」模式下请至少填写 1 个允许的播放器标识')
+        return
       }
       const firstActive = instances.find(pi => pi.enabled) || instances[0]
       patch = {
@@ -426,7 +436,7 @@ export function SettingsView() {
         infuseIsoFix: mwDraft.infuseIsoFix,
         pathMappings: mwDraft.pathMappings || [],
         clientFilterMode: mwDraft.clientFilterMode,
-        clientFilterList: clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+        clientFilterList: cleanedFilterList,
       }
     } else {
       const imgMem = Math.max(0, Math.min(4096, Number(imgMemDraft) || 0))
@@ -804,12 +814,19 @@ export function SettingsView() {
                     const runningCount = liveList.length > 0
                       ? liveList.filter(x => x.running).length
                       : (mediaWarpStats.proxyRunning ? 1 : 0)
+                    const failedCount = liveList.filter(x => !x.running && Boolean(x.error)).length
                     const enabledCount = (mwDraft.proxyInstances || []).filter(x => x.enabled).length
-                    return (
-                      <StatusText tone={runningCount > 0 ? 'success' : enabledCount > 0 ? 'warning' : 'muted'}>
-                        {runningCount > 0 ? `${runningCount} 个反代运行中` : enabledCount > 0 ? '反代待启动' : '反代未启用'}
-                      </StatusText>
-                    )
+                    const tone = failedCount > 0 ? (runningCount > 0 ? 'warning' : 'danger') : runningCount > 0 ? 'success' : enabledCount > 0 ? 'warning' : 'muted'
+                    const text = failedCount > 0 && runningCount > 0
+                      ? `${runningCount} 运行中 · ${failedCount} 异常`
+                      : failedCount > 0
+                        ? `${failedCount} 个反代异常`
+                        : runningCount > 0
+                          ? `${runningCount} 个反代运行中`
+                          : enabledCount > 0
+                            ? '反代待启动'
+                            : '反代未启用'
+                    return <StatusText tone={tone}>{text}</StatusText>
                   })()}
                   <KButton variant="outline" size="sm" disabled={refreshingStats} onClick={() => void refreshMediaWarpStats()}>
                     <ArrowsClockwise className={cn('h-3.5 w-3.5', refreshingStats && 'animate-spin')} />

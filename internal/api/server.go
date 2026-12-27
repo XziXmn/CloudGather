@@ -48,6 +48,8 @@ type Server struct {
 
 	sessMu   sync.Mutex
 	sessions map[string]time.Time
+
+	mwMu sync.Mutex
 }
 
 // NewServer wires every subsystem together cleanly.
@@ -299,6 +301,21 @@ func (s *Server) registerBusOps() {
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ Dir string `json:"dir"` }
 			_ = json.Unmarshal(raw, &in)
+			if plugins, perr := s.DB.ListPlugins(); perr == nil {
+				for _, pl := range plugins {
+					if pl.ID == "ext_audit" {
+						if !pl.Enabled {
+							return nil, fmt.Errorf("「健康巡检」插件已停用，请先在插件页启用")
+						}
+						if strings.TrimSpace(in.Dir) == "" {
+							if defDir, ok := pl.Config["auditDir"].(string); ok && strings.TrimSpace(defDir) != "" {
+								in.Dir = strings.TrimSpace(defDir)
+							}
+						}
+						break
+					}
+				}
+			}
 			localSt, err := s.DB.GetStorage("local-default", true)
 			if err != nil {
 				return nil, fmt.Errorf("未找到本地默认存储")
@@ -1093,6 +1110,8 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	s.mwMu.Lock()
+	defer s.mwMu.Unlock()
 	cur, err := s.DB.GetMediaWarpSettings()
 	if err != nil {
 		writeResult(w, nil, err)
@@ -1170,6 +1189,39 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := s.DB.ListMediaServers()
+	// Sync proxyInstances bound to modified/deleted media servers.
+	if err == nil {
+		srvByID := make(map[string]store.MediaServer, len(saved))
+		for _, ms := range saved {
+			srvByID[ms.ID] = ms
+		}
+		s.mwMu.Lock()
+		if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil && len(mw.ProxyInstances) > 0 {
+			changed := false
+			for i := range mw.ProxyInstances {
+				msID := mw.ProxyInstances[i].MediaServerID
+				if msID == "" {
+					continue
+				}
+				if ms, ok := srvByID[msID]; ok {
+					if mw.ProxyInstances[i].Upstream != ms.Host || mw.ProxyInstances[i].ServerType != ms.Type {
+						mw.ProxyInstances[i].Upstream = ms.Host
+						mw.ProxyInstances[i].ServerType = ms.Type
+						changed = true
+					}
+				} else {
+					mw.ProxyInstances[i].MediaServerID = ""
+					mw.ProxyInstances[i].ServerType = "custom"
+					changed = true
+				}
+			}
+			if changed {
+				_ = s.DB.SaveMediaWarpSettings(mw)
+				_ = s.MediaWarp.SyncProxy()
+			}
+		}
+		s.mwMu.Unlock()
+	}
 	for i := range saved {
 		saved[i].HasAPIKey = saved[i].APIKey != ""
 		saved[i].APIKey = ""
@@ -1206,6 +1258,22 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	if plugins, perr := s.DB.ListPlugins(); perr == nil {
+		for _, pl := range plugins {
+			if pl.ID == "ext_audit" {
+				if !pl.Enabled {
+					writeJSON(w, 403, map[string]string{"error": "「健康巡检」插件已停用，请先在插件页启用"})
+					return
+				}
+				if dir == "" {
+					if defDir, ok := pl.Config["auditDir"].(string); ok && strings.TrimSpace(defDir) != "" {
+						dir = strings.TrimSpace(defDir)
+					}
+				}
+				break
+			}
+		}
+	}
 	localSt, err := s.DB.GetStorage("local-default", true)
 	if err != nil {
 		writeResult(w, nil, err)
@@ -1435,6 +1503,14 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(in.Query) == "" {
 		writeJSON(w, 400, map[string]string{"error": "请输入要搜索的片名关键词"})
 		return
+	}
+	if plugins, perr := s.DB.ListPlugins(); perr == nil {
+		for _, pl := range plugins {
+			if pl.ID == "ext_scrape" && !pl.Enabled {
+				writeJSON(w, 403, map[string]string{"error": "「媒体刮削」插件已停用，请先在插件页启用"})
+				return
+			}
+		}
 	}
 	sys, _ := s.DB.GetSystemSettings()
 	lang := in.Lang

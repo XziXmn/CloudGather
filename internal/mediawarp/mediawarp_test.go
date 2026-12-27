@@ -1029,4 +1029,30 @@ func TestMultiPortProxyInstancesAndConflict(t *testing.T) {
 	if st2 := svc.Stats(); st2.ProxyRunning {
 		t.Fatalf("expected ProxyRunning=false after disabling all instances, got %+v", st2)
 	}
+
+	// SSRF reserved IP blocks (100.64.0.0/10 Alibaba metadata & 0.0.0.0/8)
+	for _, blocked := range []string{"100.100.100.200", "100.64.0.1", "0.0.0.1", "198.18.0.1", "127.0.0.1", "169.254.169.254"} {
+		if !isBlockedSSRFIp(net.ParseIP(blocked)) {
+			t.Fatalf("expected SSRF IP %s to be blocked", blocked)
+		}
+	}
+
+	// Empty whitelist must fail-closed
+	if ClientAllowed("Infuse/8.0", "", "whitelist", nil) || ClientAllowed("Infuse/8.0", "", "whitelist", []string{"  "}) {
+		t.Fatalf("empty whitelist must fail-closed")
+	}
+
+	// Duplicate instance IDs must return error without leaking listener
+	mwDupID := mw
+	mwDupID.ProxyInstances = []store.ProxyInstance{
+		{ID: "dup", Name: "D1", Enabled: true, Bind: "127.0.0.1", Port: portA, Upstream: upA.URL},
+		{ID: "dup", Name: "D2", Enabled: true, Bind: "127.0.0.1", Port: portB, Upstream: upB.URL},
+	}
+	if err := svc.StartProxy(mwDupID); err == nil {
+		t.Fatalf("expected duplicate instance ID error")
+	}
+	svc.StopProxy()
+	if st3 := svc.Stats(); len(st3.ProxyInstances) != 0 {
+		t.Fatalf("StopProxy must clear stale proxy status entries, got %+v", st3.ProxyInstances)
+	}
 }

@@ -254,12 +254,20 @@ func (c *TieredCache) Configure(maxMemMB int, diskEnabled bool, diskDir string, 
 		maxDiskMB = 0
 	}
 	cleanDir := strings.TrimSpace(diskDir)
+	wantMemBytes := int64(maxMemMB) << 20
+	wantDiskEnabled := diskEnabled && cleanDir != "" && maxDiskMB > 0
+	wantDiskBytes := int64(maxDiskMB) << 20
+
 	c.mu.Lock()
+	if c.maxMemBytes == wantMemBytes && c.diskEnabled == wantDiskEnabled && c.diskDir == cleanDir && c.maxDiskBytes == wantDiskBytes {
+		c.mu.Unlock()
+		return
+	}
 	c.epoch.Add(1)
-	c.maxMemBytes = int64(maxMemMB) << 20
-	c.diskEnabled = diskEnabled && cleanDir != "" && maxDiskMB > 0
+	c.maxMemBytes = wantMemBytes
+	c.diskEnabled = wantDiskEnabled
 	c.diskDir = cleanDir
-	c.maxDiskBytes = int64(maxDiskMB) << 20
+	c.maxDiskBytes = wantDiskBytes
 	maxDisk := c.maxDiskBytes
 	c.evictMemLocked()
 	enabled := c.diskEnabled
@@ -279,7 +287,9 @@ func (c *TieredCache) Configure(maxMemMB int, diskEnabled bool, diskDir string, 
 }
 
 func (c *TieredCache) scanDiskStats(dir string) {
+	startEpoch := c.epoch.Load()
 	var totalBytes, totalCount int64
+	c.diskMu.Lock()
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), diskCacheExt) {
 			return nil
@@ -290,8 +300,11 @@ func (c *TieredCache) scanDiskStats(dir string) {
 		}
 		return nil
 	})
-	c.diskBytes.Store(totalBytes)
-	c.diskEntries.Store(totalCount)
+	if c.epoch.Load() == startEpoch {
+		c.diskBytes.Store(totalBytes)
+		c.diskEntries.Store(totalCount)
+	}
+	c.diskMu.Unlock()
 }
 
 func (c *TieredCache) diskPathFor(dir, key string) string {
@@ -391,15 +404,23 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 			if derr != nil || !now.Before(resp.ExpiresAt) {
 				c.diskMu.Lock()
 				if c.epoch.Load() == startEpoch {
-					if info, serr := os.Stat(fp); serr == nil {
-						if os.Remove(fp) == nil {
-							c.addDiskDelta(-info.Size(), -1)
+					// Re-check expiration under lock so we never delete a freshly written replacement.
+					if curRaw, rerr := os.ReadFile(fp); rerr == nil {
+						curResp, cderr := decodeDiskCache(curRaw)
+						if cderr != nil || !now.Before(curResp.ExpiresAt) {
+							if info, serr := os.Stat(fp); serr == nil {
+								if os.Remove(fp) == nil {
+									c.addDiskDelta(-info.Size(), -1)
+								}
+							}
 						}
 					}
 				}
 				c.diskMu.Unlock()
 			} else if c.epoch.Load() == startEpoch {
+				c.diskMu.Lock()
 				_ = os.Chtimes(fp, now, now)
+				c.diskMu.Unlock()
 				c.mu.Lock()
 				if c.epoch.Load() == startEpoch {
 					c.putMemLocked(key, resp)
