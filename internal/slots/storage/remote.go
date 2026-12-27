@@ -280,7 +280,7 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 		} else if len(resp.Data.Content) < perPage {
 			break
 		}
-		if page == 49 {
+		if page == 50 {
 			return nil, fmt.Errorf("OpenList 目录条目过多（超过 %d 页），为防漏项已中止扫描", 50)
 		}
 	}
@@ -376,7 +376,7 @@ func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadC
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
 	resp, err := o.streamClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, sanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
@@ -910,8 +910,10 @@ func (p *Pan123Driver) call(ctx context.Context, method, endpoint string, body a
 		parsedStatus := json.Unmarshal(rawResp, &status) == nil
 		if (resp.StatusCode == http.StatusUnauthorized || (parsedStatus && status.Code == 401)) && attempt == 0 && p.clientID != "" && p.clientSecret != "" {
 			p.mu.Lock()
-			p.token = ""
-			p.tokenExp = time.Time{}
+			if p.token == tok {
+				p.token = ""
+				p.tokenExp = time.Time{}
+			}
 			p.mu.Unlock()
 			continue
 		}
@@ -1111,7 +1113,7 @@ func (p *Pan123Driver) OpenRead(ctx context.Context, relPath string) (io.ReadClo
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
 	resp, err := p.streamClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, sanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()

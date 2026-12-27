@@ -300,10 +300,11 @@ export function StorageModal() {
                     value={extraMode}
                     onValueChange={setExtraMode}
                     items={[
-                      { value: 'proxy', label: '代理解析（推荐，自动获取直链加速）' },
+                      { value: 'proxy', label: '代理解析（推荐）' },
                       { value: 'direct', label: '直链模式' },
                     ]}
                   />
+                  <p className="text-[11.5px] text-muted-foreground">代理解析自动跟随跳转获取最终直链加速起播。</p>
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">

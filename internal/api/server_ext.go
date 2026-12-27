@@ -146,11 +146,18 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		delete(s.sessions, c.Value)
 		s.sessMu.Unlock()
 	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		tok := strings.TrimSpace(auth[7:])
+		s.sessMu.Lock()
+		delete(s.sessions, tok)
+		s.sessMu.Unlock()
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
 	writeJSON(w, 200, map[string]bool{"ok": true})
@@ -208,6 +215,10 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeResult(w, nil, err)
 		return
+	}
+	s.clearSessions()
+	if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
+		s.MediaWarp.ConfigureCaches(mw)
 	}
 	_ = s.Scheduler.Reload()
 	_ = s.MediaWarp.SyncProxy()
@@ -569,9 +580,11 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 302 直链转发、MediaWarp 图片/字幕缓存与动态转码配置（支持局部字段更新）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageOriginal":{"type":"boolean"},"strmFinalUrl":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"}}}`),
+		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 STRM 代理、多端口播放反代、图片/字幕缓存与动态转码配置（支持局部字段更新）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"signEnabled":{"type":"boolean"},"ttl":{"type":"string"},"lanBypass":{"type":"boolean"},"linkMode":{"type":"string","enum":["fileid","path"]},"baseUrl":{"type":"string"},"strmFinalUrl":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyBind":{"type":"string"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"proxyInstances":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"bind":{"type":"string"},"port":{"type":"integer"},"mediaServerId":{"type":"string"},"upstream":{"type":"string"},"serverType":{"type":"string"}}}},"disableTranscode":{"type":"boolean"},"forceDirectPlay":{"type":"boolean"},"prewarm":{"type":"boolean"},"infuseIsoFix":{"type":"boolean"},"clientFilterMode":{"type":"string","enum":["off","whitelist","blacklist"]},"clientFilterList":{"type":"array","items":{"type":"string"}},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageMemMaxMb":{"type":"integer"},"imageDiskEnabled":{"type":"boolean"},"imageDiskMaxMb":{"type":"integer"},"imageOriginal":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleCacheTtl":{"type":"string"},"subtitleMemMaxMb":{"type":"integer"},"subtitleDiskEnabled":{"type":"boolean"},"subtitleDiskMaxMb":{"type":"integer"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"},"subtitleRewritePlaybackInfo":{"type":"boolean"},"subtitleAssStyle":{"type":"array","items":{"type":"string"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			s.mwMu.Lock()
+			defer s.mwMu.Unlock()
 			cur, err := s.DB.GetMediaWarpSettings()
 			if err != nil {
 				return nil, err
@@ -586,7 +599,7 @@ func (s *Server) registerExtendedBusOps() {
 			mw, _ := s.DB.GetMediaWarpSettings()
 			s.MediaWarp.ConfigureCaches(mw)
 			warn := s.MediaWarp.SyncProxy()
-			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "播放与代理", "更新了 MediaWarp 播放代理与缓存配置", "mediawarp.update", nil)
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 与反代", "更新了 STRM 代理与播放反代配置", "mediawarp.update", nil)
 			res := map[string]any{"ok": true, "stats": s.MediaWarp.Stats()}
 			if warn != nil {
 				res["warning"] = warn.Error()
@@ -595,7 +608,7 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "mediawarp.cache_clear", Domain: "mediawarp", Summary: "清空 MediaWarp 图片/字幕内存与磁盘缓存", Perm: bus.PermConfig,
+		ID: "mediawarp.cache_clear", Domain: "mediawarp", Summary: "清空 MediaWarp 图片/字幕内存与磁盘缓存", Perm: bus.PermClean,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["all","image","subtitle"]}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -783,6 +796,10 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage) 
 		return cur, fmt.Errorf("无效的 MediaWarp 配置参数：%w", err)
 	}
 	for k, v := range patch {
+		// Never allow clients/AI to overwrite the internal HMAC signSecret via partial patch.
+		if strings.EqualFold(k, "signSecret") {
+			continue
+		}
 		merged[k] = v
 	}
 	outJSON, err := json.Marshal(merged)
@@ -793,9 +810,7 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage) 
 	if err := json.Unmarshal(outJSON, &out); err != nil {
 		return cur, err
 	}
-	if out.SignSecret == "" {
-		out.SignSecret = cur.SignSecret
-	}
+	out.SignSecret = cur.SignSecret
 	return out, nil
 }
 

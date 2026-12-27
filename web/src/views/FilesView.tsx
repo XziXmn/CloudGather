@@ -337,7 +337,7 @@ export function FilesView() {
             value={rnMode}
             onValueChange={setRnMode}
             items={[
-              { value: 'meta', label: '影视识别' },
+              { value: 'meta', label: '影片匹配' },
               { value: 'template', label: '模板命名' },
               { value: 'regex', label: '正则替换' },
               { value: 'seq', label: '顺序命名' },
@@ -493,7 +493,7 @@ export function FilesView() {
                   <textarea
                     value={rnTemplate}
                     onChange={e => setRnTemplate(e.target.value)}
-                    className="min-h-[84px] w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none"
+                    className="min-h-[84px] w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
                   />
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -945,7 +945,7 @@ export function FilesView() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
             transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-            className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
+            className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
             <KButton variant="ghost" size="sm" onClick={openRenameWorkbench}>批量重命名</KButton>

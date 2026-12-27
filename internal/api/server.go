@@ -689,14 +689,16 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		}
 		drv, err := storage.OpenDriver(st)
 		if err != nil {
-			_ = s.DB.UpdateStorageHealth(id, "offline", 0, err.Error())
-			writeJSON(w, 200, map[string]any{"status": "offline", "latencyMs": 0, "error": err.Error()})
+			safeErr := engine.SanitizeErrForLog(err)
+			_ = s.DB.UpdateStorageHealth(id, "offline", 0, safeErr)
+			writeJSON(w, 200, map[string]any{"status": "offline", "latencyMs": 0, "error": safeErr})
 			return
 		}
 		ms, err := drv.Ping(r.Context())
 		if err != nil {
-			_ = s.DB.UpdateStorageHealth(id, "offline", 0, err.Error())
-			writeJSON(w, 200, map[string]any{"status": "offline", "latencyMs": 0, "error": err.Error()})
+			safeErr := engine.SanitizeErrForLog(err)
+			_ = s.DB.UpdateStorageHealth(id, "offline", 0, safeErr)
+			writeJSON(w, 200, map[string]any{"status": "offline", "latencyMs": 0, "error": safeErr})
 			return
 		}
 		_ = s.DB.UpdateStorageHealth(id, "online", ms, "")
@@ -704,7 +706,7 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "online", "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)})
 		return
 	}
-	if r.Method == http.MethodDelete {
+	if r.Method == http.MethodDelete && len(parts) == 1 && id != "" {
 		prev, err := s.DB.GetStorage(id, true)
 		if err != nil {
 			writeResult(w, nil, err)
@@ -1004,7 +1006,7 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	}
-	if r.Method == http.MethodDelete {
+	if r.Method == http.MethodDelete && len(parts) == 1 && id != "" {
 		prev, err := s.DB.GetPipeline(id)
 		if err != nil {
 			writeResult(w, nil, err)
@@ -1103,7 +1105,12 @@ func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	writeResult(w, map[string]bool{"ok": true}, s.DB.SavePlugin(id, in.Enabled, in.Config))
+	if err := s.DB.SavePlugin(id, in.Enabled, in.Config); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "插件管理", "更新了插件「"+id+"」", "plugins.update", nil)
+	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
@@ -1384,8 +1391,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var merged map[string]json.RawMessage
 	_ = json.Unmarshal(baseRaw, &merged)
 	for k, v := range patch {
-		if (k == "adminPassword" || k == "tmdbApiKey" || k == "bangumiToken") && (string(v) == `""` || string(v) == "null") {
-			continue
+		lk := strings.ToLower(k)
+		if lk == "adminpassword" || lk == "tmdbapikey" || lk == "bangumitoken" {
+			var strVal string
+			if err := json.Unmarshal(v, &strVal); err != nil || strings.TrimSpace(strVal) == "" {
+				continue
+			}
+			// Remove any existing case-variant duplicate before setting canonical field.
+			for mk := range merged {
+				if strings.ToLower(mk) == lk {
+					delete(merged, mk)
+				}
+			}
 		}
 		merged[k] = v
 	}
@@ -1569,8 +1586,12 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	id := r.URL.Query().Get("id")
-	ok, hash, err := engine.VerifyBackup(s.DB, id)
+	ok, hash, err := engine.VerifyBackupInDir(s.DB, filepath.Join(s.DataDir, "backups"), id)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
@@ -1578,12 +1599,26 @@ func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": ok, "sha256": hash})
 }
 
+func isSafeRelativeMigrateDir(from string) bool {
+	if strings.TrimSpace(from) == "" {
+		return false
+	}
+	if strings.Contains(from, "..") || filepath.IsAbs(from) || filepath.VolumeName(from) != "" || strings.HasPrefix(from, "\\") || strings.HasPrefix(from, "/") {
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleMigratePreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	from := r.URL.Query().Get("from")
 	if from == "" {
 		from = "config"
 	}
-	if strings.Contains(from, "..") || filepath.IsAbs(from) {
+	if !isSafeRelativeMigrateDir(from) {
 		writeJSON(w, 400, map[string]string{"error": "仅允许从相对安全目录导入旧版配置（如 config）"})
 		return
 	}
@@ -1601,11 +1636,14 @@ func (s *Server) handleMigrateApply(w http.ResponseWriter, r *http.Request) {
 	if in.From == "" {
 		in.From = "config"
 	}
-	if strings.Contains(in.From, "..") || filepath.IsAbs(in.From) {
+	if !isSafeRelativeMigrateDir(in.From) {
 		writeJSON(w, 400, map[string]string{"error": "仅允许从相对安全目录导入旧版配置（如 config）"})
 		return
 	}
 	rep, err := s.DB.MigrateV1Config(in.From, false)
+	if err == nil {
+		_ = s.Scheduler.Reload()
+	}
 	writeResult(w, rep, err)
 }
 

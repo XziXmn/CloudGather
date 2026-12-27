@@ -37,7 +37,10 @@ func (l *LocalDriver) checkMount() error {
 	if err != nil || !info.IsDir() {
 		return ErrMountOffline
 	}
-	if l.mountGuard && strings.TrimSpace(l.mountFile) != "" {
+	if l.mountGuard {
+		if strings.TrimSpace(l.mountFile) == "" {
+			return ErrMountOffline
+		}
 		markerPath, err := SafeJoin(l.root, l.mountFile)
 		if err != nil {
 			return ErrMountOffline
@@ -307,6 +310,9 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 }
 
 func (l *LocalDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	if err := l.checkMount(); err != nil {
+		return "", 0, err
+	}
 	full, err := SafeJoin(l.root, relPath)
 	if err != nil {
 		return "", 0, err

@@ -751,9 +751,12 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.sql.Exec(`UPDATE plugins SET enabled=?, config_json=?, updated_at=? WHERE id=?`, boolInt(enabled), string(raw), nowISO(), id)
+	res, err := d.sql.Exec(`UPDATE plugins SET enabled=?, config_json=?, updated_at=? WHERE id=?`, boolInt(enabled), string(raw), nowISO(), id)
 	if err != nil {
 		return err
+	}
+	if aff, aerr := res.RowsAffected(); aerr == nil && aff == 0 {
+		return fmt.Errorf("内置插件不存在：%s", id)
 	}
 	// Sync ext_scrape credentials & proxy back into SystemSettings (single source of truth).
 	if id == "ext_scrape" {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1692,9 +1693,33 @@ func CreateBackup(db *store.DB, backupDir, version, note string) (store.BackupSn
 }
 
 func VerifyBackup(db *store.DB, id string) (bool, string, error) {
+	return VerifyBackupInDir(db, "", id)
+}
+
+func VerifyBackupInDir(db *store.DB, backupDir, id string) (bool, string, error) {
 	b, err := db.GetBackupByID(id)
 	if err != nil {
 		return false, "", err
+	}
+	if strings.ToLower(filepath.Ext(b.Path)) != ".db" {
+		return false, "", fmt.Errorf("备份文件扩展名非法")
+	}
+	if strings.TrimSpace(backupDir) != "" {
+		absDir, derr := filepath.Abs(backupDir)
+		absPath, perr := filepath.Abs(b.Path)
+		if derr != nil || perr != nil {
+			return false, "", fmt.Errorf("备份路径解析失败")
+		}
+		if evalDir, e1 := filepath.EvalSymlinks(absDir); e1 == nil {
+			absDir = evalDir
+		}
+		if evalPath, e2 := filepath.EvalSymlinks(absPath); e2 == nil {
+			absPath = evalPath
+		}
+		rel, rerr := filepath.Rel(absDir, absPath)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false, "", fmt.Errorf("备份文件路径超出安全备份目录")
+		}
 	}
 	hash, err := fileSHA256(b.Path)
 	if err != nil {
@@ -1703,9 +1728,14 @@ func VerifyBackup(db *store.DB, id string) (bool, string, error) {
 	if hash != b.SHA256 {
 		return false, hash, nil
 	}
-	// Open strictly READ-ONLY so verifying never modifies the backup file or breaks SHA-256!
-	roDSN := b.Path + "?mode=ro&immutable=1"
-	roDB, err := sql.Open("sqlite", roDSN)
+	// Open strictly READ-ONLY with valid RFC 8089 file: URI so verifying never modifies the backup file.
+	absFile, _ := filepath.Abs(b.Path)
+	slashFile := filepath.ToSlash(absFile)
+	if !strings.HasPrefix(slashFile, "/") {
+		slashFile = "/" + slashFile
+	}
+	roURI := (&url.URL{Scheme: "file", Path: slashFile, RawQuery: "mode=ro&immutable=1"}).String()
+	roDB, err := sql.Open("sqlite", roURI)
 	if err != nil {
 		return false, hash, err
 	}
@@ -1723,7 +1753,7 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	if runner != nil && runner.HasActiveRuns() {
 		return store.BackupSnapshot{}, fmt.Errorf("当前有正在运行的任务，请等待完成后再恢复备份")
 	}
-	ok, _, err := VerifyBackup(db, id)
+	ok, _, err := VerifyBackupInDir(db, backupDir, id)
 	if err != nil {
 		return store.BackupSnapshot{}, fmt.Errorf("校验备份失败: %w", err)
 	}

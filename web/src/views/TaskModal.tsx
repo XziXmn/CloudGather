@@ -1602,7 +1602,7 @@ export function TaskModal() {
                   type="button"
                   onClick={() => setInsertAt(0)}
                   title="在此处插入节点"
-                  className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-primary"
+                  className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-[var(--primary-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                 >
                   <Plus className="h-3.5 w-3.5" weight="bold" />
                 </button>
@@ -1649,9 +1649,19 @@ export function TaskModal() {
                   return (
                     <React.Fragment key={node.id}>
                       <div
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setPicker(null)
+                            setSel({ kind: 'node', nodeId: node.id })
+                            setMobileInspectorOpen(true)
+                          }
+                        }}
                         onClick={() => { setPicker(null); setSel({ kind: 'node', nodeId: node.id }); setMobileInspectorOpen(true) }}
                         className={cn(
-                          'w-full cursor-pointer rounded-2xl border bg-card p-4 shadow-sm transition-colors',
+                          'w-full cursor-pointer rounded-2xl border bg-card p-4 shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
                           isNodeSel ? 'border-primary ring-2 ring-primary/20' : 'border-border hover:border-primary/45',
                           !node.enabled && 'opacity-60',
                         )}
@@ -1755,7 +1765,7 @@ export function TaskModal() {
                           type="button"
                           onClick={() => setInsertAt(idx + 1)}
                           title="在此处插入节点"
-                          className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-primary"
+                          className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-[var(--primary-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                         >
                           <Plus className="h-3.5 w-3.5" weight="bold" />
                         </button>
@@ -1781,7 +1791,7 @@ export function TaskModal() {
         {/* Mobile Inspector Overlay Drawer */}
         {mobileInspectorOpen && (
           <div
-            className="fixed inset-0 z-[95] flex flex-col justify-end bg-slate-950/35 lg:hidden"
+            className="fixed inset-0 z-[95] flex flex-col justify-end bg-slate-950/35 dark:bg-black/60 lg:hidden"
             onClick={() => setMobileInspectorOpen(false)}
           >
             <div

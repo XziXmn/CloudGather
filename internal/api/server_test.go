@@ -324,4 +324,30 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"accepted":true`) {
 		t.Fatalf("CD2 boolean is_dir=false webhook failed: %d %s", rec.Code, rec.Body.String())
 	}
+
+	// 8. Case-insensitive adminpassword="" patch must NOT clear adminPassword (V2R8-01)
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", strings.NewReader(`{"authEnabled":true,"adminPassword":"MyStrongPass123"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/settings", strings.NewReader(`{"adminpassword":""}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	sysCheck, _ := db.GetSystemSettings()
+	if sysCheck.AdminPassword == "" || !store.VerifyPassword("MyStrongPass123", sysCheck.AdminPassword) {
+		t.Fatalf("case-variant adminpassword patch bypassed protection and cleared password!")
+	}
+	// Reset authEnabled=false for safety in subsequent assertions
+	sysCheck.AuthEnabled = false
+	sysCheck.AdminPassword = ""
+	_ = db.SaveSystemSettings(sysCheck)
+
+	// 9. mediawarp PATCH must NOT overwrite SignSecret (V2R8-05)
+	mwBefore, _ := db.GetMediaWarpSettings()
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/mediawarp", strings.NewReader(`{"signSecret":"evil_override","SIGNSECRET":"evil2","enabled":true}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	mwAfter2, _ := db.GetMediaWarpSettings()
+	if mwAfter2.SignSecret != mwBefore.SignSecret {
+		t.Fatalf("mediawarp PATCH overwrote SignSecret: got %q want %q", mwAfter2.SignSecret, mwBefore.SignSecret)
+	}
 }

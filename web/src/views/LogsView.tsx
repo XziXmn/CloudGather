@@ -369,10 +369,11 @@ export function LogsView() {
               cleanupQueue.map(c => (
                 <div key={c.id} className="flex flex-col gap-2 px-5 py-3.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                   <div className="flex min-w-0 flex-1 items-start gap-3">
-                    <div className="pt-1">
+                    <div className="pt-1" title={!isCleanupDue(c) && c.status === 'ready' ? '尚未到期，暂不可清理' : undefined}>
                       <KCheckbox
                         checked={cleanSel.has(c.id)}
-                        disabled={c.status !== 'ready'}
+                        disabled={!isCleanupDue(c)}
+                        aria-label={`选择 ${c.file}`}
                         onCheckedChange={() =>
                           setCleanSel(prev => {
                             const n = new Set(prev)

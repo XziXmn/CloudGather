@@ -244,7 +244,7 @@ export function ShTabs({
             aria-selected={active}
             onClick={() => onValueChange(it.value)}
             className={cn(
-              'relative inline-flex h-7 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-[7px] px-2 text-[12px] font-medium transition-colors duration-150 sm:px-3 sm:text-[13px]',
+              'relative inline-flex h-7 min-w-0 items-center justify-center gap-1 overflow-hidden whitespace-nowrap rounded-[7px] px-2 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 sm:px-3 sm:text-[13px]',
               active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
             )}
           >

@@ -841,7 +841,7 @@ export function SettingsView() {
                     <div>
                       <h2 className="text-[15.5px] font-semibold text-foreground">STRM 代理（302 解析服务）</h2>
                       <p className="text-[12.5px] text-muted-foreground num">
-                        为 .strm 播放链接提供 302 直链解析、加密防盗链与预跟随跳转 · {mwDraft.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 已转发 ${mediaWarpStats.redirected302} 次` : '已停用'}
+                        为 .strm 播放链接提供直链解析、加密防盗链与预跟随跳转 · {mwDraft.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 已解析 ${mediaWarpStats.redirected302} 次` : '已停用'}
                       </p>
                     </div>
                     <KSwitch checked={mwDraft.enabled} onCheckedChange={v => setMwDraft(p => ({ ...p, enabled: v }))} />
@@ -1153,7 +1153,7 @@ export function SettingsView() {
                         />
                       )}
                       <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
-                        <span className="text-[12px] text-muted-foreground num">已拦截 {mediaWarpStats.blockedClients} 次 · 302 跳转 {mediaWarpStats.redirected302} 次</span>
+                        <span className="text-[12px] text-muted-foreground num">已拦截 {mediaWarpStats.blockedClients} 次 · 直链解析 {mediaWarpStats.redirected302} 次</span>
                         <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarpSegment('proxy')}>
                           {savingMw ? '应用中...' : '保存并应用反代'}
                         </KButton>
@@ -1298,7 +1298,7 @@ export function SettingsView() {
                             disabled={!mwDraft.subtitleTranscodeEnabled}
                             value={assStyleText}
                             onChange={e => setAssStyleText(e.target.value)}
-                            className="min-h-[86px] w-full rounded-lg border border-input bg-subtle p-2.5 font-mono text-[11.5px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+                            className="min-h-[86px] w-full rounded-lg border border-input bg-subtle p-2.5 font-mono text-[11.5px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60"
                           />
                           {(() => {
                             const pv = parseAssPreviewStyle(assStyleText)
@@ -1451,7 +1451,7 @@ export function SettingsView() {
               </div>
 
               <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-4 py-3 text-[12.5px] text-muted-foreground">
-                <span>本地媒体库健康巡检（缺集 / 重片 / 失效 STRM / 未识别）已迁移至「插件 → 健康巡检」。</span>
+                <span>本地媒体库健康巡检（缺集 / 重片 / 失效 STRM / 未识别）位于「插件 → 健康巡检」。</span>
                 <KButton
                   variant="outline"
                   size="sm"
@@ -1654,9 +1654,9 @@ export function SettingsView() {
                 <button
                   type="button"
                   onClick={() => { setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
-                  className="text-[12px] text-muted-foreground hover:text-foreground"
+                  className="rounded text-[12px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                 >
-                  网络代理与 TMDB/Bangumi 密钥已迁至 <span className="primary-text">插件 → 媒体刮削</span> 配置
+                  网络代理与 TMDB/Bangumi 密钥请在 <span className="primary-text underline-offset-2 hover:underline">插件 → 媒体刮削</span> 中配置
                 </button>
                 <KButton
                   variant="primary"

@@ -232,4 +232,21 @@ func TestRound8StorageHardening(t *testing.T) {
 	if err != nil || len(items) != 2 {
 		t.Fatalf("expected 2 paginated items, got len=%d err=%v", len(items), err)
 	}
+
+	// 3. Equivalent root paths must be blocked by ValidateRemovePaths (V2R7-01)
+	for _, rootLike := range []string{"/", "/.", "/./", "///", "  /./  "} {
+		if err := ValidateRemovePaths([]string{rootLike}); err == nil {
+			t.Fatalf("expected equivalent root path %q rejected by ValidateRemovePaths", rootLike)
+		}
+	}
+
+	// 4. LocalDriver with mountGuard=true and empty mountFile must fail-closed (V2R7-08)
+	tmpDir := t.TempDir()
+	ld := NewLocalDriver(tmpDir, true, "")
+	if _, err := ld.Ping(context.Background()); err == nil {
+		t.Fatalf("expected Ping fail-closed when mountGuard=true and mountFile empty")
+	}
+	if _, _, err := ld.ResolveDirectURL(context.Background(), "/a.mkv", ""); err == nil {
+		t.Fatalf("expected ResolveDirectURL fail-closed when mountGuard=true and mountFile empty")
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -118,6 +119,9 @@ func ValidateRemovePaths(relPaths []string) error {
 			if seg == ".." {
 				return fmt.Errorf("路径超出存储根目录范围，出于安全已拒绝删除：%s", rp)
 			}
+		}
+		if path.Clean("/"+trimmed) == "/" {
+			return fmt.Errorf("安全保护：禁止删除存储根目录")
 		}
 	}
 	return nil

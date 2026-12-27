@@ -735,8 +735,12 @@ func WorkflowSchemaSpec() map[string]any {
 		"description": "Cirro Workflow JSON v2：每个动作节点自带 input/output（下游可设 mode='prev' 承接上一步输出），规则与附属能力作为节点 modifiers 挂载。",
 		"actionNodes": []string{"file_sync", "strm_gen", "metadata_scrape", "metadata_complete", "metadata_zh", "media_refresh"},
 		"modifiersByNode": map[string][]string{
-			"file_sync": {"source_cleanup", "filename_fix", "keyword_filter", "rate_limit"},
-			"strm_gen":  {"sidecar_sync", "cover_extract", "strm_rename", "strm_rewrite", "iso_compat", "filename_fix", "keyword_filter", "rate_limit"},
+			"file_sync":         {"source_cleanup", "filename_fix", "keyword_filter", "rate_limit"},
+			"strm_gen":          {"sidecar_sync", "cover_extract", "strm_rename", "strm_rewrite", "iso_compat", "filename_fix", "keyword_filter", "rate_limit"},
+			"metadata_scrape":   {},
+			"metadata_complete": {},
+			"metadata_zh":       {},
+			"media_refresh":     {},
 		},
 		"endpointSchema": map[string]any{
 			"mode":      "explicit | prev",
