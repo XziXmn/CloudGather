@@ -3,12 +3,17 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowsClockwise,
+  ArrowsLeftRight,
   Broom,
   CaretRight,
   Check,
   CloudArrowUp,
   CopySimple,
+  Disc,
+  FileCode,
+  FilePlus,
   FilmStrip,
+  Funnel,
   HardDrives,
   Image as ImageIcon,
   MagnifyingGlass,
@@ -19,6 +24,8 @@ import {
   Stop,
   TelevisionSimple,
   TextAa,
+  Timer,
+  Translate,
   Trash,
   Warning,
 } from '@phosphor-icons/react'
@@ -50,8 +57,15 @@ const MOD_ICON: Record<TaskModuleType, typeof CloudArrowUp> = {
   strm_gen: FilmStrip,
   sidecar_sync: CopySimple,
   metadata_scrape: Sparkle,
+  metadata_complete: FilePlus,
+  metadata_zh: Translate,
   cover_extract: ImageIcon,
+  strm_rename: FileCode,
+  strm_rewrite: ArrowsLeftRight,
+  iso_compat: Disc,
   filename_fix: TextAa,
+  keyword_filter: Funnel,
+  rate_limit: Timer,
   media_refresh: ArrowsClockwise,
   source_cleanup: Broom,
 }
@@ -61,8 +75,15 @@ const MOD_TO_STEP: Partial<Record<TaskModuleType, TaskStep>> = {
   strm_gen: 'strm',
   sidecar_sync: 'strm',
   cover_extract: 'strm',
+  strm_rename: 'strm',
+  strm_rewrite: 'strm',
+  iso_compat: 'strm',
   filename_fix: 'strm',
+  keyword_filter: 'strm',
+  rate_limit: 'strm',
   metadata_scrape: 'metadata',
+  metadata_complete: 'metadata',
+  metadata_zh: 'metadata',
   media_refresh: 'refresh',
 }
 
@@ -312,13 +333,13 @@ export function TasksView() {
     )
   }
 
-  if (emptyDemo) {
+  if (emptyDemo || (tasks.length === 0 && !search.trim() && filter === 'all')) {
     return (
       <div className="soft-card mx-auto mt-8 max-w-2xl px-8 py-14 text-center">
         <CloudArrowUp className="mx-auto mb-4 h-9 w-9 primary-text" weight="duotone" />
         <h2 className="text-[18px] font-semibold tracking-tight text-foreground">开始你的第一条任务</h2>
         <p className="mx-auto mt-2 max-w-md text-[13.5px] text-muted-foreground">
-          自由添加并编排「STRM 生成」「文件备份同步」「影视识别与刮削」「媒体服务器刷新」等执行模块。
+          按引导添加「文件同步 / STRM 生成 / 元数据下载 / 自动刮削 / 刮削补全 / 元数据汉化 / 自动刷新」等工作流模块。
         </p>
         <div className="mt-7 grid gap-3 text-left sm:grid-cols-2">
           <div className="rounded-xl border border-border bg-subtle p-4">
@@ -333,8 +354,8 @@ export function TasksView() {
           </div>
           <div className="rounded-xl border border-border bg-subtle p-4">
             <div className="text-[12px] font-medium primary-text">第 2 步</div>
-            <div className="mt-1 text-[14px] font-semibold text-foreground">编排模块创建任务</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">按需添加备份、STRM、刮削与刷新模块。</p>
+            <div className="mt-1 text-[14px] font-semibold text-foreground">编排工作流任务</div>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">套用快捷模板，或逐个添加所需模块自由组合。</p>
             <div className="mt-3">
               <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
                 <Plus className="h-3.5 w-3.5" weight="bold" /> 新建任务
@@ -342,9 +363,11 @@ export function TasksView() {
             </div>
           </div>
         </div>
-        <div className="mt-6">
-          <KButton variant="ghost" size="sm" onClick={() => setEmptyDemo(false)}>返回示例任务</KButton>
-        </div>
+        {emptyDemo && (
+          <div className="mt-6">
+            <KButton variant="ghost" size="sm" onClick={() => setEmptyDemo(false)}>返回示例任务</KButton>
+          </div>
+        )}
       </div>
     )
   }

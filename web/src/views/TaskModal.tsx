@@ -5,19 +5,26 @@ import {
   ArrowRight,
   ArrowUp,
   ArrowsClockwise,
+  ArrowsLeftRight,
   Broom,
   CaretDown,
-  CaretRight,
   CloudArrowUp,
   CopySimple,
   DiceFive,
+  Disc,
+  FileCode,
+  FilePlus,
   FilmStrip,
+  FlagCheckered,
   FolderSimple,
+  Funnel,
   Image as ImageIcon,
   Info,
   Plus,
   Sparkle,
   TextAa,
+  Timer,
+  Translate,
   Trash,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
@@ -47,14 +54,14 @@ import {
 } from '@/components/kit/KitPrimitives'
 import { cn } from '@/lib/utils'
 
-const SECTIONS = [
-  { id: 'basic', label: '基本设置' },
-  { id: 'modules', label: '执行模块' },
-  { id: 'filter', label: '扫描与过滤' },
-  { id: 'safety', label: '安全与保护' },
-]
-
 const SERVER_OPTIONS = ['飞牛影视', 'Emby', 'Jellyfin', 'Plex']
+
+const CATEGORY_ORDER = [
+  { id: 'core', label: '核心同步' },
+  { id: 'media', label: '元数据' },
+  { id: 'rules', label: '命名与规则' },
+  { id: 'notify', label: '后置与清理' },
+]
 
 function ModuleIcon({ type, className }: { type: TaskModuleType; className?: string }) {
   switch (type) {
@@ -62,8 +69,15 @@ function ModuleIcon({ type, className }: { type: TaskModuleType; className?: str
     case 'strm_gen': return <FilmStrip className={className} weight="duotone" />
     case 'sidecar_sync': return <CopySimple className={className} weight="duotone" />
     case 'metadata_scrape': return <Sparkle className={className} weight="duotone" />
+    case 'metadata_complete': return <FilePlus className={className} weight="duotone" />
+    case 'metadata_zh': return <Translate className={className} weight="duotone" />
     case 'cover_extract': return <ImageIcon className={className} weight="duotone" />
+    case 'strm_rename': return <FileCode className={className} weight="duotone" />
+    case 'strm_rewrite': return <ArrowsLeftRight className={className} weight="duotone" />
+    case 'iso_compat': return <Disc className={className} weight="duotone" />
     case 'filename_fix': return <TextAa className={className} weight="duotone" />
+    case 'keyword_filter': return <Funnel className={className} weight="duotone" />
+    case 'rate_limit': return <Timer className={className} weight="duotone" />
     case 'media_refresh': return <ArrowsClockwise className={className} weight="duotone" />
     case 'source_cleanup': return <Broom className={className} weight="duotone" />
     default: return <Plus className={className} />
@@ -77,6 +91,8 @@ const INTERVAL_CRON: Record<string, string> = {
   '每 6 小时': '0 */6 * * *',
 }
 
+type ActiveNode = 'basic' | 'add' | string
+
 export function TaskModal() {
   const {
     taskModal,
@@ -88,19 +104,16 @@ export function TaskModal() {
     setRoute,
     backendOnline,
     moduleCatalog,
-    extensions,
     mediaWarp,
+    systemSettings,
   } = useApp()
 
   const serverNames = mediaServers.length > 0 ? mediaServers.map(s => s.name) : SERVER_OPTIONS
-
   const catalog: ModuleDef[] = moduleCatalog?.length ? moduleCatalog : MODULE_CATALOG
 
-  const [tab, setTab] = useState('modules')
+  const [activeNode, setActiveNode] = useState<ActiveNode>('basic')
   const [draft, setDraft] = useState<TaskItem>(() => makeDefaultTask())
-  const [expandedModId, setExpandedModId] = useState<string | null>(null)
-  const [addMenuOpen, setAddMenuOpen] = useState(false)
-  const [pluginOvOpen, setPluginOvOpen] = useState(false)
+  const [advOverrideOpen, setAdvOverrideOpen] = useState(false)
   const [advCron, setAdvCron] = useState(false)
   const [cronDay, setCronDay] = useState('每天')
   const [picker, setPicker] = useState<null | { field: 'src' | 'mid' | 'dst'; storageId: string; path: string }>(null)
@@ -110,17 +123,15 @@ export function TaskModal() {
 
   useEffect(() => {
     if (taskModal.open) {
-      setTab('basic')
+      setActiveNode('basic')
+      setAdvOverrideOpen(false)
       setAdvCron(false)
-      setAddMenuOpen(false)
-      setPluginOvOpen(false)
       setPicker(null)
       const defId = storages[0]?.id
       const next = taskModal.editing
         ? normalizePipeline(JSON.parse(JSON.stringify(taskModal.editing)))
         : makeDefaultTask(taskModal.preset, defId)
       setDraft(next)
-      setExpandedModId(next.modules.find(m => m.type === 'strm_gen')?.id || next.modules[0]?.id || null)
       if (next.scheduleText.startsWith('每周一')) setCronDay('每周一')
       else if (next.scheduleText.startsWith('每周五')) setCronDay('每周五')
       else setCronDay('每天')
@@ -152,9 +163,10 @@ export function TaskModal() {
       config: JSON.parse(JSON.stringify(def.defaultConfig || {})),
     }
     setDraft(d => ({ ...d, modules: [...d.modules, nextMod] }))
-    setExpandedModId(id)
-    setAddMenuOpen(false)
-    toast.success(`已添加模块「${def.name}」`)
+    setActiveNode(id)
+    setAdvOverrideOpen(false)
+    setPicker(null)
+    toast.success(`已添加「${def.name}」`)
   }
 
   const removeModule = (id: string) => {
@@ -166,7 +178,7 @@ export function TaskModal() {
       ...d,
       modules: d.modules.filter(m => m.id !== id).map((m, i) => ({ ...m, order: i })),
     }))
-    if (expandedModId === id) setExpandedModId(null)
+    if (activeNode === id) setActiveNode('basic')
   }
 
   const moveModule = (index: number, delta: -1 | 1) => {
@@ -187,7 +199,7 @@ export function TaskModal() {
     }))
   }
 
-  const applyPreset = (types: TaskModuleType[]) => {
+  const applyPreset = (types: TaskModuleType[], label: string) => {
     const nextMods: TaskModule[] = types.map((t, idx) => {
       const def = catalog.find(c => c.type === t) || MODULE_CATALOG[0]
       return {
@@ -199,12 +211,11 @@ export function TaskModal() {
       }
     })
     setDraft(d => ({ ...d, modules: nextMods }))
-    setExpandedModId(nextMods.find(m => m.type === 'strm_gen')?.id || nextMods[0]?.id || null)
+    toast.success(`已应用「${label}」工作流模板`)
   }
 
   const syncDraftForSave = (d: TaskItem): TaskItem => {
     const stepsSet = new Set<TaskStep>()
-    // Reset derived flags before applying currently enabled modules so removed/disabled modules don't leave stale flags.
     let nextBackup = { ...d.backup, cleanEnabled: false }
     let nextStrm = { ...d.strm, sub: false, img: false, nfo: false, other: false, syncDeleteCloud: false, updateMode: 'incremental' as 'incremental' | 'sync' }
     let nextMeta = { ...d.metadata }
@@ -240,9 +251,9 @@ export function TaskModal() {
           nfo: Boolean(m.config.nfo),
           other: Boolean(m.config.other),
         }
-      } else if (m.type === 'metadata_scrape') {
+      } else if (m.type === 'metadata_scrape' || m.type === 'metadata_complete' || m.type === 'metadata_zh') {
         stepsSet.add('metadata')
-        nextMeta = { ...nextMeta, ...m.config }
+        if (m.type === 'metadata_scrape') nextMeta = { ...nextMeta, ...m.config }
       } else if (m.type === 'media_refresh') {
         stepsSet.add('refresh')
         nextRefresh = { ...nextRefresh, ...m.config }
@@ -273,70 +284,145 @@ export function TaskModal() {
   const save = async () => {
     const finalName = draft.name.trim()
     if (!draft.modules.some(m => m.enabled)) {
-      toast.error('请至少启用一个执行模块')
-      setTab('modules')
+      toast.error('请至少添加一个已启用的模块')
+      setActiveNode('add')
       return
     }
     if (!finalName) {
-      setTab('basic')
-      toast.error('请填写任务名称')
+      toast.error('请先填写任务名称')
+      setActiveNode('basic')
       return
     }
-    if (draft.filter.ignoreRegex.trim()) {
-      try { new RegExp(draft.filter.ignoreRegex) } catch {
-        setTab('filter')
-        toast.error('排除路径规则（正则）格式有误，请检查括号或转义符')
-        return
+    const normalized = syncDraftForSave({ ...draft, name: finalName, status: draft.enabled ? 'idle' : 'paused' })
+    setSaving(true)
+    try {
+      if (backendOnline) {
+        const saved = normalizePipeline(await api.savePipeline(normalized))
+        setTasks(prev => (taskModal.editing ? prev.map(x => (x.id === saved.id ? saved : x)) : [saved, ...prev]))
+        toast.success(taskModal.editing ? `已保存「${saved.name}」` : `已创建「${saved.name}」`)
+      } else {
+        setTasks(prev => {
+          const exists = prev.some(x => x.id === normalized.id)
+          if (exists) return prev.map(x => (x.id === normalized.id ? normalized : x))
+          return [normalized, ...prev]
+        })
+        addAudit(taskModal.editing ? `编辑了任务「${finalName}」` : `创建了任务「${finalName}」`, '任务管理', false)
+        toast.success(taskModal.editing ? `已保存「${finalName}」` : `已创建「${finalName}」`)
       }
+      closeTaskModal()
+    } catch (e: any) {
+      toast.error(`保存失败：${e.message}`)
+    } finally {
+      setSaving(false)
     }
-    const nextTask = syncDraftForSave({ ...draft, name: finalName })
-    if (backendOnline) {
-      setSaving(true)
-      try {
-        const saved = normalizePipeline(await api.savePipeline(nextTask))
-        setTasks(prev => (taskModal.editing ? prev.map(t => (t.id === saved.id ? saved : t)) : [saved, ...prev]))
-        toast.success(`已保存任务「${saved.name}」`)
-        setRoute('tasks')
-        closeTaskModal()
-      } catch (e: any) {
-        toast.error(`保存失败：${e.message}`)
-      } finally {
-        setSaving(false)
-      }
-      return
-    }
-    if (taskModal.editing) {
-      setTasks(prev => prev.map(t => (t.id === nextTask.id ? nextTask : t)))
-      addAudit(`更新了任务「${finalName}」`, '任务管理')
-    } else {
-      setTasks(prev => [nextTask, ...prev])
-      addAudit(`创建了任务「${finalName}」`, '任务管理')
-    }
-    toast.success(`已保存任务「${finalName}」`)
-    setRoute('tasks')
-    closeTaskModal()
   }
 
-  const renderStrmPreview = (cfg: Record<string, any>) => {
-    const base = (String(cfg.overrideServer || '').trim() || mediaWarp.baseUrl || 'http://127.0.0.1:8086').replace(/\/$/, '')
+  const openPicker = (field: 'src' | 'mid' | 'dst') => {
+    const storageId = field === 'src' ? draft.srcStorage : field === 'mid' ? draft.midStorage : draft.dstStorage
+    const cur = field === 'src' ? draft.srcPath : field === 'mid' ? draft.midPath : draft.dstPath
+    setPicker({ field, storageId, path: cur || '/' })
+    setNewDirName('')
+  }
+
+  const selectPickerPath = (p: string) => {
+    if (!picker) return
+    if (picker.field === 'src') setDraft(d => ({ ...d, srcPath: p }))
+    else if (picker.field === 'mid') setDraft(d => ({ ...d, midPath: p }))
+    else setDraft(d => ({ ...d, dstPath: p }))
+    setPicker(null)
+  }
+
+  const buildStrmPreview = (cfg: Record<string, any>) => {
     const fmt = (cfg.format || 'fileid') as 'fileid' | 'path' | 'direct' | 'custom'
+    const base = (String(cfg.overrideServer || '').trim() || mediaWarp.baseUrl || 'http://127.0.0.1:8086').replace(/\/$/, '')
     if (fmt === 'fileid') return `${base}/play/id/pan123/89421740?exp=1770000000&sig=9a7e`
-    if (fmt === 'path') return `${base}/play/path/pan123/电影/沙丘2.mkv?exp=1770000000&sig=9a7e`
-    if (fmt === 'direct') return 'http://openlist:5244/d/电影/沙丘2.mkv'
-    return `${(cfg.customBase || 'https://media.yourdomain.com').replace(/\/$/, '')}/电影/沙丘2.mkv`
+    if (fmt === 'path') return `${base}/play/path/openlist/movies/Dune.2024.mkv?exp=1770000000&sig=9a7e`
+    if (fmt === 'direct') return `http://openlist:5244/d/movies/Dune.2024.mkv`
+    const custom = String(cfg.customBase || '').trim() || 'https://media.example.com'
+    return `${custom.replace(/\/$/, '')}/movies/Dune.2024.mkv`
   }
 
-  const groupedCatalog = ['core', 'media', 'notify', 'cleanup'].map(cat => ({
-    cat,
-    label: catalog.find(c => c.category === cat)?.categoryLabel || cat,
-    items: catalog.filter(c => c.category === cat),
-  }))
+  const activeModIdx = draft.modules.findIndex(m => m.id === activeNode)
+  const activeMod = activeModIdx >= 0 ? draft.modules[activeModIdx] : null
+  const activeModDef = activeMod ? catalog.find(c => c.type === activeMod.type) : null
+
+  const renderPolicyOverrides = () => (
+    <div className="mt-4 overflow-hidden rounded-xl border border-border bg-subtle/40">
+      <button
+        type="button"
+        onClick={() => setAdvOverrideOpen(v => !v)}
+        className="flex h-10 w-full items-center justify-between gap-2 px-3.5 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-subtle hover:text-foreground"
+      >
+        <span>高级：覆盖全局过滤与防误删策略（默认继承「设置 → 默认策略」）</span>
+        <CaretDown className={cn('h-3.5 w-3.5 shrink-0 transition-transform duration-150', advOverrideOpen && 'rotate-180')} />
+      </button>
+      {advOverrideOpen && (
+        <div className="anim-acc space-y-3 border-t border-border/70 bg-card p-3.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">扫描并发（默认 {systemSettings.defaultScanConc ?? 3}）</label>
+              <KInput type="number" min={1} max={16} className="num" value={draft.filter.scanConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">元数据并发（默认 {systemSettings.defaultSubConc ?? 2}）</label>
+              <KInput type="number" min={1} max={16} className="num" value={draft.filter.subConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, subConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">请求延时 ms（默认 {systemSettings.defaultDelayMs ?? 300}）</label>
+              <KInput type="number" min={0} max={10000} className="num" value={draft.filter.delayMs} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, delayMs: Math.max(0, Math.min(10000, Number(e.target.value) || 0)) } }))} />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">排除路径正则</label>
+              <KInput className="font-mono text-[12px]" placeholder={systemSettings.defaultIgnoreRegex || '(^|/)@eaDir($|/)'} value={draft.filter.ignoreRegex} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, ignoreRegex: e.target.value } }))} />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">最小视频体积 (MB)</label>
+              <KInput type="number" min={0} className="num" value={draft.filter.minSize} placeholder="留空继承全局" onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, minSize: e.target.value, minUnit: 'MB' } }))} />
+            </div>
+          </div>
+          <div className="h-px bg-border/70" />
+          <SwitchRow
+            title="防掉盘保护"
+            desc="本地挂载丢失标识文件时自动暂停"
+            checked={draft.mountCheck}
+            onCheckedChange={v => setDraft(d => ({ ...d, mountCheck: v }))}
+          />
+          {draft.mountCheck && (
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">挂载标识文件</label>
+              <KInput className="font-mono text-[12px]" value={draft.mountFile} placeholder=".mount_ok" onChange={e => setDraft(d => ({ ...d, mountFile: e.target.value }))} />
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">最大删除比例 (%)</label>
+              <KInput type="number" min={1} max={100} className="num" value={draft.safety.maxDeletePct} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Math.max(1, Math.min(100, Number(e.target.value) || 30)) } }))} />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">保护起算文件数</label>
+              <KInput type="number" min={1} className="num" value={draft.safety.minFileCount} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Math.max(1, Number(e.target.value) || 100) } }))} />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11.5px] text-muted-foreground">连续缺失确认次数</label>
+              <KInput type="number" min={1} max={20} className="num" value={draft.safety.graceRuns} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Math.max(1, Math.min(20, Number(e.target.value) || 3)) } }))} />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+            <SwitchRow title="扫描异常时禁止删除" checked={draft.safety.blockOnError} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockOnError: v } }))} />
+            <SwitchRow title="平铺重名时禁止删除" checked={draft.safety.blockFlatConflict} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockFlatConflict: v } }))} />
+          </div>
+        </div>
+      )}
+    </div>
+  )
 
   return (
     <KDialog
       open={taskModal.open}
       onOpenChange={v => !v && closeTaskModal()}
-      title={taskModal.editing ? '编辑任务' : '新建任务'}
+      title={taskModal.editing ? `编辑工作流 · ${draft.name || '未命名任务'}` : '新建工作流任务'}
       className="modal-task-frame"
       footer={
         <>
@@ -347,6 +433,9 @@ export function TaskModal() {
               aria-label="启用此任务"
             />
             <span>启用此任务</span>
+            <span className="hidden text-[12px] text-muted-foreground sm:inline">
+              · 共 {draft.modules.filter(m => m.enabled).length} 个生效模块
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <KButton variant="outline" onClick={closeTaskModal}>取消</KButton>
@@ -357,56 +446,133 @@ export function TaskModal() {
         </>
       }
     >
-      <div className="grid min-h-0 flex-1 grid-cols-1 sm:grid-cols-[148px_minmax(0,1fr)]">
-        {/* Left 4-item navigation */}
-        <nav className="flex gap-1 overflow-x-auto border-b border-border bg-subtle p-2.5 sm:flex-col sm:border-b-0 sm:border-r">
-          {SECTIONS.map(sec => {
-            const active = tab === sec.id && !picker
-            return (
-              <button
-                key={sec.id}
-                type="button"
-                onClick={() => { setPicker(null); setTab(sec.id) }}
-                className={cn(
-                  'flex h-9 shrink-0 items-center justify-between rounded-lg px-3 text-left text-[13px] font-medium transition-colors',
-                  active
-                    ? 'bg-primary-soft primary-text'
-                    : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-                )}
-              >
-                <span>{sec.label}</span>
-                {sec.id === 'modules' && (
-                  <span className="ml-1.5 rounded-full bg-card/80 px-1.5 py-0.5 text-[11px] num text-muted-foreground">
-                    {draft.modules.filter(m => m.enabled).length}
-                  </span>
-                )}
-              </button>
-            )
-          })}
-        </nav>
+      <div className="grid min-h-0 flex-1 grid-cols-1 sm:grid-cols-[224px_minmax(0,1fr)]">
+        {/* Left: Visual Guided Workflow Rail */}
+        <aside className="flex min-h-0 flex-col border-b border-border bg-subtle sm:border-b-0 sm:border-r">
+          <div className="flex gap-1.5 overflow-x-auto p-3 sm:flex-1 sm:flex-col sm:gap-0 sm:overflow-y-auto">
+            {/* Fixed start node */}
+            <button
+              type="button"
+              onClick={() => { setPicker(null); setActiveNode('basic'); setAdvOverrideOpen(false) }}
+              className={cn(
+                'flex shrink-0 items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors sm:w-full',
+                activeNode === 'basic' && !picker
+                  ? 'border-primary/45 bg-card text-foreground shadow-sm'
+                  : 'border-transparent text-muted-foreground hover:bg-card/70 hover:text-foreground',
+              )}
+            >
+              <span className={cn('grid h-6 w-6 shrink-0 place-items-center rounded-full', activeNode === 'basic' && !picker ? 'bg-primary-soft primary-text' : 'bg-muted text-muted-foreground')}>
+                <FlagCheckered className="h-3.5 w-3.5" weight="bold" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-semibold">基础与触发</div>
+                <div className="hidden truncate text-[11px] text-muted-foreground sm:block">
+                  {draft.scheduleText || '手动 / 定时'}
+                </div>
+              </div>
+            </button>
 
-        {/* Right scrolling body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+            {/* Vertical workflow connector */}
+            <div className="hidden h-3 w-6 justify-center sm:flex">
+              <span className="h-full w-px bg-border" />
+            </div>
+
+            {/* Dynamic module nodes */}
+            {draft.modules.map((mod, idx) => {
+              const def = catalog.find(c => c.type === mod.type)
+              const active = activeNode === mod.id && !picker
+              return (
+                <React.Fragment key={mod.id}>
+                  <div
+                    onClick={() => { setPicker(null); setActiveNode(mod.id); setAdvOverrideOpen(false) }}
+                    className={cn(
+                      'group flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-2 transition-colors sm:w-full',
+                      active
+                        ? 'border-primary/45 bg-card text-foreground shadow-sm'
+                        : 'border-transparent text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      !mod.enabled && 'opacity-50',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'grid h-5 w-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold num',
+                        active ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground',
+                      )}
+                    >
+                      {idx + 1}
+                    </span>
+                    <ModuleIcon type={mod.type} className={cn('h-4 w-4 shrink-0', active ? 'primary-text' : 'text-muted-foreground')} />
+                    <span className="truncate text-[13px] font-medium flex-1">{def?.short || def?.name || mod.type}</span>
+                    <div
+                      className="hidden items-center gap-0.5 sm:flex sm:opacity-0 sm:group-hover:opacity-100"
+                      onClick={e => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveModule(idx, -1)}
+                        className="grid h-5 w-5 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
+                        title="上移"
+                      >
+                        <ArrowUp className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === draft.modules.length - 1}
+                        onClick={() => moveModule(idx, 1)}
+                        className="grid h-5 w-5 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
+                        title="下移"
+                      >
+                        <ArrowDown className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="hidden h-2.5 w-6 justify-center sm:flex">
+                    <span className="h-full w-px bg-border" />
+                  </div>
+                </React.Fragment>
+              )
+            })}
+
+            {/* Add module node */}
+            <button
+              type="button"
+              onClick={() => { setPicker(null); setActiveNode('add'); setAdvOverrideOpen(false) }}
+              className={cn(
+                'flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-2 text-[12.5px] font-medium transition-colors sm:w-full',
+                activeNode === 'add' && !picker
+                  ? 'border-primary bg-primary-soft primary-text'
+                  : 'border-border bg-card/60 text-muted-foreground hover:border-primary/50 hover:text-foreground',
+              )}
+            >
+              <Plus className="h-3.5 w-3.5" weight="bold" />
+              <span>添加模块</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* Right: Focused Step Configuration Area */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
           {picker ? (
-            <div className="space-y-3">
+            <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <KButton variant="outline" size="sm" onClick={() => setPicker(null)}>
-                  <ArrowLeft className="h-3.5 w-3.5" /> 返回设置
+                  <ArrowLeft className="h-3.5 w-3.5" /> 返回配置
                 </KButton>
-                <span className="truncate text-[12.5px] text-muted-foreground">
-                  {storages.find(s => s.id === picker.storageId)?.name} / {picker.path.split('/').filter(Boolean).join(' / ') || '根目录'}
+                <span className="truncate font-mono text-[12px] text-muted-foreground">
+                  {storages.find(s => s.id === picker.storageId)?.name} : {picker.path}
                 </span>
               </div>
-              <div className="max-h-[300px] overflow-y-auto rounded-xl border border-border">
+              <div className="divide-y divide-border/70 rounded-xl border border-border bg-card">
                 {picker.path !== '/' && (
                   <button
                     type="button"
                     onClick={() => {
-                      const segs = picker.path.split('/').filter(Boolean)
-                      segs.pop()
-                      setPicker({ ...picker, path: '/' + segs.join('/') })
+                      const parts = picker.path.split('/').filter(Boolean)
+                      parts.pop()
+                      setPicker(p => p ? { ...p, path: '/' + parts.join('/') } : null)
                     }}
-                    className="flex h-9 w-full items-center gap-2 border-b border-border/70 px-3 text-[13px] text-muted-foreground hover:bg-subtle"
+                    className="flex h-10 w-full items-center gap-2.5 px-4 text-left text-[13px] text-muted-foreground hover:bg-subtle"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" /> 返回上一级
                   </button>
@@ -415,111 +581,150 @@ export function TaskModal() {
                   <button
                     key={name}
                     type="button"
-                    onClick={() => setPicker({ ...picker, path: (picker.path === '/' ? '' : picker.path) + '/' + name })}
-                    className="flex h-9 w-full items-center justify-between border-b border-border/70 px-3 text-[13px] last:border-b-0 hover:bg-subtle"
+                    onClick={() => {
+                      const nextPath = picker.path === '/' ? `/${name}` : `${picker.path}/${name}`
+                      setPicker(p => p ? { ...p, path: nextPath } : null)
+                    }}
+                    className="flex h-10 w-full items-center gap-2.5 px-4 text-left text-[13.5px] font-medium text-foreground hover:bg-subtle"
                   >
-                    <span className="flex items-center gap-2">
-                      <FolderSimple className="h-4 w-4 primary-text" weight="duotone" />
-                      {name}
-                    </span>
-                    <CaretRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    <FolderSimple className="h-4 w-4 primary-text" weight="duotone" />
+                    <span>{name}</span>
                   </button>
                 ))}
                 {backendOnline && (pickerDirs[`${picker.storageId}:${picker.path}`] || []).length === 0 && (
-                  <div className="py-8 text-center text-[12.5px] text-muted-foreground">当前目录下暂无子文件夹</div>
+                  <div className="px-4 py-6 text-center text-[12.5px] text-muted-foreground">该目录下暂无子文件夹</div>
                 )}
               </div>
-              <div className="flex gap-2">
-                <KInput value={newDirName} onChange={e => setNewDirName(e.target.value)} placeholder="在此处新建文件夹..." />
+              <div className="flex flex-wrap items-center gap-2">
+                <KInput
+                  className="flex-1 min-w-[160px]"
+                  placeholder="输入名称并新建子目录"
+                  value={newDirName}
+                  onChange={e => setNewDirName(e.target.value)}
+                />
                 <KButton
                   variant="outline"
+                  size="sm"
                   onClick={async () => {
-                    const v = newDirName.trim()
-                    if (!v) return
-                    const full = (picker.path === '/' ? '' : picker.path) + '/' + v
+                    const nm = newDirName.trim()
+                    if (!nm) return
+                    const np = picker.path === '/' ? `/${nm}` : `${picker.path}/${nm}`
                     if (backendOnline) {
-                      try { await api.mkdir(picker.storageId, full) } catch (e: any) { toast.error(`新建失败：${e.message}`); return }
+                      try {
+                        await api.mkdir(picker.storageId, np)
+                        setPicker(p => p ? { ...p, path: np } : null)
+                      } catch (e: any) { toast.error(e.message); return }
+                    } else {
+                      setPicker(p => p ? { ...p, path: np } : null)
                     }
-                    setPickerDirs(prev => ({ ...prev, [picker.path]: [v, ...(prev[picker.path] || [])] }))
                     setNewDirName('')
-                    toast.success(`已新建文件夹「${v}」`)
+                    toast.success(`已创建目录 ${np}`)
                   }}
                 >
                   新建
                 </KButton>
-              </div>
-              <div className="flex justify-end">
-                <KButton
-                  variant="primary"
-                  onClick={() => {
-                    if (picker.field === 'src') setDraft(d => ({ ...d, srcPath: picker.path }))
-                    else if (picker.field === 'mid') setDraft(d => ({ ...d, midPath: picker.path }))
-                    else setDraft(d => ({ ...d, dstPath: picker.path }))
-                    setPicker(null)
-                  }}
-                >
-                  选定当前目录
+                <KButton variant="primary" size="sm" onClick={() => selectPickerPath(picker.path)}>
+                  选择此目录
                 </KButton>
               </div>
             </div>
-          ) : tab === 'basic' ? (
-            <div className="space-y-3">
-              <div className="space-y-1">
+          ) : activeNode === 'basic' ? (
+            <div className="space-y-5">
+              {/* Quick workflow presets */}
+              <div className="space-y-2">
+                <div className="text-[12px] font-medium text-muted-foreground">快速套用工作流模板（可选）</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <button
+                    type="button"
+                    onClick={() => applyPreset(['strm_gen', 'sidecar_sync', 'media_refresh'], '网盘 STRM 入库')}
+                    className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                  >
+                    <div className="text-[12.5px] font-semibold text-foreground">网盘 STRM 入库</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">STRM → 元数据 → 刷新</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset(['file_sync', 'strm_gen', 'metadata_scrape', 'media_refresh'], '同步 + 刮削')}
+                    className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                  >
+                    <div className="text-[12.5px] font-semibold text-foreground">同步 + 刮削</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">同步 → STRM → 刮削</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset(['strm_gen', 'metadata_complete', 'metadata_zh', 'media_refresh'], '补全汉化')}
+                    className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                  >
+                    <div className="text-[12.5px] font-semibold text-foreground">补全 + 汉化</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">STRM → 补全 → 汉化</div>
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
                 <label className="text-[12.5px] font-medium text-muted-foreground">任务名称</label>
                 <KInput
                   value={draft.name}
                   onChange={e => setDraft(d => ({ ...d, name: e.target.value }))}
-                  placeholder="例如：movie 或 4K 电影归档"
+                  placeholder="例如：4K 电影自动入库"
                 />
               </div>
 
-              <div className="space-y-2">
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">扫描路径（来源存储与目录）</label>
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">来源存储与目录</label>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-[140px_minmax(0,1fr)_auto]">
-                    <KSelect value={draft.srcStorage} onValueChange={v => setDraft(d => ({ ...d, srcStorage: v }))} options={storageOpts} />
-                    <KInput className="font-mono text-[12px]" value={draft.srcPath} onChange={e => setDraft(d => ({ ...d, srcPath: e.target.value }))} />
-                    <KButton variant="outline" onClick={() => setPicker({ field: 'src', storageId: draft.srcStorage, path: draft.srcPath || '/' })}>浏览</KButton>
+                    <KSelect
+                      value={draft.srcStorage}
+                      onValueChange={v => setDraft(d => ({ ...d, srcStorage: v }))}
+                      options={storageOpts}
+                      footerAction={{ label: '+ 管理存储...', onClick: () => { closeTaskModal(); setRoute('settings') } }}
+                    />
+                    <KInput
+                      className="font-mono text-[12.5px]"
+                      value={draft.srcPath}
+                      onChange={e => setDraft(d => ({ ...d, srcPath: e.target.value }))}
+                      placeholder="/媒体下载/电影"
+                    />
+                    <KButton variant="outline" onClick={() => openPicker('src')}>浏览</KButton>
                   </div>
                 </div>
 
                 {hasBackup && hasStrm && (
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">备份中转云盘目录</label>
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">中转网盘与目录（同步完成后再生成 STRM）</label>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-[140px_minmax(0,1fr)_auto]">
                       <KSelect value={draft.midStorage} onValueChange={v => setDraft(d => ({ ...d, midStorage: v }))} options={storageOpts} />
-                      <KInput className="font-mono text-[12px]" value={draft.midPath} onChange={e => setDraft(d => ({ ...d, midPath: e.target.value }))} />
-                      <KButton variant="outline" onClick={() => setPicker({ field: 'mid', storageId: draft.midStorage, path: draft.midPath || '/' })}>浏览</KButton>
+                      <KInput className="font-mono text-[12.5px]" value={draft.midPath} onChange={e => setDraft(d => ({ ...d, midPath: e.target.value }))} placeholder="/影视归档" />
+                      <KButton variant="outline" onClick={() => openPicker('mid')}>浏览</KButton>
                     </div>
                   </div>
                 )}
 
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <label className="text-[12.5px] font-medium text-muted-foreground">
-                    {hasStrm ? 'STRM 输出目录' : '目标同步目录'}
+                    {hasStrm ? '输出目录（STRM 与元数据位置）' : '目标存储与目录'}
                   </label>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-[140px_minmax(0,1fr)_auto]">
                     <KSelect value={draft.dstStorage} onValueChange={v => setDraft(d => ({ ...d, dstStorage: v }))} options={storageOpts} />
-                    <KInput className="font-mono text-[12px]" value={draft.dstPath} onChange={e => setDraft(d => ({ ...d, dstPath: e.target.value }))} />
-                    <KButton variant="outline" onClick={() => setPicker({ field: 'dst', storageId: draft.dstStorage, path: draft.dstPath || '/' })}>浏览</KButton>
+                    <KInput className="font-mono text-[12.5px]" value={draft.dstPath} onChange={e => setDraft(d => ({ ...d, dstPath: e.target.value }))} placeholder="/strm/电影" />
+                    <KButton variant="outline" onClick={() => openPicker('dst')}>浏览</KButton>
                   </div>
                 </div>
               </div>
 
-              <div className="space-y-2 pt-1">
-                <label className="text-[12.5px] font-medium text-muted-foreground">执行时间</label>
+              <div className="space-y-2.5">
+                <label className="text-[12.5px] font-medium text-muted-foreground">触发方式</label>
                 <KTabs
-                  layoutId="tm-sched-thumb"
                   fullWidth
+                  layoutId="task-sched-tabs"
                   value={draft.scheduleMode}
                   onValueChange={v => {
-                    const sm = v as ScheduleMode
-                    setDraft(d => ({
-                      ...d,
-                      scheduleMode: sm,
-                      scheduleText: sm === 'interval' ? '每 30 分钟' : sm === 'cron' ? '每天 03:17' : sm === 'watch' ? '实时监听' : 'Webhook 触发',
-                      cronExpr: sm === 'interval' ? INTERVAL_CRON['每 30 分钟'] : sm === 'cron' ? (d.cronExpr || '17 3 * * *') : '',
-                    }))
+                    const m = v as ScheduleMode
+                    if (m === 'interval') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每 30 分钟', cronExpr: '*/30 * * * *' }))
+                    else if (m === 'cron') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每天 03:17', cronExpr: '17 3 * * *' }))
+                    else if (m === 'watch') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '实时监听' }))
+                    else setDraft(d => ({ ...d, scheduleMode: m, scheduleText: 'Webhook' }))
                   }}
                   items={[
                     { value: 'interval', label: '固定间隔' },
@@ -529,30 +734,30 @@ export function TaskModal() {
                   ]}
                 />
                 {draft.scheduleMode === 'interval' && (
-                  <div className="w-52">
-                    <KSelect
-                      value={draft.scheduleText}
-                      onValueChange={v => setDraft(d => ({ ...d, scheduleText: v, cronExpr: INTERVAL_CRON[v] || '*/30 * * * *' }))}
-                      options={[
-                        { value: '每 15 分钟', label: '每 15 分钟' },
-                        { value: '每 30 分钟', label: '每 30 分钟' },
-                        { value: '每 2 小时', label: '每 2 小时' },
-                        { value: '每 6 小时', label: '每 6 小时' },
-                      ]}
-                    />
+                  <div className="flex flex-wrap gap-2 pt-0.5">
+                    {Object.keys(INTERVAL_CRON).map(opt => (
+                      <KButton
+                        key={opt}
+                        variant={draft.scheduleText === opt ? 'primary' : 'outline'}
+                        size="sm"
+                        onClick={() => setDraft(d => ({ ...d, scheduleText: opt, cronExpr: INTERVAL_CRON[opt] }))}
+                      >
+                        {opt}
+                      </KButton>
+                    ))}
                   </div>
                 )}
                 {draft.scheduleMode === 'cron' && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="w-32">
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <div className="w-28">
                       <KSelect
                         value={cronDay}
-                        onValueChange={day => {
-                          setCronDay(day)
+                        onValueChange={v => {
+                          setCronDay(v)
                           const timePart = (draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]
                           const [hh, mm] = timePart.split(':').map(Number)
-                          const dow = day === '每周一' ? '1' : day === '每周五' ? '5' : '*'
-                          setDraft(d => ({ ...d, scheduleText: `${day} ${timePart}`, cronExpr: `${mm || 0} ${hh || 3} * * ${dow}` }))
+                          const dow = v === '每周一' ? '1' : v === '每周五' ? '5' : '*'
+                          setDraft(d => ({ ...d, scheduleText: `${v} ${timePart}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
                         }}
                         options={[
                           { value: '每天', label: '每天执行' },
@@ -565,30 +770,33 @@ export function TaskModal() {
                       className="w-24 num"
                       value={(draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]}
                       onChange={e => {
-                        const val = e.target.value
-                        const m = val.match(/^(\d{1,2}):(\d{1,2})$/)
-                        const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
-                        setDraft(d => ({
-                          ...d,
-                          scheduleText: `${cronDay} ${val}`,
-                          cronExpr: m ? `${Number(m[2]) % 60} ${Number(m[1]) % 24} * * ${dow}` : d.cronExpr,
-                        }))
+                        const raw = e.target.value
+                        const m = raw.match(/^(\d{1,2}):(\d{2})$/)
+                        if (m) {
+                          const hh = Math.min(23, Math.max(0, Number(m[1])))
+                          const mm = Math.min(59, Math.max(0, Number(m[2])))
+                          const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
+                          setDraft(d => ({ ...d, scheduleText: `${cronDay} ${raw}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
+                        } else {
+                          setDraft(d => ({ ...d, scheduleText: `${cronDay} ${raw}` }))
+                        }
                       }}
                     />
                     <KButton
                       variant="outline"
+                      size="sm"
                       onClick={() => {
                         const h = String(Math.floor(Math.random() * 4) + 1).padStart(2, '0')
                         const m = String(Math.floor(Math.random() * 59)).padStart(2, '0')
                         setCronDay('每天')
                         setDraft(d => ({ ...d, scheduleText: `每天 ${h}:${m}`, cronExpr: `${Number(m)} ${Number(h)} * * *` }))
-                        toast.success(`已生成错峰随机时间 ${h}:${m}`)
+                        toast.success(`已生成错峰时间 ${h}:${m}`)
                       }}
                     >
                       <DiceFive className="h-3.5 w-3.5" /> 随机时间
                     </KButton>
                     <button type="button" onClick={() => setAdvCron(v => !v)} className="ml-auto text-[12px] primary-text hover:underline">
-                      {advCron ? '收起 Cron' : '高级定时表达式（Cron）'}
+                      {advCron ? '收起表达式' : '高级 Cron'}
                     </button>
                     {advCron && (
                       <KInput className="mt-1 font-mono text-[12.5px]" value={draft.cronExpr} onChange={e => setDraft(d => ({ ...d, cronExpr: e.target.value }))} />
@@ -601,565 +809,484 @@ export function TaskModal() {
                     <span>
                       {draft.scheduleMode === 'watch'
                         ? '实时监测本地目录变化，等待 5 秒文件稳定后自动增量处理。'
-                        : '配合 Quark-Auto-Save (QAS)、CloudSaver、CloudDrive2、MoviePilot 或油猴脚本，转存即自动触发。'}
+                        : '配合 Quark-Auto-Save (QAS)、CloudSaver、CloudDrive2、MoviePilot 或油猴脚本自动触发。'}
                     </span>
                   </div>
                 )}
               </div>
 
-              {/* Quick flow summary */}
-              <div className="rounded-xl border border-border bg-subtle px-3.5 py-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
-                    <span>已选模块：</span>
-                    {draft.modules.filter(m => m.enabled).map((m, idx, arr) => {
-                      const def = catalog.find(c => c.type === m.type)
-                      return (
-                        <React.Fragment key={m.id}>
-                          <span className="font-medium text-foreground">{def?.short || m.type}</span>
-                          {idx < arr.length - 1 && <ArrowRight className="h-3 w-3 opacity-50" />}
-                        </React.Fragment>
-                      )
-                    })}
-                  </div>
-                  <button type="button" onClick={() => setTab('modules')} className="text-[12px] font-medium primary-text hover:underline">
-                    去调整模块 →
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : tab === 'modules' ? (
-            <div className="space-y-3">
-              {/* Quick presets */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[12.5px] text-muted-foreground">按顺序依次执行，点击模块标题展开配置</span>
-                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                  <button type="button" onClick={() => applyPreset(['strm_gen'])} className="rounded-md border border-border bg-card px-2 py-1 text-muted-foreground hover:bg-muted hover:text-foreground">仅生成 STRM</button>
-                  <button type="button" onClick={() => applyPreset(['strm_gen', 'sidecar_sync', 'media_refresh'])} className="rounded-md border border-border bg-card px-2 py-1 text-muted-foreground hover:bg-muted hover:text-foreground">STRM + 刷新</button>
-                  <button type="button" onClick={() => applyPreset(['file_sync', 'strm_gen', 'sidecar_sync', 'metadata_scrape', 'media_refresh'])} className="rounded-md border border-primary/40 bg-primary-soft px-2 py-1 primary-text">全流程归档</button>
-                </div>
-              </div>
-
-              {/* Ordered module cards */}
-              <div className="space-y-2">
-                {draft.modules.map((mod, idx) => {
-                  const def = catalog.find(c => c.type === mod.type)
-                  const isOpen = expandedModId === mod.id
-                  return (
-                    <div
-                      key={mod.id}
-                      className={cn(
-                        'overflow-hidden rounded-xl border transition-colors',
-                        mod.enabled ? 'border-border bg-card' : 'border-border/60 bg-subtle/50 opacity-75',
-                      )}
-                    >
-                      <div className="flex items-center gap-2 px-3 py-2.5">
-                        <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-subtle text-[11.5px] font-semibold num text-muted-foreground">
-                          {idx + 1}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedModId(isOpen ? null : mod.id)}
-                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                        >
-                          <ModuleIcon type={mod.type} className="h-4 w-4 shrink-0 primary-text" />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-[13.5px] font-medium text-foreground">{def?.name || mod.type}</div>
-                            <div className="truncate text-[11.5px] text-muted-foreground">{def?.desc}</div>
-                          </div>
-                        </button>
-                        <div className="flex shrink-0 items-center gap-0.5">
-                          <button type="button" title="上移" disabled={idx === 0} onClick={() => moveModule(idx, -1)} className="grid h-7 w-7 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30">
-                            <ArrowUp className="h-3.5 w-3.5" />
-                          </button>
-                          <button type="button" title="下移" disabled={idx === draft.modules.length - 1} onClick={() => moveModule(idx, 1)} className="grid h-7 w-7 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30">
-                            <ArrowDown className="h-3.5 w-3.5" />
-                          </button>
-                          <KSwitch
-                            checked={mod.enabled}
-                            onCheckedChange={v => setDraft(d => ({ ...d, modules: d.modules.map(m => (m.id === mod.id ? { ...m, enabled: v } : m)) }))}
-                          />
-                          <button type="button" title="移除模块" onClick={() => removeModule(mod.id)} className="ml-0.5 grid h-7 w-7 place-items-center rounded-md text-muted-foreground hover:bg-[hsl(var(--destructive-soft))] hover:text-[hsl(var(--destructive))]">
-                            <Trash className="h-3.5 w-3.5" />
-                          </button>
-                          <button type="button" title={isOpen ? '收起' : '展开配置'} onClick={() => setExpandedModId(isOpen ? null : mod.id)} className="grid h-7 w-7 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground">
-                            <CaretDown className={cn('h-3.5 w-3.5 transition-transform duration-150', isOpen && 'rotate-180')} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {isOpen && (
-                        <div className="anim-acc border-t border-border/70 bg-subtle/40 px-4 py-3.5">
-                          {mod.type === 'strm_gen' && (
-                            <div className="space-y-3">
-                              <div className="space-y-1.5">
-                                <label className="text-[12.5px] font-medium text-muted-foreground">STRM 生成模式（决定 .strm 文件里写什么地址）</label>
-                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                  {(['fileid', 'path', 'direct', 'custom'] as const).map(fmt => {
-                                    const active = (mod.config.format || 'fileid') === fmt
-                                    const info = STRM_MODE_INFO[fmt]
-                                    return (
-                                      <button
-                                        key={fmt}
-                                        type="button"
-                                        onClick={() => updateModuleConfig(mod.id, { format: fmt })}
-                                        className={cn(
-                                          'rounded-lg border p-2.5 text-left transition-colors',
-                                          active ? 'border-primary bg-primary-soft/65' : 'border-border bg-card hover:bg-subtle',
-                                        )}
-                                      >
-                                        <div className="text-[12.5px] font-semibold text-foreground">{info.label}</div>
-                                        <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{info.desc}</div>
-                                      </button>
-                                    )
-                                  })}
-                                </div>
-                              </div>
-
-                              {(mod.config.format || 'fileid') === 'custom' && (
-                                <KInput
-                                  className="font-mono text-[12px]"
-                                  placeholder="例如：https://media.yourdomain.com 或 /mnt/cloud"
-                                  value={mod.config.customBase || ''}
-                                  onChange={e => updateModuleConfig(mod.id, { customBase: e.target.value })}
-                                />
-                              )}
-
-                              <div className="space-y-1">
-                                <label className="text-[11.5px] text-muted-foreground">覆盖默认服务地址（可选，留空继承全局基础地址）</label>
-                                <KInput
-                                  className="font-mono text-[12px]"
-                                  placeholder="留空继承全局基础地址"
-                                  value={mod.config.overrideServer || ''}
-                                  onChange={e => updateModuleConfig(mod.id, { overrideServer: e.target.value })}
-                                />
-                              </div>
-
-                              <div className="space-y-1">
-                                <div className="text-[11.5px] text-muted-foreground">文件内容预览</div>
-                                <div className="truncate rounded-lg border border-border bg-card px-3 py-1.5 font-mono text-[11.5px] text-foreground/85">
-                                  {renderStrmPreview(mod.config)}
-                                </div>
-                              </div>
-
-                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                <div className="space-y-1">
-                                  <label className="text-[12px] font-medium text-muted-foreground">更新方式</label>
-                                  <KTabs
-                                    fullWidth
-                                    value={mod.config.updateMode || 'incremental'}
-                                    onValueChange={v => updateModuleConfig(mod.id, { updateMode: v })}
-                                    items={[
-                                      { value: 'incremental', label: '增量生成' },
-                                      { value: 'sync', label: '同步生成' },
-                                    ]}
-                                  />
-                                  <p className="text-[11px] text-muted-foreground">
-                                    {(mod.config.updateMode || 'incremental') === 'incremental'
-                                      ? '仅新增文件，不删除远端已不存在的 .strm。'
-                                      : '跟随远端清理失效 .strm（受五重防误删保护）。'}
-                                  </p>
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[12px] font-medium text-muted-foreground">目录结构</label>
-                                  <KTabs
-                                    fullWidth
-                                    value={mod.config.structure || 'tree'}
-                                    onValueChange={v => updateModuleConfig(mod.id, { structure: v })}
-                                    items={[
-                                      { value: 'tree', label: '保持原目录' },
-                                      { value: 'flat', label: '平铺根目录' },
-                                    ]}
-                                  />
-                                </div>
-                              </div>
-
-                              <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                                <SwitchRow title="目录时间检查" desc="跳过未变动目录，大幅提速" checked={mod.config.dirTimeCheck !== false} onCheckedChange={v => updateModuleConfig(mod.id, { dirTimeCheck: v })} />
-                                <SwitchRow title="URL 编码" desc="兼容中文、# 与 % 等特殊符号" checked={mod.config.urlEncode !== false} onCheckedChange={v => updateModuleConfig(mod.id, { urlEncode: v })} />
-                                <SwitchRow title="BDMV 蓝光原盘合并" desc="自动选取最大 .m2ts 生成主文件" checked={mod.config.bdmvMerge !== false} onCheckedChange={v => updateModuleConfig(mod.id, { bdmvMerge: v })} />
-                                <SwitchRow title="覆盖已有 STRM" checked={Boolean(mod.config.overwrite)} onCheckedChange={v => updateModuleConfig(mod.id, { overwrite: v })} />
-                                {(mod.config.updateMode || 'incremental') === 'sync' && (
-                                  <SwitchRow title="保留本地刮削的文件" desc="避免误删 Emby/Kodi 生成的海报与 NFO" checked={mod.config.keepLocalAsset !== false} onCheckedChange={v => updateModuleConfig(mod.id, { keepLocalAsset: v })} />
-                                )}
-                              </div>
-
-                              {/* Optional per-task plugin overrides */}
-                              <div className="rounded-lg border border-border bg-card">
-                                <button
-                                  type="button"
-                                  onClick={() => setPluginOvOpen(v => !v)}
-                                  className="flex w-full items-center justify-between px-3 py-2 text-left text-[12.5px] font-medium text-foreground"
-                                >
-                                  <span>任务级插件覆盖（可选，默认继承全局插件设置）</span>
-                                  <CaretDown className={cn('h-3.5 w-3.5 text-muted-foreground transition-transform', pluginOvOpen && 'rotate-180')} />
-                                </button>
-                                {pluginOvOpen && (
-                                  <div className="grid grid-cols-1 gap-1.5 border-t border-border/70 p-3 sm:grid-cols-2">
-                                    {extensions.map(ext => {
-                                      const ov = draft.pluginOverrides?.[ext.id]
-                                      const enabled = ov && typeof ov.enabled === 'boolean' ? ov.enabled : ext.enabled
-                                      return (
-                                        <div key={ext.id} className="flex items-center justify-between rounded-md bg-subtle px-2.5 py-1.5 text-[12px]">
-                                          <span className="truncate">{ext.name}</span>
-                                          <KSwitch
-                                            checked={enabled}
-                                            onCheckedChange={v =>
-                                              setDraft(d => ({
-                                                ...d,
-                                                pluginOverrides: {
-                                                  ...(d.pluginOverrides || {}),
-                                                  [ext.id]: { ...(d.pluginOverrides?.[ext.id] || {}), enabled: v },
-                                                },
-                                              }))
-                                            }
-                                          />
-                                        </div>
-                                      )
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          )}
-
-                          {mod.type === 'file_sync' && (
-                            <div className="space-y-3">
-                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                <div className="space-y-1">
-                                  <label className="text-[12px] font-medium text-muted-foreground">写入方式</label>
-                                  <KSelect
-                                    value={mod.config.writeMode || 'copy'}
-                                    onValueChange={v => updateModuleConfig(mod.id, { writeMode: v })}
-                                    options={[
-                                      { value: 'copy', label: '常规复制' },
-                                      { value: 'hardlink', label: '硬链接（省空间）' },
-                                      { value: 'symlink', label: '软链接' },
-                                    ]}
-                                  />
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[12px] font-medium text-muted-foreground">并发线程数</label>
-                                  <KInput type="number" min={1} max={8} className="num" value={mod.config.threads ?? 2} onChange={e => updateModuleConfig(mod.id, { threads: Number(e.target.value) })} />
-                                </div>
-                              </div>
-                              <div className="grid grid-cols-2 gap-2">
-                                {([
-                                  ['ifMissing', '目标不存在时同步'],
-                                  ['ifSizeDiff', '文件大小不同时同步'],
-                                  ['ifNewer', '源文件更新时同步'],
-                                  ['forceOverwrite', '强制覆盖已有文件'],
-                                ] as const).map(([k, lbl]) => (
-                                  <label key={k} className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12px]">
-                                    <KCheckbox checked={Boolean(mod.config[k])} onCheckedChange={v => updateModuleConfig(mod.id, { [k]: v })} />
-                                    <span className="truncate">{lbl}</span>
-                                  </label>
-                                ))}
-                              </div>
-                              <SwitchRow title="慢速存储兼容模式" desc="拉长单文件超时并建议并发为 1" checked={Boolean(mod.config.slowMode)} onCheckedChange={v => updateModuleConfig(mod.id, { slowMode: v })} />
-                            </div>
-                          )}
-
-                          {mod.type === 'sidecar_sync' && (
-                            <div className="space-y-2.5">
-                              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                                {([
-                                  ['sub', '字幕 (.srt/.ass)'],
-                                  ['img', '图片 (.jpg/.png)'],
-                                  ['nfo', 'NFO 信息'],
-                                  ['other', '其他自定义后缀'],
-                                ] as const).map(([k, lbl]) => (
-                                  <label key={k} className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12px]">
-                                    <KCheckbox checked={Boolean(mod.config[k])} onCheckedChange={v => updateModuleConfig(mod.id, { [k]: v })} />
-                                    <span className="truncate">{lbl}</span>
-                                  </label>
-                                ))}
-                              </div>
-                              <SwitchRow title="覆盖本地已有同名附属文件" checked={Boolean(mod.config.overwrite)} onCheckedChange={v => updateModuleConfig(mod.id, { overwrite: v })} />
-                            </div>
-                          )}
-
-                          {mod.type === 'metadata_scrape' && (
-                            <div className="space-y-2.5">
-                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                <div className="space-y-1">
-                                  <label className="text-[12px] font-medium text-muted-foreground">识别来源</label>
-                                  <KSelect
-                                    value={mod.config.source || 'tmdb'}
-                                    onValueChange={v => updateModuleConfig(mod.id, { source: v })}
-                                    options={[
-                                      { value: 'tmdb', label: 'TMDB 影视库' },
-                                      { value: 'bangumi', label: 'Bangumi 番剧库' },
-                                    ]}
-                                  />
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[12px] font-medium text-muted-foreground">优先语言</label>
-                                  <KSelect
-                                    value={mod.config.lang || 'zh-CN'}
-                                    onValueChange={v => updateModuleConfig(mod.id, { lang: v })}
-                                    options={[
-                                      { value: 'zh-CN', label: '简体中文' },
-                                      { value: 'zh-TW', label: '繁体中文' },
-                                      { value: 'ja-JP', label: '日文原名' },
-                                    ]}
-                                  />
-                                </div>
-                              </div>
-                              <SwitchRow title="写入标准 NFO 文件" checked={mod.config.writeNfo !== false} onCheckedChange={v => updateModuleConfig(mod.id, { writeNfo: v })} />
-                              <SwitchRow title="下载海报与背景图" checked={mod.config.downloadPoster !== false} onCheckedChange={v => updateModuleConfig(mod.id, { downloadPoster: v })} />
-                              <SwitchRow title="保留本地已有刮削文件不覆盖" checked={mod.config.keepExisting !== false} onCheckedChange={v => updateModuleConfig(mod.id, { keepExisting: v })} />
-                            </div>
-                          )}
-
-                          {mod.type === 'cover_extract' && (
-                            <div className="space-y-2.5">
-                              <SwitchRow title="优先使用网盘缩略图" desc="支持光鸭云盘等带预览图的驱动" checked={mod.config.preferCloudThumb !== false} onCheckedChange={v => updateModuleConfig(mod.id, { preferCloudThumb: v })} />
-                              <SwitchRow title="无缩略图时自动截取视频画面" desc="需系统已安装 ffmpeg" checked={mod.config.ffmpegFallback !== false} onCheckedChange={v => updateModuleConfig(mod.id, { ffmpegFallback: v })} />
-                              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                                <div className="space-y-1">
-                                  <label className="text-[12px] text-muted-foreground">截取秒数</label>
-                                  <KInput value={mod.config.sec || '12'} onChange={e => updateModuleConfig(mod.id, { sec: e.target.value })} />
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[12px] text-muted-foreground">宽度 (px)</label>
-                                  <KInput value={mod.config.width || '640'} onChange={e => updateModuleConfig(mod.id, { width: e.target.value })} />
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[12px] text-muted-foreground">封面文件名模板</label>
-                                  <KInput className="font-mono text-[12px]" value={mod.config.template || '{name}.jpg'} onChange={e => updateModuleConfig(mod.id, { template: e.target.value })} />
-                                </div>
-                              </div>
-                            </div>
-                          )}
-
-                          {mod.type === 'filename_fix' && (
-                            <div className="space-y-2.5">
-                              <div className="space-y-1">
-                                <label className="text-[12px] text-muted-foreground">非法字符替换为</label>
-                                <KInput className="w-32" value={mod.config.replace || '_'} onChange={e => updateModuleConfig(mod.id, { replace: e.target.value })} />
-                              </div>
-                              <SwitchRow title="自动去除首尾空格" checked={mod.config.trim !== false} onCheckedChange={v => updateModuleConfig(mod.id, { trim: v })} />
-                              <SwitchRow title="超长文件名自动截断（230 字节内）" desc="自动缩短过长文件名，保留海报（-poster）与字幕语言（.zh-CN）后缀" checked={mod.config.compatTruncate !== false} onCheckedChange={v => updateModuleConfig(mod.id, { compatTruncate: v })} />
-                            </div>
-                          )}
-
-                          {mod.type === 'media_refresh' && (
-                            <div className="space-y-3">
-                              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                                {serverNames.map(srv => {
-                                  const list: string[] = Array.isArray(mod.config.servers) ? mod.config.servers : []
-                                  const checked = list.includes(srv)
-                                  return (
-                                    <label key={srv} className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12px]">
-                                      <KCheckbox
-                                        checked={checked}
-                                        onCheckedChange={() =>
-                                          updateModuleConfig(mod.id, {
-                                            servers: checked ? list.filter(x => x !== srv) : [...list, srv],
-                                          })
-                                        }
-                                      />
-                                      <span>{srv}</span>
-                                    </label>
-                                  )
-                                })}
-                              </div>
-                              <KTabs
-                                fullWidth
-                                value={mod.config.mode || 'targeted'}
-                                onValueChange={v => updateModuleConfig(mod.id, { mode: v })}
-                                items={[
-                                  { value: 'targeted', label: '仅刷新变动目录' },
-                                  { value: 'library', label: '刷新整个媒体库' },
-                                ]}
-                              />
-                            </div>
-                          )}
-
-                          {mod.type === 'source_cleanup' && (
-                            <div className="space-y-3">
-                              {(!hasBackup || storages.find(s => s.id === draft.srcStorage)?.type !== 'local') && (
-                                <div className="rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3 py-2 text-[12px] warning-text">
-                                  提示：仅当任务同时启用「文件备份同步」且来源存储为「本地存储」时，源文件才会进入复核清理队列。
-                                </div>
-                              )}
-                              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                <div className="space-y-1">
-                                  <label className="text-[12px] text-muted-foreground">延迟天数（0 为立即进入复核）</label>
-                                  <KInput type="number" min={0} className="num" value={mod.config.cleanDays ?? 7} onChange={e => updateModuleConfig(mod.id, { cleanDays: Number(e.target.value) })} />
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[12px] text-muted-foreground">计时基准</label>
-                                  <KSelect
-                                    value={mod.config.cleanBase || 'synced'}
-                                    onValueChange={v => updateModuleConfig(mod.id, { cleanBase: v })}
-                                    options={[
-                                      { value: 'synced', label: '按同步完成时间' },
-                                      { value: 'created', label: '按文件创建时间' },
-                                    ]}
-                                  />
-                                </div>
-                              </div>
-                              <SwitchRow title="清理空上级目录（最多向上 2 层）" checked={mod.config.removeEmptyParent !== false} onCheckedChange={v => updateModuleConfig(mod.id, { removeEmptyParent: v })} />
-                              <SwitchRow title="强制删除非空上级目录" desc="高风险：可能误删同目录字幕或海报" danger checked={Boolean(mod.config.forceRemoveNonEmpty)} onCheckedChange={v => updateModuleConfig(mod.id, { forceRemoveNonEmpty: v })} />
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-
-              {/* Extensible "+ Add Module" picker */}
-              {!addMenuOpen ? (
-                <button
-                  type="button"
-                  onClick={() => setAddMenuOpen(true)}
-                  className="pressable flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-primary/50 bg-primary-soft/35 py-2.5 text-[13px] font-medium primary-text hover:bg-primary-soft/65"
-                >
-                  <Plus className="h-4 w-4" weight="bold" />
-                  <span>添加模块</span>
-                </button>
-              ) : (
-                <div className="anim-acc space-y-3 rounded-xl border border-primary/40 bg-subtle/60 p-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[13px] font-semibold text-foreground">选择要添加的执行模块</span>
-                    <button type="button" onClick={() => setAddMenuOpen(false)} className="text-[12px] text-muted-foreground hover:text-foreground">
-                      收起
-                    </button>
-                  </div>
-                  {groupedCatalog.map(grp => (
-                    <div key={grp.cat} className="space-y-1.5">
-                      <div className="text-[11.5px] font-medium text-muted-foreground">{grp.label}</div>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {grp.items.map(item => {
-                          const exists = draft.modules.some(m => m.type === item.type)
-                          return (
-                            <button
-                              key={item.type}
-                              type="button"
-                              disabled={exists}
-                              onClick={() => addModule(item)}
-                              className="pressable flex items-start gap-2.5 rounded-lg border border-border bg-card p-2.5 text-left hover:border-primary/60 hover:bg-primary-soft/35 disabled:cursor-not-allowed disabled:opacity-45"
-                            >
-                              <ModuleIcon type={item.type} className="mt-0.5 h-4 w-4 shrink-0 primary-text" />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
-                                  <span>{item.name}</span>
-                                  {exists && <span className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">已添加</span>}
-                                </div>
-                                <div className="line-clamp-2 text-[11px] text-muted-foreground">{item.desc}</div>
-                              </div>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          ) : tab === 'filter' ? (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">媒体文件最小体积</label>
-                  <div className="grid grid-cols-[1fr_76px] gap-1.5">
-                    <KInput className="num" placeholder="不限" value={draft.filter.minSize} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, minSize: e.target.value } }))} />
-                    <KSelect value={draft.filter.minUnit} onValueChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, minUnit: v as 'KB' | 'MB' | 'GB' } }))} options={[{ value: 'KB', label: 'KB' }, { value: 'MB', label: 'MB' }, { value: 'GB', label: 'GB' }]} />
-                  </div>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">媒体文件最大体积</label>
-                  <div className="grid grid-cols-[1fr_76px] gap-1.5">
-                    <KInput className="num" placeholder="不限" value={draft.filter.maxSize} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, maxSize: e.target.value } }))} />
-                    <KSelect value={draft.filter.maxUnit} onValueChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, maxUnit: v as 'MB' | 'GB' } }))} options={[{ value: 'MB', label: 'MB' }, { value: 'GB', label: 'GB' }]} />
-                  </div>
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-[12.5px] font-medium text-muted-foreground">文件后缀过滤</label>
-                <KTabs
-                  layoutId="tm-ext-thumb"
-                  fullWidth
-                  value={draft.filter.extMode}
-                  onValueChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, extMode: v as 'all' | 'include' | 'exclude' } }))}
-                  items={[
-                    { value: 'all', label: '继承全局' },
-                    { value: 'include', label: '仅包含' },
-                    { value: 'exclude', label: '排除' },
-                  ]}
-                />
-                {draft.filter.extMode !== 'all' && (
-                  <KInput
-                    className="font-mono text-[12.5px]"
-                    placeholder="例如：mkv, mp4, iso, cas"
-                    value={draft.filter.exts.join(', ')}
-                    onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, exts: e.target.value.split(/[,，]/).map(s => s.trim()).filter(Boolean) } }))}
-                  />
+              <div className="flex items-center justify-between border-t border-border/70 pt-3">
+                <span className="text-[12px] text-muted-foreground">左侧点击任意模块或「+ 添加模块」继续编排</span>
+                {draft.modules.length > 0 && (
+                  <KButton variant="outline" size="sm" onClick={() => setActiveNode(draft.modules[0].id)}>
+                    配置步骤 1 <ArrowRight className="h-3.5 w-3.5" />
+                  </KButton>
                 )}
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">排除路径正则</label>
-                  <KInput className="font-mono text-[12.5px]" placeholder="Sample|Extras|@eaDir" value={draft.filter.ignoreRegex} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, ignoreRegex: e.target.value } }))} />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">文件名跳过关键词</label>
-                  <KInput placeholder="预告片, 花絮, 广告" value={draft.filter.skipKeywords.join(', ')} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, skipKeywords: e.target.value.split(/[,，]/).map(s => s.trim()).filter(Boolean) } }))} />
-                </div>
-              </div>
-              <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">扫描并发</label>
-                  <KInput type="number" min={1} max={16} className="num" value={draft.filter.scanConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">伴随文件并发</label>
-                  <KInput type="number" min={1} max={16} className="num" value={draft.filter.subConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, subConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">请求延时 (ms)</label>
-                  <KInput type="number" min={0} max={10000} className="num" value={draft.filter.delayMs} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, delayMs: Math.max(0, Math.min(10000, Number(e.target.value) || 0)) } }))} />
-                </div>
-              </div>
-              <SwitchRow title="启用随机延时防风控" checked={draft.filter.jitter} onCheckedChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, jitter: v } }))} />
             </div>
-          ) : (
-            <div className="space-y-3">
-              <SwitchRow
-                title="防掉盘保护"
-                desc="本地挂载丢失标识文件时自动暂停任务，防止误删或误写入本地空目录"
-                checked={draft.mountCheck}
-                onCheckedChange={v => setDraft(d => ({ ...d, mountCheck: v }))}
-              />
-              {draft.mountCheck && (
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">挂载标识文件</label>
-                  <KInput className="font-mono text-[12.5px]" value={draft.mountFile} placeholder=".mount_ok" onChange={e => setDraft(d => ({ ...d, mountFile: e.target.value }))} />
+          ) : activeNode === 'add' ? (
+            <div className="space-y-5">
+              <div>
+                <h3 className="text-[15.5px] font-semibold text-foreground">添加工作流模块</h3>
+                <p className="mt-0.5 text-[12.5px] text-muted-foreground">点击任意模块立即添加到当前任务末尾并进入配置，每个规则均可独立编排。</p>
+              </div>
+              {CATEGORY_ORDER.map(cat => {
+                const items = catalog.filter(c => c.category === cat.id || (cat.id === 'notify' && c.category === 'cleanup'))
+                if (!items.length) return null
+                return (
+                  <div key={cat.id} className="space-y-2.5">
+                    <div className="text-[12px] font-semibold text-muted-foreground">{cat.label}</div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {items.map(def => {
+                        const existing = draft.modules.find(m => m.type === def.type)
+                        return (
+                          <button
+                            key={def.type}
+                            type="button"
+                            onClick={() => existing ? setActiveNode(existing.id) : addModule(def)}
+                            className={cn(
+                              'flex items-start gap-3 rounded-xl border p-3 text-left transition-colors',
+                              existing
+                                ? 'border-primary/35 bg-primary-soft/35 hover:bg-primary-soft/55'
+                                : 'border-border bg-card hover:border-primary/45 hover:bg-subtle',
+                            )}
+                          >
+                            <span className={cn('mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg', existing ? 'bg-primary-soft primary-text' : 'bg-muted text-foreground/75')}>
+                              <ModuleIcon type={def.type} className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[13.5px] font-semibold text-foreground">{def.name}</span>
+                                <span className={cn('text-[11px] font-medium', existing ? 'primary-text' : 'text-muted-foreground')}>
+                                  {existing ? '已添加' : '+ 添加'}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">{def.desc}</p>
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : activeMod && activeModDef ? (
+            <div className="space-y-4">
+              {/* Step header */}
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/70 pb-3.5">
+                <div className="flex items-start gap-3 min-w-0">
+                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary-soft primary-text">
+                    <ModuleIcon type={activeMod.type} className="h-5 w-5" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground num">步骤 {activeModIdx + 1}</span>
+                      <h3 className="text-[15.5px] font-semibold text-foreground">{activeModDef.name}</h3>
+                    </div>
+                    <p className="mt-0.5 text-[12.5px] text-muted-foreground">{activeModDef.desc}</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <KSwitch
+                    checked={activeMod.enabled}
+                    onCheckedChange={v => setDraft(d => ({ ...d, modules: d.modules.map(m => (m.id === activeMod.id ? { ...m, enabled: v } : m)) }))}
+                    aria-label="启用此模块"
+                  />
+                  <KButton variant="ghost" size="icon" className="destructive-text" title="移除此模块" onClick={() => removeModule(activeMod.id)}>
+                    <Trash className="h-4 w-4" />
+                  </KButton>
+                </div>
+              </div>
+
+              {/* Module-specific focused config */}
+              {activeMod.type === 'file_sync' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">同步方式</label>
+                      <KSelect
+                        value={activeMod.config.writeMode || 'copy'}
+                        onValueChange={v => updateModuleConfig(activeMod.id, { writeMode: v })}
+                        options={[
+                          { value: 'copy', label: '复制文件（通用）' },
+                          { value: 'hardlink', label: '硬链接（省空间，同盘）' },
+                          { value: 'symlink', label: '软链接' },
+                        ]}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">并发线程数</label>
+                      <KInput
+                        type="number" min={1} max={16} className="num"
+                        value={activeMod.config.threads ?? 2}
+                        onChange={e => updateModuleConfig(activeMod.id, { threads: Math.max(1, Math.min(16, Number(e.target.value) || 2)) })}
+                      />
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="目标缺失时同步" checked={activeMod.config.ifMissing !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { ifMissing: v })} />
+                    <SwitchRow title="大小不同时覆盖" checked={Boolean(activeMod.config.ifSizeDiff)} onCheckedChange={v => updateModuleConfig(activeMod.id, { ifSizeDiff: v })} />
+                    <SwitchRow title="源文件更新时覆盖" checked={activeMod.config.ifNewer !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { ifNewer: v })} />
+                    <SwitchRow title="强制覆盖全部" checked={Boolean(activeMod.config.forceOverwrite)} onCheckedChange={v => updateModuleConfig(activeMod.id, { forceOverwrite: v })} />
+                    <SwitchRow title="慢速限流保护" checked={Boolean(activeMod.config.slowMode)} onCheckedChange={v => updateModuleConfig(activeMod.id, { slowMode: v })} />
+                  </div>
+                  {renderPolicyOverrides()}
                 </div>
               )}
-              <div className="h-px bg-border" />
-              <SwitchRow title="扫描不完整或部分失败时跳过删除" checked={draft.safety.blockOnError} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockOnError: v } }))} />
-              <SwitchRow title="平铺目录重名冲突时跳过删除" checked={draft.safety.blockFlatConflict} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockFlatConflict: v } }))} />
-              <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">单次最大删除比例 (%)</label>
-                  <KInput type="number" min={1} max={100} className="num" value={draft.safety.maxDeletePct} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Math.max(1, Math.min(100, Number(e.target.value) || 30)) } }))} />
+
+              {activeMod.type === 'strm_gen' && (
+                <div className="space-y-3.5">
+                  <div className="space-y-2">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">STRM 生成模式</label>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {(['fileid', 'path', 'direct', 'custom'] as const).map(fk => {
+                        const info = STRM_MODE_INFO[fk]
+                        const selected = (activeMod.config.format || 'fileid') === fk
+                        return (
+                          <button
+                            key={fk}
+                            type="button"
+                            onClick={() => updateModuleConfig(activeMod.id, { format: fk })}
+                            className={cn(
+                              'rounded-xl border p-3 text-left transition-colors',
+                              selected ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
+                            )}
+                          >
+                            <div className={cn('text-[13px] font-semibold', selected ? 'primary-text' : 'text-foreground')}>{info.label}</div>
+                            <p className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">{info.desc}</p>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                  {(activeMod.config.format || 'fileid') === 'custom' && (
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">自定义地址前缀</label>
+                      <KInput className="font-mono text-[12px]" placeholder="https://media.example.com" value={activeMod.config.customBase || ''} onChange={e => updateModuleConfig(activeMod.id, { customBase: e.target.value })} />
+                    </div>
+                  )}
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">覆盖全局服务地址（可选，留空继承）</label>
+                    <KInput className="font-mono text-[12px]" placeholder="留空继承「设置 → 播放与代理」中的基础地址" value={activeMod.config.overrideServer || ''} onChange={e => updateModuleConfig(activeMod.id, { overrideServer: e.target.value })} />
+                  </div>
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 font-mono text-[11.5px] text-foreground/80 break-all">
+                    {buildStrmPreview(activeMod.config)}
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[12px] font-medium text-muted-foreground">更新方式</label>
+                      <KTabs
+                        fullWidth
+                        layoutId={`strm-um-${activeMod.id}`}
+                        value={activeMod.config.updateMode || 'incremental'}
+                        onValueChange={v => updateModuleConfig(activeMod.id, { updateMode: v })}
+                        items={[
+                          { value: 'incremental', label: '增量生成' },
+                          { value: 'sync', label: '同步生成' },
+                        ]}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12px] font-medium text-muted-foreground">目录结构</label>
+                      <KTabs
+                        fullWidth
+                        layoutId={`strm-st-${activeMod.id}`}
+                        value={activeMod.config.structure || 'tree'}
+                        onValueChange={v => updateModuleConfig(activeMod.id, { structure: v })}
+                        items={[
+                          { value: 'tree', label: '保持原目录' },
+                          { value: 'flat', label: '平铺目录' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="目录时间检查" desc="跳过未修改目录，减少网盘 API 请求" checked={activeMod.config.dirTimeCheck !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { dirTimeCheck: v })} />
+                    <SwitchRow title="URL 编码" desc="编码中文与 #/?/% 字符，提升播放器兼容性" checked={activeMod.config.urlEncode !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { urlEncode: v })} />
+                    <SwitchRow title="BDMV 蓝光原盘合并" desc="自动选取最大主片生成单个 STRM" checked={activeMod.config.bdmvMerge !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { bdmvMerge: v })} />
+                    <SwitchRow title="保留本地已有刮削资产" desc="同步删除时保护本地已有的 NFO 与海报" checked={activeMod.config.keepLocalAsset !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { keepLocalAsset: v })} />
+                    <SwitchRow title="覆盖已存在的 STRM 文件" checked={Boolean(activeMod.config.overwrite)} onCheckedChange={v => updateModuleConfig(activeMod.id, { overwrite: v })} />
+                  </div>
+                  {renderPolicyOverrides()}
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">触发保护的文件总数</label>
-                  <KInput type="number" min={1} max={100000} className="num" value={draft.safety.minFileCount} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Math.max(1, Number(e.target.value) || 100) } }))} />
+              )}
+
+              {activeMod.type === 'sidecar_sync' && (
+                <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                  <SwitchRow title="下载字幕文件" desc="srt / ass / ssa / vtt" checked={activeMod.config.sub !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { sub: v })} />
+                  <SwitchRow title="下载海报与背景图" desc="jpg / png / webp" checked={activeMod.config.img !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { img: v })} />
+                  <SwitchRow title="下载 NFO 信息文件" checked={activeMod.config.nfo !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { nfo: v })} />
+                  <SwitchRow title="下载其他伴随文件" checked={Boolean(activeMod.config.other)} onCheckedChange={v => updateModuleConfig(activeMod.id, { other: v })} />
+                  <SwitchRow title="覆盖本地已有文件" checked={Boolean(activeMod.config.overwrite)} onCheckedChange={v => updateModuleConfig(activeMod.id, { overwrite: v })} />
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">连续缺失确认次数</label>
-                  <KInput type="number" min={1} max={20} className="num" value={draft.safety.graceRuns} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Math.max(1, Math.min(20, Number(e.target.value) || 3)) } }))} />
+              )}
+
+              {activeMod.type === 'metadata_scrape' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">识别数据源</label>
+                      <KSelect value={activeMod.config.source || 'tmdb'} onValueChange={v => updateModuleConfig(activeMod.id, { source: v })} options={[{ value: 'tmdb', label: 'TMDB' }, { value: 'bangumi', label: 'Bangumi（番剧）' }]} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">语言</label>
+                      <KSelect value={activeMod.config.lang || 'zh-CN'} onValueChange={v => updateModuleConfig(activeMod.id, { lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }, { value: 'ja-JP', label: '日文原名' }]} />
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="写入标准 NFO 文件" checked={activeMod.config.writeNfo !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { writeNfo: v })} />
+                    <SwitchRow title="下载海报封面" checked={activeMod.config.downloadPoster !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { downloadPoster: v })} />
+                    <SwitchRow title="保留已有刮削不覆盖" checked={activeMod.config.keepExisting !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { keepExisting: v })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'metadata_complete' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">补全数据源</label>
+                      <KSelect value={activeMod.config.source || 'tmdb'} onValueChange={v => updateModuleConfig(activeMod.id, { source: v })} options={[{ value: 'tmdb', label: 'TMDB' }, { value: 'bangumi', label: 'Bangumi（番剧）' }]} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">语言</label>
+                      <KSelect value={activeMod.config.lang || 'zh-CN'} onValueChange={v => updateModuleConfig(activeMod.id, { lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }]} />
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="仅补缺 NFO 文件" desc="已存在的 NFO 绝不修改" checked={activeMod.config.fillNfo !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { fillNfo: v })} />
+                    <SwitchRow title="仅补缺海报（poster.jpg）" checked={activeMod.config.fillPoster !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { fillPoster: v })} />
+                    <SwitchRow title="仅补缺背景图（fanart.jpg）" checked={Boolean(activeMod.config.fillFanart)} onCheckedChange={v => updateModuleConfig(activeMod.id, { fillFanart: v })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'metadata_zh' && (
+                <div className="space-y-3">
+                  <div className="space-y-1 max-w-[220px]">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">目标中文区域</label>
+                    <KSelect value={activeMod.config.lang || 'zh-CN'} onValueChange={v => updateModuleConfig(activeMod.id, { lang: v })} options={[{ value: 'zh-CN', label: '简体中文 (zh-CN)' }, { value: 'zh-TW', label: '繁体中文 (zh-TW)' }]} />
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="汉化影片标题（title）" desc="保留其余 XML 字段与评分信息不变" checked={activeMod.config.translateTitle !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { translateTitle: v })} />
+                    <SwitchRow title="汉化剧情简介（plot）" checked={activeMod.config.translatePlot !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { translatePlot: v })} />
+                    <SwitchRow title="仅处理非中文条目" desc="标题和简介均已含汉字时自动跳过" checked={activeMod.config.onlyNonChinese !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { onlyNonChinese: v })} />
+                  </div>
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
+                    需在「设置 → 影视识别」中配置 TMDB API 密钥，优先按 NFO 内置的 tmdbid 精准查询中文信息。
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'cover_extract' && (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="优先使用网盘缩略图" desc="支持光鸭云盘等提供预览图的驱动" checked={activeMod.config.preferCloudThumb !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { preferCloudThumb: v })} />
+                    <SwitchRow title="无缩略图时自动截取视频画面" desc="需系统已安装 ffmpeg" checked={activeMod.config.ffmpegFallback !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { ffmpegFallback: v })} />
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <label className="text-[12px] text-muted-foreground">截取秒数</label>
+                      <KInput type="number" min={0} className="num" value={activeMod.config.sec || '12'} onChange={e => updateModuleConfig(activeMod.id, { sec: e.target.value })} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12px] text-muted-foreground">输出宽度 (px)</label>
+                      <KInput type="number" min={160} className="num" value={activeMod.config.width || '640'} onChange={e => updateModuleConfig(activeMod.id, { width: e.target.value })} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12px] text-muted-foreground">文件名模板</label>
+                      <KInput className="font-mono text-[12px]" value={activeMod.config.template || '{name}.jpg'} onChange={e => updateModuleConfig(activeMod.id, { template: e.target.value })} />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'strm_rename' && (
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">STRM 文件名模板</label>
+                    <KInput className="font-mono text-[12.5px]" value={activeMod.config.pattern || '{stem}.strm'} onChange={e => updateModuleConfig(activeMod.id, { pattern: e.target.value })} placeholder="{stem}.strm" />
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {['{stem}.strm', '{stem}.{ext}.strm', '{name}.strm'].map(pat => (
+                      <KButton key={pat} variant="outline" size="sm" onClick={() => updateModuleConfig(activeMod.id, { pattern: pat })}>
+                        <span className="font-mono">{pat}</span>
+                      </KButton>
+                    ))}
+                  </div>
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
+                    示例预览（原文件 <code className="font-mono">Dune.2024.mkv</code>）→ <code className="font-mono text-foreground">{String(activeMod.config.pattern || '{stem}.strm').replace('{stem}', 'Dune.2024').replace('{ext}', 'mkv').replace('{name}', 'Dune.2024.mkv')}</code>
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'strm_rewrite' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">查找内容</label>
+                      <KInput className="font-mono text-[12px]" value={activeMod.config.from || ''} onChange={e => updateModuleConfig(activeMod.id, { from: e.target.value })} placeholder="例如：http://127.0.0.1:8086" />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">替换为</label>
+                      <KInput className="font-mono text-[12px]" value={activeMod.config.to || ''} onChange={e => updateModuleConfig(activeMod.id, { to: e.target.value })} placeholder="例如：https://play.example.com" />
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="启用正则表达式" desc="在生成 HMAC 签名前替换，不会破坏防盗链校验" checked={Boolean(activeMod.config.regex)} onCheckedChange={v => updateModuleConfig(activeMod.id, { regex: v })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'iso_compat' && (
+                <div className="space-y-3">
+                  <div className="space-y-1 max-w-[240px]">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">ISO 输出后缀</label>
+                    <KInput className="font-mono text-[12.5px]" value={activeMod.config.suffix || '.iso.strm'} onChange={e => updateModuleConfig(activeMod.id, { suffix: e.target.value })} />
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="路径内嵌签名（避开 ? 参数干扰）" desc="生成以 .iso 结尾的无查询参数链接，兼容 Infuse 识别原盘" checked={activeMod.config.stripSignQuery !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { stripSignQuery: v })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'filename_fix' && (
+                <div className="space-y-3">
+                  <div className="space-y-1 max-w-[200px]">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">非法字符替换为</label>
+                    <KInput value={activeMod.config.replace ?? '_'} onChange={e => updateModuleConfig(activeMod.id, { replace: e.target.value })} />
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="自动去除首尾空格" checked={activeMod.config.trim !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { trim: v })} />
+                    <SwitchRow title="超长文件名自动截断（230 字节内）" desc="保留海报（-poster）与字幕语言（.zh-CN）后缀" checked={activeMod.config.compatTruncate !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { compatTruncate: v })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'keyword_filter' && (
+                <div className="space-y-3">
+                  <div className="space-y-1 max-w-[280px]">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">匹配模式</label>
+                    <KTabs
+                      fullWidth
+                      layoutId={`kw-mode-${activeMod.id}`}
+                      value={activeMod.config.mode || 'exclude'}
+                      onValueChange={v => updateModuleConfig(activeMod.id, { mode: v })}
+                      items={[
+                        { value: 'exclude', label: '排除匹配项' },
+                        { value: 'include', label: '仅保留匹配项' },
+                      ]}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">关键词列表（逗号分隔）</label>
+                    <KInput value={activeMod.config.words || ''} onChange={e => updateModuleConfig(activeMod.id, { words: e.target.value })} placeholder="预告片, 花絮, Sample, 广告" />
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="启用正则匹配" checked={Boolean(activeMod.config.useRegex)} onCheckedChange={v => updateModuleConfig(activeMod.id, { useRegex: v })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'rate_limit' && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">最小延时（毫秒）</label>
+                    <KInput type="number" min={0} max={10000} className="num" value={activeMod.config.minMs ?? '180'} onChange={e => updateModuleConfig(activeMod.id, { minMs: e.target.value })} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">最大延时（毫秒）</label>
+                    <KInput type="number" min={0} max={10000} className="num" value={activeMod.config.maxMs ?? '420'} onChange={e => updateModuleConfig(activeMod.id, { maxMs: e.target.value })} />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'media_refresh' && (
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">选择通知的媒体服务器</label>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {serverNames.map(srv => {
+                        const list: string[] = Array.isArray(activeMod.config.servers) ? activeMod.config.servers : []
+                        const checked = list.includes(srv)
+                        return (
+                          <label key={srv} className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12.5px]">
+                            <KCheckbox
+                              checked={checked}
+                              onCheckedChange={() =>
+                                updateModuleConfig(activeMod.id, {
+                                  servers: checked ? list.filter(x => x !== srv) : [...list, srv],
+                                })
+                              }
+                            />
+                            <span className="truncate">{srv}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </div>
+                  <div className="max-w-[260px] space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">刷新范围</label>
+                    <KTabs
+                      fullWidth
+                      layoutId={`ref-mode-${activeMod.id}`}
+                      value={activeMod.config.mode || 'targeted'}
+                      onValueChange={v => updateModuleConfig(activeMod.id, { mode: v })}
+                      items={[
+                        { value: 'targeted', label: '定向目录' },
+                        { value: 'library', label: '刷新全库' },
+                      ]}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeMod.type === 'source_cleanup' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <label className="text-[12px] font-medium text-muted-foreground">等待天数</label>
+                      <KInput type="number" min={0} className="num" value={activeMod.config.cleanDays ?? 7} onChange={e => updateModuleConfig(activeMod.id, { cleanDays: Math.max(0, Number(e.target.value) || 0) })} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12px] font-medium text-muted-foreground">计时基准</label>
+                      <KSelect value={activeMod.config.cleanBase || 'synced'} onValueChange={v => updateModuleConfig(activeMod.id, { cleanBase: v })} options={[{ value: 'synced', label: '同步完成时间' }, { value: 'created', label: '文件创建时间' }]} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12px] font-medium text-muted-foreground">空目录清理深度</label>
+                      <KInput type="number" min={0} max={6} className="num" value={activeMod.config.maxParentDepth ?? 2} onChange={e => updateModuleConfig(activeMod.id, { maxParentDepth: Math.max(0, Math.min(6, Number(e.target.value) || 0)) })} />
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                    <SwitchRow title="顺便删除已空的上级文件夹" checked={activeMod.config.removeEmptyParent !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { removeEmptyParent: v })} />
+                    <SwitchRow title="允许删除仅含残留杂物的非空目录" danger checked={Boolean(activeMod.config.forceRemoveNonEmpty)} onCheckedChange={v => updateModuleConfig(activeMod.id, { forceRemoveNonEmpty: v })} />
+                  </div>
+                </div>
+              )}
+
+              {/* Guided next step button */}
+              <div className="flex items-center justify-between border-t border-border/70 pt-3.5">
+                <KButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setActiveNode(activeModIdx > 0 ? draft.modules[activeModIdx - 1].id : 'basic')}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" /> 上一步
+                </KButton>
+                <div className="flex items-center gap-2">
+                  <KButton variant="outline" size="sm" onClick={() => setActiveNode('add')}>
+                    <Plus className="h-3.5 w-3.5" /> 继续添加模块
+                  </KButton>
+                  {activeModIdx < draft.modules.length - 1 && (
+                    <KButton variant="primary" size="sm" onClick={() => setActiveNode(draft.modules[activeModIdx + 1].id)}>
+                      下一步 <ArrowRight className="h-3.5 w-3.5" />
+                    </KButton>
+                  )}
                 </div>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
     </KDialog>

@@ -357,6 +357,24 @@ func (d *DB) GetSystemSettings() (SystemSettings, error) {
 		return out, err
 	}
 	_ = json.Unmarshal([]byte(raw), &out)
+	if out.DefaultScanConc <= 0 {
+		out.DefaultScanConc = 3
+	}
+	if out.DefaultSubConc <= 0 {
+		out.DefaultSubConc = 2
+	}
+	if out.DefaultDelayMs < 0 {
+		out.DefaultDelayMs = 0
+	}
+	if out.DefaultMaxDeletePct <= 0 {
+		out.DefaultMaxDeletePct = 30
+	}
+	if out.DefaultMinFileCount <= 0 {
+		out.DefaultMinFileCount = 100
+	}
+	if out.DefaultGraceRuns <= 0 {
+		out.DefaultGraceRuns = 3
+	}
 	return out, nil
 }
 

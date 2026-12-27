@@ -10,8 +10,15 @@ export type TaskModuleType =
   | 'strm_gen'
   | 'sidecar_sync'
   | 'metadata_scrape'
+  | 'metadata_complete'
+  | 'metadata_zh'
   | 'cover_extract'
+  | 'strm_rename'
+  | 'strm_rewrite'
+  | 'iso_compat'
   | 'filename_fix'
+  | 'keyword_filter'
+  | 'rate_limit'
   | 'media_refresh'
   | 'source_cleanup'
 
@@ -27,21 +34,28 @@ export interface ModuleDef {
   type: TaskModuleType
   name: string
   short: string
-  category: 'core' | 'media' | 'notify' | 'cleanup'
+  category: 'core' | 'media' | 'rules' | 'notify' | 'cleanup'
   categoryLabel: string
   desc: string
   defaultConfig: Record<string, any>
 }
 
 export const MODULE_CATALOG: ModuleDef[] = [
-  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心处理', desc: '扫描视频文件并生成轻量 .strm 播放链接，支持目录时间检查、BDMV 合并与五重防误删', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
-  { type: 'file_sync', name: '文件备份同步', short: '备份同步', category: 'core', categoryLabel: '核心处理', desc: '将来源存储中的文件同步到目标存储，支持复制、硬链接、软链接与校验续传', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
-  { type: 'sidecar_sync', name: '字幕与刮削文件复制', short: '伴随文件', category: 'media', categoryLabel: '媒体加工', desc: '复制同目录下的字幕、海报封面与 NFO 文件，多版本同名时自动防冲突命名', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
-  { type: 'metadata_scrape', name: '影视识别与刮削', short: '影视刮削', category: 'media', categoryLabel: '媒体加工', desc: '对接 TMDB / Bangumi 自动识别影片，写入标准 NFO 并下载海报封面', defaultConfig: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
-  { type: 'cover_extract', name: '提取视频封面', short: '提取封面', category: 'media', categoryLabel: '媒体加工', desc: '优先获取网盘缩略图，无预览图时调用 ffmpeg 截取视频帧作为封面', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
-  { type: 'filename_fix', name: '非法文件名修正', short: '名称修正', category: 'media', categoryLabel: '媒体加工', desc: '自动修正不兼容字符，支持 230 字节兼容性截断并保留海报与字幕后缀', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
-  { type: 'media_refresh', name: '媒体服务器刷新', short: '刷新影库', category: 'notify', categoryLabel: '后置联动', desc: '任务完成后自动通知飞牛影视 / Emby / Jellyfin / Plex 定向刷新媒体库', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
-  { type: 'source_cleanup', name: '延迟清理源文件', short: '延迟清理', category: 'cleanup', categoryLabel: '清理维护', desc: '将已确认同步完成的本地源文件加入待清理队列，到期并双重校验无误后安全删除并清理空目录', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
+  { type: 'file_sync', name: '文件同步', short: '文件同步', category: 'core', categoryLabel: '核心同步', desc: '将源文件同步到目标存储，支持复制、硬链接与软链接', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
+  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心同步', desc: '扫描视频生成 .strm 播放文件，支持目录时间检查与 BDMV 合并', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+  { type: 'sidecar_sync', name: '元数据下载', short: '元数据下载', category: 'media', categoryLabel: '元数据', desc: '同步同目录的字幕、海报与 NFO 文件', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
+  { type: 'metadata_scrape', name: '自动刮削', short: '自动刮削', category: 'media', categoryLabel: '元数据', desc: '识别影片信息，写入标准 NFO 并下载海报封面', defaultConfig: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
+  { type: 'metadata_complete', name: '刮削补全', short: '刮削补全', category: 'media', categoryLabel: '元数据', desc: '仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有文件', defaultConfig: { source: 'tmdb', lang: 'zh-CN', fillNfo: true, fillPoster: true, fillFanart: false } },
+  { type: 'metadata_zh', name: '元数据汉化', short: '元数据汉化', category: 'media', categoryLabel: '元数据', desc: '将已有英文 NFO 中的标题与简介替换为中文', defaultConfig: { lang: 'zh-CN', translateTitle: true, translatePlot: true, onlyNonChinese: true } },
+  { type: 'cover_extract', name: '封面提取', short: '封面提取', category: 'media', categoryLabel: '元数据', desc: '优先获取网盘缩略图，无图时调用 ffmpeg 截帧生成', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
+  { type: 'strm_rename', name: 'STRM 命名', short: 'STRM 命名', category: 'rules', categoryLabel: '命名与规则', desc: '自定义输出的 STRM 文件名格式（如 {stem}.strm）', defaultConfig: { pattern: '{stem}.strm' } },
+  { type: 'strm_rewrite', name: '链接替换', short: '链接替换', category: 'rules', categoryLabel: '命名与规则', desc: '签名前替换 STRM 中的域名或路径片段，支持正则', defaultConfig: { from: '', to: '', regex: false } },
+  { type: 'iso_compat', name: 'ISO 兼容', short: 'ISO 兼容', category: 'rules', categoryLabel: '命名与规则', desc: '蓝光原盘输出 .iso.strm 并避开查询参数干扰 Infuse', defaultConfig: { suffix: '.iso.strm', stripSignQuery: true } },
+  { type: 'filename_fix', name: '文件名修正', short: '文件名修正', category: 'rules', categoryLabel: '命名与规则', desc: '清理非法字符并支持 230 字节超长截断', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
+  { type: 'keyword_filter', name: '关键词过滤', short: '关键词过滤', category: 'rules', categoryLabel: '命名与规则', desc: '按关键词或正则排除或仅保留匹配的文件和目录', defaultConfig: { mode: 'exclude', words: '预告片, 花絮, Sample, 广告', useRegex: false } },
+  { type: 'rate_limit', name: '请求限速', short: '请求限速', category: 'rules', categoryLabel: '命名与规则', desc: '扫描与下载间加入随机延时，降低网盘风控', defaultConfig: { minMs: '180', maxMs: '420' } },
+  { type: 'media_refresh', name: '自动刷新', short: '自动刷新', category: 'notify', categoryLabel: '后置与清理', desc: '完成后通知飞牛影视 / Emby / Jellyfin / Plex 刷新', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
+  { type: 'source_cleanup', name: '延迟清理', short: '延迟清理', category: 'notify', categoryLabel: '后置与清理', desc: '同步确认后将源文件加入待清理队列，到期双重校验删除', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
 ]
 
 export const STRM_MODE_INFO: Record<'fileid' | 'path' | 'direct' | 'custom', { label: string; short: string; desc: string; example: string }> = {
@@ -847,6 +861,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     mpMappings: [],
     embyDeleteSync: false,
     embyDeletePrefix: '/strm/',
+    defaultScanConc: 3,
+    defaultSubConc: 2,
+    defaultDelayMs: 300,
+    defaultJitter: true,
+    defaultIgnoreRegex: '(^|/)@eaDir($|/)',
+    defaultBlockOnError: true,
+    defaultBlockFlatConflict: true,
+    defaultMaxDeletePct: 30,
+    defaultMinFileCount: 100,
+    defaultGraceRuns: 3,
   })
 
   useEffect(() => {

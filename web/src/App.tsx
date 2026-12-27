@@ -162,7 +162,7 @@ export function App() {
                     <motion.span
                       layoutId="main-nav-line"
                       transition={{ type: 'spring', duration: 0.34, bounce: 0.14 }}
-                      className="absolute bottom-0 left-1/2 h-[2px] w-7 -translate-x-1/2 rounded-full bg-primary"
+                      className="absolute inset-x-0 bottom-0 mx-auto h-[2px] w-7 rounded-full bg-primary"
                     />
                   )}
                 </button>

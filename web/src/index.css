@@ -40,17 +40,13 @@
 ::-webkit-scrollbar-thumb { background: hsl(var(--border)); border-radius: 99px; }
 ::-webkit-scrollbar-thumb:hover { background: hsl(var(--muted-foreground) / 0.42); }
 
-/* Tactile press feedback (Emil principle: explicit props, never transition: all) */
+/* Tactile feedback WITHOUT layout/scale shift on click */
 .pressable {
   transition:
-    transform 150ms var(--ease-out),
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    opacity 150ms ease;
-}
-.pressable:active:not(:disabled) {
-  transform: scale(0.97);
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
 }
 
 /* Spatial task card surface + hover gated to fine pointers */
@@ -76,17 +72,14 @@
 @media (hover: hover) and (pointer: fine) {
   .task-card:hover {
     border-color: hsl(var(--primary) / 0.42);
-    box-shadow: 0 10px 26px -14px hsl(var(--primary) / 0.28), 0 2px 6px rgba(15, 23, 42, 0.03);
+    box-shadow: 0 8px 22px -14px hsl(var(--primary) / 0.25), 0 2px 6px rgba(15, 23, 42, 0.03);
   }
 }
-.task-card:active {
-  transform: scale(0.992);
-}
 
-/* Fixed task & storage modal geometry on desktop (0px jump), flexible on mobile */
+/* Fixed workflow & storage modal geometry on desktop (0px jump), flexible on mobile */
 .modal-task-frame {
-  width: min(760px, calc(100vw - 24px)) !important;
-  max-width: min(760px, calc(100vw - 24px)) !important;
+  width: min(860px, calc(100vw - 24px)) !important;
+  max-width: min(860px, calc(100vw - 24px)) !important;
   height: auto !important;
   max-height: calc(100dvh - 28px) !important;
 }
@@ -98,7 +91,7 @@
 }
 @media (min-width: 640px) {
   .modal-task-frame {
-    height: min(676px, calc(100dvh - 28px)) !important;
+    height: min(680px, calc(100dvh - 28px)) !important;
   }
   .modal-storage-frame {
     height: min(532px, calc(100dvh - 32px)) !important;
@@ -159,13 +152,13 @@
   animation: selectPop 170ms var(--ease-out);
 }
 
-/* Accordion smooth reveal */
+/* Accordion smooth fade (no vertical jump) */
 @keyframes accOpen {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 .anim-acc {
-  animation: accOpen 180ms var(--ease-out);
+  animation: accOpen 140ms ease;
 }
 
 /* Compact density adjustment */

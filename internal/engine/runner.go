@@ -362,13 +362,44 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	globalPlugins, _ := r.db.ListPlugins()
 	effPlugins := EffectivePlugins(globalPlugins, p.PluginOverrides)
 
-	// Module flags from the dynamic module list.
+	sys, _ := r.db.GetSystemSettings()
+	// Inherit global default scan/filter & safety guardrails when task leaves fields unset.
+	if p.Filter.ScanConc <= 0 {
+		p.Filter.ScanConc = sys.DefaultScanConc
+	}
+	if p.Filter.SubConc <= 0 {
+		p.Filter.SubConc = sys.DefaultSubConc
+	}
+	if p.Filter.DelayMs == 0 && sys.DefaultDelayMs > 0 {
+		p.Filter.DelayMs = sys.DefaultDelayMs
+	}
+	if p.Filter.IgnoreRegex == "" && sys.DefaultIgnoreRegex != "" {
+		p.Filter.IgnoreRegex = sys.DefaultIgnoreRegex
+	}
+	if p.Safety.MaxDeletePct <= 0 {
+		p.Safety.MaxDeletePct = sys.DefaultMaxDeletePct
+	}
+	if p.Safety.MinFileCount <= 0 {
+		p.Safety.MinFileCount = sys.DefaultMinFileCount
+	}
+	if p.Safety.GraceRuns <= 0 {
+		p.Safety.GraceRuns = sys.DefaultGraceRuns
+	}
+
+	// Module flags from the dynamic workflow module list.
 	_, hasBackup := HasModule(mods, "file_sync")
 	strmMod, hasStrm := HasModule(mods, "strm_gen")
 	sidecarMod, hasSidecar := HasModule(mods, "sidecar_sync")
 	metaMod, hasMeta := HasModule(mods, "metadata_scrape")
+	metaCompleteMod, hasMetaComplete := HasModule(mods, "metadata_complete")
+	metaZhMod, hasMetaZh := HasModule(mods, "metadata_zh")
 	coverMod, hasCover := HasModule(mods, "cover_extract")
 	fixMod, hasFix := HasModule(mods, "filename_fix")
+	renameMod, hasRename := HasModule(mods, "strm_rename")
+	rewriteMod, hasRewrite := HasModule(mods, "strm_rewrite")
+	isoMod, hasISO := HasModule(mods, "iso_compat")
+	kwMod, hasKW := HasModule(mods, "keyword_filter")
+	rateMod, hasRate := HasModule(mods, "rate_limit")
 	refreshMod, hasRefresh := HasModule(mods, "media_refresh")
 	cleanupMod, hasCleanup := HasModule(mods, "source_cleanup")
 
@@ -397,8 +428,24 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			p.Backup.Threads = th
 		}
 	}
+	// Workflow rule modules directly override global plugin defaults (AI & workflow friendly).
 	if hasFix {
 		effPlugins["ext_clean"] = ResolvedPlugin{ID: "ext_clean", Enabled: true, Config: fixMod.Config}
+	}
+	if hasRename {
+		effPlugins["ext_name"] = ResolvedPlugin{ID: "ext_name", Enabled: true, Config: renameMod.Config}
+	}
+	if hasRewrite {
+		effPlugins["ext_rewrite"] = ResolvedPlugin{ID: "ext_rewrite", Enabled: true, Config: rewriteMod.Config}
+	}
+	if hasISO {
+		effPlugins["ext_iso"] = ResolvedPlugin{ID: "ext_iso", Enabled: true, Config: isoMod.Config}
+	}
+	if hasKW {
+		effPlugins["ext_skip"] = ResolvedPlugin{ID: "ext_skip", Enabled: true, Config: kwMod.Config}
+	}
+	if hasRate {
+		effPlugins["ext_delay"] = ResolvedPlugin{ID: "ext_delay", Enabled: true, Config: rateMod.Config}
 	}
 	if hasStrm && len(strmMod.Config) > 0 {
 		if f := cfgStr(strmMod.Config, "format", ""); f != "" {
@@ -457,7 +504,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		}
 	}
 
-	sys, _ := r.db.GetSystemSettings()
+	// Global settings already loaded above as sys.
 	maxRetries := sys.MaxRetries
 	if maxRetries < 0 {
 		maxRetries = 0
@@ -788,6 +835,38 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 						}
 					}
 				}
+			}
+		}
+	}
+
+	// Step 3b: Metadata completion module (fill missing NFO/poster/fanart without overwriting).
+	if hasMetaComplete && ctx.Err() == nil {
+		updateStep("metadata")
+		executedLabels = append(executedLabels, "刮削补全")
+		r.log(rec.ID, p.ID, p.Name, "info", "开始模块 [刮削补全]")
+		if dstSt, err := r.db.GetStorage(p.DstStorage, true); err == nil {
+			if dstDrv, err := storage.OpenDriver(dstSt); err == nil {
+				filled, skipped, failed := RunMetadataComplete(ctx, dstDrv, effectiveTargetRoot, sys, metaCompleteMod.Config, nil)
+				rec.OK += filled
+				rec.Skip += skipped
+				rec.Fail += failed
+				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("刮削补全完成：补齐 %d · 已有跳过 %d · 失败 %d", filled, skipped, failed))
+			}
+		}
+	}
+
+	// Step 3c: Metadata localization module (translate English NFO titles & plots to Chinese).
+	if hasMetaZh && ctx.Err() == nil {
+		updateStep("metadata")
+		executedLabels = append(executedLabels, "元数据汉化")
+		r.log(rec.ID, p.ID, p.Name, "info", "开始模块 [元数据汉化]")
+		if dstSt, err := r.db.GetStorage(p.DstStorage, true); err == nil {
+			if dstDrv, err := storage.OpenDriver(dstSt); err == nil {
+				updated, skipped, failed := RunMetadataZh(ctx, dstDrv, effectiveTargetRoot, sys, metaZhMod.Config, nil)
+				rec.OK += updated
+				rec.Skip += skipped
+				rec.Fail += failed
+				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("元数据汉化完成：更新 %d · 跳过 %d · 失败 %d", updated, skipped, failed))
 			}
 		}
 	}

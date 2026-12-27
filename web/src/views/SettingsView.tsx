@@ -35,8 +35,9 @@ import {
 
 const SUB_TABS = [
   { id: 'storage', label: '存储管理', Icon: HardDrives },
-  { id: 'strm', label: 'STRM 设置', Icon: FilmStrip },
+  { id: 'strm', label: '默认策略', Icon: FilmStrip },
   { id: 'playback', label: '播放与代理', Icon: TelevisionSimple },
+  { id: 'servers', label: '媒体服务器', Icon: ArrowsClockwise },
   { id: 'metadata', label: '影视识别', Icon: Sparkle },
   { id: 'mcp', label: 'MCP', Icon: PlugsConnected },
   { id: 'general', label: '常规', Icon: SlidersHorizontal },
@@ -135,8 +136,18 @@ export function SettingsView() {
     setLogTab,
   } = useApp()
 
-  const [proxyOpen, setProxyOpen] = useState(false)
+  const [playbackSub, setPlaybackSub] = useState<'gateway' | 'proxy' | 'cache'>('gateway')
   const [showCaps, setShowCaps] = useState(false)
+  const [defScanConc, setDefScanConc] = useState(String(systemSettings.defaultScanConc ?? 3))
+  const [defSubConc, setDefSubConc] = useState(String(systemSettings.defaultSubConc ?? 2))
+  const [defDelayMs, setDefDelayMs] = useState(String(systemSettings.defaultDelayMs ?? 300))
+  const [defJitter, setDefJitter] = useState(Boolean(systemSettings.defaultJitter ?? true))
+  const [defIgnoreRegex, setDefIgnoreRegex] = useState(String(systemSettings.defaultIgnoreRegex ?? '(^|/)@eaDir($|/)'))
+  const [defBlockOnError, setDefBlockOnError] = useState(Boolean(systemSettings.defaultBlockOnError ?? true))
+  const [defBlockFlatConflict, setDefBlockFlatConflict] = useState(Boolean(systemSettings.defaultBlockFlatConflict ?? true))
+  const [defMaxDeletePct, setDefMaxDeletePct] = useState(String(systemSettings.defaultMaxDeletePct ?? 30))
+  const [defMinFileCount, setDefMinFileCount] = useState(String(systemSettings.defaultMinFileCount ?? 100))
+  const [defGraceRuns, setDefGraceRuns] = useState(String(systemSettings.defaultGraceRuns ?? 3))
   const [mcpMode, setMcpMode] = useState('stdio')
   const [mcpAddOpen, setMcpAddOpen] = useState(false)
   const [newMcpName, setNewMcpName] = useState('')
@@ -437,66 +448,129 @@ export function SettingsView() {
           )}
 
           {settingsTab === 'strm' && (
-            <div className="soft-card space-y-4 p-5">
-              <div>
-                <h2 className="text-[15.5px] font-semibold text-foreground">STRM 全局设置</h2>
-                <p className="mt-0.5 text-[12.5px] text-muted-foreground">定义新建任务的默认扫描后缀、大小阈值、复制资产与 URL 生成方式。</p>
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">媒体文件后缀（逗号分隔）</label>
-                  <KInput className="font-mono text-[12px]" value={mediaExtsText} onChange={e => setMediaExtsText(e.target.value)} />
+            <div className="space-y-4">
+              <div className="soft-card space-y-4 p-5">
+                <div>
+                  <h2 className="text-[15.5px] font-semibold text-foreground">STRM 默认设置</h2>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">所有新建任务默认继承以下设置，单个任务内可按需覆盖。</p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">视频文件后缀（逗号分隔）</label>
+                    <KInput className="font-mono text-[12px]" value={mediaExtsText} onChange={e => setMediaExtsText(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">最小视频体积（MB，0 不限制）</label>
+                    <KInput type="number" min={0} className="num" value={mediaMinSizeMb} onChange={e => setMediaMinSizeMb(e.target.value)} />
+                  </div>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">媒体文件大小阈值（MB，0 不限制）</label>
-                  <KInput type="number" min={0} className="num" value={mediaMinSizeMb} onChange={e => setMediaMinSizeMb(e.target.value)} />
+                  <label className="text-[12.5px] font-medium text-muted-foreground">伴随文件后缀（字幕 / 海报 / NFO）</label>
+                  <KInput className="font-mono text-[12px]" value={copyExtsText} onChange={e => setCopyExtsText(e.target.value)} />
                 </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">STRM 生成根目录</label>
+                    <KInput className="font-mono text-[12px]" value={strmRootDir} onChange={e => setStrmRootDir(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">基础地址（写入 .strm 的服务前缀）</label>
+                    <KInput className="font-mono text-[12px]" value={mediaWarp.baseUrl} onChange={e => setMediaWarp(p => ({ ...p, baseUrl: e.target.value }))} />
+                  </div>
+                </div>
+                <SwitchRow title="URL 编码" desc="对中文、#、% 等特殊字符编码，提升播放器兼容性" checked={urlEncodeGlobal} onCheckedChange={setUrlEncodeGlobal} />
               </div>
-              <div className="space-y-1">
-                <label className="text-[12.5px] font-medium text-muted-foreground">复制到本地的文件后缀（字幕 / 海报 / NFO）</label>
-                <KInput className="font-mono text-[12px]" value={copyExtsText} onChange={e => setCopyExtsText(e.target.value)} />
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+
+              <div className="soft-card space-y-4 p-5">
+                <div>
+                  <h3 className="text-[15px] font-semibold text-foreground">默认扫描过滤与限速</h3>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">统一管理新建任务的并发数、防风控延时与默认忽略路径。</p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">默认扫描并发</label>
+                    <KInput type="number" min={1} max={16} className="num" value={defScanConc} onChange={e => setDefScanConc(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">默认伴随并发</label>
+                    <KInput type="number" min={1} max={16} className="num" value={defSubConc} onChange={e => setDefSubConc(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">请求延时（毫秒）</label>
+                    <KInput type="number" min={0} max={10000} className="num" value={defDelayMs} onChange={e => setDefDelayMs(e.target.value)} />
+                  </div>
+                </div>
                 <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">STRM 生成根目录</label>
-                  <KInput className="font-mono text-[12px]" value={strmRootDir} onChange={e => setStrmRootDir(e.target.value)} />
+                  <label className="text-[12.5px] font-medium text-muted-foreground">默认排除路径正则</label>
+                  <KInput className="font-mono text-[12px]" value={defIgnoreRegex} onChange={e => setDefIgnoreRegex(e.target.value)} placeholder="(^|/)@eaDir($|/)" />
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">基础地址（写入 .strm 的服务地址前缀）</label>
-                  <KInput className="font-mono text-[12px]" value={mediaWarp.baseUrl} onChange={e => setMediaWarp(p => ({ ...p, baseUrl: e.target.value }))} />
-                </div>
+                <SwitchRow title="默认启用随机延时防风控" checked={defJitter} onCheckedChange={setDefJitter} />
               </div>
-              <SwitchRow title="URL 编码" desc="对中文、#、% 等特殊字符进行编码，提升播放器兼容性" checked={urlEncodeGlobal} onCheckedChange={setUrlEncodeGlobal} />
-              <div className="flex justify-end">
-                <KButton
-                  variant="primary"
-                  size="sm"
-                  onClick={async () => {
-                    const parseCSV = (s: string) => s.split(/[,，]/).map(x => x.trim().replace(/^\./, '')).filter(Boolean)
-                    const next = {
-                      ...systemSettings,
-                      strmRootDir: strmRootDir.trim() || '/strm',
-                      mediaExts: parseCSV(mediaExtsText),
-                      mediaMinSizeMb: Number(mediaMinSizeMb) || 0,
-                      copyExts: parseCSV(copyExtsText),
-                      urlEncode: urlEncodeGlobal,
-                    }
-                    if (backendOnline) {
-                      try {
-                        setSystemSettings(await api.saveSettings(next))
-                        const mwRes = await api.saveMediaWarp(mediaWarp)
-                        setMediaWarp(mwRes.settings)
-                        setMediaWarpStats(mwRes.stats)
-                        setServerSampleUrl(mwRes.sampleUrl)
-                      } catch (e: any) { toast.error(e.message); return }
-                    } else {
-                      setSystemSettings(next)
-                    }
-                    toast.success('STRM 全局设置已保存')
-                  }}
-                >
-                  保存 STRM 设置
-                </KButton>
+
+              <div className="soft-card space-y-4 p-5">
+                <div>
+                  <h3 className="text-[15px] font-semibold text-foreground">默认五重防误删保护</h3>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">在网盘接口异常或大量文件变动时自动拦截误删，任务内可单独调整。</p>
+                </div>
+                <div className="rounded-xl border border-border bg-subtle/40 px-3.5 py-1">
+                  <SwitchRow title="扫描异常或部分失败时禁止删除" checked={defBlockOnError} onCheckedChange={setDefBlockOnError} />
+                  <SwitchRow title="平铺目录重名冲突时禁止删除" checked={defBlockFlatConflict} onCheckedChange={setDefBlockFlatConflict} />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">单次最大删除比例 (%)</label>
+                    <KInput type="number" min={1} max={100} className="num" value={defMaxDeletePct} onChange={e => setDefMaxDeletePct(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">保护起算文件数</label>
+                    <KInput type="number" min={1} className="num" value={defMinFileCount} onChange={e => setDefMinFileCount(e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">连续缺失确认次数</label>
+                    <KInput type="number" min={1} max={20} className="num" value={defGraceRuns} onChange={e => setDefGraceRuns(e.target.value)} />
+                  </div>
+                </div>
+                <div className="flex justify-end pt-1">
+                  <KButton
+                    variant="primary"
+                    size="sm"
+                    onClick={async () => {
+                      const parseCSV = (s: string) => s.split(/[,，]/).map(x => x.trim().replace(/^\./, '')).filter(Boolean)
+                      const next = {
+                        ...systemSettings,
+                        strmRootDir: strmRootDir.trim() || '/strm',
+                        mediaExts: parseCSV(mediaExtsText),
+                        mediaMinSizeMb: Number(mediaMinSizeMb) || 0,
+                        copyExts: parseCSV(copyExtsText),
+                        urlEncode: urlEncodeGlobal,
+                        defaultScanConc: Math.max(1, Math.min(16, Number(defScanConc) || 3)),
+                        defaultSubConc: Math.max(1, Math.min(16, Number(defSubConc) || 2)),
+                        defaultDelayMs: Math.max(0, Math.min(10000, Number(defDelayMs) || 0)),
+                        defaultJitter: defJitter,
+                        defaultIgnoreRegex: defIgnoreRegex.trim(),
+                        defaultBlockOnError: defBlockOnError,
+                        defaultBlockFlatConflict: defBlockFlatConflict,
+                        defaultMaxDeletePct: Math.max(1, Math.min(100, Number(defMaxDeletePct) || 30)),
+                        defaultMinFileCount: Math.max(1, Number(defMinFileCount) || 100),
+                        defaultGraceRuns: Math.max(1, Math.min(20, Number(defGraceRuns) || 3)),
+                      }
+                      if (backendOnline) {
+                        try {
+                          setSystemSettings(await api.saveSettings(next))
+                          const mwRes = await api.saveMediaWarp(mediaWarp)
+                          setMediaWarp(mwRes.settings)
+                          setMediaWarpStats(mwRes.stats)
+                          setServerSampleUrl(mwRes.sampleUrl)
+                        } catch (e: any) { toast.error(e.message); return }
+                      } else {
+                        setSystemSettings(next)
+                      }
+                      toast.success('全局默认策略已保存')
+                    }}
+                  >
+                    保存全部默认策略
+                  </KButton>
+                </div>
               </div>
             </div>
           )}
@@ -556,61 +630,335 @@ export function SettingsView() {
 
           {settingsTab === 'playback' && (
             <div className="space-y-4">
-              <div className="soft-card p-5">
-                <div className="mb-3 flex items-start justify-between gap-4">
-                  <div>
-                    <h2 className="text-[15.5px] font-semibold text-foreground">直链播放转发</h2>
-                    <p className="text-[12.5px] text-muted-foreground num">
-                      {mediaWarp.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 并发防风控保护运行中` : '302 直链转发已停用'}
-                    </p>
-                  </div>
-                  <KSwitch checked={mediaWarp.enabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, enabled: v }))} />
-                </div>
-                <SwitchRow title="安全签名" desc="为播放地址附加 HMAC 签名，防止外部盗刷与猜解路径" checked={mediaWarp.signEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, signEnabled: v }))} />
-                <SwitchRow title="内网 302 免签放行" desc="使用局域网 IP 访问自带 302 代理时自动免签直通" checked={mediaWarp.lanBypass} onCheckedChange={v => setMediaWarp(p => ({ ...p, lanBypass: v }))} />
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">默认云盘 STRM 生成模式</label>
-                    <KSelect
-                      value={mediaWarp.linkMode}
-                      onValueChange={v => setMediaWarp(p => ({ ...p, linkMode: v }))}
-                      options={[
-                        { value: 'fileid', label: '文件编号模式（推荐，请求少起播快）' },
-                        { value: 'path', label: '路径兼容模式（直观通用）' },
-                      ]}
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">链接有效期</label>
-                    <KSelect
-                      value={mediaWarp.ttl}
-                      onValueChange={v => setMediaWarp(p => ({ ...p, ttl: v }))}
-                      options={[
-                        { value: '1h', label: '1 小时' },
-                        { value: '6h', label: '6 小时' },
-                        { value: '24h', label: '24 小时' },
-                        { value: '7d', label: '7 天' },
-                      ]}
-                    />
-                  </div>
-                </div>
-                <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-3.5 py-2">
-                  <code className="truncate font-mono text-[12px] text-foreground/85">{sampleUrl}</code>
-                  <KButton
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void copyText(sampleUrl, '已复制播放链接样例')}
-                  >
-                    复制
-                  </KButton>
-                </div>
-                <div className="mt-3 flex justify-end">
-                  <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp)}>
-                    保存播放设置
-                  </KButton>
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <KTabs
+                  layoutId="playback-sub-tabs"
+                  value={playbackSub}
+                  onValueChange={v => setPlaybackSub(v as 'gateway' | 'proxy' | 'cache')}
+                  items={[
+                    { value: 'gateway', label: '302 直链' },
+                    { value: 'proxy', label: '播放代理' },
+                    { value: 'cache', label: '图片与字幕缓存' },
+                  ]}
+                />
+                <StatusText tone={mediaWarpStats.proxyRunning ? 'success' : mediaWarp.proxyEnabled ? 'warning' : 'muted'}>
+                  {mediaWarpStats.proxyRunning ? `代理运行中 ${mediaWarpStats.proxyListenAddr || ':' + mediaWarp.proxyPort}` : mediaWarp.proxyEnabled ? '代理待启动' : '代理未启用'}
+                </StatusText>
               </div>
 
+              {playbackSub === 'gateway' && (
+                <div className="soft-card p-5">
+                  <div className="mb-3 flex items-start justify-between gap-4">
+                    <div>
+                      <h2 className="text-[15.5px] font-semibold text-foreground">302 直链转发</h2>
+                      <p className="text-[12.5px] text-muted-foreground num">
+                        {mediaWarp.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 已转发 ${mediaWarpStats.redirected302} 次` : '302 直链转发已停用'}
+                      </p>
+                    </div>
+                    <KSwitch checked={mediaWarp.enabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, enabled: v }))} />
+                  </div>
+                  <div className="space-y-1">
+                    <SwitchRow disabled={!mediaWarp.enabled} title="安全签名" desc="为播放链接附加加密签名，防止外链盗刷与路径猜解" checked={mediaWarp.signEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, signEnabled: v }))} />
+                    <SwitchRow disabled={!mediaWarp.enabled} title="局域网免签放行" desc="内网 IP 访问时跳过签名校验，方便本地播放器直接播放" checked={mediaWarp.lanBypass} onCheckedChange={v => setMediaWarp(p => ({ ...p, lanBypass: v }))} />
+                    <SwitchRow disabled={!mediaWarp.enabled} title="预跟随最终直链" desc="自动追踪网盘中间跳转，直接返回最终 CDN 地址减少起播延迟" checked={Boolean(mediaWarp.strmFinalUrl)} onCheckedChange={v => setMediaWarp(p => ({ ...p, strmFinalUrl: v }))} />
+                  </div>
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div className="space-y-1 sm:col-span-3">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">对外服务地址（写入 .strm 的地址前缀）</label>
+                      <KInput disabled={!mediaWarp.enabled} className="font-mono text-[12px]" value={mediaWarp.baseUrl} onChange={e => setMediaWarp(p => ({ ...p, baseUrl: e.target.value }))} />
+                    </div>
+                    <div className="space-y-1 sm:col-span-2">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">默认云盘 STRM 模式</label>
+                      <KSelect
+                        disabled={!mediaWarp.enabled}
+                        value={mediaWarp.linkMode}
+                        onValueChange={v => setMediaWarp(p => ({ ...p, linkMode: v }))}
+                        options={[
+                          { value: 'fileid', label: '文件编号模式（推荐，请求少起播快）' },
+                          { value: 'path', label: '路径兼容模式（直观通用）' },
+                        ]}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">签名有效期</label>
+                      <KSelect
+                        disabled={!mediaWarp.enabled || !mediaWarp.signEnabled}
+                        value={mediaWarp.ttl}
+                        onValueChange={v => setMediaWarp(p => ({ ...p, ttl: v }))}
+                        options={[
+                          { value: '1h', label: '1 小时' },
+                          { value: '6h', label: '6 小时' },
+                          { value: '24h', label: '24 小时' },
+                          { value: '7d', label: '7 天' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-3.5 py-2">
+                    <code className="truncate font-mono text-[12px] text-foreground/85">{sampleUrl}</code>
+                    <KButton variant="outline" size="sm" onClick={() => void copyText(sampleUrl, '已复制播放链接样例')}>复制</KButton>
+                  </div>
+                  <div className="mt-4 flex justify-end">
+                    <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp, true)}>
+                      {savingMw ? '保存中...' : '保存 302 设置'}
+                    </KButton>
+                  </div>
+                </div>
+              )}
+
+              {playbackSub === 'proxy' && (
+                <div className="space-y-4">
+                  <div className="soft-card space-y-4 p-5">
+                    <SwitchRow
+                      title="启用 MediaWarp 前置反向代理"
+                      desc="接管 Emby / Jellyfin / 飞牛影视播放流量，修改端口或地址后保存将自动重启"
+                      checked={mediaWarp.proxyEnabled}
+                      onCheckedChange={v => setMediaWarp(p => ({ ...p, proxyEnabled: v }))}
+                    />
+                    <div className={cn('grid grid-cols-1 gap-3 sm:grid-cols-3', !mediaWarp.proxyEnabled && 'opacity-55')}>
+                      <div className="space-y-1">
+                        <label className="text-[12.5px] font-medium text-muted-foreground">监听范围</label>
+                        <KSelect
+                          disabled={!mediaWarp.proxyEnabled}
+                          value={mediaWarp.proxyBind || '0.0.0.0'}
+                          onValueChange={v => setMediaWarp(p => ({ ...p, proxyBind: v }))}
+                          options={[
+                            { value: '0.0.0.0', label: '局域网可达 (0.0.0.0)' },
+                            { value: '127.0.0.1', label: '仅本机 (127.0.0.1)' },
+                          ]}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[12.5px] font-medium text-muted-foreground">监听端口</label>
+                        <KInput type="number" min={1} max={65535} disabled={!mediaWarp.proxyEnabled} className="num" value={proxyPortDraft} onChange={e => setProxyPortDraft(e.target.value)} />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[12.5px] font-medium text-muted-foreground">上游媒体服务器</label>
+                        <KInput disabled={!mediaWarp.proxyEnabled} className="font-mono text-[12px]" value={mediaWarp.proxyUpstream} onChange={e => setMediaWarp(p => ({ ...p, proxyUpstream: e.target.value }))} />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className={cn('soft-card space-y-1 p-5', !mediaWarp.proxyEnabled && 'opacity-55')}>
+                    <div className="mb-1 text-[14.5px] font-semibold text-foreground">直连播放策略</div>
+                    <SwitchRow disabled={!mediaWarp.proxyEnabled} title="禁止服务器端转码" desc="改写播放信息，避免消耗 NAS CPU" checked={mediaWarp.disableTranscode} onCheckedChange={v => setMediaWarp(p => ({ ...p, disableTranscode: v }))} />
+                    <SwitchRow disabled={!mediaWarp.proxyEnabled} title="优先直连播放" checked={mediaWarp.forceDirectPlay} onCheckedChange={v => setMediaWarp(p => ({ ...p, forceDirectPlay: v }))} />
+                    <SwitchRow disabled={!mediaWarp.proxyEnabled} title="详情页预热直链" desc="打开详情页时提前解析网盘直链，不误标已播放" checked={mediaWarp.prewarm} onCheckedChange={v => setMediaWarp(p => ({ ...p, prewarm: v }))} />
+                    <SwitchRow disabled={!mediaWarp.proxyEnabled} title="Infuse 原盘 ISO 兼容" checked={mediaWarp.infuseIsoFix} onCheckedChange={v => setMediaWarp(p => ({ ...p, infuseIsoFix: v }))} />
+                  </div>
+
+                  <div className={cn('soft-card space-y-3 p-5', !mediaWarp.proxyEnabled && 'opacity-55')}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[14.5px] font-semibold text-foreground">路径映射（服务器前缀 → 存储）</span>
+                      <KButton variant="outline" size="sm" disabled={!mediaWarp.proxyEnabled} onClick={() => setMediaWarp(p => ({ ...p, pathMappings: [...(p.pathMappings || []), { serverPrefix: '/media', storageId: storages[0]?.id || '', storagePrefix: '/' }] }))}>
+                        添加映射
+                      </KButton>
+                    </div>
+                    {(mediaWarp.pathMappings || []).map((pm, idx) => (
+                      <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_140px_1fr_auto]">
+                        <KInput disabled={!mediaWarp.proxyEnabled} className="font-mono text-[12px]" placeholder="服务器路径前缀" value={pm.serverPrefix} onChange={e => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)) }))} />
+                        <KSelect disabled={!mediaWarp.proxyEnabled} value={pm.storageId} onValueChange={v => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storageId: v } : x)) }))} options={storages.map(s => ({ value: s.id, label: s.name }))} />
+                        <KInput disabled={!mediaWarp.proxyEnabled} className="font-mono text-[12px]" placeholder="存储内前缀" value={pm.storagePrefix} onChange={e => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)) }))} />
+                        <KButton variant="ghost" size="sm" disabled={!mediaWarp.proxyEnabled} onClick={() => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className={cn('soft-card space-y-2.5 p-5', !mediaWarp.proxyEnabled && 'opacity-55')}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[14.5px] font-semibold text-foreground">播放器过滤</span>
+                      <div className="w-32">
+                        <KSelect
+                          disabled={!mediaWarp.proxyEnabled}
+                          value={mediaWarp.clientFilterMode}
+                          onValueChange={v => setMediaWarp(p => ({ ...p, clientFilterMode: v as 'off' | 'whitelist' | 'blacklist' }))}
+                          options={[
+                            { value: 'off', label: '关闭过滤' },
+                            { value: 'whitelist', label: '仅白名单' },
+                            { value: 'blacklist', label: '拦截黑名单' },
+                          ]}
+                        />
+                      </div>
+                    </div>
+                    {mediaWarp.clientFilterMode !== 'off' && (
+                      <KInput
+                        disabled={!mediaWarp.proxyEnabled}
+                        placeholder="用逗号分隔，例如：Infuse, VidHub, SenPlayer"
+                        value={mediaWarp.clientFilterList.join(', ')}
+                        onChange={e => setMediaWarp(p => ({ ...p, clientFilterList: e.target.value.split(/[,，]/).map(s => s.trim()).filter(Boolean) }))}
+                      />
+                    )}
+                    <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
+                      <span className="text-[12px] text-muted-foreground num">已拦截 {mediaWarpStats.blockedClients} 次 · 302 跳转 {mediaWarpStats.redirected302} 次</span>
+                      <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp, true)}>
+                        {savingMw ? '应用中...' : '保存并应用代理'}
+                      </KButton>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {playbackSub === 'cache' && (
+                <div className="space-y-4">
+                  <div className="soft-card flex flex-wrap items-end justify-between gap-3 p-5">
+                    <div className="min-w-[220px] flex-1 space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">共享缓存存储目录</label>
+                      <KInput className="font-mono text-[12px]" placeholder="留空则默认使用数据目录下的 mediawarp-cache" value={mediaWarp.cacheDir || ''} onChange={e => setMediaWarp(p => ({ ...p, cacheDir: e.target.value }))} />
+                    </div>
+                    <KButton variant="outline" size="sm" disabled={refreshingStats} onClick={() => void refreshMediaWarpStats()}>
+                      {refreshingStats ? '刷新中...' : '刷新统计'}
+                    </KButton>
+                  </div>
+
+                  <div className="soft-card space-y-3 p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[14.5px] font-semibold text-foreground">海报与图片缓存（内存 + 硬盘二级）</div>
+                        <div className="text-[12px] text-muted-foreground num">命中率 {mediaWarpStats.imageHitRate} · 内存 {mediaWarpStats.imageMemHits} · 硬盘 {mediaWarpStats.imageDiskHits} · 未命中 {mediaWarpStats.imageMisses}</div>
+                      </div>
+                      <KButton
+                        variant="outline" size="sm" disabled={clearingScope === 'image'}
+                        onClick={() => setConfirmState({
+                          title: '清空海报与图片缓存',
+                          desc: '将同时清空内存与硬盘中的全部海报缓存，下次浏览海报墙时重新拉取，确定继续吗？',
+                          confirmText: '确认清空',
+                          action: async () => {
+                            if (!backendOnline) { toast.info('当前为离线演示模式'); return }
+                            setClearingScope('image')
+                            try { const res = await api.clearMediaWarpCache('image'); setMediaWarpStats(res.stats); toast.success('已清空图片缓存') }
+                            catch (e: any) { toast.error(e.message) } finally { setClearingScope(null) }
+                          },
+                        })}
+                      >
+                        {clearingScope === 'image' ? '清空中...' : '清空缓存'}
+                      </KButton>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px] text-muted-foreground num">
+                      <div className="space-y-1">
+                        <div className="flex justify-between"><span>内存占用</span><span>{((mediaWarpStats.imageMemBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.imageMemMaxMb} MB</span></div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.min(100, mediaWarp.imageMemMaxMb > 0 ? ((mediaWarpStats.imageMemBytes || 0) / 1048576 / mediaWarp.imageMemMaxMb) * 100 : 0)}%` }} /></div>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between"><span>硬盘占用</span><span>{((mediaWarpStats.imageDiskBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.imageDiskMaxMb} MB</span></div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-[hsl(var(--success))] transition-all" style={{ width: `${Math.min(100, mediaWarp.imageDiskMaxMb > 0 ? ((mediaWarpStats.imageDiskBytes || 0) / 1048576 / mediaWarp.imageDiskMaxMb) * 100 : 0)}%` }} /></div>
+                      </div>
+                    </div>
+                    <SwitchRow title="启用海报与图片缓存" desc="加速 Emby / Jellyfin / 飞牛影视海报墙加载，重启服务器仍可复用" checked={mediaWarp.imageCacheEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, imageCacheEnabled: v }))} />
+                    <div className={cn('space-y-3', !mediaWarp.imageCacheEnabled && 'opacity-55')}>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">有效期</label>
+                          <KSelect disabled={!mediaWarp.imageCacheEnabled} value={mediaWarp.imageCacheTtl || '72h'} onValueChange={v => setMediaWarp(p => ({ ...p, imageCacheTtl: v }))} options={[{ value: '10m', label: '10 分钟' }, { value: '24h', label: '24 小时' }, { value: '72h', label: '72 小时（推荐）' }, { value: '7d', label: '7 天' }]} />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">内存上限 (MB)</label>
+                          <KInput type="number" min={0} max={4096} disabled={!mediaWarp.imageCacheEnabled} className="num" value={imgMemDraft} onChange={e => setImgMemDraft(e.target.value)} />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">硬盘上限 (MB)</label>
+                          <KInput type="number" min={0} max={65536} disabled={!mediaWarp.imageCacheEnabled || !mediaWarp.imageDiskEnabled} className="num" value={imgDiskDraft} onChange={e => setImgDiskDraft(e.target.value)} />
+                        </div>
+                      </div>
+                      <SwitchRow disabled={!mediaWarp.imageCacheEnabled} title="将图片缓存保存到硬盘" checked={mediaWarp.imageDiskEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, imageDiskEnabled: v }))} />
+                      <SwitchRow disabled={!mediaWarp.imageCacheEnabled} title="图片原图直出（共享高清缓存）" desc="忽略客户端缩图尺寸参数，只缓存一份原图" checked={Boolean(mediaWarp.imageOriginal)} onCheckedChange={v => setMediaWarp(p => ({ ...p, imageOriginal: v }))} />
+                    </div>
+                  </div>
+
+                  <div className="soft-card space-y-3 p-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[14.5px] font-semibold text-foreground">字幕缓存与动态转 ASS</div>
+                        <div className="text-[12px] text-muted-foreground num">命中率 {mediaWarpStats.subtitleHitRate} · 内存 {mediaWarpStats.subtitleMemHits} · 硬盘 {mediaWarpStats.subtitleDiskHits} · 已转码 {mediaWarpStats.subtitleTranscoded} 次</div>
+                      </div>
+                      <KButton
+                        variant="outline" size="sm" disabled={clearingScope === 'subtitle'}
+                        onClick={() => setConfirmState({
+                          title: '清空字幕缓存',
+                          desc: '将清空内存与硬盘中的全部字幕缓存，确定继续吗？',
+                          confirmText: '确认清空',
+                          action: async () => {
+                            if (!backendOnline) { toast.info('当前为离线演示模式'); return }
+                            setClearingScope('subtitle')
+                            try { const res = await api.clearMediaWarpCache('subtitle'); setMediaWarpStats(res.stats); toast.success('已清空字幕缓存') }
+                            catch (e: any) { toast.error(e.message) } finally { setClearingScope(null) }
+                          },
+                        })}
+                      >
+                        {clearingScope === 'subtitle' ? '清空中...' : '清空缓存'}
+                      </KButton>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px] text-muted-foreground num">
+                      <div className="space-y-1">
+                        <div className="flex justify-between"><span>内存占用</span><span>{((mediaWarpStats.subtitleMemBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.subtitleMemMaxMb} MB</span></div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.min(100, mediaWarp.subtitleMemMaxMb > 0 ? ((mediaWarpStats.subtitleMemBytes || 0) / 1048576 / mediaWarp.subtitleMemMaxMb) * 100 : 0)}%` }} /></div>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between"><span>硬盘占用</span><span>{((mediaWarpStats.subtitleDiskBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.subtitleDiskMaxMb} MB</span></div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-[hsl(var(--success))] transition-all" style={{ width: `${Math.min(100, mediaWarp.subtitleDiskMaxMb > 0 ? ((mediaWarpStats.subtitleDiskBytes || 0) / 1048576 / mediaWarp.subtitleDiskMaxMb) * 100 : 0)}%` }} /></div>
+                      </div>
+                    </div>
+                    <SwitchRow title="启用字幕缓存" desc="修改下方样式后自动失效旧缓存" checked={mediaWarp.subtitleCacheEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleCacheEnabled: v }))} />
+                    <div className={cn('space-y-3', !mediaWarp.subtitleCacheEnabled && 'opacity-55')}>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">有效期</label>
+                          <KSelect disabled={!mediaWarp.subtitleCacheEnabled} value={mediaWarp.subtitleCacheTtl || '2h'} onValueChange={v => setMediaWarp(p => ({ ...p, subtitleCacheTtl: v }))} options={[{ value: '30m', label: '30 分钟' }, { value: '2h', label: '2 小时（推荐）' }, { value: '24h', label: '24 小时' }, { value: '7d', label: '7 天' }]} />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">内存上限 (MB)</label>
+                          <KInput type="number" min={0} max={1024} disabled={!mediaWarp.subtitleCacheEnabled} className="num" value={subMemDraft} onChange={e => setSubMemDraft(e.target.value)} />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">硬盘上限 (MB)</label>
+                          <KInput type="number" min={0} max={16384} disabled={!mediaWarp.subtitleCacheEnabled || !mediaWarp.subtitleDiskEnabled} className="num" value={subDiskDraft} onChange={e => setSubDiskDraft(e.target.value)} />
+                        </div>
+                      </div>
+                      <SwitchRow disabled={!mediaWarp.subtitleCacheEnabled} title="将字幕缓存保存到硬盘" checked={mediaWarp.subtitleDiskEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleDiskEnabled: v }))} />
+                    </div>
+                    <div className="space-y-1 border-t border-border/70 pt-2.5">
+                      <SwitchRow title="自动将字幕转为 ASS 格式" desc="自动识别常见字幕编码，保留加粗、斜体、下划线与颜色" checked={mediaWarp.subtitleTranscodeEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleTranscodeEnabled: v }))} />
+                      <div className={cn('space-y-1', !mediaWarp.subtitleTranscodeEnabled && 'opacity-55')}>
+                        <SwitchRow disabled={!mediaWarp.subtitleTranscodeEnabled} title="SRT 自动转 ASS" checked={mediaWarp.subtitleSrt2Ass} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleSrt2Ass: v }))} />
+                        <SwitchRow disabled={!mediaWarp.subtitleTranscodeEnabled} title="VTT 自动转 ASS" checked={mediaWarp.subtitleVtt2Ass} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleVtt2Ass: v }))} />
+                        <SwitchRow disabled={!mediaWarp.subtitleTranscodeEnabled} title="让播放器按 ASS 格式加载外挂字幕" desc="避免触发媒体服务器服务端转码" checked={mediaWarp.subtitleRewritePlaybackInfo} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleRewritePlaybackInfo: v }))} />
+                        <div className="space-y-2 border-t border-border/70 pt-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[12px] font-medium text-muted-foreground">ASS 字幕样式定义（每行一条）</label>
+                            <KButton variant="ghost" size="sm" disabled={!mediaWarp.subtitleTranscodeEnabled} onClick={() => setAssStyleText(DEFAULT_ASS_STYLE_LINES.join('\n'))}>恢复默认样式</KButton>
+                          </div>
+                          <textarea
+                            disabled={!mediaWarp.subtitleTranscodeEnabled}
+                            value={assStyleText}
+                            onChange={e => setAssStyleText(e.target.value)}
+                            className="min-h-[86px] w-full rounded-lg border border-input bg-subtle p-2.5 font-mono text-[11.5px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+                          />
+                          {(() => {
+                            const pv = parseAssPreviewStyle(assStyleText)
+                            return (
+                              <div className="relative flex aspect-[16/4] w-full items-end justify-center overflow-hidden rounded-lg border border-border bg-gradient-to-b from-slate-800 via-slate-900 to-black p-3">
+                                <span className="absolute left-2.5 top-1.5 text-[10.5px] text-white/45">实时效果预览（Default 样式）</span>
+                                <span style={{ fontFamily: pv.fontFamily, fontSize: `${pv.fontSize}px`, color: pv.color, fontWeight: pv.bold ? 700 : 400, textShadow: `0 0 2px ${pv.stroke}, 1px 1px 2px ${pv.stroke}, -1px -1px 2px ${pv.stroke}` }}>
+                                  愿你的旅途充满微风与星辰 · Subtitle Preview
+                                </span>
+                              </div>
+                            )
+                          })()}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex justify-end border-t border-border/70 pt-3">
+                      <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp, true)}>
+                        {savingMw ? '保存中...' : '保存缓存与字幕设置'}
+                      </KButton>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {settingsTab === 'servers' && (
+            <div className="space-y-4">
               <div className="soft-card divide-y divide-border/75 overflow-hidden">
                 <div className="flex items-center justify-between px-5 py-3.5">
                   <span className="text-[15px] font-semibold text-foreground">媒体服务器</span>
@@ -634,7 +982,7 @@ export function SettingsView() {
                         variant="outline"
                         size="sm"
                         onClick={async () => {
-                          if (!backendOnline) { toast.success(`「${ms.name}」连接正常（预览态）`); return }
+                          if (!backendOnline) { toast.success(`「${ms.name}」连接正常（离线演示模式）`); return }
                           try {
                             const res = await api.testMediaServer(ms.id)
                             if (res.ok) {
@@ -651,440 +999,34 @@ export function SettingsView() {
                       <KButton variant="outline" size="sm" onClick={async () => {
                         if (backendOnline) {
                           try { await api.refreshMediaServer(ms.id, ''); toast.success(`已向「${ms.name}」发送刷新请求`) } catch (e: any) { toast.error(e.message) }
-                        } else {
-                          toast.success(`已向「${ms.name}」发送刷新请求`)
-                        }
+                        } else toast.success(`已向「${ms.name}」发送刷新请求`)
                       }}>刷新</KButton>
-                      <KButton
-                        variant="ghost"
-                        size="sm"
-                        className="destructive-text"
-                        onClick={() =>
-                          setConfirmState({
-                            title: `移除媒体服务器「${ms.name}」`,
-                            desc: '移除后关联任务将不再自动刷新该媒体服务器，确定继续吗？',
-                            confirmText: '确认移除',
-                            action: async () => {
-                              const next = mediaServers.filter(x => x.id !== ms.id)
-                              if (backendOnline) {
-                                try {
-                                  const saved = await api.saveMediaServers(next)
-                                  setMediaServers(saved)
-                                } catch (e: any) { toast.error(e.message); return }
-                              } else {
-                                setMediaServers(next)
-                              }
-                              toast.success(`已移除「${ms.name}」`)
-                            },
-                          })
-                        }
-                      >
-                        移除
-                      </KButton>
+                      <KButton variant="ghost" size="sm" className="destructive-text" onClick={() => setConfirmState({
+                        title: `移除媒体服务器「${ms.name}」`,
+                        desc: '移除后关联任务将不再自动刷新该媒体服务器，确定继续吗？',
+                        confirmText: '确认移除',
+                        action: async () => {
+                          const next = mediaServers.filter(x => x.id !== ms.id)
+                          if (backendOnline) {
+                            try { setMediaServers(await api.saveMediaServers(next)) } catch (e: any) { toast.error(e.message); return }
+                          } else setMediaServers(next)
+                          toast.success(`已移除「${ms.name}」`)
+                        },
+                      })}>移除</KButton>
                       <div className="flex items-center gap-1.5 pl-1 text-[12px] text-muted-foreground">
                         <span>自动刷新</span>
-                        <KSwitch
-                          checked={ms.autoRefresh}
-                          onCheckedChange={async v => {
-                            const prev = mediaServers
-                            const next = mediaServers.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x))
-                            setMediaServers(next)
-                            if (backendOnline) {
-                              try {
-                                const saved = await api.saveMediaServers(next)
-                                setMediaServers(saved)
-                              } catch (e: any) {
-                                setMediaServers(prev)
-                                toast.error(e.message)
-                              }
-                            }
-                          }}
-                        />
+                        <KSwitch checked={ms.autoRefresh} onCheckedChange={async v => {
+                          const prev = mediaServers
+                          const next = mediaServers.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x))
+                          setMediaServers(next)
+                          if (backendOnline) {
+                            try { setMediaServers(await api.saveMediaServers(next)) } catch (e: any) { setMediaServers(prev); toast.error(e.message) }
+                          }
+                        }} />
                       </div>
                     </div>
                   </div>
                 ))}
-              </div>
-
-              <div className="soft-card overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setProxyOpen(v => !v)}
-                  className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left hover:bg-subtle"
-                >
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="text-[14px] font-medium text-foreground">MediaWarp 播放代理与缓存</span>
-                    <StatusText tone={mediaWarpStats.proxyRunning ? 'success' : mediaWarp.proxyEnabled ? 'warning' : 'muted'}>
-                      {mediaWarpStats.proxyRunning ? `运行中 ${mediaWarpStats.proxyListenAddr || ':' + mediaWarp.proxyPort}` : mediaWarp.proxyEnabled ? '待启动' : '未启用'}
-                    </StatusText>
-                  </div>
-                  <CaretDown className={cn('h-4 w-4 text-muted-foreground transition-transform duration-150', proxyOpen && 'rotate-180')} />
-                </button>
-                {proxyOpen && (
-                  <div className="anim-acc space-y-4 border-t border-border/60 bg-subtle/40 px-5 py-4">
-                    <SwitchRow
-                      title="启用 MediaWarp 前置反向代理"
-                      desc="拦截 Emby / Jellyfin / 飞牛影视播放请求，提供 302 加速、海报缓存与字幕转码；修改端口或地址后保存将自动重启"
-                      checked={mediaWarp.proxyEnabled}
-                      onCheckedChange={v => setMediaWarp(p => ({ ...p, proxyEnabled: v }))}
-                    />
-                    <div className={cn('space-y-4', !mediaWarp.proxyEnabled && 'opacity-55')}>
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        <div className="space-y-1">
-                          <label className="text-[12.5px] font-medium text-muted-foreground">监听地址</label>
-                          <KSelect
-                            disabled={!mediaWarp.proxyEnabled}
-                            value={mediaWarp.proxyBind || '0.0.0.0'}
-                            onValueChange={v => setMediaWarp(p => ({ ...p, proxyBind: v }))}
-                            options={[
-                              { value: '0.0.0.0', label: '局域网可达 (0.0.0.0)' },
-                              { value: '127.0.0.1', label: '仅本机 (127.0.0.1)' },
-                            ]}
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label className="text-[12.5px] font-medium text-muted-foreground">监听端口</label>
-                          <KInput
-                            type="number"
-                            min={1}
-                            max={65535}
-                            disabled={!mediaWarp.proxyEnabled}
-                            className="num"
-                            value={proxyPortDraft}
-                            onChange={e => setProxyPortDraft(e.target.value)}
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label className="text-[12.5px] font-medium text-muted-foreground">上游媒体服务器地址</label>
-                          <KInput
-                            disabled={!mediaWarp.proxyEnabled}
-                            className="font-mono text-[12px]"
-                            value={mediaWarp.proxyUpstream}
-                            onChange={e => setMediaWarp(p => ({ ...p, proxyUpstream: e.target.value }))}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="space-y-2 rounded-xl border border-border bg-card p-3.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[12.5px] font-semibold text-foreground">路径映射（服务器前缀 → 存储）</span>
-                          <KButton variant="outline" size="sm" disabled={!mediaWarp.proxyEnabled} onClick={() => setMediaWarp(p => ({ ...p, pathMappings: [...(p.pathMappings || []), { serverPrefix: '/media', storageId: storages[0]?.id || '', storagePrefix: '/' }] }))}>
-                            添加映射
-                          </KButton>
-                        </div>
-                        {(mediaWarp.pathMappings || []).map((pm, idx) => (
-                          <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_130px_1fr_auto]">
-                            <KInput disabled={!mediaWarp.proxyEnabled} className="font-mono text-[12px]" placeholder="服务器路径前缀" value={pm.serverPrefix} onChange={e => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)) }))} />
-                            <KSelect disabled={!mediaWarp.proxyEnabled} value={pm.storageId} onValueChange={v => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storageId: v } : x)) }))} options={storages.map(s => ({ value: s.id, label: s.name }))} />
-                            <KInput disabled={!mediaWarp.proxyEnabled} className="font-mono text-[12px]" placeholder="存储内前缀" value={pm.storagePrefix} onChange={e => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)) }))} />
-                            <KButton variant="ghost" size="sm" disabled={!mediaWarp.proxyEnabled} onClick={() => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="space-y-1 rounded-xl border border-border bg-card p-3.5">
-                        <div className="mb-1 text-[12.5px] font-semibold text-foreground">直连播放策略</div>
-                        <SwitchRow disabled={!mediaWarp.proxyEnabled} title="强制关闭服务器端转码" desc="改写播放信息，避免消耗 NAS CPU" checked={mediaWarp.disableTranscode} onCheckedChange={v => setMediaWarp(p => ({ ...p, disableTranscode: v }))} />
-                        <SwitchRow disabled={!mediaWarp.proxyEnabled} title="优先直连播放" checked={mediaWarp.forceDirectPlay} onCheckedChange={v => setMediaWarp(p => ({ ...p, forceDirectPlay: v }))} />
-                        <SwitchRow disabled={!mediaWarp.proxyEnabled} title="优化 STRM 首播速度" desc="打开详情页时提前解析网盘直链，加快起播速度（不会误标记为已看）" checked={mediaWarp.prewarm} onCheckedChange={v => setMediaWarp(p => ({ ...p, prewarm: v }))} />
-                        <SwitchRow disabled={!mediaWarp.proxyEnabled} title="STRM 预跟随最终直链" desc="自动追踪网盘中间跳转，直接把最终 CDN 地址返回给播放器，减少起播跳转次数" checked={Boolean(mediaWarp.strmFinalUrl)} onCheckedChange={v => setMediaWarp(p => ({ ...p, strmFinalUrl: v }))} />
-                        <SwitchRow disabled={!mediaWarp.proxyEnabled} title="Infuse 原盘 ISO 兼容修复" checked={mediaWarp.infuseIsoFix} onCheckedChange={v => setMediaWarp(p => ({ ...p, infuseIsoFix: v }))} />
-                      </div>
-
-                      <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="text-[12.5px] font-semibold text-foreground">播放器过滤</div>
-                          <div className="w-32">
-                            <KSelect
-                              disabled={!mediaWarp.proxyEnabled}
-                              value={mediaWarp.clientFilterMode}
-                              onValueChange={v => setMediaWarp(p => ({ ...p, clientFilterMode: v as 'off' | 'whitelist' | 'blacklist' }))}
-                              options={[
-                                { value: 'off', label: '关闭过滤' },
-                                { value: 'whitelist', label: '仅白名单' },
-                                { value: 'blacklist', label: '拦截黑名单' },
-                              ]}
-                            />
-                          </div>
-                        </div>
-                        {mediaWarp.clientFilterMode !== 'off' && (
-                          <KInput
-                            disabled={!mediaWarp.proxyEnabled}
-                            placeholder="用逗号分隔，例如：Infuse, VidHub, SenPlayer"
-                            value={mediaWarp.clientFilterList.join(', ')}
-                            onChange={e =>
-                              setMediaWarp(p => ({
-                                ...p,
-                                clientFilterList: e.target.value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
-                              }))
-                            }
-                          />
-                        )}
-                      </div>
-
-                      <div className="space-y-2 rounded-xl border border-border bg-card p-3.5">
-                        <div className="text-[12.5px] font-semibold text-foreground">共享缓存存储目录</div>
-                        <KInput
-                          disabled={!mediaWarp.proxyEnabled}
-                          className="font-mono text-[12px]"
-                          placeholder="留空则默认使用数据目录下的 mediawarp-cache"
-                          value={mediaWarp.cacheDir || ''}
-                          onChange={e => setMediaWarp(p => ({ ...p, cacheDir: e.target.value }))}
-                        />
-                        <p className="text-[11.5px] text-muted-foreground">海报图片与字幕缓存将分别存放在此目录下的 images 与 subtitles 子目录。</p>
-                      </div>
-
-                      <div className="space-y-3 rounded-xl border border-border bg-card p-3.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <div className="text-[12.5px] font-semibold text-foreground">海报与图片缓存（内存 + 硬盘二级）</div>
-                            <div className="text-[11.5px] text-muted-foreground num">
-                              命中率 {mediaWarpStats.imageHitRate} · 内存 {mediaWarpStats.imageMemHits} · 硬盘 {mediaWarpStats.imageDiskHits} · 未命中 {mediaWarpStats.imageMisses}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <KButton variant="ghost" size="sm" disabled={refreshingStats} onClick={() => void refreshMediaWarpStats()}>
-                              {refreshingStats ? '刷新中...' : '刷新统计'}
-                            </KButton>
-                            <KButton
-                              variant="outline"
-                              size="sm"
-                              disabled={clearingScope === 'image'}
-                              onClick={() =>
-                                setConfirmState({
-                                  title: '清空海报与图片缓存',
-                                  desc: '将同时清空内存与硬盘中的全部海报缓存，下次浏览海报墙时重新拉取，确定继续吗？',
-                                  confirmText: '确认清空',
-                                  action: async () => {
-                                    if (!backendOnline) { toast.info('当前为离线演示模式'); return }
-                                    setClearingScope('image')
-                                    try {
-                                      const res = await api.clearMediaWarpCache('image')
-                                      setMediaWarpStats(res.stats)
-                                      toast.success('已清空海报与图片缓存')
-                                    } catch (e: any) { toast.error(e.message) } finally { setClearingScope(null) }
-                                  },
-                                })
-                              }
-                            >
-                              {clearingScope === 'image' ? '清空中...' : '清空图片缓存'}
-                            </KButton>
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px] text-muted-foreground num">
-                          <div className="space-y-1">
-                            <div className="flex justify-between"><span>内存占用</span><span>{((mediaWarpStats.imageMemBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.imageMemMaxMb} MB</span></div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.min(100, mediaWarp.imageMemMaxMb > 0 ? ((mediaWarpStats.imageMemBytes || 0) / 1048576 / mediaWarp.imageMemMaxMb) * 100 : 0)}%` }} /></div>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="flex justify-between"><span>硬盘占用</span><span>{((mediaWarpStats.imageDiskBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.imageDiskMaxMb} MB</span></div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-[hsl(var(--success))] transition-all" style={{ width: `${Math.min(100, mediaWarp.imageDiskMaxMb > 0 ? ((mediaWarpStats.imageDiskBytes || 0) / 1048576 / mediaWarp.imageDiskMaxMb) * 100 : 0)}%` }} /></div>
-                          </div>
-                        </div>
-                        <SwitchRow
-                          disabled={!mediaWarp.proxyEnabled}
-                          title="启用海报与图片缓存"
-                          desc="加速 Emby / Jellyfin / 飞牛影视海报墙加载，重启媒体服务器后依然可复用缓存"
-                          checked={mediaWarp.imageCacheEnabled}
-                          onCheckedChange={v => setMediaWarp(p => ({ ...p, imageCacheEnabled: v }))}
-                        />
-                        <div className={cn('space-y-3', !mediaWarp.imageCacheEnabled && 'opacity-55')}>
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                            <div className="space-y-1">
-                              <label className="text-[12px] font-medium text-muted-foreground">缓存有效期</label>
-                              <KSelect
-                                disabled={!mediaWarp.proxyEnabled || !mediaWarp.imageCacheEnabled}
-                                value={mediaWarp.imageCacheTtl || '72h'}
-                                onValueChange={v => setMediaWarp(p => ({ ...p, imageCacheTtl: v }))}
-                                options={[
-                                  { value: '10m', label: '10 分钟' },
-                                  { value: '24h', label: '24 小时' },
-                                  { value: '72h', label: '72 小时（推荐）' },
-                                  { value: '7d', label: '7 天' },
-                                ]}
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[12px] font-medium text-muted-foreground">内存上限（MB）</label>
-                              <KInput type="number" min={0} max={4096} disabled={!mediaWarp.proxyEnabled || !mediaWarp.imageCacheEnabled} className="num" value={imgMemDraft} onChange={e => setImgMemDraft(e.target.value)} />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[12px] font-medium text-muted-foreground">硬盘上限（MB）</label>
-                              <KInput type="number" min={0} max={65536} disabled={!mediaWarp.proxyEnabled || !mediaWarp.imageCacheEnabled || !mediaWarp.imageDiskEnabled} className="num" value={imgDiskDraft} onChange={e => setImgDiskDraft(e.target.value)} />
-                            </div>
-                          </div>
-                          <SwitchRow
-                            disabled={!mediaWarp.proxyEnabled || !mediaWarp.imageCacheEnabled}
-                            title="将图片缓存保存到硬盘"
-                            desc="重启 Cirro 后仍可直接读取硬盘缓存，减少媒体服务器压力"
-                            checked={mediaWarp.imageDiskEnabled}
-                            onCheckedChange={v => setMediaWarp(p => ({ ...p, imageDiskEnabled: v }))}
-                          />
-                          <SwitchRow
-                            disabled={!mediaWarp.proxyEnabled || !mediaWarp.imageCacheEnabled}
-                            title="图片原图直出（共享高清缓存）"
-                            desc="忽略客户端缩略图尺寸参数，只缓存一份原图供各设备共享"
-                            checked={Boolean(mediaWarp.imageOriginal)}
-                            onCheckedChange={v => setMediaWarp(p => ({ ...p, imageOriginal: v }))}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="space-y-3 rounded-xl border border-border bg-card p-3.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <div className="text-[12.5px] font-semibold text-foreground">字幕缓存与动态转 ASS</div>
-                            <div className="text-[11.5px] text-muted-foreground num">
-                              命中率 {mediaWarpStats.subtitleHitRate} · 内存 {mediaWarpStats.subtitleMemHits} · 硬盘 {mediaWarpStats.subtitleDiskHits} · 已转码 {mediaWarpStats.subtitleTranscoded} 次
-                            </div>
-                          </div>
-                          <KButton
-                            variant="outline"
-                            size="sm"
-                            disabled={clearingScope === 'subtitle'}
-                            onClick={() =>
-                              setConfirmState({
-                                title: '清空字幕缓存',
-                                desc: '将清空内存与硬盘中的全部字幕缓存，确定继续吗？',
-                                confirmText: '确认清空',
-                                action: async () => {
-                                  if (!backendOnline) { toast.info('当前为离线演示模式'); return }
-                                  setClearingScope('subtitle')
-                                  try {
-                                    const res = await api.clearMediaWarpCache('subtitle')
-                                    setMediaWarpStats(res.stats)
-                                    toast.success('已清空字幕缓存')
-                                  } catch (e: any) { toast.error(e.message) } finally { setClearingScope(null) }
-                                },
-                              })
-                            }
-                          >
-                            {clearingScope === 'subtitle' ? '清空中...' : '清空字幕缓存'}
-                          </KButton>
-                        </div>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px] text-muted-foreground num">
-                          <div className="space-y-1">
-                            <div className="flex justify-between"><span>内存占用</span><span>{((mediaWarpStats.subtitleMemBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.subtitleMemMaxMb} MB</span></div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.min(100, mediaWarp.subtitleMemMaxMb > 0 ? ((mediaWarpStats.subtitleMemBytes || 0) / 1048576 / mediaWarp.subtitleMemMaxMb) * 100 : 0)}%` }} /></div>
-                          </div>
-                          <div className="space-y-1">
-                            <div className="flex justify-between"><span>硬盘占用</span><span>{((mediaWarpStats.subtitleDiskBytes || 0) / 1048576).toFixed(1)} / {mediaWarp.subtitleDiskMaxMb} MB</span></div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-[hsl(var(--success))] transition-all" style={{ width: `${Math.min(100, mediaWarp.subtitleDiskMaxMb > 0 ? ((mediaWarpStats.subtitleDiskBytes || 0) / 1048576 / mediaWarp.subtitleDiskMaxMb) * 100 : 0)}%` }} /></div>
-                          </div>
-                        </div>
-                        <SwitchRow
-                          disabled={!mediaWarp.proxyEnabled}
-                          title="启用字幕缓存"
-                          desc="覆盖 Emby / Jellyfin / 飞牛影视字幕接口，修改下方样式后自动失效旧缓存"
-                          checked={mediaWarp.subtitleCacheEnabled}
-                          onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleCacheEnabled: v }))}
-                        />
-                        <div className={cn('space-y-3', !mediaWarp.subtitleCacheEnabled && 'opacity-55')}>
-                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                            <div className="space-y-1">
-                              <label className="text-[12px] font-medium text-muted-foreground">缓存有效期</label>
-                              <KSelect
-                                disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleCacheEnabled}
-                                value={mediaWarp.subtitleCacheTtl || '2h'}
-                                onValueChange={v => setMediaWarp(p => ({ ...p, subtitleCacheTtl: v }))}
-                                options={[
-                                  { value: '30m', label: '30 分钟' },
-                                  { value: '2h', label: '2 小时（推荐）' },
-                                  { value: '24h', label: '24 小时' },
-                                  { value: '7d', label: '7 天' },
-                                ]}
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[12px] font-medium text-muted-foreground">内存上限（MB）</label>
-                              <KInput type="number" min={0} max={1024} disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleCacheEnabled} className="num" value={subMemDraft} onChange={e => setSubMemDraft(e.target.value)} />
-                            </div>
-                            <div className="space-y-1">
-                              <label className="text-[12px] font-medium text-muted-foreground">硬盘上限（MB）</label>
-                              <KInput type="number" min={0} max={16384} disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleCacheEnabled || !mediaWarp.subtitleDiskEnabled} className="num" value={subDiskDraft} onChange={e => setSubDiskDraft(e.target.value)} />
-                            </div>
-                          </div>
-                          <SwitchRow
-                            disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleCacheEnabled}
-                            title="将字幕缓存保存到硬盘"
-                            checked={mediaWarp.subtitleDiskEnabled}
-                            onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleDiskEnabled: v }))}
-                          />
-                        </div>
-                        <div className="space-y-1 border-t border-border/70 pt-2.5">
-                          <SwitchRow
-                            disabled={!mediaWarp.proxyEnabled}
-                            title="自动将字幕转为 ASS 格式"
-                            desc="自动识别常见字幕编码（含老字幕防乱码），保留加粗、斜体、下划线与颜色样式"
-                            checked={mediaWarp.subtitleTranscodeEnabled}
-                            onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleTranscodeEnabled: v }))}
-                          />
-                          <div className={cn('space-y-1', !mediaWarp.subtitleTranscodeEnabled && 'opacity-55')}>
-                            <SwitchRow disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleTranscodeEnabled} title="SRT 自动转 ASS" checked={mediaWarp.subtitleSrt2Ass} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleSrt2Ass: v }))} />
-                            <SwitchRow disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleTranscodeEnabled} title="VTT 自动转 ASS" checked={mediaWarp.subtitleVtt2Ass} onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleVtt2Ass: v }))} />
-                            <SwitchRow
-                              disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleTranscodeEnabled}
-                              title="让播放器按 ASS 格式加载外挂字幕"
-                              desc="自动将外挂 SRT/VTT 字幕伪装为 ASS 供播放器原生渲染，避免触发媒体服务器转码"
-                              checked={mediaWarp.subtitleRewritePlaybackInfo}
-                              onCheckedChange={v => setMediaWarp(p => ({ ...p, subtitleRewritePlaybackInfo: v }))}
-                            />
-                            <div className="space-y-2 border-t border-border/70 pt-2.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <div>
-                                  <label className="text-[12px] font-medium text-muted-foreground">ASS 字幕样式定义（每行一条）</label>
-                                  <p className="text-[11px] text-muted-foreground">可自定义字体名称（如楷体、微软雅黑）、字号与颜色，改错可随时恢复默认。</p>
-                                </div>
-                                <KButton
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleTranscodeEnabled}
-                                  onClick={() => setAssStyleText(DEFAULT_ASS_STYLE_LINES.join('\n'))}
-                                >
-                                  恢复默认样式
-                                </KButton>
-                              </div>
-                              <textarea
-                                disabled={!mediaWarp.proxyEnabled || !mediaWarp.subtitleTranscodeEnabled}
-                                value={assStyleText}
-                                onChange={e => setAssStyleText(e.target.value)}
-                                className="min-h-[86px] w-full rounded-lg border border-input bg-subtle p-2.5 font-mono text-[11.5px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
-                              />
-                              {(() => {
-                                const pv = parseAssPreviewStyle(assStyleText)
-                                return (
-                                  <div className="relative flex aspect-[16/4] w-full items-end justify-center overflow-hidden rounded-lg border border-border bg-gradient-to-b from-slate-800 via-slate-900 to-black p-3">
-                                    <span className="absolute left-2.5 top-1.5 text-[10.5px] text-white/45">实时效果预览（Default 样式）</span>
-                                    <span
-                                      style={{
-                                        fontFamily: pv.fontFamily,
-                                        fontSize: `${pv.fontSize}px`,
-                                        color: pv.color,
-                                        fontWeight: pv.bold ? 700 : 400,
-                                        textShadow: `0 0 2px ${pv.stroke}, 1px 1px 2px ${pv.stroke}, -1px -1px 2px ${pv.stroke}`,
-                                      }}
-                                    >
-                                      愿你的旅途充满微风与星辰 · Subtitle Preview
-                                    </span>
-                                  </div>
-                                )
-                              })()}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] text-muted-foreground num">
-                        已拦截 {mediaWarpStats.blockedClients} 次 · 302 跳转 {mediaWarpStats.redirected302} 次
-                      </span>
-                      <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp, true)}>
-                        {savingMw ? '应用中...' : '保存并应用代理配置'}
-                      </KButton>
-                    </div>
-                  </div>
-                )}
               </div>
 
               {/* Local Media Library Health Audit (MediaAssetGraph) */}

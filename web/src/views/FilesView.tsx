@@ -634,7 +634,7 @@ export function FilesView() {
             footerAction={{ label: '管理存储连接...', onClick: () => { setRoute('settings'); setSettingsTab('storage') } }}
           />
         </div>
-        <div className="relative min-w-[160px] flex-1 max-w-xs">
+        <div className="relative min-w-[180px] flex-1">
           <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
           <KInput value={search} onChange={e => setSearch(e.target.value)} placeholder="筛选文件..." className="pl-9" />
         </div>
@@ -677,8 +677,26 @@ export function FilesView() {
 
       {/* File List / Grid */}
       <div className="soft-card overflow-hidden">
-        {items.length === 0 ? (
-          <div className="py-14 text-center text-[13.5px] text-muted-foreground">当前目录暂无匹配项</div>
+        {dirLoading ? (
+          <div className="py-14 text-center text-[13px] text-muted-foreground">正在读取目录...</div>
+        ) : dirError ? (
+          <div className="flex flex-col items-center gap-3 py-14 text-center">
+            <div className="text-[13.5px] font-medium destructive-text">读取目录失败：{dirError}</div>
+            <div className="flex gap-2">
+              <KButton variant="outline" size="sm" onClick={reloadLiveDir}>重新加载</KButton>
+              <KButton variant="ghost" size="sm" onClick={() => { setRoute('settings'); setSettingsTab('storage') }}>检查存储连接</KButton>
+            </div>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 py-14 text-center text-[13px] text-muted-foreground">
+            <FolderSimple className="h-8 w-8 text-muted-foreground/50" weight="duotone" />
+            <span>{search.trim() || typeFilter !== 'all' ? '未找到匹配的文件或目录' : '该目录下暂无文件'}</span>
+            {search.trim() || typeFilter !== 'all' ? (
+              <KButton variant="outline" size="sm" onClick={() => { setSearch(''); setTypeFilter('all') }}>清空筛选</KButton>
+            ) : (
+              <KButton variant="outline" size="sm" onClick={() => setMkdirOpen(true)}>新建文件夹</KButton>
+            )}
+          </div>
         ) : viewMode === 'list' ? (
           <div className="divide-y divide-border/75">
             {items.map(f => {

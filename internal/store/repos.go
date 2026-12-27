@@ -253,9 +253,9 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 			switch m.Type {
 			case "file_sync":
 				leg = "backup"
-			case "strm_gen", "sidecar_sync", "cover_extract", "filename_fix":
+			case "strm_gen", "sidecar_sync", "cover_extract", "filename_fix", "strm_rename", "strm_rewrite", "iso_compat", "keyword_filter", "rate_limit":
 				leg = "strm"
-			case "metadata_scrape":
+			case "metadata_scrape", "metadata_complete", "metadata_zh":
 				leg = "metadata"
 			case "media_refresh":
 				leg = "refresh"

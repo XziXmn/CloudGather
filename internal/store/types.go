@@ -413,8 +413,19 @@ type SystemSettings struct {
 	Cd2Mappings        []PathMapping `json:"cd2Mappings"`
 	MpEnabled          bool          `json:"mpEnabled"`
 	MpMappings         []PathMapping `json:"mpMappings"`
-	EmbyDeleteSync     bool          `json:"embyDeleteSync"`
-	EmbyDeletePrefix   string        `json:"embyDeletePrefix"`
+	EmbyDeleteSync     bool   `json:"embyDeleteSync"`
+	EmbyDeletePrefix   string `json:"embyDeletePrefix"`
+	// Global default scan/filter & anti-accidental-deletion policies
+	DefaultScanConc          int    `json:"defaultScanConc"`
+	DefaultSubConc           int    `json:"defaultSubConc"`
+	DefaultDelayMs           int    `json:"defaultDelayMs"`
+	DefaultJitter            bool   `json:"defaultJitter"`
+	DefaultIgnoreRegex       string `json:"defaultIgnoreRegex"`
+	DefaultBlockOnError      bool   `json:"defaultBlockOnError"`
+	DefaultBlockFlatConflict bool   `json:"defaultBlockFlatConflict"`
+	DefaultMaxDeletePct      int    `json:"defaultMaxDeletePct"`
+	DefaultMinFileCount      int    `json:"defaultMinFileCount"`
+	DefaultGraceRuns         int    `json:"defaultGraceRuns"`
 }
 
 // DefaultMediaWarpSettings returns sane defaults for MediaWarp.
@@ -490,7 +501,17 @@ func DefaultSystemSettings() SystemSettings {
 		Cd2Mappings:        []PathMapping{},
 		MpEnabled:          false,
 		MpMappings:         []PathMapping{},
-		EmbyDeleteSync:     false,
-		EmbyDeletePrefix:   "/strm/",
+		EmbyDeleteSync:           false,
+		EmbyDeletePrefix:         "/strm/",
+		DefaultScanConc:          3,
+		DefaultSubConc:           2,
+		DefaultDelayMs:           300,
+		DefaultJitter:            true,
+		DefaultIgnoreRegex:       "(^|/)@eaDir($|/)",
+		DefaultBlockOnError:      true,
+		DefaultBlockFlatConflict: true,
+		DefaultMaxDeletePct:      30,
+		DefaultMinFileCount:      100,
+		DefaultGraceRuns:         3,
 	}
 }

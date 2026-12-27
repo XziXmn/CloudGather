@@ -379,3 +379,53 @@ func TestSyncDirSidecarsRetriesTransientStreamFailure(t *testing.T) {
 		t.Fatalf("expected detailed redacted warning log for broken.ass, got %+v", logs)
 	}
 }
+
+func TestWorkflowRuleModulesAndMetadataZhComplete(t *testing.T) {
+	dir := t.TempDir()
+	dstDrv := storage.NewLocalDriver(dir, false, "")
+	ctx := context.Background()
+
+	// 1. Metadata completion only fills missing NFO and never overwrites existing NFO
+	_ = os.WriteFile(filepath.Join(dir, "Existing.2024.strm"), []byte("http://x/1"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "Existing.2024.nfo"), []byte("<movie><title>KeepMe</title></movie>"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "Missing.2024.strm"), []byte("http://x/2"), 0o644)
+
+	filled, skipped, failed := RunMetadataComplete(ctx, dstDrv, "/", store.DefaultSystemSettings(), map[string]any{
+		"fillNfo": true, "fillPoster": false, "fillFanart": false,
+	}, func(_ context.Context, _, title, _ string) (MediaIdentifyResult, bool) {
+		return MediaIdentifyResult{Title: title + " ZH", Year: "2024", MediaType: "movie"}, true
+	})
+	if filled != 1 || skipped != 1 || failed != 0 {
+		t.Fatalf("metadata_complete mismatch: filled=%d skipped=%d failed=%d", filled, skipped, failed)
+	}
+	existingRaw, _ := os.ReadFile(filepath.Join(dir, "Existing.2024.nfo"))
+	if !strings.Contains(string(existingRaw), "KeepMe") {
+		t.Fatalf("metadata_complete must not overwrite existing NFO: %s", string(existingRaw))
+	}
+	missingRaw, _ := os.ReadFile(filepath.Join(dir, "Missing.2024.nfo"))
+	if !strings.Contains(string(missingRaw), "Missing ZH") {
+		t.Fatalf("expected filled NFO with title: %s", string(missingRaw))
+	}
+
+	// 2. Metadata localization replaces English <title>/<plot> while preserving <tmdbid> & other tags
+	engNFO := `<movie><title>Dune: Part Two</title><originaltitle>Dune: Part Two</originaltitle><tmdbid>693134</tmdbid><plot>Follow the mythic journey.</plot><year>2024</year></movie>`
+	_ = os.WriteFile(filepath.Join(dir, "Dune.2024.nfo"), []byte(engNFO), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "AlreadyZh.2024.nfo"), []byte(`<movie><title>沙丘</title><plot>已经汉化过</plot></movie>`), 0o644)
+
+	upd, zhSkip, zhFail := RunMetadataZh(ctx, dstDrv, "/", store.DefaultSystemSettings(), map[string]any{
+		"translateTitle": true, "translatePlot": true, "onlyNonChinese": true,
+	}, func(_ context.Context, _ string, tmdbID int, _, _ string) (MediaIdentifyResult, bool) {
+		if tmdbID == 693134 {
+			return MediaIdentifyResult{Title: "沙丘2", Overview: "保罗·厄崔迪与弗雷曼人携手踏上复仇之路。"}, true
+		}
+		return MediaIdentifyResult{}, false
+	})
+	if upd != 1 || zhSkip != 3 || zhFail != 0 {
+		t.Fatalf("metadata_zh mismatch: updated=%d skipped=%d failed=%d", upd, zhSkip, zhFail)
+	}
+	duneRaw, _ := os.ReadFile(filepath.Join(dir, "Dune.2024.nfo"))
+	duneStr := string(duneRaw)
+	if !strings.Contains(duneStr, "<title>沙丘2</title>") || !strings.Contains(duneStr, "<tmdbid>693134</tmdbid>") || !strings.Contains(duneStr, "弗雷曼人") {
+		t.Fatalf("unexpected localized NFO: %s", duneStr)
+	}
+}

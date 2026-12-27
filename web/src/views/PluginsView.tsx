@@ -1,5 +1,35 @@
 import React, { useState } from 'react'
-import { CaretDown, CaretRight, Copy, DownloadSimple, PlugsConnected } from '@phosphor-icons/react'
+import {
+  ArrowsLeftRight,
+  CaretDown,
+  CaretRight,
+  Copy,
+  Disc,
+  DownloadSimple,
+  FileCode,
+  Funnel,
+  Image as ImageIcon,
+  PlugsConnected,
+  SlidersHorizontal,
+  TelevisionSimple,
+  TextAa,
+  Timer,
+} from '@phosphor-icons/react'
+
+function PluginIcon({ id }: { id: string }) {
+  switch (id) {
+    case 'ext_rewrite': return <ArrowsLeftRight className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_clean': return <TextAa className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_fnos': return <TelevisionSimple className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_iso': return <Disc className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_skip': return <Funnel className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_name': return <FileCode className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_delay': return <Timer className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_scan': return <SlidersHorizontal className="h-[18px] w-[18px]" weight="duotone" />
+    case 'ext_thumb': return <ImageIcon className="h-[18px] w-[18px]" weight="duotone" />
+    default: return <PlugsConnected className="h-[18px] w-[18px]" weight="duotone" />
+  }
+}
 import { toast } from 'sonner'
 import { useApp } from '@/data/store'
 import { api } from '@/lib/api'
@@ -93,7 +123,7 @@ export function PluginsView() {
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">插件</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground">
-            {tab === 'ext' ? '按需启用的小工具，扩展同步与播放体验（可被单任务覆盖）' : '外部工具事件回调与目录映射'}
+            {tab === 'ext' ? '配置全局默认规则；在「新建任务」工作流中也可直接添加对应模块单独覆盖' : '外部工具事件回调与目录映射'}
           </p>
         </div>
         <KTabs
@@ -115,8 +145,8 @@ export function PluginsView() {
               className="flex cursor-pointer items-center justify-between gap-4 px-5 py-3.5 transition-colors hover:bg-subtle"
             >
               <div className="flex min-w-0 flex-1 items-center gap-3.5">
-                <div className="grid h-8 w-8 shrink-0 place-items-center primary-text">
-                  <PlugsConnected className="h-[19px] w-[19px]" weight="duotone" />
+                <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary-soft/65 primary-text">
+                  <PluginIcon id={ext.id} />
                 </div>
                 <div className="min-w-0">
                   <div className="truncate text-[14px] font-medium text-foreground">{ext.name}</div>

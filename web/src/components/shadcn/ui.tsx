@@ -22,7 +22,7 @@ const buttonVariants = cva(
       },
       size: {
         default: 'h-9 px-3.5',
-        sm: 'h-[30px] px-2.5 text-[12.5px] rounded-md',
+        sm: 'h-8 px-3 text-[12.5px] rounded-lg',
         icon: 'h-8 w-8 p-0',
       },
     },
@@ -75,13 +75,13 @@ export function ShSwitch({
       disabled={disabled}
       aria-label={ariaLabel}
       className={cn(
-        'peer inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-45',
+        'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-45',
         checked ? 'bg-primary' : 'bg-input',
       )}
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          'pointer-events-none block h-[18px] w-[18px] rounded-full bg-white shadow-sm ring-0 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]',
+          'pointer-events-none block h-4 w-4 rounded-full bg-white shadow-sm ring-0 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]',
           checked ? 'translate-x-4' : 'translate-x-0',
         )}
       />
