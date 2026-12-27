@@ -70,11 +70,19 @@ function ModuleIcon({ type, className }: { type: TaskModuleType; className?: str
   }
 }
 
+const INTERVAL_CRON: Record<string, string> = {
+  '每 15 分钟': '*/15 * * * *',
+  '每 30 分钟': '*/30 * * * *',
+  '每 2 小时': '0 */2 * * *',
+  '每 6 小时': '0 */6 * * *',
+}
+
 export function TaskModal() {
   const {
     taskModal,
     closeTaskModal,
     storages,
+    mediaServers,
     setTasks,
     addAudit,
     setRoute,
@@ -83,6 +91,8 @@ export function TaskModal() {
     extensions,
     mediaWarp,
   } = useApp()
+
+  const serverNames = mediaServers.length > 0 ? mediaServers.map(s => s.name) : SERVER_OPTIONS
 
   const catalog: ModuleDef[] = moduleCatalog?.length ? moduleCatalog : MODULE_CATALOG
 
@@ -194,10 +204,11 @@ export function TaskModal() {
 
   const syncDraftForSave = (d: TaskItem): TaskItem => {
     const stepsSet = new Set<TaskStep>()
-    let nextBackup = { ...d.backup }
-    let nextStrm = { ...d.strm }
+    // Reset derived flags before applying currently enabled modules so removed/disabled modules don't leave stale flags.
+    let nextBackup = { ...d.backup, cleanEnabled: false }
+    let nextStrm = { ...d.strm, sub: false, img: false, nfo: false, other: false, syncDeleteCloud: false, updateMode: 'incremental' as 'incremental' | 'sync' }
     let nextMeta = { ...d.metadata }
-    let nextRefresh = { ...d.refresh }
+    let nextRefresh = { ...d.refresh, servers: [] as string[] }
     for (const m of d.modules) {
       if (!m.enabled) continue
       if (m.type === 'file_sync') {
@@ -301,11 +312,11 @@ export function TaskModal() {
     closeTaskModal()
   }
 
-  const basePreviewURL = (draft.strm.overrideServer || mediaWarp.baseUrl || 'http://127.0.0.1:8086').replace(/\/$/, '')
   const renderStrmPreview = (cfg: Record<string, any>) => {
+    const base = (String(cfg.overrideServer || '').trim() || mediaWarp.baseUrl || 'http://127.0.0.1:8086').replace(/\/$/, '')
     const fmt = (cfg.format || 'fileid') as 'fileid' | 'path' | 'direct' | 'custom'
-    if (fmt === 'fileid') return `${basePreviewURL}/play/id/123云盘/89421740?exp=1770000000&sig=9a7e`
-    if (fmt === 'path') return `${basePreviewURL}/play/path/123云盘/电影/沙丘2.mkv?exp=1770000000&sig=9a7e`
+    if (fmt === 'fileid') return `${base}/play/id/pan123/89421740?exp=1770000000&sig=9a7e`
+    if (fmt === 'path') return `${base}/play/path/pan123/电影/沙丘2.mkv?exp=1770000000&sig=9a7e`
     if (fmt === 'direct') return 'http://openlist:5244/d/电影/沙丘2.mkv'
     return `${(cfg.customBase || 'https://media.yourdomain.com').replace(/\/$/, '')}/电影/沙丘2.mkv`
   }
@@ -502,6 +513,7 @@ export function TaskModal() {
                       ...d,
                       scheduleMode: sm,
                       scheduleText: sm === 'interval' ? '每 30 分钟' : sm === 'cron' ? '每天 03:17' : sm === 'watch' ? '实时监听' : 'Webhook 触发',
+                      cronExpr: sm === 'interval' ? INTERVAL_CRON['每 30 分钟'] : sm === 'cron' ? (d.cronExpr || '17 3 * * *') : '',
                     }))
                   }}
                   items={[
@@ -515,7 +527,7 @@ export function TaskModal() {
                   <div className="w-52">
                     <KSelect
                       value={draft.scheduleText}
-                      onValueChange={v => setDraft(d => ({ ...d, scheduleText: v }))}
+                      onValueChange={v => setDraft(d => ({ ...d, scheduleText: v, cronExpr: INTERVAL_CRON[v] || '*/30 * * * *' }))}
                       options={[
                         { value: '每 15 分钟', label: '每 15 分钟' },
                         { value: '每 30 分钟', label: '每 30 分钟' },
@@ -547,7 +559,16 @@ export function TaskModal() {
                     <KInput
                       className="w-24 num"
                       value={(draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]}
-                      onChange={e => setDraft(d => ({ ...d, scheduleText: `${cronDay} ${e.target.value}` }))}
+                      onChange={e => {
+                        const val = e.target.value
+                        const m = val.match(/^(\d{1,2}):(\d{1,2})$/)
+                        const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
+                        setDraft(d => ({
+                          ...d,
+                          scheduleText: `${cronDay} ${val}`,
+                          cronExpr: m ? `${Number(m[2]) % 60} ${Number(m[1]) % 24} * * ${dow}` : d.cronExpr,
+                        }))
+                      }}
                     />
                     <KButton
                       variant="outline"
@@ -561,7 +582,7 @@ export function TaskModal() {
                       <DiceFive className="h-3.5 w-3.5" /> 随机时间
                     </KButton>
                     <button type="button" onClick={() => setAdvCron(v => !v)} className="ml-auto text-[12px] primary-text hover:underline">
-                      {advCron ? '收起 Crontab' : 'Crontab 表达式'}
+                      {advCron ? '收起 Cron' : '高级定时表达式（Cron）'}
                     </button>
                     {advCron && (
                       <KInput className="mt-1 font-mono text-[12.5px]" value={draft.cronExpr} onChange={e => setDraft(d => ({ ...d, cronExpr: e.target.value }))} />
@@ -697,6 +718,16 @@ export function TaskModal() {
                                   onChange={e => updateModuleConfig(mod.id, { customBase: e.target.value })}
                                 />
                               )}
+
+                              <div className="space-y-1">
+                                <label className="text-[11.5px] text-muted-foreground">覆盖默认服务地址（可选，留空继承全局基础地址）</label>
+                                <KInput
+                                  className="font-mono text-[12px]"
+                                  placeholder="留空继承全局基础地址"
+                                  value={mod.config.overrideServer || ''}
+                                  onChange={e => updateModuleConfig(mod.id, { overrideServer: e.target.value })}
+                                />
+                              </div>
 
                               <div className="space-y-1">
                                 <div className="text-[11.5px] text-muted-foreground">文件内容预览</div>
@@ -910,7 +941,7 @@ export function TaskModal() {
                           {mod.type === 'media_refresh' && (
                             <div className="space-y-3">
                               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                                {SERVER_OPTIONS.map(srv => {
+                                {serverNames.map(srv => {
                                   const list: string[] = Array.isArray(mod.config.servers) ? mod.config.servers : []
                                   const checked = list.includes(srv)
                                   return (
@@ -942,6 +973,11 @@ export function TaskModal() {
 
                           {mod.type === 'source_cleanup' && (
                             <div className="space-y-3">
+                              {(!hasBackup || storages.find(s => s.id === draft.srcStorage)?.type !== 'local') && (
+                                <div className="rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3 py-2 text-[12px] warning-text">
+                                  提示：仅当任务同时启用「文件备份同步」且来源存储为「本地存储」时，源文件才会进入复核清理队列。
+                                </div>
+                              )}
                               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                 <div className="space-y-1">
                                   <label className="text-[12px] text-muted-foreground">延迟天数（0 为立即进入复核）</label>
@@ -992,20 +1028,27 @@ export function TaskModal() {
                     <div key={grp.cat} className="space-y-1.5">
                       <div className="text-[11.5px] font-medium text-muted-foreground">{grp.label}</div>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {grp.items.map(item => (
-                          <button
-                            key={item.type}
-                            type="button"
-                            onClick={() => addModule(item)}
-                            className="pressable flex items-start gap-2.5 rounded-lg border border-border bg-card p-2.5 text-left hover:border-primary/60 hover:bg-primary-soft/35"
-                          >
-                            <ModuleIcon type={item.type} className="mt-0.5 h-4 w-4 shrink-0 primary-text" />
-                            <div className="min-w-0">
-                              <div className="text-[12.5px] font-medium text-foreground">{item.name}</div>
-                              <div className="line-clamp-2 text-[11px] text-muted-foreground">{item.desc}</div>
-                            </div>
-                          </button>
-                        ))}
+                        {grp.items.map(item => {
+                          const exists = draft.modules.some(m => m.type === item.type)
+                          return (
+                            <button
+                              key={item.type}
+                              type="button"
+                              disabled={exists}
+                              onClick={() => addModule(item)}
+                              className="pressable flex items-start gap-2.5 rounded-lg border border-border bg-card p-2.5 text-left hover:border-primary/60 hover:bg-primary-soft/35 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <ModuleIcon type={item.type} className="mt-0.5 h-4 w-4 shrink-0 primary-text" />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+                                  <span>{item.name}</span>
+                                  {exists && <span className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">已添加</span>}
+                                </div>
+                                <div className="line-clamp-2 text-[11px] text-muted-foreground">{item.desc}</div>
+                              </div>
+                            </button>
+                          )
+                        })}
                       </div>
                     </div>
                   ))}

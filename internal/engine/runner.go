@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,9 +22,17 @@ import (
 	"sync"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
+
+func newRunID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return "r_" + hex.EncodeToString(b)
+}
 
 // EventFunc pushes real-time updates to SSE subscribers.
 type EventFunc func(eventType string, payload any)
@@ -77,17 +88,31 @@ func (r *Runner) IsRunning(pipelineID string) bool {
 	return ok
 }
 
-// Cancel stops an active pipeline run cooperatively and clears its pending queue.
+// Cancel stops an active pipeline run cooperatively and marks queued DB rows cancelled.
 func (r *Runner) Cancel(pipelineID string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	dropped := r.queues[pipelineID]
 	delete(r.queues, pipelineID)
 	cancel, ok := r.running[pipelineID]
+	r.mu.Unlock()
+
+	for _, qr := range dropped {
+		qr.rec.Status = "cancelled"
+		qr.rec.Detail = "任务已手动取消（未开始执行）"
+		_ = r.db.FinishRun(qr.rec)
+	}
 	if ok {
 		cancel()
 		return true
 	}
-	return false
+	return len(dropped) > 0
+}
+
+// HasActiveRuns returns true if any pipeline is currently executing.
+func (r *Runner) HasActiveRuns() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.running) > 0
 }
 
 // Run executes a pipeline asynchronously (queueing if already busy) or synchronously depending on syncMode.
@@ -102,7 +127,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		return store.RunRecord{}, err
 	}
 	rec := store.RunRecord{
-		ID:            fmt.Sprintf("r_%d", time.Now().UnixNano()%1_000_000_000),
+		ID:            newRunID(),
 		TaskID:        p.ID,
 		TaskName:      p.Name,
 		TriggerSource: triggerSource,
@@ -137,46 +162,53 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 
 	_ = r.db.CreateRun(rec)
 
-	exec := func(curCtx context.Context, curCancel context.CancelFunc, curP store.Pipeline, curRec store.RunRecord, curSub string, curForce bool, curOv *RunOverrides) store.RunRecord {
-		res := r.execute(curCtx, curP, curRec, curSub, curForce, curOv)
-		curCancel()
-
-		// Drain next queued run for the same task FIFO (SmartStrm v0.4.7).
-		if !syncMode {
-			r.mu.Lock()
-			if q := r.queues[pipelineID]; len(q) > 0 {
-				next := q[0]
-				r.queues[pipelineID] = q[1:]
-				nextCtx, nextCancel := context.WithCancel(next.ctx)
-				r.running[pipelineID] = nextCancel
-				r.mu.Unlock()
-				if nextP, err := r.db.GetPipeline(pipelineID); err == nil {
-					next.rec.Status = "running"
-					go func() {
-						r.runLoop(nextCtx, nextCancel, nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides)
-					}()
-				} else {
-					r.mu.Lock()
-					delete(r.running, pipelineID)
-					r.mu.Unlock()
-					nextCancel()
-				}
-				return res
-			}
+	drainNext := func() {
+		r.mu.Lock()
+		q := r.queues[pipelineID]
+		if len(q) == 0 {
 			delete(r.running, pipelineID)
 			r.mu.Unlock()
-		} else {
-			r.mu.Lock()
-			delete(r.running, pipelineID)
-			r.mu.Unlock()
+			return
 		}
-		return res
+		next := q[0]
+		r.queues[pipelineID] = q[1:]
+		nextCtx, nextCancel := context.WithCancel(next.ctx)
+		r.running[pipelineID] = nextCancel
+		r.mu.Unlock()
+		nextP, err := r.db.GetPipeline(pipelineID)
+		if err != nil {
+			next.rec.Status = "error"
+			next.rec.Detail = "任务已不存在，排队项中止"
+			_ = r.db.FinishRun(next.rec)
+			r.mu.Lock()
+			rem := r.queues[pipelineID]
+			delete(r.queues, pipelineID)
+			delete(r.running, pipelineID)
+			r.mu.Unlock()
+			for _, rq := range rem {
+				rq.rec.Status = "cancelled"
+				rq.rec.Detail = "任务已不存在"
+				_ = r.db.FinishRun(rq.rec)
+			}
+			nextCancel()
+			return
+		}
+		next.rec.Status = "running"
+		_ = r.db.MarkRunRunning(next.rec.ID)
+		go r.runLoop(nextCtx, nextCancel, nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides)
 	}
 
 	if syncMode {
-		return exec(runCtx, cancel, p, rec, subpath, forceOverwrite, overrides), nil
+		res := r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
+		cancel()
+		drainNext()
+		return res, nil
 	}
-	go exec(runCtx, cancel, p, rec, subpath, forceOverwrite, overrides)
+	go func() {
+		_ = r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
+		cancel()
+		drainNext()
+	}()
 	return rec, nil
 }
 
@@ -198,14 +230,25 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 		r.mu.Unlock()
 		nextP, err := r.db.GetPipeline(p.ID)
 		if err != nil {
+			next.rec.Status = "error"
+			next.rec.Detail = "任务已不存在，排队项中止"
+			_ = r.db.FinishRun(next.rec)
 			r.mu.Lock()
+			rem := r.queues[p.ID]
+			delete(r.queues, p.ID)
 			delete(r.running, p.ID)
 			r.mu.Unlock()
+			for _, rq := range rem {
+				rq.rec.Status = "cancelled"
+				rq.rec.Detail = "任务已不存在"
+				_ = r.db.FinishRun(rq.rec)
+			}
 			cancel()
 			return
 		}
 		p, rec, subpath, forceOverwrite, overrides = nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides
 		rec.Status = "running"
+		_ = r.db.MarkRunRunning(rec.ID)
 	}
 }
 
@@ -330,6 +373,30 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	cleanupMod, hasCleanup := HasModule(mods, "source_cleanup")
 
 	// Apply inline module configs seamlessly onto effective options.
+	fileSyncMod, hasFileSyncMod := HasModule(mods, "file_sync")
+	if hasFileSyncMod && len(fileSyncMod.Config) > 0 {
+		if wm := cfgStr(fileSyncMod.Config, "writeMode", ""); wm != "" {
+			p.Backup.WriteMode = wm
+		}
+		if _, ok := fileSyncMod.Config["ifMissing"]; ok {
+			p.Backup.IfMissing = cfgBool(fileSyncMod.Config, "ifMissing", p.Backup.IfMissing)
+		}
+		if _, ok := fileSyncMod.Config["ifSizeDiff"]; ok {
+			p.Backup.IfSizeDiff = cfgBool(fileSyncMod.Config, "ifSizeDiff", p.Backup.IfSizeDiff)
+		}
+		if _, ok := fileSyncMod.Config["ifNewer"]; ok {
+			p.Backup.IfNewer = cfgBool(fileSyncMod.Config, "ifNewer", p.Backup.IfNewer)
+		}
+		if _, ok := fileSyncMod.Config["forceOverwrite"]; ok {
+			p.Backup.ForceOverwrite = cfgBool(fileSyncMod.Config, "forceOverwrite", p.Backup.ForceOverwrite)
+		}
+		if _, ok := fileSyncMod.Config["slowMode"]; ok {
+			p.Backup.SlowMode = cfgBool(fileSyncMod.Config, "slowMode", p.Backup.SlowMode)
+		}
+		if th := cfgInt(fileSyncMod.Config, "threads", 0); th > 0 {
+			p.Backup.Threads = th
+		}
+	}
 	if hasFix {
 		effPlugins["ext_clean"] = ResolvedPlugin{ID: "ext_clean", Enabled: true, Config: fixMod.Config}
 	}
@@ -380,115 +447,212 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 
 	executedLabels := make([]string, 0, len(mods))
 
-	// Step 1: File backup sync module (supports copy / hardlink / symlink + SHA-256 cleanup queue).
+	// Preserve subpath directory hierarchy on target & intermediate storage roots.
+	effectiveTargetRoot := p.DstPath
+	effectiveMidRoot := p.MidPath
+	if subpath != "" {
+		effectiveTargetRoot = filepath.ToSlash(filepath.Join(p.DstPath, subpath))
+		if p.MidPath != "" {
+			effectiveMidRoot = filepath.ToSlash(filepath.Join(p.MidPath, subpath))
+		}
+	}
+
+	sys, _ := r.db.GetSystemSettings()
+	maxRetries := sys.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+
+	// Step 1: File backup sync module (supports copy / atomic hardlink / symlink + worker pool + retries + due_at queue).
 	if hasBackup {
 		updateStep("backup")
 		executedLabels = append(executedLabels, "备份同步")
-		files, scanErr := walkStorage(ctx, srcDrv, scanRoot)
-		if scanErr != nil {
+		targetStID := p.DstStorage
+		targetRoot := effectiveTargetRoot
+		if hasStrm && p.MidStorage != "" {
+			targetStID = p.MidStorage
+			targetRoot = effectiveMidRoot
+		}
+		dstSt, dstErr := r.db.GetStorage(targetStID, true)
+		var dstDrv storage.Driver
+		if dstErr == nil {
+			dstDrv, dstErr = storage.OpenDriver(dstSt)
+		}
+		if dstErr != nil {
 			rec.Fail++
-			r.log(rec.ID, p.ID, p.Name, "err", "扫描来源目录失败："+scanErr.Error())
+			r.log(rec.ID, p.ID, p.Name, "err", "目标存储不可用："+dstErr.Error())
+		} else if _, pingErr := dstDrv.Ping(ctx); pingErr != nil {
+			rec.Fail++
+			_ = r.db.UpdateStorageHealth(dstSt.ID, "offline", 0, pingErr.Error())
+			r.log(rec.ID, p.ID, p.Name, "err", "目标存储离线或防掉盘校验未通过，已阻断写入："+pingErr.Error())
 		} else {
-			filtered := filterEntries(files, p.Filter, effPlugins["ext_skip"])
-			r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [文件备份同步]：%s（共 %d 个候选文件）", scanRoot, len(filtered)))
-			targetStID := p.DstStorage
-			targetRoot := p.DstPath
-			if hasStrm && p.MidStorage != "" {
-				targetStID = p.MidStorage
-				targetRoot = p.MidPath
-			}
-			dstSt, err := r.db.GetStorage(targetStID, true)
-			if err == nil {
-				if dstDrv, err := storage.OpenDriver(dstSt); err == nil {
-					for _, f := range filtered {
-						if ctx.Err() != nil {
-							rec.Status = "cancelled"
-							break
-						}
-						rel := relUnderRoot(f.Path, scanRoot, f.Name)
-						prevSize, prevMtime, seen := r.db.GetFileState(p.ID, rel)
-						shouldSync := forceOverwrite || p.Backup.ForceOverwrite || !seen
-						if !shouldSync && seen {
-							if p.Backup.IfSizeDiff && prevSize != f.SizeByte {
-								shouldSync = true
+			files, scanErr := walkStorage(ctx, srcDrv, scanRoot)
+			if scanErr != nil {
+				rec.Fail++
+				r.log(rec.ID, p.ID, p.Name, "err", "扫描来源目录失败："+scanErr.Error())
+			} else {
+				filtered := filterEntries(files, p.Filter, effPlugins["ext_skip"])
+				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [文件备份同步]：%s（共 %d 个候选文件，并发 %d）", scanRoot, len(filtered), max(1, p.Backup.Threads)))
+				workers := p.Backup.Threads
+				if p.Backup.SlowMode || workers <= 0 {
+					workers = 1
+				}
+				if workers > 8 {
+					workers = 8
+				}
+				type syncOutcome struct {
+					ok    int
+					skip  int
+					fail  int
+					bytes int64
+				}
+				var resMu sync.Mutex
+				var total syncOutcome
+				jobs := make(chan storage.Entry)
+				var wg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for f := range jobs {
+							if ctx.Err() != nil {
+								return
 							}
-							if p.Backup.IfNewer && f.MtimeNs > prevMtime {
-								shouldSync = true
-							}
-						}
-						if !shouldSync {
-							rec.Skip++
-							continue
-						}
-						dstRel := filepath.ToSlash(filepath.Join(targetRoot, rel))
-						var sz int64
-						var localHash string
-						if srcSt.DriverType == "local" {
-							if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-								localHash, _ = fileSHA256(resolvedSrc)
-								// Attempt hardlink/symlink when both sides are local.
-								if dstSt.DriverType == "local" && (p.Backup.WriteMode == "hardlink" || p.Backup.WriteMode == "symlink") {
-									if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
-										_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
-										if forceOverwrite || p.Backup.ForceOverwrite {
-											_ = os.Remove(resolvedDst)
-										}
-										var linkErr error
-										if p.Backup.WriteMode == "hardlink" {
-											linkErr = os.Link(resolvedSrc, resolvedDst)
-										} else {
-											linkErr = os.Symlink(resolvedSrc, resolvedDst)
-										}
-										if linkErr == nil {
-											sz = f.SizeByte
-											rec.OK++
-											rec.BytesTotal += sz
-											_ = r.db.UpsertFileState(p.ID, rel, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
-											continue
-										}
-										r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
+							rel := relUnderRoot(f.Path, scanRoot, f.Name)
+							dstRel := filepath.ToSlash(filepath.Join(targetRoot, rel))
+							prevSize, prevMtime, seen := r.db.GetFileState(p.ID, rel)
+							shouldSync := forceOverwrite || p.Backup.ForceOverwrite
+							if !shouldSync {
+								if p.Backup.IfMissing {
+									if _, serr := dstDrv.Stat(ctx, dstRel); serr != nil {
+										shouldSync = true
+									}
+								}
+								if !shouldSync && !seen {
+									shouldSync = true
+								}
+								if !shouldSync && seen {
+									if p.Backup.IfSizeDiff && prevSize != f.SizeByte {
+										shouldSync = true
+									}
+									if p.Backup.IfNewer && f.MtimeNs > prevMtime {
+										shouldSync = true
 									}
 								}
 							}
-						}
-						rc, readSz, err := srcDrv.OpenRead(ctx, f.Path)
-						if err != nil {
-							rec.Fail++
-							r.log(rec.ID, p.ID, p.Name, "err", "读取失败："+f.Name)
-							continue
-						}
-						sz = readSz
-						_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, forceOverwrite || p.Backup.ForceOverwrite)
-						_ = rc.Close()
-						if werr != nil {
-							rec.Fail++
-							r.log(rec.ID, p.ID, p.Name, "err", "写入失败："+f.Name+" ("+werr.Error()+")")
-							continue
-						}
-						rec.OK++
-						rec.BytesTotal += sz
-						_ = r.db.UpsertFileState(p.ID, rel, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
-						if p.Backup.CleanEnabled && srcSt.DriverType == "local" {
-							due := "已到期"
-							if p.Backup.CleanDays > 0 {
-								due = fmt.Sprintf("%d 天后到期", p.Backup.CleanDays)
+							if !shouldSync {
+								resMu.Lock()
+								total.skip++
+								resMu.Unlock()
+								continue
 							}
-							if srcFull, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-								_, _ = r.db.EnqueueCleanup(store.CleanupItem{
-									TaskID:       p.ID,
-									Task:         p.Name,
-									File:         srcFull,
-									TargetRef:    targetStID + ":" + dstRel,
-									ExpectedSize: sz,
-									ExpectedHash: localHash,
-									Due:          due,
-									Status:       "ready",
-									Reason:       "远端落盘完成，待双校验后安全清理",
-								})
+							var sz int64
+							var localHash string
+							var done bool
+							if srcSt.DriverType == "local" {
+								if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
+									localHash, _ = fileSHA256(resolvedSrc)
+									// Atomic temp-link + rename when both sides are local.
+									if dstSt.DriverType == "local" && (p.Backup.WriteMode == "hardlink" || p.Backup.WriteMode == "symlink") {
+										if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
+											_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
+											tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
+											_ = os.Remove(tmpDst)
+											var linkErr error
+											if p.Backup.WriteMode == "hardlink" {
+												linkErr = os.Link(resolvedSrc, tmpDst)
+											} else {
+												linkErr = os.Symlink(resolvedSrc, tmpDst)
+											}
+											if linkErr == nil {
+												if err := os.Rename(tmpDst, resolvedDst); err == nil {
+													sz = f.SizeByte
+													done = true
+												} else {
+													_ = os.Remove(tmpDst)
+												}
+											}
+											if !done {
+												r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
+											}
+										}
+									}
+								}
 							}
+							var lastErr error
+							if !done {
+								for attempt := 0; attempt <= maxRetries; attempt++ {
+									if ctx.Err() != nil {
+										lastErr = ctx.Err()
+										break
+									}
+									rc, readSz, err := srcDrv.OpenRead(ctx, f.Path)
+									if err != nil {
+										lastErr = err
+									} else {
+										sz = readSz
+										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, forceOverwrite || p.Backup.ForceOverwrite)
+										_ = rc.Close()
+										lastErr = werr
+									}
+									ApplyDelay(ctx, effPlugins["ext_delay"], p.Filter.DelayMs, p.Filter.Jitter)
+									if lastErr == nil {
+										done = true
+										break
+									}
+									if attempt < maxRetries {
+										time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
+									}
+								}
+							}
+							if !done {
+								r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+fmt.Sprint(lastErr)+")")
+								resMu.Lock()
+								total.fail++
+								resMu.Unlock()
+								continue
+							}
+							_ = r.db.UpsertFileState(p.ID, rel, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
+							if p.Backup.CleanEnabled && srcSt.DriverType == "local" {
+								baseTime := time.Now()
+								if p.Backup.CleanBase == "created" && f.MtimeNs > 0 {
+									baseTime = time.Unix(0, f.MtimeNs)
+								}
+								dueAt := baseTime.Add(time.Duration(max(0, p.Backup.CleanDays)) * 24 * time.Hour)
+								if srcFull, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
+									_, _ = r.db.EnqueueCleanup(store.CleanupItem{
+										TaskID:       p.ID,
+										Task:         p.Name,
+										File:         srcFull,
+										TargetRef:    targetStID + ":" + dstRel,
+										ExpectedSize: sz,
+										ExpectedHash: localHash,
+										Due:          dueAt.Format(time.RFC3339),
+										Status:       "ready",
+										Reason:       "远端落盘完成，到期并双校验后安全清理",
+									})
+								}
+							}
+							resMu.Lock()
+							total.ok++
+							total.bytes += sz
+							resMu.Unlock()
 						}
-					}
+					}()
 				}
+				for _, f := range filtered {
+					if ctx.Err() != nil {
+						rec.Status = "cancelled"
+						break
+					}
+					jobs <- f
+				}
+				close(jobs)
+				wg.Wait()
+				rec.OK += total.ok
+				rec.Skip += total.skip
+				rec.Fail += total.fail
+				rec.BytesTotal += total.bytes
 			}
 		}
 	}
@@ -503,19 +667,31 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		if hasBackup && p.MidStorage != "" {
 			if midSt, err := r.db.GetStorage(p.MidStorage, true); err == nil {
 				if midDrv, err := storage.OpenDriver(midSt); err == nil {
-					strmSrcID = p.MidStorage
-					strmSrcDrv = midDrv
-					strmScanRoot = p.MidPath
+					if _, perr := midDrv.Ping(ctx); perr == nil {
+						strmSrcID = p.MidStorage
+						strmSrcDrv = midDrv
+						strmScanRoot = effectiveMidRoot
+					} else {
+						rec.Fail++
+						r.log(rec.ID, p.ID, p.Name, "err", "中转存储离线，跳过 STRM 生成："+perr.Error())
+						strmSrcDrv = nil
+					}
 				}
 			}
 		}
 		dstSt, err := r.db.GetStorage(p.DstStorage, true)
-		if err == nil {
+		if err == nil && strmSrcDrv != nil {
 			if dstDrv, err := storage.OpenDriver(dstSt); err == nil {
-				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [STRM 生成]（模式：%s，更新：%s）→ %s", p.Strm.Format, p.Strm.UpdateMode, p.DstPath))
+				// Disable sync deletion during partial subpath run in flat mode to prevent wiping other movies.
+				runP := p
+				if subpath != "" && runP.Strm.Structure == "flat" && runP.Strm.UpdateMode == "sync" {
+					runP.Strm.UpdateMode = "incremental"
+					runP.Strm.SyncDeleteCloud = false
+				}
+				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [STRM 生成]（模式：%s，更新：%s）→ %s", runP.Strm.Format, runP.Strm.UpdateMode, effectiveTargetRoot))
 				ss := r.ExecuteStrmModule(
-					ctx, p, &rec, strmSrcID, strmSrcDrv, dstSt, dstDrv,
-					strmScanRoot, p.DstPath, effPlugins,
+					ctx, runP, &rec, strmSrcID, strmSrcDrv, dstSt, dstDrv,
+					strmScanRoot, effectiveTargetRoot, effPlugins,
 					hasSidecar, sidecarMod.Config,
 					hasCover, coverMod.Config,
 					forceOverwrite,
@@ -539,22 +715,25 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		}
 	}
 
-	// Step 3: Metadata scraping module (real TMDB/Bangumi when key present, clean NFO fallback).
+	// Step 3: Metadata scraping module (real TMDB/Bangumi + NFO + Poster download).
 	if hasMeta && ctx.Err() == nil {
 		updateStep("metadata")
 		executedLabels = append(executedLabels, "影视刮削")
-		sys, _ := r.db.GetSystemSettings()
 		src := cfgStr(metaMod.Config, "source", p.Metadata.Source)
 		lang := cfgStr(metaMod.Config, "lang", p.Metadata.Lang)
 		writeNfo := cfgBool(metaMod.Config, "writeNfo", p.Metadata.WriteNfo)
+		downloadPoster := cfgBool(metaMod.Config, "downloadPoster", p.Metadata.DownloadPoster)
 		keepExisting := cfgBool(metaMod.Config, "keepExisting", p.Metadata.KeepExisting)
 		r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [影视识别与刮削]：%s（%s）", src, lang))
-		if writeNfo {
+		if writeNfo || downloadPoster {
 			if files, err := walkStorage(ctx, srcDrv, scanRoot); err == nil {
 				filtered := filterEntries(files, p.Filter, effPlugins["ext_skip"])
 				if dstSt, err := r.db.GetStorage(p.DstStorage, true); err == nil {
 					if dstDrv, err := storage.OpenDriver(dstSt); err == nil {
 						for _, f := range filtered {
+							if ctx.Err() != nil {
+								break
+							}
 							if f.Kind != "video" {
 								continue
 							}
@@ -574,10 +753,26 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 								}
 							}
 							rel := relUnderRoot(f.Path, scanRoot, f.Name)
-							nfoRel := filepath.ToSlash(filepath.Join(p.DstPath, strings.TrimSuffix(rel, filepath.Ext(rel))+".nfo"))
-							nfo := FormatStandardNFO(meta, season, ep)
-							if _, werr := dstDrv.WriteStream(ctx, nfoRel, int64(len(nfo)), strings.NewReader(nfo), !keepExisting); werr != nil {
-								rec.Fail++
+							stemRel := strings.TrimSuffix(rel, filepath.Ext(rel))
+							if writeNfo {
+								nfoRel := filepath.ToSlash(filepath.Join(effectiveTargetRoot, stemRel+".nfo"))
+								nfo := FormatStandardNFO(meta, season, ep)
+								if _, werr := dstDrv.WriteStream(ctx, nfoRel, int64(len(nfo)), strings.NewReader(nfo), !keepExisting); werr != nil {
+									rec.Fail++
+								}
+							}
+							if downloadPoster && meta.PosterURL != "" {
+								posterRel := filepath.ToSlash(filepath.Join(effectiveTargetRoot, stemRel+"-poster.jpg"))
+								if keepExisting {
+									if _, serr := dstDrv.Stat(ctx, posterRel); serr == nil {
+										continue
+									}
+								}
+								if imgData, derr := DownloadPosterImage(ctx, meta.PosterURL, sys.ProxyURL); derr == nil && len(imgData) > 0 {
+									if _, werr := dstDrv.WriteStream(ctx, posterRel, int64(len(imgData)), bytes.NewReader(imgData), !keepExisting); werr != nil {
+										rec.Fail++
+									}
+								}
 							}
 						}
 					}
@@ -600,6 +795,11 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				}
 			}
 		}
+		refreshMode := cfgStr(refreshMod.Config, "mode", p.Refresh.Mode)
+		refreshPath := effectiveTargetRoot
+		if refreshMode == "library" {
+			refreshPath = ""
+		}
 		fnosPlugin := effPlugins["ext_fnos"]
 		refreshed := 0
 		for _, srv := range servers {
@@ -610,21 +810,23 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				continue
 			}
 			if srv.Type == "fnos" && fnosPlugin.Enabled {
-				if err := NotifyFnosRefresh(ctx, fnosPlugin, srv, p.DstPath); err != nil {
+				if err := NotifyFnosRefresh(ctx, fnosPlugin, srv, refreshPath); err != nil {
 					r.log(rec.ID, p.ID, p.Name, "warn", err.Error())
 				} else {
 					refreshed++
 				}
 				continue
 			}
-			if err := TriggerMediaServerRefresh(ctx, srv, p.DstPath); err == nil {
+			if err := TriggerMediaServerRefresh(ctx, srv, refreshPath); err == nil {
 				refreshed++
 			}
 		}
 		r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("模块 [媒体服务器刷新] 已通知 %d 台服务器", refreshed))
 	}
 
-	if rec.Status == "running" {
+	if ctx.Err() != nil {
+		rec.Status = "cancelled"
+	} else if rec.Status == "running" {
 		if rec.Fail > 0 {
 			rec.Status = "error"
 		} else {
@@ -647,8 +849,21 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	}
 	_ = r.db.UpdatePipelineStatus(p.ID, nextStatus, "", "刚刚", "")
 	r.emit("pipeline", map[string]any{"id": p.ID, "status": nextStatus, "activeStep": ""})
+	r.emit("run", rec)
 	r.log(rec.ID, p.ID, p.Name, map[bool]string{true: "ok", false: "warn"}[rec.Fail == 0], rec.Detail)
 	return rec
+}
+
+var downloaderTempExts = []string{".!qb", ".part", ".crdownload", ".aria2", ".downloading", ".bc!", ".utpart", ".tmp"}
+
+func isDownloaderTemp(name string) bool {
+	low := strings.ToLower(name)
+	for _, ext := range downloaderTempExts {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func filterEntries(files []storage.Entry, f store.FilterOptions, skipPlugin ResolvedPlugin) []storage.Entry {
@@ -656,9 +871,11 @@ func filterEntries(files []storage.Entry, f store.FilterOptions, skipPlugin Reso
 	if f.IgnoreRegex != "" {
 		ignoreRe, _ = regexp.Compile(f.IgnoreRegex)
 	}
+	minB := parseSizeBytes(f.MinSize, f.MinUnit)
+	maxB := parseSizeBytes(f.MaxSize, f.MaxUnit)
 	out := make([]storage.Entry, 0, len(files))
 	for _, it := range files {
-		if it.IsDir {
+		if it.IsDir || isDownloaderTemp(it.Name) {
 			continue
 		}
 		if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
@@ -668,6 +885,12 @@ func filterEntries(files []storage.Entry, f store.FilterOptions, skipPlugin Reso
 			continue
 		}
 		if !matchExtFilter(it.Name, f.ExtMode, f.Exts) {
+			continue
+		}
+		if minB > 0 && it.SizeByte > 0 && it.SizeByte < minB {
+			continue
+		}
+		if maxB > 0 && it.SizeByte > maxB {
 			continue
 		}
 		out = append(out, it)
@@ -774,11 +997,13 @@ func CheckSafetyGate(totalExisting, deleteCount int, scanHadError, flatConflict 
 	return true, ""
 }
 
-// VerifyAndDeleteCleanup verifies local file size/hash AND remote target existence before
-// removing a source file, then optionally cleans empty parent directories up to maxParentDepth.
+// VerifyAndDeleteCleanup verifies due time, symlink safety, local file size/hash AND remote target existence
+// before removing a source file, then optionally cleans empty parent directories up to maxParentDepth.
+// IMPORTANT: any failure reading/opening the remote target MUST block deletion (never fail-open).
 func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	now := time.Now()
 	for _, id := range ids {
 		item, err := db.GetCleanupItem(id)
 		if err != nil {
@@ -789,7 +1014,15 @@ func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int
 			blocked++
 			continue
 		}
-		info, err := os.Stat(item.File)
+		// Enforce real RFC3339 due_at gating when set.
+		if item.DueAtISO != "" {
+			if dueTime, err := time.Parse(time.RFC3339, item.DueAtISO); err == nil && now.Before(dueTime) {
+				_ = db.UpdateCleanupStatus(id, "blocked", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
+				blocked++
+				continue
+			}
+		}
+		linfo, err := os.Lstat(item.File)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				_ = db.UpdateCleanupStatus(id, "deleted", "本地文件已不存在")
@@ -799,7 +1032,12 @@ func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int
 			}
 			continue
 		}
-		if item.ExpectedSize > 0 && info.Size() != item.ExpectedSize {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			_ = db.UpdateCleanupStatus(id, "blocked", "本地文件为软链接，已拦截删除")
+			blocked++
+			continue
+		}
+		if item.ExpectedSize > 0 && linfo.Size() != item.ExpectedSize {
 			_ = db.UpdateCleanupStatus(id, "blocked", "本地文件大小已变化，疑似被替换，已拦截删除")
 			blocked++
 			continue
@@ -812,30 +1050,42 @@ func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int
 				continue
 			}
 		}
-		// Verify remote target exists and matches size when TargetRef encodes storageID:remotePath.
+		// Verify remote target exists and matches size — FAIL CLOSED on any error.
 		if parts := strings.SplitN(item.TargetRef, ":", 2); len(parts) == 2 && parts[0] != "" {
-			if dstSt, err := db.GetStorage(parts[0], true); err == nil {
-				if drv, err := storage.OpenDriver(dstSt); err == nil {
-					remoteEntry, serr := drv.Stat(ctx, parts[1])
-					if serr != nil {
-						_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件无法确认存在，已拦截删除："+serr.Error())
-						blocked++
-						continue
-					}
-					if item.ExpectedSize > 0 && remoteEntry.SizeByte > 0 && remoteEntry.SizeByte != item.ExpectedSize {
-						_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件大小与源文件不一致，已拦截删除")
-						blocked++
-						continue
-					}
-				}
+			dstSt, err := db.GetStorage(parts[0], true)
+			if err != nil {
+				_ = db.UpdateCleanupStatus(id, "blocked", "目标存储不存在或已移除，已拦截删除")
+				blocked++
+				continue
 			}
+			drv, err := storage.OpenDriver(dstSt)
+			if err != nil {
+				_ = db.UpdateCleanupStatus(id, "blocked", "无法打开目标存储驱动，已拦截删除："+err.Error())
+				blocked++
+				continue
+			}
+			remoteEntry, serr := drv.Stat(ctx, parts[1])
+			if serr != nil {
+				_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件无法确认存在，已拦截删除："+serr.Error())
+				blocked++
+				continue
+			}
+			if item.ExpectedSize > 0 && remoteEntry.SizeByte > 0 && remoteEntry.SizeByte != item.ExpectedSize {
+				_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件大小与源文件不一致，已拦截删除")
+				blocked++
+				continue
+			}
+		} else if item.TargetRef == "" {
+			_ = db.UpdateCleanupStatus(id, "blocked", "缺少远端目标引用信息，已拦截删除")
+			blocked++
+			continue
 		}
 		if err := os.Remove(item.File); err != nil {
 			_ = db.UpdateCleanupStatus(id, "blocked", "删除失败："+err.Error())
 			blocked++
 			continue
 		}
-		_ = db.UpdateCleanupStatus(id, "deleted", "已完成双校验并安全清理")
+		_ = db.UpdateCleanupStatus(id, "deleted", "已完成到期与双校验并安全清理")
 		deleted++
 
 		// Optionally remove empty parent directories up to maxParentDepth without crossing storage root.
@@ -982,11 +1232,15 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 		for e := eps[0]; e <= eps[len(eps)-1]; e++ {
 			if !seen[e] {
 				parts := strings.Split(tk, "|")
+				seasonLabel := "S01"
+				if len(parts) >= 3 && parts[2] != "" {
+					seasonLabel = parts[2]
+				}
 				assets = append(assets, store.MediaAsset{
 					MediaType: "episode",
 					Title:     parts[0],
 					State:     "MISSING",
-					Detail:    fmt.Sprintf("疑似缺失 %sE%02d", parts[1], e),
+					Detail:    fmt.Sprintf("疑似缺失 %sE%02d", seasonLabel, e),
 					LocalPath: rootDir,
 				})
 			}
@@ -1022,17 +1276,27 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 	if base == "" {
 		return nil
 	}
-	var endpoint string
+	c := &http.Client{Timeout: 8 * time.Second}
+	var req *http.Request
+	var err error
 	switch srv.Type {
 	case "emby", "jellyfin":
-		endpoint = base + "/Library/Refresh"
+		if strings.TrimSpace(targetPath) != "" {
+			body, _ := json.Marshal(map[string]any{
+				"Updates": []map[string]string{{"Path": targetPath, "UpdateType": "Modified"}},
+			})
+			req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/Library/Media/Updated", bytes.NewReader(body))
+			if err == nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+		} else {
+			req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/Library/Refresh", nil)
+		}
 	case "plex":
-		endpoint = base + "/library/sections/all/refresh"
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/library/sections/all/refresh", nil)
 	default:
-		endpoint = base + "/api/v1/library/refresh"
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/library/refresh", nil)
 	}
-	c := &http.Client{Timeout: 8 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -1048,8 +1312,40 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("%s refresh HTTP %d", srv.Name, resp.StatusCode)
 	}
-	_ = targetPath
 	return nil
+}
+
+// TestMediaServer pings a configured media server to verify reachability and API key.
+func TestMediaServer(ctx context.Context, srv store.MediaServer) (int64, error) {
+	base := strings.TrimRight(srv.Host, "/")
+	if base == "" {
+		return 0, fmt.Errorf("未配置服务器地址")
+	}
+	endpoint := base + "/System/Info/Public"
+	if srv.Type == "plex" {
+		endpoint = base + "/identity"
+	} else if srv.Type == "fnos" {
+		endpoint = base + "/"
+	}
+	start := time.Now()
+	c := &http.Client{Timeout: 6 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	if srv.APIKey != "" {
+		req.Header.Set("X-Emby-Token", srv.APIKey)
+		req.Header.Set("X-Plex-Token", srv.APIKey)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return max(int64(1), time.Since(start).Milliseconds()), nil
 }
 
 /* ---------------- Hot SQLite Backup & Verify ---------------- */
@@ -1104,16 +1400,76 @@ func VerifyBackup(db *store.DB, id string) (bool, string, error) {
 	if hash != b.SHA256 {
 		return false, hash, nil
 	}
-	bDB, err := store.Open(b.Path)
+	// Open strictly READ-ONLY so verifying never modifies the backup file or breaks SHA-256!
+	roDSN := b.Path + "?mode=ro&immutable=1"
+	roDB, err := sql.Open("sqlite", roDSN)
 	if err != nil {
 		return false, hash, err
 	}
-	defer bDB.Close()
+	defer roDB.Close()
 	var integrity string
-	if err := bDB.SQL().QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+	if err := roDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		return false, hash, err
 	}
 	return true, hash, nil
+}
+
+// RestoreBackup validates the target snapshot, creates a pre-restore safety backup,
+// and restores core configuration/data tables atomically without dropping backup history.
+func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) (store.BackupSnapshot, error) {
+	if runner != nil && runner.HasActiveRuns() {
+		return store.BackupSnapshot{}, fmt.Errorf("当前有正在运行的任务，请等待完成后再恢复备份")
+	}
+	ok, _, err := VerifyBackup(db, id)
+	if err != nil {
+		return store.BackupSnapshot{}, fmt.Errorf("校验备份失败: %w", err)
+	}
+	if !ok {
+		return store.BackupSnapshot{}, fmt.Errorf("备份快照校验未通过（SHA-256 或完整性异常），已拒绝恢复")
+	}
+	b, err := db.GetBackupByID(id)
+	if err != nil {
+		return store.BackupSnapshot{}, err
+	}
+	// Always create a safety backup before modifying current state.
+	preSnap, err := CreateBackup(db, backupDir, version, "pre-restore:"+id)
+	if err != nil {
+		return store.BackupSnapshot{}, fmt.Errorf("创建恢复前安全快照失败: %w", err)
+	}
+
+	roDB, err := sql.Open("sqlite", b.Path+"?mode=ro&immutable=1")
+	if err != nil {
+		return preSnap, err
+	}
+	defer roDB.Close()
+
+	escaped := strings.ReplaceAll(filepath.ToSlash(b.Path), "'", "''")
+	if _, err := db.SQL().Exec(fmt.Sprintf("ATTACH DATABASE '%s' AS restore_src", escaped)); err != nil {
+		return preSnap, fmt.Errorf("挂载备份快照失败: %w", err)
+	}
+	defer func() { _, _ = db.SQL().Exec("DETACH DATABASE restore_src") }()
+
+	tx, err := db.SQL().Begin()
+	if err != nil {
+		return preSnap, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	tables := []string{"kv_config", "storages", "pipelines", "plugins", "media_assets", "deletion_queue", "file_states"}
+	for _, tbl := range tables {
+		if _, err := tx.Exec("DELETE FROM main." + tbl); err != nil {
+			return preSnap, fmt.Errorf("清空表 %s 失败: %w", tbl, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf("INSERT INTO main.%s SELECT * FROM restore_src.%s", tbl, tbl)); err != nil {
+			return preSnap, fmt.Errorf("恢复表 %s 失败: %w", tbl, err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
+		return preSnap, err
+	}
+	if err := tx.Commit(); err != nil {
+		return preSnap, err
+	}
+	return preSnap, nil
 }
 
 // RewriteStrmContents replaces matching strings in all .strm files under dirPath and returns reversal map.
@@ -1158,21 +1514,41 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	sys, _ := db.GetSystemSettings()
 	sys.AdminPassword = ""
 	sys.WebhookToken = "[REDACTED]"
+	if sys.TmdbAPIKey != "" {
+		sys.TmdbAPIKey = "[REDACTED]"
+	}
+	if sys.BangumiToken != "" {
+		sys.BangumiToken = "[REDACTED]"
+	}
 	if sys.ProxyURL != "" && strings.Contains(sys.ProxyURL, "@") {
 		sys.ProxyURL = "[REDACTED_PROXY]"
+	}
+	for i := range plugins {
+		if plugins[i].Config != nil {
+			if tok, ok := plugins[i].Config["token"].(string); ok && tok != "" {
+				plugins[i].Config["token"] = "[REDACTED]"
+			}
+		}
+	}
+	servers, _ := db.ListMediaServers()
+	for i := range servers {
+		if servers[i].APIKey != "" {
+			servers[i].APIKey = "[REDACTED]"
+		}
 	}
 	mw, _ := db.GetMediaWarpSettings()
 	mw.SignSecret = "[REDACTED]"
 	payload := map[string]any{
-		"version":   version,
-		"dataDir":   dataDir,
-		"exportedAt": time.Now().Format(time.RFC3339),
-		"system":    sys,
-		"mediawarp": mw,
-		"storages":  storages,
-		"pipelines": pipelines,
-		"plugins":   plugins,
-		"recentRuns": runs,
+		"version":      version,
+		"dataDir":      dataDir,
+		"exportedAt":   time.Now().Format(time.RFC3339),
+		"system":       sys,
+		"mediawarp":    mw,
+		"mediaServers": servers,
+		"storages":     storages,
+		"pipelines":    pipelines,
+		"plugins":      plugins,
+		"recentRuns":   runs,
 	}
 	return json.MarshalIndent(payload, "", "  ")
 }

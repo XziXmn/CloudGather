@@ -17,16 +17,22 @@ import {
 
 
 export function PluginsView() {
-  const { extensions, setExtensions, webhookToken, setWebhookToken, mediaWarp, addAudit, backendOnline, systemSettings, setSystemSettings } = useApp()
+  const { extensions, setExtensions, webhookToken, setWebhookToken, mediaWarp, addAudit, backendOnline, systemSettings, setSystemSettings, storages } = useApp()
   const [tab, setTab] = useState('ext')
-  const [activeExtId, setActiveExtId] = useState<string | null>(null)
+  const [activeExtDraft, setActiveExtDraft] = useState<typeof extensions[0] | null>(null)
   const [openAcc, setOpenAcc] = useState<Record<string, boolean>>({ cd2: true })
-  const [cd2On, setCd2On] = useState(Boolean(systemSettings.cd2Enabled ?? true))
-  const [cd2Local, setCd2Local] = useState('/CloudNAS/123pan')
-  const [cd2Remote, setCd2Remote] = useState('/影视库')
-  const [mpOn, setMpOn] = useState(Boolean(systemSettings.mpEnabled ?? true))
-  const [mpLocal, setMpLocal] = useState('/media/movie')
-  const [mpRemote, setMpRemote] = useState('/movie')
+  const [cd2On, setCd2On] = useState(Boolean(systemSettings.cd2Enabled ?? false))
+  const [cd2Mappings, setCd2Mappings] = useState<Array<{ serverPrefix: string; storageId: string; storagePrefix: string }>>(
+    Array.isArray(systemSettings.cd2Mappings) && systemSettings.cd2Mappings.length
+      ? systemSettings.cd2Mappings
+      : [{ serverPrefix: '/CloudNAS/123pan', storageId: '', storagePrefix: '/影视库' }],
+  )
+  const [mpOn, setMpOn] = useState(Boolean(systemSettings.mpEnabled ?? false))
+  const [mpMappings, setMpMappings] = useState<Array<{ serverPrefix: string; storageId: string; storagePrefix: string }>>(
+    Array.isArray(systemSettings.mpMappings) && systemSettings.mpMappings.length
+      ? systemSettings.mpMappings
+      : [{ serverPrefix: '/media/movie', storageId: '', storagePrefix: '/movie' }],
+  )
   const [embyDelOn, setEmbyDelOn] = useState(Boolean(systemSettings.embyDeleteSync ?? false))
   const [embyPrefix, setEmbyPrefix] = useState(String(systemSettings.embyStrmPrefix || '/strm'))
   const [whDebounce, setWhDebounce] = useState(String(systemSettings.webhookDebounceSec ?? 2))
@@ -36,7 +42,48 @@ export function PluginsView() {
   const [resetConfirm, setResetConfirm] = useState(false)
   const [codeModal, setCodeModal] = useState<string | null>(null)
 
-  const activeExt = extensions.find(e => e.id === activeExtId) || null
+  React.useEffect(() => {
+    setCd2On(Boolean(systemSettings.cd2Enabled ?? false))
+    if (Array.isArray(systemSettings.cd2Mappings) && systemSettings.cd2Mappings.length > 0) {
+      setCd2Mappings(systemSettings.cd2Mappings)
+    }
+    setMpOn(Boolean(systemSettings.mpEnabled ?? false))
+    if (Array.isArray(systemSettings.mpMappings) && systemSettings.mpMappings.length > 0) {
+      setMpMappings(systemSettings.mpMappings)
+    }
+    setEmbyDelOn(Boolean(systemSettings.embyDeleteSync ?? false))
+    if (systemSettings.embyStrmPrefix) setEmbyPrefix(String(systemSettings.embyStrmPrefix))
+    setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
+    setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
+  }, [systemSettings])
+
+  const saveWebhookPatch = async (patch: Record<string, any>) => {
+    const next = {
+      ...systemSettings,
+      webhookDebounceSec: Number(whDebounce) || 0,
+      webhookDelaySec: Number(whDelay) || 0,
+      embyDeleteSync: embyDelOn,
+      embyStrmPrefix: embyPrefix.trim() || '/strm',
+      cd2Enabled: cd2On,
+      cd2Mappings,
+      mpEnabled: mpOn,
+      mpMappings,
+      ...patch,
+    }
+    if (backendOnline) {
+      try {
+        setSystemSettings(await api.saveSettings(next))
+      } catch (e: any) {
+        toast.error(`保存失败：${e.message}`)
+        return false
+      }
+    } else {
+      setSystemSettings(next)
+    }
+    toast.success('Webhook 设置已保存')
+    return true
+  }
+
   const webhookUrl = `${mediaWarp.baseUrl.replace(/\/$/, '')}/webhook/${webhookToken}`
 
   return (
@@ -63,7 +110,7 @@ export function PluginsView() {
           {extensions.map(ext => (
             <div
               key={ext.id}
-              onClick={() => setActiveExtId(ext.id)}
+              onClick={() => setActiveExtDraft(JSON.parse(JSON.stringify(ext)))}
               className="flex cursor-pointer items-center justify-between gap-4 px-5 py-3.5 transition-colors hover:bg-subtle"
             >
               <div className="flex min-w-0 flex-1 items-center gap-3.5">
@@ -89,8 +136,8 @@ export function PluginsView() {
                 />
                 <button
                   type="button"
-                  onClick={() => setActiveExtId(ext.id)}
-                  title="打开扩展设置"
+                  onClick={() => setActiveExtDraft(JSON.parse(JSON.stringify(ext)))}
+                  title="打开插件设置"
                   className="grid h-7 w-7 place-items-center rounded-md text-muted-foreground/70 hover:text-foreground"
                 >
                   <CaretRight className="h-4 w-4" />
@@ -108,7 +155,7 @@ export function PluginsView() {
                 <p className="mt-0.5 text-[12.5px] text-muted-foreground">配合 QAS、CloudSaver、CloudDrive2、MoviePilot 与 Emby 实现转存即触发与删除同步。重置 Token 后旧地址立即失效。</p>
               </div>
               <KButton variant="dangerSoft" size="sm" onClick={() => setResetConfirm(true)}>
-                重置 Token
+                重置 Webhook 密钥
               </KButton>
             </div>
             <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-3.5 py-2">
@@ -126,29 +173,7 @@ export function PluginsView() {
                 <label className="text-[12px] font-medium text-muted-foreground">延迟执行（秒）</label>
                 <KInput type="number" min={0} className="num" value={whDelay} onChange={e => setWhDelay(e.target.value)} />
               </div>
-              <KButton
-                variant="primary"
-                size="sm"
-                onClick={async () => {
-                  const next = {
-                    ...systemSettings,
-                    webhookDebounceSec: Number(whDebounce) || 0,
-                    webhookDelaySec: Number(whDelay) || 0,
-                    embyDeleteSync: embyDelOn,
-                    embyStrmPrefix: embyPrefix.trim() || '/strm',
-                    cd2Enabled: cd2On,
-                    cd2Mappings: [{ serverPrefix: cd2Local, storagePrefix: cd2Remote }],
-                    mpEnabled: mpOn,
-                    mpMappings: [{ serverPrefix: mpLocal, storagePrefix: mpRemote }],
-                  }
-                  if (backendOnline) {
-                    try { setSystemSettings(await api.saveSettings(next)) } catch (e: any) { toast.error(e.message); return }
-                  } else {
-                    setSystemSettings(next)
-                  }
-                  toast.success('Webhook 设置已保存')
-                }}
-              >
+              <KButton variant="primary" size="sm" onClick={() => void saveWebhookPatch({})}>
                 保存 Webhook 设置
               </KButton>
             </div>
@@ -162,14 +187,18 @@ export function PluginsView() {
                 status: cd2On ? <StatusText tone="success">已启用</StatusText> : <StatusText tone="muted">未启用</StatusText>,
                 body: (
                   <div className="space-y-3">
-                    <SwitchRow title="启用事件接收" desc="收到上传或移动通知后自动增量入库" checked={cd2On} onCheckedChange={setCd2On} />
+                    <SwitchRow title="启用事件接收" desc="收到上传或移动通知后自动增量入库" checked={cd2On} onCheckedChange={v => { setCd2On(v); void saveWebhookPatch({ cd2Enabled: v }) }} />
                     <div className="flex items-center justify-between">
-                      <span className="text-[12.5px] font-medium text-muted-foreground">路径映射</span>
-                      <KButton
-                        variant="outline"
-                        size="sm"
-                        onClick={() =>
-                          setCodeModal(
+                      <span className="text-[12.5px] font-medium text-muted-foreground">路径映射（支持多行）</span>
+                      <div className="flex gap-2">
+                        <KButton variant="outline" size="sm" onClick={() => setCd2Mappings(p => [...p, { serverPrefix: '', storageId: storages[0]?.id || '', storagePrefix: '/' }])}>
+                          添加映射
+                        </KButton>
+                        <KButton
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            setCodeModal(
 `[global_params]
 base_url = "${webhookUrl}"
 enabled = true
@@ -189,15 +218,21 @@ body = '''
     "data": [{"action": "{action}", "is_dir": "{is_dir}", "source_file": "{source_file}", "destination_file": "{destination_file}"}]
 }
 '''`
-                          )
-                        }
-                      >
-                        生成配置代码
-                      </KButton>
+                            )
+                          }
+                        >
+                          生成配置代码
+                        </KButton>
+                      </div>
                     </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <KInput className="font-mono text-[12px]" value={cd2Local} onChange={e => setCd2Local(e.target.value)} />
-                      <KInput className="font-mono text-[12px]" value={cd2Remote} onChange={e => setCd2Remote(e.target.value)} />
+                    <div className="space-y-2">
+                      {cd2Mappings.map((m, idx) => (
+                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                          <KInput className="font-mono text-[12px]" placeholder="CD2 路径前缀" value={m.serverPrefix} onChange={e => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)))} />
+                          <KInput className="font-mono text-[12px]" placeholder="映射目标路径" value={m.storagePrefix} onChange={e => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)))} />
+                          <KButton variant="ghost" size="sm" onClick={() => setCd2Mappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 ),
@@ -208,10 +243,20 @@ body = '''
                 status: mpOn ? <StatusText tone="success">已启用</StatusText> : <StatusText tone="muted">未启用</StatusText>,
                 body: (
                   <div className="space-y-3">
-                    <SwitchRow title="接收整理完成回调" checked={mpOn} onCheckedChange={setMpOn} />
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <KInput className="font-mono text-[12px]" value={mpLocal} onChange={e => setMpLocal(e.target.value)} />
-                      <KInput className="font-mono text-[12px]" value={mpRemote} onChange={e => setMpRemote(e.target.value)} />
+                    <SwitchRow title="接收整理完成回调" checked={mpOn} onCheckedChange={v => { setMpOn(v); void saveWebhookPatch({ mpEnabled: v }) }} />
+                    <div className="flex justify-end">
+                      <KButton variant="outline" size="sm" onClick={() => setMpMappings(p => [...p, { serverPrefix: '', storageId: storages[0]?.id || '', storagePrefix: '/' }])}>
+                        添加映射
+                      </KButton>
+                    </div>
+                    <div className="space-y-2">
+                      {mpMappings.map((m, idx) => (
+                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                          <KInput className="font-mono text-[12px]" placeholder="MoviePilot 路径前缀" value={m.serverPrefix} onChange={e => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)))} />
+                          <KInput className="font-mono text-[12px]" placeholder="映射目标路径" value={m.storagePrefix} onChange={e => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)))} />
+                          <KButton variant="ghost" size="sm" onClick={() => setMpMappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 ),
@@ -242,9 +287,9 @@ body = '''
                 status: embyDelOn ? <StatusText tone="warning">已启用</StatusText> : <StatusText tone="muted">已关闭</StatusText>,
                 body: (
                   <div className="space-y-3">
-                    <SwitchRow title="启用 Emby 删除同步" desc="在 Emby 中删除影片后，同步删除网盘对应源文件与空目录" checked={embyDelOn} onCheckedChange={setEmbyDelOn} />
+                    <SwitchRow title="启用 Emby 删除同步" desc="在 Emby 中删除影片后，同步删除网盘对应源文件与确认已空的目录" checked={embyDelOn} onCheckedChange={v => { setEmbyDelOn(v); void saveWebhookPatch({ embyDeleteSync: v }) }} />
                     <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">Emby 中的 STRM 路径（strm_in_emby）</label>
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Emby 容器内的 STRM 根路径</label>
                       <KInput className="font-mono text-[12.5px]" value={embyPrefix} onChange={e => setEmbyPrefix(e.target.value)} placeholder="/strm" />
                     </div>
                   </div>
@@ -252,7 +297,7 @@ body = '''
               },
               {
                 key: 'playground',
-                title: 'Webhook 在线测试（Playground）',
+                title: 'Webhook 在线测试（模拟验证）',
                 status: <span className="text-[12px] text-muted-foreground">干跑验证任务匹配</span>,
                 body: (
                   <div className="space-y-3">
@@ -318,31 +363,30 @@ body = '''
       )}
 
       <KDialog
-        open={Boolean(activeExt)}
-        onOpenChange={v => !v && setActiveExtId(null)}
-        title={activeExt?.name || ''}
+        open={Boolean(activeExtDraft)}
+        onOpenChange={v => !v && setActiveExtDraft(null)}
+        title={activeExtDraft?.name || ''}
         className="!w-[min(480px,calc(100vw-24px))]"
         footer={
-          activeExt ? (
+          activeExtDraft ? (
             <>
               <div className="flex items-center gap-2.5 text-[13px]">
                 <KSwitch
-                  checked={activeExt.enabled}
-                  onCheckedChange={v =>
-                    setExtensions(prev => prev.map(x => (x.id === activeExt.id ? { ...x, enabled: v } : x)))
-                  }
+                  checked={activeExtDraft.enabled}
+                  onCheckedChange={v => setActiveExtDraft(d => (d ? { ...d, enabled: v } : null))}
                 />
-                <span>{activeExt.enabled ? '已启用' : '已停用'}</span>
+                <span>{activeExtDraft.enabled ? '已启用' : '已停用'}</span>
               </div>
               <KButton
                 variant="primary"
                 onClick={async () => {
-                  const cfg = Object.fromEntries(activeExt.fields.map(f => [f.k, f.val]))
+                  const cfg = Object.fromEntries(activeExtDraft.fields.map(f => [f.k, f.val]))
                   if (backendOnline) {
-                    try { await api.savePlugin(activeExt.id, activeExt.enabled, cfg) } catch (e: any) { toast.error(e.message); return }
+                    try { await api.savePlugin(activeExtDraft.id, activeExtDraft.enabled, cfg) } catch (e: any) { toast.error(e.message); return }
                   }
-                  setActiveExtId(null)
-                  toast.success('扩展配置已保存')
+                  setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? activeExtDraft : x)))
+                  setActiveExtDraft(null)
+                  toast.success('插件配置已保存')
                 }}
               >
                 保存配置
@@ -351,23 +395,19 @@ body = '''
           ) : undefined
         }
       >
-        {activeExt && (
+        {activeExtDraft && (
           <div className="space-y-4 p-5">
-            <p className="text-[12.5px] text-muted-foreground">{activeExt.desc}</p>
+            <p className="text-[12.5px] text-muted-foreground">{activeExtDraft.desc}</p>
             <div className="space-y-3">
-              {activeExt.fields.map((f, idx) =>
+              {activeExtDraft.fields.map((f, idx) =>
                 f.type === 'bool' ? (
                   <SwitchRow
                     key={f.k}
                     title={f.label}
                     checked={Boolean(f.val)}
                     onCheckedChange={v =>
-                      setExtensions(prev =>
-                        prev.map(x =>
-                          x.id === activeExt.id
-                            ? { ...x, fields: x.fields.map((fd, i) => (i === idx ? { ...fd, val: v } : fd)) }
-                            : x,
-                        ),
+                      setActiveExtDraft(d =>
+                        d ? { ...d, fields: d.fields.map((fd, i) => (i === idx ? { ...fd, val: v } : fd)) } : null,
                       )
                     }
                   />
@@ -377,12 +417,8 @@ body = '''
                     <KInput
                       value={String(f.val)}
                       onChange={e =>
-                        setExtensions(prev =>
-                          prev.map(x =>
-                            x.id === activeExt.id
-                              ? { ...x, fields: x.fields.map((fd, i) => (i === idx ? { ...fd, val: e.target.value } : fd)) }
-                              : x,
-                          ),
+                        setActiveExtDraft(d =>
+                          d ? { ...d, fields: d.fields.map((fd, i) => (i === idx ? { ...fd, val: e.target.value } : fd)) } : null,
                         )
                       }
                     />
@@ -396,7 +432,7 @@ body = '''
 
       <ConfirmModal
         open={resetConfirm}
-        title="重置回调安全密钥"
+        title="重置 Webhook 密钥"
         desc="重置后旧地址立即失效，CloudDrive2、MoviePilot 与油猴脚本需同步更新。"
         confirmText="确认重置"
         danger

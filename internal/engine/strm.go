@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/mediawarp"
@@ -83,7 +84,7 @@ func ProcessBDMVFiles(files []storage.Entry) []storage.Entry {
 	return append(nonBDMV, selected...)
 }
 
-// EncodeURLPath segments path parts cleanly while preserving slashes and handling #, % and Unicode.
+// EncodeURLPath segments path parts cleanly while preserving slashes and handling #, ?, % and Unicode.
 func EncodeURLPath(rawPath string) string {
 	segs := strings.Split(strings.ReplaceAll(rawPath, "\\", "/"), "/")
 	for i, s := range segs {
@@ -92,9 +93,16 @@ func EncodeURLPath(rawPath string) string {
 	return strings.Join(segs, "/")
 }
 
+// escapeMinimalPath escapes RFC 3986 delimiters (#, ?, %, space) even when full URL encoding is off
+// so url.Parse never truncates the path.
+func escapeMinimalPath(rawPath string) string {
+	r := strings.NewReplacer("%", "%25", "#", "%23", "?", "%3F")
+	return r.Replace(strings.ReplaceAll(rawPath, "\\", "/"))
+}
+
 // BuildStrmContent renders the exact line written inside a .strm file,
-// preserving existing query parameters, handling #/% encoding, applying ext_rewrite
-// BEFORE signing, and respecting Infuse ISO compatibility.
+// preserving existing query parameters, handling #/?/% encoding, applying ext_rewrite
+// BEFORE signing (without double-unescaping), and encoding signatures into the path for ISO.
 func BuildStrmContent(
 	format string,
 	overrideServer string,
@@ -125,24 +133,32 @@ func BuildStrmContent(
 	}
 
 	var content string
-	var routeForSign string
+	var canonicalRoute string // unescaped path.Clean route matching HandlePlay r.URL.Path
+	var routeKind string      // "id" | "path"
+	var routeTail string      // encoded tail after /play/{kind}/
 
 	switch effectiveFormat {
 	case "fileid":
-		fid := file.FileID
+		rawFID := file.FileID
+		encFID := escapeMinimalPath(rawFID)
 		if urlEncode {
-			fid = url.PathEscape(fid)
+			encFID = url.PathEscape(rawFID)
 		}
-		routeForSign = fmt.Sprintf("/play/id/%s/%s", storageID, fid)
-		content = baseURL + routeForSign
+		routeKind = "id"
+		routeTail = storageID + "/" + encFID
+		canonicalRoute = path.Clean(fmt.Sprintf("/play/id/%s/%s", storageID, rawFID))
+		content = baseURL + "/play/id/" + routeTail
 
 	case "path":
-		p := "/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/")
+		cleanRaw := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/"))
+		encP := escapeMinimalPath(cleanRaw)
 		if urlEncode {
-			p = EncodeURLPath(p)
+			encP = EncodeURLPath(cleanRaw)
 		}
-		routeForSign = fmt.Sprintf("/play/path/%s%s", storageID, p)
-		content = baseURL + routeForSign
+		routeKind = "path"
+		routeTail = storageID + encP
+		canonicalRoute = path.Clean("/play/path/" + storageID + cleanRaw)
+		content = baseURL + "/play/path/" + routeTail
 
 	case "direct":
 		if ol, ok := srcDrv.(*storage.OpenListDriver); ok {
@@ -150,28 +166,38 @@ func BuildStrmContent(
 		} else if u, _, err := srcDrv.ResolveDirectURL(context.Background(), file.Path, file.FileID); err == nil && u != "" {
 			content = u
 		} else {
-			p := "/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/")
+			cleanRaw := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/"))
+			encP := escapeMinimalPath(cleanRaw)
 			if urlEncode {
-				p = EncodeURLPath(p)
+				encP = EncodeURLPath(cleanRaw)
 			}
-			routeForSign = fmt.Sprintf("/play/path/%s%s", storageID, p)
-			content = baseURL + routeForSign
+			routeKind = "path"
+			routeTail = storageID + encP
+			canonicalRoute = path.Clean("/play/path/" + storageID + cleanRaw)
+			content = baseURL + "/play/path/" + routeTail
 		}
 
 	case "custom":
 		cb := strings.TrimRight(strings.TrimSpace(customBase), "/")
-		rp := "/" + strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/")
-		if urlEncode && (strings.HasPrefix(cb, "http://") || strings.HasPrefix(cb, "https://")) {
-			rp = EncodeURLPath(rp)
+		rp := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/"))
+		if strings.HasPrefix(cb, "http://") || strings.HasPrefix(cb, "https://") {
+			if urlEncode {
+				rp = EncodeURLPath(rp)
+			} else {
+				rp = escapeMinimalPath(rp)
+			}
 		}
 		content = cb + rp
 	default:
-		p := "/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/")
+		cleanRaw := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/"))
+		encP := escapeMinimalPath(cleanRaw)
 		if urlEncode {
-			p = EncodeURLPath(p)
+			encP = EncodeURLPath(cleanRaw)
 		}
-		routeForSign = fmt.Sprintf("/play/path/%s%s", storageID, p)
-		content = baseURL + routeForSign
+		routeKind = "path"
+		routeTail = storageID + encP
+		canonicalRoute = path.Clean("/play/path/" + storageID + cleanRaw)
+		content = baseURL + "/play/path/" + routeTail
 	}
 
 	// SmartStrm v0.4.20: apply content rewrite BEFORE signing so HMAC signature matches final URL.
@@ -179,20 +205,33 @@ func BuildStrmContent(
 	if rewritten != content {
 		content = rewritten
 		if u, err := url.Parse(content); err == nil {
-			routeForSign = u.Path
+			// u.Path is already decoded once by net/url — do NOT call url.PathUnescape again!
+			canonicalRoute = path.Clean(u.Path)
+			if strings.HasPrefix(u.Path, "/play/id/") {
+				routeKind = "id"
+				routeTail = strings.TrimPrefix(u.Path, "/play/id/")
+			} else if strings.HasPrefix(u.Path, "/play/path/") {
+				routeKind = "path"
+				routeTail = strings.TrimPrefix(u.Path, "/play/path/")
+			}
+			baseURL = u.Scheme + "://" + u.Host
 		}
 	}
 
 	isISO := strings.EqualFold(filepath.Ext(file.Name), ".iso")
-	skipSignForISO := isISO && isoPlugin.Enabled && cfgBool(isoPlugin.Config, "stripSignQuery", true)
+	pathSignForISO := isISO && isoPlugin.Enabled && cfgBool(isoPlugin.Config, "stripSignQuery", true)
 
-	if mw.SignEnabled && routeForSign != "" && !skipSignForISO && (strings.Contains(content, "/play/id/") || strings.Contains(content, "/play/path/")) {
+	if mw.SignEnabled && canonicalRoute != "" && (strings.Contains(content, "/play/id/") || strings.Contains(content, "/play/path/")) {
 		exp := time.Now().Add(mediawarp.ParseTTL(mw.TTL)).Unix()
-		rawRoute := routeForSign
-		if unesc, err := url.PathUnescape(routeForSign); err == nil {
-			rawRoute = unesc
+		sig := mediawarp.SignPlayPath(mw.SignSecret, canonicalRoute, exp)
+		// For Infuse ISO compatibility, embed signature inside path so URL ends with .iso (zero query string).
+		if pathSignForISO && routeKind != "" {
+			suffixName := ""
+			if routeKind == "id" && !strings.HasSuffix(strings.ToLower(routeTail), ".iso") {
+				suffixName = "/" + url.PathEscape(file.Name)
+			}
+			return fmt.Sprintf("%s/play/s/%d/%s/%s/%s%s", baseURL, exp, sig, routeKind, routeTail, suffixName)
 		}
-		sig := mediawarp.SignPlayPath(mw.SignSecret, rawRoute, exp)
 		// Preserve existing query parameters (SmartStrm v0.5.2 fix).
 		if u, err := url.Parse(content); err == nil {
 			q := u.Query()
@@ -249,6 +288,9 @@ func resolveEffectiveCopyExts(sys store.SystemSettings, scanPlugin ResolvedPlugi
 		otherOn = cfgBool(sidecarCfg, "other", otherOn)
 	}
 	out := make([]string, 0)
+	if len(sys.CopyExts) > 0 && sidecarCfg == nil {
+		out = append(out, sys.CopyExts...)
+	}
 	if subOn {
 		out = append(out, sys.SubExts...)
 	}
@@ -262,6 +304,9 @@ func resolveEffectiveCopyExts(sys store.SystemSettings, scanPlugin ResolvedPlugi
 		out = append(out, sys.OtherExts...)
 	}
 	if len(out) == 0 && !subOn && !imgOn && !nfoOn && !otherOn {
+		if len(sys.CopyExts) > 0 {
+			return normalizeExts(sys.CopyExts)
+		}
 		return nil
 	}
 	return normalizeExts(out)
@@ -322,12 +367,15 @@ func matchMediaSize(f storage.Entry, taskFilter store.FilterOptions, sys store.S
 		if mb := cfgInt(scanPlugin.Config, "maxSizeMB", 0); mb > 0 {
 			maxB = int64(mb) * 1024 * 1024
 		}
-	} else {
+	}
+	if minB == 0 {
 		minB = parseSizeBytes(taskFilter.MinSize, taskFilter.MinUnit)
-		maxB = parseSizeBytes(taskFilter.MaxSize, taskFilter.MaxUnit)
 		if minB == 0 && sys.MediaMinSizeMB > 0 {
 			minB = int64(sys.MediaMinSizeMB) * 1024 * 1024
 		}
+	}
+	if maxB == 0 {
+		maxB = parseSizeBytes(taskFilter.MaxSize, taskFilter.MaxUnit)
 	}
 	if minB > 0 && f.SizeByte > 0 && f.SizeByte < minB {
 		return false
@@ -339,12 +387,13 @@ func matchMediaSize(f storage.Entry, taskFilter store.FilterOptions, sys store.S
 }
 
 type walkResult struct {
-	files      []storage.Entry
-	dirEntries map[string][]storage.Entry
-	dirMtimes  map[string]int64
-	complete   bool
-	prunedDirs int
-	errors     []string
+	files           []storage.Entry
+	dirEntries      map[string][]storage.Entry
+	dirMtimes       map[string]int64
+	prunedLocalDirs []string
+	complete        bool
+	prunedDirs      int
+	errors          []string
 }
 
 func walkWithDirMtimeCheck(
@@ -393,8 +442,12 @@ func walkWithDirMtimeCheck(
 			if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
 				continue
 			}
-			if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
-				continue
+			// SmartStrm: keyword filter in "include" mode must still descend into directories to match nested files.
+			skipMode := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude")))
+			if !it.IsDir || skipMode != "include" {
+				if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+					continue
+				}
 			}
 			if it.IsDir {
 				res.dirMtimes[it.Path] = it.MtimeNs
@@ -404,6 +457,7 @@ func walkWithDirMtimeCheck(
 					if info, serr := os.Stat(localDir); serr == nil && info.IsDir() {
 						if it.MtimeNs <= info.ModTime().UnixNano() {
 							res.prunedDirs++
+							res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
 							continue
 						}
 					}
@@ -474,6 +528,10 @@ func (r *Runner) ExecuteStrmModule(
 
 	urlEncode := p.Strm.URLEncode || sys.URLEncode
 	dirTimeCheck := p.Strm.DirTimeCheck
+	// Full overwrite must bypass dir_time_check pruning so all files are regenerated.
+	if forceOverwrite {
+		dirTimeCheck = false
+	}
 	updateMode := p.Strm.UpdateMode
 	if updateMode == "" {
 		if p.Strm.SyncDeleteCloud {
@@ -526,11 +584,9 @@ func (r *Runner) ExecuteStrmModule(
 		videos = append(videos, f)
 	}
 
-	// Optional BDMV Blu-ray disc main stream consolidation (default true).
-	if p.Strm.BDMVMerge || len(videos) > 0 {
-		if p.Strm.BDMVMerge {
-			videos = ProcessBDMVFiles(videos)
-		}
+	// Optional BDMV Blu-ray disc main stream consolidation.
+	if p.Strm.BDMVMerge {
+		videos = ProcessBDMVFiles(videos)
 	}
 	stats.Total = len(videos)
 
@@ -565,7 +621,23 @@ func (r *Runner) ExecuteStrmModule(
 			break
 		}
 		if cleanPlugin.Enabled {
+			oldName := f.Name
 			if fixed, changed, err := SanitizeRemoteFilename(ctx, srcDrv, f, cleanPlugin); err == nil && changed {
+				// Update cached dir entry so sidecars stay aligned with the sanitized name.
+				rp := path.Dir(f.Path)
+				oldStem := strings.TrimSuffix(oldName, filepath.Ext(oldName))
+				newStem := strings.TrimSuffix(fixed.Name, filepath.Ext(fixed.Name))
+				for i, e := range walkRes.dirEntries[rp] {
+					if e.Name == oldName {
+						walkRes.dirEntries[rp][i] = fixed
+					} else if strings.HasPrefix(e.Name, oldStem) {
+						cand := newStem + strings.TrimPrefix(e.Name, oldStem)
+						if err := srcDrv.Rename(ctx, e.Path, cand); err == nil {
+							walkRes.dirEntries[rp][i].Name = cand
+							walkRes.dirEntries[rp][i].Path = path.Clean(path.Dir(e.Path) + "/" + cand)
+						}
+					}
+				}
 				f = fixed
 				stats.SanitizedNames++
 			}
@@ -621,12 +693,17 @@ func (r *Runner) ExecuteStrmModule(
 		}
 		_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
 
-		// Full-directory sidecar sync (non-matching tvshow.nfo/poster.jpg + same-name .(media_ext).copy_ext).
+		// Full-directory sidecar sync aligned with BuildStrmFilename output stem.
 		remoteParent := path.Dir(f.Path)
 		if len(copyExts) > 0 && !syncedSidecarDirs[remoteParent] {
 			syncedSidecarDirs[remoteParent] = true
 			dstDirRel := path.Dir(strmRel)
-			extraOK, extraFail := r.syncDirSidecars(ctx, srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel, copyExts, mediaExts, forceOverwrite || p.Strm.Overwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter)
+			extraOK, extraFail := r.syncDirSidecars(
+				ctx, srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel,
+				copyExts, mediaExts, p.Strm.Structure == "flat",
+				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin,
+				forceOverwrite || p.Strm.Overwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
+			)
 			stats.ExtraSynced += extraOK
 			stats.ExtraFailed += extraFail
 			stats.Failed += extraFail
@@ -647,23 +724,31 @@ func (r *Runner) ExecuteStrmModule(
 	}
 
 	// Sync-mode deletion with 5-fold anti-accidental-deletion guardrails.
+	// Note: pruned directories from dir_time_check are ALWAYS treated as present so they are never deleted.
+	isUnderPrunedDir := func(fp string) bool {
+		cleanFP := filepath.Clean(fp)
+		for _, pd := range walkRes.prunedLocalDirs {
+			cleanPD := filepath.Clean(pd)
+			if cleanFP == cleanPD || strings.HasPrefix(cleanFP, cleanPD+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
+
 	if updateMode == "sync" && localTargetDir != "" {
 		existingStrms := collectExistingStrms(localTargetDir)
 		toDelete := make([]string, 0)
 		present := make([]string, 0)
 		for _, ep := range existingStrms {
-			if generatedLocalSet[ep] {
+			if generatedLocalSet[ep] || isUnderPrunedDir(ep) {
 				present = append(present, ep)
-				continue
-			}
-			if keepLocalAsset && IsLocalScrapedAsset(filepath.Base(ep)) {
 				continue
 			}
 			relFromTarget, _ := filepath.Rel(localTargetDir, ep)
 			stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relFromTarget)))
 			// Only allow deleting files proven to be created by this task if history exists.
 			if _, _, seen := r.db.GetFileState(p.ID, stateKey); !seen {
-				// Check whether task has any historical STRM records before pruning unknown files.
 				if hasAnyStrmHistory(r.db, p.ID) {
 					continue
 				}
@@ -683,6 +768,24 @@ func (r *Runner) ExecuteStrmModule(
 			for _, delPath := range approved {
 				if err := os.Remove(delPath); err == nil {
 					stats.Deleted++
+					// Clean orphaned sidecar files only if keepLocalAsset does NOT protect them.
+					if !keepLocalAsset {
+						delDir := filepath.Dir(delPath)
+						delStem := strings.TrimSuffix(filepath.Base(delPath), filepath.Ext(delPath))
+						if sibs, err := os.ReadDir(delDir); err == nil {
+							for _, sib := range sibs {
+								if sib.IsDir() {
+									continue
+								}
+								sn := sib.Name()
+								if strings.HasPrefix(sn, delStem+".") || strings.HasPrefix(sn, delStem+"-") {
+									if !strings.EqualFold(filepath.Ext(sn), ".strm") {
+										_ = os.Remove(filepath.Join(delDir, sn))
+									}
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -697,6 +800,11 @@ func (r *Runner) syncDirSidecars(
 	entries []storage.Entry,
 	dstDirRel string,
 	copyExts, mediaExts []string,
+	flatMode bool,
+	skipPlugin ResolvedPlugin,
+	taskKeywords []string,
+	namePlugin ResolvedPlugin,
+	isoPlugin ResolvedPlugin,
 	overwrite bool,
 	delayPlugin ResolvedPlugin,
 	fallbackDelayMs int,
@@ -705,27 +813,47 @@ func (r *Runner) syncDirSidecars(
 	if len(entries) == 0 {
 		return 0, 0
 	}
-	// Map lowercase stem -> list of media extensions in this folder (for SmartStrm v0.0.3 naming).
-	mediaStemExt := make(map[string]string)
+	// Map lowercase stem -> list of media files in this folder.
+	// Only disambiguate NFO as .(media_ext).nfo when MULTIPLE different video extensions share the same stem.
+	mediaByStem := make(map[string][]storage.Entry)
 	for _, it := range entries {
 		if !it.IsDir && containsExt(mediaExts, it.Name) {
-			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(it.Name)), ".")
 			stem := strings.ToLower(strings.TrimSuffix(it.Name, filepath.Ext(it.Name)))
-			mediaStemExt[stem] = ext
+			mediaByStem[stem] = append(mediaByStem[stem], it)
 		}
+	}
+	dirMetaNames := map[string]bool{
+		"tvshow.nfo": true, "season.nfo": true, "movie.nfo": true,
+		"poster.jpg": true, "poster.png": true, "fanart.jpg": true, "fanart.png": true,
+		"banner.jpg": true, "clearlogo.png": true, "folder.jpg": true, "landscape.jpg": true,
 	}
 	for _, it := range entries {
 		if it.IsDir || !containsExt(copyExts, it.Name) {
 			continue
 		}
+		if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+			continue
+		}
+		if flatMode && dirMetaNames[strings.ToLower(it.Name)] {
+			continue
+		}
 		targetName := it.Name
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(it.Name)), ".")
 		origExt := filepath.Ext(it.Name)
+		extNoDot := strings.TrimPrefix(strings.ToLower(origExt), ".")
 		stem := strings.TrimSuffix(it.Name, origExt)
-		// SmartStrm v0.0.3: if a same-stem media file exists and this is an nfo/sub/img file,
-		// avoid ambiguity by keeping standard .(media_ext).copy_ext naming when needed.
-		if mediaExt, hasSame := mediaStemExt[strings.ToLower(stem)]; hasSame && ext == "nfo" {
-			targetName = fmt.Sprintf("%s.(%s).%s", stem, mediaExt, ext)
+		if vids, hasSame := mediaByStem[strings.ToLower(stem)]; hasSame && len(vids) > 0 {
+			if len(vids) > 1 && extNoDot == "nfo" {
+				// Multi-version conflict: disambiguate by media ext
+				mExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(vids[0].Name)), ".")
+				targetName = fmt.Sprintf("%s.(%s).%s", stem, mExt, extNoDot)
+			} else if len(vids) == 1 {
+				// Single video: align sidecar stem with BuildStrmFilename output stem
+				strmName := BuildStrmFilename(vids[0].Name, namePlugin, isoPlugin)
+				strmStem := strings.TrimSuffix(strmName, filepath.Ext(strmName))
+				if strmStem != "" {
+					targetName = strmStem + origExt
+				}
+			}
 		}
 		dstRel := filepath.ToSlash(filepath.Join(dstDirRel, targetName))
 		if !overwrite {
@@ -828,14 +956,47 @@ type MediaIdentifyResult struct {
 	BackdropURL   string `json:"backdropUrl,omitempty"`
 }
 
+var (
+	metaClientMu    sync.Mutex
+	metaClientCache = make(map[string]*http.Client)
+)
+
 func metadataHTTPClient(proxyURL string) *http.Client {
+	key := strings.TrimSpace(proxyURL)
+	metaClientMu.Lock()
+	defer metaClientMu.Unlock()
+	if c, ok := metaClientCache[key]; ok {
+		return c
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if strings.TrimSpace(proxyURL) != "" {
-		if pu, err := url.Parse(strings.TrimSpace(proxyURL)); err == nil {
+	if key != "" {
+		if pu, err := url.Parse(key); err == nil {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
-	return &http.Client{Transport: tr, Timeout: 12 * time.Second}
+	c := &http.Client{Transport: tr, Timeout: 12 * time.Second}
+	metaClientCache[key] = c
+	return c
+}
+
+// DownloadPosterImage downloads a poster or fanart image safely via the shared proxy HTTP client.
+func DownloadPosterImage(ctx context.Context, imageURL, proxyURL string) ([]byte, error) {
+	if !strings.HasPrefix(imageURL, "http://") && !strings.HasPrefix(imageURL, "https://") {
+		return nil, fmt.Errorf("不支持的图片地址协议")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := metadataHTTPClient(proxyURL).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("下载海报失败 HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
 // IdentifyTMDB queries the real TMDB API and surfaces missing key cleanly.

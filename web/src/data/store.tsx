@@ -198,6 +198,14 @@ export interface StorageConn {
   mountGuard: boolean
   rootPath: string
   host: string
+  config?: {
+    root_path?: string
+    host?: string
+    username?: string
+    mount_file?: string
+    public_url?: string
+    extra?: Record<string, any>
+  }
 }
 
 export interface FileEntry {
@@ -209,6 +217,8 @@ export interface FileEntry {
   size: string
   sizeBytes?: number
   mtime: string
+  mtimeNs?: number
+  thumbUrl?: string
   kind: 'folder' | 'video' | 'sub' | 'other'
   ep?: number
   title?: string

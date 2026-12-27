@@ -86,6 +86,7 @@ func runServe(args []string) {
 	}()
 
 	<-ctx.Done()
+	srv.WebhookDisp.Stop()
 	srv.Scheduler.Stop()
 	srv.MediaWarp.StopProxy()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -97,7 +97,8 @@ export function FilesView() {
   const [rnTemplate, setRnTemplate] = useState('{title} ({year}) - S{season:2}E{episode:2}{ - ,ep_title}')
   const [rnRegexFind, setRnRegexFind] = useState('\\[.*?\\]\\s*')
   const [rnRegexRep, setRnRegexRep] = useState('')
-  const [rnPrefix, setRnPrefix] = useState('葬送的芙莉莲 S01E')
+  const [rnPrefix, setRnPrefix] = useState('')
+  const [rnSeqSuffix, setRnSeqSuffix] = useState('')
   const [rnStart, setRnStart] = useState(1)
   const [rnStep, setRnStep] = useState(1)
   const [rnPad, setRnPad] = useState(2)
@@ -108,6 +109,7 @@ export function FilesView() {
   const [idMissingKey, setIdMissingKey] = useState(false)
   const [idResults, setIdResults] = useState<MediaIdentifyResult[]>([])
   const [pickedMeta, setPickedMeta] = useState<MediaIdentifyResult | null>(null)
+  const [serverPreview, setServerPreview] = useState<Array<{ id: string; path: string; oldName: string; newName: string; conflict: boolean }> | null>(null)
 
   const dirKey = `${storageId}:/${pathSegs.join('/')}`
   const rawItems: FileEntry[] = backendOnline
@@ -124,7 +126,44 @@ export function FilesView() {
     try { new RegExp(rnRegexFind, 'g') } catch { regexError = '查找规则格式有误，请检查括号或转义符' }
   }
 
+  const curRenamePayload = () => {
+    const videos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    return {
+      storageId,
+      dirPath: '/' + pathSegs.join('/'),
+      mode: rnMode,
+      template: rnTemplate,
+      regexFind: rnRegexFind,
+      regexRep: rnRegexRep,
+      seqPrefix: rnPrefix,
+      seqSuffix: rnSeqSuffix,
+      seqStart: Number(rnStart) || 1,
+      seqStep: Math.max(1, Number(rnStep) || 1),
+      seqPad: Math.max(1, Number(rnPad) || 2),
+      pickedTitle: pickedMeta?.title || '',
+      pickedOriginalTitle: pickedMeta?.originalTitle || '',
+      pickedYear: pickedMeta?.year || '',
+      pickedTmdbId: pickedMeta?.tmdbId || 0,
+      skipIds: [...rnSkipped],
+      files: videos.map(v => ({ id: v.id, name: v.name, path: v.path || '/' + [...pathSegs, v.name].join('/') })),
+    }
+  }
+
+  React.useEffect(() => {
+    if (!renameOpen || !backendOnline || regexError) {
+      setServerPreview(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      api.renamePreview(curRenamePayload())
+        .then(rows => setServerPreview(Array.isArray(rows) ? rows : []))
+        .catch(() => {})
+    }, 180)
+    return () => clearTimeout(timer)
+  }, [renameOpen, backendOnline, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, rawItems.length, regexError])
+
   const computeRename = () => {
+    if (backendOnline && serverPreview) return serverPreview
     const videos = rawItems.filter(f => !f.isDir && f.kind === 'video')
     const seen = new Map<string, number>()
     let seq = Number(rnStart) || 1
@@ -132,24 +171,28 @@ export function FilesView() {
       const idx = f.name.lastIndexOf('.')
       const ext = idx > -1 ? f.name.slice(idx) : ''
       const stem = idx > -1 ? f.name.slice(0, idx) : f.name
-      const title = pickedMeta?.title || f.title || '葬送的芙莉莲'
-      const year = pickedMeta?.year || f.year || '2023'
+      const title = pickedMeta?.title || f.title || stem
+      const origTitle = pickedMeta?.originalTitle || title
+      const year = pickedMeta?.year || f.year || ''
+      const tmdbid = pickedMeta?.tmdbId ? String(pickedMeta.tmdbId) : ''
       const ep = f.ep || seq
       const epTitle = f.epTitle || ''
-      const quality = f.quality || '1080p'
+      const quality = f.quality || ''
       let next = f.name
       if (rnMode === 'meta') {
-        next = `${title} (${year}) - S01E${String(ep).padStart(2, '0')}${epTitle ? ' - ' + epTitle : ''} [${quality}]${ext}`
+        next = `${title}${year ? ` (${year})` : ''} - S01E${String(ep).padStart(2, '0')}${epTitle ? ' - ' + epTitle : ''}${quality ? ` [${quality}]` : ''}${ext}`
       } else if (rnMode === 'template') {
         next =
           rnTemplate
             .replace(/\{title\}/g, title)
+            .replace(/\{title_original\}/g, origTitle)
             .replace(/\{orig\}/g, stem)
             .replace(/\{year\}/g, year)
+            .replace(/\{tmdbid\}/g, tmdbid)
             .replace(/\{season:(\d+)\}/g, (_, n) => '1'.padStart(Number(n), '0'))
             .replace(/\{episode:(\d+)\}/g, (_, n) => String(ep).padStart(Number(n), '0'))
             .replace(/\{quality\}/g, quality)
-            .replace(/\{([^},]*),\s*ep_title\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
+            .replace(/\{([^},]*),\s*(?:ep_title|episode_name)\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
             .trim() + ext
       } else if (rnMode === 'regex') {
         if (!regexError && rnRegexFind) {
@@ -158,10 +201,10 @@ export function FilesView() {
       } else {
         const cur = seq
         seq += Math.max(1, Number(rnStep) || 1)
-        next = `${rnPrefix}${String(cur).padStart(Math.max(1, Number(rnPad) || 2), '0')}${ext}`
+        next = `${rnPrefix}${String(cur).padStart(Math.max(1, Number(rnPad) || 2), '0')}${rnSeqSuffix}${ext}`
       }
       seen.set(next, (seen.get(next) || 0) + 1)
-      return { id: f.id, oldName: f.name, newName: next }
+      return { id: f.id, path: f.path || '/' + [...pathSegs, f.name].join('/'), oldName: f.name, newName: next }
     })
     return rows.map(r => ({ ...r, conflict: (seen.get(r.newName) || 0) > 1 }))
   }
@@ -171,7 +214,28 @@ export function FilesView() {
     const conflicts = preview.filter(p => p.conflict).length
     const applyList = preview.filter(p => !p.conflict && !rnSkipped.has(p.id) && p.oldName !== p.newName)
 
-    const applyRename = () => {
+    const applyRename = async () => {
+      if (backendOnline) {
+        try {
+          const res = await api.renameApply(curRenamePayload())
+          reloadLiveDir()
+          setRenameOpen(false)
+          const undo = async () => {
+            if (!res?.auditId) return
+            try {
+              await api.undoAudit(res.auditId)
+              reloadLiveDir()
+              toast.success('已撤销批量重命名')
+            } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
+          }
+          toast.success(`已重命名 ${res?.applied ?? applyList.length} 个文件`, {
+            action: res?.auditId ? { label: '一键撤销', onClick: () => void undo() } : undefined,
+          })
+        } catch (e: any) {
+          toast.error(`重命名失败：${e.message}`)
+        }
+        return
+      }
       const snap = rawItems.map(x => ({ ...x }))
       const map = new Map(applyList.map(p => [p.id, p.newName]))
       setFilesTree(prev => ({
@@ -368,7 +432,11 @@ export function FilesView() {
               <>
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">前缀</label>
-                  <KInput value={rnPrefix} onChange={e => setRnPrefix(e.target.value)} />
+                  <KInput value={rnPrefix} onChange={e => setRnPrefix(e.target.value)} placeholder="例如：S01E" />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">后缀（可选，不含扩展名）</label>
+                  <KInput value={rnSeqSuffix} onChange={e => setRnSeqSuffix(e.target.value)} placeholder="例如：.1080p" />
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   <div className="space-y-1">
@@ -448,8 +516,8 @@ export function FilesView() {
   if (search.trim()) items = items.filter(i => i.name.toLowerCase().includes(search.trim().toLowerCase()))
   items.sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
-    if (sortBy === 'size') return a.size.localeCompare(b.size)
-    if (sortBy === 'mtime') return a.mtime.localeCompare(b.mtime)
+    if (sortBy === 'size') return (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0)
+    if (sortBy === 'mtime') return (b.mtimeNs ?? 0) - (a.mtimeNs ?? 0) || b.mtime.localeCompare(a.mtime)
     return a.name.localeCompare(b.name)
   })
 
@@ -483,7 +551,11 @@ export function FilesView() {
         <div className="flex flex-wrap items-center gap-2">
           {(() => {
             const curPath = '/' + pathSegs.join('/')
-            const matchedTask = tasks.find(t => t.srcStorage === storageId && curPath.startsWith(t.srcPath.replace(/\/$/, '') || '/'))
+            const matchedTask = tasks.find(t => {
+              if (t.srcStorage !== storageId) return false
+              const base = (t.srcPath || '/').replace(/\/+$/, '') || '/'
+              return base === '/' || curPath === base || curPath.startsWith(base + '/')
+            })
             return matchedTask ? (
               <KButton
                 variant="outline"
@@ -504,7 +576,7 @@ export function FilesView() {
             <Plus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
           <KButton variant="outline" size="sm" onClick={() => setRenameOpen(true)}>
-            <MagicWand className="h-3.5 w-3.5" /> 批量命名
+            <MagicWand className="h-3.5 w-3.5" /> 批量重命名
           </KButton>
           <KButton
             variant="primary"
@@ -678,7 +750,7 @@ export function FilesView() {
             className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
-            <KButton variant="ghost" size="sm" onClick={() => setRenameOpen(true)}>批量整理</KButton>
+            <KButton variant="ghost" size="sm" onClick={() => setRenameOpen(true)}>批量重命名</KButton>
             <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
             <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
             <KButton variant="ghost" size="icon" onClick={() => setSelected(new Set())}>
@@ -701,7 +773,23 @@ export function FilesView() {
               <KButton variant="outline" onClick={() => setMoveOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
-                onClick={() => {
+                onClick={async () => {
+                  const chosen = rawItems.filter(f => selected.has(f.id))
+                  if (backendOnline) {
+                    if (moveTargetStorage !== storageId) {
+                      toast.warning('当前仅支持在同一存储内移动文件，请保持目标存储与当前存储一致')
+                      return
+                    }
+                    try {
+                      const paths = chosen.map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
+                      await api.moveFiles(storageId, paths, moveTargetPath || '/')
+                      reloadLiveDir()
+                      setSelected(new Set())
+                      setMoveOpen(false)
+                      toast.success(`已移动 ${paths.length} 项至 ${moveTargetPath}`)
+                    } catch (e: any) { toast.error(`移动失败：${e.message}`) }
+                    return
+                  }
                   const snap = [...rawItems]
                   const movingCount = selected.size
                   const destName = storages.find(s => s.id === moveTargetStorage)?.name || '目标存储'
@@ -797,7 +885,19 @@ export function FilesView() {
         confirmText={`删除 ${selected.size} 项`}
         danger
         onCancel={() => setDelConfirm(false)}
-        onConfirm={() => {
+        onConfirm={async () => {
+          const chosen = rawItems.filter(f => selected.has(f.id))
+          if (backendOnline) {
+            try {
+              const paths = chosen.map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
+              await api.removeFiles(storageId, paths)
+              reloadLiveDir()
+              setSelected(new Set())
+              setDelConfirm(false)
+              toast.success(`已删除 ${paths.length} 项`)
+            } catch (e: any) { toast.error(`删除失败：${e.message}`) }
+            return
+          }
           const n = selected.size
           setFilesTree(prev => ({
             ...prev,

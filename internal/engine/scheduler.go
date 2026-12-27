@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -14,15 +16,16 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
-// Scheduler manages Cron schedules and debounced fsnotify local folder watchers.
+// Scheduler manages Cron schedules, periodic due cleanups, offline storage recovery probes,
+// and recursive debounced fsnotify local folder watchers.
 type Scheduler struct {
-	db           *store.DB
-	runner       *Runner
-	mu           sync.Mutex
-	cron         *cron.Cron
-	watchCancel  context.CancelFunc
-	ctx          context.Context
-	cancel       context.CancelFunc
+	db          *store.DB
+	runner      *Runner
+	mu          sync.Mutex
+	cron        *cron.Cron
+	watchCancel context.CancelFunc
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 func NewScheduler(db *store.DB, runner *Runner) *Scheduler {
@@ -81,15 +84,10 @@ func (s *Scheduler) reloadLocked() error {
 		if !p.Enabled {
 			continue
 		}
-		if p.ScheduleMode == "cron" && p.CronExpr != "" {
+		if (p.ScheduleMode == "cron" || p.ScheduleMode == "interval") && p.CronExpr != "" {
 			pid := p.ID
 			_, _ = s.cron.AddFunc(p.CronExpr, func() {
-				_, _ = s.runner.Run(s.ctx, pid, "cron", "", false, false)
-			})
-		} else if p.ScheduleMode == "interval" && p.CronExpr != "" {
-			pid := p.ID
-			_, _ = s.cron.AddFunc(p.CronExpr, func() {
-				_, _ = s.runner.Run(s.ctx, pid, "interval", "", false, false)
+				_, _ = s.runner.Run(s.ctx, pid, p.ScheduleMode, "", false, false)
 			})
 		} else if p.ScheduleMode == "watch" {
 			if st, err := s.db.GetStorage(p.SrcStorage, false); err == nil && st.DriverType == "local" {
@@ -102,6 +100,49 @@ func (s *Scheduler) reloadLocked() error {
 			}
 		}
 	}
+
+	// Background periodic due cleanup (respects GlobalCleanup toggle)
+	if sys.GlobalCleanup {
+		_, _ = s.cron.AddFunc("*/30 * * * *", func() {
+			items, err := s.db.ListCleanupQueue()
+			if err != nil {
+				return
+			}
+			now := time.Now()
+			var dueIDs []int64
+			for _, it := range items {
+				if it.Status == "ready" && it.DueAtISO != "" {
+					if dt, err := time.Parse(time.RFC3339, it.DueAtISO); err == nil && !now.Before(dt) {
+						dueIDs = append(dueIDs, it.ID)
+					}
+				}
+			}
+			if len(dueIDs) > 0 {
+				_, _ = VerifyAndDeleteCleanup(s.db, dueIDs)
+			}
+		})
+	}
+
+	// Background offline storage health recovery probe
+	_, _ = s.cron.AddFunc("*/5 * * * *", func() {
+		storages, err := s.db.ListStorages(true)
+		if err != nil {
+			return
+		}
+		for _, st := range storages {
+			if st.Status != "offline" {
+				continue
+			}
+			if drv, err := storage.OpenDriver(st); err == nil {
+				probeCtx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+				ms, perr := drv.Ping(probeCtx)
+				cancel()
+				if perr == nil {
+					_ = s.db.UpdateStorageHealth(st.ID, "online", ms, "")
+				}
+			}
+		}
+	})
 	return nil
 }
 
@@ -129,16 +170,25 @@ func RandomOffPeakCron() (expr, text string) {
 	return fmt.Sprintf("%d %d * * *", m, h), fmt.Sprintf("每天 %02d:%02d", h, m)
 }
 
-// StartWatchPath watches dir with a 5-second debounce before calling onChange.
+// StartWatchPath watches dir recursively with a 5-second debounce and dynamically watches new subdirs.
 func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
-	if err := w.Add(dir); err != nil {
+	addTree := func(root string) {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = w.Add(p)
+			}
+			return nil
+		})
+	}
+	if _, err := os.Stat(dir); err != nil {
 		_ = w.Close()
 		return err
 	}
+	addTree(dir)
 	go func() {
 		defer w.Close()
 		var timer *time.Timer
@@ -149,14 +199,24 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 					timer.Stop()
 				}
 				return
-			case _, ok := <-w.Events:
+			case ev, ok := <-w.Events:
 				if !ok {
 					return
+				}
+				if ev.Has(fsnotify.Create) {
+					if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() {
+						addTree(ev.Name)
+					}
 				}
 				if timer != nil {
 					timer.Stop()
 				}
-				timer = time.AfterFunc(5*time.Second, onChange)
+				timer = time.AfterFunc(5*time.Second, func() {
+					if ctx.Err() != nil {
+						return
+					}
+					onChange()
+				})
 			case <-w.Errors:
 			}
 		}

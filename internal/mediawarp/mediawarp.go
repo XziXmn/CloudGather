@@ -15,6 +15,8 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -155,7 +157,7 @@ func (s *Service) BuildSampleURL(mw store.MediaWarpSettings) string {
 	if base == "" {
 		base = "http://127.0.0.1:8086"
 	}
-	route := "/play/id/123_89421740"
+	route := "/play/id/pan123/89421740"
 	if mw.LinkMode == "path" {
 		route = "/play/path/openlist/movies/Dune.Part.Two.mkv"
 	}
@@ -201,7 +203,11 @@ func (s *Service) verifySignature(r *http.Request, mw store.MediaWarpSettings, r
 
 /* ---------------- 302 Direct-Link Gateway ---------------- */
 
-// HandlePlay serves /play/id/{storageID}/{fileID} and /play/path/{storageID}/{rel...}.
+// HandlePlay serves:
+//   - /play/id/{storageID}/{fileID}
+//   - /play/path/{storageID}/{rel...}
+//   - /play/s/{exp}/{sig}/id/{storageID}/{fileID}[/{name.iso}]
+//   - /play/s/{exp}/{sig}/path/{storageID}/{rel...}
 func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 	s.totalReqs.Add(1)
 	mw, _ := s.db.GetMediaWarpSettings()
@@ -209,23 +215,58 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "302 direct-link gateway disabled", http.StatusServiceUnavailable)
 		return
 	}
-	if !s.verifySignature(r, mw, r.URL.Path) {
+
+	effPath := r.URL.Path
+	pathSigned := false
+	if strings.HasPrefix(r.URL.Path, "/play/s/") {
+		segs := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/play/s/"), "/", 4)
+		if len(segs) < 4 {
+			http.Error(w, "invalid signed play path", http.StatusBadRequest)
+			return
+		}
+		expStr, sig, kind, rest := segs[0], segs[1], segs[2], segs[3]
+		innerPath := "/play/" + kind + "/" + rest
+		// For ISO path-signed /play/s/.../id/{sid}/{fid}/{filename.iso}, drop trailing filename for canonical check.
+		if kind == "id" {
+			parts := strings.SplitN(rest, "/", 3)
+			if len(parts) >= 2 {
+				innerPath = "/play/id/" + parts[0] + "/" + parts[1]
+			}
+		}
+		canonical := path.Clean(innerPath)
+		if mw.SignEnabled && !(mw.LanBypass && isPrivateIP(r.RemoteAddr)) {
+			exp, err := strconv.ParseInt(expStr, 10, 64)
+			if err != nil || time.Now().Unix() > exp {
+				http.Error(w, "expired play signature", http.StatusForbidden)
+				return
+			}
+			expected := SignPlayPath(mw.SignSecret, canonical, exp)
+			if !hmac.Equal([]byte(sig), []byte(expected)) {
+				http.Error(w, "invalid play signature", http.StatusForbidden)
+				return
+			}
+		}
+		effPath = canonical
+		pathSigned = true
+	}
+
+	if !pathSigned && !s.verifySignature(r, mw, path.Clean(effPath)) {
 		http.Error(w, "invalid or expired play signature", http.StatusForbidden)
 		return
 	}
 
 	var storageID, relPath, fileID string
 	switch {
-	case strings.HasPrefix(r.URL.Path, "/play/id/"):
-		rest := strings.TrimPrefix(r.URL.Path, "/play/id/")
+	case strings.HasPrefix(effPath, "/play/id/"):
+		rest := strings.TrimPrefix(effPath, "/play/id/")
 		parts := strings.SplitN(rest, "/", 2)
 		if len(parts) < 2 {
 			http.Error(w, "invalid play/id path", http.StatusBadRequest)
 			return
 		}
 		storageID, fileID = parts[0], parts[1]
-	case strings.HasPrefix(r.URL.Path, "/play/path/"):
-		rest := strings.TrimPrefix(r.URL.Path, "/play/path/")
+	case strings.HasPrefix(effPath, "/play/path/"):
+		rest := strings.TrimPrefix(effPath, "/play/path/")
 		parts := strings.SplitN(rest, "/", 2)
 		if len(parts) < 2 {
 			http.Error(w, "invalid play/path path", http.StatusBadRequest)
@@ -248,7 +289,12 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lp := strings.TrimPrefix(target, "file://")
-		safe, err := storage.SafeJoin(rootPath, strings.TrimPrefix(lp, rootPath))
+		relLocal, rerr := filepath.Rel(filepath.Clean(rootPath), filepath.FromSlash(lp))
+		if rerr != nil || strings.HasPrefix(relLocal, "..") {
+			http.Error(w, "invalid local play target", http.StatusForbidden)
+			return
+		}
+		safe, err := storage.SafeJoin(rootPath, filepath.ToSlash(relLocal))
 		if err != nil {
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
@@ -357,27 +403,43 @@ func (s *Service) SyncProxy() error {
 }
 
 func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
-	s.proxyMu.Lock()
-	defer s.proxyMu.Unlock()
-	if s.proxyServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.proxyServer.Shutdown(ctx)
-		cancel()
-		s.proxyServer = nil
-		s.proxyAddr = ""
-	}
 	target, err := url.Parse(mw.ProxyUpstream)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-		return fmt.Errorf("无效的上游影院地址: %s", mw.ProxyUpstream)
+		return fmt.Errorf("无效的上游媒体服务器地址: %s", mw.ProxyUpstream)
 	}
-	addr := fmt.Sprintf("127.0.0.1:%d", mw.ProxyPort)
+	bind := strings.TrimSpace(mw.ProxyBind)
+	if bind == "" {
+		bind = "0.0.0.0"
+	}
+	addr := fmt.Sprintf("%s:%d", bind, mw.ProxyPort)
+
+	// Swap out old server under lock, then shut down OUTSIDE lock so Stats() never blocks.
+	s.proxyMu.Lock()
+	oldSrv := s.proxyServer
+	s.proxyServer = nil
+	s.proxyAddr = ""
+	s.proxyMu.Unlock()
+
+	if oldSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := oldSrv.Shutdown(ctx); err != nil {
+			_ = oldSrv.Close()
+		}
+		cancel()
+	}
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("监听端口 %s 失败: %w", addr, err)
 	}
-	srv := &http.Server{Handler: s.NewProxyHandler(target, mw)}
+	srv := &http.Server{
+		Handler:           s.NewProxyHandler(target, mw),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.proxyMu.Lock()
 	s.proxyServer = srv
 	s.proxyAddr = ln.Addr().String()
+	s.proxyMu.Unlock()
 	go func() { _ = srv.Serve(ln) }()
 	return nil
 }
@@ -391,7 +453,9 @@ func (s *Service) StopProxy() {
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 }
 
@@ -438,17 +502,17 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
 		}
-		// 302 hijack for Emby/Jellyfin/fnOS stream endpoints; real local files pass through untouched (SmartStrm v0.5.3).
+		// 302 hijack ONLY for paths cached from authenticated upstream PlaybackInfo responses.
+		// Never trust untrusted client query ?mediaPath= (prevents arbitrary .strm read & signature bypass).
 		lowPath := strings.ToLower(r.URL.Path)
 		isStreamReq := (strings.Contains(lowPath, "/videos/") && (strings.Contains(lowPath, "/stream") || strings.Contains(lowPath, "/original"))) ||
-			(strings.Contains(lowPath, "/items/") && strings.Contains(lowPath, "/download"))
+			(strings.Contains(lowPath, "/items/") && strings.Contains(lowPath, "/download")) ||
+			strings.Contains(lowPath, "/library/parts/") ||
+			strings.Contains(lowPath, "/v/api/v1/media/range")
 		if isStreamReq {
-			candidate := r.URL.Query().Get("mediaPath")
-			if candidate == "" {
-				msID := r.URL.Query().Get("MediaSourceId")
-				itemID := extractVideoItemID(r.URL.Path)
-				candidate = s.lookupMediaSource(itemID+"|"+msID, msID, itemID)
-			}
+			msID := r.URL.Query().Get("MediaSourceId")
+			itemID := extractVideoItemID(r.URL.Path)
+			candidate := s.lookupMediaSource(itemID+"|"+msID, msID, itemID)
 			if candidate != "" && !strings.Contains(candidate, "..") {
 				if u, ok := s.resolveStreamRedirect(r.Context(), candidate, mw); ok {
 					s.redirected302.Add(1)
@@ -638,7 +702,8 @@ func injectWebEnhancements(resp *http.Response, mw store.MediaWarpSettings) erro
 			"danmakuUrl": safeDanmaku,
 		})
 		buf.Write(meta)
-		buf.WriteString(";</script>\n")
+		buf.WriteString(`;(function(){const c=window.__CIRRO_MEDIAWARP__||{};function run(){if(c.actorPlus){document.querySelectorAll('.personCard').forEach(el=>{const img=el.querySelector('img');if(!img||!img.getAttribute('src'))el.style.display='none';});}if(c.extPlayer&&!document.getElementById('cirro-ext-bar')){const host=document.querySelector('.mainDetailButtons,.detailButtons');if(host){const b=document.createElement('div');b.id='cirro-ext-bar';b.style.cssText='display:inline-flex;gap:6px;margin-left:8px;align-items:center;';const src=location.href;[['PotPlayer','potplayer://'],['VLC','vlc://'],['IINA','iina://weblink?url='],['Infuse','infuse://x-callback-url/play?url=']].forEach(([n,p])=>{const a=document.createElement('a');a.textContent=n;a.href=p+encodeURIComponent(src);a.style.cssText='padding:4px 10px;border-radius:6px;font-size:12px;background:rgba(85,183,245,.18);color:inherit;text-decoration:none;';b.appendChild(a);});host.appendChild(b);}}}const mo=new MutationObserver(run);document.addEventListener('DOMContentLoaded',()=>{run();mo.observe(document.body,{childList:true,subtree:true});});})();</script>`)
+		buf.WriteString("\n")
 	}
 	html := string(raw)
 	if idx := strings.LastIndex(strings.ToLower(html), "</head>"); idx >= 0 {

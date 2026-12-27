@@ -130,6 +130,9 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 	if err != nil {
 		return err
 	}
+	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
+		return fmt.Errorf("refusing to modify storage root directory")
+	}
 	dstRel := filepath.ToSlash(filepath.Join(filepath.Dir(relPath), newName))
 	dst, err := SafeJoin(l.root, dstRel)
 	if err != nil {
@@ -148,6 +151,9 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 	src, err := SafeJoin(l.root, srcRel)
 	if err != nil {
 		return err
+	}
+	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
+		return fmt.Errorf("refusing to modify storage root directory")
 	}
 	dstDir, err := SafeJoin(l.root, dstDirRel)
 	if err != nil {

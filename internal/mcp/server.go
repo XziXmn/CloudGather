@@ -48,6 +48,10 @@ func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []b
 		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 		return out
 	}
+	// JSON-RPC 2.0 notifications (no id) must not emit a response payload.
+	if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+		return nil
+	}
 	res, err := s.dispatch(ctx, p, req)
 	resp := rpcResp{JSONRPC: "2.0", ID: req.ID}
 	if err != nil {
@@ -116,6 +120,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			"content": []map[string]string{{"type": "text", "text": string(txt)}},
 		}, nil
 	case "resources/list":
+		if !p.HasPerm(bus.PermRead) {
+			return nil, fmt.Errorf("permission denied: requires read")
+		}
 		return map[string]any{
 			"resources": []map[string]string{
 				{"uri": "cirro://overview/pulse", "name": "运行概览", "description": "任务活跃数、存储健康与 MediaWarp 状态"},
@@ -126,6 +133,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			},
 		}, nil
 	case "resources/read":
+		if !p.HasPerm(bus.PermRead) {
+			return nil, fmt.Errorf("permission denied: requires read")
+		}
 		var params struct {
 			URI string `json:"uri"`
 		}
@@ -144,6 +154,28 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				{"name": "diagnose_failed_runs", "description": "分析失败或离线任务并给出修复建议"},
 				{"name": "organize_messy_directory", "description": "识别乱名影视目录并预览批量重命名方案"},
 				{"name": "audit_media_library", "description": "巡检本地媒体库缺集、重片与死链 STRM"},
+			},
+		}, nil
+	case "prompts/get":
+		var params struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(req.Params, &params)
+		msg := ""
+		switch params.Name {
+		case "diagnose_failed_runs":
+			msg = "请依次调用 runs_list、logs_list 和 storage_list，排查失败或离线任务的根因并给出最小修复方案。"
+		case "organize_messy_directory":
+			msg = "请先调用 fs_list 浏览目标目录，再调用 fs_identify 识别影片信息，最后调用 fs_rename_preview 展示前后对比，经确认后调用 fs_rename_apply。"
+		case "audit_media_library":
+			msg = "请调用 library_audit 扫描本地媒体库并汇总缺集、重片、失效 STRM 链接与未识别项的整理建议。"
+		default:
+			return nil, fmt.Errorf("unknown prompt: %s", params.Name)
+		}
+		return map[string]any{
+			"description": params.Name,
+			"messages": []map[string]any{
+				{"role": "user", "content": map[string]string{"type": "text", "text": msg}},
 			},
 		}, nil
 	default:

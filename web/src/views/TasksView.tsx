@@ -210,6 +210,7 @@ export function TasksView() {
     tasks,
     setTasks,
     storages,
+    setStorages,
     storageName,
     flowText,
     liveLogs,
@@ -229,9 +230,9 @@ export function TasksView() {
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null)
   const [detailTab, setDetailTab] = useState('live')
   const [inlineTool, setInlineTool] = useState<null | 'subdir' | 'replace'>(null)
-  const [subdirInput, setSubdirInput] = useState('2026冬季/葬送的芙莉莲')
-  const [findAddr, setFindAddr] = useState('http://old.nas:8086')
-  const [repAddr, setRepAddr] = useState('http://cirro.home.lan:8086')
+  const [subdirInput, setSubdirInput] = useState('')
+  const [findAddr, setFindAddr] = useState('')
+  const [repAddr, setRepAddr] = useState('')
 
   const [confirmState, setConfirmState] = useState<null | {
     title: string
@@ -422,8 +423,12 @@ export function TasksView() {
                 try {
                   if (backendOnline) {
                     const res = await api.testStorage(offlineStorage.id)
-                    if (res.status === 'online') toast.success(`「${offlineStorage.name}」已恢复连接`)
-                    else toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
+                    if (res.status === 'online') {
+                      setStorages(prev => prev.map(s => (s.id === offlineStorage.id ? { ...s, status: 'online', latency: res.latency || '1 ms' } : s)))
+                      toast.success(`「${offlineStorage.name}」已恢复连接`)
+                    } else {
+                      toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
+                    }
                   } else {
                     await new Promise(r => setTimeout(r, 420))
                     toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
@@ -519,7 +524,7 @@ export function TasksView() {
                           {renderStatus(t)}
                           <span className="text-[12px] text-muted-foreground num">{t.scheduleText}</span>
                           {t.mountCheck && (
-                            <span title="已启用防脱盘保护" className="inline-flex text-muted-foreground/75">
+                            <span title="已启用防掉盘保护" className="inline-flex text-muted-foreground/75">
                               <ShieldCheck className="h-[14px] w-[14px]" />
                             </span>
                           )}
@@ -597,7 +602,7 @@ export function TasksView() {
                             {t.name}
                           </h3>
                           {t.mountCheck && (
-                            <span title="已启用防脱盘保护" className="inline-flex shrink-0 text-muted-foreground/75">
+                            <span title="已启用防掉盘保护" className="inline-flex shrink-0 text-muted-foreground/75">
                               <ShieldCheck className="h-[14px] w-[14px]" />
                             </span>
                           )}
@@ -721,7 +726,7 @@ export function TasksView() {
                       {renderStatus(detailTask)}
                     </div>
                     <KProgress
-                      value={detailTask.status === 'running' ? detailTask.progress : detailTask.status === 'idle' ? 100 : 28}
+                      value={detailTask.status === 'running' ? detailTask.progress : detailTask.status === 'idle' ? 100 : detailTask.total > 0 ? Math.round((detailTask.done / detailTask.total) * 100) : 0}
                       tone={detailTask.status === 'error' ? 'danger' : detailTask.status === 'offline' ? 'warning' : 'primary'}
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted-foreground num">
@@ -916,7 +921,7 @@ export function TasksView() {
                     <KInput className="font-mono text-[12.5px]" value={repAddr} onChange={e => setRepAddr(e.target.value)} />
                   </div>
                   <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px] text-muted-foreground">
-                    预计匹配 36 个 STRM 文件，执行后支持在审计账本中一键撤销。
+                    将扫描该任务输出目录下全部 .strm 文件并替换匹配内容（执行后可在「操作记录」一键撤销）。
                   </div>
                   <div className="flex justify-end">
                     <KButton

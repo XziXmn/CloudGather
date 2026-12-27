@@ -1,0 +1,651 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+const sessionCookieName = "cirro_session"
+
+func (s *Server) createSession() string {
+	b := make([]byte, 24)
+	_, _ = randRead(b)
+	sid := hexEncode(b)
+	s.sessMu.Lock()
+	s.sessions[sid] = time.Now().Add(7 * 24 * time.Hour)
+	s.sessMu.Unlock()
+	return sid
+}
+
+func (s *Server) validSession(r *http.Request) bool {
+	var sid string
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		sid = c.Value
+	}
+	if sid == "" {
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			sid = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		}
+	}
+	if sid == "" {
+		return false
+	}
+	s.sessMu.Lock()
+	exp, ok := s.sessions[sid]
+	if ok && time.Now().After(exp) {
+		delete(s.sessions, sid)
+		ok = false
+	}
+	s.sessMu.Unlock()
+	return ok
+}
+
+func (s *Server) withAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if !strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/v2/auth/") || p == "/api/v2/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		sys, err := s.DB.GetSystemSettings()
+		if err != nil || !sys.AuthEnabled || sys.AdminPassword == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.validSession(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "请先登录管理端", "authRequired": true})
+	})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct{ Password string `json:"password"` }
+	if err := readJSON(r, &in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "无效请求"})
+		return
+	}
+	sys, _ := s.DB.GetSystemSettings()
+	if !sys.AuthEnabled || sys.AdminPassword == "" || store.VerifyPassword(in.Password, sys.AdminPassword) {
+		sid := s.createSession()
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    sid,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   7 * 24 * 3600,
+		})
+		writeJSON(w, 200, map[string]any{"ok": true, "token": sid})
+		return
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "密码不正确"})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		s.sessMu.Lock()
+		delete(s.sessions, c.Value)
+		s.sessMu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	sys, _ := s.DB.GetSystemSettings()
+	required := sys.AuthEnabled && sys.AdminPassword != ""
+	writeJSON(w, 200, map[string]any{
+		"authEnabled":   required,
+		"authenticated": !required || s.validSession(r),
+	})
+}
+
+func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct{ ID string `json:"id"` }
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	servers, _ := s.DB.ListMediaServers()
+	for _, srv := range servers {
+		if srv.ID == in.ID {
+			ms, err := engine.TestMediaServer(r.Context(), srv)
+			if err != nil {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)})
+			return
+		}
+	}
+	writeJSON(w, 404, map[string]string{"error": "未找到对应的已保存媒体服务器"})
+}
+
+func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct{ ID string `json:"id"` }
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	preSnap, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, in.ID)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	_ = s.Scheduler.Reload()
+	_ = s.MediaWarp.SyncProxy()
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "备份与恢复", "从快照 "+in.ID+" 恢复配置", "backup.restore", nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "preBackup": preSnap})
+}
+
+func (s *Server) registerExtendedBusOps() {
+	s.Bus.Register(bus.Operation{
+		ID: "storage.save", Domain: "storage", Summary: "创建或更新存储连接", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string"},"config":{"type":"object"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in store.Storage
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return s.DB.SaveStorage(in)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "storage.delete", Domain: "storage", Summary: "移除存储连接（支持一键撤销）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			prev, err := s.DB.GetStorage(in.ID, true)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.DB.DeleteStorage(in.ID); err != nil {
+				return nil, err
+			}
+			s.MediaWarp.InvalidateStorage(in.ID)
+			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "移除了存储「"+prev.Name+"」", "storage.delete", prev)
+			return map[string]any{"deleted": in.ID, "auditId": aid}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "storage.test", Domain: "storage", Summary: "测试存储连接连通性与延时", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			st, err := s.DB.GetStorage(in.ID, true)
+			if err != nil {
+				return nil, err
+			}
+			drv, err := storage.OpenDriver(st)
+			if err != nil {
+				return map[string]any{"status": "offline", "error": err.Error()}, nil
+			}
+			ms, err := drv.Ping(ctx)
+			if err != nil {
+				_ = s.DB.UpdateStorageHealth(in.ID, "offline", 0, err.Error())
+				return map[string]any{"status": "offline", "error": err.Error()}, nil
+			}
+			_ = s.DB.UpdateStorageHealth(in.ID, "online", ms, "")
+			return map[string]any{"status": "online", "latencyMs": ms}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.list", Domain: "fs", Summary: "浏览存储目录文件列表", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ StorageID, Path string }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if in.Path == "" {
+				in.Path = "/"
+			}
+			drv, err := s.openDriverByID(in.StorageID)
+			if err != nil {
+				return nil, err
+			}
+			return drv.List(ctx, in.Path)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.mkdir", Domain: "fs", Summary: "在存储中创建目录", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ StorageID, Path string }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			drv, err := s.openDriverByID(in.StorageID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]bool{"ok": true}, drv.Mkdir(ctx, in.Path)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.rename", Domain: "fs", Summary: "重命名单个文件或目录", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path","newName"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"},"newName":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ StorageID, Path, NewName string }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			drv, err := s.openDriverByID(in.StorageID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]bool{"ok": true}, drv.Rename(ctx, in.Path, in.NewName)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.move", Domain: "fs", Summary: "批量移动同一存储内的文件或目录", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","paths","dstDir"],"properties":{"storageId":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"dstDir":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				StorageID string   `json:"storageId"`
+				Paths     []string `json:"paths"`
+				DstDir    string   `json:"dstDir"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			drv, err := s.openDriverByID(in.StorageID)
+			if err != nil {
+				return nil, err
+			}
+			for _, pathItem := range in.Paths {
+				if err := drv.Move(ctx, pathItem, in.DstDir); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{"moved": len(in.Paths)}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.remove", Domain: "fs", Summary: "批量删除存储内文件或目录", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","paths"],"properties":{"storageId":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				StorageID string   `json:"storageId"`
+				Paths     []string `json:"paths"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			drv, err := s.openDriverByID(in.StorageID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"removed": len(in.Paths)}, drv.Remove(ctx, in.Paths)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.identify", Domain: "fs", Summary: "通过 TMDB 或 Bangumi 识别影视信息", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["query"],"properties":{"source":{"type":"string"},"mediaType":{"type":"string"},"query":{"type":"string"},"year":{"type":"string"},"lang":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ Source, MediaType, Query, Year, Lang string }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			sys, _ := s.DB.GetSystemSettings()
+			lang := in.Lang
+			if lang == "" {
+				lang = sys.TmdbLang
+			}
+			if in.Source == "bangumi" {
+				return engine.IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, in.Query)
+			}
+			return engine.IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.rename_preview", Domain: "fs", Summary: "预览 4 模式批量重命名结果", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var req engine.RenameRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			return engine.ComputeRenamePreview(req), nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.rename_apply", Domain: "fs", Summary: "执行批量重命名事务（支持一键撤销）", Perm: bus.PermClean,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var req engine.RenameRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			return s.applyBatchRename(ctx, p.Name, p.Kind, req)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.stop", Domain: "pipeline", Summary: "取消运行中任务并清空其排队", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"stopped": s.Runner.Cancel(in.ID)}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.toggle", Domain: "pipeline", Summary: "启用或停用指定任务", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			pl, err := s.DB.GetPipeline(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			pl.Enabled = !pl.Enabled
+			if pl.Enabled {
+				pl.Status = "idle"
+			} else {
+				pl.Status = "paused"
+			}
+			saved, err := s.DB.SavePipeline(pl)
+			_ = s.Scheduler.Reload()
+			return saved, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.rewrite_strm", Domain: "pipeline", Summary: "批量替换任务 STRM 文件内容（支持一键撤销）", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id","find","replace"],"properties":{"id":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID, Find, Replace string }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			pl, err := s.DB.GetPipeline(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			st, err := s.DB.GetStorage(pl.DstStorage, true)
+			if err != nil {
+				return nil, err
+			}
+			fullDir, err := storage.SafeJoin(st.Config.RootPath, pl.DstPath)
+			if err != nil {
+				return nil, err
+			}
+			n, undoMap, err := engine.RewriteStrmContents(fullDir, in.Find, in.Replace)
+			if err != nil {
+				return nil, err
+			}
+			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", n), "pipeline.rewrite_strm", undoMap)
+			return map[string]any{"replaced": n, "auditId": aid}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.clear_output", Domain: "pipeline", Summary: "清空任务输出目录与缓存状态", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			n, err := s.clearPipelineOutput(ctx, in.ID)
+			return map[string]any{"cleared": n}, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.reconstruct_cache", Domain: "pipeline", Summary: "重建本地 STRM 任务归属缓存", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			pl, err := s.DB.GetPipeline(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			n, err := engine.ReconstructStrmCache(s.DB, pl)
+			return map[string]any{"reconstructed": n}, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "logs.list", Domain: "log", Summary: "查询最新运行日志", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ Limit int `json:"limit"` }
+			_ = json.Unmarshal(raw, &in)
+			if in.Limit <= 0 {
+				in.Limit = 100
+			}
+			return s.DB.ListLogs(in.Limit)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "logs.clear", Domain: "log", Summary: "清空实时运行日志显示", Perm: bus.PermClean,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return map[string]bool{"ok": true}, s.DB.ClearLogs()
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "cleanup.dismiss", Domain: "cleanup", Summary: "忽略单条待清理源文件", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID int64 `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"ok": true}, s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略")
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "plugins.update", Domain: "plugin", Summary: "启用/停用或修改 9 款内置插件配置", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id","enabled"],"properties":{"id":{"type":"string"},"enabled":{"type":"boolean"},"config":{"type":"object"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID      string         `json:"id"`
+				Enabled bool           `json:"enabled"`
+				Config  map[string]any `json:"config"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return map[string]bool{"ok": true}, s.DB.SavePlugin(in.ID, in.Enabled, in.Config)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 302 网关与 MediaWarp 代理配置", Perm: bus.PermConfig,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in store.MediaWarpSettings
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if err := s.DB.SaveMediaWarpSettings(in); err != nil {
+				return nil, err
+			}
+			warn := s.MediaWarp.SyncProxy()
+			res := map[string]any{"ok": true, "stats": s.MediaWarp.Stats()}
+			if warn != nil {
+				res["warning"] = warn.Error()
+			}
+			return res, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "media_servers.list", Domain: "library", Summary: "列出已配置的媒体服务器", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			list, err := s.DB.ListMediaServers()
+			for i := range list {
+				list[i].APIKey = ""
+			}
+			return list, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "media_servers.refresh", Domain: "library", Summary: "触发已保存媒体服务器的定向刷新", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"path":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID, Path string }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			servers, _ := s.DB.ListMediaServers()
+			for _, srv := range servers {
+				if srv.ID == in.ID {
+					return map[string]bool{"ok": true}, engine.TriggerMediaServerRefresh(ctx, srv, in.Path)
+				}
+			}
+			return nil, fmt.Errorf("未找到媒体服务器：%s", in.ID)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "backup.list", Domain: "backup", Summary: "列出全部在线热备份快照", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.DB.ListBackups()
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "backup.verify", Domain: "backup", Summary: "只读校验指定备份快照 SHA-256 与 SQLite 完整性", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			ok, hash, err := engine.VerifyBackup(s.DB, in.ID)
+			return map[string]any{"ok": ok, "sha256": hash}, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "backup.restore", Domain: "backup", Summary: "从已校验快照安全恢复配置与任务（自动生成恢复前快照）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			pre, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, in.ID)
+			if err != nil {
+				return nil, err
+			}
+			_ = s.Scheduler.Reload()
+			return map[string]any{"ok": true, "preBackup": pre}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "settings.get", Domain: "system", Summary: "读取全局脱敏系统设置", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			sys, err := s.DB.GetSystemSettings()
+			sys.AdminPassword = ""
+			sys.TmdbAPIKey = ""
+			sys.BangumiToken = ""
+			sys.WebhookToken = "[REDACTED]"
+			return sys, err
+		},
+	})
+}
+
+func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, req engine.RenameRequest) (map[string]any, error) {
+	preview := engine.ComputeRenamePreview(req)
+	drv, err := s.openDriverByID(req.StorageID)
+	if err != nil {
+		return nil, err
+	}
+	skip := make(map[string]bool)
+	for _, id := range req.SkipIDs {
+		skip[id] = true
+	}
+	type ch struct{ Dir, OldName, NewName string }
+	applied := make([]ch, 0)
+	for _, row := range preview {
+		if row.Conflict || skip[row.ID] || row.OldName == row.NewName {
+			continue
+		}
+		if err := drv.Rename(ctx, row.Path, row.NewName); err != nil {
+			for i := len(applied) - 1; i >= 0; i-- {
+				_ = drv.Rename(ctx, filepath.ToSlash(filepath.Join(applied[i].Dir, applied[i].NewName)), applied[i].OldName)
+			}
+			return nil, fmt.Errorf("重命名失败并已回滚: %w", err)
+		}
+		applied = append(applied, ch{Dir: filepath.ToSlash(filepath.Dir(row.Path)), OldName: row.OldName, NewName: row.NewName})
+	}
+	aid, _ := s.DB.RecordAuditAndUndo(
+		actor, actorKind, "批量重命名",
+		fmt.Sprintf("批量重命名 %d 个文件", len(applied)),
+		"fs.rename_batch",
+		map[string]any{"storageId": req.StorageID, "changes": applied},
+	)
+	return map[string]any{"applied": len(applied), "auditId": aid}, nil
+}
+
+func (s *Server) clearPipelineOutput(ctx context.Context, id string) (int, error) {
+	p, err := s.DB.GetPipeline(id)
+	if err != nil {
+		return 0, err
+	}
+	st, err := s.DB.GetStorage(p.DstStorage, true)
+	if err != nil {
+		return 0, err
+	}
+	drv, err := storage.OpenDriver(st)
+	if err != nil {
+		return 0, err
+	}
+	items, err := drv.List(ctx, p.DstPath)
+	if err != nil {
+		return 0, err
+	}
+	paths := make([]string, 0, len(items))
+	for _, it := range items {
+		paths = append(paths, it.Path)
+	}
+	if len(paths) > 0 {
+		if err := drv.Remove(ctx, paths); err != nil {
+			return 0, err
+		}
+	}
+	_ = s.DB.ClearPipelineFileStates(id)
+	if st.DriverType == "local" {
+		if localDir, serr := storage.SafeJoin(st.Config.RootPath, p.DstPath); serr == nil {
+			_ = os.Remove(filepath.Join(localDir, "strm_protection_state.json"))
+		}
+	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务管理", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, len(paths)), "pipeline.clear_output", nil)
+	return len(paths), nil
+}

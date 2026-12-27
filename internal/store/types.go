@@ -203,7 +203,7 @@ type LiveLogLine struct {
 	FullTime string `json:"fullTime"`
 }
 
-// CleanupItem is a delayed source cleanup candidate awaiting verification.
+	// CleanupItem is a delayed source cleanup candidate awaiting verification.
 type CleanupItem struct {
 	ID           int64  `json:"id"`
 	TaskID       string `json:"taskId"`
@@ -214,6 +214,7 @@ type CleanupItem struct {
 	ExpectedHash string `json:"expectedHash,omitempty"`
 	Size         string `json:"size"`
 	Due          string `json:"due"`
+	DueAtISO     string `json:"dueAtIso,omitempty"`
 	Status       string `json:"status"` // ready|blocked|deleted|dismissed
 	Reason       string `json:"reason"`
 	Origin       string `json:"origin"`
@@ -333,6 +334,7 @@ type MediaWarpSettings struct {
 
 	// MediaWarp reverse proxy
 	ProxyEnabled     bool          `json:"proxyEnabled"`
+	ProxyBind        string        `json:"proxyBind,omitempty"`
 	ProxyPort        int           `json:"proxyPort"`
 	ProxyUpstream    string        `json:"proxyUpstream"`
 	DisableTranscode bool          `json:"disableTranscode"`
@@ -403,6 +405,7 @@ func DefaultMediaWarpSettings() MediaWarpSettings {
 		LinkMode:         "fileid",
 		BaseURL:          "http://127.0.0.1:8086",
 		ProxyEnabled:     false,
+		ProxyBind:        "0.0.0.0",
 		ProxyPort:        8097,
 		ProxyUpstream:    "http://127.0.0.1:8096",
 		DisableTranscode: true,

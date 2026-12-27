@@ -8,6 +8,7 @@ export interface MediaWarpConfig {
   linkMode: string
   baseUrl: string
   proxyEnabled: boolean
+  proxyBind?: string
   proxyPort: number
   proxyUpstream: string
   disableTranscode: boolean
@@ -172,13 +173,22 @@ export const api = {
 
   createBackup: (note: string) => reqJSON<any>('/api/v2/backups', { method: 'POST', body: JSON.stringify({ note }) }),
   verifyBackup: (id: string) => reqJSON<{ ok: boolean; sha256: string }>(`/api/v2/backups/verify?id=${encodeURIComponent(id)}`),
+  restoreBackup: (id: string) => reqJSON<{ ok: boolean; preBackup: any }>('/api/v2/backups/restore', { method: 'POST', body: JSON.stringify({ id }) }),
+  listMcpCapabilities: () => reqJSON<Array<{ id: string; domain: string; summary: string; perm: string }>>('/api/v2/mcp/capabilities'),
   previewMigrate: (from = 'config') => reqJSON<any>(`/api/v2/migrate/preview?from=${encodeURIComponent(from)}`),
   applyMigrate: (from = 'config') => reqJSON<any>('/api/v2/migrate/apply', { method: 'POST', body: JSON.stringify({ from }) }),
   resetWebhook: () => reqJSON<{ webhookToken: string }>('/api/v2/webhook/reset', { method: 'POST' }),
   testWebhook: (payload: any) => reqJSON<any>('/api/v2/webhook/test', { method: 'POST', body: JSON.stringify(payload) }),
   saveSettings: (s: any) => reqJSON<any>('/api/v2/settings', { method: 'PUT', body: JSON.stringify(s) }),
   saveMediaServers: (list: any[]) => reqJSON<any[]>('/api/v2/media-servers', { method: 'POST', body: JSON.stringify(list) }),
-  refreshMediaServer: (srv: any) => reqJSON<any>('/api/v2/media-servers/refresh', { method: 'POST', body: JSON.stringify(srv) }),
+  testMediaServer: (id: string) => reqJSON<{ ok: boolean; latency?: string; error?: string }>('/api/v2/media-servers/test', { method: 'POST', body: JSON.stringify({ id }) }),
+  refreshMediaServer: (id: string, path = '') => reqJSON<any>('/api/v2/media-servers/refresh', { method: 'POST', body: JSON.stringify({ id, path }) }),
+  authMe: () => reqJSON<{ authEnabled: boolean; authenticated: boolean }>('/api/v2/auth/me'),
+  login: (password: string) => reqJSON<{ ok: boolean; token: string }>('/api/v2/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  logout: () => reqJSON<{ ok: boolean }>('/api/v2/auth/logout', { method: 'POST' }),
+  listRuns: () => reqJSON<any[]>('/api/v2/runs'),
+  listCleanup: () => reqJSON<any[]>('/api/v2/cleanup'),
+  listAudit: () => reqJSON<any[]>('/api/v2/audit'),
   renamePreview: (req: any) => reqJSON<any[]>('/api/v2/fs/rename-preview', { method: 'POST', body: JSON.stringify(req) }),
   renameApply: (req: any) => reqJSON<any>('/api/v2/fs/rename-apply', { method: 'POST', body: JSON.stringify(req) }),
 }

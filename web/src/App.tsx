@@ -9,8 +9,10 @@ import {
   type Icon as PhosphorIcon,
 } from '@phosphor-icons/react'
 import { motion } from 'framer-motion'
-import { Toaster } from 'sonner'
+import { Toaster, toast } from 'sonner'
 import { PALETTES, useApp, type RouteId } from '@/data/store'
+import { api } from '@/lib/api'
+import { KButton, KInput } from '@/components/kit/KitPrimitives'
 import { TasksView } from '@/views/TasksView'
 import { FilesView } from '@/views/FilesView'
 import { PluginsView } from '@/views/PluginsView'
@@ -43,6 +45,50 @@ export function App() {
   } = useApp()
 
   const hasCleanupDot = cleanupQueue.some(c => c.status === 'ready')
+  const [authNeeded, setAuthNeeded] = React.useState(false)
+  const [loginPw, setLoginPw] = React.useState('')
+  const [loginBusy, setLoginBusy] = React.useState(false)
+
+  React.useEffect(() => {
+    api.authMe()
+      .then(res => {
+        if (res.authEnabled && !res.authenticated) setAuthNeeded(true)
+      })
+      .catch(() => {})
+  }, [])
+
+  if (authNeeded) {
+    return (
+      <div className="grid min-h-dvh place-items-center bg-background px-4 text-foreground">
+        <form
+          onSubmit={async e => {
+            e.preventDefault()
+            setLoginBusy(true)
+            try {
+              await api.login(loginPw)
+              window.location.reload()
+            } catch (err: any) {
+              toast.error(err.message || '登录失败')
+            } finally {
+              setLoginBusy(false)
+            }
+          }}
+          className="soft-card w-full max-w-sm space-y-4 p-6"
+        >
+          <div className="flex items-center gap-2">
+            <CloudFog className="h-6 w-6 primary-text" weight="duotone" />
+            <span className="text-[17px] font-semibold">Cirro 登录验证</span>
+          </div>
+          <p className="text-[12.5px] text-muted-foreground">当前已启用管理端密码保护，请输入密码继续。</p>
+          <KInput type="password" placeholder="输入管理密码" value={loginPw} onChange={e => setLoginPw(e.target.value)} autoFocus />
+          <KButton type="submit" variant="primary" className="w-full" disabled={loginBusy}>
+            {loginBusy ? '验证中...' : '登录'}
+          </KButton>
+        </form>
+        <Toaster position="bottom-center" richColors closeButton />
+      </div>
+    )
+  }
 
   return (
     <div className="min-h-dvh bg-background text-foreground">

@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
@@ -97,6 +98,103 @@ func randomHex(nBytes int) string {
 func HashToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
+}
+
+// HashPassword produces a salted iterated SHA-256 digest (pure Go, zero CGO).
+func HashPassword(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "pbkdf2v1$") {
+		return raw
+	}
+	salt := make([]byte, 16)
+	_, _ = rand.Read(salt)
+	key := derivePasswordKey(raw, salt)
+	return "pbkdf2v1$" + hex.EncodeToString(salt) + "$" + hex.EncodeToString(key)
+}
+
+func derivePasswordKey(raw string, salt []byte) []byte {
+	h := sha256.New()
+	h.Write(salt)
+	h.Write([]byte(raw))
+	sum := h.Sum(nil)
+	for i := 0; i < 65536; i++ {
+		h.Reset()
+		h.Write(sum)
+		h.Write(salt)
+		sum = h.Sum(nil)
+	}
+	return sum
+}
+
+// VerifyPassword checks raw password against a stored hash (supports legacy plaintext seamlessly).
+func VerifyPassword(raw, stored string) bool {
+	if stored == "" {
+		return false
+	}
+	if strings.HasPrefix(stored, "pbkdf2v1$") {
+		parts := strings.Split(stored, "$")
+		if len(parts) != 3 {
+			return false
+		}
+		salt, err := hex.DecodeString(parts[1])
+		if err != nil {
+			return false
+		}
+		want, err := hex.DecodeString(parts[2])
+		if err != nil {
+			return false
+		}
+		got := derivePasswordKey(raw, salt)
+		return subtle.ConstantTimeCompare(got, want) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(raw), []byte(stored)) == 1
+}
+
+var sensitiveExtraKeys = map[string]bool{
+	"rmkey": true, "sid": true, "mobile_url": true,
+	"cookie": true, "token": true, "secret": true,
+	"password": true, "apikey": true, "access_token": true,
+}
+
+// MaskExtra returns a shallow copy of extra with sensitive secret keys masked/removed.
+func MaskExtra(extra map[string]any) map[string]any {
+	if extra == nil {
+		return nil
+	}
+	out := make(map[string]any, len(extra))
+	for k, v := range extra {
+		if sensitiveExtraKeys[strings.ToLower(k)] {
+			if s, ok := v.(string); ok && s != "" {
+				out[k] = ""
+			}
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// MergeExtraSecrets preserves existing secret keys in Extra when incoming omits or blanks them.
+func MergeExtraSecrets(prev, cur map[string]any) map[string]any {
+	if prev == nil && cur == nil {
+		return nil
+	}
+	out := make(map[string]any)
+	for k, v := range cur {
+		out[k] = v
+	}
+	for k, pv := range prev {
+		if !sensitiveExtraKeys[strings.ToLower(k)] {
+			continue
+		}
+		cv, exists := out[k]
+		if !exists || cv == nil || strings.TrimSpace(fmt.Sprint(cv)) == "" {
+			out[k] = pv
+		}
+	}
+	return out
 }
 
 // FormatBytes renders bytes as concise human text.

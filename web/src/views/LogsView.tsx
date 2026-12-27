@@ -44,9 +44,18 @@ export function LogsView() {
 
   React.useEffect(() => {
     if (autoScroll && logTab === 'live' && logBoxRef.current) {
-      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight
+      logBoxRef.current.scrollTop = 0
     }
   }, [liveLogs.length, autoScroll, logTab])
+
+  React.useEffect(() => {
+    if (!backendOnline) return
+    if (logTab === 'runs') {
+      api.listRuns().then(r => Array.isArray(r) && setRuns(r)).catch(() => {})
+    } else if (logTab === 'cleanup') {
+      api.listCleanup().then(c => Array.isArray(c) && setCleanupQueue(c)).catch(() => {})
+    }
+  }, [logTab, backendOnline])
 
   const readyClean = cleanupQueue.filter(c => c.status === 'ready').length
 
@@ -55,7 +64,7 @@ export function LogsView() {
       <div className="flex flex-wrap items-end justify-between gap-4 pt-2">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">日志</h1>
-          <p className="mt-0.5 text-[13px] text-muted-foreground">运行批次、实时日志、延迟清理复核与统一操作账本</p>
+          <p className="mt-0.5 text-[13px] text-muted-foreground">运行记录、实时日志、延迟清理复核与操作记录</p>
         </div>
         <div className="overflow-x-auto pb-0.5">
           <KTabs

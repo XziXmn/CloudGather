@@ -49,11 +49,12 @@ function QrSvg({ seed }: { seed: number }) {
 export function StorageModal() {
   const { storageModal, closeStorageModal, setStorages, backendOnline } = useApp()
   const [step, setStep] = useState<'pick' | 'config'>('pick')
-  const [driver, setDriver] = useState('quark')
-  const [authMode, setAuthMode] = useState<'form' | 'oauth' | 'qr'>('qr')
+  const [driver, setDriver] = useState('openlist')
+  const [authMode, setAuthMode] = useState<'form' | 'oauth' | 'qr'>('form')
   const [name, setName] = useState('')
   const [rootPath, setRootPath] = useState('/')
   const [host, setHost] = useState('')
+  const [publicUrl, setPublicUrl] = useState('')
   const [user, setUser] = useState('')
   const [password, setPassword] = useState('')
   const [mountFile, setMountFile] = useState('.mount_ok')
@@ -67,26 +68,35 @@ export function StorageModal() {
   const [casFamily, setCasFamily] = useState('')
   const [mobileUrl, setMobileUrl] = useState('')
   const [qps, setQps] = useState('2')
+  const [rmkey, setRmkey] = useState('')
+  const [cmccSid, setCmccSid] = useState('')
 
   useEffect(() => {
     if (storageModal.open) {
       const ed = storageModal.editing
+      const cfg = ed?.config || {}
+      const extra = cfg.extra || {}
       setStep(ed ? 'config' : 'pick')
-      setDriver(ed?.type || 'quark')
-      setAuthMode(ed ? 'form' : 'qr')
+      const dt = ed?.type || 'openlist'
+      setDriver(dt)
+      const defDrv = STORAGE_DRIVERS.find(d => d.id === dt)
+      setAuthMode(ed ? 'form' : (defDrv?.auth || 'form'))
       setName(ed?.name || '')
-      setRootPath(ed?.rootPath || '/')
-      setHost(ed?.host || '')
-      setUser('')
+      setRootPath(cfg.root_path || ed?.rootPath || '/')
+      setHost(cfg.host || (ed?.host && ed.host.startsWith('http') ? ed.host : ''))
+      setPublicUrl(cfg.public_url || '')
+      setUser(cfg.username || '')
       setPassword('')
-      setMountFile('.mount_ok')
-      setMountGuard(ed?.mountGuard || false)
+      setMountFile(cfg.mount_file || '.mount_ok')
+      setMountGuard(Boolean(ed?.mountGuard))
       setQrSec(120)
       setQrSid('')
-      setExtraMode(ed?.type === 'xunlei' ? 'original' : 'proxy')
-      setCasFamily('')
+      setExtraMode(extra.strm_mode || (dt === 'xunlei' ? 'original' : 'proxy'))
+      setCasFamily(extra.cas_family || '')
       setMobileUrl('')
-      setQps('2')
+      setQps(String(extra.qps || '2'))
+      setRmkey('')
+      setCmccSid('')
     }
   }, [storageModal.open, storageModal.editing])
 
@@ -110,34 +120,43 @@ export function StorageModal() {
   }, [storageModal.open, step, authMode, backendOnline, qrSid, driver])
 
   const drv = STORAGE_DRIVERS.find(d => d.id === driver) || STORAGE_DRIVERS[0]
+  const usesPasswordField = driver === 'webdav' || driver === 'cloud189'
+  const showHostField = driver !== 'local' && driver !== 'cmcc'
+  const showUserField = driver === 'webdav' || driver === 'cloud189'
 
   const save = async () => {
     const finalName = name.trim() || drv.name
     if (backendOnline) {
       setSaving(true)
       try {
+        const prevExtra = storageModal.editing?.config?.extra || {}
+        const nextExtra: Record<string, any> = { ...prevExtra }
+        if (driver === 'webdav' || driver === 'xunlei') nextExtra.strm_mode = extraMode
+        if (driver === 'cloud189') nextExtra.cas_family = casFamily.trim()
+        if (driver === 'quark' && mobileUrl.trim()) nextExtra.mobile_url = mobileUrl.trim()
+        if (driver === 'pan115' && qps.trim()) nextExtra.qps = qps.trim()
+        if (driver === 'cmcc') {
+          if (rmkey.trim()) nextExtra.rmkey = rmkey.trim()
+          if (cmccSid.trim()) nextExtra.sid = cmccSid.trim()
+        }
         const payload = {
           id: storageModal.editing?.id || '',
           name: finalName,
           type: driver,
           enabled: true,
-          status: 'online',
+          status: storageModal.editing?.status || 'online',
           mountGuard,
           rootPath: rootPath || '/',
-          host: host || (authMode === 'qr' ? '扫码授权' : ''),
+          host: showHostField ? host.trim() : '本地目录',
           config: {
             root_path: rootPath || '/',
-            host: host.trim(),
+            host: showHostField ? host.trim() : '本地目录',
+            public_url: publicUrl.trim(),
             username: user.trim(),
-            password: driver === 'webdav' ? password : '',
-            token: driver !== 'webdav' ? password : '',
+            password: usesPasswordField ? password : '',
+            token: !usesPasswordField ? password : '',
             mount_file: mountGuard ? mountFile.trim() : '',
-            extra: {
-              ...(driver === 'webdav' || driver === 'xunlei' ? { strm_mode: extraMode } : {}),
-              ...(driver === 'cloud189' && casFamily ? { cas_family: casFamily.trim() } : {}),
-              ...(driver === 'quark' && mobileUrl ? { mobile_url: mobileUrl.trim() } : {}),
-              ...(driver === 'pan115' && qps ? { qps: qps.trim() } : {}),
-            },
+            extra: nextExtra,
           },
         }
         const saved = await api.saveStorage(payload)
@@ -189,7 +208,7 @@ export function StorageModal() {
       footer={
         <>
           <span className="text-[12.5px] text-muted-foreground">
-            {step === 'pick' ? '支持 13 类 SmartStrm 存储驱动' : '保存后支持一键测速与防掉盘保护'}
+            {step === 'pick' ? '支持 13 类本地与主流网盘存储（兼容 SmartStrm 生态）' : '保存后支持一键测速与防掉盘保护'}
           </span>
           <div className="flex items-center gap-2">
             <KButton variant="outline" onClick={closeStorageModal}>取消</KButton>
@@ -238,28 +257,39 @@ export function StorageModal() {
               </span>
             </div>
 
+            {/* Always visible connection name & root path */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">连接名称</label>
+                <KInput value={name} onChange={e => setName(e.target.value)} placeholder={`例如：主力 ${drv.name}`} />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">根目录路径</label>
+                <KInput className="font-mono text-[12px]" value={rootPath} onChange={e => setRootPath(e.target.value)} placeholder="/" />
+              </div>
+            </div>
+
             {drv.auth !== 'form' && (
               <KTabs
                 fullWidth
                 value={authMode}
                 onValueChange={v => setAuthMode(v as 'form' | 'oauth' | 'qr')}
                 items={[
-                  { value: 'form', label: '账号凭据' },
-                  { value: 'oauth', label: '网页授权' },
-                  { value: 'qr', label: 'App 扫码' },
+                  { value: 'form', label: '账号 / 令牌凭据' },
+                  { value: 'qr', label: 'App 扫码会话' },
                 ]}
               />
             )}
 
             {authMode === 'qr' ? (
-              <div className="flex flex-col items-center gap-3 py-4">
+              <div className="flex flex-col items-center gap-3 py-3">
                 <div className="rounded-2xl border border-border bg-white p-3.5 shadow-sm">
                   <QrSvg seed={qrSeed} />
                 </div>
                 <div className="text-center">
-                  <div className="text-[13.5px] font-medium text-foreground">{qrMsg}</div>
-                  <div className="mt-0.5 text-[12.5px] text-muted-foreground num">
-                    {qrSec > 0 ? `有效倒计时 ${qrSec} 秒 · 自动轮询确认状态` : '二维码已过期，请刷新重扫'}
+                  <div className="text-[13px] font-medium text-foreground">{qrMsg}</div>
+                  <div className="mt-0.5 text-[12px] text-muted-foreground num">
+                    {qrSec > 0 ? `有效倒计时 ${qrSec} 秒 · 自动轮询确认` : '会话已过期，请刷新二维码或切换至「账号 / 令牌凭据」接入'}
                   </div>
                 </div>
                 <KButton
@@ -268,40 +298,27 @@ export function StorageModal() {
                   onClick={() => {
                     setQrSec(120)
                     setQrSeed(s => s + 1)
-                    toast.success('已刷新二维码')
+                    setQrSid('')
+                    toast.success('已重新生成扫码会话')
                   }}
                 >
                   <ArrowsClockwise className="h-3.5 w-3.5" /> 刷新二维码
                 </KButton>
               </div>
-            ) : authMode === 'oauth' ? (
-              <div className="rounded-xl border border-border bg-subtle px-6 py-10 text-center">
-                <div className="text-[14.5px] font-medium text-foreground">跳转至 {drv.name} 官方授权页</div>
-                <p className="mt-1 text-[12.5px] text-muted-foreground">
-                  授权完成后自动回调保存凭证，无需手动抄写密码。
-                </p>
-                <div className="mt-4">
-                  <KButton variant="primary" onClick={() => toast.success('模拟：已打开官方授权页并获得凭证')}>
-                    打开官方授权页面
-                  </KButton>
-                </div>
-              </div>
             ) : (
               <div className="space-y-3">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {showHostField && (
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">连接名称</label>
-                    <KInput value={name} onChange={e => setName(e.target.value)} placeholder={`例如：主力 ${drv.name}`} />
+                    <label className="text-[12.5px] font-medium text-muted-foreground">服务地址</label>
+                    <KInput className="font-mono text-[12px]" value={host} onChange={e => setHost(e.target.value)} placeholder={driver === 'openlist' ? 'http://192.168.1.20:5244' : 'https://...'} />
                   </div>
+                )}
+                {driver === 'openlist' && (
                   <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">根目录路径</label>
-                    <KInput className="font-mono text-[12px]" value={rootPath} onChange={e => setRootPath(e.target.value)} />
+                    <label className="text-[12.5px] font-medium text-muted-foreground">外网直链地址（可选，留空同服务地址）</label>
+                    <KInput className="font-mono text-[12px]" value={publicUrl} onChange={e => setPublicUrl(e.target.value)} placeholder="https://openlist.yourdomain.com" />
                   </div>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">服务地址</label>
-                  <KInput className="font-mono text-[12px]" value={host} onChange={e => setHost(e.target.value)} placeholder="https://..." />
-                </div>
+                )}
                 {driver === 'webdav' && (
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">WebDAV 生成模式</label>
@@ -330,10 +347,22 @@ export function StorageModal() {
                     />
                   </div>
                 )}
+                {driver === 'cmcc' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">RMKEY</label>
+                      <KInput type="password" value={rmkey} onChange={e => setRmkey(e.target.value)} placeholder={storageModal.editing ? '留空保持原有密钥' : '139 邮箱 Cookie'} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Os_SSo_Sid</label>
+                      <KInput type="password" value={cmccSid} onChange={e => setCmccSid(e.target.value)} placeholder={storageModal.editing ? '留空保持原有密钥' : '139 邮箱 sid'} />
+                    </div>
+                  </div>
+                )}
                 {driver === 'quark' && (
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">移动端抓包 URL（可选，用于转码 302 直链）</label>
-                    <KInput className="font-mono text-[12px]" value={mobileUrl} onChange={e => setMobileUrl(e.target.value)} placeholder="drive-m.../file..." />
+                    <KInput type="password" className="font-mono text-[12px]" value={mobileUrl} onChange={e => setMobileUrl(e.target.value)} placeholder={storageModal.editing ? '留空保持原有参数' : 'drive-m.../file...'} />
                   </div>
                 )}
                 {driver === 'pan115' && (
@@ -348,34 +377,38 @@ export function StorageModal() {
                     <KInput value={casFamily} onChange={e => setCasFamily(e.target.value)} placeholder="留空使用默认家庭共享" />
                   </div>
                 )}
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">账号 / 用户名</label>
-                    <KInput value={user} onChange={e => setUser(e.target.value)} placeholder="可选" />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">密码 / 访问令牌</label>
-                    <KInput
-                      type="password"
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      placeholder={storageModal.editing ? '留空保持不变' : '请输入'}
-                    />
-                  </div>
-                </div>
-                <div className="pt-1">
-                  <SwitchRow
-                    title="启用挂载身份防脱盘保护"
-                    checked={mountGuard}
-                    onCheckedChange={setMountGuard}
-                  />
-                  {mountGuard && driver === 'local' && (
-                    <div className="mt-2 space-y-1">
-                      <label className="text-[12px] font-medium text-muted-foreground">挂载标识文件名</label>
-                      <KInput className="font-mono text-[12px]" value={mountFile} onChange={e => setMountFile(e.target.value)} />
+                {driver !== 'local' && driver !== 'ani' && driver !== 'cmcc' && (
+                  <div className={cn('grid grid-cols-1 gap-3', showUserField && 'sm:grid-cols-2')}>
+                    {showUserField && (
+                      <div className="space-y-1">
+                        <label className="text-[12.5px] font-medium text-muted-foreground">账号 / 用户名</label>
+                        <KInput value={user} onChange={e => setUser(e.target.value)} placeholder="可选" />
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">
+                        {usesPasswordField ? '密码' : driver === 'quark' ? 'Cookie' : '访问令牌'}
+                      </label>
+                      <KInput type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder={storageModal.editing ? '留空保持原有凭据' : '请填写'} />
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
+                {driver === 'local' && (
+                  <>
+                    <SwitchRow
+                      title="防掉盘保护"
+                      desc="检测到标识文件丢失时立即暂停关联任务"
+                      checked={mountGuard}
+                      onCheckedChange={setMountGuard}
+                    />
+                    {mountGuard && (
+                      <div className="space-y-1">
+                        <label className="text-[12.5px] font-medium text-muted-foreground">挂载标识文件</label>
+                        <KInput className="font-mono text-[12px]" value={mountFile} onChange={e => setMountFile(e.target.value)} placeholder=".mount_ok" />
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             )}
           </div>

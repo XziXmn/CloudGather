@@ -43,6 +43,7 @@ func (d *DB) ListStorages(includeSecrets bool) ([]Storage, error) {
 		if !includeSecrets {
 			s.Config.Password = ""
 			s.Config.Token = ""
+			s.Config.Extra = MaskExtra(s.Config.Extra)
 		}
 		out = append(out, s)
 	}
@@ -50,16 +51,39 @@ func (d *DB) ListStorages(includeSecrets bool) ([]Storage, error) {
 }
 
 func (d *DB) GetStorage(id string, includeSecrets bool) (Storage, error) {
-	list, err := d.ListStorages(includeSecrets)
+	var s Storage
+	var cfgRaw string
+	var en, mg int
+	err := d.sql.QueryRow(
+		`SELECT id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at FROM storages WHERE id=?`,
+		id,
+	).Scan(&s.ID, &s.Name, &s.DriverType, &cfgRaw, &en, &s.Status, &s.LatencyMs, &s.UsedPct, &s.UsedLabel, &mg, &s.LastError, &s.UpdatedAt)
 	if err != nil {
 		return Storage{}, err
 	}
-	for _, s := range list {
-		if s.ID == id {
-			return s, nil
-		}
+	_ = json.Unmarshal([]byte(cfgRaw), &s.Config)
+	s.Enabled = en != 0
+	s.MountGuard = mg != 0
+	s.TypeLabel = DriverLabel(s.DriverType)
+	s.RootPath = s.Config.RootPath
+	if s.Config.Host != "" {
+		s.Host = s.Config.Host
+	} else {
+		s.Host = s.TypeLabel
 	}
-	return Storage{}, sql.ErrNoRows
+	if s.Status == "offline" {
+		s.Latency = "超时"
+	} else if s.LatencyMs > 0 {
+		s.Latency = fmt.Sprintf("%d ms", s.LatencyMs)
+	} else {
+		s.Latency = "-"
+	}
+	if !includeSecrets {
+		s.Config.Password = ""
+		s.Config.Token = ""
+		s.Config.Extra = MaskExtra(s.Config.Extra)
+	}
+	return s, nil
 }
 
 func (d *DB) SaveStorage(s Storage) (Storage, error) {
@@ -79,6 +103,7 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 		if s.Config.Token == "" {
 			s.Config.Token = prev.Config.Token
 		}
+		s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
 	}
 	if s.Config.RootPath == "" {
 		s.Config.RootPath = "/"
@@ -167,16 +192,45 @@ func (d *DB) ListPipelines() ([]Pipeline, error) {
 }
 
 func (d *DB) GetPipeline(id string) (Pipeline, error) {
-	list, err := d.ListPipelines()
+	var p Pipeline
+	var stepsRaw, optRaw string
+	var en int
+	err := d.sql.QueryRow(
+		`SELECT id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at FROM pipelines WHERE id=?`,
+		id,
+	).Scan(&p.ID, &p.Name, &stepsRaw, &en, &p.Status, &p.ActiveStep, &p.ScheduleMode, &p.ScheduleText, &p.CronExpr, &p.SrcStorage, &p.SrcPath, &p.MidStorage, &p.MidPath, &p.DstStorage, &p.DstPath, &optRaw, &p.LastRun, &p.NextRun, &p.UpdatedAt)
 	if err != nil {
 		return Pipeline{}, err
 	}
-	for _, p := range list {
-		if p.ID == id {
-			return p, nil
+	p.Enabled = en != 0
+	_ = json.Unmarshal([]byte(stepsRaw), &p.Steps)
+	var opts PipelineOptions
+	_ = json.Unmarshal([]byte(optRaw), &opts)
+	p.MountCheck = opts.MountCheck
+	p.MountFile = opts.MountFile
+	p.MediaServer = opts.MediaServer
+	p.Modules = opts.Modules
+	p.PluginOverrides = opts.PluginOverrides
+	p.Backup = opts.Backup
+	p.Strm = opts.Strm
+	p.Metadata = opts.Metadata
+	p.Refresh = opts.Refresh
+	p.Filter = opts.Filter
+	p.Safety = opts.Safety
+	if p.Strm.UpdateMode == "" {
+		if p.Strm.SyncDeleteCloud {
+			p.Strm.UpdateMode = "sync"
+		} else {
+			p.Strm.UpdateMode = "incremental"
 		}
 	}
-	return Pipeline{}, sql.ErrNoRows
+	if p.Strm.KeepLocalAsset != p.Strm.KeepLocal && p.Strm.KeepLocal {
+		p.Strm.KeepLocalAsset = p.Strm.KeepLocal
+	}
+	if len(p.Steps) == 0 && len(p.Modules) == 0 {
+		p.Steps = []string{"backup"}
+	}
+	return p, nil
 }
 
 func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
@@ -467,6 +521,16 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	return res.LastInsertId()
 }
 
+func (d *DB) MarkRunRunning(id string) error {
+	_, err := d.sql.Exec(`UPDATE runs SET status='running', started_at=? WHERE id=?`, nowISO(), id)
+	return err
+}
+
+func (d *DB) ClearPipelineFileStates(pipelineID string) error {
+	_, err := d.sql.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, pipelineID)
+	return err
+}
+
 func (d *DB) ListCleanupQueue() ([]CleanupItem, error) {
 	rows, err := d.sql.Query(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE status IN ('ready','blocked') ORDER BY id DESC`)
 	if err != nil {
@@ -476,9 +540,12 @@ func (d *DB) ListCleanupQueue() ([]CleanupItem, error) {
 	out := make([]CleanupItem, 0)
 	for rows.Next() {
 		var c CleanupItem
-		if err := rows.Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &c.Due, &c.Status, &c.Reason, &c.Origin); err != nil {
+		var rawDue string
+		if err := rows.Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &rawDue, &c.Status, &c.Reason, &c.Origin); err != nil {
 			return nil, err
 		}
+		c.DueAtISO = rawDue
+		c.Due = shortTime(rawDue)
 		c.Size = FormatBytes(c.ExpectedSize)
 		out = append(out, c)
 	}
@@ -492,11 +559,14 @@ func (d *DB) UpdateCleanupStatus(id int64, status, reason string) error {
 
 func (d *DB) GetCleanupItem(id int64) (CleanupItem, error) {
 	var c CleanupItem
+	var rawDue string
 	err := d.sql.QueryRow(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE id=?`, id).
-		Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &c.Due, &c.Status, &c.Reason, &c.Origin)
+		Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &rawDue, &c.Status, &c.Reason, &c.Origin)
 	if err != nil {
 		return c, err
 	}
+	c.DueAtISO = rawDue
+	c.Due = shortTime(rawDue)
 	c.Size = FormatBytes(c.ExpectedSize)
 	return c, nil
 }

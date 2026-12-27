@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
@@ -50,18 +52,20 @@ func joinRemote(root, rel string) string {
 /* ---------------- OpenList Driver ---------------- */
 
 type OpenListDriver struct {
-	base   string
-	token  string
-	root   string
-	client *http.Client
+	base      string
+	token     string
+	publicURL string
+	root      string
+	client    *http.Client
 }
 
 func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
 	return &OpenListDriver{
-		base:   strings.TrimRight(cfg.Host, "/"),
-		token:  cfg.Token,
-		root:   cfg.RootPath,
-		client: httpClient(cfg.TimeoutSec),
+		base:      strings.TrimRight(cfg.Host, "/"),
+		token:     cfg.Token,
+		publicURL: strings.TrimRight(cfg.PublicURL, "/"),
+		root:      cfg.RootPath,
+		client:    httpClient(cfg.TimeoutSec),
 	}
 }
 
@@ -150,6 +154,9 @@ func (o *OpenListDriver) Mkdir(ctx context.Context, relPath string) error {
 }
 
 func (o *OpenListDriver) Rename(ctx context.Context, relPath, newName string) error {
+	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
+		return fmt.Errorf("非法文件名: %s", newName)
+	}
 	return o.postJSON(ctx, "/api/fs/rename", map[string]any{"path": joinRemote(o.root, relPath), "name": newName}, nil)
 }
 
@@ -204,12 +211,16 @@ func (o *OpenListDriver) RefreshDir(ctx context.Context, relPath string) error {
 
 // DirectLinkURL builds the raw OpenList /d/... download URL for direct STRM mode.
 func (o *OpenListDriver) DirectLinkURL(relPath string) string {
+	base := o.base
+	if o.publicURL != "" {
+		base = o.publicURL
+	}
 	full := joinRemote(o.root, relPath)
 	segs := strings.Split(full, "/")
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}
-	return o.base + "/d" + strings.Join(segs, "/")
+	return base + "/d" + strings.Join(segs, "/")
 }
 
 func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
@@ -251,6 +262,16 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return Entry{}, fmt.Errorf("openlist put HTTP %d", resp.StatusCode)
+	}
+	// OpenList often returns HTTP 200 with a JSON error code on upload failure.
+	var bodyResp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096)); rerr == nil && len(raw) > 0 {
+		if json.Unmarshal(raw, &bodyResp) == nil && bodyResp.Code != 0 && bodyResp.Code != 200 {
+			return Entry{}, fmt.Errorf("openlist put error %d: %s", bodyResp.Code, bodyResp.Message)
+		}
 	}
 	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: size, Size: store.FormatBytes(size), Kind: DetectKind(path.Base(relPath), false)}, nil
 }
@@ -405,6 +426,9 @@ func (w *WebDAVDriver) Mkdir(ctx context.Context, relPath string) error {
 }
 
 func (w *WebDAVDriver) Rename(ctx context.Context, relPath, newName string) error {
+	if strings.ContainsAny(newName, "/\\\x00") || newName == ".." || newName == "." {
+		return fmt.Errorf("非法文件名: %s", newName)
+	}
 	dstRel := path.Join(path.Dir(relPath), newName)
 	resp, err := w.do(ctx, "MOVE", relPath, nil, map[string]string{"Destination": w.reqURL(dstRel), "Overwrite": "F"})
 	if err != nil {
@@ -483,18 +507,29 @@ func (w *WebDAVDriver) WriteStream(ctx context.Context, relPath string, size int
 func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
 	rawURL := w.reqURL(relPath)
 	if w.strmMode == "direct" {
+		if w.user != "" || w.pass != "" {
+			if u, err := url.Parse(rawURL); err == nil {
+				u.User = url.UserPassword(w.user, w.pass)
+				return u.String(), 15 * time.Minute, nil
+			}
+		}
 		return rawURL, 15 * time.Minute, nil
 	}
-	// Proxy-resolve mode (SmartStrm v0.4.15): probe WebDAV without auto-following redirects
-	// so cloud-backed WebDAV (e.g. CD2/123VIP) returns its CDN 302 Location directly.
+	// Proxy-resolve mode (SmartStrm v0.4.15): probe HEAD, then GET Range 0-0 without auto-following redirects.
 	probeClient := &http.Client{
 		Timeout: 10 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
-	if err == nil {
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+		if err != nil {
+			continue
+		}
+		if method == http.MethodGet {
+			req.Header.Set("Range", "bytes=0-0")
+		}
 		if w.user != "" || w.pass != "" {
 			req.SetBasicAuth(w.user, w.pass)
 		}
@@ -516,6 +551,7 @@ type Pan123Driver struct {
 	token   string
 	root    string
 	client  *http.Client
+	mu      sync.RWMutex
 	idCache map[string]string
 }
 
@@ -525,6 +561,19 @@ func NewPan123Driver(cfg store.StorageConfig) *Pan123Driver {
 		base = "https://open-api.123pan.com"
 	}
 	return &Pan123Driver{base: base, token: cfg.Token, root: cfg.RootPath, client: httpClient(cfg.TimeoutSec), idCache: map[string]string{"/": "0", "": "0"}}
+}
+
+func (p *Pan123Driver) getCache(key string) (string, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	v, ok := p.idCache[key]
+	return v, ok
+}
+
+func (p *Pan123Driver) setCache(key, val string) {
+	p.mu.Lock()
+	p.idCache[key] = val
+	p.mu.Unlock()
 }
 
 func (p *Pan123Driver) Type() string { return "pan123" }
@@ -593,7 +642,7 @@ func (p *Pan123Driver) listByParentID(ctx context.Context, parentID, relPath str
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + f.Filename)
 			fid := fmt.Sprintf("%d", f.FileID)
 			if isDir {
-				p.idCache[childPath] = fid
+				p.setCache(joinRemote(p.root, childPath), fid)
 			}
 			out = append(out, Entry{
 				ID:       "p123_" + fid,
@@ -621,7 +670,7 @@ func (p *Pan123Driver) resolveDirID(ctx context.Context, relPath string) (string
 	if full == "/" || full == "" {
 		return "0", nil
 	}
-	if id, ok := p.idCache[full]; ok {
+	if id, ok := p.getCache(full); ok {
 		return id, nil
 	}
 	curID := "0"
@@ -631,7 +680,7 @@ func (p *Pan123Driver) resolveDirID(ctx context.Context, relPath string) (string
 			continue
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
-		if cached, ok := p.idCache[nextPath]; ok {
+		if cached, ok := p.getCache(nextPath); ok {
 			curID = cached
 			curPath = nextPath
 			continue
@@ -650,7 +699,7 @@ func (p *Pan123Driver) resolveDirID(ctx context.Context, relPath string) (string
 		if found == "" {
 			return "", fmt.Errorf("123pan 目录不存在: %s", nextPath)
 		}
-		p.idCache[nextPath] = found
+		p.setCache(nextPath, found)
 		curID = found
 		curPath = nextPath
 	}
@@ -682,7 +731,17 @@ func (p *Pan123Driver) Remove(ctx context.Context, relPaths []string) error {
 	return p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": relPaths}, nil)
 }
 func (p *Pan123Driver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	parentItems, err := p.List(ctx, path.Dir(relPath))
+	if err != nil {
+		return Entry{}, err
+	}
+	base := path.Base(relPath)
+	for _, it := range parentItems {
+		if it.Name == base {
+			return it, nil
+		}
+	}
+	return Entry{}, os.ErrNotExist
 }
 func (p *Pan123Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	u, _, err := p.ResolveDirectURL(ctx, relPath, relPath)
@@ -724,6 +783,7 @@ type GuangyaDriver struct {
 	token   string
 	root    string
 	client  *http.Client
+	mu      sync.RWMutex
 	idCache map[string]string
 }
 
@@ -733,6 +793,19 @@ func NewGuangyaDriver(cfg store.StorageConfig) *GuangyaDriver {
 		base = "https://openapi.guangyapan.com"
 	}
 	return &GuangyaDriver{base: base, token: cfg.Token, root: cfg.RootPath, client: httpClient(cfg.TimeoutSec), idCache: map[string]string{"/": "", "": ""}}
+}
+
+func (g *GuangyaDriver) getCache(key string) (string, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	v, ok := g.idCache[key]
+	return v, ok
+}
+
+func (g *GuangyaDriver) setCache(key, val string) {
+	g.mu.Lock()
+	g.idCache[key] = val
+	g.mu.Unlock()
 }
 
 func (g *GuangyaDriver) Type() string { return "guangya" }
@@ -788,7 +861,7 @@ func (g *GuangyaDriver) listByParentID(ctx context.Context, parentID, relPath st
 	for _, it := range resp.Data.Items {
 		childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
 		if it.IsDir {
-			g.idCache[childPath] = it.FileID
+			g.setCache(joinRemote(g.root, childPath), it.FileID)
 		}
 		mt := it.ModifyTime
 		if mt == "" {
@@ -816,7 +889,7 @@ func (g *GuangyaDriver) resolveDirID(ctx context.Context, relPath string) (strin
 	if full == "/" || full == "" {
 		return "", nil
 	}
-	if id, ok := g.idCache[full]; ok {
+	if id, ok := g.getCache(full); ok {
 		return id, nil
 	}
 	curID := ""
@@ -826,7 +899,7 @@ func (g *GuangyaDriver) resolveDirID(ctx context.Context, relPath string) (strin
 			continue
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
-		if cached, ok := g.idCache[nextPath]; ok {
+		if cached, ok := g.getCache(nextPath); ok {
 			curID = cached
 			curPath = nextPath
 			continue
@@ -845,7 +918,7 @@ func (g *GuangyaDriver) resolveDirID(ctx context.Context, relPath string) (strin
 		if found == "" {
 			return "", fmt.Errorf("guangya 目录不存在: %s", nextPath)
 		}
-		g.idCache[nextPath] = found
+		g.setCache(nextPath, found)
 		curID = found
 		curPath = nextPath
 	}
@@ -873,7 +946,17 @@ func (g *GuangyaDriver) Remove(ctx context.Context, relPaths []string) error {
 	return fmt.Errorf("光鸭云盘目前仅支持只读访问")
 }
 func (g *GuangyaDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	parentItems, err := g.List(ctx, path.Dir(relPath))
+	if err != nil {
+		return Entry{}, err
+	}
+	base := path.Base(relPath)
+	for _, it := range parentItems {
+		if it.Name == base {
+			return it, nil
+		}
+	}
+	return Entry{}, os.ErrNotExist
 }
 func (g *GuangyaDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	u, _, err := g.ResolveDirectURL(ctx, relPath, relPath)

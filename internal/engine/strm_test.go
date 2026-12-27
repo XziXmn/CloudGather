@@ -157,19 +157,67 @@ func TestStrmGenerationModesAndPreSignRewrite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dstDir, "MovieA", "poster.jpg")); err != nil {
 		t.Fatalf("expected non-matching poster.jpg sidecar to be copied: %v", err)
 	}
-	// SmartStrm v0.0.3: same-stem nfo renamed to .(media_ext).nfo.
-	if _, err := os.Stat(filepath.Join(dstDir, "MovieA", "Movie #1.(mkv).nfo")); err != nil {
-		t.Fatalf("expected Movie #1.(mkv).nfo to be created: %v", err)
+	// Single-video directory: sidecar NFO aligns with STRM stem (NOT .(mkv).nfo).
+	if _, err := os.Stat(filepath.Join(dstDir, "MovieA", "Movie #1.nfo")); err != nil {
+		t.Fatalf("expected Movie #1.nfo to align with single video stem: %v", err)
 	}
 
-	// Second run with dir_time_check should skip unchanged dir.
+	// VerifyBackup must be read-only and never corrupt SHA-256 hash.
+	bk, err := CreateBackup(db, filepath.Join(dir, "backups"), "v2-test", "unit")
+	if err != nil {
+		t.Fatalf("create backup failed: %v", err)
+	}
+	ok1, h1, err := VerifyBackup(db, bk.ID)
+	if err != nil || !ok1 {
+		t.Fatalf("first verify failed: ok=%v err=%v", ok1, err)
+	}
+	ok2, h2, err := VerifyBackup(db, bk.ID)
+	if err != nil || !ok2 || h1 != h2 {
+		t.Fatalf("second verify failed (backup mutated?): ok=%v h1=%s h2=%s err=%v", ok2, h1, h2, err)
+	}
+
+	// VerifyAndDeleteCleanup blocks future due items AND blocks missing target storage.
+	futureSrc := filepath.Join(srcDir, "MovieA", "Movie #1.mkv")
+	futureID, _ := db.EnqueueCleanup(store.CleanupItem{
+		TaskID: p.ID, Task: p.Name, File: futureSrc,
+		TargetRef: "missing-storage:/x", ExpectedSize: 5,
+		Due: time.Now().Add(48 * time.Hour).Format(time.RFC3339), Status: "ready",
+	})
+	if del, blk := VerifyAndDeleteCleanup(db, []int64{futureID}); del != 0 || blk != 1 {
+		t.Fatalf("expected future cleanup blocked, got del=%d blk=%d", del, blk)
+	}
+	dueID, _ := db.EnqueueCleanup(store.CleanupItem{
+		TaskID: p.ID, Task: p.Name, File: futureSrc,
+		TargetRef: "missing-storage:/x", ExpectedSize: 5,
+		Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready",
+	})
+	if del, blk := VerifyAndDeleteCleanup(db, []int64{dueID}); del != 0 || blk != 1 {
+		t.Fatalf("expected missing-storage cleanup fail-closed blocked, got del=%d blk=%d", del, blk)
+	}
+
+	// Path-signed ISO URL works without query string.
+	isoEntry := storage.Entry{Name: "Avatar.iso", Path: "/Movies/Avatar.iso", FileID: "iso99"}
+	isoURL := BuildStrmContent("path", "", "", srcSt.ID, isoEntry, "Movies/Avatar.iso", srcDrv, mw, true, ResolvedPlugin{}, ResolvedPlugin{Enabled: true, Config: map[string]any{"stripSignQuery": true}})
+	if !strings.Contains(isoURL, "/play/s/") || strings.Contains(isoURL, "?") || !strings.HasSuffix(isoURL, ".iso") {
+		t.Fatalf("expected path-signed .iso URL without query string, got %s", isoURL)
+	}
+
+	// Second run with dir_time_check AND sync mode should prune unchanged dir AND keep its .strm files!
 	future := time.Now().Add(time.Hour)
 	_ = os.Chtimes(filepath.Join(dstDir, "MovieA"), future, future)
 	p.Strm.DirTimeCheck = true
+	p.Strm.UpdateMode = "sync"
+	p.Strm.SyncDeleteCloud = true
 	dstDrv := storage.NewLocalDriver(dstDir, false, "")
 	stats := runner.ExecuteStrmModule(context.Background(), p, &rec, srcSt.ID, srcDrv, dstSt, dstDrv, "/", "/", map[string]ResolvedPlugin{}, true, map[string]any{"nfo": true}, false, nil, false)
 	if stats.PrunedDirs < 1 {
 		t.Fatalf("expected dir_time_check to prune unchanged directory, got %d", stats.PrunedDirs)
+	}
+	if stats.Deleted != 0 {
+		t.Fatalf("pruned directory MUST NOT be deleted in sync mode, deleted=%d", stats.Deleted)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "MovieA", "Movie #1.strm")); err != nil {
+		t.Fatalf("expected Movie #1.strm preserved when dir pruned: %v", err)
 	}
 }
 

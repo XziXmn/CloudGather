@@ -117,6 +117,11 @@ export function SettingsView() {
   const [savingMw, setSavingMw] = useState(false)
   const [assetFilter, setAssetFilter] = useState('ALL')
   const [migratePreview, setMigratePreview] = useState<null | { importedStorages: number; importedTasks: number; frozenCleanups: number }>(null)
+  const [migrateErr, setMigrateErr] = useState('')
+  const [mcpCaps, setMcpCaps] = useState<Array<{ id: string; domain: string; summary: string; perm: string }>>([])
+  const [msAddOpen, setMsAddOpen] = useState(false)
+  const [msDraft, setMsDraft] = useState({ name: '', type: 'emby', host: 'http://127.0.0.1:8096', apiKey: '', autoRefresh: true })
+  const [adminPassDraft, setAdminPassDraft] = useState('')
   const [maxRetries, setMaxRetries] = useState(String(systemSettings.maxRetries ?? 3))
   const [maxStorages, setMaxStorages] = useState(String(systemSettings.maxStorages ?? 2))
   const [maxTasks, setMaxTasks] = useState(String(systemSettings.maxTasks ?? 4))
@@ -157,10 +162,35 @@ export function SettingsView() {
     return `${base}${path}?ttl=${expMap[mediaWarp.ttl] || '21600'}&sig=•••`
   })()
 
+  const persistMediaWarp = async (next: typeof mediaWarp) => {
+    if (!backendOnline) {
+      toast.success('播放设置已更新（预览态）')
+      return
+    }
+    setSavingMw(true)
+    try {
+      const res = await api.saveMediaWarp(next)
+      setMediaWarp(res.settings)
+      setMediaWarpStats(res.stats)
+      setServerSampleUrl(res.sampleUrl)
+      if (res.warning) toast.warning(res.warning)
+      else toast.success('播放与 302 代理设置已保存并生效')
+    } catch (e: any) {
+      toast.error(`保存失败：${e.message}`)
+    } finally {
+      setSavingMw(false)
+    }
+  }
+
+  const mcpHttpUrl = (() => {
+    const base = (mediaWarp.baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8086')).replace(/\/$/, '')
+    return `${base}/mcp`
+  })()
+
   const mcpSnippet =
     mcpMode === 'stdio'
       ? JSON.stringify({ mcpServers: { cirro: { command: '/usr/local/bin/cirro', args: ['mcp'] } } }, null, 2)
-      : JSON.stringify({ mcpServers: { cirro: { url: 'http://192.168.1.20:8086/mcp', headers: { Authorization: 'Bearer <你的访问密钥>' } } } }, null, 2)
+      : JSON.stringify({ mcpServers: { cirro: { url: mcpHttpUrl, headers: { Authorization: 'Bearer <你的访问密钥>' } } } }, null, 2)
 
   return (
     <div className="space-y-5">
@@ -197,7 +227,7 @@ export function SettingsView() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-[16px] font-semibold text-foreground">存储管理</h2>
-                  <p className="text-[12.5px] text-muted-foreground">支持 13 类 SmartStrm 存储驱动，掉盘自动暂停保护关联任务。</p>
+                  <p className="text-[12.5px] text-muted-foreground">支持 13 类本地与主流网盘存储，掉盘自动暂停保护关联任务。</p>
                 </div>
                 <KButton variant="primary" size="sm" onClick={openNewStorage}>
                   <Plus className="h-3.5 w-3.5" /> 添加存储
@@ -418,7 +448,9 @@ export function SettingsView() {
                 <div className="mb-3 flex items-start justify-between gap-4">
                   <div>
                     <h2 className="text-[15.5px] font-semibold text-foreground">直链播放转发</h2>
-                    <p className="text-[12.5px] text-muted-foreground num">缓存命中率 {mediaWarpStats.cacheHitRate} · 并发防风控保护运行中</p>
+                    <p className="text-[12.5px] text-muted-foreground num">
+                      {mediaWarp.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 并发防风控保护运行中` : '302 直链转发已停用'}
+                    </p>
                   </div>
                   <KSwitch checked={mediaWarp.enabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, enabled: v }))} />
                 </div>
@@ -461,31 +493,22 @@ export function SettingsView() {
                   </KButton>
                 </div>
                 <div className="mt-3 flex justify-end">
-                  <KButton
-                    variant="primary"
-                    size="sm"
-                    disabled={savingMw}
-                    onClick={async () => {
-                      if (!backendOnline) { toast.success('播放设置已更新（预览态）'); return }
-                      setSavingMw(true)
-                      try {
-                        const res = await api.saveMediaWarp(mediaWarp)
-                        setMediaWarp(res.settings)
-                        setMediaWarpStats(res.stats)
-                        setServerSampleUrl(res.sampleUrl)
-                        toast.success('播放设置已保存并生效')
-                      } catch (e: any) { toast.error(`保存失败：${e.message}`) }
-                      finally { setSavingMw(false) }
-                    }}
-                  >
+                  <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp)}>
                     保存播放设置
                   </KButton>
                 </div>
               </div>
 
               <div className="soft-card divide-y divide-border/75 overflow-hidden">
-                <div className="px-5 py-3.5 text-[15px] font-semibold text-foreground">影院服务器联动</div>
-                {mediaServers.map(ms => (
+                <div className="flex items-center justify-between px-5 py-3.5">
+                  <span className="text-[15px] font-semibold text-foreground">媒体服务器</span>
+                  <KButton variant="outline" size="sm" onClick={() => { setMsDraft({ name: '', type: 'emby', host: 'http://127.0.0.1:8096', apiKey: '', autoRefresh: true }); setMsAddOpen(true) }}>
+                    <Plus className="h-3.5 w-3.5" /> 添加服务器
+                  </KButton>
+                </div>
+                {mediaServers.length === 0 ? (
+                  <div className="px-5 py-8 text-center text-[13px] text-muted-foreground">暂未配置媒体服务器，点击右上角添加 Emby / Jellyfin / 飞牛影视 / Plex。</div>
+                ) : mediaServers.map(ms => (
                   <div key={ms.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2.5">
@@ -494,15 +517,47 @@ export function SettingsView() {
                       </div>
                       <div className="truncate font-mono text-[12px] text-muted-foreground">{ms.host}</div>
                     </div>
-                    <div className="flex items-center gap-2.5">
-                      <KButton variant="outline" size="sm" onClick={() => toast.success(`「${ms.name}」连接正常`)}>测试</KButton>
+                    <div className="flex items-center gap-2">
+                      <KButton
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          if (!backendOnline) { toast.success(`「${ms.name}」连接正常（预览态）`); return }
+                          try {
+                            const res = await api.testMediaServer(ms.id)
+                            if (res.ok) {
+                              setMediaServers(p => p.map(x => (x.id === ms.id ? { ...x, status: 'online' } : x)))
+                              toast.success(`「${ms.name}」连通正常，延时 ${res.latency}`)
+                            } else {
+                              toast.warning(`「${ms.name}」连接失败：${res.error}`)
+                            }
+                          } catch (e: any) { toast.error(e.message) }
+                        }}
+                      >
+                        测试
+                      </KButton>
                       <KButton variant="outline" size="sm" onClick={async () => {
                         if (backendOnline) {
-                          try { await api.refreshMediaServer(ms); toast.success(`已向「${ms.name}」发送定向刷新`) } catch (e: any) { toast.error(e.message) }
+                          try { await api.refreshMediaServer(ms.id, ''); toast.success(`已向「${ms.name}」发送刷新请求`) } catch (e: any) { toast.error(e.message) }
                         } else {
-                          toast.success(`已向「${ms.name}」发送定向刷新`)
+                          toast.success(`已向「${ms.name}」发送刷新请求`)
                         }
                       }}>刷新</KButton>
+                      <KButton
+                        variant="ghost"
+                        size="sm"
+                        className="destructive-text"
+                        onClick={async () => {
+                          const next = mediaServers.filter(x => x.id !== ms.id)
+                          if (backendOnline) {
+                            try { await api.saveMediaServers(next) } catch (e: any) { toast.error(e.message); return }
+                          }
+                          setMediaServers(next)
+                          toast.success(`已移除「${ms.name}」`)
+                        }}
+                      >
+                        移除
+                      </KButton>
                       <div className="flex items-center gap-1.5 pl-1 text-[12px] text-muted-foreground">
                         <span>自动刷新</span>
                         <KSwitch
@@ -543,20 +598,29 @@ export function SettingsView() {
                       checked={mediaWarp.proxyEnabled}
                       onCheckedChange={v => setMediaWarp(p => ({ ...p, proxyEnabled: v }))}
                     />
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="space-y-1">
+                        <label className="text-[12.5px] font-medium text-muted-foreground">监听地址</label>
+                        <KSelect
+                          value={mediaWarp.proxyBind || '0.0.0.0'}
+                          onValueChange={v => setMediaWarp(p => ({ ...p, proxyBind: v }))}
+                          options={[
+                            { value: '0.0.0.0', label: '局域网可达 (0.0.0.0)' },
+                            { value: '127.0.0.1', label: '仅本机 (127.0.0.1)' },
+                          ]}
+                        />
+                      </div>
                       <div className="space-y-1">
                         <label className="text-[12.5px] font-medium text-muted-foreground">监听端口</label>
                         <KInput
-                          disabled={mediaWarp.proxyEnabled}
                           className="num"
                           value={mediaWarp.proxyPort}
                           onChange={e => setMediaWarp(p => ({ ...p, proxyPort: Number(e.target.value) || 8097 }))}
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="text-[12.5px] font-medium text-muted-foreground">上游影院地址</label>
+                        <label className="text-[12.5px] font-medium text-muted-foreground">上游媒体服务器地址</label>
                         <KInput
-                          disabled={mediaWarp.proxyEnabled}
                           className="font-mono text-[12px]"
                           value={mediaWarp.proxyUpstream}
                           onChange={e => setMediaWarp(p => ({ ...p, proxyUpstream: e.target.value }))}
@@ -564,17 +628,34 @@ export function SettingsView() {
                       </div>
                     </div>
 
+                    <div className="space-y-2 rounded-xl border border-border bg-card p-3.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[12.5px] font-semibold text-foreground">路径映射（服务器前缀 → 存储连接）</span>
+                        <KButton variant="outline" size="sm" onClick={() => setMediaWarp(p => ({ ...p, pathMappings: [...(p.pathMappings || []), { serverPrefix: '/media', storageId: storages[0]?.id || '', storagePrefix: '/' }] }))}>
+                          添加映射
+                        </KButton>
+                      </div>
+                      {(mediaWarp.pathMappings || []).map((pm, idx) => (
+                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_130px_1fr_auto]">
+                          <KInput className="font-mono text-[12px]" placeholder="服务器路径前缀" value={pm.serverPrefix} onChange={e => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)) }))} />
+                          <KSelect value={pm.storageId} onValueChange={v => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storageId: v } : x)) }))} options={storages.map(s => ({ value: s.id, label: s.name }))} />
+                          <KInput className="font-mono text-[12px]" placeholder="存储内前缀" value={pm.storagePrefix} onChange={e => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)) }))} />
+                          <KButton variant="ghost" size="sm" onClick={() => setMediaWarp(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
+                        </div>
+                      ))}
+                    </div>
+
                     <div className="space-y-1 rounded-xl border border-border bg-card p-3.5">
                       <div className="mb-1 text-[12.5px] font-semibold text-foreground">直连播放策略</div>
-                      <SwitchRow title="强制关闭服务器端转码" desc="PlaybackInfo 改写，避免消耗 NAS CPU" checked={mediaWarp.disableTranscode} onCheckedChange={v => setMediaWarp(p => ({ ...p, disableTranscode: v }))} />
-                      <SwitchRow title="优先直连播放（DirectPlay）" checked={mediaWarp.forceDirectPlay} onCheckedChange={v => setMediaWarp(p => ({ ...p, forceDirectPlay: v }))} />
+                      <SwitchRow title="强制关闭服务器端转码" desc="改写播放信息，避免消耗 NAS CPU" checked={mediaWarp.disableTranscode} onCheckedChange={v => setMediaWarp(p => ({ ...p, disableTranscode: v }))} />
+                      <SwitchRow title="优先直连播放" checked={mediaWarp.forceDirectPlay} onCheckedChange={v => setMediaWarp(p => ({ ...p, forceDirectPlay: v }))} />
                       <SwitchRow title="优化 STRM 首播速度" desc="异步预热直链缓存，不提前上报进度（防误标已播放）" checked={mediaWarp.prewarm} onCheckedChange={v => setMediaWarp(p => ({ ...p, prewarm: v }))} />
                       <SwitchRow title="Infuse 原盘 ISO 兼容修复" checked={mediaWarp.infuseIsoFix} onCheckedChange={v => setMediaWarp(p => ({ ...p, infuseIsoFix: v }))} />
                     </div>
 
                     <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-[12.5px] font-semibold text-foreground">客户端过滤（Client Filter）</div>
+                        <div className="text-[12.5px] font-semibold text-foreground">播放器过滤</div>
                         <div className="w-32">
                           <KSelect
                             value={mediaWarp.clientFilterMode}
@@ -605,10 +686,10 @@ export function SettingsView() {
                       <div className="mb-1 text-[12.5px] font-semibold text-foreground">Web 界面增强模块注入</div>
                       <SwitchRow title="启用 Web 前端增强注入" checked={mediaWarp.webEnhanceEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, webEnhanceEnabled: v }))} />
                       <SwitchRow title="外置本地播放器一键拉起" desc="PotPlayer / IINA / MPV / Infuse" checked={mediaWarp.extPlayerScript} onCheckedChange={v => setMediaWarp(p => ({ ...p, extPlayerScript: v }))} />
-                      <SwitchRow title="Actor Plus（隐藏无头像演员）" checked={mediaWarp.actorPlus} onCheckedChange={v => setMediaWarp(p => ({ ...p, actorPlus: v }))} />
-                      <SwitchRow title="Fanart 背景增强" checked={mediaWarp.fanartShow} onCheckedChange={v => setMediaWarp(p => ({ ...p, fanartShow: v }))} />
-                      <SwitchRow title="隐藏 Emby Premiere 推广与主题美化" checked={mediaWarp.hideTips} onCheckedChange={v => setMediaWarp(p => ({ ...p, hideTips: v }))} />
-                      <SwitchRow title="挂载弹幕接口（Danmaku）" checked={mediaWarp.danmakuEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, danmakuEnabled: v }))} />
+                      <SwitchRow title="隐藏无头像演员" checked={mediaWarp.actorPlus} onCheckedChange={v => setMediaWarp(p => ({ ...p, actorPlus: v }))} />
+                      <SwitchRow title="艺术背景图增强" checked={mediaWarp.fanartShow} onCheckedChange={v => setMediaWarp(p => ({ ...p, fanartShow: v }))} />
+                      <SwitchRow title="隐藏 Emby Premiere 推广与主题美化" checked={mediaWarp.hideTips} onCheckedChange={v => setMediaWarp(p => ({ ...p, hideTips: v, beautifyCss: v }))} />
+                      <SwitchRow title="挂载外挂弹幕接口" checked={mediaWarp.danmakuEnabled} onCheckedChange={v => setMediaWarp(p => ({ ...p, danmakuEnabled: v }))} />
                       {mediaWarp.danmakuEnabled && (
                         <KInput
                           className="mt-2 font-mono text-[12px]"
@@ -623,29 +704,7 @@ export function SettingsView() {
                       <span className="text-[12px] text-muted-foreground num">
                         已拦截 {mediaWarpStats.blockedClients} 次 · 302 跳转 {mediaWarpStats.redirected302} 次
                       </span>
-                      <KButton
-                        variant="primary"
-                        size="sm"
-                        disabled={savingMw}
-                        onClick={async () => {
-                          if (!backendOnline) {
-                            toast.success('MediaWarp 配置已更新（本地预览态）')
-                            return
-                          }
-                          setSavingMw(true)
-                          try {
-                            const res = await api.saveMediaWarp(mediaWarp)
-                            setMediaWarp(res.settings)
-                            setMediaWarpStats(res.stats)
-                            if (res.warning) toast.warning(res.warning)
-                            else toast.success('MediaWarp 配置已保存并热应用')
-                          } catch (e: any) {
-                            toast.error(`保存失败：${e.message}`)
-                          } finally {
-                            setSavingMw(false)
-                          }
-                        }}
-                      >
+                      <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarp(mediaWarp)}>
                         {savingMw ? '应用中...' : '应用 MediaWarp 配置'}
                       </KButton>
                     </div>
@@ -752,24 +811,34 @@ export function SettingsView() {
                   />
                 </div>
                 <div className="mt-4">
-                  <KButton variant="outline" size="sm" onClick={() => setShowCaps(v => !v)}>
-                    {showCaps ? '收起' : '查看'}已开放能力清单（{capabilitiesCount} 项）
+                  <KButton
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const next = !showCaps
+                      setShowCaps(next)
+                      if (next && backendOnline && mcpCaps.length === 0) {
+                        api.listMcpCapabilities().then(list => Array.isArray(list) && setMcpCaps(list)).catch(() => {})
+                      }
+                    }}
+                  >
+                    {showCaps ? '收起' : '查看'}已开放能力清单（{mcpCaps.length || capabilitiesCount} 项）
                   </KButton>
                   {showCaps && (
-                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {[
-                        ['任务调度', '12 项 · 启停、创建、局部运行、替换链接'],
-                        ['存储与挂载', '8 项 · 测速、浏览、防脱盘检查'],
-                        ['文件与重命名', '11 项 · 移动、安全删除、4 模式批量整理'],
-                        ['播放与影院', '7 项 · 直链生成、定向刷新、代理控制'],
-                        ['扩展与回调', '6 项 · 插件配置、回调映射管理'],
-                        ['日志与审计', '10 项 · 批次诊断、待清理复核、一键撤销'],
-                      ].map(([k, v]) => (
-                        <div key={k} className="rounded-lg border border-border bg-subtle px-3 py-2.5">
-                          <div className="text-[12.5px] font-medium text-foreground">{k}</div>
-                          <div className="text-[12px] text-muted-foreground">{v}</div>
+                    <div className="mt-3 grid max-h-64 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
+                      {mcpCaps.length > 0 ? mcpCaps.map(c => (
+                        <div key={c.id} className="rounded-lg border border-border bg-subtle px-3 py-2">
+                          <div className="flex items-center justify-between gap-2 text-[12px]">
+                            <code className="font-mono font-medium text-foreground">{c.id}</code>
+                            <span className="rounded bg-card px-1.5 py-0.5 text-[10.5px] text-muted-foreground">{PERM_LABEL[c.perm] || c.perm}</span>
+                          </div>
+                          <div className="mt-0.5 text-[11.5px] text-muted-foreground">{c.summary}</div>
                         </div>
-                      ))}
+                      )) : (
+                        <div className="col-span-full rounded-lg border border-border bg-subtle px-3 py-4 text-center text-[12.5px] text-muted-foreground">
+                          {backendOnline ? '正在读取真实能力清单...' : '离线预览态（连接后端后动态加载全部 MCP 工具）'}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -797,7 +866,7 @@ export function SettingsView() {
                   <KButton
                     variant="primary"
                     size="sm"
-                    onClick={() => { navigator.clipboard?.writeText(mcpSnippet).catch(() => {}); toast.success('已复制 MCP 接入配置') }}
+                    onClick={() => void copyText(mcpSnippet, '已复制 MCP 接入配置')}
                   >
                     <Copy className="h-3.5 w-3.5" /> 复制接入配置
                   </KButton>
@@ -911,9 +980,12 @@ export function SettingsView() {
                   </KButton>
                 </div>
               <div className="space-y-1">
-                <label className="text-[12.5px] font-medium text-muted-foreground">附属文件默认扩展名</label>
-                <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px] text-muted-foreground">
-                  字幕：.srt / .ass / .ssa / .vtt · 图片：.jpg / .jpeg / .png / .webp · 信息：.nfo · 其他：.xml
+                <label className="text-[12.5px] font-medium text-muted-foreground">当前附属文件扩展名（在「STRM 设置」中修改）</label>
+                <div className="rounded-lg border border-border bg-subtle px-3 py-2 font-mono text-[12px] text-muted-foreground">
+                  {(Array.isArray(systemSettings.copyExts) && systemSettings.copyExts.length > 0
+                    ? systemSettings.copyExts
+                    : ['srt', 'ass', 'ssa', 'vtt', 'jpg', 'jpeg', 'png', 'webp', 'nfo']
+                  ).map((e: string) => (e.startsWith('.') ? e : '.' + e)).join(' / ')}
                 </div>
               </div>
             </div>
@@ -932,9 +1004,15 @@ export function SettingsView() {
                       variant="outline"
                       size="sm"
                       onClick={async () => {
+                        setMigrateErr('')
+                        setMigratePreview(null)
                         setMigrateOpen(true)
                         if (backendOnline) {
-                          try { setMigratePreview(await api.previewMigrate()) } catch { setMigratePreview(null) }
+                          try {
+                            setMigratePreview(await api.previewMigrate())
+                          } catch (e: any) {
+                            setMigrateErr(e.message || '未检测到可用的旧版配置目录')
+                          }
                         }
                       }}
                     >
@@ -963,34 +1041,106 @@ export function SettingsView() {
               </div>
               <div className="soft-card divide-y divide-border/75 overflow-hidden">
                 {backups.map(b => (
-                  <div key={b.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
+                  <div key={b.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
                     <div>
                       <div className="flex items-center gap-2.5">
                         <span className="text-[14px] font-medium text-foreground">{b.note}</span>
-                        <StatusText tone="success">校验通过</StatusText>
+                        <StatusText tone={b.verified ? 'success' : 'warning'}>{b.verified ? '校验通过' : '待校验'}</StatusText>
                       </div>
                       <div className="mt-0.5 text-[12px] text-muted-foreground num">{b.time} · {b.ver} · {b.size}</div>
                     </div>
-                    <KButton
-                      variant="dangerSoft"
-                      size="sm"
-                      onClick={() =>
-                        setConfirmState({
-                          title: '确认安全恢复快照',
-                          desc: '将回滚全部配置与任务记录到该快照时刻（当前状态会自动另存备份）。',
-                          confirmText: '确认恢复',
-                          action: () => toast.success('快照恢复完成'),
-                        })
-                      }
-                    >
-                      安全恢复
-                    </KButton>
+                    <div className="flex items-center gap-2">
+                      <KButton
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          if (!backendOnline) { toast.success('备份完整性校验通过（预览态）'); return }
+                          try {
+                            const res = await api.verifyBackup(b.id)
+                            setBackups(prev => prev.map(x => (x.id === b.id ? { ...x, verified: res.ok } : x)))
+                            if (res.ok) toast.success(`校验通过（SHA-256: ${res.sha256.slice(0, 12)}...）`)
+                            else toast.error('快照校验失败，文件可能已损坏')
+                          } catch (e: any) { toast.error(`校验失败：${e.message}`) }
+                        }}
+                      >
+                        校验
+                      </KButton>
+                      <KButton
+                        variant="dangerSoft"
+                        size="sm"
+                        onClick={() =>
+                          setConfirmState({
+                            title: '确认安全恢复快照',
+                            desc: '将回滚配置与任务记录到该快照时刻（当前状态会自动另存恢复前安全快照）。',
+                            confirmText: '确认恢复',
+                            action: async () => {
+                              if (!backendOnline) { toast.success('快照恢复完成（预览态）'); return }
+                              try {
+                                await api.restoreBackup(b.id)
+                                toast.success('快照恢复完成，正在重新加载...')
+                                setTimeout(() => window.location.reload(), 600)
+                              } catch (e: any) { toast.error(`恢复失败：${e.message}`) }
+                            },
+                          })
+                        }
+                      >
+                        安全恢复
+                      </KButton>
+                    </div>
                   </div>
                 ))}
               </div>
               <div className="soft-card space-y-4 p-5">
-                <div>
-                  <SwitchRow title="管理端登录密码保护" checked={authEnabled} onCheckedChange={setAuthEnabled} />
+                <div className="space-y-2">
+                  <SwitchRow title="管理端登录密码保护" desc="开启后访问控制台与接口均需先输入密码登录" checked={authEnabled} onCheckedChange={setAuthEnabled} />
+                  {authEnabled && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-subtle p-3">
+                      <KInput
+                        type="password"
+                        className="flex-1 min-w-[180px]"
+                        placeholder="设置或修改管理密码（留空保持原有密码）"
+                        value={adminPassDraft}
+                        onChange={e => setAdminPassDraft(e.target.value)}
+                      />
+                      <KButton
+                        variant="primary"
+                        size="sm"
+                        onClick={async () => {
+                          const next = { ...systemSettings, authEnabled, ...(adminPassDraft ? { adminPassword: adminPassDraft } : {}) }
+                          if (backendOnline) {
+                            try {
+                              setSystemSettings(await api.saveSettings(next))
+                              setAdminPassDraft('')
+                            } catch (e: any) { toast.error(e.message); return }
+                          } else {
+                            setSystemSettings(next)
+                          }
+                          toast.success('安全认证设置已保存')
+                        }}
+                      >
+                        保存安全设置
+                      </KButton>
+                    </div>
+                  )}
+                  {!authEnabled && systemSettings.authEnabled && (
+                    <div className="flex justify-end">
+                      <KButton
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          const next = { ...systemSettings, authEnabled: false }
+                          if (backendOnline) {
+                            try { setSystemSettings(await api.saveSettings(next)) } catch (e: any) { toast.error(e.message); return }
+                          } else {
+                            setSystemSettings(next)
+                          }
+                          toast.success('已关闭管理端登录保护')
+                        }}
+                      >
+                        应用关闭密码保护
+                      </KButton>
+                    </div>
+                  )}
                   <SwitchRow title="紧凑列表密度" checked={compact} onCheckedChange={setCompact} />
                 </div>
                 <div className="space-y-2 border-t border-border pt-4">
@@ -1135,7 +1285,7 @@ export function SettingsView() {
               <KButton variant="outline" onClick={() => setOneTimeKey(null)}>关闭</KButton>
               <KButton
                 variant="primary"
-                onClick={() => { navigator.clipboard?.writeText(oneTimeKey?.key || '').catch(() => {}); toast.success('已复制完整密钥') }}
+                onClick={() => void copyText(oneTimeKey?.key || '', '已复制完整密钥')}
               >
                 复制密钥
               </KButton>
@@ -1146,6 +1296,77 @@ export function SettingsView() {
         <div className="space-y-3 p-5">
           <p className="text-[12.5px] text-muted-foreground">完整密钥仅在创建时显示一次，请妥善保存。</p>
           <div className="rounded-lg border border-border bg-subtle p-3 font-mono text-[12.5px] break-all">{oneTimeKey?.key}</div>
+        </div>
+      </KDialog>
+
+      <KDialog
+        open={msAddOpen}
+        onOpenChange={setMsAddOpen}
+        title="添加媒体服务器"
+        className="!w-[min(460px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span />
+            <div className="flex gap-2">
+              <KButton variant="outline" onClick={() => setMsAddOpen(false)}>取消</KButton>
+              <KButton
+                variant="primary"
+                onClick={async () => {
+                  const host = msDraft.host.trim()
+                  if (!host) { toast.error('请填写服务器地址'); return }
+                  const item = {
+                    id: 'ms_' + Date.now(),
+                    name: msDraft.name.trim() || msDraft.type.toUpperCase(),
+                    type: msDraft.type,
+                    host,
+                    apiKey: msDraft.apiKey.trim(),
+                    autoRefresh: msDraft.autoRefresh,
+                    status: 'idle' as const,
+                  }
+                  const next = [...mediaServers, item]
+                  if (backendOnline) {
+                    try { await api.saveMediaServers(next) } catch (e: any) { toast.error(e.message); return }
+                  }
+                  setMediaServers(next)
+                  setMsAddOpen(false)
+                  toast.success(`已添加媒体服务器「${item.name}」`)
+                }}
+              >
+                保存服务器
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3 p-5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label className="text-[12.5px] font-medium text-muted-foreground">名称</label>
+              <KInput value={msDraft.name} onChange={e => setMsDraft(d => ({ ...d, name: e.target.value }))} placeholder="例如：客厅 Emby" />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[12.5px] font-medium text-muted-foreground">类型</label>
+              <KSelect
+                value={msDraft.type}
+                onValueChange={v => setMsDraft(d => ({ ...d, type: v }))}
+                options={[
+                  { value: 'emby', label: 'Emby' },
+                  { value: 'jellyfin', label: 'Jellyfin' },
+                  { value: 'fnos', label: '飞牛影视' },
+                  { value: 'plex', label: 'Plex' },
+                ]}
+              />
+            </div>
+          </div>
+          <div className="space-y-1">
+            <label className="text-[12.5px] font-medium text-muted-foreground">服务地址</label>
+            <KInput className="font-mono text-[12px]" value={msDraft.host} onChange={e => setMsDraft(d => ({ ...d, host: e.target.value }))} placeholder="http://192.168.1.20:8096" />
+          </div>
+          <div className="space-y-1">
+            <label className="text-[12.5px] font-medium text-muted-foreground">API 密钥 / 令牌（可选）</label>
+            <KInput type="password" className="font-mono text-[12px]" value={msDraft.apiKey} onChange={e => setMsDraft(d => ({ ...d, apiKey: e.target.value }))} placeholder="用于触发定向刷新" />
+          </div>
+          <SwitchRow title="任务完成后自动刷新" checked={msDraft.autoRefresh} onCheckedChange={v => setMsDraft(d => ({ ...d, autoRefresh: v }))} />
         </div>
       </KDialog>
 
@@ -1161,15 +1382,18 @@ export function SettingsView() {
               <KButton variant="outline" onClick={() => setMigrateOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
+                disabled={backendOnline && (Boolean(migrateErr) || !migratePreview)}
                 onClick={async () => {
                   if (backendOnline) {
                     try {
                       const rep = await api.applyMigrate()
-                      toast.success(`已无损导入 ${rep.importedTasks ?? 0} 条任务、${rep.importedStorages ?? 0} 个存储`)
-                    } catch (e: any) { toast.error(e.message); return }
-                  } else {
-                    toast.success('旧版配置已无损导入')
+                      toast.success(`已无损导入 ${rep.importedTasks ?? 0} 条任务、${rep.importedStorages ?? 0} 个存储，正在刷新...`)
+                      setMigrateOpen(false)
+                      setTimeout(() => window.location.reload(), 500)
+                    } catch (e: any) { toast.error(e.message) }
+                    return
                   }
+                  toast.success('旧版配置已无损导入（预览态）')
                   setMigrateOpen(false)
                 }}
               >
@@ -1180,12 +1404,22 @@ export function SettingsView() {
         }
       >
         <div className="space-y-2.5 p-5 text-[13px]">
-          <p className="text-muted-foreground">自动识别到 V1 配置目录，不会修改任何原始文件：</p>
-          <div className="divide-y divide-border/70 rounded-xl border border-border bg-subtle">
-            <div className="px-3.5 py-2.5">存储连接：将导入 {migratePreview?.importedStorages ?? 4} 个</div>
-            <div className="px-3.5 py-2.5">任务配置：将导入 {migratePreview?.importedTasks ?? 8} 条</div>
-            <div className="px-3.5 py-2.5 warning-text">待清理项：{migratePreview?.frozenCleanups ?? 2} 条旧版待删项将自动标为冻结复核</div>
-          </div>
+          {migrateErr ? (
+            <div className="rounded-xl border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3.5 py-3 text-[12.5px] warning-text">
+              {migrateErr}
+            </div>
+          ) : backendOnline && !migratePreview ? (
+            <div className="py-4 text-center text-muted-foreground">正在扫描旧版配置目录...</div>
+          ) : (
+            <>
+              <p className="text-muted-foreground">不会修改任何旧版原始文件：</p>
+              <div className="divide-y divide-border/70 rounded-xl border border-border bg-subtle">
+                <div className="px-3.5 py-2.5">存储连接：将导入 {migratePreview?.importedStorages ?? 0} 个</div>
+                <div className="px-3.5 py-2.5">任务配置：将导入 {migratePreview?.importedTasks ?? 0} 条</div>
+                <div className="px-3.5 py-2.5 warning-text">待清理项：{migratePreview?.frozenCleanups ?? 0} 条旧版待删项将自动标为冻结复核</div>
+              </div>
+            </>
+          )}
         </div>
       </KDialog>
 

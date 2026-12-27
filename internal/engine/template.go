@@ -96,18 +96,23 @@ type RenamePreviewRow struct {
 
 // RenameRequest configures batch rename preview/apply.
 type RenameRequest struct {
-	StorageID  string `json:"storageId"`
-	DirPath    string `json:"dirPath"`
-	Mode       string `json:"mode"` // meta|template|regex|seq
-	Template   string `json:"template"`
-	RegexFind  string `json:"regexFind"`
-	RegexRep   string `json:"regexRep"`
-	SeqPrefix  string `json:"seqPrefix"`
-	SeqStart   int    `json:"seqStart"`
-	SeqStep    int    `json:"seqStep"`
-	SeqPad     int    `json:"seqPad"`
-	SkipIDs    []string `json:"skipIds"`
-	Files      []struct {
+	StorageID           string   `json:"storageId"`
+	DirPath             string   `json:"dirPath"`
+	Mode                string   `json:"mode"` // meta|template|regex|seq
+	Template            string   `json:"template"`
+	RegexFind           string   `json:"regexFind"`
+	RegexRep            string   `json:"regexRep"`
+	SeqPrefix           string   `json:"seqPrefix"`
+	SeqSuffix           string   `json:"seqSuffix"`
+	SeqStart            int      `json:"seqStart"`
+	SeqStep             int      `json:"seqStep"`
+	SeqPad              int      `json:"seqPad"`
+	PickedTitle         string   `json:"pickedTitle,omitempty"`
+	PickedOriginalTitle string   `json:"pickedOriginalTitle,omitempty"`
+	PickedYear          string   `json:"pickedYear,omitempty"`
+	PickedTMDBID        int      `json:"pickedTmdbId,omitempty"`
+	SkipIDs             []string `json:"skipIds"`
+	Files               []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
 		Path string `json:"path"`
@@ -139,6 +144,20 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		ext := filepath.Ext(f.Name)
 		stem := strings.TrimSuffix(f.Name, ext)
 		title, year, season, ep, quality := ParseMediaInfo(f.Name)
+		if req.PickedTitle != "" {
+			title = req.PickedTitle
+		}
+		origTitle := title
+		if req.PickedOriginalTitle != "" {
+			origTitle = req.PickedOriginalTitle
+		}
+		if req.PickedYear != "" {
+			year = req.PickedYear
+		}
+		tmdbStr := ""
+		if req.PickedTMDBID > 0 {
+			tmdbStr = strconv.Itoa(req.PickedTMDBID)
+		}
 		if season == 0 {
 			season = 1
 		}
@@ -164,7 +183,7 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 			}
 			vars := map[string]string{
 				"title":          title,
-				"title_original": title,
+				"title_original": origTitle,
 				"orig":           stem,
 				"ext":            strings.TrimPrefix(ext, "."),
 				"year":           year,
@@ -173,7 +192,7 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				"quality":        quality,
 				"episode_name":   "",
 				"ep_title":       "",
-				"tmdbid":         "",
+				"tmdbid":         tmdbStr,
 			}
 			rendered := strings.TrimSpace(RenderMagicTemplate(tpl, vars))
 			if rendered == "" {
@@ -187,7 +206,7 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		case "seq":
 			n := seq
 			seq += step
-			next = fmt.Sprintf("%s%0*d%s", req.SeqPrefix, pad, n, ext)
+			next = fmt.Sprintf("%s%0*d%s%s", req.SeqPrefix, pad, n, req.SeqSuffix, ext)
 		}
 		seen[next]++
 		rows = append(rows, RenamePreviewRow{ID: f.ID, Path: f.Path, OldName: f.Name, NewName: next})

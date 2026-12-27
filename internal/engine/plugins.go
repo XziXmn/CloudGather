@@ -323,8 +323,15 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 	if tpl == "" {
 		tpl = "{name}.jpg"
 	}
-	coverName := strings.ReplaceAll(tpl, "{name}", stem)
-	coverPath := filepath.Join(dstDir, coverName)
+	// Guard against path traversal in cover template.
+	coverName := filepath.Base(strings.ReplaceAll(strings.ReplaceAll(tpl, "{name}", stem), "\\", "/"))
+	if coverName == "" || coverName == "." || coverName == ".." {
+		coverName = stem + ".jpg"
+	}
+	coverPath, err := storage.SafeJoin(dstDir, coverName)
+	if err != nil {
+		return "", fmt.Errorf("非法封面输出路径: %w", err)
+	}
 	if _, err := os.Stat(coverPath); err == nil {
 		return coverPath, nil
 	}
@@ -334,7 +341,7 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 	ua := strings.TrimSpace(cfgStr(thumbPlugin.Config, "userAgent", ""))
 
 	// 1. Prefer cloud preview thumbnail URL when available.
-	if cfgBool(thumbPlugin.Config, "preferCloudThumb", true) && entry.ThumbURL != "" {
+	if cfgBool(thumbPlugin.Config, "preferCloudThumb", true) && (strings.HasPrefix(entry.ThumbURL, "http://") || strings.HasPrefix(entry.ThumbURL, "https://")) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.ThumbURL, nil)
 		if err == nil {
 			if ua != "" {
@@ -369,14 +376,22 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 	}
 	if strings.HasPrefix(srcURL, "file://") {
 		srcURL = strings.TrimPrefix(srcURL, "file://")
+	} else if !strings.HasPrefix(srcURL, "http://") && !strings.HasPrefix(srcURL, "https://") {
+		return "", fmt.Errorf("不支持的封面提取源协议")
 	}
-	sec := cfgStr(thumbPlugin.Config, "sec", "12")
-	width := cfgStr(thumbPlugin.Config, "width", "640")
-	args := []string{"-y", "-ss", sec}
+	secInt := cfgInt(thumbPlugin.Config, "sec", 12)
+	if secInt < 0 {
+		secInt = 0
+	}
+	widthInt := cfgInt(thumbPlugin.Config, "width", 640)
+	if widthInt < 64 || widthInt > 3840 {
+		widthInt = 640
+	}
+	args := []string{"-y", "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-ss", strconv.Itoa(secInt)}
 	if ua != "" && (strings.HasPrefix(srcURL, "http://") || strings.HasPrefix(srcURL, "https://")) {
 		args = append(args, "-user_agent", ua)
 	}
-	args = append(args, "-i", srcURL, "-vframes", "1", "-vf", "scale="+width+":-1", coverPath)
+	args = append(args, "-i", srcURL, "-vframes", "1", "-vf", fmt.Sprintf("scale=%d:-1", widthInt), coverPath)
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

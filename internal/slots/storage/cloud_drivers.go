@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -120,6 +121,8 @@ type QuarkDriver struct {
 	root      string
 	readOnly  bool
 	client    *http.Client
+	mu        sync.RWMutex
+	idCache   map[string]string
 }
 
 func NewQuarkDriver(cfg store.StorageConfig, tvMode bool) *QuarkDriver {
@@ -134,7 +137,21 @@ func NewQuarkDriver(cfg store.StorageConfig, tvMode bool) *QuarkDriver {
 		root:      cfg.RootPath,
 		readOnly:  tvMode,
 		client:    httpClient(cfg.TimeoutSec),
+		idCache:   map[string]string{"/": "0", "": "0"},
 	}
+}
+
+func (q *QuarkDriver) getCache(k string) (string, bool) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	v, ok := q.idCache[k]
+	return v, ok
+}
+
+func (q *QuarkDriver) setCache(k, v string) {
+	q.mu.Lock()
+	q.idCache[k] = v
+	q.mu.Unlock()
 }
 
 func (q *QuarkDriver) Type() string {
@@ -187,51 +204,105 @@ func (q *QuarkDriver) Ping(ctx context.Context) (int64, error) {
 	return maxInt64(1, time.Since(start).Milliseconds()), err
 }
 
-func (q *QuarkDriver) List(ctx context.Context, relPath string) ([]Entry, error) {
-	pdir := "0"
-	if trimmed := strings.Trim(relPath, "/"); trimmed != "" {
-		pdir = trimmed
-	}
-	var resp struct {
-		Status int    `json:"status"`
-		Code   int    `json:"code"`
-		Msg    string `json:"message"`
-		Data   struct {
-			List []struct {
-				FID       string `json:"fid"`
-				FileName  string `json:"file_name"`
-				Size      int64  `json:"size"`
-				Dir       bool   `json:"dir"`
-				UpdatedAt int64  `json:"updated_at"`
-				Thumb     string `json:"thumbnail"`
-			} `json:"list"`
-		} `json:"data"`
-	}
-	ep := fmt.Sprintf("/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=%s&_page=1&_size=100", url.QueryEscape(pdir))
-	if err := q.req(ctx, http.MethodGet, ep, nil, &resp); err != nil {
-		return nil, err
-	}
-	if resp.Code != 0 && resp.Status != 200 {
-		return nil, fmt.Errorf("quark api error %d: %s", resp.Code, resp.Msg)
-	}
-	out := make([]Entry, 0, len(resp.Data.List))
-	for _, it := range resp.Data.List {
-		t := time.UnixMilli(it.UpdatedAt)
-		out = append(out, Entry{
-			ID:       "qk_" + it.FID,
-			FileID:   it.FID,
-			Name:     it.FileName,
-			Path:     path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.FileName),
-			IsDir:    it.Dir,
-			SizeByte: it.Size,
-			Size:     store.FormatBytes(it.Size),
-			Mtime:    formatMtime(t),
-			MtimeNs:  t.UnixNano(),
-			ThumbURL: it.Thumb,
-			Kind:     DetectKind(it.FileName, it.Dir),
-		})
+func (q *QuarkDriver) listByDirID(ctx context.Context, pdir, relPath string) ([]Entry, error) {
+	var out []Entry
+	for page := 1; page <= 50; page++ {
+		var resp struct {
+			Status int    `json:"status"`
+			Code   int    `json:"code"`
+			Msg    string `json:"message"`
+			Data   struct {
+				List []struct {
+					FID       string `json:"fid"`
+					FileName  string `json:"file_name"`
+					Size      int64  `json:"size"`
+					Dir       bool   `json:"dir"`
+					UpdatedAt int64  `json:"updated_at"`
+					Thumb     string `json:"thumbnail"`
+				} `json:"list"`
+			} `json:"data"`
+		}
+		ep := fmt.Sprintf("/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=%s&_page=%d&_size=100", url.QueryEscape(pdir), page)
+		if err := q.req(ctx, http.MethodGet, ep, nil, &resp); err != nil {
+			return nil, err
+		}
+		if resp.Code != 0 && resp.Status != 200 {
+			return nil, fmt.Errorf("quark api error %d: %s", resp.Code, resp.Msg)
+		}
+		for _, it := range resp.Data.List {
+			t := time.UnixMilli(it.UpdatedAt)
+			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.FileName)
+			if it.Dir {
+				q.setCache(joinRemote(q.root, childPath), it.FID)
+			}
+			out = append(out, Entry{
+				ID:       "qk_" + it.FID,
+				FileID:   it.FID,
+				Name:     it.FileName,
+				Path:     childPath,
+				IsDir:    it.Dir,
+				SizeByte: it.Size,
+				Size:     store.FormatBytes(it.Size),
+				Mtime:    formatMtime(t),
+				MtimeNs:  t.UnixNano(),
+				ThumbURL: it.Thumb,
+				Kind:     DetectKind(it.FileName, it.Dir),
+			})
+		}
+		if len(resp.Data.List) < 100 {
+			break
+		}
 	}
 	return out, nil
+}
+
+func (q *QuarkDriver) resolveDirID(ctx context.Context, relPath string) (string, error) {
+	full := joinRemote(q.root, relPath)
+	if full == "/" || full == "" {
+		return "0", nil
+	}
+	if id, ok := q.getCache(full); ok {
+		return id, nil
+	}
+	curID := "0"
+	curPath := "/"
+	for _, seg := range strings.Split(strings.Trim(full, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
+		if cached, ok := q.getCache(nextPath); ok {
+			curID = cached
+			curPath = nextPath
+			continue
+		}
+		items, err := q.listByDirID(ctx, curID, curPath)
+		if err != nil {
+			return "", err
+		}
+		found := ""
+		for _, it := range items {
+			if it.IsDir && it.Name == seg {
+				found = it.FileID
+				break
+			}
+		}
+		if found == "" {
+			return "", fmt.Errorf("quark 目录不存在: %s", nextPath)
+		}
+		q.setCache(nextPath, found)
+		curID = found
+		curPath = nextPath
+	}
+	return curID, nil
+}
+
+func (q *QuarkDriver) List(ctx context.Context, relPath string) ([]Entry, error) {
+	pdir, err := q.resolveDirID(ctx, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return q.listByDirID(ctx, pdir, relPath)
 }
 
 func (q *QuarkDriver) Mkdir(ctx context.Context, relPath string) error {
@@ -263,7 +334,17 @@ func (q *QuarkDriver) Remove(ctx context.Context, relPaths []string) error {
 }
 
 func (q *QuarkDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	items, err := q.List(ctx, path.Dir(relPath))
+	if err != nil {
+		return Entry{}, err
+	}
+	base := path.Base(relPath)
+	for _, it := range items {
+		if it.Name == base {
+			return it, nil
+		}
+	}
+	return Entry{}, os.ErrNotExist
 }
 
 func (q *QuarkDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
@@ -292,7 +373,11 @@ func (q *QuarkDriver) WriteStream(ctx context.Context, relPath string, size int6
 
 func (q *QuarkDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
 	if fileID == "" {
-		fileID = relPath
+		if st, err := q.Stat(ctx, relPath); err == nil && st.FileID != "" {
+			fileID = st.FileID
+		} else {
+			fileID = relPath
+		}
 	}
 	var resp struct {
 		Data []struct {
@@ -303,10 +388,7 @@ func (q *QuarkDriver) ResolveDirectURL(ctx context.Context, relPath, fileID stri
 		return "", 0, err
 	}
 	if len(resp.Data) == 0 || resp.Data[0].DownloadURL == "" {
-		if q.mobileURL != "" {
-			return q.mobileURL, 5 * time.Minute, nil
-		}
-		return "", 0, fmt.Errorf("夸克网盘未返回直链（如需转码 302 请配置移动端抓包 URL）")
+		return "", 0, fmt.Errorf("夸克网盘未返回直链（如需转码 302 请配置有效的移动端授权参数）")
 	}
 	return resp.Data[0].DownloadURL, 10 * time.Minute, nil
 }
@@ -443,7 +525,17 @@ func (p *Pan115Driver) Remove(ctx context.Context, relPaths []string) error {
 	return p.do(ctx, http.MethodPost, "/open/ufile/delete", map[string]any{"file_ids": strings.Join(relPaths, ",")}, nil)
 }
 func (p *Pan115Driver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	items, err := p.List(ctx, path.Dir(relPath))
+	if err != nil {
+		return Entry{}, err
+	}
+	base := path.Base(relPath)
+	for _, it := range items {
+		if it.Name == base {
+			return it, nil
+		}
+	}
+	return Entry{}, os.ErrNotExist
 }
 func (p *Pan115Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	u, _, err := p.ResolveDirectURL(ctx, relPath, relPath)
@@ -510,7 +602,7 @@ func (c *Cloud189Driver) List(ctx context.Context, relPath string) ([]Entry, err
 	if c.cfg.Host != "" && strings.HasPrefix(c.cfg.Host, "http") {
 		return NewOpenListDriver(c.cfg).List(ctx, relPath)
 	}
-	return []Entry{}, fmt.Errorf("天翼云盘需先完成扫码或账号授权")
+	return []Entry{}, fmt.Errorf("天翼云盘需先完成扫码或账号授权（或经由 OpenList 挂载接入）")
 }
 func (c *Cloud189Driver) Mkdir(ctx context.Context, relPath string) error {
 	return fmt.Errorf("天翼云盘需先完成授权")
@@ -525,7 +617,7 @@ func (c *Cloud189Driver) Remove(ctx context.Context, relPaths []string) error {
 	return fmt.Errorf("天翼云盘需先完成授权")
 }
 func (c *Cloud189Driver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	return Entry{}, os.ErrNotExist
 }
 func (c *Cloud189Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("天翼云盘需先完成授权")
@@ -573,7 +665,7 @@ func (m *CMCCDriver) Remove(ctx context.Context, relPaths []string) error {
 	return fmt.Errorf("移动云盘需先完成授权")
 }
 func (m *CMCCDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	return Entry{}, os.ErrNotExist
 }
 func (m *CMCCDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("移动云盘需先完成授权")
@@ -621,7 +713,7 @@ func (x *XunleiDriver) Remove(ctx context.Context, relPaths []string) error {
 	return fmt.Errorf("迅雷网盘需先完成授权")
 }
 func (x *XunleiDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	return Entry{}, os.ErrNotExist
 }
 func (x *XunleiDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("迅雷网盘需先完成授权")
@@ -652,7 +744,9 @@ func (a *ANiDriver) Ping(ctx context.Context) (int64, error) {
 	return maxInt64(1, time.Since(start).Milliseconds()), err
 }
 func (a *ANiDriver) List(ctx context.Context, relPath string) ([]Entry, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+strings.TrimSuffix(relPath, "/")+"/", bytes.NewReader([]byte("{}")))
+	cleanRel := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/"))
+	target := a.base + strings.TrimSuffix(cleanRel, "/") + "/"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return nil, err
 	}
@@ -713,7 +807,17 @@ func (a *ANiDriver) Remove(ctx context.Context, relPaths []string) error {
 	return fmt.Errorf("ANi Open 为只读公益番剧源")
 }
 func (a *ANiDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
-	return Entry{Name: path.Base(relPath), Path: relPath, Kind: DetectKind(path.Base(relPath), false)}, nil
+	items, err := a.List(ctx, path.Dir(relPath))
+	if err != nil {
+		return Entry{}, err
+	}
+	base := path.Base(relPath)
+	for _, it := range items {
+		if it.Name == base {
+			return it, nil
+		}
+	}
+	return Entry{}, os.ErrNotExist
 }
 func (a *ANiDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
 	u, _, _ := a.ResolveDirectURL(ctx, relPath, "")
@@ -769,11 +873,26 @@ func (m *AuthSessionManager) Start(driverType, storageName string) *AuthSession 
 		DriverType: driverType,
 		Name:       storageName,
 		Status:     "pending",
-		Message:    "等待扫码授权（请在对应网盘 App 扫码，或手动填入访问令牌）",
+		Message:    "等待扫码授权（当前可先使用账号凭据/访问令牌快速接入）",
 		QRContent:  fmt.Sprintf("cirro-auth://%s/%s", driverType, id),
 		ExpiresAt:  time.Now().Add(3 * time.Minute),
 	}
 	m.mu.Lock()
+	// Prune expired sessions and cap total entries to prevent unbounded memory growth.
+	now := time.Now()
+	for k, v := range m.sessions {
+		if now.After(v.ExpiresAt.Add(time.Minute)) {
+			delete(m.sessions, k)
+		}
+	}
+	if len(m.sessions) >= 200 {
+		for k := range m.sessions {
+			delete(m.sessions, k)
+			if len(m.sessions) < 150 {
+				break
+			}
+		}
+	}
 	m.sessions[id] = sess
 	m.mu.Unlock()
 	return sess
