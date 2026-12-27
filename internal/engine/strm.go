@@ -589,6 +589,7 @@ func (r *Runner) ExecuteStrmModule(
 	stats := StrmRunStats{}
 	sys, _ := r.db.GetSystemSettings()
 	mw, _ := r.db.GetMediaWarpSettings()
+	srcSt, _ := r.db.GetStorage(srcStorageID, false)
 
 	skipPlugin := effPlugins["ext_skip"]
 	scanPlugin := effPlugins["ext_scan"]
@@ -690,7 +691,12 @@ func (r *Runner) ExecuteStrmModule(
 	if p.Strm.Structure == "flat" {
 		seen := make(map[string]string)
 		for _, f := range videos {
-			outName := BuildStrmFilename(f.Name, namePlugin, isoPlugin)
+			logicalP := f.Path
+			if strings.HasPrefix(f.ID, "bdmv_root:") {
+				logicalP = path.Join(strings.TrimPrefix(f.ID, "bdmv_root:"), f.Name)
+			}
+			relP := relUnderRoot(logicalP, scanRoot, f.Name)
+			outName := BuildStrmFilenameWithContext(f.Name, StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: relP}, namePlugin, isoPlugin)
 			if prev, ok := seen[outName]; ok && prev != f.Path {
 				stats.FlattenCollision = true
 				stats.DeletionSkipReason = "flatten_collision"
@@ -746,7 +752,7 @@ func (r *Runner) ExecuteStrmModule(
 			logicalPath = path.Join(movieRoot, f.Name)
 		}
 		rel := relUnderRoot(logicalPath, scanRoot, f.Name)
-		outName := BuildStrmFilename(f.Name, namePlugin, isoPlugin)
+		outName := BuildStrmFilenameWithContext(f.Name, StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: rel}, namePlugin, isoPlugin)
 		if cleanPlugin.Enabled && !remoteRenamed {
 			outName = SanitizeFilenameText(
 				outName,

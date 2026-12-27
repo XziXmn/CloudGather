@@ -90,7 +90,7 @@ export const MODULE_CATALOG: ModuleDef[] = [
   { type: 'metadata_complete', name: '刮削补全', short: '刮削补全', category: 'media', categoryLabel: '元数据', desc: '仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有文件', defaultConfig: { source: 'tmdb', lang: 'zh-CN', fillNfo: true, fillPoster: true, fillFanart: false } },
   { type: 'metadata_zh', name: '元数据汉化', short: '元数据汉化', category: 'media', categoryLabel: '元数据', desc: '将已有英文 NFO 中的标题与简介替换为中文', defaultConfig: { lang: 'zh-CN', translateTitle: true, translatePlot: true, onlyNonChinese: true } },
   { type: 'cover_extract', name: '封面提取', short: '封面提取', category: 'media', categoryLabel: '元数据', desc: '优先获取网盘缩略图，无图时调用 ffmpeg 截帧生成', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
-  { type: 'strm_rename', name: 'STRM 命名', short: 'STRM 命名', category: 'rules', categoryLabel: '命名与规则', desc: '自定义输出的 STRM 文件名格式（如 {stem}.strm）', defaultConfig: { pattern: '{stem}.strm' } },
+  { type: 'strm_rename', name: 'STRM 重命名', short: 'STRM 重命名', category: 'rules', categoryLabel: '命名与规则', desc: '缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm）', defaultConfig: { pattern: '{short}{(,cloud,)}.strm', cloudLabel: '', maxTitleLen: '24', stripEnglishAlias: true } },
   { type: 'strm_rewrite', name: '链接替换', short: '链接替换', category: 'rules', categoryLabel: '命名与规则', desc: '签名前替换 STRM 中的域名或路径片段，支持正则', defaultConfig: { from: '', to: '', regex: false } },
   { type: 'iso_compat', name: 'ISO 兼容', short: 'ISO 兼容', category: 'rules', categoryLabel: '命名与规则', desc: '蓝光原盘输出 .iso.strm 并避开查询参数干扰 Infuse', defaultConfig: { suffix: '.iso.strm', stripSignQuery: true } },
   { type: 'filename_fix', name: '文件名修正', short: '文件名修正', category: 'rules', categoryLabel: '命名与规则', desc: '清理非法字符并支持 230 字节超长截断', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
@@ -99,6 +99,65 @@ export const MODULE_CATALOG: ModuleDef[] = [
   { type: 'media_refresh', name: '自动刷新', short: '自动刷新', category: 'notify', categoryLabel: '后置与清理', desc: '完成后通知飞牛影视 / Emby / Jellyfin / Plex 刷新', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
   { type: 'source_cleanup', name: '延迟清理', short: '延迟清理', category: 'notify', categoryLabel: '后置与清理', desc: '同步确认后将源文件加入待清理队列，到期双重校验删除', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
 ]
+
+export const STRM_RENAME_PRESETS: Array<{ label: string; pattern: string }> = [
+  { label: '括号网盘', pattern: '{short}{(,cloud,)}.strm' },
+  { label: '横杠网盘', pattern: '{short}{-,cloud}.strm' },
+  { label: '含年份', pattern: '{title}{(,year,)}{se}{-,cloud}.strm' },
+  { label: '仅加后缀', pattern: '{stem}{-,cloud}.strm' },
+  { label: '保持原名', pattern: '{stem}.strm' },
+]
+
+export function previewStrmRename(
+  sampleFile: string,
+  cfg: { pattern?: string; cloudLabel?: string; maxTitleLen?: string | number; stripEnglishAlias?: boolean },
+  fallbackCloud = '123pan',
+): string {
+  const dot = sampleFile.lastIndexOf('.')
+  const ext = dot >= 0 ? sampleFile.slice(dot + 1).toLowerCase() : ''
+  const rawStem = dot >= 0 ? sampleFile.slice(0, dot) : sampleFile
+  const noisePrefix = /^(?:\[[^\]]*\]|【[^】]*】)\s*/
+  const noiseToken = /[\.\s_-]*(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- ]?DL|WEBRip|BluRay|BDRip|HDR10\+?|HDR|DV|Dolby|Atmos|TrueHD|DTS(?:-HD)?|AAC|DDP\d?\.\d?|AC3|FLAC|H\.?26[45]|x26[45]|HEVC|AVC|10bit|2160p|1080p|720p|480p|4K|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|19\d{2}|20\d{2}).*/i
+  let s = rawStem
+  while (noisePrefix.test(s)) s = s.replace(noisePrefix, '')
+  const qm = s.match(/(2160p|4K|1080p|720p|480p|REMUX)/i)
+  const quality = qm ? (qm[1].toLowerCase() === '4k' ? '2160p' : qm[1].toLowerCase()) : ''
+  const ym = s.match(/(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)/)
+  const year = ym ? ym[1] : ''
+  const em = s.match(/(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話])/i)
+  const season = em ? (em[1] ? String(Number(em[1])).padStart(2, '0') : '01') : ''
+  const episode = em ? String(Number(em[2] || em[3])).padStart(2, '0') : ''
+  const se = episode ? `S${season}E${episode}` : ''
+  let title = s.replace(noiseToken, '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const stripEn = cfg.stripEnglishAlias !== false
+  if (stripEn && /[\u4e00-\u9fa5]/.test(title)) {
+    const cm = title.match(/^([\u4e00-\u9fa5][\u4e00-\u9fa50-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$/)
+    if (cm && cm[1].trim()) title = cm[1].trim()
+  }
+  title = title.replace(/^[\s.\-_·:：]+|[\s.\-_·:：]+$/g, '')
+  const maxLen = Math.max(0, Number(cfg.maxTitleLen ?? 24) || 0)
+  if (maxLen > 0) {
+    const chars = Array.from(title)
+    if (chars.length > maxLen) title = chars.slice(0, maxLen).join('').replace(/[\s.\-_·:：]+$/g, '')
+  }
+  if (!title) title = rawStem
+  const short = se ? `${title}${se}` : title
+  const cloud = String(cfg.cloudLabel || '').trim() || fallbackCloud
+  const vars: Record<string, string> = { stem: rawStem, name: sampleFile, ext, title, short, se, season, episode, year, quality, cloud, storage: cloud, driver: 'pan123' }
+  const tpl = String(cfg.pattern ?? '').trim() || '{stem}.strm'
+  let out = tpl.replace(/\{([^}]*)\}/g, (_m, inner: string) => {
+    const parts = inner.split(',')
+    let prefix = '', body = '', suffix = ''
+    if (parts.length === 1) body = parts[0].trim()
+    else if (parts.length === 2) { prefix = parts[0]; body = parts[1].trim() }
+    else { prefix = parts[0]; body = parts[1].trim(); suffix = parts.slice(2).join(',') }
+    const val = (vars[body] || '').trim()
+    return val ? `${prefix}${val}${suffix}` : ''
+  }).replace(/[\\/]/g, '_').trim()
+  if (!out || out === '.' || out === '..') out = `${rawStem}.strm`
+  if (!out.toLowerCase().endsWith('.strm')) out += '.strm'
+  return out
+}
 
 export const STRM_MODE_INFO: Record<'fileid' | 'path' | 'direct' | 'custom', { label: string; short: string; desc: string; example: string }> = {
   fileid: {
@@ -670,7 +729,7 @@ const initialExtensions: ExtensionItem[] = [
   { id: 'ext_fnos', name: '飞牛影视刷新', desc: '任务完成后通知飞牛影视增量扫描指定媒体库目录', enabled: true, fields: [{ k: 'debounce', label: '重复通知合并等待（秒）', val: '8' }, { k: 'host', label: '飞牛影视地址（可选）', val: '' }, { k: 'token', label: '访问令牌（可选）', val: '' }] },
   { id: 'ext_iso', name: 'Infuse ISO 兼容', desc: '将蓝光原盘镜像输出为 .iso.strm，避免签名参数干扰 Infuse 识别', enabled: true, fields: [{ k: 'suffix', label: 'ISO 输出后缀', val: '.iso.strm' }, { k: 'stripSignQuery', label: '避开签名参数干扰', type: 'bool', val: true }] },
   { id: 'ext_skip', name: '文件名关键词过滤', desc: '支持排除或仅保留双模式与正则匹配，作用于目录、视频和伴随文件', enabled: true, fields: [{ k: 'mode', label: '匹配模式（exclude 为排除 / include 为仅保留）', val: 'exclude' }, { k: 'words', label: '关键词列表', val: '预告片, 花絮, Sample, 广告, QQ群' }, { k: 'useRegex', label: '启用正则', type: 'bool', val: false }] },
-  { id: 'ext_name', name: '自定义 STRM 文件名', desc: '自定义输出文件名格式，如 {stem}.strm（片名）或 {stem}.{ext}.strm（含原后缀）', enabled: false, fields: [{ k: 'pattern', label: '文件名模板', val: '{stem}.strm' }] },
+  { id: 'ext_name', name: 'STRM 重命名', desc: '缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm），支持自定义模板', enabled: false, fields: [{ k: 'pattern', label: '文件名模板（例如 {short}{(,cloud,)}.strm 或 {short}{-,cloud}.strm）', val: '{stem}.strm' }, { k: 'cloudLabel', label: '自定义网盘标签（留空自动识别来源存储，如 123pan / 光鸭）', val: '' }, { k: 'maxTitleLen', label: '片名最大字数（0 不截断）', val: '24' }, { k: 'stripEnglishAlias', label: '缩短中文片名时去除附带英文译名', type: 'bool', val: true }] },
   { id: 'ext_delay', name: '任务请求延时', desc: '在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控', enabled: true, fields: [{ k: 'minMs', label: '最小延时（毫秒）', val: '180' }, { k: 'maxMs', label: '最大延时（毫秒）', val: '420' }] },
   { id: 'ext_scan', name: '高级扫描过滤设置', desc: '覆盖全局视频后缀、伴随文件后缀与大小上下限（.cas 秒传文件不受限制）', enabled: false, fields: [{ k: 'mediaExts', label: '视频文件后缀', val: '' }, { k: 'copyExts', label: '伴随文件后缀', val: '' }, { k: 'minSizeMB', label: '最小体积（MB）', val: '0' }, { k: 'maxSizeMB', label: '最大体积（MB）', val: '0' }, { k: 'ignoreRegex', label: '排除路径正则', val: '(^|/)@eaDir($|/)' }] },
   { id: 'ext_thumb', name: '提取视频封面', desc: '优先下载网盘缩略图，无图时调用 ffmpeg 截取视频画面作封面', enabled: false, fields: [{ k: 'preferCloudThumb', label: '优先使用网盘缩略图', type: 'bool', val: true }, { k: 'ffmpegFallback', label: '无缩略图时调用 ffmpeg 抽帧', type: 'bool', val: true }, { k: 'sec', label: '截取时间点（秒）', val: '12' }, { k: 'width', label: '输出宽度', val: '640' }, { k: 'template', label: '封面文件名模板', val: '{name}.jpg' }] },

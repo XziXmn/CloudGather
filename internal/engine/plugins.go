@@ -285,8 +285,76 @@ func SanitizeRemoteFilename(ctx context.Context, drv storage.Driver, entry stora
 	return entry, true, nil
 }
 
+// StrmNameContext supplies source storage metadata & relative path for smart STRM renaming.
+type StrmNameContext struct {
+	StorageName string
+	DriverType  string
+	RelPath     string
+}
+
+var seasonDirRe = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季|specials?)$`)
+var pureEpTitleRe = regexp.MustCompile(`(?i)^(?:s\d{1,2}e\d{1,3}|e[p]?\d{1,3}|\d{1,3}|第\s*\d{1,3}\s*[集话話])$`)
+
+func resolveCloudLabel(ctx StrmNameContext, custom string) string {
+	clean := func(s string) string {
+		s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\\", "_"), "/", "_"))
+		return s
+	}
+	if c := clean(custom); c != "" {
+		return c
+	}
+	switch strings.ToLower(strings.TrimSpace(ctx.DriverType)) {
+	case "pan123":
+		return "123pan"
+	case "guangya":
+		return "光鸭"
+	case "openlist":
+		if sn := clean(ctx.StorageName); sn != "" {
+			return sn
+		}
+		return "openlist"
+	case "webdav":
+		if sn := clean(ctx.StorageName); sn != "" {
+			return sn
+		}
+		return "webdav"
+	case "local":
+		if sn := clean(ctx.StorageName); sn != "" {
+			return sn
+		}
+		return "local"
+	default:
+		return clean(ctx.StorageName)
+	}
+}
+
+func inferTitleFromRelPath(relPath string) string {
+	dir := path.Dir(strings.ReplaceAll(relPath, "\\", "/"))
+	for i := 0; i < 4; i++ {
+		if dir == "" || dir == "." || dir == "/" {
+			return ""
+		}
+		base := strings.TrimSpace(path.Base(dir))
+		if base != "" && base != "." && base != "/" && !seasonDirRe.MatchString(base) {
+			return base
+		}
+		parent := path.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
 // BuildStrmFilename formats the output .strm filename respecting ext_name and ext_iso.
 func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) string {
+	return BuildStrmFilenameWithContext(videoName, StrmNameContext{}, namePlugin, isoPlugin)
+}
+
+// BuildStrmFilenameWithContext formats output .strm filename with smart shortening,
+// cloud drive tag variables ({cloud}/{storage}/{driver}), and conditional magic templates.
+func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlugin, isoPlugin ResolvedPlugin) string {
 	ext := filepath.Ext(videoName)
 	extNoDot := strings.TrimPrefix(strings.ToLower(ext), ".")
 	stem := strings.TrimSpace(strings.TrimSuffix(videoName, ext))
@@ -301,29 +369,97 @@ func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) s
 		return filepath.Base(s)
 	}
 
-	if isISO && isoPlugin.Enabled {
+	isoSuffix := ".iso.strm"
+	if isoPlugin.Enabled {
 		sfx := strings.TrimSpace(cfgStr(isoPlugin.Config, "suffix", ".iso.strm"))
-		if sfx == "" {
-			sfx = ".iso.strm"
+		if sfx != "" {
+			if !strings.HasPrefix(sfx, ".") {
+				sfx = "." + sfx
+			}
+			isoSuffix = sfx
 		}
-		if !strings.HasPrefix(sfx, ".") {
-			sfx = "." + sfx
-		}
-		return sanitizeOut(stem + sfx)
+	}
+
+	if isISO && isoPlugin.Enabled && !namePlugin.Enabled {
+		return sanitizeOut(stem + isoSuffix)
 	}
 
 	if namePlugin.Enabled {
 		pattern := strings.TrimSpace(cfgStr(namePlugin.Config, "pattern", "{stem}.strm"))
 		if pattern != "" {
-			out := strings.ReplaceAll(pattern, "{stem}", stem)
-			out = strings.ReplaceAll(out, "{name}", strings.TrimSpace(videoName))
-			out = strings.ReplaceAll(out, "{ext}", extNoDot)
+			rawTitle, year, season, episode, quality := ParseMediaInfo(videoName)
+			if strings.TrimSpace(rawTitle) == "" || pureEpTitleRe.MatchString(strings.TrimSpace(rawTitle)) {
+				if fallbackDir := inferTitleFromRelPath(ctx.RelPath); fallbackDir != "" {
+					if dirTitle, dirYear, _, _, _ := ParseMediaInfo(fallbackDir + ".mkv"); dirTitle != "" {
+						rawTitle = dirTitle
+						if year == "" {
+							year = dirYear
+						}
+					} else {
+						rawTitle = fallbackDir
+					}
+				}
+			}
+			stripEn := cfgBool(namePlugin.Config, "stripEnglishAlias", true)
+			maxLen := cfgInt(namePlugin.Config, "maxTitleLen", 24)
+			if maxLen < 0 {
+				maxLen = 0
+			}
+			shortTitle := ShortenMediaTitle(rawTitle, stripEn, maxLen)
+			if shortTitle == "" {
+				shortTitle = stem
+			}
+			se := ""
+			seasonStr := ""
+			epStr := ""
+			if episode > 0 {
+				if season <= 0 {
+					season = 1
+				}
+				seasonStr = fmt.Sprintf("%02d", season)
+				epStr = fmt.Sprintf("%02d", episode)
+				se = fmt.Sprintf("S%sE%s", seasonStr, epStr)
+			}
+			shortName := shortTitle
+			if se != "" {
+				shortName = shortTitle + se
+			}
+			cloud := resolveCloudLabel(ctx, cfgStr(namePlugin.Config, "cloudLabel", ""))
+			vars := map[string]string{
+				"stem":    stem,
+				"name":    strings.TrimSpace(videoName),
+				"ext":     extNoDot,
+				"title":   shortTitle,
+				"short":   shortName,
+				"se":      se,
+				"season":  seasonStr,
+				"episode": epStr,
+				"year":    year,
+				"quality": quality,
+				"cloud":   cloud,
+				"storage": strings.TrimSpace(ctx.StorageName),
+				"driver":  strings.TrimSpace(ctx.DriverType),
+			}
+			out := RenderMagicTemplate(pattern, vars)
 			out = sanitizeOut(out)
-			if !strings.HasSuffix(strings.ToLower(out), ".strm") {
+			if isISO && isoPlugin.Enabled {
+				low := strings.ToLower(out)
+				if strings.HasSuffix(low, ".strm") {
+					out = out[:len(out)-len(".strm")]
+				}
+				low = strings.ToLower(out)
+				if strings.HasSuffix(low, ".iso") {
+					out = out[:len(out)-len(".iso")]
+				}
+				out = sanitizeOut(out + isoSuffix)
+			} else if !strings.HasSuffix(strings.ToLower(out), ".strm") {
 				out += ".strm"
 			}
 			return out
 		}
+	}
+	if isISO && isoPlugin.Enabled {
+		return sanitizeOut(stem + isoSuffix)
 	}
 	return sanitizeOut(stem + ".strm")
 }

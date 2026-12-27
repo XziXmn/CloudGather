@@ -23,7 +23,7 @@ import {
   type AppIconComponent,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
-import { useApp } from '@/data/store'
+import { STRM_RENAME_PRESETS, previewStrmRename, useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import { copyText, cn } from '@/lib/utils'
 import {
@@ -857,6 +857,49 @@ body = '''
         {activeExtDraft && (
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
             <p className="text-[12.5px] text-muted-foreground">{activeExtDraft.desc}</p>
+            {activeExtDraft.id === 'ext_name' && (() => {
+              const fm = Object.fromEntries(activeExtDraft.fields.map(f => [f.k, f.val]))
+              const setField = (key: string, val: any) =>
+                setActiveExtDraft(d => d ? { ...d, fields: d.fields.map(fd => (fd.k === key ? { ...fd, val } : fd)) } : null)
+              const tvSample = '[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv'
+              const mvSample = '沙丘2.Dune.Part.Two.2024.2160p.REMUX.mkv'
+              const pvCfg = {
+                pattern: String(fm.pattern ?? '{stem}.strm'),
+                cloudLabel: String(fm.cloudLabel ?? ''),
+                maxTitleLen: String(fm.maxTitleLen ?? '24'),
+                stripEnglishAlias: Boolean(fm.stripEnglishAlias ?? true),
+              }
+              return (
+                <div className="space-y-2.5 rounded-xl border border-border bg-subtle/60 p-3.5">
+                  <div className="text-[12px] font-medium text-muted-foreground">一键预设模板</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {STRM_RENAME_PRESETS.map(p => (
+                      <KButton
+                        key={p.pattern}
+                        variant={String(fm.pattern || '') === p.pattern ? 'primary' : 'outline'}
+                        size="sm"
+                        onClick={() => setField('pattern', p.pattern)}
+                      >
+                        {p.label}
+                      </KButton>
+                    ))}
+                  </div>
+                  <div className="space-y-1.5 border-t border-border/70 pt-2.5 text-[12px]">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">剧集预览</span>
+                      <code className="break-all text-right font-mono text-foreground">{previewStrmRename(tvSample, pvCfg, '123pan')}</code>
+                    </div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="shrink-0 text-muted-foreground">电影预览</span>
+                      <code className="break-all text-right font-mono text-foreground">{previewStrmRename(mvSample, pvCfg, '123pan')}</code>
+                    </div>
+                    <div className="pt-1 text-[11px] leading-relaxed text-muted-foreground">
+                      可用变量：<code className="font-mono">{'{short}'}</code> 缩短片名+集号 · <code className="font-mono">{'{title}'}</code> 片名 · <code className="font-mono">{'{se}'}</code> 季集 · <code className="font-mono">{'{year}'}</code> 年份 · <code className="font-mono">{'{cloud}'}</code> 网盘标签 · <code className="font-mono">{'{stem}'}</code> 原名。括号语法 <code className="font-mono">{'{(,cloud,)}'}</code> 仅在值非空时追加前后缀。
+                    </div>
+                  </div>
+                </div>
+              )
+            })()}
             <div className="space-y-3">
               {activeExtDraft.fields.map((f, idx) =>
                 f.type === 'bool' ? (

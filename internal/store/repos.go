@@ -662,7 +662,12 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "onlyNonChinese", Label: "仅处理非中文条目", Type: "bool", Val: boolDefault(cfg["onlyNonChinese"], true)},
 		}
 	case "ext_name":
-		return []PluginField{{Key: "pattern", Label: "文件名模板（例如 {stem}.strm 或 {stem}.{ext}.strm）", Val: strDefault(cfg["pattern"], "{stem}.strm")}}
+		return []PluginField{
+			{Key: "pattern", Label: "文件名模板（例如 {short}{(,cloud,)}.strm 或 {short}{-,cloud}.strm）", Val: strDefault(cfg["pattern"], "{stem}.strm")},
+			{Key: "cloudLabel", Label: "自定义网盘标签（留空自动识别来源存储，如 123pan / 光鸭）", Val: strDefault(cfg["cloudLabel"], "")},
+			{Key: "maxTitleLen", Label: "片名最大字数（0 不截断）", Val: strDefault(cfg["maxTitleLen"], "24")},
+			{Key: "stripEnglishAlias", Label: "缩短中文片名时去除附带英文译名", Type: "bool", Val: boolDefault(cfg["stripEnglishAlias"], true)},
+		}
 	case "ext_clean":
 		return []PluginField{
 			{Key: "replace", Label: "非法字符替换为", Val: strDefault(cfg["replace"], "_")},

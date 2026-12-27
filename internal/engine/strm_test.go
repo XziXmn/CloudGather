@@ -720,3 +720,124 @@ func TestWorkflowV2NodeIOAndPerNodeModifiers(t *testing.T) {
 		t.Fatalf("downstream prev node must skip when upstream failed: %+v", recFail)
 	}
 }
+
+func TestStrmRenameShortenAndCloudTag(t *testing.T) {
+	ctx123 := StrmNameContext{StorageName: "123 云盘", DriverType: "pan123", RelPath: "龙门镖局/S01/video.mkv"}
+	noISO := ResolvedPlugin{ID: "ext_iso", Enabled: false}
+	withISO := ResolvedPlugin{ID: "ext_iso", Enabled: true, Config: map[string]any{"suffix": ".iso.strm"}}
+
+	cases := []struct {
+		name      string
+		video     string
+		ctx       StrmNameContext
+		nameCfg   map[string]any
+		isoPlugin ResolvedPlugin
+		want      string
+	}{
+		{
+			name:    "tv paren cloud",
+			video:   "[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "龙门镖局S01E01(123pan).strm",
+		},
+		{
+			name:    "tv dash cloud",
+			video:   "[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{-,cloud}.strm", "stripEnglishAlias": true, "maxTitleLen": "24"},
+			want:    "龙门镖局S01E01-123pan.strm",
+		},
+		{
+			name:    "chinese ep + custom cloudLabel",
+			video:   "龙门镖局 第02集 2160p.mkv",
+			ctx:     StrmNameContext{StorageName: "光鸭云盘", DriverType: "guangya"},
+			nameCfg: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "光鸭"},
+			want:    "龙门镖局S01E02(光鸭).strm",
+		},
+		{
+			name:    "pure episode name falls back to parent dir",
+			video:   "S01E03.mkv",
+			ctx:     StrmNameContext{StorageName: "123 云盘", DriverType: "pan123", RelPath: "龙门镖局/Season 01/S01E03.mkv"},
+			nameCfg: map[string]any{"pattern": "{short}{-,cloud}.strm"},
+			want:    "龙门镖局S01E03-123pan.strm",
+		},
+		{
+			name:    "movie omits empty se cleanly",
+			video:   "沙丘2.Dune.Part.Two.2024.2160p.REMUX.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{title}{(,year,)}{se}{-,cloud}.strm", "stripEnglishAlias": true},
+			want:    "沙丘2(2024)-123pan.strm",
+		},
+		{
+			name:    "maxTitleLen rune truncation",
+			video:   "非常非常非常长的中文电影名称.2024.1080p.mkv",
+			ctx:     ctx123,
+			nameCfg: map[string]any{"pattern": "{short}{-,cloud}.strm", "maxTitleLen": "6"},
+			want:    "非常非常非常-123pan.strm",
+		},
+		{
+			name:      "iso keeps iso.strm suffix",
+			video:     "阿凡达.Avatar.2009.2160p.iso",
+			ctx:       ctx123,
+			nameCfg:   map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true},
+			isoPlugin: withISO,
+			want:      "阿凡达(123pan).iso.strm",
+		},
+	}
+
+	for _, tc := range cases {
+		isoP := tc.isoPlugin
+		if isoP.ID == "" {
+			isoP = noISO
+		}
+		got := BuildStrmFilenameWithContext(tc.video, tc.ctx, ResolvedPlugin{ID: "ext_name", Enabled: true, Config: tc.nameCfg}, isoP)
+		if got != tc.want {
+			t.Errorf("[%s] got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// End-to-end Runner.Run test verifying generated .strm file on disk uses shortened name + cloud label
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	dstDir := filepath.Join(dir, "dst")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, "[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv"), []byte("v"), 0o644)
+
+	db, err := store.Open(filepath.Join(dir, "ren.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "123云盘", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "STRM输出", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+	p, err := db.SavePipeline(store.Pipeline{
+		Name: "Shorten Test", Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID: "n_strm", Type: "strm_gen", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: srcSt.ID, Path: "/"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: dstSt.ID, Path: "/"},
+					Config: map[string]any{"format": "path", "structure": "tree", "updateMode": "incremental"},
+					Modifiers: []store.WorkflowModifier{
+						{ID: "m_ren", Type: "strm_rename", Enabled: true, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "123pan", "stripEnglishAlias": true, "maxTitleLen": "24"}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(db, nil)
+	rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true)
+	if err != nil || rec.OK != 1 || rec.Fail > 0 {
+		t.Fatalf("runner failed: rec=%+v err=%v", rec, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "龙门镖局S01E01(123pan).strm")); err != nil {
+		t.Fatalf("expected 龙门镖局S01E01(123pan).strm on disk: %v", err)
+	}
+}

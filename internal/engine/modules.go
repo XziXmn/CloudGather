@@ -142,14 +142,17 @@ func ModuleCatalog() []ModuleDescriptor {
 		},
 		{
 			Type:          "strm_rename",
-			Name:          "STRM 命名",
-			Short:         "STRM 命名",
+			Name:          "STRM 重命名",
+			Short:         "STRM 重命名",
 			Category:      "rules",
 			CategoryLabel: "命名与规则",
-			Desc:          "自定义输出的 STRM 文件名格式（如 {stem}.strm）",
+			Desc:          "缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm）",
 			Icon:          "FileCode",
 			DefaultConfig: map[string]any{
-				"pattern": "{stem}.strm",
+				"pattern":           "{short}{(,cloud,)}.strm",
+				"cloudLabel":        "",
+				"maxTitleLen":       "24",
+				"stripEnglishAlias": true,
 			},
 		},
 		{

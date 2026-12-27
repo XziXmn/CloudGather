@@ -6,13 +6,17 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 var (
-	magicVarRe = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe       = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|(?:^|[\s\-_\[\(])E[Pp]?(\d{1,3})(?:$|[\s\-_\]\)])|[\s\-_]\s*(\d{1,2})\s*[\s\-_](?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC))`)
-	yearRe     = regexp.MustCompile(`(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)`)
-	qualityRe  = regexp.MustCompile(`(?i)(2160p|4K|1080p|720p|480p|REMUX)`)
+	magicVarRe      = regexp.MustCompile(`\{([^}]*)\}`)
+	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s\-_\[\(])E[Pp]?(\d{1,3})(?:$|[\s\-_\]\)])|[\s\-_]\s*(\d{1,2})\s*[\s\-_](?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC))`)
+	yearRe          = regexp.MustCompile(`(?:^|[^\d])((?:19|20)\d{2})(?:[^\d]|$)`)
+	qualityRe       = regexp.MustCompile(`(?i)(2160p|4K|1080p|720p|480p|REMUX)`)
+	noisePrefixRe   = regexp.MustCompile(`^(?:\[[^\]]*\]|【[^】]*】)\s*`)
+	noiseTokenRe    = regexp.MustCompile(`(?i)[\.\s_-]*(?:S\d{1,2}E\d{1,3}|第\s*\d{1,3}\s*[集话話]|WEB[- ]?DL|WEBRip|BluRay|BDRip|HDR10\+?|HDR|DV|Dolby|Atmos|TrueHD|DTS(?:-HD)?|AAC|DDP\d?\.\d?|AC3|FLAC|H\.?26[45]|x26[45]|HEVC|AVC|10bit|2160p|1080p|720p|480p|4K|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|19\d{2}|20\d{2}).*`)
+	cjkLatinSplitRe = regexp.MustCompile(`^([\p{Han}][\p{Han}0-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
 )
 
 // RenderMagicTemplate expands {prefix,var:pad,suffix} expressions cleanly.
@@ -57,8 +61,14 @@ func RenderMagicTemplate(tpl string, vars map[string]string) string {
 func ParseMediaInfo(filename string) (title, year string, season, episode int, quality string) {
 	ext := filepath.Ext(filename)
 	stem := strings.TrimSuffix(filename, ext)
-	// Remove leading release group tags like [Nekomoe]
-	stem = regexp.MustCompile(`^\[[^\]]+\]\s*`).ReplaceAllString(stem, "")
+	// Remove leading release group tags like [Nekomoe] or 【压制组】
+	for {
+		next := noisePrefixRe.ReplaceAllString(stem, "")
+		if next == stem {
+			break
+		}
+		stem = next
+	}
 	if m := qualityRe.FindStringSubmatch(stem); len(m) > 1 {
 		quality = strings.ToLower(m[1])
 		if quality == "4k" {
@@ -78,14 +88,58 @@ func ParseMediaInfo(filename string) (title, year string, season, episode int, q
 		} else if m[4] != "" {
 			season = 1
 			episode, _ = strconv.Atoi(m[4])
+		} else if m[5] != "" {
+			season = 1
+			episode, _ = strconv.Atoi(m[5])
 		}
 	}
-	clean := regexp.MustCompile(`(?i)[\.\s_-]*(S\d{1,2}E\d{1,3}|2160p|1080p|720p|480p|REMUX|x264|x265|HEVC|19\d{2}|20\d{2}).*`).ReplaceAllString(stem, "")
+	clean := noiseTokenRe.ReplaceAllString(stem, "")
 	clean = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(clean, ".", " "), "_", " "))
 	if clean == "" {
 		clean = stem
 	}
 	return clean, year, season, episode, quality
+}
+
+// ShortenMediaTitle trims release noise, optional trailing English subtitle after a Chinese main title,
+// and enforces a safe rune-level max length.
+func ShortenMediaTitle(rawTitle string, stripEnglishAlias bool, maxRunes int) string {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(rawTitle, ".", " "), "_", " "))
+	for {
+		next := noisePrefixRe.ReplaceAllString(s, "")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	s = strings.TrimSpace(noiseTokenRe.ReplaceAllString(s, ""))
+	// Collapse repeated spaces
+	s = strings.Join(strings.Fields(s), " ")
+	if stripEnglishAlias && hasHanRune(s) {
+		if m := cjkLatinSplitRe.FindStringSubmatch(s); len(m) > 1 {
+			cand := strings.Trim(strings.TrimSpace(m[1]), " .-_·:：—")
+			if cand != "" {
+				s = cand
+			}
+		}
+	}
+	s = strings.Trim(s, " .-_·:：")
+	if maxRunes > 0 {
+		rs := []rune(s)
+		if len(rs) > maxRunes {
+			s = strings.Trim(string(rs[:maxRunes]), " .-_·:：")
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func hasHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // RenamePreviewRow represents one file diff in the 4-mode batch renamer.

@@ -36,9 +36,11 @@ import {
   MODIFIERS_BY_NODE,
   MODULE_CATALOG,
   STRM_MODE_INFO,
+  STRM_RENAME_PRESETS,
   makeDefaultTask,
   normalizePipeline,
   normalizeWorkflowFromTask,
+  previewStrmRename,
   projectTaskFromWorkflow,
   useApp,
   type ModuleDef,
@@ -1155,28 +1157,62 @@ export function TaskModal() {
             </div>
           )}
 
-          {activeModObj.type === 'strm_rename' && (
-            <div className="space-y-3">
-              <KInput className="font-mono text-[12px]" value={activeModObj.config.pattern ?? '{stem}.strm'} onChange={e => updateModCfg({ pattern: e.target.value })} />
-              <div className="flex flex-wrap gap-1.5">
-                {['{stem}.strm', '{stem}.{ext}.strm', '{name}.strm'].map(pat => (
-                  <KButton key={pat} variant="outline" size="sm" onClick={() => updateModCfg({ pattern: pat })}>
-                    <span className="font-mono">{pat}</span>
-                  </KButton>
-                ))}
+          {activeModObj.type === 'strm_rename' && (() => {
+            const ownerStId = activeNodeObj?.input?.mode === 'explicit' ? activeNodeObj.input.storageId : ''
+            const ownerSt = storages.find(s => s.id === ownerStId)
+            const autoCloud = ownerSt?.type === 'pan123' ? '123pan' : ownerSt?.type === 'guangya' ? '光鸭' : (ownerSt?.name || '123pan')
+            const pvCfg = {
+              pattern: String(activeModObj.config.pattern ?? '{short}{(,cloud,)}.strm'),
+              cloudLabel: String(activeModObj.config.cloudLabel ?? ''),
+              maxTitleLen: activeModObj.config.maxTitleLen ?? '24',
+              stripEnglishAlias: activeModObj.config.stripEnglishAlias !== false,
+            }
+            const tvSample = '[高清组] 龙门镖局.Longmen.Express.2013.S01E01.2160p.WEB-DL.H265.mkv'
+            const mvSample = '沙丘2.Dune.Part.Two.2024.2160p.REMUX.mkv'
+            return (
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {STRM_RENAME_PRESETS.map(p => (
+                    <KButton
+                      key={p.pattern}
+                      variant={pvCfg.pattern === p.pattern ? 'primary' : 'outline'}
+                      size="sm"
+                      onClick={() => updateModCfg({ pattern: p.pattern })}
+                    >
+                      {p.label}
+                    </KButton>
+                  ))}
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[12px] text-muted-foreground">文件名模板</label>
+                  <KInput className="font-mono text-[12px]" value={pvCfg.pattern} onChange={e => updateModCfg({ pattern: e.target.value })} />
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[12px] text-muted-foreground">网盘标签（留空自动：{autoCloud}）</label>
+                    <KInput value={pvCfg.cloudLabel} placeholder={autoCloud} onChange={e => updateModCfg({ cloudLabel: e.target.value })} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12px] text-muted-foreground">片名最大字数（0 不截断）</label>
+                    <KInput type="number" min={0} max={80} className="num" value={String(pvCfg.maxTitleLen)} onChange={e => updateModCfg({ maxTitleLen: e.target.value })} />
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+                  <SwitchRow title="中文片名去除附带英文译名" checked={pvCfg.stripEnglishAlias} onCheckedChange={v => updateModCfg({ stripEnglishAlias: v })} />
+                </div>
+                <div className="space-y-1.5 rounded-lg border border-border bg-subtle px-3 py-2.5 text-[12px]">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="shrink-0 text-muted-foreground">剧集预览</span>
+                    <code className="break-all text-right font-mono text-foreground">{previewStrmRename(tvSample, pvCfg, autoCloud)}</code>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="shrink-0 text-muted-foreground">电影预览</span>
+                    <code className="break-all text-right font-mono text-foreground">{previewStrmRename(mvSample, pvCfg, autoCloud)}</code>
+                  </div>
+                </div>
               </div>
-              <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
-                预览：<code className="font-mono text-foreground">{(() => {
-                  let out = (String(activeModObj.config.pattern ?? '').trim() || '{stem}.strm')
-                    .replaceAll('{stem}', 'Dune.2024')
-                    .replaceAll('{ext}', 'mkv')
-                    .replaceAll('{name}', 'Dune.2024.mkv')
-                  if (!out.toLowerCase().endsWith('.strm')) out += '.strm'
-                  return out
-                })()}</code>
-              </div>
-            </div>
-          )}
+            )
+          })()}
 
           {activeModObj.type === 'strm_rewrite' && (
             <div className="space-y-3">
