@@ -35,18 +35,30 @@ type cacheItem struct {
 	expiresAt time.Time
 }
 
-// Stats captures live 302 gateway, MediaWarp reverse proxy, image cache, and subtitle metrics.
+// ProxyInstanceStatus exposes live listening state of one playback reverse-proxy instance.
+type ProxyInstanceStatus struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	ListenAddr string `json:"listenAddr"`
+	Upstream   string `json:"upstream"`
+	ServerType string `json:"serverType,omitempty"`
+	Running    bool   `json:"running"`
+	Error      string `json:"error,omitempty"`
+}
+
+// Stats captures live STRM proxy, multi-port playback reverse proxy, image cache, and subtitle metrics.
 type Stats struct {
-	TotalRequests      int64  `json:"totalRequests"`
-	CacheHits          int64  `json:"cacheHits"`
-	CacheMisses        int64  `json:"cacheMisses"`
-	CacheHitRate       string `json:"cacheHitRate"`
-	Redirected302      int64  `json:"redirected302"`
-	BlockedClients     int64  `json:"blockedClients"`
-	ProxyRunning       bool   `json:"proxyRunning"`
-	ProxyListenAddr    string `json:"proxyListenAddr"`
-	ProxyUpstream      string `json:"proxyUpstream"`
-	SavedAPICalls      int64  `json:"savedApiCalls"`
+	TotalRequests      int64                 `json:"totalRequests"`
+	CacheHits          int64                 `json:"cacheHits"`
+	CacheMisses        int64                 `json:"cacheMisses"`
+	CacheHitRate       string                `json:"cacheHitRate"`
+	Redirected302      int64                 `json:"redirected302"`
+	BlockedClients     int64                 `json:"blockedClients"`
+	ProxyRunning       bool                  `json:"proxyRunning"`
+	ProxyListenAddr    string                `json:"proxyListenAddr"`
+	ProxyUpstream      string                `json:"proxyUpstream"`
+	ProxyInstances     []ProxyInstanceStatus `json:"proxyInstances"`
+	SavedAPICalls      int64                 `json:"savedApiCalls"`
 	ImageMemHits       int64  `json:"imageMemHits"`
 	ImageDiskHits      int64  `json:"imageDiskHits"`
 	ImageMisses        int64  `json:"imageMisses"`
@@ -91,10 +103,11 @@ type Service struct {
 	blocked       atomic.Int64
 	subTranscoded atomic.Int64
 
-	proxyLifeMu sync.Mutex
-	proxyMu     sync.Mutex
-	proxyServer *http.Server
-	proxyAddr   string
+	proxyLifeMu  sync.Mutex
+	proxyMu      sync.Mutex
+	proxyServers map[string]*http.Server
+	proxyAddrs   map[string]string
+	proxyStatus  map[string]ProxyInstanceStatus
 }
 
 var mediaWarpURLQueryRe = regexp.MustCompile(`https?://[^\s"']+`)
@@ -289,8 +302,17 @@ func (s *Service) lookupMediaSource(keys ...string) string {
 
 func (s *Service) Stats() Stats {
 	s.proxyMu.Lock()
-	running := s.proxyServer != nil
-	addr := s.proxyAddr
+	anyRunning := len(s.proxyServers) > 0
+	addrs := make([]string, 0, len(s.proxyAddrs))
+	for _, a := range s.proxyAddrs {
+		if a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	instStatuses := make([]ProxyInstanceStatus, 0, len(s.proxyStatus))
+	for _, st := range s.proxyStatus {
+		instStatuses = append(instStatuses, st)
+	}
 	s.proxyMu.Unlock()
 	mw, _ := s.db.GetMediaWarpSettings()
 
@@ -309,9 +331,10 @@ func (s *Service) Stats() Stats {
 		CacheHitRate:       rate,
 		Redirected302:      s.redirected302.Load(),
 		BlockedClients:     s.blocked.Load(),
-		ProxyRunning:       running,
-		ProxyListenAddr:    addr,
+		ProxyRunning:       anyRunning,
+		ProxyListenAddr:    strings.Join(addrs, ", "),
 		ProxyUpstream:      mw.ProxyUpstream,
+		ProxyInstances:     instStatuses,
 		SavedAPICalls:      hits,
 		ImageMemHits:       imgStats.MemHits,
 		ImageDiskHits:      imgStats.DiskHits,
@@ -633,11 +656,25 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 
 /* ---------------- MediaWarp Reverse Proxy ---------------- */
 
-// SyncProxy starts, stops, or restarts the MediaWarp reverse proxy to match settings.
+// SyncProxy starts, stops, or restarts all configured playback reverse-proxy instances.
 func (s *Service) SyncProxy() error {
 	mw, err := s.db.GetMediaWarpSettings()
 	if err != nil {
 		return err
+	}
+	if len(mw.ProxyInstances) > 0 {
+		anyEnabled := false
+		for _, inst := range mw.ProxyInstances {
+			if inst.Enabled {
+				anyEnabled = true
+				break
+			}
+		}
+		if !anyEnabled {
+			s.StopProxy()
+			return nil
+		}
+		return s.StartProxy(mw)
 	}
 	if !mw.ProxyEnabled {
 		s.StopProxy()
@@ -646,29 +683,81 @@ func (s *Service) SyncProxy() error {
 	return s.StartProxy(mw)
 }
 
+func (s *Service) resolveProxyInstances(mw store.MediaWarpSettings) []store.ProxyInstance {
+	if len(mw.ProxyInstances) > 0 {
+		servers, _ := s.db.ListMediaServers()
+		srvMap := make(map[string]store.MediaServer, len(servers))
+		for _, srv := range servers {
+			srvMap[srv.ID] = srv
+		}
+		out := make([]store.ProxyInstance, 0, len(mw.ProxyInstances))
+		for i, inst := range mw.ProxyInstances {
+			if inst.ID == "" {
+				inst.ID = fmt.Sprintf("px_%d", i+1)
+			}
+			if inst.MediaServerID != "" {
+				if srv, ok := srvMap[inst.MediaServerID]; ok {
+					if strings.TrimSpace(inst.Upstream) == "" {
+						inst.Upstream = srv.Host
+					}
+					if inst.Name == "" {
+						inst.Name = srv.Name
+					}
+					if inst.ServerType == "" {
+						inst.ServerType = srv.Type
+					}
+				}
+			}
+			if inst.Bind == "" {
+				inst.Bind = strings.TrimSpace(mw.ProxyBind)
+			}
+			if inst.Bind == "" {
+				inst.Bind = "0.0.0.0"
+			}
+			if inst.Name == "" {
+				inst.Name = fmt.Sprintf("反代实例 %d", i+1)
+			}
+			out = append(out, inst)
+		}
+		return out
+	}
+	// Legacy single-instance fallback.
+	if mw.ProxyPort > 0 && strings.TrimSpace(mw.ProxyUpstream) != "" {
+		bind := strings.TrimSpace(mw.ProxyBind)
+		if bind == "" {
+			bind = "0.0.0.0"
+		}
+		return []store.ProxyInstance{{
+			ID:       "default",
+			Name:     "默认播放反代",
+			Enabled:  true,
+			Bind:     bind,
+			Port:     mw.ProxyPort,
+			Upstream: mw.ProxyUpstream,
+		}}
+	}
+	return nil
+}
+
 func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
-	target, err := url.Parse(mw.ProxyUpstream)
-	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-		return fmt.Errorf("无效的上游媒体服务器地址: %s", mw.ProxyUpstream)
-	}
 	s.ConfigureCaches(mw)
-	bind := strings.TrimSpace(mw.ProxyBind)
-	if bind == "" {
-		bind = "0.0.0.0"
-	}
-	addr := fmt.Sprintf("%s:%d", bind, mw.ProxyPort)
+	instances := s.resolveProxyInstances(mw)
 
 	// Serialize proxy lifecycle transitions cleanly without blocking Stats().
 	s.proxyLifeMu.Lock()
 	defer s.proxyLifeMu.Unlock()
 
 	s.proxyMu.Lock()
-	oldSrv := s.proxyServer
-	s.proxyServer = nil
-	s.proxyAddr = ""
+	oldServers := make([]*http.Server, 0, len(s.proxyServers))
+	for _, srv := range s.proxyServers {
+		oldServers = append(oldServers, srv)
+	}
+	s.proxyServers = make(map[string]*http.Server)
+	s.proxyAddrs = make(map[string]string)
+	s.proxyStatus = make(map[string]ProxyInstanceStatus)
 	s.proxyMu.Unlock()
 
-	if oldSrv != nil {
+	for _, oldSrv := range oldServers {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := oldSrv.Shutdown(ctx); err != nil {
 			_ = oldSrv.Close()
@@ -676,42 +765,116 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 		cancel()
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("监听端口 %s 失败: %w", addr, err)
+	if len(instances) == 0 {
+		return fmt.Errorf("未配置有效的播放反代实例")
 	}
-	srv := &http.Server{
-		Handler:           s.NewProxyHandler(target, mw),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	s.proxyMu.Lock()
-	s.proxyServer = srv
-	s.proxyAddr = ln.Addr().String()
-	s.proxyMu.Unlock()
-	go func() {
-		_ = srv.Serve(ln)
-		s.proxyMu.Lock()
-		if s.proxyServer == srv {
-			s.proxyServer = nil
-			s.proxyAddr = ""
+
+	usedPorts := make(map[int]string)
+	var errs []string
+	for _, inst := range instances {
+		st := ProxyInstanceStatus{
+			ID:         inst.ID,
+			Name:       inst.Name,
+			Upstream:   inst.Upstream,
+			ServerType: inst.ServerType,
+			Running:    false,
 		}
+		if !inst.Enabled {
+			s.proxyMu.Lock()
+			s.proxyStatus[inst.ID] = st
+			s.proxyMu.Unlock()
+			continue
+		}
+		target, err := url.Parse(strings.TrimSpace(inst.Upstream))
+		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+			st.Error = fmt.Sprintf("无效的上游地址: %s", inst.Upstream)
+			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.proxyMu.Lock()
+			s.proxyStatus[inst.ID] = st
+			s.proxyMu.Unlock()
+			continue
+		}
+		if inst.Port < 1 || inst.Port > 65535 {
+			st.Error = fmt.Sprintf("无效端口: %d", inst.Port)
+			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.proxyMu.Lock()
+			s.proxyStatus[inst.ID] = st
+			s.proxyMu.Unlock()
+			continue
+		}
+		addr := fmt.Sprintf("%s:%d", inst.Bind, inst.Port)
+		if prevName, dup := usedPorts[inst.Port]; dup {
+			st.Error = fmt.Sprintf("端口 %d 与「%s」冲突", inst.Port, prevName)
+			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.proxyMu.Lock()
+			s.proxyStatus[inst.ID] = st
+			s.proxyMu.Unlock()
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			st.Error = fmt.Sprintf("监听 %s 失败: %v", addr, err)
+			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.proxyMu.Lock()
+			s.proxyStatus[inst.ID] = st
+			s.proxyMu.Unlock()
+			continue
+		}
+		usedPorts[inst.Port] = inst.Name
+		srv := &http.Server{
+			Handler:           s.NewProxyHandler(target, mw),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		actualAddr := ln.Addr().String()
+		st.ListenAddr = actualAddr
+		st.Running = true
+		s.proxyMu.Lock()
+		s.proxyServers[inst.ID] = srv
+		s.proxyAddrs[inst.ID] = actualAddr
+		s.proxyStatus[inst.ID] = st
 		s.proxyMu.Unlock()
-	}()
+		instID := inst.ID
+		go func() {
+			_ = srv.Serve(ln)
+			s.proxyMu.Lock()
+			if s.proxyServers[instID] == srv {
+				delete(s.proxyServers, instID)
+				delete(s.proxyAddrs, instID)
+				if cur, ok := s.proxyStatus[instID]; ok {
+					cur.Running = false
+					s.proxyStatus[instID] = cur
+				}
+			}
+			s.proxyMu.Unlock()
+		}()
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "；"))
+	}
 	return nil
 }
 
 func (s *Service) StopProxy() {
+	s.proxyLifeMu.Lock()
+	defer s.proxyLifeMu.Unlock()
 	s.proxyMu.Lock()
-	srv := s.proxyServer
-	s.proxyServer = nil
-	s.proxyAddr = ""
+	oldServers := make([]*http.Server, 0, len(s.proxyServers))
+	for _, srv := range s.proxyServers {
+		oldServers = append(oldServers, srv)
+	}
+	s.proxyServers = make(map[string]*http.Server)
+	s.proxyAddrs = make(map[string]string)
+	for id, st := range s.proxyStatus {
+		st.Running = false
+		s.proxyStatus[id] = st
+	}
 	s.proxyMu.Unlock()
-	if srv != nil {
+	for _, srv := range oldServers {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			_ = srv.Close()
 		}
+		cancel()
 	}
 }
 

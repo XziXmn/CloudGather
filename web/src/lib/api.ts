@@ -1,5 +1,26 @@
 /* Cirro V2 REST & SSE Client (gracefully optional when running frontend standalone) */
 
+export interface ProxyInstance {
+  id: string
+  name: string
+  enabled: boolean
+  bind?: string
+  port: number
+  mediaServerId?: string
+  upstream: string
+  serverType?: string
+}
+
+export interface ProxyInstanceStatus {
+  id: string
+  name: string
+  listenAddr: string
+  upstream: string
+  serverType?: string
+  running: boolean
+  error?: string
+}
+
 export interface MediaWarpConfig {
   enabled: boolean
   signEnabled: boolean
@@ -11,6 +32,7 @@ export interface MediaWarpConfig {
   proxyBind?: string
   proxyPort: number
   proxyUpstream: string
+  proxyInstances?: ProxyInstance[]
   disableTranscode: boolean
   forceDirectPlay: boolean
   prewarm: boolean
@@ -48,6 +70,7 @@ export interface MediaWarpStats {
   proxyRunning: boolean
   proxyListenAddr: string
   proxyUpstream: string
+  proxyInstances?: ProxyInstanceStatus[]
   savedApiCalls: number
   imageMemHits: number
   imageDiskHits: number
@@ -163,6 +186,7 @@ export const api = {
     reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${id}/reconstruct-cache`, { method: 'POST' }),
   clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/clear-output`, { method: 'POST' }),
   listModules: () => reqJSON<TaskModuleDescriptor[]>('/api/v2/modules'),
+  getWorkflowSchema: () => reqJSON<any>('/api/v2/workflow/schema'),
 
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
   deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}`, { method: 'DELETE' }),

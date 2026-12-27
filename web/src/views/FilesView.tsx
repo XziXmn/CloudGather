@@ -40,6 +40,8 @@ export function FilesView() {
     backendOnline,
     setRoute,
     setSettingsTab,
+    setPluginsTab,
+    setOpenPluginId,
   } = useApp()
 
   const savedBrowse = (() => {
@@ -412,10 +414,10 @@ export function FilesView() {
                     <div>未配置 TMDB API 密钥，无法在线识别。</div>
                     <button
                       type="button"
-                      onClick={() => { setRenameOpen(false); setRoute('settings'); setSettingsTab('metadata') }}
+                      onClick={() => { setRenameOpen(false); setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
                       className="mt-1 font-medium underline"
                     >
-                      前往「设置 → 影视识别」填写密钥 →
+                      前往「插件 → 媒体刮削」填写密钥 →
                     </button>
                   </div>
                 )}

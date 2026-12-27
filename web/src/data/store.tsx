@@ -30,6 +30,48 @@ export interface TaskModule {
   config: Record<string, any>
 }
 
+export interface WorkflowEndpoint {
+  mode: 'explicit' | 'prev'
+  storageId?: string
+  path?: string
+}
+
+export interface WorkflowModifier {
+  id: string
+  type: TaskModuleType
+  enabled: boolean
+  config: Record<string, any>
+}
+
+export interface WorkflowNode {
+  id: string
+  type: TaskModuleType
+  enabled: boolean
+  input?: WorkflowEndpoint
+  output?: WorkflowEndpoint
+  config: Record<string, any>
+  modifiers?: WorkflowModifier[]
+}
+
+export interface WorkflowSpec {
+  version: 2
+  nodes: WorkflowNode[]
+}
+
+export const ACTION_NODE_TYPES: TaskModuleType[] = [
+  'file_sync',
+  'strm_gen',
+  'metadata_scrape',
+  'metadata_complete',
+  'metadata_zh',
+  'media_refresh',
+]
+
+export const MODIFIERS_BY_NODE: Partial<Record<TaskModuleType, TaskModuleType[]>> = {
+  file_sync: ['source_cleanup', 'filename_fix', 'keyword_filter', 'rate_limit'],
+  strm_gen: ['sidecar_sync', 'cover_extract', 'strm_rename', 'strm_rewrite', 'iso_compat', 'filename_fix', 'keyword_filter', 'rate_limit'],
+}
+
 export interface ModuleDef {
   type: TaskModuleType
   name: string
@@ -106,6 +148,7 @@ export interface TaskItem {
   name: string
   steps: TaskStep[]
   modules: TaskModule[]
+  workflow?: WorkflowSpec
   pluginOverrides?: Record<string, Record<string, any>>
   activeStep?: TaskStep
   enabled: boolean
@@ -618,6 +661,10 @@ const initialFilesTree: Record<string, FileEntry[]> = {
 }
 
 const initialExtensions: ExtensionItem[] = [
+  { id: 'ext_audit', name: '健康巡检', desc: '一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件', enabled: true, fields: [{ k: 'auditDir', label: '默认巡检子目录（留空扫根目录）', val: '' }] },
+  { id: 'ext_scrape', name: '媒体刮削', desc: '统一配置 TMDB / Bangumi 识别密钥、语言、代理与默认刮削规则', enabled: true, fields: [{ k: 'source', label: '默认识别源（tmdb / bangumi）', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'tmdbApiKey', label: 'TMDB API 密钥', val: '' }, { k: 'bangumiToken', label: 'Bangumi 访问令牌（可选）', val: '' }, { k: 'proxyUrl', label: '网络代理地址（国内访问 TMDB 建议配置）', val: '' }, { k: 'writeNfo', label: '默认写入标准 NFO 文件', type: 'bool', val: true }, { k: 'downloadPoster', label: '默认下载海报封面', type: 'bool', val: true }, { k: 'keepExisting', label: '保留已有刮削不覆盖', type: 'bool', val: true }] },
+  { id: 'ext_complete', name: '刮削补全', desc: '仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有刮削文件', enabled: true, fields: [{ k: 'source', label: '默认补全源（tmdb / bangumi）', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'fillNfo', label: '仅补缺 NFO 文件', type: 'bool', val: true }, { k: 'fillPoster', label: '仅补缺海报（poster.jpg）', type: 'bool', val: true }, { k: 'fillFanart', label: '仅补缺背景图（fanart.jpg）', type: 'bool', val: false }] },
+  { id: 'ext_zh', name: '元数据汉化', desc: '将已有英文 NFO 的标题与剧情简介替换为中文，保留原有评分与结构', enabled: true, fields: [{ k: 'lang', label: '目标中文区域（zh-CN / zh-TW）', val: 'zh-CN' }, { k: 'translateTitle', label: '汉化影片标题（title）', type: 'bool', val: true }, { k: 'translatePlot', label: '汉化剧情简介（plot）', type: 'bool', val: true }, { k: 'onlyNonChinese', label: '仅处理非中文条目', type: 'bool', val: true }] },
   { id: 'ext_rewrite', name: 'STRM 内容替换', desc: '生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换', enabled: false, fields: [{ k: 'from', label: '查找内容', val: '' }, { k: 'to', label: '替换为', val: '' }, { k: 'regex', label: '启用正则表达式', type: 'bool', val: false }] },
   { id: 'ext_clean', name: '非法文件名修正', desc: '去除非法字符，支持 230 字节超长截断并保留海报与字幕后缀', enabled: false, fields: [{ k: 'replace', label: '非法字符替换为', val: '_' }, { k: 'trim', label: '自动去除首尾空格', type: 'bool', val: true }, { k: 'compatTruncate', label: '超长文件名自动截断（230 字节内）', type: 'bool', val: true }] },
   { id: 'ext_fnos', name: '飞牛影视刷新', desc: '任务完成后通知飞牛影视增量扫描指定媒体库目录', enabled: true, fields: [{ k: 'debounce', label: '重复通知合并等待（秒）', val: '8' }, { k: 'host', label: '飞牛影视地址（可选）', val: '' }, { k: 'token', label: '访问令牌（可选）', val: '' }] },
@@ -710,6 +757,10 @@ interface AppContextValue {
 
   settingsTab: string
   setSettingsTab: (t: string) => void
+  pluginsTab: string
+  setPluginsTab: (t: string) => void
+  openPluginId: string | null
+  setOpenPluginId: (id: string | null) => void
   logTab: string
   setLogTab: (t: string) => void
 }
@@ -760,7 +811,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   ])
   const [auditLog, setAuditLog] = useState<AuditEntry[]>([
     { id: 'au1', actor: 'Claude Desktop', kind: 'ai', time: '今天 14:08', action: '创建了任务「新番每日同步」', scope: '任务管理', reversible: true, undone: false },
-    { id: 'au2', actor: '我', kind: 'human', time: '今天 11:24', action: '修改了直链防盗链有效期为 6 小时', scope: '播放与代理', reversible: true, undone: false },
+    { id: 'au2', actor: '我', kind: 'human', time: '今天 11:24', action: '修改了直链防盗链有效期为 6 小时', scope: 'STRM 与反代', reversible: true, undone: false },
     { id: 'au3', actor: '我', kind: 'human', time: '昨天 22:15', action: '批量重命名「经典完结」目录（12 项）', scope: '123 云盘', reversible: true, undone: false },
   ])
   const [mediaWarp, setMediaWarp] = useState<MediaWarpConfig>({
@@ -774,6 +825,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     proxyBind: '0.0.0.0',
     proxyPort: 8097,
     proxyUpstream: 'http://127.0.0.1:8096',
+    proxyInstances: [],
     disableTranscode: true,
     forceDirectPlay: true,
     prewarm: true,
@@ -1026,6 +1078,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [taskModal, setTaskModal] = useState<AppContextValue['taskModal']>({ open: false, editing: null })
   const [storageModal, setStorageModal] = useState<AppContextValue['storageModal']>({ open: false, editing: null })
   const [settingsTab, setSettingsTab] = useState('storage')
+  const [pluginsTab, setPluginsTab] = useState('ext')
+  const [openPluginId, setOpenPluginId] = useState<string | null>(null)
   const [logTab, setLogTab] = useState('runs')
 
   const setPalette = (p: PaletteId) => {
@@ -1118,6 +1172,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         openEditStorage: (editing) => setStorageModal({ open: true, editing }),
         closeStorageModal: () => setStorageModal({ open: false, editing: null }),
         settingsTab, setSettingsTab,
+        pluginsTab, setPluginsTab,
+        openPluginId, setOpenPluginId,
         logTab, setLogTab,
       }}
     >
@@ -1169,6 +1225,136 @@ export function synthesizeModulesFromLegacy(steps: TaskStep[], backup: any, strm
   return mods
 }
 
+export function normalizeWorkflowFromTask(raw: Partial<TaskItem>): WorkflowSpec {
+  if (raw.workflow && Array.isArray(raw.workflow.nodes) && raw.workflow.nodes.length > 0) {
+    return {
+      version: 2,
+      nodes: raw.workflow.nodes.map((n, i) => {
+        const def = MODULE_CATALOG.find(c => c.type === n.type)
+        return {
+          id: n.id || `node_${n.type}_${i + 1}`,
+          type: n.type,
+          enabled: n.enabled !== false,
+          input: n.input ? { ...n.input } : undefined,
+          output: n.output ? { ...n.output } : undefined,
+          config: { ...(def?.defaultConfig || {}), ...(n.config || {}) },
+          modifiers: Array.isArray(n.modifiers)
+            ? n.modifiers.map((m, j) => {
+                const mdef = MODULE_CATALOG.find(c => c.type === m.type)
+                return {
+                  id: m.id || `mod_${m.type}_${i + 1}_${j + 1}`,
+                  type: m.type,
+                  enabled: m.enabled !== false,
+                  config: { ...(mdef?.defaultConfig || {}), ...(m.config || {}) },
+                }
+              })
+            : [],
+        }
+      }),
+    }
+  }
+  const mods = Array.isArray(raw.modules) ? raw.modules : []
+  const actions = mods.filter(m => ACTION_NODE_TYPES.includes(m.type))
+  const extras = mods.filter(m => !ACTION_NODE_TYPES.includes(m.type))
+  const hasBackup = actions.some(a => a.enabled && a.type === 'file_sync')
+  const hasStrm = actions.some(a => a.enabled && a.type === 'strm_gen')
+  const nodes: WorkflowNode[] = []
+  let firstSync = -1
+  let firstStrm = -1
+  actions.forEach((a, i) => {
+    const def = MODULE_CATALOG.find(c => c.type === a.type)
+    const node: WorkflowNode = {
+      id: a.id || `node_${a.type}_${i + 1}`,
+      type: a.type,
+      enabled: a.enabled !== false,
+      config: { ...(def?.defaultConfig || {}), ...(a.config || {}) },
+      modifiers: [],
+    }
+    if (a.type === 'file_sync') {
+      node.input = { mode: 'explicit', storageId: raw.srcStorage || 'local-default', path: raw.srcPath || '/' }
+      node.output = hasStrm && raw.midStorage
+        ? { mode: 'explicit', storageId: raw.midStorage, path: raw.midPath || '/' }
+        : { mode: 'explicit', storageId: raw.dstStorage || 'local-default', path: raw.dstPath || '/' }
+      if (firstSync < 0) firstSync = nodes.length
+    } else if (a.type === 'strm_gen') {
+      node.input = hasBackup && firstSync >= 0
+        ? { mode: 'prev' }
+        : { mode: 'explicit', storageId: raw.srcStorage || 'local-default', path: raw.srcPath || '/' }
+      node.output = { mode: 'explicit', storageId: raw.dstStorage || 'local-default', path: raw.dstPath || '/' }
+      if (firstStrm < 0) firstStrm = nodes.length
+    } else if (a.type === 'metadata_scrape') {
+      node.input = nodes.length > 0 ? { mode: 'prev' } : { mode: 'explicit', storageId: raw.srcStorage || 'local-default', path: raw.srcPath || '/' }
+      node.output = { mode: 'explicit', storageId: raw.dstStorage || 'local-default', path: raw.dstPath || '/' }
+    } else if (a.type === 'metadata_complete' || a.type === 'metadata_zh') {
+      node.input = nodes.length > 0 ? { mode: 'prev' } : { mode: 'explicit', storageId: raw.dstStorage || 'local-default', path: raw.dstPath || '/' }
+      node.output = { mode: 'prev' }
+    } else if (a.type === 'media_refresh') {
+      node.input = { mode: 'prev' }
+    }
+    nodes.push(node)
+  })
+  extras.forEach((ex, j) => {
+    const mdef = MODULE_CATALOG.find(c => c.type === ex.type)
+    const mod: WorkflowModifier = {
+      id: ex.id || `mod_${ex.type}_${j + 1}`,
+      type: ex.type,
+      enabled: ex.enabled !== false,
+      config: { ...(mdef?.defaultConfig || {}), ...(ex.config || {}) },
+    }
+    if (ex.type === 'source_cleanup' && firstSync >= 0) nodes[firstSync].modifiers!.push(mod)
+    else if (['sidecar_sync', 'cover_extract', 'strm_rename', 'strm_rewrite', 'iso_compat'].includes(ex.type) && firstStrm >= 0) nodes[firstStrm].modifiers!.push(mod)
+    else if (firstStrm >= 0) nodes[firstStrm].modifiers!.push(mod)
+    else if (firstSync >= 0) nodes[firstSync].modifiers!.push(mod)
+  })
+  return { version: 2, nodes }
+}
+
+export function projectTaskFromWorkflow(base: TaskItem, wf: WorkflowSpec): TaskItem {
+  const flatMods: TaskModule[] = []
+  const stepsSet = new Set<TaskStep>()
+  let firstIn: WorkflowEndpoint | undefined
+  let lastOut: WorkflowEndpoint | undefined
+  let midOut: WorkflowEndpoint | undefined
+  const hasBackup = wf.nodes.some(n => n.enabled && n.type === 'file_sync')
+  const hasStrm = wf.nodes.some(n => n.enabled && n.type === 'strm_gen')
+  let nextRefresh = { ...base.refresh }
+  for (const n of wf.nodes) {
+    if (n.enabled) {
+      if (!firstIn && n.input?.mode === 'explicit' && n.input.storageId) firstIn = n.input
+      if (n.output?.mode === 'explicit' && n.output.storageId) {
+        lastOut = n.output
+        if (hasBackup && hasStrm && n.type === 'file_sync' && !midOut) midOut = n.output
+      }
+      if (n.type === 'file_sync') stepsSet.add('backup')
+      else if (n.type === 'strm_gen') stepsSet.add('strm')
+      else if (n.type === 'metadata_scrape' || n.type === 'metadata_complete' || n.type === 'metadata_zh') stepsSet.add('metadata')
+      else if (n.type === 'media_refresh') {
+        stepsSet.add('refresh')
+        nextRefresh = { ...nextRefresh, mode: n.config.mode || 'targeted', servers: Array.isArray(n.config.servers) ? n.config.servers : [] }
+      }
+    }
+    flatMods.push({ id: n.id, type: n.type, enabled: n.enabled, order: flatMods.length, config: { ...n.config } })
+    for (const m of n.modifiers || []) {
+      flatMods.push({ id: m.id, type: m.type, enabled: m.enabled, order: flatMods.length, config: { ...m.config } })
+    }
+  }
+  const steps: TaskStep[] = (['backup', 'strm', 'metadata', 'refresh'] as TaskStep[]).filter(s => stepsSet.has(s))
+  return {
+    ...base,
+    workflow: { version: 2, nodes: wf.nodes },
+    modules: flatMods,
+    steps: steps.length ? steps : ['strm'],
+    srcStorage: firstIn?.storageId || base.srcStorage,
+    srcPath: firstIn?.path ?? base.srcPath,
+    midStorage: midOut?.storageId || '',
+    midPath: midOut?.path || '',
+    dstStorage: lastOut?.storageId || base.dstStorage,
+    dstPath: lastOut?.path ?? base.dstPath,
+    refresh: nextRefresh,
+    mediaServer: stepsSet.has('refresh') ? (nextRefresh.servers[0] || '') : '',
+  }
+}
+
 export function normalizePipeline(raw: any): TaskItem {
   const def = makeDefaultTask()
   const mergedStrm = { ...def.strm, ...(raw?.strm || {}) }
@@ -1194,11 +1380,14 @@ export function normalizePipeline(raw: any): TaskItem {
         })
     : synthesizeModulesFromLegacy(steps, mergedBackup, mergedStrm, mergedMeta, mergedRefresh)
 
+  const wf = normalizeWorkflowFromTask({ ...raw, modules, steps, srcStorage: raw?.srcStorage || def.srcStorage, srcPath: raw?.srcPath ?? def.srcPath, midStorage: raw?.midStorage || '', midPath: raw?.midPath || '', dstStorage: raw?.dstStorage || def.dstStorage, dstPath: raw?.dstPath ?? def.dstPath })
+
   return {
     ...def,
     ...raw,
     steps,
     modules,
+    workflow: wf,
     pluginOverrides: raw?.pluginOverrides || {},
     progress: typeof raw?.progress === 'number' ? raw.progress : raw?.status === 'idle' ? 100 : 0,
     done: typeof raw?.done === 'number' ? raw.done : 0,

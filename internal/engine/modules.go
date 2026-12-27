@@ -369,3 +369,353 @@ func HasModule(mods []store.TaskModule, mType string) (store.TaskModule, bool) {
 	}
 	return store.TaskModule{}, false
 }
+
+var ActionNodeTypes = map[string]bool{
+	"file_sync":         true,
+	"strm_gen":          true,
+	"metadata_scrape":   true,
+	"metadata_complete": true,
+	"metadata_zh":       true,
+	"media_refresh":     true,
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// NormalizePipelineWorkflow returns the canonical Workflow v2 spec for a pipeline.
+// Legacy pipelines (Modules/Steps + Src/Mid/Dst) are projected losslessly into chained nodes & modifiers.
+func NormalizePipelineWorkflow(p store.Pipeline) store.WorkflowSpec {
+	if p.Workflow != nil && len(p.Workflow.Nodes) > 0 {
+		nodes := make([]store.WorkflowNode, 0, len(p.Workflow.Nodes))
+		for i, n := range p.Workflow.Nodes {
+			if n.Type == "" {
+				continue
+			}
+			if n.ID == "" {
+				n.ID = fmt.Sprintf("node_%s_%d", n.Type, i+1)
+			}
+			if n.Config == nil {
+				n.Config = map[string]any{}
+			}
+			for j := range n.Modifiers {
+				if n.Modifiers[j].ID == "" {
+					n.Modifiers[j].ID = fmt.Sprintf("mod_%s_%d_%d", n.Modifiers[j].Type, i+1, j+1)
+				}
+				if n.Modifiers[j].Config == nil {
+					n.Modifiers[j].Config = map[string]any{}
+				}
+			}
+			nodes = append(nodes, n)
+		}
+		if len(nodes) > 0 {
+			return store.WorkflowSpec{Version: 2, Nodes: nodes}
+		}
+	}
+
+	mods := NormalizePipelineModules(p)
+	var actions []store.TaskModule
+	var extras []store.TaskModule
+	for _, m := range mods {
+		if ActionNodeTypes[m.Type] {
+			actions = append(actions, m)
+		} else {
+			extras = append(extras, m)
+		}
+	}
+
+	hasBackup := false
+	hasStrm := false
+	for _, a := range actions {
+		if a.Enabled && a.Type == "file_sync" {
+			hasBackup = true
+		}
+		if a.Enabled && a.Type == "strm_gen" {
+			hasStrm = true
+		}
+	}
+
+	nodes := make([]store.WorkflowNode, 0, len(actions))
+	firstSyncIdx := -1
+	firstStrmIdx := -1
+	for i, a := range actions {
+		n := store.WorkflowNode{
+			ID:      a.ID,
+			Type:    a.Type,
+			Enabled: a.Enabled,
+			Config:  cloneMap(a.Config),
+		}
+		if n.ID == "" {
+			n.ID = fmt.Sprintf("node_%s_%d", a.Type, i+1)
+		}
+		switch a.Type {
+		case "file_sync":
+			n.Input = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.SrcStorage, Path: p.SrcPath}
+			if hasStrm && p.MidStorage != "" {
+				n.Output = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.MidStorage, Path: p.MidPath}
+			} else {
+				n.Output = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.DstStorage, Path: p.DstPath}
+			}
+			if firstSyncIdx < 0 {
+				firstSyncIdx = len(nodes)
+			}
+		case "strm_gen":
+			if hasBackup && firstSyncIdx >= 0 {
+				n.Input = &store.WorkflowEndpoint{Mode: "prev"}
+			} else {
+				n.Input = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.SrcStorage, Path: p.SrcPath}
+			}
+			n.Output = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.DstStorage, Path: p.DstPath}
+			if firstStrmIdx < 0 {
+				firstStrmIdx = len(nodes)
+			}
+		case "metadata_scrape":
+			if len(nodes) > 0 {
+				n.Input = &store.WorkflowEndpoint{Mode: "prev"}
+			} else {
+				n.Input = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.SrcStorage, Path: p.SrcPath}
+			}
+			n.Output = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.DstStorage, Path: p.DstPath}
+		case "metadata_complete", "metadata_zh":
+			if len(nodes) > 0 {
+				n.Input = &store.WorkflowEndpoint{Mode: "prev"}
+				n.Output = &store.WorkflowEndpoint{Mode: "prev"}
+			} else {
+				n.Input = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.DstStorage, Path: p.DstPath}
+				n.Output = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.DstStorage, Path: p.DstPath}
+			}
+		case "media_refresh":
+			n.Input = &store.WorkflowEndpoint{Mode: "prev"}
+		}
+		nodes = append(nodes, n)
+	}
+
+	// Attach rule/sidecar modifiers cleanly onto their owning action nodes.
+	for _, ex := range extras {
+		mod := store.WorkflowModifier{
+			ID:      ex.ID,
+			Type:    ex.Type,
+			Enabled: ex.Enabled,
+			Config:  cloneMap(ex.Config),
+		}
+		switch ex.Type {
+		case "source_cleanup":
+			if firstSyncIdx >= 0 {
+				nodes[firstSyncIdx].Modifiers = append(nodes[firstSyncIdx].Modifiers, mod)
+			}
+		case "sidecar_sync", "cover_extract", "strm_rename", "strm_rewrite", "iso_compat":
+			if firstStrmIdx >= 0 {
+				nodes[firstStrmIdx].Modifiers = append(nodes[firstStrmIdx].Modifiers, mod)
+			}
+		default:
+			// Shared rules (filename_fix / keyword_filter / rate_limit) attach to strm_gen if present, else file_sync.
+			if firstStrmIdx >= 0 {
+				nodes[firstStrmIdx].Modifiers = append(nodes[firstStrmIdx].Modifiers, mod)
+			} else if firstSyncIdx >= 0 {
+				nodes[firstSyncIdx].Modifiers = append(nodes[firstSyncIdx].Modifiers, mod)
+			}
+		}
+	}
+
+	if len(nodes) == 0 {
+		nodes = append(nodes, store.WorkflowNode{
+			ID:      "node_strm_gen_1",
+			Type:    "strm_gen",
+			Enabled: true,
+			Input:   &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.SrcStorage, Path: p.SrcPath},
+			Output:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.DstStorage, Path: p.DstPath},
+			Config:  map[string]any{"format": "fileid", "structure": "tree", "updateMode": "incremental"},
+		})
+	}
+	return store.WorkflowSpec{Version: 2, Nodes: nodes}
+}
+
+// SyncLegacyFieldsFromWorkflow projects a v2 WorkflowSpec back onto Src/Mid/Dst, Modules, and Steps
+// so task overview cards, webhooks, and legacy REST clients stay 100% consistent.
+func SyncLegacyFieldsFromWorkflow(p *store.Pipeline) {
+	if p.Workflow == nil || len(p.Workflow.Nodes) == 0 {
+		return
+	}
+	wf := NormalizePipelineWorkflow(*p)
+	p.Workflow = &wf
+
+	mods := make([]store.TaskModule, 0)
+	stepsSet := make(map[string]bool)
+	var firstIn, lastOut, midOut *store.WorkflowEndpoint
+	hasBackup, hasStrm := false, false
+	for _, n := range wf.Nodes {
+		if n.Enabled && n.Type == "file_sync" {
+			hasBackup = true
+		}
+		if n.Enabled && n.Type == "strm_gen" {
+			hasStrm = true
+		}
+	}
+
+	for _, n := range wf.Nodes {
+		if n.Enabled {
+			if firstIn == nil && n.Input != nil && n.Input.Mode != "prev" && n.Input.StorageID != "" {
+				cp := *n.Input
+				firstIn = &cp
+			}
+			if n.Output != nil && n.Output.Mode != "prev" && n.Output.StorageID != "" {
+				cp := *n.Output
+				lastOut = &cp
+				if hasBackup && hasStrm && n.Type == "file_sync" && midOut == nil {
+					midOut = &cp
+				}
+			}
+			switch n.Type {
+			case "file_sync":
+				stepsSet["backup"] = true
+			case "strm_gen":
+				stepsSet["strm"] = true
+				if f := cfgStr(n.Config, "format", ""); f != "" {
+					p.Strm.Format = f
+				}
+				if um := cfgStr(n.Config, "updateMode", ""); um != "" {
+					p.Strm.UpdateMode = um
+					p.Strm.SyncDeleteCloud = (um == "sync")
+				}
+				if st := cfgStr(n.Config, "structure", ""); st != "" {
+					p.Strm.Structure = st
+				}
+			case "metadata_scrape", "metadata_complete", "metadata_zh":
+				stepsSet["metadata"] = true
+			case "media_refresh":
+				stepsSet["refresh"] = true
+				if rawSrv, ok := n.Config["servers"].([]any); ok {
+					srvs := make([]string, 0, len(rawSrv))
+					for _, x := range rawSrv {
+						if s, ok := x.(string); ok {
+							srvs = append(srvs, s)
+						}
+					}
+					p.Refresh.Servers = srvs
+					if len(srvs) > 0 {
+						p.MediaServer = srvs[0]
+					}
+				}
+			}
+		}
+		mods = append(mods, store.TaskModule{
+			ID:      n.ID,
+			Type:    n.Type,
+			Enabled: n.Enabled,
+			Order:   len(mods),
+			Config:  cloneMap(n.Config),
+		})
+		for _, m := range n.Modifiers {
+			mods = append(mods, store.TaskModule{
+				ID:      m.ID,
+				Type:    m.Type,
+				Enabled: m.Enabled,
+				Order:   len(mods),
+				Config:  cloneMap(m.Config),
+			})
+		}
+	}
+
+	if firstIn != nil {
+		p.SrcStorage = firstIn.StorageID
+		p.SrcPath = firstIn.Path
+	}
+	if lastOut != nil {
+		p.DstStorage = lastOut.StorageID
+		p.DstPath = lastOut.Path
+	}
+	if midOut != nil {
+		p.MidStorage = midOut.StorageID
+		p.MidPath = midOut.Path
+	} else if !(hasBackup && hasStrm) {
+		p.MidStorage = ""
+		p.MidPath = ""
+	}
+	if p.SrcStorage == "" && p.DstStorage != "" {
+		p.SrcStorage = p.DstStorage
+		p.SrcPath = p.DstPath
+	}
+	p.Modules = mods
+	steps := make([]string, 0, 4)
+	for _, s := range []string{"backup", "strm", "metadata", "refresh"} {
+		if stepsSet[s] {
+			steps = append(steps, s)
+		}
+	}
+	if len(steps) == 0 {
+		steps = []string{"strm"}
+	}
+	p.Steps = steps
+}
+
+// WorkflowSchemaSpec returns the self-describing Workflow JSON v2 schema for AI/MCP clients.
+func WorkflowSchemaSpec() map[string]any {
+	return map[string]any{
+		"version":     2,
+		"description": "Cirro Workflow JSON v2：每个动作节点自带 input/output（下游可设 mode='prev' 承接上一步输出），规则与附属能力作为节点 modifiers 挂载。",
+		"actionNodes": []string{"file_sync", "strm_gen", "metadata_scrape", "metadata_complete", "metadata_zh", "media_refresh"},
+		"modifiersByNode": map[string][]string{
+			"file_sync": {"source_cleanup", "filename_fix", "keyword_filter", "rate_limit"},
+			"strm_gen":  {"sidecar_sync", "cover_extract", "strm_rename", "strm_rewrite", "iso_compat", "filename_fix", "keyword_filter", "rate_limit"},
+		},
+		"endpointSchema": map[string]any{
+			"mode":      "explicit | prev",
+			"storageId": "存储连接 ID（mode=explicit 时必填）",
+			"path":      "存储内路径（如 /电影 或 /strm/电影）",
+		},
+		"catalog": ModuleCatalog(),
+		"examples": []map[string]any{
+			{
+				"name": "网盘 STRM 入库",
+				"workflow": map[string]any{
+					"version": 2,
+					"nodes": []map[string]any{
+						{
+							"id": "n1", "type": "strm_gen", "enabled": true,
+							"input":  map[string]any{"mode": "explicit", "storageId": "st_123", "path": "/电影"},
+							"output": map[string]any{"mode": "explicit", "storageId": "local-default", "path": "/strm/电影"},
+							"config": map[string]any{"format": "fileid", "structure": "tree", "updateMode": "incremental"},
+							"modifiers": []map[string]any{
+								{"id": "m1", "type": "sidecar_sync", "enabled": true, "config": map[string]any{"sub": true, "img": true, "nfo": true}},
+							},
+						},
+						{
+							"id": "n2", "type": "media_refresh", "enabled": true,
+							"input":  map[string]any{"mode": "prev"},
+							"config": map[string]any{"mode": "targeted", "servers": []string{"Emby"}},
+						},
+					},
+				},
+			},
+			{
+				"name": "本地库补全 + 汉化 + 刷新",
+				"workflow": map[string]any{
+					"version": 2,
+					"nodes": []map[string]any{
+						{
+							"id": "n1", "type": "metadata_complete", "enabled": true,
+							"input":  map[string]any{"mode": "explicit", "storageId": "local-default", "path": "/strm/电影"},
+							"output": map[string]any{"mode": "prev"},
+							"config": map[string]any{"source": "tmdb", "lang": "zh-CN", "fillNfo": true, "fillPoster": true},
+						},
+						{
+							"id": "n2", "type": "metadata_zh", "enabled": true,
+							"input":  map[string]any{"mode": "prev"},
+							"output": map[string]any{"mode": "prev"},
+							"config": map[string]any{"lang": "zh-CN", "translateTitle": true, "translatePlot": true, "onlyNonChinese": true},
+						},
+						{
+							"id": "n3", "type": "media_refresh", "enabled": true,
+							"input":  map[string]any{"mode": "prev"},
+							"config": map[string]any{"mode": "targeted", "servers": []string{"飞牛影视"}},
+						},
+					},
+				},
+			},
+		},
+	}
+}

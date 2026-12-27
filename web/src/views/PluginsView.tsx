@@ -1,19 +1,24 @@
 import React, { useState } from 'react'
 import {
+  ArrowsClockwise,
   ArrowsLeftRight,
   CaretDown,
   Copy,
   Disc,
   DownloadSimple,
   FileCode,
+  FilePlus,
   Funnel,
+  Heartbeat,
   Image as ImageIcon,
   Info,
   PlugsConnected,
   SlidersHorizontal,
+  Sparkle,
   TelevisionSimple,
   TextAa,
   Timer,
+  Translate,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { useApp } from '@/data/store'
@@ -31,8 +36,22 @@ import {
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
 
+const MEDIA_PLUGIN_IDS = new Set(['ext_audit', 'ext_scrape', 'ext_complete', 'ext_zh'])
+
+const ASSET_STATE_LABEL: Record<string, string> = {
+  OK: '正常',
+  DUPLICATE: '重复版本',
+  DEAD_LINK: '失效链接',
+  UNMATCHED: '未识别',
+  MISSING: '疑似缺集',
+}
+
 function PluginMeta(id: string): { Icon: typeof PlugsConnected; tone: string } {
   switch (id) {
+    case 'ext_audit': return { Icon: Heartbeat, tone: 'bg-[hsl(var(--success-soft))] success-text' }
+    case 'ext_scrape': return { Icon: Sparkle, tone: 'bg-primary-soft primary-text' }
+    case 'ext_complete': return { Icon: FilePlus, tone: 'bg-[hsl(var(--success-soft))] success-text' }
+    case 'ext_zh': return { Icon: Translate, tone: 'bg-[hsl(var(--warning-soft))] warning-text' }
     case 'ext_rewrite': return { Icon: ArrowsLeftRight, tone: 'bg-primary-soft primary-text' }
     case 'ext_clean': return { Icon: TextAa, tone: 'bg-[hsl(var(--warning-soft))] warning-text' }
     case 'ext_fnos': return { Icon: TelevisionSimple, tone: 'bg-[hsl(var(--success-soft))] success-text' }
@@ -56,10 +75,44 @@ function escapeTomlString(s: string): string {
 }
 
 export function PluginsView() {
-  const { extensions, setExtensions, webhookToken, setWebhookToken, mediaWarp, addAudit, backendOnline, systemSettings, setSystemSettings, storages } = useApp()
-  const [tab, setTab] = useState('ext')
+  const {
+    extensions,
+    setExtensions,
+    webhookToken,
+    setWebhookToken,
+    mediaWarp,
+    addAudit,
+    backendOnline,
+    systemSettings,
+    setSystemSettings,
+    storages,
+    hasTmdbKey,
+    setHasTmdbKey,
+    hasBangumiToken,
+    setHasBangumiToken,
+    mediaAssets,
+    setMediaAssets,
+    auditStats,
+    setAuditStats,
+    pluginsTab,
+    setPluginsTab,
+    openPluginId,
+    setOpenPluginId,
+  } = useApp()
+
+  const tab = pluginsTab || 'ext'
+  const setTab = setPluginsTab
+
   const [activeExtDraft, setActiveExtDraft] = useState<typeof extensions[0] | null>(null)
   const [savingPluginId, setSavingPluginId] = useState<string | null>(null)
+
+  // Health Audit workbench state
+  const auditDefaultDir = String(extensions.find(e => e.id === 'ext_audit')?.fields.find(f => f.k === 'auditDir')?.val || '')
+  const [auditSubDir, setAuditSubDir] = useState(auditDefaultDir)
+  const [auditingLib, setAuditingLib] = useState(false)
+  const [assetFilter, setAssetFilter] = useState('ALL')
+
+  // Webhook state
   const [openAcc, setOpenAcc] = useState<Record<string, boolean>>({ cd2: true })
   const [cd2On, setCd2On] = useState(Boolean(systemSettings.cd2Enabled ?? false))
   const [cd2Mappings, setCd2Mappings] = useState<Array<{ serverPrefix: string; storageId: string; storagePrefix: string }>>(
@@ -91,6 +144,25 @@ export function PluginsView() {
     setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
     setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
   }, [systemSettings])
+
+  // Auto-open a plugin config modal when navigated from Files / Settings deep link
+  React.useEffect(() => {
+    if (!openPluginId) return
+    if (openPluginId === 'ext_audit') {
+      setTab('audit')
+      setOpenPluginId(null)
+      return
+    }
+    const found = extensions.find(x => x.id === openPluginId)
+    if (found) {
+      setTab('ext')
+      setActiveExtDraft(JSON.parse(JSON.stringify(found)))
+      setOpenPluginId(null)
+    }
+  }, [openPluginId, extensions, setOpenPluginId, setTab])
+
+  const mediaPlugins = extensions.filter(e => MEDIA_PLUGIN_IDS.has(e.id))
+  const rulePlugins = extensions.filter(e => !MEDIA_PLUGIN_IDS.has(e.id))
 
   const saveWebhookPatch = async (patch: Record<string, any>) => {
     const targetPrefix = String(patch.embyStrmPrefix ?? embyPrefix).trim()
@@ -154,88 +226,242 @@ export function PluginsView() {
     return ''
   }
 
+  const renderPluginCard = (ext: typeof extensions[0]) => {
+    const { Icon, tone } = PluginMeta(ext.id)
+    const isAudit = ext.id === 'ext_audit'
+    const isScrape = ext.id === 'ext_scrape'
+    return (
+      <div
+        key={ext.id}
+        onClick={() => {
+          if (isAudit) {
+            setTab('audit')
+          } else {
+            setActiveExtDraft(JSON.parse(JSON.stringify(ext)))
+          }
+        }}
+        className={cn(
+          'task-card flex cursor-pointer flex-col justify-between gap-3 p-4 transition-colors',
+          !ext.enabled && 'opacity-75',
+        )}
+      >
+        <div className="space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className={cn('grid h-9 w-9 shrink-0 place-items-center rounded-xl', tone)}>
+              <Icon className="h-[19px] w-[19px]" weight="duotone" />
+            </div>
+            <div onClick={e => e.stopPropagation()}>
+              <KSwitch
+                checked={ext.enabled}
+                disabled={savingPluginId === ext.id}
+                onCheckedChange={async v => {
+                  const cfg = Object.fromEntries(ext.fields.map(f => [f.k, f.val]))
+                  setSavingPluginId(ext.id)
+                  try {
+                    if (backendOnline) {
+                      await api.savePlugin(ext.id, v, cfg)
+                    }
+                    setExtensions(prev => prev.map(x => (x.id === ext.id ? { ...x, enabled: v } : x)))
+                    toast.success(`${v ? '已启用' : '已停用'}「${ext.name}」`)
+                  } catch (e: any) {
+                    toast.error(e.message)
+                  } finally {
+                    setSavingPluginId(null)
+                  }
+                }}
+                aria-label={`启用或停用 ${ext.name}`}
+              />
+            </div>
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-[14.5px] font-semibold text-foreground">{ext.name}</span>
+              {isScrape && (hasTmdbKey || hasBangumiToken) && (
+                <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
+                  已配密钥
+                </span>
+              )}
+            </div>
+            <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-muted-foreground">
+              {ext.desc.replace(/-poster\/-thumb\/\.zh-CN/g, '\u2011poster/\u2011thumb/.zh\u2011CN')}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center justify-between pt-0.5 text-[12px]">
+          <StatusText tone={ext.enabled ? 'success' : 'muted'}>{ext.enabled ? '已启用' : '已停用'}</StatusText>
+          <span className="text-muted-foreground">{isAudit ? '打开巡检 →' : '点击配置 →'}</span>
+        </div>
+      </div>
+    )
+  }
+
+  const runHealthAudit = async () => {
+    setAuditingLib(true)
+    try {
+      if (backendOnline) {
+        const res = await api.runLibraryAudit(auditSubDir.trim())
+        setAuditStats(res.stats)
+        setMediaAssets(res.assets)
+        toast.success(`巡检完成：共扫描 ${res.stats.total} 项`)
+      } else {
+        setAuditStats({ total: 128, ok: 123, duplicate: 2, deadLink: 1, unmatched: 1, missing: 1 })
+        setMediaAssets([
+          { id: 'd1', mediaType: 'movie', title: 'Dune 2024', localPath: '/movies/Dune.2024.1080p.mkv', state: 'DUPLICATE', detail: '存在 1080p 与 4K 双版本' },
+          { id: 'd2', mediaType: 'strm', title: 'Broken Link', localPath: '/strm/Broken.strm', state: 'DEAD_LINK', detail: '目标地址为空或无效' },
+          { id: 'd3', mediaType: 'episode', title: 'Frieren', localPath: '/strm/Frieren', state: 'MISSING', detail: '疑似缺失 S01E02' },
+          { id: 'd4', mediaType: 'movie', title: 'Sample_Clip.mkv', localPath: '/movies/Sample_Clip.mkv', state: 'UNMATCHED', detail: '未能提取标准片名或年份' },
+        ])
+        toast.success('模拟巡检完成：发现 4 项待留意')
+      }
+    } catch (e: any) {
+      toast.error(`巡检失败：${e.message}`)
+    } finally {
+      setAuditingLib(false)
+    }
+  }
+
+  const filteredAssets = mediaAssets.filter(a => assetFilter === 'ALL' || a.state === assetFilter)
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4 pt-2">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">插件</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground">
-            {tab === 'ext' ? '管理 9 款全局默认规则插件，任务工作流中可直接添加同名模块覆盖' : '外部工具事件回调与目录映射'}
+            {tab === 'ext'
+              ? `管理 ${extensions.length} 款内置插件（媒体识别增强 + STRM 与同步规则），工作流节点可随时挂载或覆盖`
+              : tab === 'audit'
+                ? '一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件'
+                : '外部工具事件回调与目录映射'}
           </p>
         </div>
         <KTabs
+          layoutId="plugins-main-tabs"
           value={tab}
           onValueChange={setTab}
           items={[
             { value: 'ext', label: '内置插件', count: extensions.length },
+            { value: 'audit', label: '健康巡检' },
             { value: 'webhook', label: 'Webhook' },
           ]}
         />
       </div>
 
-      {tab === 'ext' ? (
-        <div className="space-y-4">
+      {tab === 'ext' && (
+        <div className="space-y-6">
           <div className="flex items-center gap-2 rounded-xl border border-border bg-subtle px-4 py-2.5 text-[12.5px] text-muted-foreground">
             <Info className="h-4 w-4 shrink-0 primary-text" />
-            <span>生效优先级：<strong className="text-foreground">全局插件默认</strong> ＜ <strong className="text-foreground">任务工作流同名模块</strong> ＜ <strong className="text-foreground">单次 Webhook 覆盖</strong>。</span>
+            <span>生效优先级：<strong className="text-foreground">全局插件默认</strong> ＜ <strong className="text-foreground">工作流节点 / 挂件覆盖</strong> ＜ <strong className="text-foreground">单次 Webhook 覆盖</strong>。</span>
           </div>
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
-            {extensions.map(ext => {
-              const { Icon, tone } = PluginMeta(ext.id)
-              return (
-                <div
-                  key={ext.id}
-                  onClick={() => setActiveExtDraft(JSON.parse(JSON.stringify(ext)))}
+
+          <section className="space-y-3">
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="text-[15px] font-semibold text-foreground">媒体识别与增强</h2>
+              <span className="text-[12px] text-muted-foreground num">{mediaPlugins.length} 款 · 巡检与刮削识别统一插件化管理</span>
+            </div>
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+              {mediaPlugins.map(renderPluginCard)}
+            </div>
+          </section>
+
+          <section className="space-y-3">
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="text-[15px] font-semibold text-foreground">STRM 与同步规则</h2>
+              <span className="text-[12px] text-muted-foreground num">{rulePlugins.length} 款 · 可直接作为节点挂件嵌入工作流</span>
+            </div>
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+              {rulePlugins.map(renderPluginCard)}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {tab === 'audit' && (
+        <div className="space-y-4">
+          <div className="soft-card p-5">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="min-w-[220px] flex-1 space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">巡检目标子目录（留空则扫描 STRM 根目录）</label>
+                <KInput
+                  className="font-mono text-[12.5px]"
+                  value={auditSubDir}
+                  onChange={e => setAuditSubDir(e.target.value)}
+                  placeholder="例如：/电影 或 /番剧"
+                />
+              </div>
+              <KButton variant="primary" disabled={auditingLib} onClick={() => void runHealthAudit()}>
+                <ArrowsClockwise className={cn('h-4 w-4', auditingLib && 'animate-spin')} />
+                {auditingLib ? '正在巡检...' : '开始健康巡检'}
+              </KButton>
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+              {[
+                ['正常', auditStats.ok, 'success-text', 'OK'],
+                ['重片', auditStats.duplicate, 'warning-text', 'DUPLICATE'],
+                ['失效链接', auditStats.deadLink, 'destructive-text', 'DEAD_LINK'],
+                ['缺集', auditStats.missing, 'warning-text', 'MISSING'],
+                ['未识别', auditStats.unmatched, 'text-muted-foreground', 'UNMATCHED'],
+              ].map(([lbl, val, cls, key], idx) => (
+                <button
+                  type="button"
+                  key={lbl as string}
+                  onClick={() => setAssetFilter(prev => (prev === key ? 'ALL' : (key as string)))}
                   className={cn(
-                    'task-card flex cursor-pointer flex-col justify-between gap-3 p-4 transition-colors',
-                    !ext.enabled && 'opacity-75',
+                    'pressable rounded-xl border bg-subtle px-3 py-3 text-center transition-colors',
+                    idx === 4 && 'col-span-2 sm:col-span-1',
+                    assetFilter === key ? 'border-primary bg-primary-soft/60' : 'border-border hover:border-primary/40',
                   )}
                 >
-                  <div className="space-y-2.5">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className={cn('grid h-9 w-9 shrink-0 place-items-center rounded-xl', tone)}>
-                        <Icon className="h-[19px] w-[19px]" weight="duotone" />
+                  <div className="text-[12px] text-muted-foreground">{lbl as string}</div>
+                  <div className={cn('mt-0.5 text-[20px] font-semibold num', cls as string)}>{val as number}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="soft-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 px-5 py-3">
+              <span className="text-[14px] font-semibold text-foreground">
+                巡检明细（{filteredAssets.length} 项{assetFilter !== 'ALL' ? ` · 筛选：${ASSET_STATE_LABEL[assetFilter] || assetFilter}` : ''}）
+              </span>
+              {assetFilter !== 'ALL' && (
+                <KButton variant="ghost" size="sm" onClick={() => setAssetFilter('ALL')}>查看全部</KButton>
+              )}
+            </div>
+            {filteredAssets.length === 0 ? (
+              <div className="px-5 py-12 text-center text-[13px] text-muted-foreground">
+                {mediaAssets.length === 0 ? '点击上方「开始健康巡检」扫描本地媒体库状态。' : '当前筛选下没有匹配项。'}
+              </div>
+            ) : (
+              <div className="max-h-[420px] divide-y divide-border/70 overflow-y-auto">
+                {filteredAssets.map(a => (
+                  <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-[12.5px]">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium text-foreground">{a.title}</span>
+                        <span className={cn(
+                          'shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium',
+                          a.state === 'OK' ? 'bg-[hsl(var(--success-soft))] success-text'
+                            : a.state === 'DEAD_LINK' ? 'bg-[hsl(var(--destructive-soft))] destructive-text'
+                              : a.state === 'DUPLICATE' || a.state === 'MISSING' ? 'bg-[hsl(var(--warning-soft))] warning-text'
+                                : 'bg-muted text-muted-foreground',
+                        )}>
+                          {ASSET_STATE_LABEL[a.state] || a.state}
+                        </span>
                       </div>
-                      <div onClick={e => e.stopPropagation()}>
-                        <KSwitch
-                          checked={ext.enabled}
-                          disabled={savingPluginId === ext.id}
-                          onCheckedChange={async v => {
-                            const cfg = Object.fromEntries(ext.fields.map(f => [f.k, f.val]))
-                            setSavingPluginId(ext.id)
-                            try {
-                              if (backendOnline) {
-                                await api.savePlugin(ext.id, v, cfg)
-                              }
-                              setExtensions(prev => prev.map(x => (x.id === ext.id ? { ...x, enabled: v } : x)))
-                              toast.success(`${v ? '已启用' : '已停用'}「${ext.name}」`)
-                            } catch (e: any) {
-                              toast.error(e.message)
-                            } finally {
-                              setSavingPluginId(null)
-                            }
-                          }}
-                          aria-label={`启用或停用 ${ext.name}`}
-                        />
-                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[11.5px] text-muted-foreground">{a.localPath}</div>
                     </div>
-                    <div>
-                      <div className="truncate text-[14.5px] font-semibold text-foreground">{ext.name}</div>
-                      <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-muted-foreground">
-                        {ext.desc.replace(/-poster\/-thumb\/\.zh-CN/g, '\u2011poster/\u2011thumb/.zh\u2011CN')}
-                      </p>
-                    </div>
+                    {a.detail && <span className="shrink-0 text-[12px] text-muted-foreground">{a.detail}</span>}
                   </div>
-                  <div className="flex items-center justify-between pt-0.5 text-[12px]">
-                    <StatusText tone={ext.enabled ? 'success' : 'muted'}>{ext.enabled ? '已启用' : '已停用'}</StatusText>
-                    <span className="text-muted-foreground">点击配置 →</span>
-                  </div>
-                </div>
-              )
-            })}
+                ))}
+              </div>
+            )}
           </div>
         </div>
-      ) : (
+      )}
+
+      {tab === 'webhook' && (
         <div className="space-y-4">
           <div className="soft-card p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -575,7 +801,25 @@ body = '''
                     if (backendOnline) {
                       await api.savePlugin(activeExtDraft.id, activeExtDraft.enabled, cfg)
                     }
-                    setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? activeExtDraft : x)))
+                    // Keep scrape credentials/flags in sync with global UI state
+                    if (activeExtDraft.id === 'ext_scrape') {
+                      const tKey = String(cfg.tmdbApiKey || '').trim()
+                      const bTok = String(cfg.bangumiToken || '').trim()
+                      if (tKey) setHasTmdbKey(true)
+                      if (bTok) setHasBangumiToken(true)
+                      setSystemSettings(prev => ({
+                        ...prev,
+                        ...(cfg.lang ? { tmdbLang: String(cfg.lang) } : {}),
+                        proxyUrl: String(cfg.proxyUrl || '').trim(),
+                      }))
+                      const cleaned = {
+                        ...activeExtDraft,
+                        fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
+                      }
+                      setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? cleaned : x)))
+                    } else {
+                      setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? activeExtDraft : x)))
+                    }
                     setActiveExtDraft(null)
                     toast.success('插件配置已保存')
                   } catch (e: any) {
@@ -623,12 +867,59 @@ body = '''
                       ]}
                     />
                   </div>
+                ) : (activeExtDraft.id === 'ext_scrape' || activeExtDraft.id === 'ext_complete') && f.k === 'source' ? (
+                  <div key={f.k} className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">{f.label}</label>
+                    <KSelect
+                      value={String(f.val || 'tmdb')}
+                      onValueChange={v =>
+                        setActiveExtDraft(d =>
+                          d ? { ...d, fields: d.fields.map((fd, i) => (i === idx ? { ...fd, val: v } : fd)) } : null,
+                        )
+                      }
+                      options={[
+                        { value: 'tmdb', label: 'TMDB（电影 / 剧集通用）' },
+                        { value: 'bangumi', label: 'Bangumi（番剧 / 动画）' },
+                      ]}
+                    />
+                  </div>
+                ) : (activeExtDraft.id === 'ext_scrape' || activeExtDraft.id === 'ext_complete' || activeExtDraft.id === 'ext_zh') && f.k === 'lang' ? (
+                  <div key={f.k} className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">{f.label}</label>
+                    <KSelect
+                      value={String(f.val || 'zh-CN')}
+                      onValueChange={v =>
+                        setActiveExtDraft(d =>
+                          d ? { ...d, fields: d.fields.map((fd, i) => (i === idx ? { ...fd, val: v } : fd)) } : null,
+                        )
+                      }
+                      options={[
+                        { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+                        { value: 'zh-TW', label: '繁体中文 (zh-TW)' },
+                        ...(activeExtDraft.id !== 'ext_zh' ? [
+                          { value: 'ja-JP', label: '日文 (ja-JP)' },
+                          { value: 'en-US', label: '英文 (en-US)' },
+                        ] : []),
+                      ]}
+                    />
+                  </div>
                 ) : (
                   <div key={f.k} className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">{f.label}</label>
                     <KInput
                       type={isSensitiveKey(f.k) ? 'password' : 'text'}
-                      placeholder={isSensitiveKey(f.k) ? '留空保持原有密钥不变' : undefined}
+                      className={isSensitiveKey(f.k) || f.k === 'proxyUrl' ? 'font-mono text-[12px]' : undefined}
+                      placeholder={
+                        activeExtDraft.id === 'ext_scrape' && f.k === 'tmdbApiKey'
+                          ? (hasTmdbKey ? '已配置，留空保持不变' : '在 themoviedb.org 设置页申请')
+                          : activeExtDraft.id === 'ext_scrape' && f.k === 'bangumiToken'
+                            ? (hasBangumiToken ? '已配置，留空保持不变' : '留空也可搜索公开条目')
+                            : activeExtDraft.id === 'ext_scrape' && f.k === 'proxyUrl'
+                              ? 'http://127.0.0.1:7890'
+                              : isSensitiveKey(f.k)
+                                ? '留空保持原有密钥不变'
+                                : undefined
+                      }
                       value={String(f.val)}
                       onChange={e =>
                         setActiveExtDraft(d =>

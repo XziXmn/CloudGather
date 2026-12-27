@@ -14,10 +14,10 @@ func TestOpenCRUDAndMigration(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Seeded plugins == 9
+	// Seeded plugins == 13 (4 media plugins + 9 STRM/sync rule plugins)
 	plugins, err := db.ListPlugins()
-	if err != nil || len(plugins) != 9 {
-		t.Fatalf("expected 9 seeded plugins, got %d (err=%v)", len(plugins), err)
+	if err != nil || len(plugins) != 13 {
+		t.Fatalf("expected 13 seeded plugins, got %d (err=%v)", len(plugins), err)
 	}
 
 	// Storage save masks password on output

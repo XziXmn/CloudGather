@@ -53,10 +53,42 @@ type BackupOptions struct {
 // TaskModule represents one composable, reorderable execution module in a task.
 type TaskModule struct {
 	ID      string         `json:"id"`
-	Type    string         `json:"type"` // file_sync|strm_gen|sidecar_sync|metadata_scrape|media_refresh|source_cleanup|cover_extract|filename_fix
+	Type    string         `json:"type"` // file_sync|strm_gen|sidecar_sync|metadata_scrape|metadata_complete|metadata_zh|cover_extract|strm_rename|strm_rewrite|iso_compat|filename_fix|keyword_filter|rate_limit|media_refresh|source_cleanup
 	Enabled bool           `json:"enabled"`
 	Order   int            `json:"order"`
 	Config  map[string]any `json:"config,omitempty"`
+}
+
+// WorkflowEndpoint describes one node's input or output location in Workflow v2.
+type WorkflowEndpoint struct {
+	Mode      string `json:"mode"` // explicit | prev
+	StorageID string `json:"storageId,omitempty"`
+	Path      string `json:"path,omitempty"`
+}
+
+// WorkflowModifier represents a rule/sidecar modifier attached to an action node.
+type WorkflowModifier struct {
+	ID      string         `json:"id"`
+	Type    string         `json:"type"`
+	Enabled bool           `json:"enabled"`
+	Config  map[string]any `json:"config,omitempty"`
+}
+
+// WorkflowNode is a first-class pipeline step with explicit/chained I/O and attached modifiers.
+type WorkflowNode struct {
+	ID        string             `json:"id"`
+	Type      string             `json:"type"`
+	Enabled   bool               `json:"enabled"`
+	Input     *WorkflowEndpoint  `json:"input,omitempty"`
+	Output    *WorkflowEndpoint  `json:"output,omitempty"`
+	Config    map[string]any     `json:"config,omitempty"`
+	Modifiers []WorkflowModifier `json:"modifiers,omitempty"`
+}
+
+// WorkflowSpec is the canonical Workflow JSON v2 contract shared by UI canvas, engine, and MCP.
+type WorkflowSpec struct {
+	Version int            `json:"version"`
+	Nodes   []WorkflowNode `json:"nodes"`
 }
 
 // StrmOptions configures the STRM generation building block.
@@ -130,6 +162,7 @@ type PipelineOptions struct {
 	MountFile       string                    `json:"mountFile"`
 	MediaServer     string                    `json:"mediaServer"`
 	Modules         []TaskModule              `json:"modules,omitempty"`
+	Workflow        *WorkflowSpec             `json:"workflow,omitempty"`
 	PluginOverrides map[string]map[string]any `json:"pluginOverrides,omitempty"`
 	Backup          BackupOptions             `json:"backup"`
 	Strm            StrmOptions               `json:"strm"`
@@ -145,6 +178,7 @@ type Pipeline struct {
 	Name            string                    `json:"name"`
 	Steps           []string                  `json:"steps"` // legacy projection: backup|strm|metadata|refresh
 	Modules         []TaskModule              `json:"modules"`
+	Workflow        *WorkflowSpec             `json:"workflow,omitempty"`
 	PluginOverrides map[string]map[string]any `json:"pluginOverrides,omitempty"`
 	ActiveStep      string                    `json:"activeStep,omitempty"`
 	Enabled         bool                      `json:"enabled"`
@@ -324,9 +358,21 @@ type PathMapping struct {
 	StoragePrefix string `json:"storagePrefix"`
 }
 
-// MediaWarpSettings holds full 302 gateway + reverse proxy + enhancement settings.
+// ProxyInstance defines one independent playback reverse-proxy listener bound to a media server or custom upstream.
+type ProxyInstance struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Enabled       bool   `json:"enabled"`
+	Bind          string `json:"bind,omitempty"`
+	Port          int    `json:"port"`
+	MediaServerID string `json:"mediaServerId,omitempty"`
+	Upstream      string `json:"upstream"`
+	ServerType    string `json:"serverType,omitempty"` // emby|jellyfin|fnos|plex|custom
+}
+
+// MediaWarpSettings holds full STRM proxy + multi-port playback reverse proxy + cache settings.
 type MediaWarpSettings struct {
-	// 302 direct-link gateway
+	// STRM proxy (302 direct-link gateway)
 	Enabled     bool   `json:"enabled"`
 	SignEnabled bool   `json:"signEnabled"`
 	SignSecret  string `json:"signSecret,omitempty"`
@@ -335,12 +381,13 @@ type MediaWarpSettings struct {
 	LinkMode    string `json:"linkMode"` // fileid|path
 	BaseURL     string `json:"baseUrl"`
 
-	// MediaWarp reverse proxy
-	ProxyEnabled     bool          `json:"proxyEnabled"`
-	ProxyBind        string        `json:"proxyBind,omitempty"`
-	ProxyPort        int           `json:"proxyPort"`
-	ProxyUpstream    string        `json:"proxyUpstream"`
-	DisableTranscode bool          `json:"disableTranscode"`
+	// Multi-port playback reverse proxy (MediaWarp)
+	ProxyEnabled     bool            `json:"proxyEnabled"`
+	ProxyBind        string          `json:"proxyBind,omitempty"`
+	ProxyPort        int             `json:"proxyPort"`
+	ProxyUpstream    string          `json:"proxyUpstream"`
+	ProxyInstances   []ProxyInstance `json:"proxyInstances,omitempty"`
+	DisableTranscode bool            `json:"disableTranscode"`
 	ForceDirectPlay  bool          `json:"forceDirectPlay"`
 	Prewarm          bool          `json:"prewarm"`
 	InfuseIsoFix     bool          `json:"infuseIsoFix"`

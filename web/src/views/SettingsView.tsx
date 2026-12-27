@@ -11,12 +11,12 @@ import {
   Plus,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkle,
   TelevisionSimple,
+  Trash,
 } from '@phosphor-icons/react'
 import { toast } from 'sonner'
 import { PALETTES, useApp } from '@/data/store'
-import { api } from '@/lib/api'
+import { api, type ProxyInstance } from '@/lib/api'
 import { copyText, cn } from '@/lib/utils'
 import {
   ConfirmModal,
@@ -35,9 +35,8 @@ import {
 const SUB_TABS = [
   { id: 'storage', label: '存储管理', Icon: HardDrives },
   { id: 'strm', label: '默认策略', Icon: FilmStrip },
-  { id: 'playback', label: '播放与代理', Icon: TelevisionSimple },
+  { id: 'playback', label: 'STRM 与反代', Icon: TelevisionSimple },
   { id: 'servers', label: '媒体服务器', Icon: MonitorPlay },
-  { id: 'metadata', label: '影视识别', Icon: Sparkle },
   { id: 'mcp', label: 'MCP', Icon: PlugsConnected },
   { id: 'general', label: '常规', Icon: SlidersHorizontal },
   { id: 'backup', label: '备份与系统', Icon: Archive },
@@ -167,14 +166,6 @@ function parseAssPreviewStyle(text: string): AssPreviewStyle {
   }
 }
 
-const ASSET_STATE_LABEL: Record<string, string> = {
-  OK: '正常',
-  DUPLICATE: '重复版本',
-  DEAD_LINK: '失效链接',
-  UNMATCHED: '未识别',
-  MISSING: '疑似缺集',
-}
-
 const PERM_LABEL: Record<string, string> = {
   read: '仅查询',
   run: '允许运行',
@@ -198,14 +189,6 @@ export function SettingsView() {
     setMediaWarpStats,
     hasAdminPass,
     setHasAdminPass,
-    hasTmdbKey,
-    setHasTmdbKey,
-    hasBangumiToken,
-    setHasBangumiToken,
-    mediaAssets,
-    setMediaAssets,
-    auditStats,
-    setAuditStats,
     backendOnline,
     appVersion,
     configPath,
@@ -229,6 +212,8 @@ export function SettingsView() {
     backups,
     setBackups,
     setRoute,
+    setPluginsTab,
+    setOpenPluginId,
     setLogTab,
   } = useApp()
 
@@ -260,24 +245,44 @@ export function SettingsView() {
   const [globalCleanup, setGlobalCleanup] = useState(true)
   const [authEnabled, setAuthEnabled] = useState(Boolean(systemSettings.authEnabled))
   const [pingingId, setPingingId] = useState<string | null>(null)
-  const [auditingLib, setAuditingLib] = useState(false)
   const [savingMw, setSavingMw] = useState(false)
   const [savingSection, setSavingSection] = useState<string | null>(null)
   const [refreshingStats, setRefreshingStats] = useState(false)
   const [clearingScope, setClearingScope] = useState<'image' | 'subtitle' | null>(null)
   const [testingMsId, setTestingMsId] = useState<string | null>(null)
   const [refreshingMsId, setRefreshingMsId] = useState<string | null>(null)
-  const [testingUpstream, setTestingUpstream] = useState(false)
+  const [testingInstanceId, setTestingInstanceId] = useState<string | null>(null)
   const [verifyingBackupId, setVerifyingBackupId] = useState<string | null>(null)
-  const [mwDraft, setMwDraft] = useState(() => ({ ...mediaWarp }))
+  const normalizeProxyInstances = (cfg: typeof mediaWarp): ProxyInstance[] => {
+    if (Array.isArray(cfg.proxyInstances) && cfg.proxyInstances.length > 0) {
+      return cfg.proxyInstances.map((pi, idx) => ({
+        ...pi,
+        id: pi.id || `pi_${idx + 1}`,
+        bind: pi.bind || '0.0.0.0',
+        port: Number(pi.port) || (8097 + idx),
+      }))
+    }
+    if (cfg.proxyUpstream || cfg.proxyEnabled) {
+      return [{
+        id: 'pi_default',
+        name: '默认反代实例',
+        enabled: Boolean(cfg.proxyEnabled),
+        bind: cfg.proxyBind || '0.0.0.0',
+        port: Number(cfg.proxyPort) || 8097,
+        mediaServerId: '',
+        upstream: cfg.proxyUpstream || 'http://127.0.0.1:8096',
+        serverType: 'custom',
+      }]
+    }
+    return []
+  }
+  const [mwDraft, setMwDraft] = useState(() => ({ ...mediaWarp, proxyInstances: normalizeProxyInstances(mediaWarp) }))
   const [clientFilterText, setClientFilterText] = useState((mediaWarp.clientFilterList || []).join(', '))
-  const [proxyPortDraft, setProxyPortDraft] = useState(String(mediaWarp.proxyPort ?? 8097))
   const [imgMemDraft, setImgMemDraft] = useState(String(mediaWarp.imageMemMaxMb ?? 64))
   const [imgDiskDraft, setImgDiskDraft] = useState(String(mediaWarp.imageDiskMaxMb ?? 512))
   const [subMemDraft, setSubMemDraft] = useState(String(mediaWarp.subtitleMemMaxMb ?? 16))
   const [subDiskDraft, setSubDiskDraft] = useState(String(mediaWarp.subtitleDiskMaxMb ?? 128))
   const [assStyleText, setAssStyleText] = useState((mediaWarp.subtitleAssStyle?.length ? mediaWarp.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
-  const [assetFilter, setAssetFilter] = useState('ALL')
   const [migratePreview, setMigratePreview] = useState<null | { importedStorages: number; importedTasks: number; frozenCleanups: number }>(null)
   const [migrateErr, setMigrateErr] = useState('')
   const [mcpCaps, setMcpCaps] = useState<Array<{ id: string; domain: string; summary: string; perm: string }>>([])
@@ -289,29 +294,28 @@ export function SettingsView() {
   const [maxRetries, setMaxRetries] = useState(String(systemSettings.maxRetries ?? 3))
   const [maxStorages, setMaxStorages] = useState(String(systemSettings.maxStorages ?? 2))
   const [maxTasks, setMaxTasks] = useState(String(systemSettings.maxTasks ?? 4))
-  const [proxyUrl, setProxyUrl] = useState(String(systemSettings.proxyUrl ?? ''))
   const [strmRootDir, setStrmRootDir] = useState(String(systemSettings.strmRootDir ?? '/strm'))
   const [mediaExtsText, setMediaExtsText] = useState((systemSettings.mediaExts || ['mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'iso']).join(', '))
   const [mediaMinSizeMb, setMediaMinSizeMb] = useState(String(systemSettings.mediaMinSizeMb ?? 0))
   const [copyExtsText, setCopyExtsText] = useState((systemSettings.copyExts || ['srt', 'ass', 'ssa', 'vtt', 'jpg', 'jpeg', 'png', 'webp', 'nfo']).join(', '))
   const [urlEncodeGlobal, setUrlEncodeGlobal] = useState(Boolean(systemSettings.urlEncode ?? true))
-  const [tmdbApiKey, setTmdbApiKey] = useState(String(systemSettings.tmdbApiKey ?? ''))
-  const [tmdbLang, setTmdbLang] = useState(String(systemSettings.tmdbLang ?? 'zh-CN'))
-  const [bangumiToken, setBangumiToken] = useState(String(systemSettings.bangumiToken ?? ''))
+
+  // Gracefully redirect legacy 'metadata' settings tab now moved to Plugins
+  React.useEffect(() => {
+    if (settingsTab === 'metadata') {
+      setSettingsTab('strm')
+    }
+  }, [settingsTab, setSettingsTab])
 
   React.useEffect(() => {
     setMaxRetries(String(systemSettings.maxRetries ?? 3))
     setMaxStorages(String(systemSettings.maxStorages ?? 2))
     setMaxTasks(String(systemSettings.maxTasks ?? 4))
-    setProxyUrl(String(systemSettings.proxyUrl ?? ''))
     setStrmRootDir(String(systemSettings.strmRootDir ?? '/strm'))
     if (Array.isArray(systemSettings.mediaExts)) setMediaExtsText(systemSettings.mediaExts.join(', '))
     setMediaMinSizeMb(String(systemSettings.mediaMinSizeMb ?? 0))
     if (Array.isArray(systemSettings.copyExts)) setCopyExtsText(systemSettings.copyExts.join(', '))
     setUrlEncodeGlobal(Boolean(systemSettings.urlEncode ?? true))
-    if (systemSettings.tmdbApiKey !== undefined) setTmdbApiKey(String(systemSettings.tmdbApiKey))
-    if (systemSettings.tmdbLang) setTmdbLang(String(systemSettings.tmdbLang))
-    if (systemSettings.bangumiToken !== undefined) setBangumiToken(String(systemSettings.bangumiToken))
     setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
     setAuthEnabled(Boolean(systemSettings.authEnabled ?? false))
     // Sync all 10 default policy fields (fixes R3-01 silent DB overwrite bug)
@@ -328,9 +332,8 @@ export function SettingsView() {
   }, [systemSettings])
 
   React.useEffect(() => {
-    setMwDraft({ ...mediaWarp })
+    setMwDraft({ ...mediaWarp, proxyInstances: normalizeProxyInstances(mediaWarp) })
     setClientFilterText((mediaWarp.clientFilterList || []).join(', '))
-    setProxyPortDraft(String(mediaWarp.proxyPort ?? 8097))
     setImgMemDraft(String(mediaWarp.imageMemMaxMb ?? 64))
     setImgDiskDraft(String(mediaWarp.imageDiskMaxMb ?? 512))
     setSubMemDraft(String(mediaWarp.subtitleMemMaxMb ?? 16))
@@ -364,7 +367,7 @@ export function SettingsView() {
       const res = await api.getMediaWarp()
       if (res?.stats) setMediaWarpStats(res.stats)
       if (res?.sampleUrl) setServerSampleUrl(res.sampleUrl)
-      toast.success('已刷新播放代理与缓存统计')
+      toast.success('已刷新 STRM 代理与播放反代统计')
     } catch (e: any) {
       toast.error(e.message || '刷新失败')
     } finally {
@@ -385,16 +388,38 @@ export function SettingsView() {
         ttl: mwDraft.ttl,
       }
     } else if (segment === 'proxy') {
-      const portNum = Number(proxyPortDraft)
-      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-        toast.error('监听端口必须在 1–65535 之间')
-        return
+      const instances = (mwDraft.proxyInstances || []).map(pi => ({
+        ...pi,
+        name: (pi.name || '').trim() || '播放反代',
+        bind: pi.bind || '0.0.0.0',
+        port: Number(pi.port),
+        upstream: (pi.upstream || '').trim(),
+      }))
+      const usedPorts = new Set<number>()
+      for (const pi of instances) {
+        if (!Number.isInteger(pi.port) || pi.port < 1 || pi.port > 65535) {
+          toast.error(`反代实例「${pi.name}」的监听端口必须在 1–65535 之间`)
+          return
+        }
+        if (pi.enabled) {
+          if (usedPorts.has(pi.port)) {
+            toast.error(`端口 ${pi.port} 存在冲突，请为不同播放器反代分配独立端口`)
+            return
+          }
+          usedPorts.add(pi.port)
+          if (!pi.upstream) {
+            toast.error(`请为启用的反代实例「${pi.name}」选择媒体服务器或填写上游地址`)
+            return
+          }
+        }
       }
+      const firstActive = instances.find(pi => pi.enabled) || instances[0]
       patch = {
-        proxyEnabled: mwDraft.proxyEnabled,
-        proxyBind: mwDraft.proxyBind || '0.0.0.0',
-        proxyPort: portNum,
-        proxyUpstream: mwDraft.proxyUpstream.trim(),
+        proxyInstances: instances,
+        proxyEnabled: instances.some(pi => pi.enabled),
+        proxyBind: firstActive?.bind || '0.0.0.0',
+        proxyPort: firstActive?.port || 8097,
+        proxyUpstream: firstActive?.upstream || '',
         disableTranscode: mwDraft.disableTranscode,
         forceDirectPlay: mwDraft.forceDirectPlay,
         prewarm: mwDraft.prewarm,
@@ -439,7 +464,7 @@ export function SettingsView() {
     }
     if (!backendOnline) {
       setMediaWarp(prev => ({ ...prev, ...patch }))
-      toast.success('播放与代理设置已更新（离线演示模式）')
+      toast.success('STRM 与反代设置已更新（离线演示模式）')
       return
     }
     setSavingMw(true)
@@ -657,7 +682,7 @@ export function SettingsView() {
                       onClick={() => { setSettingsTab('playback'); setPlaybackSub('gateway') }}
                       className="flex h-9 w-full items-center justify-between rounded-lg border border-border bg-subtle px-3 text-[12.5px] text-muted-foreground hover:border-primary/45 hover:text-foreground"
                     >
-                      <span>对外服务地址请在「播放与代理 → 302 直链」配置</span>
+                      <span>对外服务地址请在「STRM 与反代 → STRM 代理」配置</span>
                       <span className="primary-text">前往</span>
                     </button>
                   </div>
@@ -760,76 +785,6 @@ export function SettingsView() {
             </div>
           )}
 
-          {settingsTab === 'metadata' && (
-            <div className="soft-card space-y-4 p-5">
-              <div>
-                <h2 className="text-[15.5px] font-semibold text-foreground">影视识别（TMDB / Bangumi）</h2>
-                <p className="mt-0.5 text-[12.5px] text-muted-foreground">供「文件 → 批量重命名 → 影视识别」及任务刮削模块使用。</p>
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12.5px] font-medium text-muted-foreground">TMDB API 密钥</label>
-                <KInput type="password" className="font-mono text-[12px]" value={tmdbApiKey} onChange={e => setTmdbApiKey(e.target.value)} placeholder={hasTmdbKey ? '已配置，留空保持不变' : '在 themoviedb.org 设置页申请'} />
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">默认匹配语言</label>
-                  <KSelect
-                    value={tmdbLang}
-                    onValueChange={setTmdbLang}
-                    options={[
-                      { value: 'zh-CN', label: '简体中文 (zh-CN)' },
-                      { value: 'zh-TW', label: '繁体中文 (zh-TW)' },
-                      { value: 'ja-JP', label: '日文 (ja-JP)' },
-                      { value: 'en-US', label: '英文 (en-US)' },
-                    ]}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">Bangumi 访问令牌（可选）</label>
-                  <KInput type="password" className="font-mono text-[12px]" value={bangumiToken} onChange={e => setBangumiToken(e.target.value)} placeholder={hasBangumiToken ? '已配置，留空保持不变' : '留空也可搜索公开条目'} />
-                </div>
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12.5px] font-medium text-muted-foreground">网络代理地址（国内访问 TMDB 建议配置）</label>
-                <KInput className="font-mono text-[12px]" value={proxyUrl} onChange={e => setProxyUrl(e.target.value)} placeholder="http://127.0.0.1:7890" />
-              </div>
-              <div className="flex justify-end">
-                <KButton
-                  variant="primary"
-                  size="sm"
-                  disabled={savingSection === 'metadata'}
-                  onClick={async () => {
-                    const tKey = tmdbApiKey.trim()
-                    const bTok = bangumiToken.trim()
-                    const patch: Record<string, any> = {
-                      tmdbLang,
-                      proxyUrl: proxyUrl.trim(),
-                      ...(tKey ? { tmdbApiKey: tKey } : {}),
-                      ...(bTok ? { bangumiToken: bTok } : {}),
-                    }
-                    setSavingSection('metadata')
-                    try {
-                      if (backendOnline) {
-                        setSystemSettings(await api.saveSettings(patch))
-                      } else {
-                        setSystemSettings({ ...systemSettings, ...patch })
-                      }
-                      if (tKey) { setHasTmdbKey(true); setTmdbApiKey('') }
-                      if (bTok) { setHasBangumiToken(true); setBangumiToken('') }
-                      toast.success('影视识别设置已保存')
-                    } catch (e: any) {
-                      toast.error(e.message)
-                    } finally {
-                      setSavingSection(null)
-                    }
-                  }}
-                >
-                  {savingSection === 'metadata' ? '保存中...' : '保存识别设置'}
-                </KButton>
-              </div>
-            </div>
-          )}
-
           {settingsTab === 'playback' && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -838,15 +793,24 @@ export function SettingsView() {
                   value={playbackSub}
                   onValueChange={v => setPlaybackSub(v as 'gateway' | 'proxy' | 'cache')}
                   items={[
-                    { value: 'gateway', label: '302 直链' },
-                    { value: 'proxy', label: '播放代理' },
+                    { value: 'gateway', label: 'STRM 代理' },
+                    { value: 'proxy', label: '播放反代' },
                     { value: 'cache', label: '图片与字幕缓存' },
                   ]}
                 />
                 <div className="flex items-center gap-2.5">
-                  <StatusText tone={mediaWarpStats.proxyRunning ? 'success' : mwDraft.proxyEnabled ? 'warning' : 'muted'}>
-                    {mediaWarpStats.proxyRunning ? `代理运行中 ${mediaWarpStats.proxyListenAddr || ':' + mediaWarp.proxyPort}` : mwDraft.proxyEnabled ? '代理待启动' : '代理未启用'}
-                  </StatusText>
+                  {(() => {
+                    const liveList = mediaWarpStats.proxyInstances || []
+                    const runningCount = liveList.length > 0
+                      ? liveList.filter(x => x.running).length
+                      : (mediaWarpStats.proxyRunning ? 1 : 0)
+                    const enabledCount = (mwDraft.proxyInstances || []).filter(x => x.enabled).length
+                    return (
+                      <StatusText tone={runningCount > 0 ? 'success' : enabledCount > 0 ? 'warning' : 'muted'}>
+                        {runningCount > 0 ? `${runningCount} 个反代运行中` : enabledCount > 0 ? '反代待启动' : '反代未启用'}
+                      </StatusText>
+                    )
+                  })()}
                   <KButton variant="outline" size="sm" disabled={refreshingStats} onClick={() => void refreshMediaWarpStats()}>
                     <ArrowsClockwise className={cn('h-3.5 w-3.5', refreshingStats && 'animate-spin')} />
                     {refreshingStats ? '刷新中' : '刷新统计'}
@@ -858,9 +822,9 @@ export function SettingsView() {
                 <div className="soft-card p-5">
                   <div className="mb-3 flex items-start justify-between gap-4">
                     <div>
-                      <h2 className="text-[15.5px] font-semibold text-foreground">302 直链转发</h2>
+                      <h2 className="text-[15.5px] font-semibold text-foreground">STRM 代理（302 解析服务）</h2>
                       <p className="text-[12.5px] text-muted-foreground num">
-                        {mwDraft.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 已转发 ${mediaWarpStats.redirected302} 次` : '302 直链转发已停用'}
+                        为 .strm 播放链接提供 302 直链解析、加密防盗链与预跟随跳转 · {mwDraft.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 已转发 ${mediaWarpStats.redirected302} 次` : '已停用'}
                       </p>
                     </div>
                     <KSwitch checked={mwDraft.enabled} onCheckedChange={v => setMwDraft(p => ({ ...p, enabled: v }))} />
@@ -911,125 +875,276 @@ export function SettingsView() {
                   </div>
                   <div className="mt-4 flex justify-end">
                     <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarpSegment('gateway')}>
-                      {savingMw ? '保存中...' : '保存 302 设置'}
+                      {savingMw ? '保存中...' : '保存 STRM 代理设置'}
                     </KButton>
                   </div>
                 </div>
               )}
 
-              {playbackSub === 'proxy' && (
-                <div className="space-y-4">
-                  <div className="soft-card space-y-4 p-5">
-                    <SwitchRow
-                      title="启用 MediaWarp 前置反向代理"
-                      desc="接管 Emby / Jellyfin / 飞牛影视播放流量，修改端口或地址后保存将自动重启"
-                      checked={mwDraft.proxyEnabled}
-                      onCheckedChange={v => setMwDraft(p => ({ ...p, proxyEnabled: v }))}
-                    />
-                    <div className={cn('grid grid-cols-1 gap-3 sm:grid-cols-3', !mwDraft.proxyEnabled && 'opacity-70')}>
-                      <div className="space-y-1">
-                        <label className="text-[12.5px] font-medium text-muted-foreground">监听范围</label>
-                        <KSelect
-                          disabled={!mwDraft.proxyEnabled}
-                          value={mwDraft.proxyBind || '0.0.0.0'}
-                          onValueChange={v => setMwDraft(p => ({ ...p, proxyBind: v }))}
-                          options={[
-                            { value: '0.0.0.0', label: '局域网可达 (0.0.0.0)' },
-                            { value: '127.0.0.1', label: '仅本机 (127.0.0.1)' },
-                          ]}
-                        />
+              {playbackSub === 'proxy' && (() => {
+                const instances = mwDraft.proxyInstances || []
+                const anyProxyEnabled = instances.some(pi => pi.enabled)
+                const pickNextPort = () => {
+                  const used = new Set(instances.map(pi => Number(pi.port)))
+                  let port = 8097
+                  while (used.has(port) && port < 65535) port++
+                  return port
+                }
+                const addInstance = () => {
+                  const usedMs = new Set(instances.map(pi => pi.mediaServerId).filter(Boolean))
+                  const freeMs = mediaServers.find(ms => !usedMs.has(ms.id))
+                  const nextInst: ProxyInstance = {
+                    id: 'pi_' + Date.now().toString(36),
+                    name: freeMs ? `${freeMs.name} 反代` : `反代实例 ${instances.length + 1}`,
+                    enabled: true,
+                    bind: '0.0.0.0',
+                    port: pickNextPort(),
+                    mediaServerId: freeMs?.id || '',
+                    upstream: freeMs?.host || 'http://127.0.0.1:8096',
+                    serverType: freeMs?.type || 'custom',
+                  }
+                  setMwDraft(p => ({ ...p, proxyInstances: [...(p.proxyInstances || []), nextInst] }))
+                }
+                const updateInst = (id: string, patch: Partial<ProxyInstance>) => {
+                  setMwDraft(p => ({
+                    ...p,
+                    proxyInstances: (p.proxyInstances || []).map(x => (x.id === id ? { ...x, ...patch } : x)),
+                  }))
+                }
+                const removeInst = (id: string) => {
+                  setMwDraft(p => ({
+                    ...p,
+                    proxyInstances: (p.proxyInstances || []).filter(x => x.id !== id),
+                  }))
+                }
+                return (
+                  <div className="space-y-4">
+                    <div className="soft-card space-y-4 p-5">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <h2 className="text-[15.5px] font-semibold text-foreground">多端口播放反代（MediaWarp）</h2>
+                          <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+                            同时为多台 Emby / Jellyfin / 飞牛影视分配独立反代端口；共享海报缓存与字幕转 ASS 引擎，修改后保存自动热重启。
+                          </p>
+                        </div>
+                        <KButton variant="primary" size="sm" onClick={addInstance}>
+                          <Plus className="h-3.5 w-3.5" /> 添加反代实例
+                        </KButton>
                       </div>
-                      <div className="space-y-1">
-                        <label className="text-[12.5px] font-medium text-muted-foreground">监听端口</label>
-                        <KInput type="number" min={1} max={65535} disabled={!mwDraft.proxyEnabled} className="num" value={proxyPortDraft} onChange={e => setProxyPortDraft(e.target.value)} />
+
+                      {instances.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-border bg-subtle/40 px-4 py-8 text-center">
+                          <div className="text-[13.5px] font-medium text-foreground">尚未添加播放反代实例</div>
+                          <p className="mt-1 text-[12.5px] text-muted-foreground">
+                            {mediaServers.length > 0
+                              ? '点击上方「添加反代实例」，可直接选择已配置的媒体服务器自动填入地址。'
+                              : '添加实例后即可为 Emby / Jellyfin / 飞牛影视开启多端口 302 直连反代。'}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {instances.map(inst => {
+                            const live = (mediaWarpStats.proxyInstances || []).find(s => s.id === inst.id)
+                            const selectedUpstreamKey = inst.mediaServerId && mediaServers.some(ms => ms.id === inst.mediaServerId)
+                              ? inst.mediaServerId
+                              : '__custom__'
+                            return (
+                              <div
+                                key={inst.id}
+                                className={cn(
+                                  'rounded-xl border border-border bg-subtle/45 p-4 transition-opacity',
+                                  !inst.enabled && 'opacity-75',
+                                )}
+                              >
+                                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                                    <KInput
+                                      value={inst.name}
+                                      onChange={e => updateInst(inst.id, { name: e.target.value })}
+                                      placeholder="实例名称，如：客厅 Emby 反代"
+                                      className="h-8 max-w-[200px] bg-card text-[13px] font-medium"
+                                    />
+                                    {live?.running ? (
+                                      <StatusText tone="success">运行中 {live.listenAddr}</StatusText>
+                                    ) : live?.error ? (
+                                      <StatusText tone="danger">{live.error}</StatusText>
+                                    ) : inst.enabled ? (
+                                      <StatusText tone="warning">待启动 :{inst.port}</StatusText>
+                                    ) : (
+                                      <StatusText tone="muted">已停用</StatusText>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <KSwitch
+                                      checked={inst.enabled}
+                                      onCheckedChange={v => updateInst(inst.id, { enabled: v })}
+                                      aria-label={`启用或停用 ${inst.name}`}
+                                    />
+                                    <KButton
+                                      variant="ghost"
+                                      size="sm"
+                                      className="destructive-text"
+                                      onClick={() => removeInst(inst.id)}
+                                      aria-label={`删除 ${inst.name}`}
+                                    >
+                                      <Trash className="h-3.5 w-3.5" />
+                                    </KButton>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                                  <div className="space-y-1 sm:col-span-6">
+                                    <label className="text-[12px] font-medium text-muted-foreground">关联上游</label>
+                                    <KSelect
+                                      value={selectedUpstreamKey}
+                                      onValueChange={v => {
+                                        if (v === '__custom__') {
+                                          updateInst(inst.id, { mediaServerId: '', serverType: 'custom' })
+                                        } else {
+                                          const ms = mediaServers.find(x => x.id === v)
+                                          if (ms) {
+                                            updateInst(inst.id, {
+                                              mediaServerId: ms.id,
+                                              name: inst.name && !inst.name.startsWith('反代实例') ? inst.name : `${ms.name} 反代`,
+                                              upstream: ms.host,
+                                              serverType: ms.type,
+                                            })
+                                          }
+                                        }
+                                      }}
+                                      options={[
+                                        ...mediaServers.map(ms => ({
+                                          value: ms.id,
+                                          label: `${ms.name}（${MS_TYPE_LABEL[ms.type] || ms.type}）`,
+                                        })),
+                                        { value: '__custom__', label: '自定义上游地址' },
+                                      ]}
+                                    />
+                                  </div>
+                                  <div className="space-y-1 sm:col-span-3">
+                                    <label className="text-[12px] font-medium text-muted-foreground">监听范围</label>
+                                    <KSelect
+                                      value={inst.bind || '0.0.0.0'}
+                                      onValueChange={v => updateInst(inst.id, { bind: v })}
+                                      options={[
+                                        { value: '0.0.0.0', label: '局域网 (0.0.0.0)' },
+                                        { value: '127.0.0.1', label: '仅本机 (127.0.0.1)' },
+                                      ]}
+                                    />
+                                  </div>
+                                  <div className="space-y-1 sm:col-span-3">
+                                    <label className="text-[12px] font-medium text-muted-foreground">监听端口</label>
+                                    <KInput
+                                      type="number"
+                                      min={1}
+                                      max={65535}
+                                      className="num bg-card"
+                                      value={String(inst.port || '')}
+                                      onChange={e => updateInst(inst.id, { port: Number(e.target.value) || 0 })}
+                                    />
+                                  </div>
+                                  <div className="space-y-1 sm:col-span-12">
+                                    <label className="text-[12px] font-medium text-muted-foreground">上游地址</label>
+                                    <div className="flex gap-2">
+                                      <KInput
+                                        className="min-w-0 flex-1 bg-card font-mono text-[12px]"
+                                        value={inst.upstream}
+                                        onChange={e => updateInst(inst.id, { upstream: e.target.value })}
+                                        placeholder="http://127.0.0.1:8096"
+                                      />
+                                      <KButton
+                                        variant="outline"
+                                        size="sm"
+                                        disabled={testingInstanceId === inst.id || !inst.upstream.trim()}
+                                        onClick={async () => {
+                                          setTestingInstanceId(inst.id)
+                                          try {
+                                            const target = mediaServers.find(ms =>
+                                              (inst.mediaServerId && ms.id === inst.mediaServerId) ||
+                                              inst.upstream.trim().startsWith(ms.host.replace(/\/$/, '')),
+                                            )
+                                            if (backendOnline && target) {
+                                              const res = await api.testMediaServer(target.id)
+                                              if (res.ok) toast.success(`上游「${target.name}」连通正常，延时 ${res.latency}`)
+                                              else toast.warning(`上游连接失败：${res.error}`)
+                                            } else {
+                                              toast.info('将上游加入「媒体服务器」列表后可完整校验密钥连通性')
+                                            }
+                                          } catch (e: any) { toast.error(e.message) }
+                                          finally { setTestingInstanceId(null) }
+                                        }}
+                                      >
+                                        {testingInstanceId === inst.id ? '测试中' : '测试'}
+                                      </KButton>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className={cn('soft-card space-y-1 p-5', !anyProxyEnabled && 'opacity-70')}>
+                      <div className="mb-1 text-[14.5px] font-semibold text-foreground">直连播放策略（全部实例共享）</div>
+                      <SwitchRow disabled={!anyProxyEnabled} title="禁止服务器端转码" desc="改写播放信息，避免消耗 NAS CPU" checked={mwDraft.disableTranscode} onCheckedChange={v => setMwDraft(p => ({ ...p, disableTranscode: v }))} />
+                      <SwitchRow disabled={!anyProxyEnabled} title="优先直连播放" checked={mwDraft.forceDirectPlay} onCheckedChange={v => setMwDraft(p => ({ ...p, forceDirectPlay: v }))} />
+                      <SwitchRow disabled={!anyProxyEnabled} title="详情页预热直链" desc="打开详情页时提前解析网盘直链，不误标已播放" checked={mwDraft.prewarm} onCheckedChange={v => setMwDraft(p => ({ ...p, prewarm: v }))} />
+                      <SwitchRow disabled={!anyProxyEnabled} title="Infuse 原盘 ISO 兼容" checked={mwDraft.infuseIsoFix} onCheckedChange={v => setMwDraft(p => ({ ...p, infuseIsoFix: v }))} />
+                    </div>
+
+                    <div className={cn('soft-card space-y-3 p-5', !anyProxyEnabled && 'opacity-70')}>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[14.5px] font-semibold text-foreground">路径映射（服务器前缀 → 存储）</span>
+                        <KButton variant="outline" size="sm" disabled={!anyProxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: [...(p.pathMappings || []), { serverPrefix: '/media', storageId: storages[0]?.id || '', storagePrefix: '/' }] }))}>
+                          添加映射
+                        </KButton>
                       </div>
-                      <div className="space-y-1">
-                        <label className="text-[12.5px] font-medium text-muted-foreground">上游媒体服务器</label>
-                        <div className="flex gap-1.5">
-                          <KInput disabled={!mwDraft.proxyEnabled} className="min-w-0 flex-1 font-mono text-[12px]" value={mwDraft.proxyUpstream} onChange={e => setMwDraft(p => ({ ...p, proxyUpstream: e.target.value }))} />
-                          <KButton
-                            variant="outline"
-                            disabled={!mwDraft.proxyEnabled || testingUpstream || !mwDraft.proxyUpstream.trim()}
-                            onClick={async () => {
-                              setTestingUpstream(true)
-                              try {
-                                const target = mediaServers.find(ms => mwDraft.proxyUpstream.trim().startsWith(ms.host.replace(/\/$/, '')))
-                                if (backendOnline && target) {
-                                  const res = await api.testMediaServer(target.id)
-                                  if (res.ok) toast.success(`上游「${target.name}」连通正常，延时 ${res.latency}`)
-                                  else toast.warning(`上游连接失败：${res.error}`)
-                                } else {
-                                  toast.info('提示：将上游地址加入「媒体服务器」列表后可完整校验密钥连通性')
-                                }
-                              } catch (e: any) { toast.error(e.message) }
-                              finally { setTestingUpstream(false) }
-                            }}
-                          >
-                            {testingUpstream ? '测试中' : '测试'}
-                          </KButton>
+                      {(mwDraft.pathMappings || []).map((pm, idx) => (
+                        <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_140px_1fr_auto]">
+                          <KInput disabled={!anyProxyEnabled} className="font-mono text-[12px]" placeholder="服务器路径前缀" value={pm.serverPrefix} onChange={e => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)) }))} />
+                          <KSelect disabled={!anyProxyEnabled} value={pm.storageId} onValueChange={v => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storageId: v } : x)) }))} options={storages.map(s => ({ value: s.id, label: s.name }))} />
+                          <KInput disabled={!anyProxyEnabled} className="font-mono text-[12px]" placeholder="存储内前缀" value={pm.storagePrefix} onChange={e => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)) }))} />
+                          <KButton variant="ghost" size="sm" disabled={!anyProxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className={cn('soft-card space-y-2.5 p-5', !anyProxyEnabled && 'opacity-70')}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[14.5px] font-semibold text-foreground">播放器过滤</span>
+                        <div className="w-32">
+                          <KSelect
+                            disabled={!anyProxyEnabled}
+                            value={mwDraft.clientFilterMode}
+                            onValueChange={v => setMwDraft(p => ({ ...p, clientFilterMode: v as 'off' | 'whitelist' | 'blacklist' }))}
+                            options={[
+                              { value: 'off', label: '关闭过滤' },
+                              { value: 'whitelist', label: '仅白名单' },
+                              { value: 'blacklist', label: '拦截黑名单' },
+                            ]}
+                          />
                         </div>
                       </div>
-                    </div>
-                  </div>
-
-                  <div className={cn('soft-card space-y-1 p-5', !mwDraft.proxyEnabled && 'opacity-70')}>
-                    <div className="mb-1 text-[14.5px] font-semibold text-foreground">直连播放策略</div>
-                    <SwitchRow disabled={!mwDraft.proxyEnabled} title="禁止服务器端转码" desc="改写播放信息，避免消耗 NAS CPU" checked={mwDraft.disableTranscode} onCheckedChange={v => setMwDraft(p => ({ ...p, disableTranscode: v }))} />
-                    <SwitchRow disabled={!mwDraft.proxyEnabled} title="优先直连播放" checked={mwDraft.forceDirectPlay} onCheckedChange={v => setMwDraft(p => ({ ...p, forceDirectPlay: v }))} />
-                    <SwitchRow disabled={!mwDraft.proxyEnabled} title="详情页预热直链" desc="打开详情页时提前解析网盘直链，不误标已播放" checked={mwDraft.prewarm} onCheckedChange={v => setMwDraft(p => ({ ...p, prewarm: v }))} />
-                    <SwitchRow disabled={!mwDraft.proxyEnabled} title="Infuse 原盘 ISO 兼容" checked={mwDraft.infuseIsoFix} onCheckedChange={v => setMwDraft(p => ({ ...p, infuseIsoFix: v }))} />
-                  </div>
-
-                  <div className={cn('soft-card space-y-3 p-5', !mwDraft.proxyEnabled && 'opacity-70')}>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[14.5px] font-semibold text-foreground">路径映射（服务器前缀 → 存储）</span>
-                      <KButton variant="outline" size="sm" disabled={!mwDraft.proxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: [...(p.pathMappings || []), { serverPrefix: '/media', storageId: storages[0]?.id || '', storagePrefix: '/' }] }))}>
-                        添加映射
-                      </KButton>
-                    </div>
-                    {(mwDraft.pathMappings || []).map((pm, idx) => (
-                      <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_140px_1fr_auto]">
-                        <KInput disabled={!mwDraft.proxyEnabled} className="font-mono text-[12px]" placeholder="服务器路径前缀" value={pm.serverPrefix} onChange={e => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)) }))} />
-                        <KSelect disabled={!mwDraft.proxyEnabled} value={pm.storageId} onValueChange={v => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storageId: v } : x)) }))} options={storages.map(s => ({ value: s.id, label: s.name }))} />
-                        <KInput disabled={!mwDraft.proxyEnabled} className="font-mono text-[12px]" placeholder="存储内前缀" value={pm.storagePrefix} onChange={e => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)) }))} />
-                        <KButton variant="ghost" size="sm" disabled={!mwDraft.proxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className={cn('soft-card space-y-2.5 p-5', !mwDraft.proxyEnabled && 'opacity-70')}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[14.5px] font-semibold text-foreground">播放器过滤</span>
-                      <div className="w-32">
-                        <KSelect
-                          disabled={!mwDraft.proxyEnabled}
-                          value={mwDraft.clientFilterMode}
-                          onValueChange={v => setMwDraft(p => ({ ...p, clientFilterMode: v as 'off' | 'whitelist' | 'blacklist' }))}
-                          options={[
-                            { value: 'off', label: '关闭过滤' },
-                            { value: 'whitelist', label: '仅白名单' },
-                            { value: 'blacklist', label: '拦截黑名单' },
-                          ]}
+                      {mwDraft.clientFilterMode !== 'off' && (
+                        <KInput
+                          disabled={!anyProxyEnabled}
+                          placeholder="用逗号分隔，例如：Infuse, VidHub, Apple TV"
+                          value={clientFilterText}
+                          onChange={e => setClientFilterText(e.target.value)}
                         />
+                      )}
+                      <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
+                        <span className="text-[12px] text-muted-foreground num">已拦截 {mediaWarpStats.blockedClients} 次 · 302 跳转 {mediaWarpStats.redirected302} 次</span>
+                        <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarpSegment('proxy')}>
+                          {savingMw ? '应用中...' : '保存并应用反代'}
+                        </KButton>
                       </div>
                     </div>
-                    {mwDraft.clientFilterMode !== 'off' && (
-                      <KInput
-                        disabled={!mwDraft.proxyEnabled}
-                        placeholder="用逗号分隔，例如：Infuse, VidHub, Apple TV"
-                        value={clientFilterText}
-                        onChange={e => setClientFilterText(e.target.value)}
-                      />
-                    )}
-                    <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
-                      <span className="text-[12px] text-muted-foreground num">已拦截 {mediaWarpStats.blockedClients} 次 · 302 跳转 {mediaWarpStats.redirected302} 次</span>
-                      <KButton variant="primary" size="sm" disabled={savingMw} onClick={() => void persistMediaWarpSegment('proxy')}>
-                        {savingMw ? '应用中...' : '保存并应用代理'}
-                      </KButton>
-                    </div>
                   </div>
-                </div>
-              )}
+                )
+              })()}
 
               {playbackSub === 'cache' && (
                 <div className="space-y-4">
@@ -1318,78 +1433,15 @@ export function SettingsView() {
                 ))}
               </div>
 
-              {/* Local Media Library Health Audit (MediaAssetGraph) */}
-              <div className="soft-card p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-[15px] font-semibold text-foreground">本地媒体库健康巡检</h3>
-                    <p className="text-[12.5px] text-muted-foreground">一键排查缺集、1080p/4K 重片、失效 STRM 链接与未识别文件</p>
-                  </div>
-                  <KButton
-                    variant="outline"
-                    size="sm"
-                    disabled={auditingLib}
-                    onClick={async () => {
-                      setAuditingLib(true)
-                      try {
-                        if (backendOnline) {
-                          const res = await api.runLibraryAudit()
-                          setAuditStats(res.stats)
-                          setMediaAssets(res.assets)
-                          toast.success(`巡检完成：共 ${res.stats.total} 项`)
-                        } else {
-                          setAuditStats({ total: 128, ok: 123, duplicate: 2, deadLink: 1, unmatched: 1, missing: 1 })
-                          setMediaAssets([
-                            { id: 'd1', mediaType: 'movie', title: 'Dune 2024', localPath: '/movies/Dune.2024.1080p.mkv', state: 'DUPLICATE', detail: '存在 1080p 与 4K 双版本' },
-                            { id: 'd2', mediaType: 'strm', title: 'Broken Link', localPath: '/strm/Broken.strm', state: 'DEAD_LINK', detail: '目标地址为空或无效' },
-                            { id: 'd3', mediaType: 'episode', title: 'Frieren', localPath: '/strm/Frieren', state: 'MISSING', detail: '疑似缺失 S01E02' },
-                          ])
-                          toast.success('模拟巡检完成：发现 5 项待留意')
-                        }
-                      } catch (e: any) {
-                        toast.error(`巡检失败：${e.message}`)
-                      } finally {
-                        setAuditingLib(false)
-                      }
-                    }}
-                  >
-                    <ArrowsClockwise className={cn('h-3.5 w-3.5', auditingLib && 'animate-spin')} />
-                    {auditingLib ? '巡检中' : '立即巡检'}
-                  </KButton>
-                </div>
-                <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-                  {[
-                    ['正常', auditStats.ok, 'success-text', 'OK'],
-                    ['重片', auditStats.duplicate, 'warning-text', 'DUPLICATE'],
-                    ['失效链接', auditStats.deadLink, 'destructive-text', 'DEAD_LINK'],
-                    ['缺集', auditStats.missing, 'warning-text', 'MISSING'],
-                    ['未识别', auditStats.unmatched, 'text-muted-foreground', 'UNMATCHED'],
-                  ].map(([lbl, val, cls, key], idx) => (
-                    <button
-                      type="button"
-                      key={lbl as string}
-                      onClick={() => setAssetFilter(prev => (prev === key ? 'ALL' : (key as string)))}
-                      className={cn(
-                        'pressable rounded-xl border bg-subtle px-3 py-2.5 text-center',
-                        idx === 4 && 'col-span-2 sm:col-span-1',
-                        assetFilter === key ? 'border-primary bg-primary-soft/60' : 'border-border',
-                      )}
-                    >
-                      <div className="text-[11.5px] text-muted-foreground">{lbl as string}</div>
-                      <div className={cn('mt-0.5 text-[18px] font-semibold num', cls as string)}>{val as number}</div>
-                    </button>
-                  ))}
-                </div>
-                {mediaAssets.filter(a => assetFilter === 'ALL' || a.state === assetFilter).length > 0 && (
-                  <div className="mt-3 max-h-48 divide-y divide-border/70 overflow-y-auto rounded-xl border border-border bg-subtle text-[12px]">
-                    {mediaAssets.filter(a => assetFilter === 'ALL' || a.state === assetFilter).slice(0, 12).map(a => (
-                      <div key={a.id} className="flex items-center justify-between gap-2 px-3 py-2">
-                        <span className="truncate font-mono text-foreground">{a.title}</span>
-                        <span className="shrink-0 text-muted-foreground">{a.detail || ASSET_STATE_LABEL[a.state] || a.state}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-subtle px-4 py-3 text-[12.5px] text-muted-foreground">
+                <span>本地媒体库健康巡检（缺集 / 重片 / 失效 STRM / 未识别）已迁移至「插件 → 健康巡检」。</span>
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => { setRoute('plugins'); setPluginsTab('audit') }}
+                >
+                  前往巡检
+                </KButton>
               </div>
             </div>
           )}
@@ -1584,10 +1636,10 @@ export function SettingsView() {
               <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
                 <button
                   type="button"
-                  onClick={() => setSettingsTab('metadata')}
+                  onClick={() => { setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
                   className="text-[12px] text-muted-foreground hover:text-foreground"
                 >
-                  网络代理与 TMDB/Bangumi 密钥请前往 <span className="primary-text">影视识别</span> 配置
+                  网络代理与 TMDB/Bangumi 密钥已迁至 <span className="primary-text">插件 → 媒体刮削</span> 配置
                 </button>
                 <KButton
                   variant="primary"

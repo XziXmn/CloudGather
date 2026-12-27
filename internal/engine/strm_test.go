@@ -549,3 +549,108 @@ func TestRound2NestedDirTimeCheckAndCancelSafety(t *testing.T) {
 		t.Fatalf("cancelled run deleted S01E01.strm: %v", err)
 	}
 }
+
+func TestWorkflowV2NodeIOAndPerNodeModifiers(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	midDir := filepath.Join(dir, "mid")
+	dstDir := filepath.Join(dir, "dst")
+	nfoDir := filepath.Join(dir, "nfo_only")
+	for _, d := range []string{srcDir, midDir, dstDir, nfoDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "Dune.2024.mkv"), []byte("video-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nfoDir, "Sample.nfo"), []byte("<movie><title>Sample</title><plot>A test plot</plot></movie>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(filepath.Join(dir, "wfv2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "SRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	midSt, _ := db.SaveStorage(store.Storage{Name: "MID", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: midDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "DST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+	nfoSt, _ := db.SaveStorage(store.Storage{Name: "NFO", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: nfoDir}})
+
+	// 1. file_sync -> strm_gen (input.mode="prev") with per-node strm_rename modifier
+	p, err := db.SavePipeline(store.Pipeline{
+		Name:    "WFv2 Sync and Custom STRM",
+		Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID:      "n_sync",
+					Type:    "file_sync",
+					Enabled: true,
+					Input:   &store.WorkflowEndpoint{Mode: "explicit", StorageID: srcSt.ID, Path: "/"},
+					Output:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: midSt.ID, Path: "/"},
+				},
+				{
+					ID:      "n_strm",
+					Type:    "strm_gen",
+					Enabled: true,
+					Input:   &store.WorkflowEndpoint{Mode: "prev"},
+					Output:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: dstSt.ID, Path: "/"},
+					Modifiers: []store.WorkflowModifier{
+						{ID: "mod_ren", Type: "strm_rename", Enabled: true, Config: map[string]any{"pattern": "{stem}.custom.strm"}},
+					},
+					Config: map[string]any{"format": "path", "structure": "tree", "updateMode": "incremental"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(db, nil)
+	rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true)
+	if err != nil || rec.Fail > 0 {
+		t.Fatalf("wfv2 sync+strm failed: rec=%+v err=%v", rec, err)
+	}
+	if _, err := os.Stat(filepath.Join(midDir, "Dune.2024.mkv")); err != nil {
+		t.Fatalf("expected file_sync output in midDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "Dune.2024.custom.strm")); err != nil {
+		t.Fatalf("expected strm_rename modifier output Dune.2024.custom.strm: %v", err)
+	}
+
+	// 2. Maintenance-only workflow metadata_complete -> metadata_zh without SrcStorage
+	pMaint, err := db.SavePipeline(store.Pipeline{
+		Name:    "WFv2 Target Only Maint",
+		Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID:      "n_comp",
+					Type:    "metadata_complete",
+					Enabled: true,
+					Input:   &store.WorkflowEndpoint{Mode: "explicit", StorageID: nfoSt.ID, Path: "/"},
+					Output:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: nfoSt.ID, Path: "/"},
+				},
+				{
+					ID:      "n_zh",
+					Type:    "metadata_zh",
+					Enabled: true,
+					Input:   &store.WorkflowEndpoint{Mode: "prev"},
+					Output:  &store.WorkflowEndpoint{Mode: "prev"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recM, _ := runner.Run(context.Background(), pMaint.ID, "test", "", false, true)
+	if strings.Contains(recM.ErrorMessage, "存储不存在") || strings.Contains(recM.Detail, "存储不存在") {
+		t.Fatalf("target-only maintenance workflow must not fail due to missing SrcStorage: %+v", recM)
+	}
+}

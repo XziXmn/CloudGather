@@ -32,7 +32,7 @@ import {
 } from '@phosphor-icons/react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { toast } from 'sonner'
-import { MODULE_CATALOG, TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep } from '@/data/store'
+import { MODULE_CATALOG, TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep, type WorkflowNode } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   ConfirmModal,
@@ -142,19 +142,98 @@ function computeBentoSpans(items: TaskItem[]): Map<string, number> {
   return spans
 }
 
+function resolveWorkflowEndpoints(t: TaskItem): { srcStorage: string; srcPath: string; dstStorage: string; dstPath: string } {
+  const nodes = (t.workflow?.nodes || []).filter(n => n.enabled !== false)
+  if (nodes.length === 0) {
+    return { srcStorage: t.srcStorage, srcPath: t.srcPath, dstStorage: t.dstStorage, dstPath: t.dstPath }
+  }
+  const firstIO = nodes.find(n => n.input?.mode === 'explicit' && (n.input.storageId || n.input.path))
+  const lastOut = [...nodes].reverse().find(n => n.output?.storageId || n.output?.path)
+  const srcStorage = firstIO?.input?.storageId || t.srcStorage
+  const srcPath = firstIO?.input?.path || t.srcPath
+  const dstStorage = lastOut?.output?.storageId || t.dstStorage
+  const dstPath = lastOut?.output?.path || t.dstPath
+  return { srcStorage, srcPath, dstStorage, dstPath }
+}
+
 function StepChain({
   steps,
   modules,
+  workflowNodes,
   activeStep,
   isRunning,
   compact,
 }: {
   steps: TaskStep[]
   modules?: TaskModule[]
+  workflowNodes?: WorkflowNode[]
   activeStep?: TaskStep
   isRunning?: boolean
   compact?: boolean
 }) {
+  const wfNodes = (workflowNodes || []).filter(n => n.enabled !== false)
+  if (wfNodes.length > 0) {
+    const stepIdx = activeStep ? steps.indexOf(activeStep) : -1
+    const maxShow = compact ? 4 : wfNodes.length
+    const visibleNodes = wfNodes.slice(0, maxShow)
+    const hiddenCount = wfNodes.length - visibleNodes.length
+    const fullTitle = wfNodes.map(n => {
+      const def = MODULE_CATALOG.find(c => c.type === n.type)
+      const modCount = (n.modifiers || []).filter(m => m.enabled !== false).length
+      return (def?.name || n.type) + (modCount > 0 ? ` (+${modCount}挂件)` : '')
+    }).join(' → ')
+    return (
+      <div className="flex flex-wrap items-center gap-1.5" title={hiddenCount > 0 ? fullTitle : undefined}>
+        {visibleNodes.map((node, idx) => {
+          const Icon = MOD_ICON[node.type] || FilmStrip
+          const def = MODULE_CATALOG.find(c => c.type === node.type)
+          const modStep = MOD_TO_STEP[node.type]
+          const modStepIdx = modStep ? steps.indexOf(modStep) : -1
+          const current = Boolean(isRunning && activeStep && modStep === activeStep)
+          const done = Boolean(isRunning && stepIdx >= 0 && modStepIdx >= 0 && modStepIdx < stepIdx)
+          const modCount = (node.modifiers || []).filter(m => m.enabled !== false).length
+          return (
+            <span key={node.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              {idx > 0 && (
+                <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/55" />
+              )}
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition-colors',
+                  current
+                    ? 'bg-primary-soft primary-text'
+                    : done
+                      ? 'bg-[hsl(var(--success-soft))] success-text'
+                      : 'bg-muted/80 text-muted-foreground',
+                )}
+              >
+                {done ? (
+                  <Check className="h-3 w-3 shrink-0" weight="bold" />
+                ) : (
+                  <Icon className="h-3 w-3 shrink-0" weight={current ? 'fill' : 'regular'} />
+                )}
+                <span>{compact ? (def?.short || node.type) : (def?.name || node.type)}</span>
+                {modCount > 0 && (
+                  <span className="ml-0.5 rounded bg-background/70 px-1 text-[10px] font-semibold opacity-80 num">
+                    +{modCount}
+                  </span>
+                )}
+              </span>
+            </span>
+          )
+        })}
+        {hiddenCount > 0 && (
+          <span
+            className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-[11.5px] font-medium text-muted-foreground num"
+            title={fullTitle}
+          >
+            +{hiddenCount}
+          </span>
+        )}
+      </div>
+    )
+  }
+
   const activeMods = (modules || []).filter(m => m.enabled)
   if (activeMods.length > 0) {
     const stepIdx = activeStep ? steps.indexOf(activeStep) : -1
@@ -565,6 +644,7 @@ export function TasksView() {
               const isErr = t.status === 'error'
               const hasBackup = t.steps.includes('backup')
               const hasStrm = t.steps.includes('strm')
+              const ep = resolveWorkflowEndpoints(t)
               const spanClass =
                 span === 12 ? 'lg:col-span-12' : span === 7 ? 'lg:col-span-7' : span === 5 ? 'lg:col-span-5' : 'lg:col-span-6'
 
@@ -602,14 +682,14 @@ export function TasksView() {
                         <h3 className="truncate text-[18px] font-semibold tracking-[-0.02em] text-foreground">
                           {t.name}
                         </h3>
-                        <StepChain steps={t.steps} modules={t.modules} activeStep={t.activeStep} isRunning />
+                        <StepChain steps={t.steps} modules={t.modules} workflowNodes={t.workflow?.nodes} activeStep={t.activeStep} isRunning />
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1">
                             <HardDrives className="h-3.5 w-3.5" />
-                            {storageName(t.srcStorage)} / {shortFolder(t.srcPath)}
+                            {storageName(ep.srcStorage)} / {shortFolder(ep.srcPath)}
                           </span>
                           <ArrowRight className="h-3 w-3 opacity-50" />
-                          {hasBackup && hasStrm && (
+                          {!t.workflow?.nodes?.length && hasBackup && hasStrm && (
                             <>
                               <span>{storageName(t.midStorage)} / {shortFolder(t.midPath)}</span>
                               <ArrowRight className="h-3 w-3 opacity-50" />
@@ -617,7 +697,7 @@ export function TasksView() {
                           )}
                           <span className="inline-flex items-center gap-1 text-foreground/85">
                             {t.steps.includes('refresh') && t.mediaServer && <TelevisionSimple className="h-3.5 w-3.5" />}
-                            {t.steps.includes('refresh') && t.mediaServer ? `${t.mediaServer}（${shortFolder(t.dstPath)}）` : `${storageName(t.dstStorage)} / ${shortFolder(t.dstPath)}`}
+                            {t.steps.includes('refresh') && t.mediaServer ? `${t.mediaServer}（${shortFolder(ep.dstPath)}）` : `${storageName(ep.dstStorage)} / ${shortFolder(ep.dstPath)}`}
                           </span>
                         </div>
                       </div>
@@ -667,7 +747,7 @@ export function TasksView() {
                     <>
                       <div className="space-y-2.5">
                         <div className="flex items-start justify-between gap-3">
-                          <StepChain steps={t.steps} modules={t.modules} compact />
+                          <StepChain steps={t.steps} modules={t.modules} workflowNodes={t.workflow?.nodes} compact />
                           <div className="shrink-0 pt-0.5" onClick={e => e.stopPropagation()}>
                             <KSwitch
                               checked={t.enabled}
@@ -695,8 +775,8 @@ export function TasksView() {
                         style={{ background: 'var(--track-bg)' }}
                       >
                         <div className="min-w-0 truncate text-muted-foreground">
-                          <span className="font-medium text-foreground">{storageName(t.srcStorage)}</span>
-                          <span className="opacity-65"> / {shortFolder(t.srcPath)}</span>
+                          <span className="font-medium text-foreground">{storageName(ep.srcStorage)}</span>
+                          <span className="opacity-65"> / {shortFolder(ep.srcPath)}</span>
                         </div>
                         <div className="flex w-7 shrink-0 items-center gap-0.5 sm:w-12">
                           <div className="flow-track flex-1 opacity-90">
@@ -717,9 +797,9 @@ export function TasksView() {
                         </div>
                         <div className="min-w-0 truncate text-right text-muted-foreground">
                           <span className="font-medium text-foreground">
-                            {t.steps.includes('refresh') && t.mediaServer ? t.mediaServer : storageName(t.dstStorage)}
+                            {t.steps.includes('refresh') && t.mediaServer ? t.mediaServer : storageName(ep.dstStorage)}
                           </span>
-                          <span className="opacity-65"> / {shortFolder(t.dstPath)}</span>
+                          <span className="opacity-65"> / {shortFolder(ep.dstPath)}</span>
                         </div>
                       </div>
 

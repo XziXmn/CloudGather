@@ -158,19 +158,26 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "pipeline.create", Domain: "pipeline", Summary: "创建或更新一条工作流任务（支持 15 项模块自由编排）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["name","dstStorage","dstPath"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"scheduleMode":{"type":"string","enum":["interval","cron","watch","webhook"]},"cronExpr":{"type":"string"},"srcStorage":{"type":"string"},"srcPath":{"type":"string"},"midStorage":{"type":"string"},"midPath":{"type":"string"},"dstStorage":{"type":"string"},"dstPath":{"type":"string"},"modules":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["file_sync","strm_gen","sidecar_sync","metadata_scrape","metadata_complete","metadata_zh","cover_extract","strm_rename","strm_rewrite","iso_compat","filename_fix","keyword_filter","rate_limit","media_refresh","source_cleanup"]},"enabled":{"type":"boolean"},"order":{"type":"integer"},"config":{"type":"object"}}}}}}`),
+		ID: "workflow.schema", Domain: "pipeline", Summary: "获取 Workflow JSON v2 契约、节点挂件映射与标准示例（供 AI 编排）", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return engine.WorkflowSchemaSpec(), nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "pipeline.create", Domain: "pipeline", Summary: "创建或更新一条工作流任务（原生支持 Workflow v2 节点 I/O 与挂件）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["name"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"scheduleMode":{"type":"string","enum":["interval","cron","watch","webhook"]},"cronExpr":{"type":"string"},"srcStorage":{"type":"string"},"srcPath":{"type":"string"},"dstStorage":{"type":"string"},"dstPath":{"type":"string"},"workflow":{"type":"object","properties":{"version":{"type":"integer","enum":[2]},"nodes":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["file_sync","strm_gen","metadata_scrape","metadata_complete","metadata_zh","media_refresh"]},"enabled":{"type":"boolean"},"input":{"type":"object","properties":{"mode":{"type":"string","enum":["explicit","prev"]},"storageId":{"type":"string"},"path":{"type":"string"}}},"output":{"type":"object","properties":{"mode":{"type":"string","enum":["explicit","prev"]},"storageId":{"type":"string"},"path":{"type":"string"}}},"config":{"type":"object"},"modifiers":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["sidecar_sync","cover_extract","strm_rename","strm_rewrite","iso_compat","filename_fix","keyword_filter","rate_limit","source_cleanup"]},"enabled":{"type":"boolean"},"config":{"type":"object"}}}}}}}}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in store.Pipeline
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			engine.SyncLegacyFieldsFromWorkflow(&in)
 			saved, err := s.DB.SavePipeline(in)
 			if err != nil {
 				return nil, err
 			}
 			_ = s.Scheduler.Reload()
-			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "保存了任务「"+saved.Name+"」", "pipeline.create", nil)
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "保存了工作流「"+saved.Name+"」", "pipeline.create", nil)
 			return saved, nil
 		},
 	})
@@ -386,6 +393,9 @@ func (s *Server) Handler() http.Handler {
 	// Extensible Task Module Catalog
 	mux.HandleFunc("/api/v2/modules", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, engine.ModuleCatalog())
+	})
+	mux.HandleFunc("/api/v2/workflow/schema", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, engine.WorkflowSchemaSpec())
 	})
 
 	// Files, Identification, STRM URL & Batch Rename
@@ -868,6 +878,7 @@ func (s *Server) handlePipelines(w http.ResponseWriter, r *http.Request) {
 			writeResult(w, nil, err)
 			return
 		}
+		engine.SyncLegacyFieldsFromWorkflow(&in)
 		saved, err := s.DB.SavePipeline(in)
 		if err == nil {
 			_ = s.Scheduler.Reload()

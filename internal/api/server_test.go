@@ -182,3 +182,89 @@ func TestAPISecurityAndEndToEndFlows(t *testing.T) {
 		t.Fatalf("expected 202 empty body for MCP notification, got %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "api_wfv2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := NewServer(db, dir, nil)
+	h := srv.Handler()
+
+	// 1. GET /api/v2/workflow/schema returns version 2 with nodes and modifiers
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/workflow/schema", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("workflow/schema failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &schema); err != nil {
+		t.Fatalf("invalid workflow/schema JSON: %v", err)
+	}
+	if int(schema["version"].(float64)) != 2 || schema["actionNodes"] == nil || schema["modifiersByNode"] == nil {
+		t.Fatalf("unexpected workflow/schema payload: %+v", schema)
+	}
+
+	// 2. GET /api/v2/plugins returns 13 built-in plugins including the 4 media plugins
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/plugins", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/v2/plugins failed: %d", rec.Code)
+	}
+	var plugins []store.PluginItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &plugins); err != nil {
+		t.Fatal(err)
+	}
+	if len(plugins) != 13 {
+		t.Fatalf("expected 13 plugins, got %d", len(plugins))
+	}
+	found := map[string]bool{}
+	for _, p := range plugins {
+		found[p.ID] = true
+	}
+	for _, id := range []string{"ext_audit", "ext_scrape", "ext_complete", "ext_zh"} {
+		if !found[id] {
+			t.Fatalf("missing media plugin %s", id)
+		}
+	}
+
+	// 3. PUT /api/v2/plugins/ext_scrape syncs to SystemSettings and masks secrets on GET
+	putBody := `{"enabled":true,"config":{"source":"tmdb","lang":"zh-CN","tmdbApiKey":"tmdb_secret_xyz","bangumiToken":"bgm_tok_123","proxyUrl":"http://127.0.0.1:7890"}}`
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/plugins/ext_scrape", strings.NewReader(putBody))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("PUT ext_scrape failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v2/plugins", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if strings.Contains(rec.Body.String(), "tmdb_secret_xyz") || strings.Contains(rec.Body.String(), "bgm_tok_123") {
+		t.Fatalf("plugin secrets leaked in GET /api/v2/plugins: %s", rec.Body.String())
+	}
+	sys, err := db.GetSystemSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sys.TmdbAPIKey != "tmdb_secret_xyz" || sys.BangumiToken != "bgm_tok_123" || sys.ProxyURL != "http://127.0.0.1:7890" {
+		t.Fatalf("ext_scrape did not sync to SystemSettings: %+v", sys)
+	}
+
+	// 4. Re-saving ext_scrape with empty secret must preserve existing credentials
+	putBody2 := `{"enabled":true,"config":{"source":"tmdb","lang":"ja-JP","tmdbApiKey":"","bangumiToken":"","proxyUrl":"http://127.0.0.1:7890"}}`
+	req = httptest.NewRequest(http.MethodPut, "/api/v2/plugins/ext_scrape", strings.NewReader(putBody2))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("second PUT ext_scrape failed: %d %s", rec.Code, rec.Body.String())
+	}
+	sysAfter, _ := db.GetSystemSettings()
+	if sysAfter.TmdbAPIKey != "tmdb_secret_xyz" || sysAfter.BangumiToken != "bgm_tok_123" || sysAfter.TmdbLang != "ja-JP" {
+		t.Fatalf("re-saving ext_scrape with blank secrets clobbered credentials: %+v", sysAfter)
+	}
+}

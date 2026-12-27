@@ -279,6 +279,10 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		}
 	}()
 
+	if p.Workflow != nil && len(p.Workflow.Nodes) > 0 {
+		return r.executeWorkflowV2(ctx, p, rec, subpath, forceOverwrite, overrides)
+	}
+
 	mods := NormalizePipelineModules(p)
 	updateStep := func(step string) {
 		_ = r.db.UpdatePipelineStatus(p.ID, "running", step, "正在运行", "")

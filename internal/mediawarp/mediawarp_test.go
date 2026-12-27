@@ -933,3 +933,100 @@ func TestRound4SecurityAndConcurrencyRegressions(t *testing.T) {
 		t.Fatalf("expired/invalid signed /play/ URL must not be resolved")
 	}
 }
+
+func TestMultiPortProxyInstancesAndConflict(t *testing.T) {
+	upA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Up", "A")
+		_, _ = w.Write([]byte("from-emby-A"))
+	}))
+	defer upA.Close()
+	upB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Up", "B")
+		_, _ = w.Write([]byte("from-jellyfin-B"))
+	}))
+	defer upB.Close()
+
+	pickFreePort := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return port
+	}
+	portA := pickFreePort()
+	portB := pickFreePort()
+	for portB == portA {
+		portB = pickFreePort()
+	}
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "mp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := NewService(db)
+	defer svc.StopProxy()
+
+	// Intentionally leave legacy ProxyEnabled=false to verify multi-instance SyncProxy logic
+	mw := store.DefaultMediaWarpSettings()
+	mw.ProxyEnabled = false
+	mw.ProxyInstances = []store.ProxyInstance{
+		{ID: "inst_a", Name: "Emby A", Enabled: true, Bind: "127.0.0.1", Port: portA, Upstream: upA.URL, ServerType: "emby"},
+		{ID: "inst_b", Name: "Jellyfin B", Enabled: true, Bind: "127.0.0.1", Port: portB, Upstream: upB.URL, ServerType: "jellyfin"},
+	}
+	if err := db.SaveMediaWarpSettings(mw); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncProxy(); err != nil {
+		t.Fatalf("SyncProxy failed: %v", err)
+	}
+
+	st := svc.Stats()
+	if !st.ProxyRunning || len(st.ProxyInstances) != 2 {
+		t.Fatalf("expected 2 running proxy instances, got running=%v list=%+v", st.ProxyRunning, st.ProxyInstances)
+	}
+	for _, pi := range st.ProxyInstances {
+		if !pi.Running {
+			t.Fatalf("expected instance %s running, got %+v", pi.ID, pi)
+		}
+	}
+
+	checkProxy := func(port int, wantUp, wantBody string) {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/ping", port))
+		if err != nil {
+			t.Fatalf("request to port %d failed: %v", port, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.Header.Get("X-Up") != wantUp || string(b) != wantBody {
+			t.Fatalf("port %d unexpected response: X-Up=%q body=%q", port, resp.Header.Get("X-Up"), string(b))
+		}
+	}
+	checkProxy(portA, "A", "from-emby-A")
+	checkProxy(portB, "B", "from-jellyfin-B")
+
+	// Duplicate port conflict (even across different bind addresses) must return an error
+	mwConflict := mw
+	mwConflict.ProxyInstances = []store.ProxyInstance{
+		{ID: "c1", Name: "C1", Enabled: true, Bind: "0.0.0.0", Port: portA, Upstream: upA.URL},
+		{ID: "c2", Name: "C2", Enabled: true, Bind: "127.0.0.1", Port: portA, Upstream: upB.URL},
+	}
+	if err := svc.StartProxy(mwConflict); err == nil {
+		t.Fatalf("expected port conflict error when two instances share port %d", portA)
+	}
+
+	// Disabling all instances stops listeners via SyncProxy
+	mw.ProxyInstances[0].Enabled = false
+	mw.ProxyInstances[1].Enabled = false
+	if err := db.SaveMediaWarpSettings(mw); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncProxy(); err != nil {
+		t.Fatalf("SyncProxy stop failed: %v", err)
+	}
+	if st2 := svc.Stats(); st2.ProxyRunning {
+		t.Fatalf("expected ProxyRunning=false after disabling all instances, got %+v", st2)
+	}
+}

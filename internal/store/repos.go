@@ -210,6 +210,7 @@ func (d *DB) GetPipeline(id string) (Pipeline, error) {
 	p.MountFile = opts.MountFile
 	p.MediaServer = opts.MediaServer
 	p.Modules = opts.Modules
+	p.Workflow = opts.Workflow
 	p.PluginOverrides = opts.PluginOverrides
 	p.Backup = opts.Backup
 	p.Strm = opts.Strm
@@ -324,6 +325,7 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 		MountFile:       p.MountFile,
 		MediaServer:     p.MediaServer,
 		Modules:         p.Modules,
+		Workflow:        p.Workflow,
 		PluginOverrides: p.PluginOverrides,
 		Backup:          p.Backup,
 		Strm:            p.Strm,
@@ -588,6 +590,8 @@ func (d *DB) GetCleanupItem(id int64) (CleanupItem, error) {
 /* ---------------- Plugins ---------------- */
 
 func (d *DB) ListPlugins() ([]PluginItem, error) {
+	// Fetch SystemSettings BEFORE opening sql.Rows to avoid deadlocking SQLite MaxOpenConns(1).
+	sys, _ := d.GetSystemSettings()
 	rows, err := d.sql.Query(`SELECT id,name,description,enabled,config_json FROM plugins ORDER BY rowid ASC`)
 	if err != nil {
 		return nil, err
@@ -603,6 +607,24 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 		}
 		p.Enabled = en != 0
 		_ = json.Unmarshal([]byte(cfgRaw), &p.Config)
+		if p.Config == nil {
+			p.Config = map[string]any{}
+		}
+		// Keep ext_scrape aligned with SystemSettings as single source of truth.
+		if p.ID == "ext_scrape" {
+			if strDefault(p.Config["lang"], "") == "" && sys.TmdbLang != "" {
+				p.Config["lang"] = sys.TmdbLang
+			}
+			if strDefault(p.Config["proxyUrl"], "") == "" && sys.ProxyURL != "" {
+				p.Config["proxyUrl"] = sys.ProxyURL
+			}
+			if strDefault(p.Config["tmdbApiKey"], "") == "" && sys.TmdbAPIKey != "" {
+				p.Config["tmdbApiKey"] = sys.TmdbAPIKey
+			}
+			if strDefault(p.Config["bangumiToken"], "") == "" && sys.BangumiToken != "" {
+				p.Config["bangumiToken"] = sys.BangumiToken
+			}
+		}
 		p.Fields = buildPluginFields(p.ID, p.Config)
 		out = append(out, p)
 	}
@@ -614,6 +636,36 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 		cfg = map[string]any{}
 	}
 	switch id {
+	case "ext_audit":
+		return []PluginField{
+			{Key: "auditDir", Label: "默认巡检子目录（留空扫根目录）", Val: strDefault(cfg["auditDir"], "")},
+		}
+	case "ext_scrape":
+		return []PluginField{
+			{Key: "source", Label: "默认识别源（tmdb / bangumi）", Val: strDefault(cfg["source"], "tmdb")},
+			{Key: "lang", Label: "默认匹配语言", Val: strDefault(cfg["lang"], "zh-CN")},
+			{Key: "tmdbApiKey", Label: "TMDB API 密钥", Val: strDefault(cfg["tmdbApiKey"], "")},
+			{Key: "bangumiToken", Label: "Bangumi 访问令牌（可选）", Val: strDefault(cfg["bangumiToken"], "")},
+			{Key: "proxyUrl", Label: "网络代理地址（国内访问 TMDB 建议配置）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "writeNfo", Label: "默认写入标准 NFO 文件", Type: "bool", Val: boolDefault(cfg["writeNfo"], true)},
+			{Key: "downloadPoster", Label: "默认下载海报封面", Type: "bool", Val: boolDefault(cfg["downloadPoster"], true)},
+			{Key: "keepExisting", Label: "保留已有刮削不覆盖", Type: "bool", Val: boolDefault(cfg["keepExisting"], true)},
+		}
+	case "ext_complete":
+		return []PluginField{
+			{Key: "source", Label: "默认补全源（tmdb / bangumi）", Val: strDefault(cfg["source"], "tmdb")},
+			{Key: "lang", Label: "默认匹配语言", Val: strDefault(cfg["lang"], "zh-CN")},
+			{Key: "fillNfo", Label: "仅补缺 NFO 文件", Type: "bool", Val: boolDefault(cfg["fillNfo"], true)},
+			{Key: "fillPoster", Label: "仅补缺海报（poster.jpg）", Type: "bool", Val: boolDefault(cfg["fillPoster"], true)},
+			{Key: "fillFanart", Label: "仅补缺背景图（fanart.jpg）", Type: "bool", Val: boolDefault(cfg["fillFanart"], false)},
+		}
+	case "ext_zh":
+		return []PluginField{
+			{Key: "lang", Label: "目标中文区域（zh-CN / zh-TW）", Val: strDefault(cfg["lang"], "zh-CN")},
+			{Key: "translateTitle", Label: "汉化影片标题（title）", Type: "bool", Val: boolDefault(cfg["translateTitle"], true)},
+			{Key: "translatePlot", Label: "汉化剧情简介（plot）", Type: "bool", Val: boolDefault(cfg["translatePlot"], true)},
+			{Key: "onlyNonChinese", Label: "仅处理非中文条目", Type: "bool", Val: boolDefault(cfg["onlyNonChinese"], true)},
+		}
 	case "ext_name":
 		return []PluginField{{Key: "pattern", Label: "文件名模板（例如 {stem}.strm 或 {stem}.{ext}.strm）", Val: strDefault(cfg["pattern"], "{stem}.strm")}}
 	case "ext_clean":
@@ -705,7 +757,28 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		return err
 	}
 	_, err = d.sql.Exec(`UPDATE plugins SET enabled=?, config_json=?, updated_at=? WHERE id=?`, boolInt(enabled), string(raw), nowISO(), id)
-	return err
+	if err != nil {
+		return err
+	}
+	// Sync ext_scrape credentials & proxy back into SystemSettings (single source of truth).
+	if id == "ext_scrape" {
+		if sys, serr := d.GetSystemSettings(); serr == nil {
+			if k := strings.TrimSpace(strDefault(cfg["tmdbApiKey"], "")); k != "" {
+				sys.TmdbAPIKey = k
+			}
+			if tok := strings.TrimSpace(strDefault(cfg["bangumiToken"], "")); tok != "" {
+				sys.BangumiToken = tok
+			}
+			if lang := strings.TrimSpace(strDefault(cfg["lang"], "")); lang != "" {
+				sys.TmdbLang = lang
+			}
+			if _, ok := cfg["proxyUrl"]; ok {
+				sys.ProxyURL = strings.TrimSpace(strDefault(cfg["proxyUrl"], ""))
+			}
+			_ = d.SaveSystemSettings(sys)
+		}
+	}
+	return nil
 }
 
 /* ---------------- MediaAssetGraph + FTS5 ---------------- */
