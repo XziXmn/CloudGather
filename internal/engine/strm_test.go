@@ -429,3 +429,123 @@ func TestWorkflowRuleModulesAndMetadataZhComplete(t *testing.T) {
 		t.Fatalf("unexpected localized NFO: %s", duneStr)
 	}
 }
+
+func TestRound2Regressions(t *testing.T) {
+	// 1. NFO localization preserves comments, BOM, nested actor tmdbid, CDATA, and literal '$100'
+	rawNFO := "\xef\xbb\xbf<?xml version=\"1.0\"?>\n<movie><!-- <title>comment</title> --><actor><tmdbid>999999</tmdbid></actor><title><![CDATA[Dune]]></title><plot>Original plot</plot><tmdbid>693134</tmdbid></movie>"
+	parsed := parseNFODirectFields([]byte(rawNFO))
+	if parsed.TMDBID != 693134 || parsed.Title != "Dune" {
+		t.Fatalf("parseNFODirectFields mismatch: %+v", parsed)
+	}
+	outBytes, changed := LocalizeNFOContent([]byte(rawNFO), "沙丘", "悬赏 $100 万 & <测试>", true, true)
+	outStr := string(outBytes)
+	if !changed || !strings.Contains(outStr, "<!-- <title>comment</title> -->") || !strings.Contains(outStr, "悬赏 $100 万 &amp; &lt;测试&gt;") || !strings.Contains(outStr, "<tmdbid>999999</tmdbid>") {
+		t.Fatalf("LocalizeNFOContent regression failed: %s", outStr)
+	}
+
+	// 2. SanitizeErrForLog strips Basic Auth, query secrets, and /play/s/ signatures
+	uerr := &url.Error{Op: "Get", URL: "https://user:secret@dav.example.com/file?api_key=TMDB_KEY&sig=XYZ", Err: fmt.Errorf("timeout")}
+	san := SanitizeErrForLog(uerr)
+	if strings.Contains(san, "secret") || strings.Contains(san, "TMDB_KEY") || strings.Contains(san, "XYZ") {
+		t.Fatalf("SanitizeErrForLog leaked secret: %s", san)
+	}
+	playErr := SanitizeErrForLog(fmt.Errorf("failed http://host/play/s/1770000000/SECRET_SIG/id/s1/f1"))
+	if strings.Contains(playErr, "SECRET_SIG") {
+		t.Fatalf("SanitizeErrForLog leaked path sig: %s", playErr)
+	}
+
+	// 3. Keyword filter keeps task blacklist even in include mode
+	incl := ResolvedPlugin{Enabled: true, Config: map[string]any{"mode": "include", "words": "4K"}}
+	if ShouldKeepByKeywordFilter("电影.4K.预告片.mkv", incl, []string{"预告片"}) {
+		t.Fatalf("task blacklist must reject even in include mode")
+	}
+	if !ShouldKeepByKeywordFilter("电影.4K.mkv", incl, []string{"预告片"}) {
+		t.Fatalf("expected include match to pass")
+	}
+
+	// 4. BuildStrmFilename {name} keeps extension & strips traversal
+	nameP := ResolvedPlugin{Enabled: true, Config: map[string]any{"pattern": "../{name}.strm"}}
+	if got := BuildStrmFilename("Dune.2024.mkv", nameP, ResolvedPlugin{}); got != ".._Dune.2024.mkv.strm" {
+		t.Fatalf("unexpected BuildStrmFilename output: %s", got)
+	}
+
+	// 5. SanitizeFilenameText never exceeds limit or returns empty stem on CJK + long ext
+	weird := strings.Repeat("汉", 100) + "." + strings.Repeat("x", 240)
+	fixed := SanitizeFilenameText(weird, "_", true, true)
+	if fixed == "" || len(fixed) > 230 {
+		t.Fatalf("SanitizeFilenameText invalid boundary result: len=%d val=%q", len(fixed), fixed)
+	}
+
+	// 6. rmvb video detection
+	if got := storage.DetectKind("movie.rmvb", false); got != "video" {
+		t.Fatalf("expected rmvb to be video, got %s", got)
+	}
+
+	// 7. Protection manager respects MinFileCount floor for tiny libraries & cleans ghost keys
+	pdir := t.TempDir()
+	pm := NewStrmProtectionManager(pdir, 100, 3, 0.3)
+	pm.SetMinFileCount(100)
+	pm.Protected["ghost.strm"] = 2
+	approved, prot, _ := pm.Process([]string{filepath.Join(pdir, "a.strm")}, []string{filepath.Join(pdir, "b.strm"), filepath.Join(pdir, "c.strm")}, 3, true)
+	if len(approved) != 1 || prot != 0 {
+		t.Fatalf("tiny library below MinFileCount should release deletion & purge ghost: approved=%d prot=%d", len(approved), prot)
+	}
+}
+
+func TestRound2NestedDirTimeCheckAndCancelSafety(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "cirro.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srcDir := filepath.Join(dir, "src")
+	dstDir := filepath.Join(dir, "dst")
+	season1 := filepath.Join(srcDir, "ShowA", "Season 01")
+	_ = os.MkdirAll(season1, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+	_ = os.WriteFile(filepath.Join(season1, "S01E01.mkv"), []byte("ep1"), 0o644)
+
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "SRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "DST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+	p, err := db.SavePipeline(store.Pipeline{
+		Name: "Nested", Steps: []string{"strm"}, Enabled: true,
+		SrcStorage: srcSt.ID, SrcPath: "/", DstStorage: dstSt.ID, DstPath: "/",
+		Strm:   store.StrmOptions{Format: "path", Structure: "tree", UpdateMode: "sync", DirTimeCheck: true, KeepLocalAsset: true},
+		Safety: store.SafetyOptions{Override: true, BlockOnError: true, BlockFlatConflict: true, MaxDeletePct: 30, MinFileCount: 100, GraceRuns: 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(db, nil)
+	// First run creates S01E01.strm
+	if rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true); err != nil || rec.OK != 1 {
+		t.Fatalf("first run failed: rec=%+v err=%v", rec, err)
+	}
+	// Add S01E02.mkv inside Season 01 without touching parent ShowA mtime
+	_ = os.WriteFile(filepath.Join(season1, "S01E02.mkv"), []byte("ep2"), 0o644)
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(season1, future, future)
+
+	if rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true); err != nil || rec.OK != 1 {
+		t.Fatalf("second run missed nested S01E02 due to dir_time_check pruning: rec=%+v err=%v", rec, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "ShowA", "Season 01", "S01E02.strm")); err != nil {
+		t.Fatalf("expected S01E02.strm to be generated: %v", err)
+	}
+
+	// Cancelled run must not delete existing STRMs
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srcDrv, _ := storage.OpenDriver(srcSt)
+	dstDrv, _ := storage.OpenDriver(dstSt)
+	rec := store.RunRecord{ID: "r_cancel", TaskID: p.ID, TaskName: p.Name, Status: "running"}
+	st := runner.ExecuteStrmModule(cCtx, p, &rec, srcSt.ID, srcDrv, dstSt, dstDrv, "/", "/", map[string]ResolvedPlugin{}, false, nil, false, nil, false)
+	if st.Deleted != 0 || st.DeletionSkipReason != "cancelled" {
+		t.Fatalf("cancelled run must skip deletion: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "ShowA", "Season 01", "S01E01.strm")); err != nil {
+		t.Fatalf("cancelled run deleted S01E01.strm: %v", err)
+	}
+}

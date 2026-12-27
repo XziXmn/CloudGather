@@ -56,12 +56,51 @@ import { cn } from '@/lib/utils'
 
 const SERVER_OPTIONS = ['飞牛影视', 'Emby', 'Jellyfin', 'Plex']
 
+const ACTION_MODULE_TYPES = new Set<TaskModuleType>([
+  'file_sync',
+  'strm_gen',
+  'metadata_scrape',
+  'metadata_complete',
+  'metadata_zh',
+  'media_refresh',
+])
+
+const SOURCE_REQUIRED_MODULES = new Set<TaskModuleType>([
+  'file_sync',
+  'strm_gen',
+  'metadata_scrape',
+])
+
+const MODULE_DEP_HINT: Partial<Record<TaskModuleType, { need: TaskModuleType; label: string }>> = {
+  source_cleanup: { need: 'file_sync', label: '文件同步' },
+  sidecar_sync: { need: 'strm_gen', label: 'STRM 生成' },
+  cover_extract: { need: 'strm_gen', label: 'STRM 生成' },
+  strm_rename: { need: 'strm_gen', label: 'STRM 生成' },
+  strm_rewrite: { need: 'strm_gen', label: 'STRM 生成' },
+  iso_compat: { need: 'strm_gen', label: 'STRM 生成' },
+}
+
 const CATEGORY_ORDER = [
   { id: 'core', label: '核心同步' },
   { id: 'media', label: '元数据' },
   { id: 'rules', label: '命名与规则' },
   { id: 'notify', label: '后置与清理' },
 ]
+
+function parseStandardCron(expr: string): { ok: boolean; day: string; time: string } {
+  const m = (expr || '').trim().match(/^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+(\*|1|5)$/)
+  if (!m) return { ok: false, day: '每天', time: '03:17' }
+  const mm = Number(m[1])
+  const hh = Number(m[2])
+  if (mm < 0 || mm > 59 || hh < 0 || hh > 23) return { ok: false, day: '每天', time: '03:17' }
+  const day = m[3] === '1' ? '每周一' : m[3] === '5' ? '每周五' : '每天'
+  return { ok: true, day, time: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` }
+}
+
+function isValidCron5(expr: string): boolean {
+  const parts = (expr || '').trim().split(/\s+/)
+  return parts.length === 5 && parts.every(p => /^[0-9*/,\-]+$/.test(p))
+}
 
 function ModuleIcon({ type, className }: { type: TaskModuleType; className?: string }) {
   switch (type) {
@@ -114,10 +153,15 @@ export function TaskModal() {
   const [activeNode, setActiveNode] = useState<ActiveNode>('basic')
   const [draft, setDraft] = useState<TaskItem>(() => makeDefaultTask())
   const [advOverrideOpen, setAdvOverrideOpen] = useState(false)
+  const [showPresets, setShowPresets] = useState(true)
   const [advCron, setAdvCron] = useState(false)
   const [cronDay, setCronDay] = useState('每天')
+  const [cronTime, setCronTime] = useState('03:17')
   const [picker, setPicker] = useState<null | { field: 'src' | 'mid' | 'dst'; storageId: string; path: string }>(null)
   const [pickerDirs, setPickerDirs] = useState<Record<string, string[]>>({})
+  const [pickerLoading, setPickerLoading] = useState(false)
+  const [pickerError, setPickerError] = useState('')
+  const [pickerReloadTick, setPickerReloadTick] = useState(0)
   const [newDirName, setNewDirName] = useState('')
   const [saving, setSaving] = useState(false)
 
@@ -125,33 +169,64 @@ export function TaskModal() {
     if (taskModal.open) {
       setActiveNode('basic')
       setAdvOverrideOpen(false)
-      setAdvCron(false)
+      setShowPresets(!taskModal.editing)
       setPicker(null)
+      setPickerError('')
       const defId = storages[0]?.id
       const next = taskModal.editing
         ? normalizePipeline(JSON.parse(JSON.stringify(taskModal.editing)))
         : makeDefaultTask(taskModal.preset, defId)
       setDraft(next)
-      if (next.scheduleText.startsWith('每周一')) setCronDay('每周一')
-      else if (next.scheduleText.startsWith('每周五')) setCronDay('每周五')
-      else setCronDay('每天')
+      if (next.scheduleMode === 'cron') {
+        const parsed = parseStandardCron(next.cronExpr)
+        if (parsed.ok) {
+          setCronDay(parsed.day)
+          setCronTime(parsed.time)
+          setAdvCron(false)
+        } else {
+          setCronDay('每天')
+          setCronTime('03:17')
+          setAdvCron(Boolean(next.cronExpr))
+        }
+      } else {
+        setCronDay('每天')
+        setCronTime('03:17')
+        setAdvCron(false)
+      }
     }
   }, [taskModal.open, taskModal.editing, taskModal.preset])
 
   useEffect(() => {
     if (!picker || !backendOnline) return
+    let alive = true
+    const key = `${picker.storageId}:${picker.path}`
+    setPickerLoading(true)
+    setPickerError('')
     api
       .listFiles(picker.storageId, picker.path)
       .then(items => {
+        if (!alive) return
         const dirs = items.filter(x => x.isDir).map(x => x.name)
-        setPickerDirs(prev => ({ ...prev, [`${picker.storageId}:${picker.path}`]: dirs }))
+        setPickerDirs(prev => ({ ...prev, [key]: dirs }))
       })
-      .catch(() => {})
-  }, [picker?.storageId, picker?.path, backendOnline])
+      .catch((err: any) => {
+        if (!alive) return
+        setPickerError(err?.message || '读取目录失败，请检查存储连接')
+      })
+      .finally(() => {
+        if (alive) setPickerLoading(false)
+      })
+    return () => { alive = false }
+  }, [picker?.storageId, picker?.path, pickerReloadTick, backendOnline])
 
   const hasBackup = draft.modules.some(m => m.enabled && m.type === 'file_sync')
   const hasStrm = draft.modules.some(m => m.enabled && m.type === 'strm_gen')
+  const needsSource = draft.modules.some(m => m.enabled && SOURCE_REQUIRED_MODULES.has(m.type))
+  const srcStorageObj = storages.find(s => s.id === draft.srcStorage)
   const storageOpts = storages.map(s => ({ value: s.id, label: s.name }))
+
+  const actionMods = draft.modules.filter(m => ACTION_MODULE_TYPES.has(m.type))
+  const ruleMods = draft.modules.filter(m => !ACTION_MODULE_TYPES.has(m.type))
 
   const addModule = (def: ModuleDef) => {
     const id = `mod_${def.type}_${Date.now().toString(36)}`
@@ -162,11 +237,43 @@ export function TaskModal() {
       order: draft.modules.length,
       config: JSON.parse(JSON.stringify(def.defaultConfig || {})),
     }
-    setDraft(d => ({ ...d, modules: [...d.modules, nextMod] }))
+    setDraft(d => {
+      const merged = [...d.modules, nextMod]
+      const actions = merged.filter(m => ACTION_MODULE_TYPES.has(m.type))
+      const rules = merged.filter(m => !ACTION_MODULE_TYPES.has(m.type))
+      return { ...d, modules: [...actions, ...rules].map((m, i) => ({ ...m, order: i })) }
+    })
     setActiveNode(id)
-    setAdvOverrideOpen(false)
     setPicker(null)
     toast.success(`已添加「${def.name}」`)
+  }
+
+  const ensureDependency = (needType: TaskModuleType) => {
+    const existing = draft.modules.find(m => m.type === needType)
+    if (existing) {
+      setDraft(d => ({
+        ...d,
+        modules: d.modules.map(m => (m.id === existing.id ? { ...m, enabled: true } : m)),
+      }))
+      toast.success(`已启用依赖模块「${catalog.find(c => c.type === needType)?.name || needType}」`)
+      return
+    }
+    const def = catalog.find(c => c.type === needType)
+    if (!def) return
+    const id = `mod_${def.type}_${Date.now().toString(36)}`
+    const nextMod: TaskModule = {
+      id,
+      type: def.type,
+      enabled: true,
+      order: 0,
+      config: JSON.parse(JSON.stringify(def.defaultConfig || {})),
+    }
+    setDraft(d => {
+      const actions = [nextMod, ...d.modules.filter(m => ACTION_MODULE_TYPES.has(m.type))]
+      const rules = d.modules.filter(m => !ACTION_MODULE_TYPES.has(m.type))
+      return { ...d, modules: [...actions, ...rules].map((m, i) => ({ ...m, order: i })) }
+    })
+    toast.success(`已补齐依赖模块「${def.name}」`)
   }
 
   const removeModule = (id: string) => {
@@ -181,14 +288,15 @@ export function TaskModal() {
     if (activeNode === id) setActiveNode('basic')
   }
 
-  const moveModule = (index: number, delta: -1 | 1) => {
-    const target = index + delta
-    if (target < 0 || target >= draft.modules.length) return
+  const moveActionModule = (actionIndex: number, delta: -1 | 1) => {
+    const target = actionIndex + delta
+    if (target < 0 || target >= actionMods.length) return
     setDraft(d => {
-      const list = [...d.modules]
-      const [item] = list.splice(index, 1)
-      list.splice(target, 0, item)
-      return { ...d, modules: list.map((m, i) => ({ ...m, order: i })) }
+      const actions = d.modules.filter(m => ACTION_MODULE_TYPES.has(m.type))
+      const rules = d.modules.filter(m => !ACTION_MODULE_TYPES.has(m.type))
+      const [item] = actions.splice(actionIndex, 1)
+      actions.splice(target, 0, item)
+      return { ...d, modules: [...actions, ...rules].map((m, i) => ({ ...m, order: i })) }
     })
   }
 
@@ -210,7 +318,10 @@ export function TaskModal() {
         config: JSON.parse(JSON.stringify(def.defaultConfig || {})),
       }
     })
-    setDraft(d => ({ ...d, modules: nextMods }))
+    const actions = nextMods.filter(m => ACTION_MODULE_TYPES.has(m.type))
+    const rules = nextMods.filter(m => !ACTION_MODULE_TYPES.has(m.type))
+    setDraft(d => ({ ...d, modules: [...actions, ...rules].map((m, i) => ({ ...m, order: i })) }))
+    setShowPresets(false)
     toast.success(`已应用「${label}」工作流模板`)
   }
 
@@ -220,14 +331,29 @@ export function TaskModal() {
     let nextStrm = { ...d.strm, sub: false, img: false, nfo: false, other: false, syncDeleteCloud: false, updateMode: 'incremental' as 'incremental' | 'sync' }
     let nextMeta = { ...d.metadata }
     let nextRefresh = { ...d.refresh, servers: [] as string[] }
-    for (const m of d.modules) {
+    const orderedMods = [
+      ...d.modules.filter(m => ACTION_MODULE_TYPES.has(m.type)),
+      ...d.modules.filter(m => !ACTION_MODULE_TYPES.has(m.type)),
+    ].map((m, i) => ({ ...m, order: i }))
+
+    for (const m of orderedMods) {
       if (!m.enabled) continue
       if (m.type === 'file_sync') {
         stepsSet.add('backup')
-        nextBackup = { ...nextBackup, ...m.config }
+        const rawTh = Number(m.config.threads)
+        nextBackup = {
+          ...nextBackup,
+          ...m.config,
+          threads: Number.isFinite(rawTh) ? Math.max(1, Math.min(8, Math.round(rawTh))) : 2,
+          ifMissing: m.config.ifMissing !== false,
+          ifSizeDiff: Boolean(m.config.ifSizeDiff),
+          ifNewer: m.config.ifNewer !== false,
+          forceOverwrite: Boolean(m.config.forceOverwrite),
+          slowMode: Boolean(m.config.slowMode),
+        }
       } else if (m.type === 'strm_gen') {
         stepsSet.add('strm')
-        const um = m.config.updateMode || 'incremental'
+        const um = m.config.updateMode === 'sync' ? 'sync' : 'incremental'
         nextStrm = {
           ...nextStrm,
           format: m.config.format || nextStrm.format,
@@ -235,36 +361,46 @@ export function TaskModal() {
           overrideServer: m.config.overrideServer ?? nextStrm.overrideServer,
           structure: m.config.structure || nextStrm.structure,
           updateMode: um,
-          dirTimeCheck: Boolean(m.config.dirTimeCheck),
-          urlEncode: Boolean(m.config.urlEncode),
-          bdmvMerge: Boolean(m.config.bdmvMerge),
+          dirTimeCheck: m.config.dirTimeCheck !== false,
+          urlEncode: m.config.urlEncode !== false,
+          bdmvMerge: m.config.bdmvMerge !== false,
           overwrite: Boolean(m.config.overwrite),
-          keepLocalAsset: Boolean(m.config.keepLocalAsset),
-          keepLocal: Boolean(m.config.keepLocalAsset),
+          keepLocalAsset: m.config.keepLocalAsset !== false,
+          keepLocal: m.config.keepLocalAsset !== false,
           syncDeleteCloud: um === 'sync',
         }
       } else if (m.type === 'sidecar_sync') {
         nextStrm = {
           ...nextStrm,
-          sub: Boolean(m.config.sub),
-          img: Boolean(m.config.img),
-          nfo: Boolean(m.config.nfo),
+          sub: m.config.sub !== false,
+          img: m.config.img !== false,
+          nfo: m.config.nfo !== false,
           other: Boolean(m.config.other),
         }
       } else if (m.type === 'metadata_scrape' || m.type === 'metadata_complete' || m.type === 'metadata_zh') {
         stepsSet.add('metadata')
-        if (m.type === 'metadata_scrape') nextMeta = { ...nextMeta, ...m.config }
+        if (m.type === 'metadata_scrape') {
+          nextMeta = {
+            ...nextMeta,
+            ...m.config,
+            writeNfo: m.config.writeNfo !== false,
+            downloadPoster: m.config.downloadPoster !== false,
+            keepExisting: m.config.keepExisting !== false,
+          }
+        }
       } else if (m.type === 'media_refresh') {
         stepsSet.add('refresh')
-        nextRefresh = { ...nextRefresh, ...m.config }
+        nextRefresh = { ...nextRefresh, ...m.config, servers: Array.isArray(m.config.servers) ? m.config.servers : [] }
       } else if (m.type === 'source_cleanup') {
+        const days = Number(m.config.cleanDays)
+        const depth = Number(m.config.maxParentDepth)
         nextBackup = {
           ...nextBackup,
           cleanEnabled: true,
-          cleanDays: Number(m.config.cleanDays ?? 7),
+          cleanDays: Number.isFinite(days) ? Math.max(0, Math.round(days)) : 7,
           cleanBase: m.config.cleanBase || 'synced',
-          removeEmptyParent: Boolean(m.config.removeEmptyParent),
-          maxParentDepth: Number(m.config.maxParentDepth ?? 2),
+          removeEmptyParent: m.config.removeEmptyParent !== false,
+          maxParentDepth: Number.isFinite(depth) ? Math.max(0, Math.min(6, Math.round(depth))) : 2,
           forceRemoveNonEmpty: Boolean(m.config.forceRemoveNonEmpty),
         }
       }
@@ -272,7 +408,8 @@ export function TaskModal() {
     const steps: TaskStep[] = (['backup', 'strm', 'metadata', 'refresh'] as TaskStep[]).filter(s => stepsSet.has(s))
     return {
       ...d,
-      steps: steps.length ? steps : ['strm'],
+      modules: orderedMods,
+      steps: steps.length ? steps : [],
       backup: nextBackup,
       strm: nextStrm,
       metadata: nextMeta,
@@ -283,9 +420,14 @@ export function TaskModal() {
 
   const save = async () => {
     const finalName = draft.name.trim()
-    if (!draft.modules.some(m => m.enabled)) {
-      toast.error('请至少添加一个已启用的模块')
+    if (draft.modules.length === 0) {
+      toast.error('请至少添加一个工作流模块')
       setActiveNode('add')
+      return
+    }
+    if (!draft.modules.some(m => m.enabled)) {
+      toast.error('请至少启用一个执行模块')
+      setActiveNode(draft.modules[0].id)
       return
     }
     if (!finalName) {
@@ -293,7 +435,85 @@ export function TaskModal() {
       setActiveNode('basic')
       return
     }
-    const normalized = syncDraftForSave({ ...draft, name: finalName, status: draft.enabled ? 'idle' : 'paused' })
+    if (needsSource && (!draft.srcStorage || !draft.srcPath.trim())) {
+      toast.error('请选择来源存储并填写来源目录路径')
+      setActiveNode('basic')
+      return
+    }
+    if (hasBackup && hasStrm && (!draft.midStorage || !draft.midPath.trim())) {
+      toast.error('请选择中转网盘并填写中转目录路径')
+      setActiveNode('basic')
+      return
+    }
+    if (!draft.dstStorage || !draft.dstPath.trim()) {
+      toast.error('请选择目标存储并填写输出目录路径')
+      setActiveNode('basic')
+      return
+    }
+    if (draft.scheduleMode === 'cron' && advCron && !isValidCron5(draft.cronExpr)) {
+      toast.error('Cron 表达式需为标准 5 段格式（如 17 3 * * *）')
+      setActiveNode('basic')
+      return
+    }
+    if (draft.filter.override && draft.filter.ignoreRegex.trim()) {
+      try {
+        new RegExp(draft.filter.ignoreRegex.trim())
+      } catch {
+        toast.error('排除路径正则表达式语法有误')
+        setActiveNode('basic')
+        setAdvOverrideOpen(true)
+        return
+      }
+    }
+    for (const m of draft.modules) {
+      if (!m.enabled) continue
+      if (m.type === 'strm_gen' && (m.config.format || 'fileid') === 'custom' && !String(m.config.customBase || '').trim()) {
+        toast.error('选择「自定义地址前缀」时请填写前缀地址')
+        setActiveNode(m.id)
+        return
+      }
+      if (m.type === 'strm_rewrite' && m.config.regex && String(m.config.from || '').trim()) {
+        try {
+          new RegExp(String(m.config.from))
+        } catch {
+          toast.error('链接替换正则表达式语法有误')
+          setActiveNode(m.id)
+          return
+        }
+      }
+      if (m.type === 'keyword_filter' && m.config.useRegex && String(m.config.words || '').trim()) {
+        const parts = String(m.config.words).split(/[,，]/).map(s => s.trim()).filter(Boolean)
+        for (const w of parts) {
+          try {
+            new RegExp(w)
+          } catch {
+            toast.error(`关键词正则「${w}」语法有误`)
+            setActiveNode(m.id)
+            return
+          }
+        }
+      }
+      if (m.type === 'rate_limit') {
+        const minV = Number(m.config.minMs ?? 180)
+        const maxV = Number(m.config.maxMs ?? 420)
+        if (!Number.isFinite(minV) || !Number.isFinite(maxV) || minV < 0 || maxV < minV) {
+          toast.error('请求限速须满足 0 ≤ 最小延时 ≤ 最大延时')
+          setActiveNode(m.id)
+          return
+        }
+      }
+      if (m.type === 'media_refresh') {
+        const srvs = Array.isArray(m.config.servers) ? m.config.servers : []
+        if (srvs.length === 0) {
+          toast.error('「自动刷新」请至少勾选 1 台媒体服务器，或禁用该模块')
+          setActiveNode(m.id)
+          return
+        }
+      }
+    }
+
+    const nextStatus = !draft.enabled ? 'paused' : (draft.status === 'paused' ? 'idle' : (draft.status || 'idle'))
+    const normalized = syncDraftForSave({ ...draft, name: finalName, status: nextStatus })
     setSaving(true)
     try {
       if (backendOnline) {
@@ -345,78 +565,178 @@ export function TaskModal() {
   const activeModIdx = draft.modules.findIndex(m => m.id === activeNode)
   const activeMod = activeModIdx >= 0 ? draft.modules[activeModIdx] : null
   const activeModDef = activeMod ? catalog.find(c => c.type === activeMod.type) : null
+  const activeActionIdx = activeMod ? actionMods.findIndex(m => m.id === activeMod.id) : -1
+  const activeDepHint = activeMod ? MODULE_DEP_HINT[activeMod.type] : undefined
+  const activeDepSatisfied = !activeDepHint || draft.modules.some(m => m.enabled && m.type === activeDepHint.need)
 
-  const renderPolicyOverrides = () => (
-    <div className="mt-4 overflow-hidden rounded-xl border border-border bg-subtle/40">
-      <button
-        type="button"
-        onClick={() => setAdvOverrideOpen(v => !v)}
-        className="flex h-10 w-full items-center justify-between gap-2 px-3.5 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-subtle hover:text-foreground"
-      >
-        <span>高级：覆盖全局过滤与防误删策略（默认继承「设置 → 默认策略」）</span>
-        <CaretDown className={cn('h-3.5 w-3.5 shrink-0 transition-transform duration-150', advOverrideOpen && 'rotate-180')} />
-      </button>
-      {advOverrideOpen && (
-        <div className="anim-acc space-y-3 border-t border-border/70 bg-card p-3.5">
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">扫描并发（默认 {systemSettings.defaultScanConc ?? 3}）</label>
-              <KInput type="number" min={1} max={16} className="num" value={draft.filter.scanConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">元数据并发（默认 {systemSettings.defaultSubConc ?? 2}）</label>
-              <KInput type="number" min={1} max={16} className="num" value={draft.filter.subConc} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, subConc: Math.max(1, Math.min(16, Number(e.target.value) || 1)) } }))} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">请求延时 ms（默认 {systemSettings.defaultDelayMs ?? 300}）</label>
-              <KInput type="number" min={0} max={10000} className="num" value={draft.filter.delayMs} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, delayMs: Math.max(0, Math.min(10000, Number(e.target.value) || 0)) } }))} />
-            </div>
+  const renderPolicyOverrides = () => {
+    const ovFilter = Boolean(draft.filter.override)
+    const ovSafety = Boolean(draft.safety.override)
+    return (
+      <div className="mt-4 overflow-hidden rounded-xl border border-border bg-subtle/40">
+        <button
+          type="button"
+          onClick={() => setAdvOverrideOpen(v => !v)}
+          className="flex h-10 w-full items-center justify-between gap-2 px-3.5 text-left text-[12.5px] font-medium text-muted-foreground hover:bg-subtle hover:text-foreground"
+        >
+          <span>
+            高级：自定义过滤与防误删策略
+            <span className="ml-1.5 text-[11.5px] opacity-75">
+              （{ovFilter || ovSafety ? '已开启任务级覆盖' : '继承全局默认策略'}）
+            </span>
+          </span>
+          <CaretDown className={cn('h-3.5 w-3.5 shrink-0 transition-transform duration-150', advOverrideOpen && 'rotate-180')} />
+        </button>
+        {advOverrideOpen && (
+          <div className="anim-acc space-y-3 border-t border-border/70 bg-card p-3.5">
+            <SwitchRow
+              title="覆盖全局扫描与过滤默认值"
+              desc={`默认：扫描并发 ${systemSettings.defaultScanConc ?? 3} / 元数据并发 ${systemSettings.defaultSubConc ?? 2} / 延时 ${systemSettings.defaultDelayMs ?? 300}ms`}
+              checked={ovFilter}
+              onCheckedChange={v =>
+                setDraft(d => ({
+                  ...d,
+                  filter: {
+                    ...d.filter,
+                    override: v,
+                    ...(v
+                      ? {
+                          scanConc: d.filter.scanConc || Number(systemSettings.defaultScanConc ?? 3),
+                          subConc: d.filter.subConc || Number(systemSettings.defaultSubConc ?? 2),
+                          delayMs: d.filter.delayMs || Number(systemSettings.defaultDelayMs ?? 300),
+                        }
+                      : {}),
+                  },
+                }))
+              }
+            />
+            {ovFilter && (
+              <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">扫描并发</label>
+                    <KInput
+                      type="number" min={0} max={16} className="num"
+                      placeholder={`默认 ${systemSettings.defaultScanConc ?? 3}`}
+                      value={draft.filter.scanConc === 0 ? '' : draft.filter.scanConc}
+                      onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, scanConc: e.target.value === '' ? 0 : Math.max(0, Math.min(16, Number(e.target.value))) } }))}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">元数据并发</label>
+                    <KInput
+                      type="number" min={0} max={16} className="num"
+                      placeholder={`默认 ${systemSettings.defaultSubConc ?? 2}`}
+                      value={draft.filter.subConc === 0 ? '' : draft.filter.subConc}
+                      onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, subConc: e.target.value === '' ? 0 : Math.max(0, Math.min(16, Number(e.target.value))) } }))}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">请求延时 (ms，0 关闭)</label>
+                    <KInput
+                      type="number" min={0} max={10000} className="num"
+                      value={draft.filter.delayMs}
+                      onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, delayMs: e.target.value === '' ? 0 : Math.max(0, Math.min(10000, Number(e.target.value))) } }))}
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">排除路径正则</label>
+                    <KInput className="font-mono text-[12px]" placeholder={systemSettings.defaultIgnoreRegex || '(^|/)@eaDir($|/)'} value={draft.filter.ignoreRegex} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, ignoreRegex: e.target.value } }))} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">最小视频体积 (MB)</label>
+                    <KInput type="number" min={0} className="num" value={draft.filter.minSize} placeholder="0 为不限制" onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, minSize: e.target.value, minUnit: 'MB' } }))} />
+                  </div>
+                </div>
+                <SwitchRow
+                  title="延时随机抖动"
+                  desc="在请求延时基础上浮动，降低固定频率风控"
+                  checked={draft.filter.jitter !== false}
+                  onCheckedChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, jitter: v } }))}
+                />
+              </>
+            )}
+
+            <div className="h-px bg-border/70" />
+            <SwitchRow
+              title="防掉盘保护"
+              desc="本地挂载丢失标识文件时自动暂停"
+              checked={draft.mountCheck}
+              onCheckedChange={v => setDraft(d => ({ ...d, mountCheck: v }))}
+            />
+            {draft.mountCheck && (
+              <div className="space-y-1">
+                <label className="text-[11.5px] text-muted-foreground">挂载标识文件</label>
+                <KInput className="font-mono text-[12px]" value={draft.mountFile} placeholder=".mount_ok" onChange={e => setDraft(d => ({ ...d, mountFile: e.target.value }))} />
+              </div>
+            )}
+
+            <div className="h-px bg-border/70" />
+            <SwitchRow
+              title="覆盖全局防误删阈值"
+              desc={`默认：最大删 ${systemSettings.defaultMaxDeletePct ?? 30}% / 起算 ${systemSettings.defaultMinFileCount ?? 100} 个 / 确认 ${systemSettings.defaultGraceRuns ?? 3} 次`}
+              checked={ovSafety}
+              onCheckedChange={v =>
+                setDraft(d => ({
+                  ...d,
+                  safety: {
+                    ...d.safety,
+                    override: v,
+                    ...(v
+                      ? {
+                          maxDeletePct: d.safety.maxDeletePct || Number(systemSettings.defaultMaxDeletePct ?? 30),
+                          minFileCount: d.safety.minFileCount || Number(systemSettings.defaultMinFileCount ?? 100),
+                          graceRuns: d.safety.graceRuns || Number(systemSettings.defaultGraceRuns ?? 3),
+                        }
+                      : {}),
+                  },
+                }))
+              }
+            />
+            {ovSafety && (
+              <>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">最大删除比例 (%)</label>
+                    <KInput
+                      type="number" min={0} max={100} className="num"
+                      placeholder={`默认 ${systemSettings.defaultMaxDeletePct ?? 30}`}
+                      value={draft.safety.maxDeletePct === 0 ? '' : draft.safety.maxDeletePct}
+                      onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: e.target.value === '' ? 0 : Math.max(0, Math.min(100, Number(e.target.value))) } }))}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">保护起算文件数</label>
+                    <KInput
+                      type="number" min={0} className="num"
+                      placeholder={`默认 ${systemSettings.defaultMinFileCount ?? 100}`}
+                      value={draft.safety.minFileCount === 0 ? '' : draft.safety.minFileCount}
+                      onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: e.target.value === '' ? 0 : Math.max(0, Number(e.target.value)) } }))}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] text-muted-foreground">连续缺失确认次数</label>
+                    <KInput
+                      type="number" min={0} max={20} className="num"
+                      placeholder={`默认 ${systemSettings.defaultGraceRuns ?? 3}`}
+                      value={draft.safety.graceRuns === 0 ? '' : draft.safety.graceRuns}
+                      onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: e.target.value === '' ? 0 : Math.max(0, Math.min(20, Number(e.target.value))) } }))}
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
+                  <SwitchRow title="扫描异常时禁止删除" checked={draft.safety.blockOnError !== false} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockOnError: v } }))} />
+                  <SwitchRow title="平铺重名时禁止删除" checked={draft.safety.blockFlatConflict !== false} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockFlatConflict: v } }))} />
+                </div>
+              </>
+            )}
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">排除路径正则</label>
-              <KInput className="font-mono text-[12px]" placeholder={systemSettings.defaultIgnoreRegex || '(^|/)@eaDir($|/)'} value={draft.filter.ignoreRegex} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, ignoreRegex: e.target.value } }))} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">最小视频体积 (MB)</label>
-              <KInput type="number" min={0} className="num" value={draft.filter.minSize} placeholder="留空继承全局" onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, minSize: e.target.value, minUnit: 'MB' } }))} />
-            </div>
-          </div>
-          <div className="h-px bg-border/70" />
-          <SwitchRow
-            title="防掉盘保护"
-            desc="本地挂载丢失标识文件时自动暂停"
-            checked={draft.mountCheck}
-            onCheckedChange={v => setDraft(d => ({ ...d, mountCheck: v }))}
-          />
-          {draft.mountCheck && (
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">挂载标识文件</label>
-              <KInput className="font-mono text-[12px]" value={draft.mountFile} placeholder=".mount_ok" onChange={e => setDraft(d => ({ ...d, mountFile: e.target.value }))} />
-            </div>
-          )}
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">最大删除比例 (%)</label>
-              <KInput type="number" min={1} max={100} className="num" value={draft.safety.maxDeletePct} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Math.max(1, Math.min(100, Number(e.target.value) || 30)) } }))} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">保护起算文件数</label>
-              <KInput type="number" min={1} className="num" value={draft.safety.minFileCount} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Math.max(1, Number(e.target.value) || 100) } }))} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[11.5px] text-muted-foreground">连续缺失确认次数</label>
-              <KInput type="number" min={1} max={20} className="num" value={draft.safety.graceRuns} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Math.max(1, Math.min(20, Number(e.target.value) || 3)) } }))} />
-            </div>
-          </div>
-          <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-            <SwitchRow title="扫描异常时禁止删除" checked={draft.safety.blockOnError} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockOnError: v } }))} />
-            <SwitchRow title="平铺重名时禁止删除" checked={draft.safety.blockFlatConflict} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockFlatConflict: v } }))} />
-          </div>
-        </div>
-      )}
-    </div>
-  )
+        )}
+      </div>
+    )
+  }
 
   return (
     <KDialog
@@ -446,14 +766,14 @@ export function TaskModal() {
         </>
       }
     >
-      <div className="grid min-h-0 flex-1 grid-cols-1 sm:grid-cols-[224px_minmax(0,1fr)]">
+      <div className="flex min-h-0 flex-1 flex-col sm:grid sm:grid-cols-[232px_minmax(0,1fr)]">
         {/* Left: Visual Guided Workflow Rail */}
-        <aside className="flex min-h-0 flex-col border-b border-border bg-subtle sm:border-b-0 sm:border-r">
+        <aside className="flex shrink-0 flex-col border-b border-border bg-subtle sm:min-h-0 sm:border-b-0 sm:border-r">
           <div className="flex gap-1.5 overflow-x-auto p-3 sm:flex-1 sm:flex-col sm:gap-0 sm:overflow-y-auto">
             {/* Fixed start node */}
             <button
               type="button"
-              onClick={() => { setPicker(null); setActiveNode('basic'); setAdvOverrideOpen(false) }}
+              onClick={() => { setPicker(null); setActiveNode('basic') }}
               className={cn(
                 'flex shrink-0 items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors sm:w-full',
                 activeNode === 'basic' && !picker
@@ -472,21 +792,21 @@ export function TaskModal() {
               </div>
             </button>
 
-            {/* Vertical workflow connector */}
-            <div className="hidden h-3 w-6 justify-center sm:flex">
-              <span className="h-full w-px bg-border" />
-            </div>
-
-            {/* Dynamic module nodes */}
-            {draft.modules.map((mod, idx) => {
+            {/* Ordered Action Modules */}
+            {actionMods.length > 0 && (
+              <div className="hidden px-2.5 pb-1 pt-3 text-[10.5px] font-semibold tracking-wide text-muted-foreground/75 sm:block">
+                执行步骤（按序执行）
+              </div>
+            )}
+            {actionMods.map((mod, idx) => {
               const def = catalog.find(c => c.type === mod.type)
               const active = activeNode === mod.id && !picker
               return (
                 <React.Fragment key={mod.id}>
                   <div
-                    onClick={() => { setPicker(null); setActiveNode(mod.id); setAdvOverrideOpen(false) }}
+                    onClick={() => { setPicker(null); setActiveNode(mod.id) }}
                     className={cn(
-                      'group flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-2 transition-colors sm:w-full',
+                      'group relative flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-2 transition-colors sm:w-full',
                       active
                         ? 'border-primary/45 bg-card text-foreground shadow-sm'
                         : 'border-transparent text-muted-foreground hover:bg-card/70 hover:text-foreground',
@@ -502,15 +822,15 @@ export function TaskModal() {
                       {idx + 1}
                     </span>
                     <ModuleIcon type={mod.type} className={cn('h-4 w-4 shrink-0', active ? 'primary-text' : 'text-muted-foreground')} />
-                    <span className="truncate text-[13px] font-medium flex-1">{def?.short || def?.name || mod.type}</span>
+                    <span className="flex-1 truncate text-[13px] font-medium">{def?.short || def?.name || mod.type}</span>
                     <div
-                      className="hidden items-center gap-0.5 sm:flex sm:opacity-0 sm:group-hover:opacity-100"
+                      className="pointer-events-none absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded-lg bg-card/95 pl-2 opacity-0 shadow-sm backdrop-blur-sm transition-opacity sm:flex sm:group-hover:pointer-events-auto sm:group-hover:opacity-100 sm:group-focus-within:pointer-events-auto sm:group-focus-within:opacity-100"
                       onClick={e => e.stopPropagation()}
                     >
                       <button
                         type="button"
                         disabled={idx === 0}
-                        onClick={() => moveModule(idx, -1)}
+                        onClick={() => moveActionModule(idx, -1)}
                         className="grid h-5 w-5 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
                         title="上移"
                       >
@@ -518,8 +838,8 @@ export function TaskModal() {
                       </button>
                       <button
                         type="button"
-                        disabled={idx === draft.modules.length - 1}
-                        onClick={() => moveModule(idx, 1)}
+                        disabled={idx === actionMods.length - 1}
+                        onClick={() => moveActionModule(idx, 1)}
                         className="grid h-5 w-5 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
                         title="下移"
                       >
@@ -527,19 +847,51 @@ export function TaskModal() {
                       </button>
                     </div>
                   </div>
-                  <div className="hidden h-2.5 w-6 justify-center sm:flex">
-                    <span className="h-full w-px bg-border" />
-                  </div>
+                  {idx < actionMods.length - 1 && (
+                    <div className="hidden h-2 w-6 justify-center sm:flex">
+                      <span className="h-full w-px bg-border" />
+                    </div>
+                  )}
                 </React.Fragment>
               )
             })}
 
+            {/* Rules & Extension Modules */}
+            {ruleMods.length > 0 && (
+              <div className="hidden px-2.5 pb-1 pt-3 text-[10.5px] font-semibold tracking-wide text-muted-foreground/75 sm:block">
+                规则与扩展
+              </div>
+            )}
+            <div className="flex shrink-0 gap-1.5 sm:flex-col sm:gap-1">
+              {ruleMods.map(mod => {
+                const def = catalog.find(c => c.type === mod.type)
+                const active = activeNode === mod.id && !picker
+                return (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    onClick={() => { setPicker(null); setActiveNode(mod.id) }}
+                    className={cn(
+                      'flex shrink-0 items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition-colors sm:w-full',
+                      active
+                        ? 'border-primary/45 bg-card text-foreground shadow-sm'
+                        : 'border-transparent text-muted-foreground hover:bg-card/70 hover:text-foreground',
+                      !mod.enabled && 'opacity-50',
+                    )}
+                  >
+                    <ModuleIcon type={mod.type} className={cn('h-4 w-4 shrink-0', active ? 'primary-text' : 'text-muted-foreground')} />
+                    <span className="flex-1 truncate text-[13px] font-medium">{def?.short || def?.name || mod.type}</span>
+                  </button>
+                )
+              })}
+            </div>
+
             {/* Add module node */}
             <button
               type="button"
-              onClick={() => { setPicker(null); setActiveNode('add'); setAdvOverrideOpen(false) }}
+              onClick={() => { setPicker(null); setActiveNode('add') }}
               className={cn(
-                'flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-2 text-[12.5px] font-medium transition-colors sm:w-full',
+                'mt-0 flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-2 text-[12.5px] font-medium transition-colors sm:mt-3 sm:w-full',
                 activeNode === 'add' && !picker
                   ? 'border-primary bg-primary-soft primary-text'
                   : 'border-border bg-card/60 text-muted-foreground hover:border-primary/50 hover:text-foreground',
@@ -577,7 +929,21 @@ export function TaskModal() {
                     <ArrowLeft className="h-3.5 w-3.5" /> 返回上一级
                   </button>
                 )}
-                {(pickerDirs[`${picker.storageId}:${picker.path}`] || (backendOnline ? [] : ['电影', '剧集', '番剧', '纪录片', '综艺'])).map(name => (
+                {backendOnline && pickerLoading && (
+                  <div className="flex items-center justify-center gap-2 px-4 py-8 text-[12.5px] text-muted-foreground">
+                    <ArrowsClockwise className="h-4 w-4 animate-spin primary-text" />
+                    <span>正在读取目录列表...</span>
+                  </div>
+                )}
+                {backendOnline && !pickerLoading && pickerError && (
+                  <div className="flex flex-col items-center gap-2 px-4 py-6 text-center">
+                    <p className="text-[12.5px] destructive-text">{pickerError}</p>
+                    <KButton variant="outline" size="sm" onClick={() => setPickerReloadTick(t => t + 1)}>
+                      重试读取
+                    </KButton>
+                  </div>
+                )}
+                {!pickerLoading && !pickerError && (pickerDirs[`${picker.storageId}:${picker.path}`] || (backendOnline ? [] : ['电影', '剧集', '番剧', '纪录片', '综艺'])).map(name => (
                   <button
                     key={name}
                     type="button"
@@ -591,27 +957,32 @@ export function TaskModal() {
                     <span>{name}</span>
                   </button>
                 ))}
-                {backendOnline && (pickerDirs[`${picker.storageId}:${picker.path}`] || []).length === 0 && (
+                {backendOnline && !pickerLoading && !pickerError && (pickerDirs[`${picker.storageId}:${picker.path}`] || []).length === 0 && (
                   <div className="px-4 py-6 text-center text-[12.5px] text-muted-foreground">该目录下暂无子文件夹</div>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <KInput
-                  className="flex-1 min-w-[160px]"
+                  className="min-w-[160px] flex-1"
                   placeholder="输入名称并新建子目录"
                   value={newDirName}
                   onChange={e => setNewDirName(e.target.value)}
                 />
                 <KButton
                   variant="outline"
-                  size="sm"
                   onClick={async () => {
                     const nm = newDirName.trim()
                     if (!nm) return
+                    const parentKey = `${picker.storageId}:${picker.path}`
                     const np = picker.path === '/' ? `/${nm}` : `${picker.path}/${nm}`
                     if (backendOnline) {
                       try {
                         await api.mkdir(picker.storageId, np)
+                        setPickerDirs(prev => {
+                          const next = { ...prev }
+                          delete next[parentKey]
+                          return next
+                        })
                         setPicker(p => p ? { ...p, path: np } : null)
                       } catch (e: any) { toast.error(e.message); return }
                     } else {
@@ -623,43 +994,59 @@ export function TaskModal() {
                 >
                   新建
                 </KButton>
-                <KButton variant="primary" size="sm" onClick={() => selectPickerPath(picker.path)}>
+                <KButton variant="primary" onClick={() => selectPickerPath(picker.path)}>
                   选择此目录
                 </KButton>
               </div>
             </div>
           ) : activeNode === 'basic' ? (
             <div className="space-y-5">
-              {/* Quick workflow presets */}
-              <div className="space-y-2">
-                <div className="text-[12px] font-medium text-muted-foreground">快速套用工作流模板（可选）</div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <button
-                    type="button"
-                    onClick={() => applyPreset(['strm_gen', 'sidecar_sync', 'media_refresh'], '网盘 STRM 入库')}
-                    className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
-                  >
-                    <div className="text-[12.5px] font-semibold text-foreground">网盘 STRM 入库</div>
-                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">STRM → 元数据 → 刷新</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyPreset(['file_sync', 'strm_gen', 'metadata_scrape', 'media_refresh'], '同步 + 刮削')}
-                    className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
-                  >
-                    <div className="text-[12.5px] font-semibold text-foreground">同步 + 刮削</div>
-                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">同步 → STRM → 刮削</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyPreset(['strm_gen', 'metadata_complete', 'metadata_zh', 'media_refresh'], '补全汉化')}
-                    className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
-                  >
-                    <div className="text-[12.5px] font-semibold text-foreground">补全 + 汉化</div>
-                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground">STRM → 补全 → 汉化</div>
+              {/* Quick workflow presets (expanded for new task, collapsible when editing) */}
+              {showPresets ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-muted-foreground">快速套用工作流模板（可选）</span>
+                    {taskModal.editing && (
+                      <button type="button" onClick={() => setShowPresets(false)} className="text-[11.5px] text-muted-foreground hover:text-foreground">
+                        收起
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <button
+                      type="button"
+                      onClick={() => applyPreset(['strm_gen', 'sidecar_sync', 'media_refresh'], '网盘 STRM 入库')}
+                      className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                    >
+                      <div className="text-[12.5px] font-semibold text-foreground">网盘 STRM 入库</div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">STRM → 元数据 → 刷新</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyPreset(['file_sync', 'strm_gen', 'metadata_scrape', 'media_refresh'], '同步 + 刮削')}
+                      className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                    >
+                      <div className="text-[12.5px] font-semibold text-foreground">同步 + 刮削</div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">同步 → STRM → 刮削</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyPreset(['strm_gen', 'metadata_complete', 'metadata_zh', 'media_refresh'], '补全汉化')}
+                      className="rounded-xl border border-border bg-subtle/60 px-3 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                    >
+                      <div className="text-[12.5px] font-semibold text-foreground">补全 + 汉化</div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">STRM → 补全 → 汉化</div>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between rounded-xl border border-dashed border-border bg-subtle/40 px-3.5 py-2">
+                  <span className="text-[12px] text-muted-foreground">需要切换为预设模块组合？</span>
+                  <button type="button" onClick={() => setShowPresets(true)} className="text-[12px] font-medium primary-text hover:underline">
+                    展开套用模板
                   </button>
                 </div>
-              </div>
+              )}
 
               <div className="space-y-1.5">
                 <label className="text-[12.5px] font-medium text-muted-foreground">任务名称</label>
@@ -722,7 +1109,11 @@ export function TaskModal() {
                   onValueChange={v => {
                     const m = v as ScheduleMode
                     if (m === 'interval') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每 30 分钟', cronExpr: '*/30 * * * *' }))
-                    else if (m === 'cron') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每天 03:17', cronExpr: '17 3 * * *' }))
+                    else if (m === 'cron') {
+                      const [hh, mm] = (cronTime || '03:17').split(':').map(Number)
+                      const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
+                      setDraft(d => ({ ...d, scheduleMode: m, scheduleText: `${cronDay} ${cronTime}`, cronExpr: `${mm || 17} ${hh || 3} * * ${dow}` }))
+                    }
                     else if (m === 'watch') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '实时监听' }))
                     else setDraft(d => ({ ...d, scheduleMode: m, scheduleText: 'Webhook' }))
                   }}
@@ -754,7 +1145,7 @@ export function TaskModal() {
                         value={cronDay}
                         onValueChange={v => {
                           setCronDay(v)
-                          const timePart = (draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]
+                          const timePart = /^\d{2}:\d{2}$/.test(cronTime) ? cronTime : '03:17'
                           const [hh, mm] = timePart.split(':').map(Number)
                           const dow = v === '每周一' ? '1' : v === '每周五' ? '5' : '*'
                           setDraft(d => ({ ...d, scheduleText: `${v} ${timePart}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
@@ -768,29 +1159,41 @@ export function TaskModal() {
                     </div>
                     <KInput
                       className="w-24 num"
-                      value={(draft.scheduleText.match(/\d{2}:\d{2}/) || ['03:17'])[0]}
+                      placeholder="03:17"
+                      value={cronTime}
                       onChange={e => {
                         const raw = e.target.value
+                        setCronTime(raw)
                         const m = raw.match(/^(\d{1,2}):(\d{2})$/)
                         if (m) {
                           const hh = Math.min(23, Math.max(0, Number(m[1])))
                           const mm = Math.min(59, Math.max(0, Number(m[2])))
+                          const norm = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
                           const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
-                          setDraft(d => ({ ...d, scheduleText: `${cronDay} ${raw}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
-                        } else {
-                          setDraft(d => ({ ...d, scheduleText: `${cronDay} ${raw}` }))
+                          setDraft(d => ({ ...d, scheduleText: `${cronDay} ${norm}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
                         }
+                      }}
+                      onBlur={() => {
+                        const m = cronTime.match(/^(\d{1,2}):(\d{1,2})$/)
+                        const hh = m ? Math.min(23, Math.max(0, Number(m[1]))) : 3
+                        const mm = m ? Math.min(59, Math.max(0, Number(m[2]))) : 17
+                        const norm = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+                        setCronTime(norm)
+                        const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
+                        setDraft(d => ({ ...d, scheduleText: `${cronDay} ${norm}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
                       }}
                     />
                     <KButton
                       variant="outline"
-                      size="sm"
                       onClick={() => {
                         const h = String(Math.floor(Math.random() * 4) + 1).padStart(2, '0')
                         const m = String(Math.floor(Math.random() * 59)).padStart(2, '0')
+                        const norm = `${h}:${m}`
                         setCronDay('每天')
-                        setDraft(d => ({ ...d, scheduleText: `每天 ${h}:${m}`, cronExpr: `${Number(m)} ${Number(h)} * * *` }))
-                        toast.success(`已生成错峰时间 ${h}:${m}`)
+                        setCronTime(norm)
+                        setAdvCron(false)
+                        setDraft(d => ({ ...d, scheduleText: `每天 ${norm}`, cronExpr: `${Number(m)} ${Number(h)} * * *` }))
+                        toast.success(`已生成错峰时间 ${norm}`)
                       }}
                     >
                       <DiceFive className="h-3.5 w-3.5" /> 随机时间
@@ -799,8 +1202,29 @@ export function TaskModal() {
                       {advCron ? '收起表达式' : '高级 Cron'}
                     </button>
                     {advCron && (
-                      <KInput className="mt-1 font-mono text-[12.5px]" value={draft.cronExpr} onChange={e => setDraft(d => ({ ...d, cronExpr: e.target.value }))} />
+                      <KInput
+                        className="mt-1 font-mono text-[12.5px]"
+                        placeholder="17 3 * * *"
+                        value={draft.cronExpr}
+                        onChange={e => {
+                          const expr = e.target.value
+                          setDraft(d => ({ ...d, cronExpr: expr, scheduleText: expr.trim() ? `Cron: ${expr.trim()}` : '定时计划' }))
+                        }}
+                      />
                     )}
+                  </div>
+                )}
+                {draft.scheduleMode === 'watch' && srcStorageObj && srcStorageObj.type !== 'local' && (
+                  <div
+                    className="flex items-center gap-2 rounded-lg border px-3 py-2 text-[12.5px]"
+                    style={{
+                      background: 'hsl(var(--warning-soft))',
+                      borderColor: 'hsl(var(--warning) / 0.28)',
+                      color: 'var(--warning-text)',
+                    }}
+                  >
+                    <Info className="h-4 w-4 shrink-0" />
+                    <span>当前来源「{srcStorageObj.name}」为远程存储，实时监听仅支持本地存储，建议改为「固定间隔」或「Webhook」。</span>
                   </div>
                 )}
                 {(draft.scheduleMode === 'watch' || draft.scheduleMode === 'webhook') && (
@@ -814,6 +1238,8 @@ export function TaskModal() {
                   </div>
                 )}
               </div>
+
+              {renderPolicyOverrides()}
 
               <div className="flex items-center justify-between border-t border-border/70 pt-3">
                 <span className="text-[12px] text-muted-foreground">左侧点击任意模块或「+ 添加模块」继续编排</span>
@@ -881,13 +1307,37 @@ export function TaskModal() {
                   </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground num">步骤 {activeModIdx + 1}</span>
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground num">
+                        {activeActionIdx >= 0 ? `步骤 ${activeActionIdx + 1}` : '规则与扩展'}
+                      </span>
                       <h3 className="text-[15.5px] font-semibold text-foreground">{activeModDef.name}</h3>
                     </div>
                     <p className="mt-0.5 text-[12.5px] text-muted-foreground">{activeModDef.desc}</p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-1.5">
+                  {activeActionIdx >= 0 && (
+                    <>
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        disabled={activeActionIdx === 0}
+                        title="上移执行顺序"
+                        onClick={() => moveActionModule(activeActionIdx, -1)}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </KButton>
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        disabled={activeActionIdx === actionMods.length - 1}
+                        title="下移执行顺序"
+                        onClick={() => moveActionModule(activeActionIdx, 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </KButton>
+                    </>
+                  )}
                   <KSwitch
                     checked={activeMod.enabled}
                     onCheckedChange={v => setDraft(d => ({ ...d, modules: d.modules.map(m => (m.id === activeMod.id ? { ...m, enabled: v } : m)) }))}
@@ -898,6 +1348,22 @@ export function TaskModal() {
                   </KButton>
                 </div>
               </div>
+
+              {!activeDepSatisfied && activeDepHint && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-[12.5px]"
+                  style={{
+                    background: 'hsl(var(--warning-soft))',
+                    borderColor: 'hsl(var(--warning) / 0.28)',
+                    color: 'var(--warning-text)',
+                  }}
+                >
+                  <span>该模块需要配合「{activeDepHint.label}」执行，否则运行时会被跳过。</span>
+                  <KButton variant="outline" size="sm" onClick={() => ensureDependency(activeDepHint.need)}>
+                    <Plus className="h-3.5 w-3.5" /> 一键添加/启用
+                  </KButton>
+                </div>
+              )}
 
               {/* Module-specific focused config */}
               {activeMod.type === 'file_sync' && (
@@ -916,11 +1382,16 @@ export function TaskModal() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">并发线程数</label>
+                      <label className="text-[12.5px] font-medium text-muted-foreground">并发线程数（1–8）</label>
                       <KInput
-                        type="number" min={1} max={16} className="num"
-                        value={activeMod.config.threads ?? 2}
-                        onChange={e => updateModuleConfig(activeMod.id, { threads: Math.max(1, Math.min(16, Number(e.target.value) || 2)) })}
+                        type="number" min={1} max={8} className="num"
+                        placeholder="2"
+                        value={activeMod.config.threads ?? ''}
+                        onChange={e => updateModuleConfig(activeMod.id, { threads: e.target.value })}
+                        onBlur={() => {
+                          const n = Number(activeMod.config.threads)
+                          updateModuleConfig(activeMod.id, { threads: Number.isFinite(n) && n >= 1 ? Math.min(8, Math.round(n)) : 2 })
+                        }}
                       />
                     </div>
                   </div>
@@ -931,7 +1402,6 @@ export function TaskModal() {
                     <SwitchRow title="强制覆盖全部" checked={Boolean(activeMod.config.forceOverwrite)} onCheckedChange={v => updateModuleConfig(activeMod.id, { forceOverwrite: v })} />
                     <SwitchRow title="慢速限流保护" checked={Boolean(activeMod.config.slowMode)} onCheckedChange={v => updateModuleConfig(activeMod.id, { slowMode: v })} />
                   </div>
-                  {renderPolicyOverrides()}
                 </div>
               )}
 
@@ -966,10 +1436,12 @@ export function TaskModal() {
                       <KInput className="font-mono text-[12px]" placeholder="https://media.example.com" value={activeMod.config.customBase || ''} onChange={e => updateModuleConfig(activeMod.id, { customBase: e.target.value })} />
                     </div>
                   )}
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">覆盖全局服务地址（可选，留空继承）</label>
-                    <KInput className="font-mono text-[12px]" placeholder="留空继承「设置 → 播放与代理」中的基础地址" value={activeMod.config.overrideServer || ''} onChange={e => updateModuleConfig(activeMod.id, { overrideServer: e.target.value })} />
-                  </div>
+                  {((activeMod.config.format || 'fileid') === 'fileid' || (activeMod.config.format || 'fileid') === 'path') && (
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">覆盖全局服务地址（可选，留空继承）</label>
+                      <KInput className="font-mono text-[12px]" placeholder="留空继承「设置 → 播放与代理」中的基础地址" value={activeMod.config.overrideServer || ''} onChange={e => updateModuleConfig(activeMod.id, { overrideServer: e.target.value })} />
+                    </div>
+                  )}
                   <div className="rounded-lg border border-border bg-subtle px-3 py-2 font-mono text-[11.5px] text-foreground/80 break-all">
                     {buildStrmPreview(activeMod.config)}
                   </div>
@@ -1008,7 +1480,6 @@ export function TaskModal() {
                     <SwitchRow title="保留本地已有刮削资产" desc="同步删除时保护本地已有的 NFO 与海报" checked={activeMod.config.keepLocalAsset !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { keepLocalAsset: v })} />
                     <SwitchRow title="覆盖已存在的 STRM 文件" checked={Boolean(activeMod.config.overwrite)} onCheckedChange={v => updateModuleConfig(activeMod.id, { overwrite: v })} />
                   </div>
-                  {renderPolicyOverrides()}
                 </div>
               )}
 
@@ -1088,15 +1559,15 @@ export function TaskModal() {
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="space-y-1">
                       <label className="text-[12px] text-muted-foreground">截取秒数</label>
-                      <KInput type="number" min={0} className="num" value={activeMod.config.sec || '12'} onChange={e => updateModuleConfig(activeMod.id, { sec: e.target.value })} />
+                      <KInput type="number" min={0} className="num" placeholder="12" value={activeMod.config.sec ?? '12'} onChange={e => updateModuleConfig(activeMod.id, { sec: e.target.value })} />
                     </div>
                     <div className="space-y-1">
                       <label className="text-[12px] text-muted-foreground">输出宽度 (px)</label>
-                      <KInput type="number" min={160} className="num" value={activeMod.config.width || '640'} onChange={e => updateModuleConfig(activeMod.id, { width: e.target.value })} />
+                      <KInput type="number" min={160} className="num" placeholder="640" value={activeMod.config.width ?? '640'} onChange={e => updateModuleConfig(activeMod.id, { width: e.target.value })} />
                     </div>
                     <div className="space-y-1">
                       <label className="text-[12px] text-muted-foreground">文件名模板</label>
-                      <KInput className="font-mono text-[12px]" value={activeMod.config.template || '{name}.jpg'} onChange={e => updateModuleConfig(activeMod.id, { template: e.target.value })} />
+                      <KInput className="font-mono text-[12px]" placeholder="{name}.jpg" value={activeMod.config.template ?? '{name}.jpg'} onChange={e => updateModuleConfig(activeMod.id, { template: e.target.value })} />
                     </div>
                   </div>
                 </div>
@@ -1106,7 +1577,7 @@ export function TaskModal() {
                 <div className="space-y-3">
                   <div className="space-y-1.5">
                     <label className="text-[12.5px] font-medium text-muted-foreground">STRM 文件名模板</label>
-                    <KInput className="font-mono text-[12.5px]" value={activeMod.config.pattern || '{stem}.strm'} onChange={e => updateModuleConfig(activeMod.id, { pattern: e.target.value })} placeholder="{stem}.strm" />
+                    <KInput className="font-mono text-[12.5px]" placeholder="{stem}.strm" value={activeMod.config.pattern ?? '{stem}.strm'} onChange={e => updateModuleConfig(activeMod.id, { pattern: e.target.value })} />
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {['{stem}.strm', '{stem}.{ext}.strm', '{name}.strm'].map(pat => (
@@ -1116,7 +1587,15 @@ export function TaskModal() {
                     ))}
                   </div>
                   <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
-                    示例预览（原文件 <code className="font-mono">Dune.2024.mkv</code>）→ <code className="font-mono text-foreground">{String(activeMod.config.pattern || '{stem}.strm').replace('{stem}', 'Dune.2024').replace('{ext}', 'mkv').replace('{name}', 'Dune.2024.mkv')}</code>
+                    示例预览（原文件 <code className="font-mono">Dune.2024.mkv</code>）→{' '}
+                    <code className="font-mono text-foreground">
+                      {(() => {
+                        const rawPat = String(activeMod.config.pattern ?? '').trim() || '{stem}.strm'
+                        let out = rawPat.replaceAll('{stem}', 'Dune.2024').replaceAll('{ext}', 'mkv').replaceAll('{name}', 'Dune.2024.mkv').trim()
+                        if (!out.toLowerCase().endsWith('.strm')) out += '.strm'
+                        return out
+                      })()}
+                    </code>
                   </div>
                 </div>
               )}
@@ -1143,7 +1622,7 @@ export function TaskModal() {
                 <div className="space-y-3">
                   <div className="space-y-1 max-w-[240px]">
                     <label className="text-[12.5px] font-medium text-muted-foreground">ISO 输出后缀</label>
-                    <KInput className="font-mono text-[12.5px]" value={activeMod.config.suffix || '.iso.strm'} onChange={e => updateModuleConfig(activeMod.id, { suffix: e.target.value })} />
+                    <KInput className="font-mono text-[12.5px]" placeholder=".iso.strm" value={activeMod.config.suffix ?? '.iso.strm'} onChange={e => updateModuleConfig(activeMod.id, { suffix: e.target.value })} />
                   </div>
                   <div className="rounded-xl border border-border bg-card px-3.5 py-1">
                     <SwitchRow title="路径内嵌签名（避开 ? 参数干扰）" desc="生成以 .iso 结尾的无查询参数链接，兼容 Infuse 识别原盘" checked={activeMod.config.stripSignQuery !== false} onCheckedChange={v => updateModuleConfig(activeMod.id, { stripSignQuery: v })} />
@@ -1207,11 +1686,12 @@ export function TaskModal() {
                   <div className="space-y-1.5">
                     <label className="text-[12.5px] font-medium text-muted-foreground">选择通知的媒体服务器</label>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                      {serverNames.map(srv => {
+                      {Array.from(new Set([...serverNames, ...(Array.isArray(activeMod.config.servers) ? activeMod.config.servers : [])])).map(srv => {
                         const list: string[] = Array.isArray(activeMod.config.servers) ? activeMod.config.servers : []
                         const checked = list.includes(srv)
+                        const removed = !serverNames.includes(srv)
                         return (
-                          <label key={srv} className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12.5px]">
+                          <label key={srv} className={cn('flex h-9 cursor-pointer items-center gap-2 rounded-lg border px-3 text-[12.5px]', removed ? 'border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))]' : 'border-border bg-card')}>
                             <KCheckbox
                               checked={checked}
                               onCheckedChange={() =>
@@ -1220,7 +1700,7 @@ export function TaskModal() {
                                 })
                               }
                             />
-                            <span className="truncate">{srv}</span>
+                            <span className="truncate">{srv}{removed ? ' (已移除)' : ''}</span>
                           </label>
                         )
                       })}
@@ -1247,7 +1727,16 @@ export function TaskModal() {
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="space-y-1">
                       <label className="text-[12px] font-medium text-muted-foreground">等待天数</label>
-                      <KInput type="number" min={0} className="num" value={activeMod.config.cleanDays ?? 7} onChange={e => updateModuleConfig(activeMod.id, { cleanDays: Math.max(0, Number(e.target.value) || 0) })} />
+                      <KInput
+                        type="number" min={0} className="num"
+                        placeholder="7"
+                        value={activeMod.config.cleanDays ?? ''}
+                        onChange={e => updateModuleConfig(activeMod.id, { cleanDays: e.target.value })}
+                        onBlur={() => {
+                          const n = Number(activeMod.config.cleanDays)
+                          updateModuleConfig(activeMod.id, { cleanDays: Number.isFinite(n) && n >= 0 ? Math.round(n) : 7 })
+                        }}
+                      />
                     </div>
                     <div className="space-y-1">
                       <label className="text-[12px] font-medium text-muted-foreground">计时基准</label>
@@ -1255,7 +1744,16 @@ export function TaskModal() {
                     </div>
                     <div className="space-y-1">
                       <label className="text-[12px] font-medium text-muted-foreground">空目录清理深度</label>
-                      <KInput type="number" min={0} max={6} className="num" value={activeMod.config.maxParentDepth ?? 2} onChange={e => updateModuleConfig(activeMod.id, { maxParentDepth: Math.max(0, Math.min(6, Number(e.target.value) || 0)) })} />
+                      <KInput
+                        type="number" min={0} max={6} className="num"
+                        placeholder="2"
+                        value={activeMod.config.maxParentDepth ?? ''}
+                        onChange={e => updateModuleConfig(activeMod.id, { maxParentDepth: e.target.value })}
+                        onBlur={() => {
+                          const n = Number(activeMod.config.maxParentDepth)
+                          updateModuleConfig(activeMod.id, { maxParentDepth: Number.isFinite(n) && n >= 0 ? Math.min(6, Math.round(n)) : 2 })
+                        }}
+                      />
                     </div>
                   </div>
                   <div className="rounded-xl border border-border bg-card px-3.5 py-1">

@@ -17,6 +17,7 @@ import {
   HardDrives,
   Image as ImageIcon,
   MagnifyingGlass,
+  PencilSimple,
   Play,
   Plus,
   ShieldCheck,
@@ -85,6 +86,7 @@ const MOD_TO_STEP: Partial<Record<TaskModuleType, TaskStep>> = {
   metadata_complete: 'metadata',
   metadata_zh: 'metadata',
   media_refresh: 'refresh',
+  source_cleanup: 'backup',
 }
 
 function renderStatus(t: TaskItem) {
@@ -120,8 +122,10 @@ function computeBentoSpans(items: TaskItem[]): Map<string, number> {
       spans.set(a.id, 12)
       break
     }
-    const aComplex = a.steps.length >= b.steps.length
-    if (a.steps.length === b.steps.length) {
+    const aCount = a.modules?.filter(m => m.enabled).length || a.steps.length
+    const bCount = b.modules?.filter(m => m.enabled).length || b.steps.length
+    const aComplex = aCount >= bCount
+    if (aCount === bCount) {
       // Alternate subtle asymmetry so the grid never looks like a rigid 2xN table
       const [sa, sb] = rowIdx % 2 === 0 ? [7, 5] : [5, 7]
       spans.set(a.id, sa)
@@ -153,14 +157,20 @@ function StepChain({
 }) {
   const activeMods = (modules || []).filter(m => m.enabled)
   if (activeMods.length > 0) {
-    const activeIdx = activeStep ? activeMods.findIndex(m => MOD_TO_STEP[m.type] === activeStep) : -1
+    const stepIdx = activeStep ? steps.indexOf(activeStep) : -1
+    const maxShow = compact ? 4 : activeMods.length
+    const visibleMods = activeMods.slice(0, maxShow)
+    const hiddenCount = activeMods.length - visibleMods.length
+    const fullTitle = activeMods.map(m => MODULE_CATALOG.find(c => c.type === m.type)?.name || m.type).join(' → ')
     return (
-      <div className="flex flex-wrap items-center gap-1.5">
-        {activeMods.map((mod, idx) => {
+      <div className="flex flex-wrap items-center gap-1.5" title={hiddenCount > 0 ? fullTitle : undefined}>
+        {visibleMods.map((mod, idx) => {
           const Icon = MOD_ICON[mod.type] || FilmStrip
           const def = MODULE_CATALOG.find(c => c.type === mod.type)
-          const done = isRunning && activeIdx > idx
-          const current = isRunning && activeIdx === idx
+          const modStep = MOD_TO_STEP[mod.type]
+          const modStepIdx = modStep ? steps.indexOf(modStep) : -1
+          const current = Boolean(isRunning && activeStep && modStep === activeStep)
+          const done = Boolean(isRunning && stepIdx >= 0 && modStepIdx >= 0 && modStepIdx < stepIdx)
           return (
             <React.Fragment key={mod.id}>
               <span
@@ -180,12 +190,20 @@ function StepChain({
                 )}
                 <span>{compact ? (def?.short || mod.type) : (def?.name || mod.type)}</span>
               </span>
-              {idx < activeMods.length - 1 && (
+              {idx < visibleMods.length - 1 && (
                 <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/45" />
               )}
             </React.Fragment>
           )
         })}
+        {hiddenCount > 0 && (
+          <span
+            className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-[11.5px] font-medium text-muted-foreground num"
+            title={fullTitle}
+          >
+            +{hiddenCount}
+          </span>
+        )}
       </div>
     )
   }
@@ -246,6 +264,7 @@ export function TasksView() {
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [rechecking, setRechecking] = useState(false)
+  const [stoppingIds, setStoppingIds] = useState<string[]>([])
 
   // Centered detail dialog (replaces right-side drawer)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null)
@@ -260,11 +279,44 @@ export function TasksView() {
     desc: string
     confirmText: string
     danger?: boolean
-    action: () => void
+    action: () => void | Promise<void>
   }>(null)
 
   const detailTask = tasks.find(t => t.id === detailTaskId) || null
   const offlineStorage = storages.find(s => s.status === 'offline')
+
+  const counts = {
+    all: tasks.length,
+    running: tasks.filter(t => t.status === 'running' || t.status === 'queued').length,
+    error: tasks.filter(t => t.status === 'error' || t.status === 'offline').length,
+    paused: tasks.filter(t => !t.enabled || t.status === 'paused').length,
+  }
+
+  const filtered = useMemo(() => {
+    const list = tasks.filter(t => {
+      if (filter === 'running' && !['running', 'queued'].includes(t.status)) return false
+      if (filter === 'error' && !['error', 'offline'].includes(t.status)) return false
+      if (filter === 'paused' && t.enabled && t.status !== 'paused') return false
+      if (search.trim()) {
+        const q = search.trim().toLowerCase()
+        return (
+          t.name.toLowerCase().includes(q) ||
+          t.srcPath.toLowerCase().includes(q) ||
+          t.dstPath.toLowerCase().includes(q) ||
+          t.steps.some(s => TASK_STEPS[s].label.toLowerCase().includes(q)) ||
+          (t.modules || []).some(m => {
+            const def = MODULE_CATALOG.find(c => c.type === m.type)
+            return Boolean(def && (def.name.toLowerCase().includes(q) || def.short.toLowerCase().includes(q)))
+          })
+        )
+      }
+      return true
+    })
+    // Keep running tasks first so the spotlight band anchors the page
+    return [...list].sort((a, b) => (a.status === 'running' ? -1 : b.status === 'running' ? 1 : 0))
+  }, [tasks, filter, search])
+
+  const spans = useMemo(() => computeBentoSpans(filtered), [filtered])
 
   const openDetail = (id: string) => {
     setDetailTaskId(id)
@@ -276,8 +328,12 @@ export function TasksView() {
   }
 
   const toggleTask = async (id: string) => {
+    const target = tasks.find(t => t.id === id)
     if (backendOnline) {
       try {
+        if (target && (target.status === 'running' || target.status === 'queued') && target.enabled) {
+          await api.stopPipeline(id).catch(() => {})
+        }
         const saved = normalizePipeline(await api.togglePipeline(id))
         setTasks(prev => prev.map(t => (t.id === id ? saved : t)))
         toast.success(saved.enabled ? `已启用「${saved.name}」` : `已暂停「${saved.name}」`)
@@ -299,12 +355,33 @@ export function TasksView() {
     if (!target) return
     if (backendOnline) {
       try {
-        if (target.status === 'running') {
-          await api.stopPipeline(id)
-          toast(`已请求停止「${target.name}」`)
+        if (target.status === 'running' || target.status === 'queued') {
+          if (stoppingIds.includes(id)) return
+          setStoppingIds(prev => [...prev, id])
+          try {
+            await api.stopPipeline(id)
+            toast(`已请求停止「${target.name}」`)
+          } finally {
+            setStoppingIds(prev => prev.filter(x => x !== id))
+          }
         } else {
           await api.runPipeline(id)
-          setTasks(prev => prev.map(t => (t.id === id ? { ...t, status: 'running', activeStep: t.steps[0] } : t)))
+          setTasks(prev =>
+            prev.map(t =>
+              t.id === id
+                ? {
+                    ...t,
+                    status: 'running',
+                    activeStep: t.steps[0],
+                    progress: 0,
+                    done: 0,
+                    total: 0,
+                    speed: '',
+                    currentFile: '正在初始化扫描...',
+                  }
+                : t,
+            ),
+          )
           toast.success(`已开始运行「${target.name}」`)
         }
       } catch (e: any) { toast.error(`操作失败：${e.message}`) }
@@ -313,11 +390,11 @@ export function TasksView() {
     setTasks(prev =>
       prev.map(t => {
         if (t.id !== id) return t
-        if (t.status === 'running') {
+        if (t.status === 'running' || t.status === 'queued') {
           toast(`已停止「${t.name}」`)
-          return { ...t, status: 'idle', speed: '', activeStep: undefined }
+          return { ...t, status: t.enabled ? 'idle' : 'paused', speed: '', activeStep: undefined }
         }
-        toast.success(`已开始运行「${t.name}」`)
+        toast.success(`已开始运行「${target.name}」`)
         return {
           ...t,
           enabled: true,
@@ -371,39 +448,6 @@ export function TasksView() {
       </div>
     )
   }
-
-  const counts = {
-    all: tasks.length,
-    running: tasks.filter(t => t.status === 'running' || t.status === 'queued').length,
-    error: tasks.filter(t => t.status === 'error' || t.status === 'offline').length,
-    paused: tasks.filter(t => !t.enabled || t.status === 'paused').length,
-  }
-
-  const filtered = useMemo(() => {
-    const list = tasks.filter(t => {
-      if (filter === 'running' && !['running', 'queued'].includes(t.status)) return false
-      if (filter === 'error' && !['error', 'offline'].includes(t.status)) return false
-      if (filter === 'paused' && t.enabled && t.status !== 'paused') return false
-      if (search.trim()) {
-        const q = search.trim().toLowerCase()
-        return (
-          t.name.toLowerCase().includes(q) ||
-          t.srcPath.toLowerCase().includes(q) ||
-          t.dstPath.toLowerCase().includes(q) ||
-          t.steps.some(s => TASK_STEPS[s].label.toLowerCase().includes(q)) ||
-          (t.modules || []).some(m => {
-            const def = MODULE_CATALOG.find(c => c.type === m.type)
-            return Boolean(def && (def.name.toLowerCase().includes(q) || def.short.toLowerCase().includes(q)))
-          })
-        )
-      }
-      return true
-    })
-    // Keep running tasks first so the spotlight band anchors the page
-    return [...list].sort((a, b) => (a.status === 'running' ? -1 : b.status === 'running' ? 1 : 0))
-  }, [tasks, filter, search])
-
-  const spans = useMemo(() => computeBentoSpans(filtered), [filtered])
 
   return (
     <div className="space-y-5">
@@ -587,22 +631,31 @@ export function TasksView() {
                           <span className="font-medium primary-text">
                             当前步骤：{t.activeStep ? TASK_STEPS[t.activeStep].label : '执行中'}
                           </span>
-                          <span className="font-semibold text-foreground">{t.progress}%</span>
+                          <span className="font-semibold text-foreground">{t.total > 0 ? `${t.progress}%` : '准备中'}</span>
                         </div>
-                        <KProgress value={t.progress} tone="primary" />
+                        <KProgress value={t.progress} tone="primary" indeterminate={t.total === 0} />
                         <div className="flex items-center justify-between gap-2 text-[12px] text-muted-foreground num">
-                          <span className="truncate">{t.currentFile}</span>
-                          <span className="shrink-0">{t.done}/{t.total} · {t.speed}</span>
+                          <span className="truncate">{t.currentFile || '正在扫描目录...'}</span>
+                          <span className="shrink-0">
+                            {t.total > 0 ? `${t.done}/${t.total}` : '扫描中'}{t.speed ? ` · ${t.speed}` : ''}
+                          </span>
                         </div>
                         <div
                           className="flex items-center justify-end gap-2 pt-0.5"
                           onClick={e => e.stopPropagation()}
                         >
-                          <KButton variant="outline" size="sm" onClick={() => toggleRun(t.id)} className="primary-text">
-                            <Stop className="h-3.5 w-3.5" weight="fill" /> 停止
+                          <KButton
+                            variant="outline"
+                            size="sm"
+                            disabled={stoppingIds.includes(t.id)}
+                            onClick={() => toggleRun(t.id)}
+                            className="primary-text"
+                          >
+                            <Stop className="h-3.5 w-3.5" weight="fill" /> {stoppingIds.includes(t.id) ? '停止中...' : '停止'}
                           </KButton>
                           <KSwitch
                             checked={t.enabled}
+                            disabled={t.status === 'running' || t.status === 'queued'}
                             onCheckedChange={() => toggleTask(t.id)}
                             aria-label={`启用或暂停 ${t.name}`}
                           />
@@ -613,11 +666,12 @@ export function TasksView() {
                     /* Asymmetric Bento Regular Card */
                     <>
                       <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-start justify-between gap-3">
                           <StepChain steps={t.steps} modules={t.modules} compact />
-                          <div className="shrink-0" onClick={e => e.stopPropagation()}>
+                          <div className="shrink-0 pt-0.5" onClick={e => e.stopPropagation()}>
                             <KSwitch
                               checked={t.enabled}
+                              disabled={t.status === 'running' || t.status === 'queued'}
                               onCheckedChange={() => toggleTask(t.id)}
                               aria-label={`启用或暂停 ${t.name}`}
                             />
@@ -644,7 +698,7 @@ export function TasksView() {
                           <span className="font-medium text-foreground">{storageName(t.srcStorage)}</span>
                           <span className="opacity-65"> / {shortFolder(t.srcPath)}</span>
                         </div>
-                        <div className="flex w-10 shrink-0 items-center">
+                        <div className="flex w-5 shrink-0 items-center sm:w-10">
                           <div className="flow-track w-full">
                             {(isErr || isWarn) && (
                               <div
@@ -673,9 +727,25 @@ export function TasksView() {
                           {renderStatus(t)}
                           <span className="truncate text-[12px] text-muted-foreground num">{t.scheduleText}</span>
                         </div>
-                        <div className="shrink-0" onClick={e => e.stopPropagation()}>
-                          <KButton variant="ghost" size="sm" onClick={() => toggleRun(t.id)}>
-                            <Play className="h-3.5 w-3.5" weight="fill" /> 运行
+                        <div className="flex shrink-0 items-center gap-1" onClick={e => e.stopPropagation()}>
+                          <KButton variant="ghost" size="sm" onClick={() => openEditTask(t)}>
+                            <PencilSimple className="h-3.5 w-3.5" /> 编辑
+                          </KButton>
+                          <KButton
+                            variant="ghost"
+                            size="sm"
+                            disabled={stoppingIds.includes(t.id)}
+                            onClick={() => toggleRun(t.id)}
+                          >
+                            {t.status === 'queued' ? (
+                              <>
+                                <Stop className="h-3.5 w-3.5" weight="fill" /> 取消排队
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-3.5 w-3.5" weight="fill" /> 运行
+                              </>
+                            )}
                           </KButton>
                         </div>
                       </div>
@@ -753,6 +823,7 @@ export function TasksView() {
                     </div>
                     <KProgress
                       value={detailTask.status === 'running' ? detailTask.progress : detailTask.status === 'idle' ? 100 : detailTask.total > 0 ? Math.round((detailTask.done / detailTask.total) * 100) : 0}
+                      indeterminate={detailTask.status === 'running' && detailTask.total === 0}
                       tone={detailTask.status === 'error' ? 'danger' : detailTask.status === 'offline' ? 'warning' : 'primary'}
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted-foreground num">
@@ -763,13 +834,13 @@ export function TasksView() {
                   <div className="space-y-1.5">
                     <div className="text-[12.5px] font-medium text-muted-foreground">最近执行动态</div>
                     <div className="rounded-xl border border-border bg-subtle p-3.5 font-mono text-[12px] leading-relaxed text-foreground/85">
-                      {liveLogs.filter(l => l.task === detailTask.name).slice(0, 6).map((l, idx) => (
+                      {liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).slice(0, 6).map((l, idx) => (
                         <div key={idx} className="flex gap-2.5 py-0.5">
                           <span className="shrink-0 text-muted-foreground num">{l.t}</span>
                           <span className="break-words">{l.msg}</span>
                         </div>
                       ))}
-                      {liveLogs.filter(l => l.task === detailTask.name).length === 0 && (
+                      {liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).length === 0 && (
                         <div className="py-3 text-center font-sans text-[12.5px] text-muted-foreground">暂无该任务的近期执行日志</div>
                       )}
                     </div>
@@ -991,8 +1062,8 @@ export function TasksView() {
         confirmText={confirmState?.confirmText}
         danger={confirmState?.danger}
         onCancel={() => setConfirmState(null)}
-        onConfirm={() => {
-          confirmState?.action()
+        onConfirm={async () => {
+          await confirmState?.action()
           setConfirmState(null)
         }}
       />

@@ -49,8 +49,12 @@ func TestComposableRunnerAndSafetyAndAuditor(t *testing.T) {
 
 	runner := NewRunner(db, nil)
 	rec, err := runner.Run(context.Background(), p.ID, "manual", "", false, true)
-	if err != nil || rec.Status != "ok" {
-		t.Fatalf("run failed: %+v err=%v", rec, err)
+	if err != nil {
+		t.Fatalf("run returned error: %+v err=%v", rec, err)
+	}
+	// Without TMDB API key, metadata_scrape must NOT write an empty stub NFO and must report failure.
+	if rec.OK != 2 || rec.Fail != 1 || rec.Status != "error" {
+		t.Fatalf("unexpected run outcome without TMDB key: %+v", rec)
 	}
 	if _, err := os.Stat(filepath.Join(midRoot, "cloud", "Dune.2024.2160p.mkv")); err != nil {
 		t.Fatalf("backup file missing: %v", err)
@@ -59,8 +63,8 @@ func TestComposableRunnerAndSafetyAndAuditor(t *testing.T) {
 	if raw, err := os.ReadFile(strmPath); err != nil || !strings.Contains(string(raw), "/play/id/s_mid/") {
 		t.Fatalf("strm content invalid: %q err=%v", string(raw), err)
 	}
-	if _, err := os.Stat(filepath.Join(dstRoot, "strm", "Dune.2024.2160p.nfo")); err != nil {
-		t.Fatalf("nfo missing: %v", err)
+	if _, err := os.Stat(filepath.Join(dstRoot, "strm", "Dune.2024.2160p.nfo")); err == nil {
+		t.Fatalf("must not write empty stub nfo without TMDB key")
 	}
 	if _, err := os.Stat(filepath.Join(midRoot, "cloud", "Sample.Trailer.mkv")); err == nil {
 		t.Fatalf("skipped keyword file should not be backed up")

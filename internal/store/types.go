@@ -99,6 +99,7 @@ type RefreshOptions struct {
 
 // FilterOptions configures scan filtering & anti-rate-limit pacing.
 type FilterOptions struct {
+	Override     bool     `json:"override,omitempty"`
 	MinSize      string   `json:"minSize"`
 	MinUnit      string   `json:"minUnit"`
 	MaxSize      string   `json:"maxSize"`
@@ -115,6 +116,7 @@ type FilterOptions struct {
 
 // SafetyOptions configures five-fold anti-accidental-deletion guardrails.
 type SafetyOptions struct {
+	Override          bool `json:"override,omitempty"`
 	BlockOnError      bool `json:"blockOnError"`
 	BlockFlatConflict bool `json:"blockFlatConflict"`
 	MaxDeletePct      int  `json:"maxDeletePct"`

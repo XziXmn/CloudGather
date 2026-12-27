@@ -81,7 +81,7 @@ export function ShSwitch({
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          'pointer-events-none block h-4 w-4 rounded-full bg-white shadow-sm ring-0 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]',
+          'pointer-events-none block h-4 w-4 rounded-full bg-white shadow-[0_1px_2px_rgba(15,23,42,0.28)] ring-1 ring-black/10 transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]',
           checked ? 'translate-x-4' : 'translate-x-0',
         )}
       />
@@ -166,18 +166,24 @@ export function ShSelect({
           className="anim-popover z-[200] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
         >
           <SelectPrimitive.Viewport className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
-            {options.map(opt => (
-              <SelectPrimitive.Item
-                key={opt.value}
-                value={opt.value}
-                className="relative flex h-8 cursor-pointer select-none items-center justify-between rounded-md px-2.5 text-[13px] font-medium text-foreground/85 outline-none data-[highlighted]:bg-muted data-[state=checked]:bg-primary-soft data-[state=checked]:text-[var(--primary-text)]"
-              >
-                <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
-                <SelectPrimitive.ItemIndicator>
-                  <Check className="h-3.5 w-3.5" weight="bold" />
-                </SelectPrimitive.ItemIndicator>
-              </SelectPrimitive.Item>
-            ))}
+            {options.length === 0 ? (
+              <div className="px-2.5 py-2 text-[12.5px] text-muted-foreground">暂无可选项</div>
+            ) : (
+              options.map(opt => (
+                <SelectPrimitive.Item
+                  key={opt.value}
+                  value={opt.value}
+                  className="relative flex h-8 cursor-pointer select-none items-center justify-between gap-2 rounded-md px-2.5 text-[13px] font-medium text-foreground/85 outline-none data-[highlighted]:bg-muted data-[state=checked]:bg-primary-soft data-[state=checked]:text-[var(--primary-text)]"
+                >
+                  <span className="min-w-0 truncate">
+                    <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
+                  </span>
+                  <SelectPrimitive.ItemIndicator className="shrink-0">
+                    <Check className="h-3.5 w-3.5" weight="bold" />
+                  </SelectPrimitive.ItemIndicator>
+                </SelectPrimitive.Item>
+              ))
+            )}
           </SelectPrimitive.Viewport>
           {footerAction && (
             <div className="mt-1 border-t border-border pt-1">
@@ -220,6 +226,7 @@ export function ShTabs({
 
   return (
     <div
+      role="tablist"
       className={cn(
         'inline-flex h-9 items-center gap-0.5 rounded-[10px] border border-border/75 bg-muted p-[3px]',
         fullWidth && 'grid w-full',
@@ -233,9 +240,11 @@ export function ShTabs({
           <button
             key={it.value}
             type="button"
+            role="tab"
+            aria-selected={active}
             onClick={() => onValueChange(it.value)}
             className={cn(
-              'relative inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150',
+              'relative inline-flex h-7 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-[7px] px-2 text-[12px] font-medium transition-colors duration-150 sm:px-3 sm:text-[13px]',
               active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
             )}
           >
@@ -292,17 +301,17 @@ export function ShDialog({
             className,
           )}
         >
-          <div className="flex h-[52px] shrink-0 items-center justify-between border-b border-border px-5">
-            <DialogPrimitive.Title className="text-[15.5px] font-semibold text-foreground">
+          <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border px-5">
+            <DialogPrimitive.Title className="min-w-0 truncate text-[15.5px] font-semibold text-foreground">
               {title}
             </DialogPrimitive.Title>
-            <DialogPrimitive.Close className="pressable grid h-8 w-8 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45">
+            <DialogPrimitive.Close className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45">
               <X className="h-4 w-4" weight="bold" />
             </DialogPrimitive.Close>
           </div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
           {footer && (
-            <div className="flex h-[56px] shrink-0 items-center justify-between gap-3 border-t border-border bg-card px-5">
+            <div className="flex min-h-[56px] shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border bg-card px-5 py-2.5">
               {footer}
             </div>
           )}

@@ -4,28 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
-)
-
-var (
-	reNFOTmdbID = regexp.MustCompile(`(?i)<tmdbid>\s*(\d+)\s*</tmdbid>`)
-	reNFOUnique = regexp.MustCompile(`(?i)<uniqueid[^>]*type\s*=\s*["']tmdb["'][^>]*>\s*(\d+)\s*</uniqueid>`)
-	reNFOTitle  = regexp.MustCompile(`(?is)(<title>)(.*?)(</title>)`)
-	reNFOOrig   = regexp.MustCompile(`(?is)<originaltitle>(.*?)</originaltitle>`)
-	reNFOYear   = regexp.MustCompile(`(?is)<year>\s*(\d{4})\s*</year>`)
-	reNFOPlot   = regexp.MustCompile(`(?is)(<plot>)(.*?)(</plot>)`)
-	reNFORootTV = regexp.MustCompile(`(?i)<(tvshow|episodedetails)\b`)
 )
 
 func containsHan(s string) bool {
@@ -40,6 +33,59 @@ func containsHan(s string) bool {
 func escapeXMLText(s string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	return r.Replace(s)
+}
+
+func doMetadataHTTPWithRetry(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+	backoffs := []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond, 3 * time.Second}
+	var lastResp *http.Response
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if attempt > 0 {
+			wait := backoffs[attempt-1]
+			if lastResp != nil {
+				if ra := strings.TrimSpace(lastResp.Header.Get("Retry-After")); ra != "" {
+					if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 && secs <= 10 {
+						wait = time.Duration(secs) * time.Second
+					}
+				}
+				_ = lastResp.Body.Close()
+				lastResp = nil
+			}
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		cloned := req.Clone(ctx)
+		resp, err := client.Do(cloned)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if attempt < len(backoffs) {
+				continue
+			}
+			return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable) && attempt < len(backoffs) {
+			lastResp = resp
+			continue
+		}
+		return resp, nil
+	}
+	if lastResp != nil {
+		_ = lastResp.Body.Close()
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("%s", SanitizeErrForLog(lastErr))
+	}
+	return nil, fmt.Errorf("TMDB 请求重试耗尽")
 }
 
 func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string, tmdbID int) (MediaIdentifyResult, error) {
@@ -57,11 +103,11 @@ func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string
 		ep, tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return MediaIdentifyResult{}, err
+		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	resp, err := metadataHTTPClient(proxyURL).Do(req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
 	if err != nil {
-		return MediaIdentifyResult{}, err
+		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
@@ -118,28 +164,252 @@ func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string
 	return res, nil
 }
 
-// LocalizeNFOContent replaces <title> and/or <plot> in raw XML while preserving all other tags & formatting.
+func fetchTMDBEpisodeByID(ctx context.Context, apiKey, lang, proxyURL string, showID, season, episode int) (MediaIdentifyResult, error) {
+	if strings.TrimSpace(apiKey) == "" || showID <= 0 || season < 0 || episode <= 0 {
+		return MediaIdentifyResult{}, fmt.Errorf("missing TMDB episode params")
+	}
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	u := fmt.Sprintf("https://api.themoviedb.org/3/tv/%d/season/%d/episode/%d?api_key=%s&language=%s",
+		showID, season, episode, url.QueryEscape(apiKey), url.QueryEscape(lang))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
+	}
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	if err != nil {
+		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return MediaIdentifyResult{}, fmt.Errorf("TMDB 单集请求失败（HTTP %d）", resp.StatusCode)
+	}
+	var payload struct {
+		ID       int    `json:"id"`
+		Name     string `json:"name"`
+		Overview string `json:"overview"`
+		AirDate  string `json:"air_date"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return MediaIdentifyResult{}, err
+	}
+	year := ""
+	if len(payload.AirDate) >= 4 {
+		year = payload.AirDate[:4]
+	}
+	return MediaIdentifyResult{
+		Provider:  "tmdb",
+		TMDBID:    showID,
+		MediaType: "tv",
+		Title:     payload.Name,
+		Year:      year,
+		Overview:  payload.Overview,
+	}, nil
+}
+
+type parsedNFO struct {
+	RootTag       string
+	Title         string
+	OriginalTitle string
+	Plot          string
+	Year          string
+	TMDBID        int
+	Season        int
+	Episode       int
+}
+
+// parseNFODirectFields reads only direct child elements of the XML root (depth == 2),
+// safely ignoring BOM, comments, nested <actor><tmdbid>, and decoding CDATA/entities.
+func parseNFODirectFields(raw []byte) parsedNFO {
+	var out parsedNFO
+	trimmed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	dec.Strict = false
+	depth := 0
+	var curTag string
+	var curIsTMDBUnique bool
+	var buf strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			name := strings.ToLower(t.Name.Local)
+			if depth == 1 && out.RootTag == "" {
+				out.RootTag = name
+			} else if depth == 2 {
+				curTag = name
+				curIsTMDBUnique = false
+				buf.Reset()
+				if name == "uniqueid" {
+					for _, a := range t.Attr {
+						if strings.EqualFold(a.Name.Local, "type") && strings.EqualFold(strings.TrimSpace(a.Value), "tmdb") {
+							curIsTMDBUnique = true
+						}
+					}
+				}
+			}
+		case xml.CharData:
+			if depth == 2 && curTag != "" {
+				buf.Write(t)
+			}
+		case xml.EndElement:
+			if depth == 2 && curTag != "" {
+				val := strings.TrimSpace(buf.String())
+				switch curTag {
+				case "title":
+					if out.Title == "" {
+						out.Title = val
+					}
+				case "originaltitle":
+					if out.OriginalTitle == "" {
+						out.OriginalTitle = val
+					}
+				case "plot":
+					if out.Plot == "" {
+						out.Plot = val
+					}
+				case "year":
+					if out.Year == "" && len(val) >= 4 {
+						out.Year = val[:4]
+					}
+				case "tmdbid":
+					if out.TMDBID == 0 {
+						if n, err := strconv.Atoi(val); err == nil && n > 0 {
+							out.TMDBID = n
+						}
+					}
+				case "uniqueid":
+					if curIsTMDBUnique && out.TMDBID == 0 {
+						if n, err := strconv.Atoi(val); err == nil && n > 0 {
+							out.TMDBID = n
+						}
+					}
+				case "season":
+					if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+						out.Season = n
+					}
+				case "episode":
+					if n, err := strconv.Atoi(val); err == nil && n > 0 {
+						out.Episode = n
+					}
+				}
+				curTag = ""
+				curIsTMDBUnique = false
+				buf.Reset()
+			}
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return out
+}
+
+// replaceDirectXMLTag replaces the inner text of direct child element <tag> (depth == 2)
+// without regex $ backreference expansion and without touching comments or nested tags.
+func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
+	hasBOM := bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	src := raw
+	if hasBOM {
+		src = raw[3:]
+	}
+	dec := xml.NewDecoder(bytes.NewReader(src))
+	dec.Strict = false
+	depth := 0
+	var matchOpenEnd, matchCloseStart int64 = -1, -1
+	inTarget := false
+	for {
+		before := dec.InputOffset()
+		tok, err := dec.Token()
+		after := dec.InputOffset()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if depth == 2 && strings.EqualFold(t.Name.Local, targetTag) && matchOpenEnd < 0 {
+				// Find the exact closing '>' of this start tag from before offset (handles attributes & self-closing).
+				openEnd := bytes.IndexByte(src[before:], '>')
+				if openEnd >= 0 {
+					endPos := before + int64(openEnd) + 1
+					if endPos >= 2 && src[endPos-2] == '/' {
+						// Self-closing tag like <plot/>: skip safely.
+						continue
+					}
+					matchOpenEnd = endPos
+					inTarget = true
+				}
+			}
+		case xml.EndElement:
+			if inTarget && depth == 2 && strings.EqualFold(t.Name.Local, targetTag) {
+				matchCloseStart = before
+				inTarget = false
+				break
+			}
+			if depth > 0 {
+				depth--
+			}
+		}
+		if matchOpenEnd >= 0 && matchCloseStart >= matchOpenEnd {
+			break
+		}
+		_ = after
+	}
+	if matchOpenEnd < 0 || matchCloseStart < matchOpenEnd {
+		return raw, false
+	}
+	escaped := escapeXMLText(newVal)
+	oldInner := string(src[matchOpenEnd:matchCloseStart])
+	if oldInner == escaped {
+		return raw, false
+	}
+	var out bytes.Buffer
+	if hasBOM {
+		out.Write([]byte{0xEF, 0xBB, 0xBF})
+	}
+	out.Write(src[:matchOpenEnd])
+	out.WriteString(escaped)
+	out.Write(src[matchCloseStart:])
+	return out.Bytes(), true
+}
+
+// LocalizeNFOContent replaces direct-child <title> and/or <plot> in raw XML safely,
+// preserving BOM, XML comments, CDATA outside replaced nodes, attributes, and literal '$' characters.
 func LocalizeNFOContent(xmlBytes []byte, zhTitle, zhPlot string, translateTitle, translatePlot bool) ([]byte, bool) {
-	out := string(xmlBytes)
+	out := xmlBytes
 	changed := false
 	if translateTitle && strings.TrimSpace(zhTitle) != "" {
-		next := reNFOTitle.ReplaceAllString(out, "${1}"+escapeXMLText(zhTitle)+"${3}")
-		if next != out {
+		if next, c := replaceDirectXMLTag(out, "title", zhTitle); c {
 			out = next
 			changed = true
 		}
 	}
 	if translatePlot && strings.TrimSpace(zhPlot) != "" {
-		next := reNFOPlot.ReplaceAllString(out, "${1}"+escapeXMLText(zhPlot)+"${3}")
-		if next != out {
+		if next, c := replaceDirectXMLTag(out, "plot", zhPlot); c {
 			out = next
 			changed = true
 		}
 	}
-	return []byte(out), changed
+	return out, changed
+}
+
+var reNestedStrmExt = regexp.MustCompile(`(?i)\.(iso|mkv|mp4|avi|mov|ts|m2ts|flv|wmv|webm|rmvb)\.strm$`)
+
+func normalizeMediaFilenameForParse(name string) string {
+	if reNestedStrmExt.MatchString(name) {
+		return strings.TrimSuffix(name, filepath.Ext(name))
+	}
+	return name
 }
 
 // RunMetadataComplete scans targetRoot and fills ONLY missing .nfo / poster / fanart files (never overwrites).
+// Never writes empty stub NFO files when API key is missing or lookup fails.
 func RunMetadataComplete(
 	ctx context.Context,
 	dstDrv storage.Driver,
@@ -159,10 +429,22 @@ func RunMetadataComplete(
 	if !fillNfo && !fillPoster && !fillFanart {
 		return 0, 0, 0
 	}
+	if lookupFn == nil && source == "tmdb" && strings.TrimSpace(sys.TmdbAPIKey) == "" {
+		return 0, 0, 1
+	}
 	files, err := walkStorage(ctx, dstDrv, targetRoot)
 	if err != nil {
 		return 0, 0, 1
 	}
+	statExists := func(p string) bool {
+		_, serr := dstDrv.Stat(ctx, p)
+		return serr == nil
+	}
+	lookupCache := make(map[string]struct {
+		meta MediaIdentifyResult
+		ok   bool
+	})
+
 	for _, f := range files {
 		if ctx.Err() != nil {
 			break
@@ -174,26 +456,40 @@ func RunMetadataComplete(
 		if f.Kind != "video" && ext != ".strm" {
 			continue
 		}
+		cleanName := normalizeMediaFilenameForParse(f.Name)
 		stemRel := strings.TrimSuffix(f.Path, filepath.Ext(f.Name))
+		dirRel := path.Dir(f.Path)
 		nfoPath := stemRel + ".nfo"
 		posterPath := stemRel + "-poster.jpg"
 		fanartPath := stemRel + "-fanart.jpg"
 
+		title, year, season, ep, _ := ParseMediaInfo(cleanName)
+		mediaType := "movie"
+		if ep > 0 {
+			mediaType = "tv"
+		}
+
 		needNfo := false
 		if fillNfo {
-			if _, err := dstDrv.Stat(ctx, nfoPath); err != nil {
+			dirNfoExists := false
+			if mediaType == "movie" {
+				dirNfoExists = statExists(path.Join(dirRel, "movie.nfo"))
+			} else {
+				dirNfoExists = statExists(path.Join(dirRel, "tvshow.nfo")) && statExists(nfoPath)
+			}
+			if !statExists(nfoPath) && !dirNfoExists {
 				needNfo = true
 			}
 		}
 		needPoster := false
 		if fillPoster {
-			if _, err := dstDrv.Stat(ctx, posterPath); err != nil {
+			if !statExists(posterPath) && !statExists(path.Join(dirRel, "poster.jpg")) && !statExists(path.Join(dirRel, "poster.png")) {
 				needPoster = true
 			}
 		}
 		needFanart := false
 		if fillFanart {
-			if _, err := dstDrv.Stat(ctx, fanartPath); err != nil {
+			if !statExists(fanartPath) && !statExists(path.Join(dirRel, "fanart.jpg")) && !statExists(path.Join(dirRel, "fanart.png")) {
 				needFanart = true
 			}
 		}
@@ -202,24 +498,32 @@ func RunMetadataComplete(
 			continue
 		}
 
-		title, year, season, ep, _ := ParseMediaInfo(f.Name)
-		mediaType := "movie"
-		if ep > 0 {
-			mediaType = "tv"
+		cacheKey := mediaType + "|" + strings.ToLower(strings.TrimSpace(title)) + "|" + year
+		cached, hasCache := lookupCache[cacheKey]
+		var meta MediaIdentifyResult
+		var matched bool
+		if hasCache {
+			meta, matched = cached.meta, cached.ok
+		} else {
+			if lookupFn != nil {
+				meta, matched = lookupFn(ctx, mediaType, title, year)
+			} else if source == "tmdb" && sys.TmdbAPIKey != "" {
+				if res, serr := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, title, year); serr == nil && len(res) > 0 {
+					meta, matched = res[0], true
+				}
+			} else if source == "bangumi" {
+				if res, serr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, title); serr == nil && len(res) > 0 {
+					meta, matched = res[0], true
+				}
+			}
+			lookupCache[cacheKey] = struct {
+				meta MediaIdentifyResult
+				ok   bool
+			}{meta: meta, ok: matched}
 		}
-		meta := MediaIdentifyResult{Title: title, Year: year, MediaType: mediaType}
-		if lookupFn != nil {
-			if m, ok := lookupFn(ctx, mediaType, title, year); ok {
-				meta = m
-			}
-		} else if source == "tmdb" && sys.TmdbAPIKey != "" {
-			if res, err := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, title, year); err == nil && len(res) > 0 {
-				meta = res[0]
-			}
-		} else if source == "bangumi" {
-			if res, err := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, title); err == nil && len(res) > 0 {
-				meta = res[0]
-			}
+		if !matched {
+			failed++
+			continue
 		}
 
 		didFill := false
@@ -232,21 +536,21 @@ func RunMetadataComplete(
 			}
 		}
 		if needPoster && meta.PosterURL != "" {
-			if img, derr := DownloadPosterImage(ctx, meta.PosterURL, sys.ProxyURL); derr == nil && len(img) > 0 {
-				if _, werr := dstDrv.WriteStream(ctx, posterPath, int64(len(img)), bytes.NewReader(img), false); werr != nil {
-					failed++
-				} else {
-					didFill = true
-				}
+			if img, derr := DownloadPosterImage(ctx, meta.PosterURL, sys.ProxyURL); derr != nil || len(img) == 0 {
+				failed++
+			} else if _, werr := dstDrv.WriteStream(ctx, posterPath, int64(len(img)), bytes.NewReader(img), false); werr != nil {
+				failed++
+			} else {
+				didFill = true
 			}
 		}
 		if needFanart && meta.BackdropURL != "" {
-			if img, derr := DownloadPosterImage(ctx, meta.BackdropURL, sys.ProxyURL); derr == nil && len(img) > 0 {
-				if _, werr := dstDrv.WriteStream(ctx, fanartPath, int64(len(img)), bytes.NewReader(img), false); werr != nil {
-					failed++
-				} else {
-					didFill = true
-				}
+			if img, derr := DownloadPosterImage(ctx, meta.BackdropURL, sys.ProxyURL); derr != nil || len(img) == 0 {
+				failed++
+			} else if _, werr := dstDrv.WriteStream(ctx, fanartPath, int64(len(img)), bytes.NewReader(img), false); werr != nil {
+				failed++
+			} else {
+				didFill = true
 			}
 		}
 		if didFill {
@@ -256,6 +560,28 @@ func RunMetadataComplete(
 		}
 	}
 	return filled, skipped, failed
+}
+
+func readShowTMDBIDFromAncestors(ctx context.Context, dstDrv storage.Driver, nfoPath string) int {
+	cur := path.Dir(nfoPath)
+	for i := 0; i < 3; i++ {
+		cand := path.Join(cur, "tvshow.nfo")
+		if rc, _, err := dstDrv.OpenRead(ctx, cand); err == nil {
+			raw, rerr := io.ReadAll(io.LimitReader(rc, 512<<10))
+			_ = rc.Close()
+			if rerr == nil && len(raw) > 0 {
+				if parsed := parseNFODirectFields(raw); parsed.TMDBID > 0 {
+					return parsed.TMDBID
+				}
+			}
+		}
+		parent := path.Dir(cur)
+		if parent == cur || parent == "." || parent == "" {
+			break
+		}
+		cur = parent
+	}
+	return 0
 }
 
 // RunMetadataZh scans .nfo files under targetRoot and translates non-Chinese titles/plots to Chinese.
@@ -271,6 +597,7 @@ func RunMetadataZh(
 	if lang == "" {
 		lang = "zh-CN"
 	}
+	wantHan := strings.HasPrefix(strings.ToLower(lang), "zh")
 	translateTitle := cfgBool(cfg, "translateTitle", true)
 	translatePlot := cfgBool(cfg, "translatePlot", true)
 	onlyNonChinese := cfgBool(cfg, "onlyNonChinese", true)
@@ -299,55 +626,46 @@ func RunMetadataZh(
 			failed++
 			continue
 		}
-		text := string(raw)
-		curTitle := ""
-		if m := reNFOTitle.FindStringSubmatch(text); len(m) >= 3 {
-			curTitle = strings.TrimSpace(m[2])
+		parsed := parseNFODirectFields(raw)
+		if parsed.RootTag == "season" {
+			skipped++
+			continue
 		}
-		curPlot := ""
-		if m := reNFOPlot.FindStringSubmatch(text); len(m) >= 3 {
-			curPlot = strings.TrimSpace(m[2])
-		}
-		if onlyNonChinese {
-			titleOK := !translateTitle || curTitle == "" || containsHan(curTitle)
-			plotOK := !translatePlot || curPlot == "" || containsHan(curPlot)
-			if titleOK && plotOK {
-				skipped++
-				continue
-			}
+		needTitle := translateTitle && (!onlyNonChinese || parsed.Title == "" || !containsHan(parsed.Title))
+		needPlot := translatePlot && (!onlyNonChinese || parsed.Plot == "" || !containsHan(parsed.Plot))
+		if !needTitle && !needPlot {
+			skipped++
+			continue
 		}
 
 		mediaType := "movie"
-		if reNFORootTV.MatchString(text) {
+		if parsed.RootTag == "tvshow" || parsed.RootTag == "episodedetails" {
 			mediaType = "tv"
 		}
-		tmdbID := 0
-		if m := reNFOTmdbID.FindStringSubmatch(text); len(m) >= 2 {
-			tmdbID, _ = strconv.Atoi(m[1])
-		} else if m := reNFOUnique.FindStringSubmatch(text); len(m) >= 2 {
-			tmdbID, _ = strconv.Atoi(m[1])
-		}
-		query := curTitle
-		if m := reNFOOrig.FindStringSubmatch(text); len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
-			query = strings.TrimSpace(m[1])
-		}
-		year := ""
-		if m := reNFOYear.FindStringSubmatch(text); len(m) >= 2 {
-			year = m[1]
+		query := parsed.Title
+		if parsed.OriginalTitle != "" {
+			query = parsed.OriginalTitle
 		}
 
 		var zhMeta MediaIdentifyResult
 		var ok bool
 		if lookupFn != nil {
-			zhMeta, ok = lookupFn(ctx, mediaType, tmdbID, query, year)
+			zhMeta, ok = lookupFn(ctx, mediaType, parsed.TMDBID, query, parsed.Year)
 		} else if sys.TmdbAPIKey != "" {
-			if tmdbID > 0 {
-				if m, ferr := fetchTMDBByID(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, tmdbID); ferr == nil {
+			if parsed.RootTag == "episodedetails" && parsed.Episode > 0 {
+				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
+				if showID > 0 {
+					if m, ferr := fetchTMDBEpisodeByID(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, showID, parsed.Season, parsed.Episode); ferr == nil {
+						zhMeta, ok = m, true
+					}
+				}
+			} else if parsed.TMDBID > 0 {
+				if m, ferr := fetchTMDBByID(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, parsed.TMDBID); ferr == nil {
 					zhMeta, ok = m, true
 				}
 			}
-			if !ok && query != "" {
-				if res, serr := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, query, year); serr == nil && len(res) > 0 {
+			if !ok && parsed.RootTag != "episodedetails" && query != "" {
+				if res, serr := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, query, parsed.Year); serr == nil && len(res) > 0 {
 					zhMeta, ok = res[0], true
 				}
 			}
@@ -356,7 +674,14 @@ func RunMetadataZh(
 			skipped++
 			continue
 		}
-		outBytes, changed := LocalizeNFOContent(raw, zhMeta.Title, zhMeta.Overview, translateTitle, translatePlot)
+		// Never overwrite an English field with another non-Chinese fallback when targeting Chinese.
+		applyTitle := needTitle && strings.TrimSpace(zhMeta.Title) != "" && (!wantHan || containsHan(zhMeta.Title))
+		applyPlot := needPlot && strings.TrimSpace(zhMeta.Overview) != "" && (!wantHan || containsHan(zhMeta.Overview))
+		if !applyTitle && !applyPlot {
+			skipped++
+			continue
+		}
+		outBytes, changed := LocalizeNFOContent(raw, zhMeta.Title, zhMeta.Overview, applyTitle, applyPlot)
 		if !changed {
 			skipped++
 			continue

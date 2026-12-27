@@ -104,10 +104,26 @@ func escapeMinimalPath(rawPath string) string {
 	return r.Replace(strings.ReplaceAll(rawPath, "\\", "/"))
 }
 
-// BuildStrmContent renders the exact line written inside a .strm file,
-// preserving existing query parameters, handling #/?/% encoding, applying ext_rewrite
-// BEFORE signing (without double-unescaping), and encoding signatures into the path for ISO.
+// BuildStrmContent renders the exact line written inside a .strm file (uses background context).
 func BuildStrmContent(
+	format string,
+	overrideServer string,
+	customBase string,
+	storageID string,
+	file storage.Entry,
+	relPath string,
+	srcDrv storage.Driver,
+	mw store.MediaWarpSettings,
+	urlEncode bool,
+	rewritePlugin ResolvedPlugin,
+	isoPlugin ResolvedPlugin,
+) string {
+	return BuildStrmContentContext(context.Background(), format, overrideServer, customBase, storageID, file, relPath, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin)
+}
+
+// BuildStrmContentContext renders the exact line written inside a .strm file, honoring ctx cancellation for direct URLs.
+func BuildStrmContentContext(
+	ctx context.Context,
 	format string,
 	overrideServer string,
 	customBase string,
@@ -167,7 +183,7 @@ func BuildStrmContent(
 	case "direct":
 		if ol, ok := srcDrv.(*storage.OpenListDriver); ok {
 			content = ol.DirectLinkURL(file.Path)
-		} else if u, _, err := srcDrv.ResolveDirectURL(context.Background(), file.Path, file.FileID); err == nil && u != "" {
+		} else if u, _, err := srcDrv.ResolveDirectURL(ctx, file.Path, file.FileID); err == nil && u != "" {
 			content = u
 		} else {
 			cleanRaw := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(file.Path, "\\", "/"), "/"))
@@ -204,28 +220,38 @@ func BuildStrmContent(
 		content = baseURL + "/play/path/" + routeTail
 	}
 
-	// SmartStrm v0.4.20: apply content rewrite BEFORE signing so HMAC signature matches final URL.
+	// SmartStrm v0.4.20: apply content rewrite BEFORE signing so HMAC signature matches final URL,
+	// preserving any reverse-proxy subpath prefix before /play/id/ or /play/path/.
 	rewritten := ApplyContentRewrite(content, rewritePlugin)
 	if rewritten != content {
 		content = rewritten
 		if u, err := url.Parse(content); err == nil {
-			// u.Path is already decoded once by net/url — do NOT call url.PathUnescape again!
-			canonicalRoute = path.Clean(u.Path)
 			escaped := u.EscapedPath()
-			if strings.HasPrefix(escaped, "/play/id/") {
+			prefix := ""
+			if idx := strings.Index(escaped, "/play/id/"); idx >= 0 {
+				prefix = escaped[:idx]
 				routeKind = "id"
-				routeTail = strings.TrimPrefix(escaped, "/play/id/")
-			} else if strings.HasPrefix(escaped, "/play/path/") {
+				routeTail = escaped[idx+len("/play/id/"):]
+				canonicalRoute = path.Clean(u.Path[strings.Index(u.Path, "/play/id/"):])
+			} else if idx := strings.Index(escaped, "/play/path/"); idx >= 0 {
+				prefix = escaped[:idx]
 				routeKind = "path"
-				routeTail = strings.TrimPrefix(escaped, "/play/path/")
-			} else if strings.HasPrefix(u.Path, "/play/id/") {
+				routeTail = escaped[idx+len("/play/path/"):]
+				canonicalRoute = path.Clean(u.Path[strings.Index(u.Path, "/play/path/"):])
+			} else if idx := strings.Index(u.Path, "/play/id/"); idx >= 0 {
+				prefix = u.Path[:idx]
 				routeKind = "id"
-				routeTail = EncodeURLPath(strings.TrimPrefix(u.Path, "/play/id/"))
-			} else if strings.HasPrefix(u.Path, "/play/path/") {
+				routeTail = EncodeURLPath(u.Path[idx+len("/play/id/"):])
+				canonicalRoute = path.Clean(u.Path[idx:])
+			} else if idx := strings.Index(u.Path, "/play/path/"); idx >= 0 {
+				prefix = u.Path[:idx]
 				routeKind = "path"
-				routeTail = EncodeURLPath(strings.TrimPrefix(u.Path, "/play/path/"))
+				routeTail = EncodeURLPath(u.Path[idx+len("/play/path/"):])
+				canonicalRoute = path.Clean(u.Path[idx:])
+			} else {
+				canonicalRoute = path.Clean(u.Path)
 			}
-			baseURL = u.Scheme + "://" + u.Host
+			baseURL = u.Scheme + "://" + u.Host + strings.TrimRight(prefix, "/")
 		}
 	}
 
@@ -315,6 +341,10 @@ func resolveEffectiveCopyExts(sys store.SystemSettings, scanPlugin ResolvedPlugi
 		out = append(out, sys.OtherExts...)
 	}
 	if len(out) == 0 && !subOn && !imgOn && !nfoOn && !otherOn {
+		// Respect explicit sidecar_sync module disabling all 4 categories.
+		if sidecarCfg != nil {
+			return nil
+		}
 		if len(sys.CopyExts) > 0 {
 			return normalizeExts(sys.CopyExts)
 		}
@@ -407,6 +437,19 @@ type walkResult struct {
 	errors          []string
 }
 
+func isLeafLocalDir(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 func walkWithDirMtimeCheck(
 	ctx context.Context,
 	srcDrv storage.Driver,
@@ -441,7 +484,7 @@ func walkWithDirMtimeCheck(
 		ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
 		if err != nil {
 			res.complete = false
-			res.errors = append(res.errors, fmt.Sprintf("%s: %s", cur, err.Error()))
+			res.errors = append(res.errors, fmt.Sprintf("%s: %s", cur, SanitizeErrForLog(err)))
 			return
 		}
 		res.dirEntries[cur] = items
@@ -462,10 +505,11 @@ func walkWithDirMtimeCheck(
 			}
 			if it.IsDir {
 				res.dirMtimes[it.Path] = it.MtimeNs
+				// Only prune leaf directories (no local subdirs) to avoid silently skipping nested subtree updates.
 				if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
 					rel := relUnderRoot(it.Path, scanRoot, it.Name)
 					localDir := filepath.Join(localDstRoot, filepath.FromSlash(rel))
-					if info, serr := os.Stat(localDir); serr == nil && info.IsDir() {
+					if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
 						if it.MtimeNs <= info.ModTime().UnixNano() {
 							res.prunedDirs++
 							res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
@@ -515,7 +559,7 @@ func (r *Runner) ExecuteStrmModule(
 	isoPlugin := effPlugins["ext_iso"]
 	delayPlugin := effPlugins["ext_delay"]
 	thumbPlugin := effPlugins["ext_thumb"]
-	if coverEnabled && !thumbPlugin.Enabled {
+	if coverEnabled {
 		thumbPlugin = ResolvedPlugin{ID: "ext_thumb", Enabled: true, Config: coverCfg}
 	}
 
@@ -537,7 +581,7 @@ func (r *Runner) ExecuteStrmModule(
 		}
 	}
 
-	urlEncode := p.Strm.URLEncode || sys.URLEncode
+	urlEncode := p.Strm.URLEncode
 	dirTimeCheck := p.Strm.DirTimeCheck
 	// Full overwrite must bypass dir_time_check pruning so all files are regenerated.
 	if forceOverwrite {
@@ -623,17 +667,17 @@ func (r *Runner) ExecuteStrmModule(
 	writtenLocalDirs := make(map[string]int64)
 	r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("扫描到 %d 个待生成视频（过滤后）", len(videos)))
 
-	// Optional filename sanitization before STRM creation.
-	// Note: rel is computed before renaming so local target tree matches original structure cleanly,
-	// and on Windows/local paths we pass a forward-slashed relative path.
+	// Optional filename sanitization before STRM creation (with local fallback for read-only drivers).
 	for _, f := range videos {
 		if ctx.Err() != nil {
 			rec.Status = "cancelled"
 			break
 		}
+		remoteRenamed := false
 		if cleanPlugin.Enabled {
 			oldName := f.Name
 			if fixed, changed, err := SanitizeRemoteFilename(ctx, srcDrv, f, cleanPlugin); err == nil && changed {
+				remoteRenamed = true
 				// Update cached dir entry so sidecars stay aligned with the sanitized name.
 				rp := path.Dir(f.Path)
 				oldStem := strings.TrimSuffix(oldName, filepath.Ext(oldName))
@@ -664,6 +708,14 @@ func (r *Runner) ExecuteStrmModule(
 		}
 		rel := relUnderRoot(logicalPath, scanRoot, f.Name)
 		outName := BuildStrmFilename(f.Name, namePlugin, isoPlugin)
+		if cleanPlugin.Enabled && !remoteRenamed {
+			outName = SanitizeFilenameText(
+				outName,
+				cfgStr(cleanPlugin.Config, "replace", "_"),
+				cfgBool(cleanPlugin.Config, "trim", true),
+				cfgBool(cleanPlugin.Config, "compatTruncate", true),
+			)
+		}
 		var outRel string
 		if p.Strm.Structure == "flat" {
 			outRel = outName
@@ -690,6 +742,7 @@ func (r *Runner) ExecuteStrmModule(
 		if strings.HasPrefix(f.ID, "bdmv_root:") {
 			remoteParent = strings.TrimPrefix(f.ID, "bdmv_root:")
 		}
+		sidecarOverwrite := forceOverwrite || p.Strm.Overwrite || cfgBool(sidecarCfg, "overwrite", false)
 		if len(copyExts) > 0 && !syncedSidecarDirs[remoteParent] {
 			syncedSidecarDirs[remoteParent] = true
 			dstDirRel := path.Dir(strmRel)
@@ -698,14 +751,14 @@ func (r *Runner) ExecuteStrmModule(
 				srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel,
 				copyExts, mediaExts, p.Strm.Structure == "flat",
 				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin,
-				forceOverwrite || p.Strm.Overwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
+				sidecarOverwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
 			)
 			stats.ExtraSynced += extraOK
 			stats.ExtraFailed += extraFail
 			stats.Failed += extraFail
 		}
 		if thumbPlugin.Enabled && localStrmPath != "" {
-			if _, err := ExtractVideoCover(ctx, srcDrv, f, filepath.Dir(localStrmPath), thumbPlugin); err == nil {
+			if _, created, err := ExtractVideoCover(ctx, srcDrv, f, filepath.Dir(localStrmPath), thumbPlugin); err == nil && created {
 				stats.CoversExtracted++
 			}
 		}
@@ -718,14 +771,15 @@ func (r *Runner) ExecuteStrmModule(
 			}
 		}
 
-		content := BuildStrmContent(
+		content := BuildStrmContentContext(
+			ctx,
 			p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
 			srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
 		)
 		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), forceOverwrite || p.Strm.Overwrite)
 		if werr != nil {
 			stats.Failed++
-			r.log(rec.ID, p.ID, p.Name, "err", "写入 STRM 失败："+outName+" ("+sanitizeErrForLog(werr)+")")
+			r.log(rec.ID, p.ID, p.Name, "err", "写入 STRM 失败："+outName+" ("+SanitizeErrForLog(werr)+")")
 			continue
 		}
 		stats.Created++
@@ -739,14 +793,16 @@ func (r *Runner) ExecuteStrmModule(
 		_ = r.db.UpsertFileState(p.ID, strmRel, f.FileID, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
 	}
 
-	// Write back remote directory mtime for accurate future dir_time_check pruning.
-	for lDir, mtNs := range writtenLocalDirs {
-		t := time.Unix(0, mtNs)
-		_ = os.Chtimes(lDir, t, t)
+	// Write back remote directory mtime only when run wasn't cancelled.
+	if ctx.Err() == nil {
+		for lDir, mtNs := range writtenLocalDirs {
+			t := time.Unix(0, mtNs)
+			_ = os.Chtimes(lDir, t, t)
+		}
 	}
 
 	// Sync-mode deletion with 5-fold anti-accidental-deletion guardrails.
-	// Note: pruned directories from dir_time_check are ALWAYS treated as present so they are never deleted.
+	// Cancelled runs MUST NEVER trigger deletion or advance grace-run counters.
 	isUnderPrunedDir := func(fp string) bool {
 		cleanFP := filepath.Clean(fp)
 		for _, pd := range walkRes.prunedLocalDirs {
@@ -758,7 +814,9 @@ func (r *Runner) ExecuteStrmModule(
 		return false
 	}
 
-	if updateMode == "sync" && localTargetDir != "" {
+	if ctx.Err() != nil {
+		stats.DeletionSkipReason = "cancelled"
+	} else if updateMode == "sync" && localTargetDir != "" {
 		existingStrms := collectExistingStrms(localTargetDir)
 		toDelete := make([]string, 0)
 		present := make([]string, 0)
@@ -790,18 +848,24 @@ func (r *Runner) ExecuteStrmModule(
 			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
 		} else if len(toDelete) > 0 {
 			mgr := NewStrmProtectionManager(localTargetDir, p.Safety.MinFileCount, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
+			mgr.SetMinFileCount(p.Safety.MinFileCount)
 			approved, protCnt, retCnt := mgr.Process(toDelete, present, len(existingStrms), walkRes.complete)
 			stats.ProtectedKept = protCnt
 			stats.ProtectedReturned = retCnt
 			if protCnt > 0 {
 				r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("防误删宽限期保护已暂缓 %d 个待删除 STRM 文件（回归恢复 %d 个）", protCnt, retCnt))
 			}
+			absTargetRoot := filepath.Clean(localTargetDir)
 			for _, delPath := range approved {
 				if err := os.Remove(delPath); err == nil {
 					stats.Deleted++
+					if relDel, rerr := filepath.Rel(absTargetRoot, delPath); rerr == nil {
+						stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relDel)))
+						_ = r.db.DeleteFileState(p.ID, stateKey)
+					}
 					// Clean orphaned sidecar files only if keepLocalAsset does NOT protect them.
+					delDir := filepath.Dir(delPath)
 					if !keepLocalAsset {
-						delDir := filepath.Dir(delPath)
 						delStem := strings.TrimSuffix(filepath.Base(delPath), filepath.Ext(delPath))
 						if sibs, err := os.ReadDir(delDir); err == nil {
 							for _, sib := range sibs {
@@ -814,6 +878,18 @@ func (r *Runner) ExecuteStrmModule(
 								}
 							}
 						}
+					}
+					// Safely prune now-empty subdirectories strictly inside absTargetRoot.
+					curDir := filepath.Clean(delDir)
+					for curDir != absTargetRoot && strings.HasPrefix(curDir, absTargetRoot+string(filepath.Separator)) {
+						entries, rerr := os.ReadDir(curDir)
+						if rerr != nil || len(entries) > 0 {
+							break
+						}
+						if err := os.Remove(curDir); err != nil {
+							break
+						}
+						curDir = filepath.Dir(curDir)
 					}
 				}
 			}
@@ -868,10 +944,14 @@ func (r *Runner) syncDirSidecars(
 		if it.IsDir || !containsExt(copyExts, it.Name) {
 			continue
 		}
-		if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+		skipMode := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude")))
+		lowName := strings.ToLower(it.Name)
+		if dirMetaNames[lowName] && skipMode == "include" {
+			// In include mode, keep standard folder-level metadata (poster.jpg/tvshow.nfo/etc.).
+		} else if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
 			continue
 		}
-		if flatMode && dirMetaNames[strings.ToLower(it.Name)] {
+		if flatMode && dirMetaNames[lowName] {
 			continue
 		}
 		targetName := it.Name
@@ -938,7 +1018,7 @@ func (r *Runner) syncDirSidecars(
 			failCount++
 			if loggedFailures < maxLoggedFailures {
 				loggedFailures++
-				r.log(runID, taskID, taskName, "warn", fmt.Sprintf("附属文件下载失败：%s (%s)", it.Name, sanitizeErrForLog(lastErr)))
+				r.log(runID, taskID, taskName, "warn", fmt.Sprintf("附属文件下载失败：%s (%s)", it.Name, SanitizeErrForLog(lastErr)))
 			} else {
 				suppressedFailures++
 			}
@@ -952,10 +1032,18 @@ func (r *Runner) syncDirSidecars(
 	return okCount, failCount
 }
 
-var logURLQueryRe = regexp.MustCompile(`https?://[^\s"']+`)
+var (
+	logURLQueryRe  = regexp.MustCompile(`https?://[^\s"']+`)
+	logPlaySignRe  = regexp.MustCompile(`/play/s/(\d+)/[^/\s"']+`)
+)
 
-// sanitizeErrForLog strips signed query parameters from HTTP error URLs before writing logs.
 func sanitizeErrForLog(err error) string {
+	return SanitizeErrForLog(err)
+}
+
+// SanitizeErrForLog strips Basic Auth credentials, signed query parameters,
+// and /play/s/<exp>/<sig>/ path signatures from HTTP error URLs before logging or returning to clients.
+func SanitizeErrForLog(err error) string {
 	if err == nil {
 		return ""
 	}
@@ -963,20 +1051,47 @@ func sanitizeErrForLog(err error) string {
 	var ue *url.Error
 	if errors.As(err, &ue) {
 		cleanURL := ue.URL
-		if parsed, perr := url.Parse(ue.URL); perr == nil && parsed.RawQuery != "" {
+		if parsed, perr := url.Parse(ue.URL); perr == nil {
+			if parsed.User != nil {
+				parsed.User = url.User("<redacted>")
+			}
+			hadQuery := parsed.RawQuery != ""
 			parsed.RawQuery = ""
-			cleanURL = parsed.String() + "?<redacted>"
+			cleanURL = parsed.String()
+			if hadQuery {
+				cleanURL += "?<redacted>"
+			}
 		}
 		msg = fmt.Sprintf("%s %q: %v", ue.Op, cleanURL, ue.Err)
 	} else {
 		msg = err.Error()
 	}
-	return logURLQueryRe.ReplaceAllStringFunc(msg, func(raw string) string {
+	msg = logURLQueryRe.ReplaceAllStringFunc(msg, func(raw string) string {
+		if parsed, perr := url.Parse(raw); perr == nil {
+			changed := false
+			if parsed.User != nil {
+				parsed.User = url.User("<redacted>")
+				changed = true
+			}
+			hadQuery := parsed.RawQuery != ""
+			if hadQuery {
+				parsed.RawQuery = ""
+				changed = true
+			}
+			if changed {
+				out := parsed.String()
+				if hadQuery {
+					out += "?<redacted>"
+				}
+				return out
+			}
+		}
 		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
 			return raw[:idx] + "?<redacted>"
 		}
 		return raw
 	})
+	return logPlaySignRe.ReplaceAllString(msg, "/play/s/$1/<redacted>")
 }
 
 func collectExistingStrms(rootDir string) []string {
@@ -1089,9 +1204,9 @@ func DownloadPosterImage(ctx context.Context, imageURL, proxyURL string) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	resp, err := metadataHTTPClient(proxyURL).Do(req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
@@ -1125,9 +1240,9 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 	if err != nil {
 		return nil, err
 	}
-	resp, err := metadataHTTPClient(proxyURL).Do(req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
@@ -1212,9 +1327,9 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := metadataHTTPClient(proxyURL).Do(req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {

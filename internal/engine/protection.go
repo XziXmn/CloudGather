@@ -22,9 +22,17 @@ type StrmProtectionManager struct {
 	TargetDir      string
 	StateFile      string
 	Threshold      int
+	MinFileCount   int
 	GraceScans     int
 	MaxDeleteRatio float64
 	Protected      map[string]int
+}
+
+func (m *StrmProtectionManager) SetMinFileCount(n int) {
+	if n < 0 {
+		n = 0
+	}
+	m.MinFileCount = n
 }
 
 func NewStrmProtectionManager(targetDir string, threshold, graceScans int, maxDeleteRatio float64) *StrmProtectionManager {
@@ -107,12 +115,20 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 		presentSet[m.toRel(p)] = true
 	}
 
-	// 1. Regression detection: files that reappeared reset their deletion counter.
+	// 1. Regression detection: files that reappeared reset their deletion counter,
+	// and ghost entries that are neither present nor pending deletion are purged.
+	toDeleteSet := make(map[string]bool, len(toDelete))
+	for _, p := range toDelete {
+		toDeleteSet[m.toRel(p)] = true
+	}
 	dirty := false
 	for rel := range m.Protected {
 		if presentSet[rel] {
 			delete(m.Protected, rel)
 			returnedCount++
+			dirty = true
+		} else if !toDeleteSet[rel] {
+			delete(m.Protected, rel)
 			dirty = true
 		}
 	}
@@ -133,10 +149,37 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 	if baseTotal > 0 {
 		ratio = float64(len(toDelete)) / float64(baseTotal)
 	}
-	overThreshold := len(toDelete) >= m.Threshold && m.Threshold > 0
+	// If MinFileCount is explicitly configured, skip ratio protection for tiny libraries below that floor.
+	if m.MinFileCount > 0 && baseTotal < m.MinFileCount {
+		released := false
+		for _, p := range toDelete {
+			rel := m.toRel(p)
+			if _, ok := m.Protected[rel]; ok {
+				delete(m.Protected, rel)
+				released = true
+			}
+		}
+		if released {
+			_ = m.save()
+		}
+		return append([]string{}, toDelete...), len(m.Protected), returnedCount
+	}
+
+	overThreshold := m.MinFileCount == 0 && len(toDelete) >= m.Threshold && m.Threshold > 0
 	overRatio := baseTotal > 0 && ratio > m.MaxDeleteRatio
 
 	if !overThreshold && !overRatio {
+		released := false
+		for _, p := range toDelete {
+			rel := m.toRel(p)
+			if _, ok := m.Protected[rel]; ok {
+				delete(m.Protected, rel)
+				released = true
+			}
+		}
+		if released {
+			_ = m.save()
+		}
 		return append([]string{}, toDelete...), len(m.Protected), returnedCount
 	}
 

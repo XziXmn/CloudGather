@@ -154,7 +154,7 @@ func DetectKind(name string, isDir bool) string {
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
-	case ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".iso", ".flv", ".wmv", ".strm", ".webm":
+	case ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".iso", ".flv", ".wmv", ".strm", ".webm", ".rmvb":
 		return "video"
 	case ".srt", ".ass", ".ssa", ".vtt", ".sup":
 		return "sub"

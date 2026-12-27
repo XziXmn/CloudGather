@@ -95,10 +95,12 @@ export function KTabs(props: {
 export function KProgress({
   value,
   tone = 'primary',
+  indeterminate,
   className,
 }: {
   value: number
   tone?: 'primary' | 'success' | 'warning' | 'danger'
+  indeterminate?: boolean
   className?: string
 }) {
   const barColor =
@@ -110,11 +112,17 @@ export function KProgress({
           ? 'bg-destructive'
           : 'bg-primary'
   return (
-    <div className={cn('h-[5px] w-full overflow-hidden rounded-full bg-muted', className)}>
-      <div
-        className={cn('h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]', barColor)}
-        style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
-      />
+    <div className={cn('relative h-[5px] w-full overflow-hidden rounded-full bg-border/80', className)}>
+      {indeterminate ? (
+        <div
+          className={cn('h-full w-2/5 animate-[pulse_1.4s_ease-in-out_infinite] rounded-full opacity-85', barColor)}
+        />
+      ) : (
+        <div
+          className={cn('h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)]', barColor)}
+          style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+        />
+      )}
     </div>
   )
 }

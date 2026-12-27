@@ -286,14 +286,16 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 			p.Status = "paused"
 		}
 	}
-	if p.Safety.MaxDeletePct <= 0 {
-		p.Safety.MaxDeletePct = 30
-	}
-	if p.Safety.MinFileCount <= 0 {
-		p.Safety.MinFileCount = 100
-	}
-	if p.Safety.GraceRuns <= 0 {
-		p.Safety.GraceRuns = 3
+	if p.Safety.Override {
+		if p.Safety.MaxDeletePct < 0 {
+			p.Safety.MaxDeletePct = 0
+		}
+		if p.Safety.MinFileCount < 0 {
+			p.Safety.MinFileCount = 0
+		}
+		if p.Safety.GraceRuns < 0 {
+			p.Safety.GraceRuns = 0
+		}
 	}
 	if p.Backup.Threads <= 0 {
 		p.Backup.Threads = 2
@@ -505,6 +507,18 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	if item.Origin == "" {
 		item.Origin = "v2_verified"
 	}
+	var existingID int64
+	err := d.sql.QueryRow(
+		`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') ORDER BY id DESC LIMIT 1`,
+		item.TaskID, item.File,
+	).Scan(&existingID)
+	if err == nil && existingID > 0 {
+		_, uerr := d.sql.Exec(
+			`UPDATE deletion_queue SET pipeline_name=?, target_ref=?, expected_size=?, expected_hash=?, due_at=?, status=?, reason=?, origin=?, updated_at=? WHERE id=?`,
+			item.Task, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(), existingID,
+		)
+		return existingID, uerr
+	}
 	res, err := d.sql.Exec(
 		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
@@ -523,6 +537,11 @@ func (d *DB) MarkRunRunning(id string) error {
 
 func (d *DB) ClearPipelineFileStates(pipelineID string) error {
 	_, err := d.sql.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, pipelineID)
+	return err
+}
+
+func (d *DB) DeleteFileState(pipelineID, relPath string) error {
+	_, err := d.sql.Exec(`DELETE FROM file_states WHERE pipeline_id=? AND rel_path=?`, pipelineID, relPath)
 	return err
 }
 

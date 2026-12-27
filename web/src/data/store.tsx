@@ -178,6 +178,7 @@ export interface TaskItem {
     mode: 'targeted' | 'library'
   }
   filter: {
+    override?: boolean
     minSize: string
     minUnit: 'KB' | 'MB' | 'GB'
     maxSize: string
@@ -192,6 +193,7 @@ export interface TaskItem {
     jitter: boolean
   }
   safety: {
+    override?: boolean
     blockOnError: boolean
     blockFlatConflict: boolean
     maxDeletePct: number
@@ -268,6 +270,7 @@ export interface LiveLogLine {
   t: string
   lvl: 'info' | 'ok' | 'warn' | 'err'
   task: string
+  taskId?: string
   msg: string
 }
 
@@ -354,7 +357,7 @@ const initialTasks: TaskItem[] = [
     activeStep: 'strm',
     enabled: true,
     status: 'running',
-    scheduleMode: 'cron',
+    scheduleMode: 'interval',
     scheduleText: '每 6 小时',
     cronExpr: '0 */6 * * *',
     srcStorage: 'st_local',
@@ -907,7 +910,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (typeof data.hasAdminPass === 'boolean') setHasAdminPass(data.hasAdminPass)
         if (typeof data.hasTmdbKey === 'boolean') setHasTmdbKey(data.hasTmdbKey)
         if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
-        if (Array.isArray(data.assets)) setMediaAssets(data.assets)
+        if (Array.isArray(data.assets)) {
+          setMediaAssets(data.assets)
+          const st: LibraryAuditStats = { total: data.assets.length, ok: 0, duplicate: 0, deadLink: 0, unmatched: 0, missing: 0 }
+          for (const a of data.assets as MediaAssetRow[]) {
+            if (a.state === 'OK') st.ok++
+            else if (a.state === 'DUPLICATE') st.duplicate++
+            else if (a.state === 'DEAD_LINK') st.deadLink++
+            else if (a.state === 'UNMATCHED') st.unmatched++
+            else if (a.state === 'MISSING') st.missing++
+          }
+          setAuditStats(st)
+        }
         try {
           es = new EventSource('/api/v2/events')
           es.addEventListener('log', evt => {
@@ -921,9 +935,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const parsed = JSON.parse((evt as MessageEvent).data)
               const p = parsed?.data
               if (p?.id) {
-                setTasks(prev =>
-                  prev.map(t => (t.id === p.id ? normalizePipeline({ ...t, ...p }) : t)),
-                )
+                setTasks(prev => {
+                  const exists = prev.some(t => t.id === p.id)
+                  if (!exists) {
+                    return p.name ? [normalizePipeline(p), ...prev] : prev
+                  }
+                  return prev.map(t => {
+                    if (t.id !== p.id) return t
+                    const becameRunning = t.status !== 'running' && p.status === 'running'
+                    return normalizePipeline({
+                      ...t,
+                      ...p,
+                      ...(becameRunning ? { progress: p.progress ?? 0, done: p.done ?? 0, total: p.total ?? 0, speed: p.speed ?? '' } : {}),
+                    })
+                  })
+                })
               }
             } catch { /* ignore */ }
           })
@@ -945,7 +971,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   setTasks(prev =>
                     prev.map(t =>
                       t.id === r.taskId
-                        ? { ...t, status: r.status === 'ok' ? 'idle' : r.status === 'error' ? 'error' : t.status, ok: r.ok ?? t.ok, skip: r.skip ?? t.skip, fail: r.fail ?? t.fail, lastRun: r.start || t.lastRun }
+                        ? {
+                            ...t,
+                            status: r.status === 'ok' ? (t.enabled ? 'idle' : 'paused') : r.status === 'error' ? 'error' : r.status === 'cancelled' ? (t.enabled ? 'idle' : 'paused') : t.status,
+                            ok: r.ok ?? t.ok,
+                            skip: r.skip ?? t.skip,
+                            fail: r.fail ?? t.fail,
+                            lastRun: r.start || t.lastRun,
+                            speed: '',
+                          }
                         : t,
                     ),
                   )
@@ -1138,13 +1172,16 @@ export function normalizePipeline(raw: any): TaskItem {
   const modules: TaskModule[] = Array.isArray(raw?.modules) && raw.modules.length
     ? [...raw.modules]
         .sort((a: any, b: any) => (a.order ?? 0) - (b.order ?? 0))
-        .map((m: any, i: number) => ({
-          id: m.id || `mod_${m.type}_${i + 1}`,
-          type: m.type,
-          enabled: m.enabled !== false,
-          order: i,
-          config: m.config || {},
-        }))
+        .map((m: any, i: number) => {
+          const defMod = MODULE_CATALOG.find(c => c.type === m.type)
+          return {
+            id: m.id || `mod_${m.type}_${i + 1}`,
+            type: m.type,
+            enabled: m.enabled !== false,
+            order: i,
+            config: { ...(defMod?.defaultConfig || {}), ...(m.config || {}) },
+          }
+        })
     : synthesizeModulesFromLegacy(steps, mergedBackup, mergedStrm, mergedMeta, mergedRefresh)
 
   return {
@@ -1216,7 +1253,7 @@ export function makeDefaultTask(preset?: { name: string; srcStorage: string; src
     strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['飞牛影视'], mode: 'targeted' },
-    filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 3, subConc: 2, delayMs: 250, jitter: true },
-    safety: { blockOnError: true, blockFlatConflict: true, maxDeletePct: 30, minFileCount: 100, graceRuns: 3 },
+    filter: { override: false, minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 0, subConc: 0, delayMs: 0, jitter: true },
+    safety: { override: false, blockOnError: true, blockFlatConflict: true, maxDeletePct: 0, minFileCount: 0, graceRuns: 0 },
   }
 }

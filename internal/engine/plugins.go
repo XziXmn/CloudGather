@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -142,23 +143,29 @@ func ApplyDelay(ctx context.Context, delayPlugin ResolvedPlugin, fallbackMs int,
 	}
 }
 
-// ShouldKeepByKeywordFilter evaluates ext_skip (exclude or include mode, optional regex).
+// ShouldKeepByKeywordFilter evaluates task exclude keywords first, then ext_skip (exclude or include mode, optional regex).
 func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywords []string) bool {
-	matched := false
-	mode := "exclude"
-	useRegex := false
-	words := append([]string{}, taskKeywords...)
-	if skipPlugin.Enabled {
-		if m := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude"))); m == "include" {
-			mode = "include"
+	low := strings.ToLower(name)
+	// Task-level SkipKeywords are ALWAYS an exclude blacklist.
+	for _, kw := range taskKeywords {
+		t := strings.TrimSpace(kw)
+		if t != "" && strings.Contains(low, strings.ToLower(t)) {
+			return false
 		}
-		useRegex = cfgBool(skipPlugin.Config, "useRegex", false)
-		words = append(words, splitCSV(cfgStr(skipPlugin.Config, "words", ""))...)
 	}
+	if !skipPlugin.Enabled {
+		return true
+	}
+	mode := "exclude"
+	if m := strings.ToLower(strings.TrimSpace(cfgStr(skipPlugin.Config, "mode", "exclude"))); m == "include" {
+		mode = "include"
+	}
+	useRegex := cfgBool(skipPlugin.Config, "useRegex", false)
+	words := splitCSV(cfgStr(skipPlugin.Config, "words", ""))
 	if len(words) == 0 {
 		return true
 	}
-	low := strings.ToLower(name)
+	matched := false
 	for _, w := range words {
 		if useRegex {
 			if re, err := regexp.Compile("(?i)" + w); err == nil && re.MatchString(name) {
@@ -214,14 +221,25 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 	}
 
 	allowed := limit - len(preservedSuffix) - len(ext)
-	if allowed < 1 {
-		allowed = 1
+	if allowed <= 0 {
+		trimmedExt := truncateUTF8Bytes(ext, max(0, limit-len("unnamed")))
+		if len("unnamed")+len(trimmedExt) <= limit {
+			return "unnamed" + trimmedExt
+		}
+		return truncateUTF8Bytes(clean, limit)
 	}
 	stem = truncateUTF8Bytes(stem, allowed)
 	if trim {
 		stem = strings.TrimSpace(stem)
 	}
-	return stem + preservedSuffix + ext
+	if stem == "" {
+		stem = truncateUTF8Bytes("unnamed", allowed)
+	}
+	out := stem + preservedSuffix + ext
+	if len(out) > limit {
+		return truncateUTF8Bytes(out, limit)
+	}
+	return out
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
@@ -256,7 +274,7 @@ func SanitizeRemoteFilename(ctx context.Context, drv storage.Driver, entry stora
 		return entry, false, err
 	}
 	entry.Name = fixed
-	entry.Path = filepath.ToSlash(filepath.Join(filepath.Dir(entry.Path), fixed))
+	entry.Path = path.Clean(path.Join(path.Dir(entry.Path), fixed))
 	return entry, true, nil
 }
 
@@ -267,6 +285,15 @@ func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) s
 	stem := strings.TrimSpace(strings.TrimSuffix(videoName, ext))
 	isISO := extNoDot == "iso"
 
+	sanitizeOut := func(raw string) string {
+		s := strings.ReplaceAll(strings.ReplaceAll(raw, "\\", "_"), "/", "_")
+		s = strings.TrimSpace(s)
+		if s == "" || s == "." || s == ".." {
+			return stem + ".strm"
+		}
+		return filepath.Base(s)
+	}
+
 	if isISO && isoPlugin.Enabled {
 		sfx := strings.TrimSpace(cfgStr(isoPlugin.Config, "suffix", ".iso.strm"))
 		if sfx == "" {
@@ -275,23 +302,23 @@ func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) s
 		if !strings.HasPrefix(sfx, ".") {
 			sfx = "." + sfx
 		}
-		return stem + sfx
+		return sanitizeOut(stem + sfx)
 	}
 
 	if namePlugin.Enabled {
 		pattern := strings.TrimSpace(cfgStr(namePlugin.Config, "pattern", "{stem}.strm"))
 		if pattern != "" {
 			out := strings.ReplaceAll(pattern, "{stem}", stem)
-			out = strings.ReplaceAll(out, "{name}", stem)
+			out = strings.ReplaceAll(out, "{name}", strings.TrimSpace(videoName))
 			out = strings.ReplaceAll(out, "{ext}", extNoDot)
-			out = strings.TrimSpace(out)
+			out = sanitizeOut(out)
 			if !strings.HasSuffix(strings.ToLower(out), ".strm") {
 				out += ".strm"
 			}
 			return out
 		}
 	}
-	return stem + ".strm"
+	return sanitizeOut(stem + ".strm")
 }
 
 // ApplyContentRewrite applies ext_rewrite before HMAC signing so signatures stay valid.
@@ -314,9 +341,10 @@ func ApplyContentRewrite(rawURL string, rewritePlugin ResolvedPlugin) string {
 }
 
 // ExtractVideoCover saves a cover image next to a .strm file using cloud thumbnail or ffmpeg.
-func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.Entry, dstDir string, thumbPlugin ResolvedPlugin) (string, error) {
+// Returns (coverPath, created, err) where created is true only when a new image file was written.
+func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.Entry, dstDir string, thumbPlugin ResolvedPlugin) (string, bool, error) {
 	if !thumbPlugin.Enabled {
-		return "", nil
+		return "", false, nil
 	}
 	stem := strings.TrimSuffix(entry.Name, filepath.Ext(entry.Name))
 	tpl := strings.TrimSpace(cfgStr(thumbPlugin.Config, "template", "{name}.jpg"))
@@ -330,13 +358,13 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 	}
 	coverPath, err := storage.SafeJoin(dstDir, coverName)
 	if err != nil {
-		return "", fmt.Errorf("非法封面输出路径: %w", err)
+		return "", false, fmt.Errorf("非法封面输出路径: %w", err)
 	}
 	if _, err := os.Stat(coverPath); err == nil {
-		return coverPath, nil
+		return coverPath, false, nil
 	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return "", err
+		return "", false, err
 	}
 	ua := strings.TrimSpace(cfgStr(thumbPlugin.Config, "userAgent", ""))
 
@@ -354,7 +382,7 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 					data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 					if err == nil && len(data) > 0 {
 						if err := os.WriteFile(coverPath, data, 0o644); err == nil {
-							return coverPath, nil
+							return coverPath, true, nil
 						}
 					}
 				}
@@ -364,20 +392,20 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 
 	// 2. Fallback to system ffmpeg frame extraction with User-Agent header.
 	if !cfgBool(thumbPlugin.Config, "ffmpegFallback", true) {
-		return "", nil
+		return "", false, nil
 	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
-		return "", fmt.Errorf("未检测到系统 ffmpeg，已跳过抽帧封面提取")
+		return "", false, fmt.Errorf("未检测到系统 ffmpeg，已跳过抽帧封面提取")
 	}
 	srcURL, _, err := drv.ResolveDirectURL(ctx, entry.Path, entry.FileID)
 	if err != nil || srcURL == "" {
-		return "", err
+		return "", false, err
 	}
 	if strings.HasPrefix(srcURL, "file://") {
 		srcURL = strings.TrimPrefix(srcURL, "file://")
 	} else if !strings.HasPrefix(srcURL, "http://") && !strings.HasPrefix(srcURL, "https://") {
-		return "", fmt.Errorf("不支持的封面提取源协议")
+		return "", false, fmt.Errorf("不支持的封面提取源协议")
 	}
 	secInt := cfgInt(thumbPlugin.Config, "sec", 12)
 	if secInt < 0 {
@@ -396,9 +424,9 @@ func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.En
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("ffmpeg 提取封面失败: %w", err)
+		return "", false, fmt.Errorf("ffmpeg 提取封面失败: %w", err)
 	}
-	return coverPath, nil
+	return coverPath, true, nil
 }
 
 // NotifyFnosRefresh calls fnOS media server refresh and surfaces token expiration explicitly.
