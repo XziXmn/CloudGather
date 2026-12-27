@@ -66,6 +66,8 @@ export function FilesView() {
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set())
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [mkdirName, setMkdirName] = useState('')
+  const [singleRenameTarget, setSingleRenameTarget] = useState<FileEntry | null>(null)
+  const [singleRenameVal, setSingleRenameVal] = useState('')
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveTargetStorage, setMoveTargetStorage] = useState(savedBrowse.storageId || 'st_123')
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
@@ -508,7 +510,6 @@ export function FilesView() {
                     ['年份', '{year}'],
                     ['季号', '{season:2}'],
                     ['集号', '{episode:2}'],
-                    ['集标题', '{.,episode_name}'],
                     ['画质', '{quality}'],
                     ['TMDB ID', '{tmdbid}'],
                   ].map(([lbl, tok]) => (
@@ -953,6 +954,21 @@ export function FilesView() {
             className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
+            {selected.size === 1 && (
+              <KButton
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  const one = rawItems.find(f => selected.has(f.id))
+                  if (one) {
+                    setSingleRenameTarget(one)
+                    setSingleRenameVal(one.name)
+                  }
+                }}
+              >
+                重命名
+              </KButton>
+            )}
             <KButton variant="ghost" size="sm" onClick={openRenameWorkbench}>批量重命名</KButton>
             <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
             <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
@@ -1113,6 +1129,65 @@ export function FilesView() {
         >
           <KInput value={mkdirName} onChange={e => setMkdirName(e.target.value)} placeholder="输入文件夹名称（按回车创建）" autoFocus />
         </form>
+      </KDialog>
+
+      <KDialog
+        open={Boolean(singleRenameTarget)}
+        onOpenChange={v => {
+          if (!v) {
+            setSingleRenameTarget(null)
+            setSingleRenameVal('')
+          }
+        }}
+        title={singleRenameTarget?.isDir ? '重命名文件夹' : '重命名文件'}
+        className="!w-[min(420px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span />
+            <div className="flex gap-2">
+              <KButton variant="outline" onClick={() => { setSingleRenameTarget(null); setSingleRenameVal('') }}>取消</KButton>
+              <KButton
+                variant="primary"
+                onClick={async () => {
+                  if (!singleRenameTarget) return
+                  const nextName = singleRenameVal.trim()
+                  if (!nextName || nextName === '.' || nextName === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(nextName)) {
+                    toast.error('请输入合法的新名称（不能包含非法字符或 ..）')
+                    return
+                  }
+                  if (nextName === singleRenameTarget.name) {
+                    setSingleRenameTarget(null)
+                    return
+                  }
+                  const oldPath = singleRenameTarget.path || '/' + [...pathSegs, singleRenameTarget.name].join('/')
+                  if (backendOnline) {
+                    try {
+                      await api.renameFile(storageId, oldPath, nextName)
+                      reloadLiveDir()
+                      setSelected(new Set())
+                      toast.success(`已重命名为「${nextName}」`)
+                    } catch (e: any) { toast.error(`重命名失败：${e.message}`); return }
+                  } else {
+                    setFilesTree(prev => ({
+                      ...prev,
+                      [dirKey]: (prev[dirKey] || rawItems).map(x => (x.id === singleRenameTarget.id ? { ...x, name: nextName } : x)),
+                    }))
+                    toast.success(`已重命名为「${nextName}」`)
+                  }
+                  setSingleRenameTarget(null)
+                  setSingleRenameVal('')
+                }}
+              >
+                确认重命名
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-2 p-5">
+          <div className="truncate font-mono text-[12px] text-muted-foreground">原名称：{singleRenameTarget?.name}</div>
+          <KInput value={singleRenameVal} onChange={e => setSingleRenameVal(e.target.value)} placeholder="输入新名称" autoFocus />
+        </div>
       </KDialog>
 
       <ConfirmModal

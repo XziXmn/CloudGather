@@ -841,3 +841,67 @@ func TestStrmRenameShortenAndCloudTag(t *testing.T) {
 		t.Fatalf("expected 龙门镖局S01E01(123pan).strm on disk: %v", err)
 	}
 }
+
+func TestGapFixesEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	midDir := filepath.Join(dir, "mid")
+	dstDir := filepath.Join(dir, "dst")
+	for _, d := range []string{srcDir, midDir, dstDir} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	// Write a video + same-stem subtitle for GAP-01 & GAP-05 verification
+	_ = os.WriteFile(filepath.Join(srcDir, "龙门镖局.S01E01.2160p.mkv"), []byte("video"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "龙门镖局.S01E01.2160p.ass"), []byte("[Script Info]\nOK=1\n"), 0o644)
+
+	db, err := store.Open(filepath.Join(dir, "gaps.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srcSt, _ := db.SaveStorage(store.Storage{Name: "123云盘", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
+	midSt, _ := db.SaveStorage(store.Storage{Name: "归档盘", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: midDir}})
+	dstSt, _ := db.SaveStorage(store.Storage{Name: "STRM库", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
+
+	p, err := db.SavePipeline(store.Pipeline{
+		Name: "GapCheck", Enabled: true,
+		Workflow: &store.WorkflowSpec{
+			Version: 2,
+			Nodes: []store.WorkflowNode{
+				{
+					ID: "n1", Type: "file_sync", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "explicit", StorageID: srcSt.ID, Path: "/"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: midSt.ID, Path: "/"},
+					Modifiers: []store.WorkflowModifier{
+						{ID: "m_fix", Type: "filename_fix", Enabled: true, Config: map[string]any{"replace": "_", "trim": true, "compatTruncate": true}},
+					},
+				},
+				{
+					ID: "n2", Type: "strm_gen", Enabled: true,
+					Input:  &store.WorkflowEndpoint{Mode: "prev"},
+					Output: &store.WorkflowEndpoint{Mode: "explicit", StorageID: dstSt.ID, Path: "/"},
+					Config: map[string]any{"format": "path", "structure": "tree", "updateMode": "incremental"},
+					Modifiers: []store.WorkflowModifier{
+						{ID: "m_sc", Type: "sidecar_sync", Enabled: true, Config: map[string]any{"sub": true, "img": true, "nfo": true}},
+						{ID: "m_rn", Type: "strm_rename", Enabled: true, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "stripEnglishAlias": true}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(db, nil)
+	rec, err := runner.Run(context.Background(), p.ID, "test", "", false, true)
+	if err != nil || rec.Fail > 0 {
+		t.Fatalf("gap check run failed: rec=%+v err=%v", rec, err)
+	}
+	// Both .strm and .ass MUST share the exact shortened + cloud-tagged stem (归档盘)
+	if _, err := os.Stat(filepath.Join(dstDir, "龙门镖局S01E01(归档盘).strm")); err != nil {
+		t.Fatalf("expected 龙门镖局S01E01(归档盘).strm: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "龙门镖局S01E01(归档盘).ass")); err != nil {
+		t.Fatalf("GAP-05 regression: expected matching sidecar 龙门镖局S01E01(归档盘).ass: %v", err)
+	}
+}

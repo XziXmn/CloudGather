@@ -329,7 +329,24 @@ func (r *Runner) executeWorkflowV2(
 						rel := relUnderRoot(f.Path, inPath, f.Name)
 						stateRel := relUnderRoot(f.Path, baseInPath, f.Name)
 						stateKey := fmt.Sprintf("v2:%s:%s", node.ID, stateRel)
-						dstRel := cleanSlashPath(path.Join(outPath, rel))
+						dstSubRel := rel
+						if cleanPlug := nodePlugins["ext_clean"]; cleanPlug.Enabled {
+							fixedBase := SanitizeFilenameText(
+								path.Base(rel),
+								cfgStr(cleanPlug.Config, "replace", "_"),
+								cfgBool(cleanPlug.Config, "trim", true),
+								cfgBool(cleanPlug.Config, "compatTruncate", true),
+							)
+							if fixedBase != "" {
+								relDir := path.Dir(rel)
+								if relDir == "." || relDir == "/" {
+									dstSubRel = fixedBase
+								} else {
+									dstSubRel = path.Join(relDir, fixedBase)
+								}
+							}
+						}
+						dstRel := cleanSlashPath(path.Join(outPath, dstSubRel))
 						prevSize, prevMtime, seen := r.db.GetFileState(p.ID, stateKey)
 						shouldSync := forceOv
 						if !shouldSync {
@@ -856,6 +873,10 @@ func (r *Runner) executeWorkflowV2(
 			refreshed := 0
 			for _, srv := range servers {
 				if len(targetServers) > 0 && !slices.Contains(targetServers, srv.Name) {
+					continue
+				}
+				if !srv.AutoRefresh {
+					r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("媒体服务器「%s」已关闭自动刷新，已跳过", srv.Name))
 					continue
 				}
 				if srv.Type == "fnos" && fnosPlugin.Enabled {

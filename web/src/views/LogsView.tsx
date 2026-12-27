@@ -448,7 +448,7 @@ export function LogsView() {
                         au.kind === 'ai' ? 'bg-primary-soft primary-text' : 'bg-muted text-muted-foreground',
                       )}
                     >
-                      {au.kind === 'ai' ? 'AI' : '人工'}
+                      {au.kind === 'ai' ? 'AI' : au.kind === 'system' ? '系统' : '人工'}
                     </span>
                     <span className="text-[12.5px] font-medium text-muted-foreground">{au.actor}</span>
                     <span className={cn('text-[13.5px]', au.undone ? 'text-muted-foreground line-through' : 'text-foreground')}>

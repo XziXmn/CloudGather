@@ -15,12 +15,18 @@ import (
 
 // Server exposes the unified capability bus over MCP JSON-RPC 2.0 (stdio & Streamable HTTP).
 type Server struct {
-	bus *bus.Registry
-	db  *store.DB
+	bus           *bus.Registry
+	db            *store.DB
+	statsProvider func() any
 }
 
 func NewServer(reg *bus.Registry, db *store.DB) *Server {
 	return &Server{bus: reg, db: db}
+}
+
+// SetMediaWarpStatsProvider attaches a live runtime stats provider for cirro://mediawarp/stats.
+func (s *Server) SetMediaWarpStatsProvider(fn func() any) {
+	s.statsProvider = fn
 }
 
 type rpcReq struct {
@@ -231,6 +237,9 @@ func (s *Server) readResource(uri string) (any, error) {
 			return nil, err
 		}
 		mw.SignSecret = ""
+		if s.statsProvider != nil {
+			return map[string]any{"stats": s.statsProvider(), "settings": mw}, nil
+		}
 		return mw, nil
 	default:
 		return nil, fmt.Errorf("unknown resource: %s", uri)

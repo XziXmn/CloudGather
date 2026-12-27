@@ -191,16 +191,11 @@ export const api = {
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
   deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}`, { method: 'DELETE' }),
   testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}/test`, { method: 'POST' }),
-  startAuthQR: (driverType: string, name: string) =>
-    reqJSON<{ id: string; driverType: string; name: string; status: string; message: string; qrContent: string; expiresAt: string }>('/api/v2/storages/auth/qr', {
-      method: 'POST',
-      body: JSON.stringify({ driverType, name }),
-    }),
-  pollAuthQR: (sid: string) =>
-    reqJSON<{ id: string; status: string; message: string }>(`/api/v2/storages/auth/qr/${encodeURIComponent(sid)}`),
 
   listFiles: (storageId: string, path: string) =>
     reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}`),
+  renameFile: (storageId: string, path: string, newName: string) =>
+    reqJSON<any>('/api/v2/fs/rename', { method: 'POST', body: JSON.stringify({ storageId, path, newName }) }),
   getStrmUrl: (storageId: string, path: string, fileId?: string, format = 'fileid') =>
     reqJSON<{ url: string }>(`/api/v2/fs/strm-url?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}&fileId=${encodeURIComponent(fileId || '')}&format=${encodeURIComponent(format)}`),
   identifyMedia: (payload: { source: string; mediaType?: string; query: string; year?: string; lang?: string }) =>

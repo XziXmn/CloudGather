@@ -392,7 +392,7 @@ export interface CleanupItem {
 export interface AuditEntry {
   id: string
   actor: string
-  kind: 'human' | 'ai'
+  kind: 'human' | 'ai' | 'system'
   time: string
   action: string
   scope: string

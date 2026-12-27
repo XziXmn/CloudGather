@@ -408,6 +408,7 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.rename_preview", Domain: "fs", Summary: "预览 4 模式批量重命名结果", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var req engine.RenameRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
@@ -418,12 +419,43 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.rename_apply", Domain: "fs", Summary: "执行批量重命名事务（支持一键撤销）", Perm: bus.PermClean,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"skipIds":{"type":"array","items":{"type":"string"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var req engine.RenameRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return nil, err
 			}
 			return s.applyBatchRename(ctx, p.Name, p.Kind, req)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.strm_url", Domain: "fs", Summary: "为指定存储文件生成 302 播放/STRM 直链", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"},"format":{"type":"string","enum":["fileid","path","direct","custom"]}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				StorageID string `json:"storageId"`
+				Path      string `json:"path"`
+				Format    string `json:"format"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			drv, err := s.openDriverByID(in.StorageID)
+			if err != nil {
+				return nil, err
+			}
+			entry, err := drv.Stat(ctx, in.Path)
+			if err != nil {
+				return nil, err
+			}
+			mw, _ := s.DB.GetMediaWarpSettings()
+			sys, _ := s.DB.GetSystemSettings()
+			fmtMode := in.Format
+			if fmtMode == "" {
+				fmtMode = mw.LinkMode
+			}
+			u := engine.BuildStrmContent(fmtMode, "", "", in.StorageID, entry, strings.TrimPrefix(in.Path, "/"), drv, mw, sys.URLEncode, engine.ResolvedPlugin{}, engine.ResolvedPlugin{})
+			return map[string]string{"url": u}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -708,6 +740,97 @@ func (s *Server) registerExtendedBusOps() {
 			sys.BangumiToken = ""
 			sys.WebhookToken = "[REDACTED]"
 			return sys, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "settings.update", Domain: "system", Summary: "局部更新全局系统设置（留空保留敏感密钥）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"schedulerRunning":{"type":"boolean"},"maxRetries":{"type":"integer"},"strmRootDir":{"type":"string"},"mediaExts":{"type":"array","items":{"type":"string"}},"copyExts":{"type":"array","items":{"type":"string"}},"urlEncode":{"type":"boolean"},"tmdbLang":{"type":"string"},"proxyUrl":{"type":"string"},"webhookDebounceSec":{"type":"integer"},"webhookDelaySec":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var patch map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &patch); err != nil {
+				return nil, err
+			}
+			prev, _ := s.DB.GetSystemSettings()
+			baseRaw, _ := json.Marshal(prev)
+			var merged map[string]json.RawMessage
+			_ = json.Unmarshal(baseRaw, &merged)
+			for k, v := range patch {
+				lk := strings.ToLower(k)
+				// Disallow changing auth/password via MCP tool; preserve blank secret keys.
+				if lk == "adminpassword" || lk == "authenabled" || lk == "webhooktoken" {
+					continue
+				}
+				if lk == "tmdbapikey" || lk == "bangumitoken" {
+					var sv string
+					if err := json.Unmarshal(v, &sv); err != nil || strings.TrimSpace(sv) == "" {
+						continue
+					}
+					for mk := range merged {
+						if strings.ToLower(mk) == lk {
+							delete(merged, mk)
+						}
+					}
+				}
+				merged[k] = v
+			}
+			mergedRaw, _ := json.Marshal(merged)
+			var in store.SystemSettings
+			if err := json.Unmarshal(mergedRaw, &in); err != nil {
+				return nil, err
+			}
+			if err := s.DB.SaveSystemSettings(in); err != nil {
+				return nil, err
+			}
+			_ = s.Scheduler.Reload()
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "系统设置", "更新了全局系统设置", "settings.update", nil)
+			in.AdminPassword = ""
+			in.TmdbAPIKey = ""
+			in.BangumiToken = ""
+			in.WebhookToken = "[REDACTED]"
+			return in, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "media_servers.save", Domain: "media", Summary: "保存媒体服务器列表（留空 apiKey 保持原有密钥）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["servers"],"properties":{"servers":{"type":"array","items":{"type":"object","required":["type","host"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string","enum":["emby","jellyfin","fnos","plex"]},"host":{"type":"string"},"apiKey":{"type":"string"},"autoRefresh":{"type":"boolean"}}}}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				Servers []store.MediaServer `json:"servers"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if err := s.DB.SaveMediaServers(in.Servers); err != nil {
+				return nil, err
+			}
+			saved, err := s.DB.ListMediaServers()
+			for i := range saved {
+				saved[i].HasAPIKey = saved[i].APIKey != ""
+				saved[i].APIKey = ""
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "媒体服务器", fmt.Sprintf("更新了 %d 台媒体服务器配置", len(saved)), "media_servers.save", nil)
+			return saved, err
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "media_servers.test", Domain: "media", Summary: "测试指定媒体服务器连通性", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			servers, _ := s.DB.ListMediaServers()
+			for _, srv := range servers {
+				if srv.ID == in.ID || srv.Name == in.ID {
+					ms, err := engine.TestMediaServer(ctx, srv)
+					if err != nil {
+						return map[string]any{"ok": false, "error": engine.SanitizeErrForLog(err)}, nil
+					}
+					return map[string]any{"ok": true, "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)}, nil
+				}
+			}
+			return nil, fmt.Errorf("未找到对应的媒体服务器：%s", in.ID)
 		},
 	})
 }

@@ -72,6 +72,7 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
 	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
 	s.MCP = mcp.NewServer(s.Bus, db)
+	s.MCP.SetMediaWarpStatsProvider(func() any { return s.MediaWarp.Stats() })
 	s.registerBusOps()
 	return s
 }

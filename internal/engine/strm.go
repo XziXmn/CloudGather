@@ -328,6 +328,9 @@ func resolveEffectiveCopyExts(sys store.SystemSettings, scanPlugin ResolvedPlugi
 	if len(sys.CopyExts) > 0 && sidecarCfg == nil {
 		out = append(out, sys.CopyExts...)
 	}
+	subSet := normalizeExts(sys.SubExts)
+	imgSet := normalizeExts(sys.ImgExts)
+	nfoSet := normalizeExts(sys.NfoExts)
 	if subOn {
 		out = append(out, sys.SubExts...)
 	}
@@ -339,6 +342,17 @@ func resolveEffectiveCopyExts(sys store.SystemSettings, scanPlugin ResolvedPlugi
 	}
 	if otherOn {
 		out = append(out, sys.OtherExts...)
+	}
+	// Honor global sys.CopyExts in Workflow v2 sidecar_sync for categories explicitly enabled.
+	if sidecarCfg != nil && len(sys.CopyExts) > 0 {
+		for _, rawExt := range normalizeExts(sys.CopyExts) {
+			inSub := containsExt(subSet, "a."+rawExt)
+			inImg := containsExt(imgSet, "a."+rawExt)
+			inNfo := containsExt(nfoSet, "a."+rawExt)
+			if (subOn && inSub) || (imgOn && inImg) || (nfoOn && inNfo) || (otherOn && !inSub && !inImg && !inNfo) {
+				out = append(out, rawExt)
+			}
+		}
 	}
 	if len(out) == 0 && !subOn && !imgOn && !nfoOn && !otherOn {
 		// Respect explicit sidecar_sync module disabling all 4 categories.
@@ -600,7 +614,14 @@ func (r *Runner) ExecuteStrmModule(
 	delayPlugin := effPlugins["ext_delay"]
 	thumbPlugin := effPlugins["ext_thumb"]
 	if coverEnabled {
-		thumbPlugin = ResolvedPlugin{ID: "ext_thumb", Enabled: true, Config: coverCfg}
+		mergedCover := cloneMap(thumbPlugin.Config)
+		for k, v := range coverCfg {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" && k == "userAgent" {
+				continue
+			}
+			mergedCover[k] = v
+		}
+		thumbPlugin = ResolvedPlugin{ID: "ext_thumb", Enabled: true, Config: mergedCover}
 	}
 
 	var ignoreRe *regexp.Regexp
@@ -796,6 +817,7 @@ func (r *Runner) ExecuteStrmModule(
 				srcDrv, dstDrv, walkRes.dirEntries[remoteParent], dstDirRel,
 				copyExts, mediaExts, p.Strm.Structure == "flat",
 				skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin,
+				StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType}, scanRoot,
 				sidecarOverwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
 			)
 			stats.ExtraSynced += extraOK
@@ -964,6 +986,8 @@ func (r *Runner) syncDirSidecars(
 	taskKeywords []string,
 	namePlugin ResolvedPlugin,
 	isoPlugin ResolvedPlugin,
+	srcCtxBase StrmNameContext,
+	scanRoot string,
 	overwrite bool,
 	delayPlugin ResolvedPlugin,
 	fallbackDelayMs int,
@@ -1017,8 +1041,10 @@ func (r *Runner) syncDirSidecars(
 				mExt := strings.TrimPrefix(strings.ToLower(filepath.Ext(vids[0].Name)), ".")
 				targetName = fmt.Sprintf("%s.(%s).%s", stem, mExt, extNoDot)
 			} else if len(vids) == 1 {
-				// Single video: align sidecar stem with BuildStrmFilename output stem
-				strmName := BuildStrmFilename(vids[0].Name, namePlugin, isoPlugin)
+				// Single video: align sidecar stem with BuildStrmFilenameWithContext output stem
+				vidCtx := srcCtxBase
+				vidCtx.RelPath = relUnderRoot(vids[0].Path, scanRoot, vids[0].Name)
+				strmName := BuildStrmFilenameWithContext(vids[0].Name, vidCtx, namePlugin, isoPlugin)
 				strmStem := strings.TrimSuffix(strmName, filepath.Ext(strmName))
 				if strmStem != "" {
 					targetName = strmStem + origExt

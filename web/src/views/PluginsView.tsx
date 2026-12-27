@@ -137,6 +137,10 @@ export function PluginsView() {
   const [codeModal, setCodeModal] = useState<{ title: string; code: string } | null>(null)
 
   React.useEffect(() => {
+    setAuditSubDir(auditDefaultDir)
+  }, [auditDefaultDir])
+
+  React.useEffect(() => {
     setCd2On(Boolean(systemSettings.cd2Enabled ?? false))
     if (Array.isArray(systemSettings.cd2Mappings)) setCd2Mappings(systemSettings.cd2Mappings)
     setMpOn(Boolean(systemSettings.mpEnabled ?? false))
@@ -408,10 +412,33 @@ export function PluginsView() {
                   placeholder="例如：/电影 或 /番剧"
                 />
               </div>
-              <KButton variant="primary" disabled={auditingLib} onClick={() => void runHealthAudit()}>
-                <IconRefresh className={cn('h-4 w-4', auditingLib && 'animate-spin')} />
-                {auditingLib ? '正在巡检...' : '开始健康巡检'}
-              </KButton>
+              <div className="flex flex-wrap gap-2">
+                <KButton
+                  variant="outline"
+                  disabled={savingPluginId === 'ext_audit'}
+                  onClick={async () => {
+                    const nextDir = auditSubDir.trim()
+                    setSavingPluginId('ext_audit')
+                    try {
+                      if (backendOnline) {
+                        await api.savePlugin('ext_audit', true, { auditDir: nextDir })
+                      }
+                      setExtensions(prev => prev.map(x => x.id === 'ext_audit' ? { ...x, enabled: true, fields: x.fields.map(f => (f.k === 'auditDir' ? { ...f, val: nextDir } : f)) } : x))
+                      toast.success(nextDir ? `已设为默认巡检目录：${nextDir}` : '已恢复默认扫描 STRM 根目录')
+                    } catch (e: any) {
+                      toast.error(e.message)
+                    } finally {
+                      setSavingPluginId(null)
+                    }
+                  }}
+                >
+                  设为默认
+                </KButton>
+                <KButton variant="primary" disabled={auditingLib} onClick={() => void runHealthAudit()}>
+                  <IconRefresh className={cn('h-4 w-4', auditingLib && 'animate-spin')} />
+                  {auditingLib ? '正在巡检...' : '开始健康巡检'}
+                </KButton>
+              </div>
             </div>
 
             <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5">

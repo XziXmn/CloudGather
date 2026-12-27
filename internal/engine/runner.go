@@ -1036,6 +1036,10 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				if len(targetServers) > 0 && !slices.Contains(targetServers, srv.Name) {
 					continue
 				}
+				if !srv.AutoRefresh {
+					r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("媒体服务器「%s」已关闭自动刷新，已跳过", srv.Name))
+					continue
+				}
 				if srv.Type == "fnos" && fnosPlugin.Enabled {
 					if err := NotifyFnosRefresh(ctx, fnosPlugin, srv, refreshPath); err != nil {
 						rec.Fail++

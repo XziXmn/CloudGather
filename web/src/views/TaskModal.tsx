@@ -816,6 +816,7 @@ export function TaskModal() {
                   <label className="text-[11.5px] text-muted-foreground">排除路径正则</label>
                   <KInput className="font-mono text-[12px]" value={draft.filter.ignoreRegex} placeholder={systemSettings.defaultIgnoreRegex || '(^|/)@eaDir($|/)'} onChange={e => setDraft(d => ({ ...d, filter: { ...d.filter, ignoreRegex: e.target.value } }))} />
                 </div>
+                <SwitchRow title="随机延时防风控" checked={Boolean(draft.filter.jitter)} onCheckedChange={v => setDraft(d => ({ ...d, filter: { ...d.filter, jitter: v } }))} />
               </div>
             )}
             <SwitchRow title="防掉盘保护" desc="本地挂载丢失标识文件时自动暂停" checked={draft.mountCheck} onCheckedChange={v => setDraft(d => ({ ...d, mountCheck: v }))} />
@@ -838,19 +839,23 @@ export function TaskModal() {
               }
             />
             {ovSafety && (
-              <div className="grid grid-cols-3 gap-2">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-muted-foreground">最大比例 %</label>
-                  <KInput type="number" min={0} max={100} className="num" value={draft.safety.maxDeletePct || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Number(e.target.value) || 0 } }))} />
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">最大比例 %</label>
+                    <KInput type="number" min={0} max={100} className="num" value={draft.safety.maxDeletePct || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Number(e.target.value) || 0 } }))} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">起算文件数</label>
+                    <KInput type="number" min={0} className="num" value={draft.safety.minFileCount || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Number(e.target.value) || 0 } }))} />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">确认次数</label>
+                    <KInput type="number" min={0} max={20} className="num" value={draft.safety.graceRuns || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Number(e.target.value) || 0 } }))} />
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-muted-foreground">起算文件数</label>
-                  <KInput type="number" min={0} className="num" value={draft.safety.minFileCount || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, minFileCount: Number(e.target.value) || 0 } }))} />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-muted-foreground">确认次数</label>
-                  <KInput type="number" min={0} max={20} className="num" value={draft.safety.graceRuns || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, graceRuns: Number(e.target.value) || 0 } }))} />
-                </div>
+                <SwitchRow title="扫描异常时禁止删除" checked={Boolean(draft.safety.blockOnError ?? true)} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockOnError: v } }))} />
+                <SwitchRow title="平铺重名冲突时禁止删除" checked={Boolean(draft.safety.blockFlatConflict ?? true)} onCheckedChange={v => setDraft(d => ({ ...d, safety: { ...d.safety, blockFlatConflict: v } }))} />
               </div>
             )}
           </div>
@@ -1154,6 +1159,10 @@ export function TaskModal() {
                 <label className="text-[12px] text-muted-foreground">文件名模板</label>
                 <KInput className="font-mono text-[12px]" value={activeModObj.config.template ?? '{name}.jpg'} onChange={e => updateModCfg({ template: e.target.value })} />
               </div>
+              <div className="space-y-1">
+                <label className="text-[12px] text-muted-foreground">自定义 User-Agent（可选，留空继承全局）</label>
+                <KInput className="font-mono text-[12px]" value={activeModObj.config.userAgent ?? ''} placeholder="留空继承全局封面插件设置" onChange={e => updateModCfg({ userAgent: e.target.value })} />
+              </div>
             </div>
           )}
 
@@ -1189,7 +1198,7 @@ export function TaskModal() {
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label className="text-[12px] text-muted-foreground">网盘标签（留空自动：{autoCloud}）</label>
+                    <label className="text-[12px] text-muted-foreground">网盘标签</label>
                     <KInput value={pvCfg.cloudLabel} placeholder={autoCloud} onChange={e => updateModCfg({ cloudLabel: e.target.value })} />
                   </div>
                   <div className="space-y-1">
@@ -1385,6 +1394,7 @@ export function TaskModal() {
               <SwitchRow title="大小不同时覆盖" checked={Boolean(activeNodeObj.config.ifSizeDiff)} onCheckedChange={v => updateCfg({ ifSizeDiff: v })} />
               <SwitchRow title="源文件更新时覆盖" checked={activeNodeObj.config.ifNewer !== false} onCheckedChange={v => updateCfg({ ifNewer: v })} />
               <SwitchRow title="强制覆盖全部" checked={Boolean(activeNodeObj.config.forceOverwrite)} onCheckedChange={v => updateCfg({ forceOverwrite: v })} />
+              <SwitchRow title="慢速单线程模式" desc="强制并发为 1，降低网盘风控" checked={Boolean(activeNodeObj.config.slowMode)} onCheckedChange={v => updateCfg({ slowMode: v })} />
             </div>
           </div>
         )}
@@ -1456,7 +1466,7 @@ export function TaskModal() {
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2.5">
               <KSelect value={activeNodeObj.config.source || 'tmdb'} onValueChange={v => updateCfg({ source: v })} options={[{ value: 'tmdb', label: 'TMDB' }, { value: 'bangumi', label: 'Bangumi' }]} />
-              <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }, { value: 'ja-JP', label: '日文' }]} />
+              <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }, { value: 'ja-JP', label: '日文' }, { value: 'en-US', label: '英文' }]} />
             </div>
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
               <SwitchRow title="写入标准 NFO 文件" checked={activeNodeObj.config.writeNfo !== false} onCheckedChange={v => updateCfg({ writeNfo: v })} />
@@ -1473,7 +1483,7 @@ export function TaskModal() {
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2.5">
               <KSelect value={activeNodeObj.config.source || 'tmdb'} onValueChange={v => updateCfg({ source: v })} options={[{ value: 'tmdb', label: 'TMDB' }, { value: 'bangumi', label: 'Bangumi' }]} />
-              <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }]} />
+              <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }, { value: 'ja-JP', label: '日文' }, { value: 'en-US', label: '英文' }]} />
             </div>
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
               <SwitchRow title="仅补缺 NFO 文件" checked={activeNodeObj.config.fillNfo !== false} onCheckedChange={v => updateCfg({ fillNfo: v })} />

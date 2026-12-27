@@ -603,8 +603,15 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported redirect target", http.StatusBadGateway)
 		return
 	}
+	finalTarget := parsedTarget.String()
+	if mw.StrmFinalURL {
+		followed := s.followFinalRedirect(r.Context(), finalTarget)
+		if fu, ferr := url.Parse(followed); ferr == nil && (fu.Scheme == "http" || fu.Scheme == "https") && fu.Host != "" && !strings.ContainsAny(followed, "\r\n") {
+			finalTarget = fu.String()
+		}
+	}
 	s.redirected302.Add(1)
-	http.Redirect(w, r, parsedTarget.String(), http.StatusFound)
+	http.Redirect(w, r, finalTarget, http.StatusFound)
 }
 
 // InvalidateStorage clears cached direct links belonging to a storage ID.
