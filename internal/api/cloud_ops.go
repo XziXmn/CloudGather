@@ -121,16 +121,11 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 	}
 	if strings.TrimSpace(in.StorageID) != "" {
 		if cur, gerr := s.DB.GetStorage(in.StorageID, true); gerr == nil {
-			cur.Config.Username = strings.TrimSpace(in.Username)
-			cur.Config.Password = in.Password
-			cur.Config.Token = res.Token
-			if cur.Config.Extra == nil {
-				cur.Config.Extra = make(map[string]any)
-			}
+			extraPatch := make(map[string]any, len(res.Extra))
 			for k, v := range res.Extra {
-				cur.Config.Extra[k] = v
+				extraPatch[k] = v
 			}
-			_, _ = s.DB.SaveStorage(cur)
+			_ = s.DB.PatchStorageTokens(cur.ID, in.Username, in.Password, res.Token, "", extraPatch)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(cur.ID)
 			}
@@ -207,14 +202,11 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 	}
 	if strings.TrimSpace(in.StorageID) != "" {
 		if cur, gerr := s.DB.GetStorage(in.StorageID, true); gerr == nil {
-			cur.Config.Token = res.Token
-			if cur.Config.Extra == nil {
-				cur.Config.Extra = make(map[string]any)
-			}
+			extraPatch := make(map[string]any, len(res.Extra))
 			for k, v := range res.Extra {
-				cur.Config.Extra[k] = v
+				extraPatch[k] = v
 			}
-			_, _ = s.DB.SaveStorage(cur)
+			_ = s.DB.PatchStorageTokens(cur.ID, "", "", res.Token, "", extraPatch)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(cur.ID)
 			}

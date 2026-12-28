@@ -291,7 +291,13 @@ func TestNight7APIEndpointsFullCoverage(t *testing.T) {
 		t.Fatalf("qr poll failed: %d %s", prec.Code, prec.Body.String())
 	}
 
-	// Delete storage & verify helper hasDotDotSegment / cacheScopeLabel
+	// Delete storage while referenced by p_clr must be rejected; after deleting p_clr it succeeds.
+	if drec := doReq(http.MethodDelete, "/api/v2/storages/st_cov", ""); drec.Code == 200 {
+		t.Fatalf("expected referenced storage delete rejected, got 200 %s", drec.Body.String())
+	}
+	if err := db.DeletePipeline("p_clr"); err != nil {
+		t.Fatal(err)
+	}
 	if drec := doReq(http.MethodDelete, "/api/v2/storages/st_cov", ""); drec.Code != 200 {
 		t.Fatalf("delete storage failed: %d %s", drec.Code, drec.Body.String())
 	}

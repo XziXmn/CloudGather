@@ -353,7 +353,15 @@ func (d *DB) UpsertSubscriptionSource(s SubscriptionSource) (SubscriptionSource,
 	if err != nil {
 		return SubscriptionSource{}, err
 	}
-	return s, nil
+	var out SubscriptionSource
+	if qerr := d.conn().QueryRow(
+		`SELECT id,subscription_id,source_type,source_url,pass_code,label,snapshot_json,status,fail_count,last_checked_at,last_new_item_at,last_error,created_at,updated_at
+		 FROM subscription_sources WHERE subscription_id=? AND source_type=? AND source_url=?`,
+		s.SubscriptionID, s.SourceType, s.SourceURL,
+	).Scan(&out.ID, &out.SubscriptionID, &out.SourceType, &out.SourceURL, &out.PassCode, &out.Label, &out.SnapshotJSON, &out.Status, &out.FailCount, &out.LastCheckedAt, &out.LastNewItemAt, &out.LastError, &out.CreatedAt, &out.UpdatedAt); qerr != nil {
+		return s, nil
+	}
+	return out, nil
 }
 
 func (d *DB) UpdateSubscriptionSourceState(id, status, snapshotJSON string, failCount int, lastChecked, lastNewItem, lastErr string) error {
@@ -411,7 +419,7 @@ func (d *DB) UpsertSubscriptionEpisode(e SubscriptionEpisode) error {
 		ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
 			title=CASE WHEN excluded.title!='' THEN excluded.title ELSE subscription_episodes.title END,
 			air_date=CASE WHEN excluded.air_date!='' THEN excluded.air_date ELSE subscription_episodes.air_date END,
-			status=CASE WHEN subscription_episodes.status='verified' THEN 'verified' ELSE excluded.status END,
+			status=CASE WHEN subscription_episodes.status IN ('verified','saved','offline_pending') THEN subscription_episodes.status ELSE excluded.status END,
 			updated_at=excluded.updated_at`,
 		e.ID, e.SubscriptionID, e.SeasonNum, e.EpisodeNum, e.Title, e.AirDate, e.Status, e.TargetStorageID, e.LandedPath, e.LandedFileID, e.LandedSize, e.QualityRank, zhInt, e.SourceOrigin, e.UpdatedAt,
 	)
@@ -664,7 +672,7 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 	if len(c.DriveTags) == 0 {
 		c.DriveTags = []string{"guangya", "123", "magnet"}
 	}
-	if c.Priority == 0 {
+	if c.Priority < 0 {
 		c.Priority = 100
 	}
 	c.UpdatedAt = nowISO()
@@ -686,7 +694,22 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 			updated_at=excluded.updated_at`,
 		c.ID, c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt, c.LastCursorISO, c.LastCheckedAt, c.LastError, c.UpdatedAt,
 	)
-	return c, err
+	if err != nil {
+		return c, err
+	}
+	var out TGSourceChannel
+	var outTags string
+	var outEn int
+	if qerr := d.conn().QueryRow(
+		`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
+		 FROM tg_source_channels WHERE chat_ref=?`,
+		c.ChatRef,
+	).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
+		return c, nil
+	}
+	_ = json.Unmarshal([]byte(outTags), &out.DriveTags)
+	out.Enabled = outEn != 0
+	return out, nil
 }
 
 func (d *DB) DeleteTGSourceChannel(id string) error {
@@ -707,14 +730,26 @@ func (d *DB) EnqueueUpgradeDeletionItem(subID, subTitle, oldStorageID, oldPath, 
 	if graceHours <= 0 {
 		graceHours = 72
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	due := now.Add(time.Duration(graceHours) * time.Hour).Format(time.RFC3339)
+	nowStr := now.Format(time.RFC3339)
 	srcRef := oldStorageID + ":" + oldPath
 	targetRef := newStorageID + ":" + newPath
+	var existingID int64
+	if err := d.sql.QueryRow(
+		`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('pending','ready') LIMIT 1`,
+		subID, srcRef,
+	).Scan(&existingID); err == nil && existingID > 0 {
+		_, err := d.sql.Exec(
+			`UPDATE deletion_queue SET target_ref=?, expected_size=?, due_at=?, reason=?, updated_at=? WHERE id=?`,
+			targetRef, expectedSize, due, reason, nowStr, existingID,
+		)
+		return err
+	}
 	_, err := d.sql.Exec(
 		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
 		 VALUES(?,?,?,?,?,'',?,'ready',?,'sub_upgrade',?)`,
-		subID, subTitle, srcRef, targetRef, expectedSize, due, reason, now.Format(time.RFC3339),
+		subID, subTitle, srcRef, targetRef, expectedSize, due, reason, nowStr,
 	)
 	return err
 }

@@ -59,7 +59,7 @@ func (l *LocalDriver) checkMount() error {
 	return nil
 }
 
-func (l *LocalDriver) isMountMarker(fullPath string) bool {
+func (l *LocalDriver) touchesMountMarker(fullPath string) bool {
 	if !l.mountGuard || strings.TrimSpace(l.mountFile) == "" {
 		return false
 	}
@@ -67,7 +67,16 @@ func (l *LocalDriver) isMountMarker(fullPath string) bool {
 	if err != nil {
 		return false
 	}
-	return filepath.Clean(fullPath) == filepath.Clean(markerPath)
+	cleanFull := filepath.Clean(fullPath)
+	cleanMarker := filepath.Clean(markerPath)
+	if cleanFull == cleanMarker {
+		return true
+	}
+	rel, err := filepath.Rel(cleanFull, cleanMarker)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 type ctxReader struct {
@@ -175,8 +184,8 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
 		return fmt.Errorf("安全保护：禁止修改存储根目录")
 	}
-	if l.isMountMarker(src) {
-		return fmt.Errorf("安全保护：禁止修改防掉盘标识文件")
+	if l.touchesMountMarker(src) {
+		return fmt.Errorf("安全保护：禁止修改防掉盘标识文件或其父目录")
 	}
 	srcInfo, err := os.Stat(src)
 	if err != nil {
@@ -219,8 +228,8 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 	if absRoot, rerr := filepath.Abs(l.root); rerr == nil && src == absRoot {
 		return fmt.Errorf("安全保护：禁止移动存储根目录")
 	}
-	if l.isMountMarker(src) {
-		return fmt.Errorf("安全保护：禁止移动防掉盘标识文件")
+	if l.touchesMountMarker(src) {
+		return fmt.Errorf("安全保护：禁止移动防掉盘标识文件或其父目录")
 	}
 	dstDir, err := SafeJoin(l.root, dstDirRel)
 	if err != nil {
@@ -259,8 +268,8 @@ func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 		if full == absRoot {
 			return fmt.Errorf("安全保护：禁止删除存储根目录")
 		}
-		if l.isMountMarker(full) {
-			return fmt.Errorf("安全保护：禁止删除防掉盘标识文件")
+		if l.touchesMountMarker(full) {
+			return fmt.Errorf("安全保护：禁止删除防掉盘标识文件或其父目录")
 		}
 		if err := os.RemoveAll(full); err != nil {
 			return err
@@ -331,6 +340,9 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 	}
 	if filepath.Clean(full) == filepath.Clean(absRoot) {
 		return Entry{}, fmt.Errorf("拒绝写入存储根目录")
+	}
+	if l.touchesMountMarker(full) {
+		return Entry{}, fmt.Errorf("安全保护：禁止覆写防掉盘标识文件")
 	}
 	if !overwrite {
 		if _, err := os.Stat(full); err == nil {

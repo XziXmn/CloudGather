@@ -86,6 +86,9 @@ func (d *DB) GetStorage(id string, includeSecrets bool) (Storage, error) {
 		s.Latency = "-"
 	}
 	if !includeSecrets {
+		s.Host = SanitizeURLSecrets(s.Host)
+		s.Config.Host = SanitizeURLSecrets(s.Config.Host)
+		s.Config.PublicURL = SanitizeURLSecrets(s.Config.PublicURL)
 		s.Config.Password = ""
 		s.Config.Token = ""
 		s.Config.Extra = MaskExtra(s.Config.Extra)
@@ -113,52 +116,102 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 	if s.Status == "" {
 		s.Status = "online"
 	}
-	if prev, err := d.GetStorage(s.ID, true); err == nil {
-		// Preserve measured health & capacity stats on regular metadata edits.
-		if s.LatencyMs == 0 && prev.LatencyMs > 0 {
-			s.LatencyMs = prev.LatencyMs
-		}
-		if s.UsedPct == 0 && prev.UsedPct > 0 {
-			s.UsedPct = prev.UsedPct
-		}
-		if s.UsedLabel == "" && prev.UsedLabel != "" {
-			s.UsedLabel = prev.UsedLabel
-		}
-		if s.LastError == "" && prev.LastError != "" && s.Status == prev.Status {
-			s.LastError = prev.LastError
-		}
-		if sameStorageFamily(prev.DriverType, s.DriverType) {
-			if s.Config.Password == "" {
-				s.Config.Password = prev.Config.Password
+	err := d.withTx(func(txd *DB) error {
+		if prev, err := txd.GetStorage(s.ID, true); err == nil {
+			// Preserve measured health & capacity stats on regular metadata edits.
+			if s.LatencyMs == 0 && prev.LatencyMs > 0 {
+				s.LatencyMs = prev.LatencyMs
 			}
-			if s.Config.Token == "" {
-				s.Config.Token = prev.Config.Token
+			if s.UsedPct == 0 && prev.UsedPct > 0 {
+				s.UsedPct = prev.UsedPct
 			}
-			s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+			if s.UsedLabel == "" && prev.UsedLabel != "" {
+				s.UsedLabel = prev.UsedLabel
+			}
+			if s.LastError == "" && prev.LastError != "" && s.Status == prev.Status {
+				s.LastError = prev.LastError
+			}
+			if sameStorageFamily(prev.DriverType, s.DriverType) {
+				if isRedactedPlaceholder(s.Config.Password) {
+					s.Config.Password = prev.Config.Password
+				}
+				if isRedactedPlaceholder(s.Config.Token) {
+					s.Config.Token = prev.Config.Token
+				}
+				if shouldPreserveURL(prev.Config.Host, s.Config.Host) {
+					s.Config.Host = prev.Config.Host
+				}
+				if shouldPreserveURL(prev.Config.PublicURL, s.Config.PublicURL) {
+					s.Config.PublicURL = prev.Config.PublicURL
+				}
+				s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+			}
 		}
-	}
-	if s.Config.RootPath == "" {
-		s.Config.RootPath = "/"
-	}
-	raw, err := json.Marshal(s.Config)
-	if err != nil {
-		return s, err
-	}
-	now := nowISO()
-	_, err = d.conn().Exec(
-		`INSERT INTO storages(id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET
-		   name=excluded.name, driver_type=excluded.driver_type, config_json=excluded.config_json,
-		   enabled=excluded.enabled, health_state=excluded.health_state, last_ping_ms=excluded.last_ping_ms,
-		   used_pct=excluded.used_pct, used_label=excluded.used_label, mount_guard=excluded.mount_guard,
-		   last_error=excluded.last_error, updated_at=excluded.updated_at`,
-		s.ID, s.Name, s.DriverType, string(raw), boolInt(s.Enabled), s.Status, s.LatencyMs, s.UsedPct, s.UsedLabel, boolInt(s.MountGuard), s.LastError, now,
-	)
+		if s.Config.RootPath == "" {
+			s.Config.RootPath = "/"
+		}
+		raw, err := json.Marshal(s.Config)
+		if err != nil {
+			return err
+		}
+		now := nowISO()
+		_, err = txd.conn().Exec(
+			`INSERT INTO storages(id,name,driver_type,config_json,enabled,health_state,last_ping_ms,used_pct,used_label,mount_guard,last_error,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   name=excluded.name, driver_type=excluded.driver_type, config_json=excluded.config_json,
+			   enabled=excluded.enabled, health_state=excluded.health_state, last_ping_ms=excluded.last_ping_ms,
+			   used_pct=excluded.used_pct, used_label=excluded.used_label, mount_guard=excluded.mount_guard,
+			   last_error=excluded.last_error, updated_at=excluded.updated_at`,
+			s.ID, s.Name, s.DriverType, string(raw), boolInt(s.Enabled), s.Status, s.LatencyMs, s.UsedPct, s.UsedLabel, boolInt(s.MountGuard), s.LastError, now,
+		)
+		return err
+	})
 	if err != nil {
 		return s, err
 	}
 	return d.GetStorage(s.ID, false)
+}
+
+// PatchStorageTokens atomically updates only credential/token fields in config_json
+// inside a transaction without touching name, enabled, health, or quota columns.
+func (d *DB) PatchStorageTokens(id, username, password, accessToken, refreshToken string, extraPatch map[string]any) error {
+	return d.withTx(func(txd *DB) error {
+		var cfgRaw string
+		if err := txd.conn().QueryRow(`SELECT config_json FROM storages WHERE id=?`, id).Scan(&cfgRaw); err != nil {
+			return err
+		}
+		var cfg StorageConfig
+		if err := json.Unmarshal([]byte(cfgRaw), &cfg); err != nil {
+			return err
+		}
+		if strings.TrimSpace(username) != "" {
+			cfg.Username = strings.TrimSpace(username)
+		}
+		if password != "" {
+			cfg.Password = password
+		}
+		if accessToken != "" {
+			cfg.Token = accessToken
+		}
+		if refreshToken != "" || len(extraPatch) > 0 {
+			if cfg.Extra == nil {
+				cfg.Extra = make(map[string]any)
+			}
+			if refreshToken != "" {
+				cfg.Extra["refresh_token"] = refreshToken
+			}
+			for k, v := range extraPatch {
+				cfg.Extra[k] = v
+			}
+		}
+		out, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		_, err = txd.conn().Exec(`UPDATE storages SET config_json=?, updated_at=? WHERE id=?`, string(out), nowISO(), id)
+		return err
+	})
 }
 
 func (d *DB) UpdateStorageHealth(id, status string, latencyMs int64, lastErr string) error {
@@ -179,8 +232,26 @@ func (d *DB) UpdateStorageQuota(id string, usedPct int, usedLabel string) error 
 }
 
 func (d *DB) DeleteStorage(id string) error {
-	_, err := d.sql.Exec(`DELETE FROM storages WHERE id=?`, id)
-	return err
+	return d.withTx(func(txd *DB) error {
+		var pCnt, sCnt int
+		if err := txd.conn().QueryRow(
+			`SELECT COUNT(*) FROM pipelines WHERE src_storage_id=? OR mid_storage_id=? OR dst_storage_id=?`,
+			id, id, id,
+		).Scan(&pCnt); err != nil {
+			return err
+		}
+		if err := txd.conn().QueryRow(
+			`SELECT COUNT(*) FROM subscriptions WHERE primary_storage_id=? OR secondary_storage_id=?`,
+			id, id,
+		).Scan(&sCnt); err != nil {
+			return err
+		}
+		if pCnt > 0 || sCnt > 0 {
+			return fmt.Errorf("存储正在被 %d 个任务、%d 个订阅引用，请先解除关联或删除对应条目后再移除", pCnt, sCnt)
+		}
+		_, err := txd.conn().Exec(`DELETE FROM storages WHERE id=?`, id)
+		return err
+	})
 }
 
 /* ---------------- Pipelines (Composable Steps) ---------------- */
@@ -361,38 +432,103 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 	if p.Refresh.Mode == "" {
 		p.Refresh.Mode = "targeted"
 	}
-	stepsRaw, _ := json.Marshal(p.Steps)
-	opts := PipelineOptions{
-		MountCheck:      p.MountCheck,
-		MountFile:       p.MountFile,
-		MediaServer:     p.MediaServer,
-		Modules:         p.Modules,
-		Workflow:        p.Workflow,
-		PluginOverrides: p.PluginOverrides,
-		Backup:          p.Backup,
-		Strm:            p.Strm,
-		Metadata:        p.Metadata,
-		Refresh:         p.Refresh,
-		Filter:          p.Filter,
-		Safety:          p.Safety,
-	}
-	optRaw, _ := json.Marshal(opts)
-	now := nowISO()
-	_, err := d.conn().Exec(
-		`INSERT INTO pipelines(id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET
-		   name=excluded.name, steps_json=excluded.steps_json, enabled=excluded.enabled, status=excluded.status,
-		   active_step=excluded.active_step, schedule_mode=excluded.schedule_mode, schedule_text=excluded.schedule_text,
-		   cron_expr=excluded.cron_expr, src_storage_id=excluded.src_storage_id, src_path=excluded.src_path,
-		   mid_storage_id=excluded.mid_storage_id, mid_path=excluded.mid_path, dst_storage_id=excluded.dst_storage_id,
-		   dst_path=excluded.dst_path, options_json=excluded.options_json, last_run=excluded.last_run,
-		   next_run=excluded.next_run, updated_at=excluded.updated_at`,
-		p.ID, p.Name, string(stepsRaw), boolInt(p.Enabled), p.Status, p.ActiveStep,
-		p.ScheduleMode, p.ScheduleText, p.CronExpr, p.SrcStorage, p.SrcPath,
-		p.MidStorage, p.MidPath, p.DstStorage, p.DstPath, string(optRaw),
-		p.LastRun, p.NextRun, now,
-	)
+	err := d.withTx(func(txd *DB) error {
+		if prev, perr := txd.GetPipeline(p.ID); perr == nil {
+			// Recursively preserve existing secrets inside PluginOverrides, Modules, and Workflow nodes.
+			if len(prev.PluginOverrides) > 0 {
+				if p.PluginOverrides == nil {
+					p.PluginOverrides = make(map[string]map[string]any, len(prev.PluginOverrides))
+				}
+				for pid, prevMap := range prev.PluginOverrides {
+					p.PluginOverrides[pid] = MergeExtraSecretsRecursive(prevMap, p.PluginOverrides[pid])
+				}
+			}
+			if len(prev.Modules) > 0 && len(p.Modules) > 0 {
+				prevByID := make(map[string]TaskModule, len(prev.Modules))
+				prevByType := make(map[string][]TaskModule, len(prev.Modules))
+				for _, pm := range prev.Modules {
+					if pm.ID != "" {
+						prevByID[pm.ID] = pm
+					}
+					prevByType[pm.Type] = append(prevByType[pm.Type], pm)
+				}
+				for i := range p.Modules {
+					var match *TaskModule
+					if p.Modules[i].ID != "" {
+						if pm, ok := prevByID[p.Modules[i].ID]; ok {
+							match = &pm
+						}
+					}
+					if match == nil && len(prevByType[p.Modules[i].Type]) == 1 {
+						pm := prevByType[p.Modules[i].Type][0]
+						match = &pm
+					}
+					if match != nil && len(match.Config) > 0 {
+						p.Modules[i].Config = MergeExtraSecretsRecursive(match.Config, p.Modules[i].Config)
+					}
+				}
+			}
+			if prev.Workflow != nil && p.Workflow != nil && len(prev.Workflow.Nodes) > 0 && len(p.Workflow.Nodes) > 0 {
+				prevNodes := make(map[string]WorkflowNode, len(prev.Workflow.Nodes))
+				for _, pn := range prev.Workflow.Nodes {
+					if pn.ID != "" {
+						prevNodes[pn.ID] = pn
+					}
+				}
+				for i := range p.Workflow.Nodes {
+					if pn, ok := prevNodes[p.Workflow.Nodes[i].ID]; ok {
+						if len(pn.Config) > 0 {
+							p.Workflow.Nodes[i].Config = MergeExtraSecretsRecursive(pn.Config, p.Workflow.Nodes[i].Config)
+						}
+						if len(pn.Modifiers) > 0 && len(p.Workflow.Nodes[i].Modifiers) > 0 {
+							prevMods := make(map[string]WorkflowModifier, len(pn.Modifiers))
+							for _, pm := range pn.Modifiers {
+								prevMods[pm.ID] = pm
+							}
+							for j := range p.Workflow.Nodes[i].Modifiers {
+								if pm, ok := prevMods[p.Workflow.Nodes[i].Modifiers[j].ID]; ok && len(pm.Config) > 0 {
+									p.Workflow.Nodes[i].Modifiers[j].Config = MergeExtraSecretsRecursive(pm.Config, p.Workflow.Nodes[i].Modifiers[j].Config)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		stepsRaw, _ := json.Marshal(p.Steps)
+		opts := PipelineOptions{
+			MountCheck:      p.MountCheck,
+			MountFile:       p.MountFile,
+			MediaServer:     p.MediaServer,
+			Modules:         p.Modules,
+			Workflow:        p.Workflow,
+			PluginOverrides: p.PluginOverrides,
+			Backup:          p.Backup,
+			Strm:            p.Strm,
+			Metadata:        p.Metadata,
+			Refresh:         p.Refresh,
+			Filter:          p.Filter,
+			Safety:          p.Safety,
+		}
+		optRaw, _ := json.Marshal(opts)
+		now := nowISO()
+		_, e := txd.conn().Exec(
+			`INSERT INTO pipelines(id,name,steps_json,enabled,status,active_step,schedule_mode,schedule_text,cron_expr,src_storage_id,src_path,mid_storage_id,mid_path,dst_storage_id,dst_path,options_json,last_run,next_run,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   name=excluded.name, steps_json=excluded.steps_json, enabled=excluded.enabled, status=excluded.status,
+			   active_step=excluded.active_step, schedule_mode=excluded.schedule_mode, schedule_text=excluded.schedule_text,
+			   cron_expr=excluded.cron_expr, src_storage_id=excluded.src_storage_id, src_path=excluded.src_path,
+			   mid_storage_id=excluded.mid_storage_id, mid_path=excluded.mid_path, dst_storage_id=excluded.dst_storage_id,
+			   dst_path=excluded.dst_path, options_json=excluded.options_json, last_run=excluded.last_run,
+			   next_run=excluded.next_run, updated_at=excluded.updated_at`,
+			p.ID, p.Name, string(stepsRaw), boolInt(p.Enabled), p.Status, p.ActiveStep,
+			p.ScheduleMode, p.ScheduleText, p.CronExpr, p.SrcStorage, p.SrcPath,
+			p.MidStorage, p.MidPath, p.DstStorage, p.DstPath, string(optRaw),
+			p.LastRun, p.NextRun, now,
+		)
+		return e
+	})
 	if err != nil {
 		return p, err
 	}
@@ -414,6 +550,12 @@ func (d *DB) DeletePipeline(id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM deletion_queue WHERE pipeline_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE subscriptions SET linked_pipeline_id='' WHERE linked_pipeline_id=?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM pipelines WHERE id=?`, id); err != nil {
@@ -730,7 +872,7 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 		if p.Config == nil {
 			p.Config = map[string]any{}
 		}
-		// Keep ext_scrape aligned with SystemSettings as single source of truth.
+		// Keep ext_scrape & ext_zh aligned with SystemSettings as single source of truth.
 		if p.ID == "ext_scrape" {
 			if sys.TmdbLang != "" {
 				p.Config["lang"] = sys.TmdbLang
@@ -738,6 +880,11 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 			p.Config["proxyUrl"] = sys.ProxyURL
 			p.Config["tmdbApiKey"] = sys.TmdbAPIKey
 			p.Config["bangumiToken"] = sys.BangumiToken
+			p.Config["fanartApiKey"] = sys.FanartAPIKey
+		} else if p.ID == "ext_zh" {
+			p.Config["aiBaseUrl"] = sys.MetaAIBaseURL
+			p.Config["aiModel"] = sys.MetaAIModel
+			p.Config["aiApiKey"] = sys.MetaAIAPIKey
 		}
 		p.Fields = buildPluginFields(p.ID, p.Config)
 		out = append(out, p)
@@ -937,72 +1084,74 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		}
 		cfg = clean
 	}
-	var prevRaw string
-	if err := d.sql.QueryRow(`SELECT config_json FROM plugins WHERE id=?`, id).Scan(&prevRaw); err == nil && prevRaw != "" {
-		var prev map[string]any
-		if json.Unmarshal([]byte(prevRaw), &prev) == nil {
-			cfg = MergeExtraSecrets(prev, cfg)
-		}
-	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	res, err := d.sql.Exec(`UPDATE plugins SET enabled=?, config_json=?, updated_at=? WHERE id=?`, boolInt(enabled), string(raw), nowISO(), id)
-	if err != nil {
-		return err
-	}
-	if aff, aerr := res.RowsAffected(); aerr == nil && aff == 0 {
-		return fmt.Errorf("内置插件不存在：%s", id)
-	}
-	if id == "ext_scrape" {
-		sys, serr := d.GetSystemSettings()
-		if serr != nil {
-			return serr
-		}
-		if newTmdbKey != "" {
-			sys.TmdbAPIKey = newTmdbKey
-		}
-		if newBangumiTok != "" {
-			sys.BangumiToken = newBangumiTok
-		}
-		if newFanartKey != "" {
-			sys.FanartAPIKey = newFanartKey
-		}
-		if newLang != "" {
-			sys.TmdbLang = newLang
-		}
-		if hasProxyField {
-			sys.ProxyURL = newProxy
-		}
-		if serr := d.SaveSystemSettings(sys); serr != nil {
-			return serr
-		}
-	} else if id == "ext_zh" {
-		sys, serr := d.GetSystemSettings()
-		if serr != nil {
-			return serr
-		}
-		dirty := false
-		if newAIKey != "" {
-			sys.MetaAIAPIKey = newAIKey
-			dirty = true
-		}
-		if hasAIBase {
-			sys.MetaAIBaseURL = newAIBase
-			dirty = true
-		}
-		if hasAIModel {
-			sys.MetaAIModel = newAIModel
-			dirty = true
-		}
-		if dirty {
-			if serr := d.SaveSystemSettings(sys); serr != nil {
-				return serr
+	return d.withTx(func(txd *DB) error {
+		var prevRaw string
+		if err := txd.conn().QueryRow(`SELECT config_json FROM plugins WHERE id=?`, id).Scan(&prevRaw); err == nil && prevRaw != "" {
+			var prev map[string]any
+			if json.Unmarshal([]byte(prevRaw), &prev) == nil {
+				cfg = MergeExtraSecrets(prev, cfg)
 			}
 		}
-	}
-	return nil
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		res, err := txd.conn().Exec(`UPDATE plugins SET enabled=?, config_json=?, updated_at=? WHERE id=?`, boolInt(enabled), string(raw), nowISO(), id)
+		if err != nil {
+			return err
+		}
+		if aff, aerr := res.RowsAffected(); aerr == nil && aff == 0 {
+			return fmt.Errorf("内置插件不存在：%s", id)
+		}
+		if id == "ext_scrape" {
+			sys, serr := txd.GetSystemSettings()
+			if serr != nil {
+				return serr
+			}
+			if !isRedactedPlaceholder(newTmdbKey) {
+				sys.TmdbAPIKey = newTmdbKey
+			}
+			if !isRedactedPlaceholder(newBangumiTok) {
+				sys.BangumiToken = newBangumiTok
+			}
+			if !isRedactedPlaceholder(newFanartKey) {
+				sys.FanartAPIKey = newFanartKey
+			}
+			if newLang != "" {
+				sys.TmdbLang = newLang
+			}
+			if hasProxyField && !shouldPreserveURL(sys.ProxyURL, newProxy) && !strings.Contains(strings.ToLower(newProxy), "<redacted>") && !strings.Contains(strings.ToLower(newProxy), "[redacted") {
+				sys.ProxyURL = newProxy
+			}
+			if serr := txd.SaveSystemSettings(sys); serr != nil {
+				return serr
+			}
+		} else if id == "ext_zh" {
+			sys, serr := txd.GetSystemSettings()
+			if serr != nil {
+				return serr
+			}
+			dirty := false
+			if !isRedactedPlaceholder(newAIKey) {
+				sys.MetaAIAPIKey = newAIKey
+				dirty = true
+			}
+			if hasAIBase && !shouldPreserveURL(sys.MetaAIBaseURL, newAIBase) && !strings.Contains(strings.ToLower(newAIBase), "<redacted>") && !strings.Contains(strings.ToLower(newAIBase), "[redacted") {
+				sys.MetaAIBaseURL = newAIBase
+				dirty = true
+			}
+			if hasAIModel {
+				sys.MetaAIModel = newAIModel
+				dirty = true
+			}
+			if dirty {
+				if serr := txd.SaveSystemSettings(sys); serr != nil {
+					return serr
+				}
+			}
+		}
+		return nil
+	})
 }
 
 /* ---------------- MediaAssetGraph + FTS5 ---------------- */
@@ -1016,14 +1165,20 @@ func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
 	if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
 		return err
 	}
+	stmt, err := tx.Prepare(
+		`INSERT INTO media_assets(id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 	now := nowISO()
 	for _, a := range assets {
 		if a.ID == "" {
 			a.ID = "ma_" + randomHex(5)
 		}
-		if _, err := tx.Exec(
-			`INSERT INTO media_assets(id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		if _, err := stmt.Exec(
 			a.ID, a.MediaType, a.Title, a.OriginalTitle, a.Year, a.SeasonNum, a.EpisodeNum, a.Quality, a.LocalPath, a.StrmTarget, a.State, a.Detail, now,
 		); err != nil {
 			return err
@@ -1375,16 +1530,18 @@ func (d *DB) MarkAuditUndone(auditID, undoID string) error {
 func (d *DB) PruneOldRecords() {
 	d.FlushMcpUsage()
 
-	now := time.Now()
+	now := time.Now().UTC()
 	logCutoff := now.AddDate(0, 0, -14).Format(time.RFC3339)
 	queueCutoff := now.AddDate(0, 0, -30).Format(time.RFC3339)
 	auditCutoff := now.AddDate(0, 0, -90).Format(time.RFC3339)
 	undoPayloadCutoff := now.AddDate(0, 0, -7).Format(time.RFC3339)
 
 	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE created_at < ?`, logCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE id NOT IN (SELECT id FROM run_logs ORDER BY id DESC LIMIT 10000)`)
+	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE id < (SELECT id FROM run_logs ORDER BY id DESC LIMIT 1 OFFSET 9999)`)
 	_, _ = d.sql.Exec(`DELETE FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500)`, queueCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ?`, queueCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled') AND updated_at < ?`, queueCutoff)
 	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)

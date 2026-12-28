@@ -281,11 +281,11 @@ func FormatBytes(n int64) string {
 		return fmt.Sprintf("%d B", n)
 	}
 	div, exp := int64(unit), 0
-	for v := n / unit; v >= unit && exp < 4; v /= unit {
+	for v := n / unit; v >= unit && exp < 5; v /= unit {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGT"[exp])
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 // ParseAnyTimeNs parses RFC3339, unix timestamps, or common date formats into unix nanoseconds.

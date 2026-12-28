@@ -170,9 +170,12 @@ func (d *DB) runIncrementalMigrations() error {
 	}
 	_, _ = d.sql.Exec(`DROP INDEX IF EXISTS idx_run_logs_id`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_updated ON deletion_queue(status, updated_at)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_undo_journal_created ON undo_journal(created_at)`)
 
 	// Re-ensure subscription indexes on upgraded databases (schemaSQL already executes CREATE TABLE IF NOT EXISTS).
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_subs_due ON subscriptions(status, next_check_at)`)
@@ -180,6 +183,60 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
+
+	// Migrate legacy subscription_candidates with global UNIQUE(fingerprint) to UNIQUE(subscription_id, fingerprint).
+	var candDDL string
+	if err := d.sql.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='subscription_candidates'`).Scan(&candDDL); err == nil {
+		normDDL := strings.ToLower(strings.Join(strings.Fields(candDDL), ""))
+		if !strings.Contains(normDDL, "unique(subscription_id,fingerprint)") && strings.Contains(normDDL, "fingerprinttextnotnullunique") {
+			if err := d.withTx(func(txd *DB) error {
+				stmts := []string{
+					`DROP TABLE IF EXISTS subscription_candidates_new`,
+					`CREATE TABLE subscription_candidates_new (
+  id                  TEXT PRIMARY KEY,
+  subscription_id     TEXT NOT NULL,
+  fingerprint         TEXT NOT NULL,
+  origin              TEXT NOT NULL,
+  origin_ref          TEXT NOT NULL DEFAULT '',
+  kind                TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  url                 TEXT NOT NULL,
+  pass_code           TEXT NOT NULL DEFAULT '',
+  info_hash           TEXT NOT NULL DEFAULT '',
+  share_file_ids_json TEXT NOT NULL DEFAULT '[]',
+  episodes_json       TEXT NOT NULL DEFAULT '[]',
+  has_zh_sub          INTEGER NOT NULL DEFAULT 0,
+  quality_rank        INTEGER NOT NULL DEFAULT 3,
+  size_bytes          INTEGER NOT NULL DEFAULT 0,
+  seeds               INTEGER NOT NULL DEFAULT -1,
+  activity_label      TEXT NOT NULL DEFAULT '',
+  confidence          REAL NOT NULL DEFAULT 0,
+  score               REAL NOT NULL DEFAULT 0,
+  status              TEXT NOT NULL DEFAULT 'pending_approval',
+  decision_note       TEXT NOT NULL DEFAULT '',
+  raw_meta_json       TEXT NOT NULL DEFAULT '{}',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  UNIQUE(subscription_id, fingerprint),
+  FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+)`,
+					`INSERT INTO subscription_candidates_new (id,subscription_id,fingerprint,origin,origin_ref,kind,title,url,pass_code,info_hash,share_file_ids_json,episodes_json,has_zh_sub,quality_rank,size_bytes,seeds,activity_label,confidence,score,status,decision_note,raw_meta_json,created_at,updated_at)
+					 SELECT id,subscription_id,fingerprint,origin,origin_ref,kind,title,url,pass_code,info_hash,share_file_ids_json,episodes_json,has_zh_sub,quality_rank,size_bytes,seeds,activity_label,confidence,score,status,decision_note,raw_meta_json,created_at,updated_at FROM subscription_candidates`,
+					`DROP TABLE subscription_candidates`,
+					`ALTER TABLE subscription_candidates_new RENAME TO subscription_candidates`,
+					`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`,
+				}
+				for _, q := range stmts {
+					if _, e := txd.conn().Exec(q); e != nil {
+						return e
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+	}
 
 	// Recover stale running/queued rows only via explicit db.RecoverStaleRuns() called by runServe
 	// so read-only commands (doctor/cli/mcp) never clobber an active cirro serve instance.
@@ -214,13 +271,14 @@ func (d *DB) Path() string { return d.path }
 // SQL exposes the underlying handle for backup VACUUM INTO operations.
 func (d *DB) SQL() *sql.DB { return d.sql }
 
-func nowISO() string { return time.Now().Format(time.RFC3339) }
+func nowISO() string { return time.Now().UTC().Format(time.RFC3339) }
 
 func shortTime(iso string) string {
 	t, err := time.Parse(time.RFC3339, iso)
 	if err != nil {
 		return iso
 	}
+	t = t.Local()
 	now := time.Now()
 	if t.YearDay() == now.YearDay() && t.Year() == now.Year() {
 		return "今天 " + t.Format("15:04")
@@ -470,21 +528,70 @@ func SanitizeSystemSettings(sys SystemSettings, secretPlaceholder string) System
 	return sys
 }
 
-// MergeExtraSecrets preserves existing secret keys in Extra when incoming omits or blanks them.
+func isRedactedPlaceholder(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return true
+	}
+	low := strings.ToLower(t)
+	return low == "<redacted>" || strings.HasPrefix(low, "[redacted")
+}
+
+func isURLSecretKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	return lk == "host" || lk == "public_url" || lk == "publicurl" ||
+		lk == "proxyurl" || lk == "proxy_url" || lk == "upstream"
+}
+
+func shouldPreserveURL(prevVal, curVal string) bool {
+	if strings.TrimSpace(prevVal) == "" {
+		return false
+	}
+	if strings.Contains(strings.ToLower(curVal), "<redacted>") || strings.Contains(strings.ToLower(curVal), "[redacted") {
+		return true
+	}
+	return curVal == SanitizeURLSecrets(prevVal)
+}
+
+// MergeExtraSecrets preserves existing secret keys in Extra when incoming omits, blanks, or redacts them.
 func MergeExtraSecrets(prev, cur map[string]any) map[string]any {
+	return MergeExtraSecretsRecursive(prev, cur)
+}
+
+// MergeExtraSecretsRecursive recursively merges maps while preserving existing secrets and
+// preventing redacted URL/secret placeholders from overwriting stored credentials.
+func MergeExtraSecretsRecursive(prev, cur map[string]any) map[string]any {
 	if prev == nil && cur == nil {
 		return nil
 	}
-	out := make(map[string]any)
+	out := make(map[string]any, len(cur)+len(prev))
 	for k, v := range cur {
 		out[k] = v
 	}
 	for k, pv := range prev {
+		cv, exists := out[k]
+		if pm, ok := pv.(map[string]any); ok {
+			if cm, ok2 := cv.(map[string]any); ok2 {
+				out[k] = MergeExtraSecretsRecursive(pm, cm)
+				continue
+			}
+			if !exists || cv == nil {
+				out[k] = MergeExtraSecretsRecursive(pm, nil)
+				continue
+			}
+		}
+		if isURLSecretKey(k) {
+			if ps, ok := pv.(string); ok && ps != "" {
+				if cs, ok2 := cv.(string); ok2 && shouldPreserveURL(ps, cs) {
+					out[k] = ps
+					continue
+				}
+			}
+		}
 		if !isSensitiveKey(k) {
 			continue
 		}
-		cv, exists := out[k]
-		if !exists || cv == nil || strings.TrimSpace(fmt.Sprint(cv)) == "" {
+		if !exists || cv == nil || isRedactedPlaceholder(fmt.Sprint(cv)) {
 			out[k] = pv
 		}
 	}

@@ -1056,6 +1056,11 @@ func (s *Server) registerExtendedBusOps() {
 						}
 					}
 				}
+				for mk := range merged {
+					if strings.EqualFold(mk, k) && mk != k {
+						delete(merged, mk)
+					}
+				}
 				merged[k] = v
 			}
 			mergedRaw, _ := json.Marshal(merged)

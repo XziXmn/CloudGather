@@ -967,29 +967,12 @@ func (s *Server) refreshStorageQuota(ctx context.Context, storageID string) (int
 
 func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
 	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
-		cur, err := s.DB.GetStorage(storageID, true)
-		if err != nil {
+		if err := s.DB.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch); err == nil && s.MediaWarp != nil {
+			s.MediaWarp.InvalidateStorage(storageID)
+		} else if err != nil {
 			return err
 		}
-		if accessToken != "" {
-			cur.Config.Token = accessToken
-		}
-		if refreshToken != "" || len(extraPatch) > 0 {
-			if cur.Config.Extra == nil {
-				cur.Config.Extra = make(map[string]any)
-			}
-			if refreshToken != "" {
-				cur.Config.Extra["refresh_token"] = refreshToken
-			}
-			for k, v := range extraPatch {
-				cur.Config.Extra[k] = v
-			}
-		}
-		_, err = s.DB.SaveStorage(cur)
-		if err == nil && s.MediaWarp != nil {
-			s.MediaWarp.InvalidateStorage(storageID)
-		}
-		return err
+		return nil
 	}
 }
 

@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS run_logs (
   created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id);
+CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at);
 
 CREATE TABLE IF NOT EXISTS file_states (
   pipeline_id  TEXT NOT NULL,
@@ -115,6 +116,7 @@ CREATE TABLE IF NOT EXISTS deletion_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status);
 CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at);
+CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_updated ON deletion_queue(status, updated_at);
 
 CREATE TABLE IF NOT EXISTS plugins (
   id          TEXT PRIMARY KEY,
@@ -165,6 +167,7 @@ CREATE TABLE IF NOT EXISTS undo_journal (
   undone_at    TEXT NOT NULL DEFAULT '',
   created_at   TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_undo_journal_created ON undo_journal(created_at);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id         TEXT PRIMARY KEY,
@@ -277,7 +280,7 @@ CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscript
 CREATE TABLE IF NOT EXISTS subscription_candidates (
   id                  TEXT PRIMARY KEY,
   subscription_id     TEXT NOT NULL,
-  fingerprint         TEXT NOT NULL UNIQUE,
+  fingerprint         TEXT NOT NULL,
   origin              TEXT NOT NULL,                 -- old_share|old_detail|tg|hgeme
   origin_ref          TEXT NOT NULL DEFAULT '',
   kind                TEXT NOT NULL,                 -- share_guangya|share_123|magnet
@@ -299,6 +302,7 @@ CREATE TABLE IF NOT EXISTS subscription_candidates (
   raw_meta_json       TEXT NOT NULL DEFAULT '{}',
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL,
+  UNIQUE(subscription_id, fingerprint),
   FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC);
