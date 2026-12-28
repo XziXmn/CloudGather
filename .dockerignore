@@ -1,9 +1,9 @@
-# Git 相关
+# Git
 .git
 .gitignore
 .gitattributes
 
-# Python 相关
+# Python / Legacy
 __pycache__/
 *.pyc
 *.pyo
@@ -14,34 +14,44 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-*.log
-
-# 配置文件（运行时生成）
-config/tasks.json
-
-# 虚拟环境
 .venv/
 venv/
 ENV/
 
-# IDE 相关
+# Go V2 binaries & runtime data
+bin/
+*.exe
+v2-data/
+data/
+*.db
+*.db-wal
+*.db-shm
+config/
+logs/
+*.log
+$cov
+
+# Frontend build caches
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+
+# Docs & Tests
+docs/
+tests/
+*.md
+!README.md
+
+# IDE / OS
 .vscode/
 .idea/
+.github/
+.DS_Store
+Thumbs.db
 *.swp
 *.swo
 *~
 
-# 系统文件
-.DS_Store
-Thumbs.db
-
-# 文档
-*.md
-!README.md
-
-# GitHub Actions
-.github/
-
-# Docker 相关
+# Docker
 Dockerfile
 .dockerignore

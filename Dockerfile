@@ -1,55 +1,36 @@
-FROM python:3.11-slim
+# Stage 1: Build embedded React/Vite frontend
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
 
-# 设置工作目录
-WORKDIR /app
+# Stage 2: Build pure-Go zero-CGO single binary with embedded dist
+FROM golang:1.26-alpine AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY web/embed.go ./web/embed.go
+COPY --from=web-builder /src/web/dist ./web/dist
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cirro ./cmd/cirro
 
-# 安装系统依赖（psutil 需要 gcc，gosu 用于权限切换）
-RUN apt-get update && apt-get install -y \
-    gcc \
-    tzdata \
-    gosu \
-    && rm -rf /var/lib/apt/lists/*
+# Stage 3: Minimal runtime image with ffmpeg for optional cover extraction
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata ffmpeg
+COPY --from=go-builder /out/cirro /usr/local/bin/cirro
 
-# 复制依赖文件
-COPY requirements.txt .
+ENV TZ=Asia/Shanghai \
+    CIRRO_ADDR=0.0.0.0:8086 \
+    CIRRO_DATA=/data
 
-# 安装 Python 依赖
-RUN pip install --no-cache-dir -r requirements.txt
+VOLUME ["/data"]
+EXPOSE 8086 8097
 
-# 复制项目文件
-COPY api/ ./api/
-COPY core/ ./core/
-COPY html/ ./html/
-COPY static/ ./static/
-COPY version.py .
-COPY main.py .
-COPY entrypoint.sh /entrypoint.sh
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/cirro", "healthcheck"]
 
-# 创建必要的目录
-RUN mkdir -p /app/config
-
-# 设置默认环境变量
-ENV IS_DOCKER=true \
-    TZ=Asia/Shanghai \
-    PUID=1000 \
-    PGID=1001 \
-    LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8 \
-    PYTHONIOENCODING=utf-8 \
-    PYTHONUNBUFFERED=1
-
-# 设置 entrypoint 脚本权限
-RUN chmod +x /entrypoint.sh
-
-# 暴露端口
-EXPOSE 3602
-
-# 健康检查
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:3602/api/status')" || exit 1
-
-# 使用 entrypoint 脚本
-ENTRYPOINT ["/entrypoint.sh"]
-
-# 默认命令
-CMD ["python", "-u", "main.py"]
+ENTRYPOINT ["/usr/local/bin/cirro"]
+CMD ["serve"]

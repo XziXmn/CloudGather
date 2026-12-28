@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,6 +22,134 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 	"github.com/XziXmn/CloudGather/v2/web"
 )
+
+func envOrDefault(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func healthcheckURL(addr string) string {
+	a := strings.TrimSpace(addr)
+	if a == "" {
+		a = envOrDefault("CIRRO_ADDR", "127.0.0.1:8086")
+	}
+	if strings.HasPrefix(a, "http://") || strings.HasPrefix(a, "https://") {
+		return strings.TrimRight(a, "/") + "/api/v2/health"
+	}
+	host, port, err := net.SplitHostPort(a)
+	if err != nil {
+		return "http://127.0.0.1:8086/api/v2/health"
+	}
+	switch strings.Trim(host, "[]") {
+	case "", "0.0.0.0", "::":
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("http://%s/api/v2/health", net.JoinHostPort(host, port))
+}
+
+func runHealthcheck(addr string) error {
+	target := healthcheckURL(addr)
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(target)
+	if err != nil {
+		return fmt.Errorf("healthcheck request failed (%s): %w", target, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck unexpected status %d (%s)", resp.StatusCode, target)
+	}
+	var payload struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return fmt.Errorf("healthcheck invalid JSON (%s): %w", target, err)
+	}
+	if !payload.OK {
+		return fmt.Errorf("healthcheck reported ok=false (%s)", target)
+	}
+	return nil
+}
+
+func buildDoctorReport(dataDir string) (map[string]any, error) {
+	writable := true
+	writeErr := ""
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		writable = false
+		writeErr = err.Error()
+	} else {
+		probe, err := os.CreateTemp(dataDir, ".cirro-doctor-*")
+		if err != nil {
+			writable = false
+			writeErr = err.Error()
+		} else {
+			name := probe.Name()
+			if _, werr := probe.WriteString("ok"); werr != nil {
+				writable = false
+				writeErr = werr.Error()
+			}
+			_ = probe.Close()
+			_ = os.Remove(name)
+		}
+	}
+
+	srv, err := openServer(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer srv.DB.Close()
+
+	quickCheck := ""
+	if err := srv.DB.SQL().QueryRow(`PRAGMA quick_check`).Scan(&quickCheck); err != nil {
+		quickCheck = "error: " + err.Error()
+	}
+
+	ffmpegPath, ffmpegErr := exec.LookPath("ffmpeg")
+	ffmpegAvailable := ffmpegErr == nil && ffmpegPath != ""
+
+	health, err := srv.Bus.Call(context.Background(), bus.AdminPrincipal(), "system.health", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	report := map[string]any{
+		"ok":               writable && quickCheck == "ok",
+		"version":          api.AppVersion,
+		"dataDir":          dataDir,
+		"dataWritable":     writable,
+		"sqliteQuickCheck": quickCheck,
+		"ffmpegAvailable":  ffmpegAvailable,
+		"ffmpegPath":       ffmpegPath,
+		"health":           health,
+	}
+	if writeErr != "" {
+		report["writeError"] = writeErr
+	}
+	return report, nil
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintf(w, `Cirro %s — 媒体同步、STRM 工作流、MediaWarp 与 MCP 自动化服务
+
+用法:
+  cirro <command> [flags]
+
+子命令:
+  serve         启动 Web UI、REST API、Webhook 与 MediaWarp 反代（默认）
+  mcp           以 Stdio JSON-RPC 模式启动 MCP 服务
+  cli [op|list] 列出或直接调用内部总线操作（如 cirro cli list / cirro cli system.health）
+  migrate       无损迁移 V1 JSON 配置至 SQLite WAL
+  doctor        运行环境与数据库自检（可写性 / SQLite quick_check / ffmpeg / 系统状态）
+  healthcheck   探测运行中的 HTTP /api/v2/health 端点（适用于容器 HEALTHCHECK）
+  version       输出当前版本号
+  help          显示本帮助信息
+
+环境变量:
+  CIRRO_ADDR    默认监听地址（默认 127.0.0.1:8086）
+  CIRRO_DATA    默认数据目录（默认 v2-data）
+`, api.AppVersion)
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -35,8 +167,27 @@ func main() {
 		runMigrate(os.Args[2:])
 	case "doctor":
 		runDoctor(os.Args[2:])
+	case "healthcheck":
+		fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+		addr := fs.String("addr", envOrDefault("CIRRO_ADDR", "127.0.0.1:8086"), "Target HTTP address or URL")
+		_ = fs.Parse(os.Args[2:])
+		if err := runHealthcheck(*addr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("ok")
+	case "version", "-v", "--version":
+		fmt.Printf("cirro %s\n", api.AppVersion)
+	case "help", "-h", "--help":
+		printUsage(os.Stdout)
 	default:
-		runServe(os.Args[1:])
+		if strings.HasPrefix(os.Args[1], "-") {
+			runServe(os.Args[1:])
+			return
+		}
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", os.Args[1])
+		printUsage(os.Stderr)
+		os.Exit(2)
 	}
 }
 
@@ -54,8 +205,8 @@ func openServer(dataDir string) (*api.Server, error) {
 
 func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", "127.0.0.1:8086", "HTTP listen address")
-	dataDir := fs.String("data", "v2-data", "Data directory for SQLite WAL & backups")
+	addr := fs.String("addr", envOrDefault("CIRRO_ADDR", "127.0.0.1:8086"), "HTTP listen address")
+	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory for SQLite WAL & backups")
 	_ = fs.Parse(args)
 
 	srv, err := openServer(*dataDir)
@@ -113,7 +264,7 @@ func runServe(args []string) {
 
 func runMCP(args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	dataDir := fs.String("data", "v2-data", "Data directory")
+	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
 	_ = fs.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -130,23 +281,36 @@ func runMCP(args []string) {
 
 func runCLI(args []string) {
 	fs := flag.NewFlagSet("cli", flag.ExitOnError)
-	dataDir := fs.String("data", "v2-data", "Data directory")
+	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
 	_ = fs.Parse(args)
 	pos := fs.Args()
-	if len(pos) == 0 {
-		fmt.Println("usage: cirro cli [-data dir] <operation.id> [json-args]")
-		return
-	}
-	opID := pos[0]
-	rawArgs := json.RawMessage(`{}`)
-	if len(pos) > 1 {
-		rawArgs = json.RawMessage(pos[1])
-	}
+
 	srv, err := openServer(*dataDir)
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}
 	defer srv.DB.Close()
+
+	if len(pos) == 0 || pos[0] == "list" {
+		ops := srv.Bus.List()
+		out := make([]map[string]string, 0, len(ops))
+		for _, op := range ops {
+			out = append(out, map[string]string{
+				"id":      op.ID,
+				"perm":    op.Perm,
+				"summary": op.Summary,
+			})
+		}
+		raw, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(raw))
+		return
+	}
+
+	opID := pos[0]
+	rawArgs := json.RawMessage(`{}`)
+	if len(pos) > 1 {
+		rawArgs = json.RawMessage(pos[1])
+	}
 	out, err := srv.Bus.Call(context.Background(), bus.AdminPrincipal(), opID, rawArgs)
 	if err != nil {
 		log.Fatalf("error: %v", err)
@@ -158,7 +322,7 @@ func runCLI(args []string) {
 func runMigrate(args []string) {
 	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
 	from := fs.String("from", "config", "V1 config directory")
-	dataDir := fs.String("data", "v2-data", "V2 data directory")
+	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "V2 data directory")
 	dry := fs.Bool("dry-run", false, "Preview only without writing")
 	_ = fs.Parse(args)
 
@@ -177,18 +341,16 @@ func runMigrate(args []string) {
 
 func runDoctor(args []string) {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
-	dataDir := fs.String("data", "v2-data", "V2 data directory")
+	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "V2 data directory")
 	_ = fs.Parse(args)
 
-	srv, err := openServer(*dataDir)
+	report, err := buildDoctorReport(*dataDir)
 	if err != nil {
 		log.Fatalf("doctor FAILED: %v", err)
 	}
-	defer srv.DB.Close()
-	res, err := srv.Bus.Call(context.Background(), bus.AdminPrincipal(), "system.health", nil)
-	if err != nil {
-		log.Fatalf("doctor FAILED: %v", err)
-	}
-	raw, _ := json.MarshalIndent(res, "", "  ")
+	raw, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Println(string(raw))
+	if ok, _ := report["ok"].(bool); !ok {
+		os.Exit(1)
+	}
 }
