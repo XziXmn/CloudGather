@@ -20,10 +20,30 @@ type registeredDriver struct {
 }
 
 var (
-	regMu      sync.RWMutex
-	regByID    = make(map[string]registeredDriver)
-	authByType = make(map[string]CloudAuthProvider)
+	regMu         sync.RWMutex
+	regByID       = make(map[string]registeredDriver)
+	driverAliases = make(map[string]string)
+	authByType    = make(map[string]CloudAuthProvider)
 )
+
+// RegisterDriverAlias registers a hidden compatibility alias pointing to an existing driver ID.
+// Aliases work in HasDriver / OpenDriverWithConfig / CapabilitiesForConfig,
+// but are omitted from RegisteredDescriptors / ListDrivers.
+func RegisterDriverAlias(alias, target string) {
+	if alias == "" || target == "" || alias == target {
+		return
+	}
+	regMu.Lock()
+	driverAliases[alias] = target
+	regMu.Unlock()
+}
+
+func resolveDriverIDLocked(id string) string {
+	if target, ok := driverAliases[id]; ok {
+		return target
+	}
+	return id
+}
 
 // RegisterAuthProvider registers an interactive cloud auth provider for a driver type.
 func RegisterAuthProvider(driverType string, p CloudAuthProvider) {
@@ -65,7 +85,7 @@ func RegisterDriverFactory(id string, order int, desc DriverDescriptor, factory 
 // HasDriver reports whether a driver factory is registered in the current binary.
 func HasDriver(id string) bool {
 	regMu.RLock()
-	_, ok := regByID[id]
+	_, ok := regByID[resolveDriverIDLocked(id)]
 	regMu.RUnlock()
 	return ok
 }
@@ -94,7 +114,7 @@ func RegisteredDescriptors() []DriverDescriptor {
 // OpenDriverWithConfig instantiates a registered driver using a narrow DriverConfig.
 func OpenDriverWithConfig(cfg DriverConfig) (Driver, error) {
 	regMu.RLock()
-	entry, ok := regByID[cfg.DriverType]
+	entry, ok := regByID[resolveDriverIDLocked(cfg.DriverType)]
 	regMu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("当前构建未启用或不支持该存储驱动：%s", cfg.DriverType)
@@ -105,7 +125,7 @@ func OpenDriverWithConfig(cfg DriverConfig) (Driver, error) {
 // CapabilitiesForConfig computes the live capability matrix for a DriverConfig.
 func CapabilitiesForConfig(cfg DriverConfig) Capabilities {
 	regMu.RLock()
-	entry, ok := regByID[cfg.DriverType]
+	entry, ok := regByID[resolveDriverIDLocked(cfg.DriverType)]
 	regMu.RUnlock()
 	if !ok {
 		return Capabilities{Mode: "unavailable"}

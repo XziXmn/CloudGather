@@ -466,10 +466,8 @@ func DriverLabel(t string) string {
 		return "OpenList"
 	case "webdav":
 		return "WebDAV"
-	case "pan123_oauth":
-		return "123 云盘第三方挂载"
-	case "pan123":
-		return "123 云盘开发者"
+	case "pan123_oauth", "pan123":
+		return "123 云盘"
 	case "guangya":
 		return "光鸭云盘"
 	default:

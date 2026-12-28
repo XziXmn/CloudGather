@@ -140,7 +140,7 @@ func (m *AuthSessionManager) Start(driverType, storageName string) *AuthSession 
 		DriverType: driverType,
 		Name:       storageName,
 		Status:     "pending",
-		Message:    "等待开放平台授权（也可直接填入 AccessToken / ClientID）",
+		Message:    "等待扫码授权...",
 		QRContent:  qrContent,
 		QRImage:    encodeQRDataURL(qrContent),
 		ExpiresAt:  time.Now().Add(3 * time.Minute),

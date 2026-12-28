@@ -55,28 +55,18 @@ func computeCaps(cfg storage.DriverConfig) storage.Capabilities {
 }
 
 func init() {
-	schemaOAuth := json.RawMessage(`[{"k":"auth_mode","label":"认证模式（web / openapi）","type":"text"},{"k":"username","label":"账号（手机号或邮箱）","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"host","label":"接口地址","type":"text"},{"k":"token","label":"AccessToken / Web Token","type":"password"},{"k":"root_path","label":"根路径","type":"text"},{"k":"share_mode","label":"分享转存通道（web_token / external_adapter / disabled）","type":"text"},{"k":"web_auth_token","label":"Web 分享授权令牌（可选）","type":"password"},{"k":"web_api_base","label":"Web 分享接口地址（可选）","type":"text"},{"k":"external_share_url","label":"外部分享转存适配器地址（可选）","type":"text"}]`)
-	schemaDev := json.RawMessage(`[{"k":"auth_mode","label":"认证模式（web / openapi）","type":"text"},{"k":"username","label":"账号（手机号或邮箱）","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"host","label":"接口地址","type":"text"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"client_secret","label":"Client Secret（可选）","type":"password"},{"k":"token","label":"AccessToken（可选）","type":"password"},{"k":"root_path","label":"根路径","type":"text"},{"k":"share_mode","label":"分享转存通道（web_token / external_adapter / disabled）","type":"text"},{"k":"web_auth_token","label":"Web 分享授权令牌（可选）","type":"password"},{"k":"web_api_base","label":"Web 分享接口地址（可选）","type":"text"},{"k":"external_share_url","label":"外部分享转存适配器地址（可选）","type":"text"}]`)
-
-	storage.RegisterDriverFactory("pan123_oauth", 40, storage.DriverDescriptor{
-		ID:     "pan123_oauth",
-		Name:   "123 云盘第三方挂载",
-		Sub:    "支持账密/扫码/OAuth，离线下载、秒传与 302 播放",
-		Auth:   "qr",
-		Schema: schemaOAuth,
-	}, func(cfg storage.DriverConfig) (storage.Driver, error) {
-		return New(cfg), nil
-	}, computeCaps)
+	schema := json.RawMessage(`[{"k":"username","label":"账号（手机号或邮箱）","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"token","label":"Web Token（可选）","type":"password"},{"k":"allow_upload","label":"未命中秒传时允许实际上传","type":"bool"},{"k":"root_path","label":"根路径","type":"text"}]`)
 
 	storage.RegisterDriverFactory("pan123", 50, storage.DriverDescriptor{
 		ID:     "pan123",
 		Name:   "123 云盘",
-		Sub:    "账密/扫码/开发者三模合一，离线、秒传、转存与 302",
+		Sub:    "账号密码 / 扫码登录，支持离线、秒传与 302 播放",
 		Auth:   "qr",
-		Schema: schemaDev,
+		Schema: schema,
 	}, func(cfg storage.DriverConfig) (storage.Driver, error) {
 		return New(cfg), nil
 	}, computeCaps)
+	storage.RegisterDriverAlias("pan123_oauth", "pan123")
 
 	ap := &authProvider{}
 	storage.RegisterAuthProvider("pan123", ap)

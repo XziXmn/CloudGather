@@ -16,8 +16,17 @@ import (
 )
 
 func TestRegisteredCloudProvidersCompatibility(t *testing.T) {
-	if len(storage.ListDrivers()) != 6 {
-		t.Fatalf("expected 6 drivers with all providers enabled (local/openlist/webdav/pan123_oauth/pan123/guangya), got %d", len(storage.ListDrivers()))
+	drivers := storage.ListDrivers()
+	if len(drivers) != 5 {
+		t.Fatalf("expected 5 drivers with all providers enabled (local/openlist/webdav/pan123/guangya), got %d", len(drivers))
+	}
+	for _, d := range drivers {
+		if d.ID == "pan123_oauth" {
+			t.Fatalf("hidden alias pan123_oauth must not appear in ListDrivers()")
+		}
+	}
+	if !storage.HasDriver("pan123_oauth") {
+		t.Fatalf("expected pan123_oauth compatibility alias to remain resolvable via HasDriver")
 	}
 	// 1. Pan123 recursive list + token exchange via registry
 	p123Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

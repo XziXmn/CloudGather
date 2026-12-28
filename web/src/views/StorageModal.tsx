@@ -27,19 +27,14 @@ export function StorageModal() {
   const [user, setUser] = useState('')
   const [password, setPassword] = useState('')
   const [token, setToken] = useState('')
-  const [clientId, setClientId] = useState('')
-  const [clientSecret, setClientSecret] = useState('')
   const [extraMode, setExtraMode] = useState('proxy')
   const [mountFile, setMountFile] = useState('.mount_ok')
   const [mountGuard, setMountGuard] = useState(false)
   const [advOpen, setAdvOpen] = useState(false)
 
-  // Pan123 modes: password | qr | openapi
-  const [p123Tab, setP123Tab] = useState<'password' | 'qr' | 'openapi'>('password')
-  const [p123ShareMode, setP123ShareMode] = useState<'web_token' | 'external_adapter' | 'disabled'>('web_token')
+  // Pan123 modes: password | qr
+  const [p123Tab, setP123Tab] = useState<'password' | 'qr'>('password')
   const [p123WebToken, setP123WebToken] = useState('')
-  const [p123WebApiBase, setP123WebApiBase] = useState('')
-  const [p123ExternalUrl, setP123ExternalUrl] = useState('')
   const [p123AllowUpload, setP123AllowUpload] = useState(true)
   const [p123LoginBusy, setP123LoginBusy] = useState(false)
   const [p123LoggedIn, setP123LoggedIn] = useState(false)
@@ -79,10 +74,7 @@ export function StorageModal() {
   const isPan123 = driver === 'pan123' || driver === 'pan123_oauth'
   const isCloudAuto = isPan123 || driver === 'guangya'
   const isEditing = Boolean(storageModal.editing)
-  const isSimpleCloudView = step === 'config' && (
-    (isPan123 && p123Tab !== 'openapi') ||
-    (driver === 'guangya' && gyTab !== 'manual')
-  )
+  const isSimpleCloudView = step === 'config' && (isPan123 || (driver === 'guangya' && gyTab !== 'manual'))
   const isSimpleCloudNew = !isEditing && isSimpleCloudView
 
   const stopQRPoll = () => {
@@ -137,21 +129,14 @@ export function StorageModal() {
     setUser(cfg.username || '')
     setPassword('')
     setToken('')
-    setClientId(extra.client_id || '')
-    setClientSecret('')
     setExtraMode(extra.strm_mode || 'proxy')
     setMountFile(cfg.mount_file || '.mount_ok')
     setMountGuard(Boolean(ed?.mountGuard))
     setAdvOpen(false)
 
     // Pan123 defaults
-    const hasOpenAPI = Boolean(extra.client_id || extra.auth_mode === 'openapi')
-    setP123Tab(hasOpenAPI ? 'openapi' : 'password')
-    const sm = extra.share_mode === 'disabled' || extra.share_mode === 'external_adapter' ? extra.share_mode : 'web_token'
-    setP123ShareMode(sm)
+    setP123Tab('password')
     setP123WebToken('')
-    setP123WebApiBase(extra.web_api_base || '')
-    setP123ExternalUrl(extra.external_share_url || '')
     setP123AllowUpload(extra.allow_upload !== false)
 
     // Guangya defaults
@@ -196,13 +181,12 @@ export function StorageModal() {
       overrides?.authMode === 'openapi_readonly' || overrides?.authMode === 'api_full'
         ? overrides.authMode
         : gyAuthMode
-    const p123IsWeb = overrides?.authMode ? overrides.authMode === 'web' : p123Tab !== 'openapi'
 
     const effectiveHost =
       driver === 'local'
         ? '本地目录'
         : isPan123
-          ? (!p123IsWeb ? (host.trim() || 'https://open-api.123pan.com') : (host.trim() || 'https://yun.123pan.com'))
+          ? 'https://yun.123pan.com'
           : driver === 'guangya'
             ? (effectiveGyMode === 'api_full' ? (gyApiBase.trim() || 'https://api.guangyapan.com') : (host.trim() || 'https://openapi.guangyapan.com'))
             : host.trim()
@@ -243,16 +227,10 @@ export function StorageModal() {
       const nextExtra: Record<string, any> = {}
       if (driver === 'webdav') nextExtra.strm_mode = extraMode
       if (isPan123) {
-        nextExtra.auth_mode = p123IsWeb ? 'web' : 'openapi'
+        nextExtra.auth_mode = 'web'
+        nextExtra.share_mode = 'web_token'
         nextExtra.allow_upload = p123AllowUpload
-        if (!p123IsWeb) {
-          if (clientId.trim()) nextExtra.client_id = clientId.trim()
-          if (clientSecret.trim()) nextExtra.client_secret = clientSecret.trim()
-        }
-        nextExtra.share_mode = p123IsWeb ? 'web_token' : p123ShareMode
         if (effectiveWebTok.trim()) nextExtra.web_auth_token = effectiveWebTok.trim()
-        if (p123WebApiBase.trim()) nextExtra.web_api_base = p123WebApiBase.trim()
-        if (p123ExternalUrl.trim()) nextExtra.external_share_url = p123ExternalUrl.trim()
       }
       if (driver === 'guangya') {
         nextExtra.auth_mode = effectiveGyMode
@@ -559,10 +537,6 @@ export function StorageModal() {
       }
     } else if (isPan123) {
       if (!sameDriver && !token.trim() && !p123WebToken.trim()) {
-        if (p123Tab === 'openapi' && (!clientId.trim() || !clientSecret.trim())) {
-          toast.error('请填写「Client ID + Client Secret」或直接填写 AccessToken')
-          return
-        }
         toast.error('请先完成登录')
         return
       }
@@ -651,8 +625,6 @@ export function StorageModal() {
                       setUser('')
                       setPassword('')
                       setToken('')
-                      setClientId('')
-                      setClientSecret('')
                       setExtraMode('proxy')
                       setMountGuard(false)
                       setMountFile('.mount_ok')
@@ -690,109 +662,76 @@ export function StorageModal() {
               </div>
             )}
 
-            {p123Tab !== 'openapi' ? (
-              <>
-                <KTabs
-                  fullWidth
-                  value={p123Tab}
-                  onValueChange={v => {
-                    stopQRPoll()
-                    setP123Tab(v as 'password' | 'qr')
-                  }}
-                  items={[
-                    { value: 'password', label: '账号登录' },
-                    { value: 'qr', label: '扫码登录' },
-                  ]}
-                />
+            <KTabs
+              fullWidth
+              value={p123Tab}
+              onValueChange={v => {
+                stopQRPoll()
+                setP123Tab(v as 'password' | 'qr')
+              }}
+              items={[
+                { value: 'password', label: '账号登录' },
+                { value: 'qr', label: '扫码登录' },
+              ]}
+            />
 
-                {p123Tab === 'password' ? (
-                  <div className="space-y-3">
-                    <KInput
-                      value={user}
-                      onChange={e => setUser(e.target.value)}
-                      placeholder="手机号或邮箱"
-                      autoComplete="username"
-                    />
-                    <KInput
-                      type="password"
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      placeholder={isEditing ? '留空保持原有密码，或输入新密码重登' : '请输入登录密码'}
-                      autoComplete="current-password"
-                    />
-                    {p123LoggedIn && (
-                      <div className="flex items-center justify-center gap-1 text-[12.5px] font-medium success-text">
-                        <IconCheck className="h-4 w-4" /> 已验证登录
-                      </div>
-                    )}
-                    <KButton
-                      variant="primary"
-                      className="w-full"
-                      disabled={p123LoginBusy || saving}
-                      onClick={() => void handlePan123PasswordLogin()}
-                    >
-                      {p123LoginBusy || saving ? '登录中...' : isEditing ? '验证重新登录' : '登录并添加'}
-                    </KButton>
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-3 py-2 text-center">
-                    <div className="relative grid h-48 w-48 place-items-center rounded-xl border border-border bg-white p-2 shadow-sm">
-                      {qrImage ? (
-                        <img src={qrImage} alt="123 云盘登录二维码" className="h-full w-full rounded-md object-contain" />
-                      ) : (
-                        <span className="text-[12px] text-muted-foreground">{qrBusy ? '正在生成...' : '等待生成二维码'}</span>
-                      )}
-                    </div>
-                    <div
-                      className={cn(
-                        'inline-flex items-center gap-1.5 text-[12.5px]',
-                        qrStatus === 'authorized'
-                          ? 'font-medium success-text'
-                          : qrStatus === 'scanned'
-                            ? 'font-medium primary-text'
-                            : qrStatus === 'failed' || qrStatus === 'expired' || qrStatus === 'cancelled'
-                              ? 'destructive-text'
-                              : 'text-muted-foreground',
-                      )}
-                    >
-                      {qrStatus === 'authorized' && <IconCheck className="h-4 w-4" />}
-                      <span>{qrMessage || '请使用 123 云盘 App 或微信扫一扫'}</span>
-                    </div>
-                    <KButton variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('pan123')}>
-                      <IconRefresh className={cn('h-3.5 w-3.5', qrBusy && 'animate-spin')} />
-                      刷新二维码
-                    </KButton>
-                  </div>
-                )}
-              </>
-            ) : (
+            {p123Tab === 'password' ? (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-[13px] font-medium text-foreground">开放平台密钥模式</span>
-                  <KButton variant="ghost" size="sm" onClick={() => setP123Tab('password')}>返回简约登录</KButton>
-                </div>
-                <KInput className="font-mono text-[12px]" value={host} onChange={e => setHost(e.target.value)} placeholder="https://open-api.123pan.com" />
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <KInput value={clientId} onChange={e => setClientId(e.target.value)} placeholder="Client ID" />
-                  <KInput type="password" value={clientSecret} onChange={e => setClientSecret(e.target.value)} placeholder={isEditing ? '留空保持不变' : 'Client Secret'} />
-                </div>
-                <KInput type="password" value={token} onChange={e => setToken(e.target.value)} placeholder={isEditing ? '留空保持原 AccessToken' : '或直接填写 AccessToken（可选）'} />
-                <KTabs
-                  fullWidth
-                  value={p123ShareMode}
-                  onValueChange={v => setP123ShareMode(v as 'web_token' | 'external_adapter' | 'disabled')}
-                  items={[
-                    { value: 'web_token', label: 'Web 令牌' },
-                    { value: 'external_adapter', label: '外部适配' },
-                    { value: 'disabled', label: '仅 OpenAPI' },
-                  ]}
+                <KInput
+                  value={user}
+                  onChange={e => setUser(e.target.value)}
+                  placeholder="手机号或邮箱"
+                  autoComplete="username"
                 />
-                {p123ShareMode === 'web_token' && (
-                  <KInput type="password" value={p123WebToken} onChange={e => setP123WebToken(e.target.value)} placeholder={isEditing ? '留空保持 web_auth_token' : '可选 web_auth_token'} />
+                <KInput
+                  type="password"
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  placeholder={isEditing ? '留空保持原有密码，或输入新密码重登' : '请输入登录密码'}
+                  autoComplete="current-password"
+                />
+                {p123LoggedIn && (
+                  <div className="flex items-center justify-center gap-1 text-[12.5px] font-medium success-text">
+                    <IconCheck className="h-4 w-4" /> 已验证登录
+                  </div>
                 )}
-                {p123ShareMode === 'external_adapter' && (
-                  <KInput className="font-mono text-[12px]" value={p123ExternalUrl} onChange={e => setP123ExternalUrl(e.target.value)} placeholder="http://127.0.0.1:9099" />
-                )}
+                <KButton
+                  variant="primary"
+                  className="w-full"
+                  disabled={p123LoginBusy || saving}
+                  onClick={() => void handlePan123PasswordLogin()}
+                >
+                  {p123LoginBusy || saving ? '登录中...' : isEditing ? '验证重新登录' : '登录并添加'}
+                </KButton>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-3 py-2 text-center">
+                <div className="relative grid h-48 w-48 place-items-center rounded-xl border border-border bg-white p-2 shadow-sm">
+                  {qrImage ? (
+                    <img src={qrImage} alt="123 云盘登录二维码" className="h-full w-full rounded-md object-contain" />
+                  ) : (
+                    <span className="text-[12px] text-muted-foreground">{qrBusy ? '正在生成...' : '等待生成二维码'}</span>
+                  )}
+                </div>
+                <div
+                  className={cn(
+                    'inline-flex items-center gap-1.5 text-[12.5px]',
+                    qrStatus === 'authorized'
+                      ? 'font-medium success-text'
+                      : qrStatus === 'scanned'
+                        ? 'font-medium primary-text'
+                        : qrStatus === 'failed' || qrStatus === 'expired' || qrStatus === 'cancelled'
+                          ? 'destructive-text'
+                          : 'text-muted-foreground',
+                  )}
+                >
+                  {qrStatus === 'authorized' && <IconCheck className="h-4 w-4" />}
+                  <span>{qrMessage || '请使用 123 云盘 App 或微信扫一扫'}</span>
+                </div>
+                <KButton variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('pan123')}>
+                  <IconRefresh className={cn('h-3.5 w-3.5', qrBusy && 'animate-spin')} />
+                  刷新二维码
+                </KButton>
               </div>
             )}
 
@@ -802,7 +741,7 @@ export function StorageModal() {
                 onClick={() => setAdvOpen(v => !v)}
                 className="flex w-full items-center justify-between py-1 text-[12px] text-muted-foreground hover:text-foreground"
               >
-                <span>高级设置 / 开放平台密钥</span>
+                <span>高级设置</span>
                 {advOpen ? <IconChevronDown className="h-3.5 w-3.5" /> : <IconChevronRight className="h-3.5 w-3.5" />}
               </button>
               {advOpen && (
@@ -813,11 +752,6 @@ export function StorageModal() {
                     checked={p123AllowUpload}
                     onCheckedChange={setP123AllowUpload}
                   />
-                  {p123Tab !== 'openapi' && (
-                    <KButton variant="outline" size="sm" className="w-full" onClick={() => { stopQRPoll(); setP123Tab('openapi') }}>
-                      切换至开放平台密钥模式
-                    </KButton>
-                  )}
                 </div>
               )}
             </div>

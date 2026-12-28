@@ -549,9 +549,8 @@ export const STORAGE_DRIVERS = [
   { id: 'local', name: '本地存储', sub: '支持实时监听与防掉盘保护', auth: 'form' as const },
   { id: 'openlist', name: 'OpenList', sub: '账密自动登录与令牌，转接各类网盘', auth: 'form' as const },
   { id: 'webdav', name: 'WebDAV', sub: '支持代理解析 / 直链模式', auth: 'form' as const },
-  { id: 'pan123_oauth', name: '123 云盘第三方挂载', sub: '支持离线/秒传与可选分享转存', auth: 'oauth' as const },
-  { id: 'pan123', name: '123 云盘开发者', sub: '密钥自动续期，离线/秒传/可选转存', auth: 'oauth' as const },
-  { id: 'guangya', name: '光鸭云盘', sub: '支持只读与 api_full 全能模式（分享/离线/秒传）', auth: 'oauth' as const },
+  { id: 'pan123', name: '123 云盘', sub: '账号密码 / 扫码登录，支持离线与秒传', auth: 'oauth' as const },
+  { id: 'guangya', name: '光鸭云盘', sub: '扫码 / 验证码登录，支持分享、离线与秒传', auth: 'oauth' as const },
 ]
 
 export const PALETTES: Array<{ id: PaletteId; label: string; desc: string; swatch: string }> = [
@@ -807,8 +806,8 @@ const initialTasks: TaskItem[] = [
 const initialStorages: StorageConn[] = [
   { id: 'st_local', name: '本地存储', type: 'local', typeLabel: '本地存储', status: 'online', latency: '1 ms', usedPct: 46, usedLabel: '6.4 TB / 14 TB', mountGuard: true, rootPath: '/vol1', host: '本地目录' },
   { id: 'st_openlist', name: 'OpenList', type: 'openlist', typeLabel: 'OpenList', status: 'online', latency: '12 ms', usedPct: 31, usedLabel: '已连接', mountGuard: false, rootPath: '/', host: 'http://192.168.31.160:5244' },
-  { id: 'st_123', name: '123 云盘', type: 'pan123', typeLabel: '123 云盘开发者', status: 'online', latency: '68 ms', usedPct: 31, usedLabel: '6.2 TB / 20 TB', mountGuard: false, rootPath: '/影视库', host: '官方开放平台' },
-  { id: 'st_guangya', name: '光鸭云盘', type: 'guangya', typeLabel: '光鸭云盘', status: 'online', latency: '92 ms', usedPct: 18, usedLabel: '1.8 TB / 10 TB', mountGuard: false, rootPath: '/归档', host: '官方开放平台（只读）' },
+  { id: 'st_123', name: '123 云盘', type: 'pan123', typeLabel: '123 云盘', status: 'online', latency: '68 ms', usedPct: 31, usedLabel: '6.2 TB / 20 TB', mountGuard: false, rootPath: '/', host: 'https://yun.123pan.com' },
+  { id: 'st_guangya', name: '光鸭云盘', type: 'guangya', typeLabel: '光鸭云盘', status: 'online', latency: '92 ms', usedPct: 18, usedLabel: '1.8 TB / 10 TB', mountGuard: false, rootPath: '/', host: 'https://api.guangyapan.com' },
   { id: 'st_webdav', name: '家宽 WebDAV', type: 'webdav', typeLabel: 'WebDAV', status: 'online', latency: '39 ms', usedPct: 54, usedLabel: '2.2 TB / 4 TB', mountGuard: false, rootPath: '/Backup', host: 'https://dav.home.lan' },
 ]
 

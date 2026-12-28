@@ -21,7 +21,7 @@ func init() {
 	desc := storage.DriverDescriptor{
 		ID:       "guangya",
 		Name:     "光鸭云盘",
-		Sub:      "支持扫码/验证码登录，全能模式含分享/离线/秒传/OSS",
+		Sub:      "扫码 / 验证码登录，支持分享、离线与秒传",
 		Auth:     "qr",
 		ReadOnly: false,
 		Schema:   json.RawMessage(`[{"k":"auth_mode","label":"认证模式（openapi_readonly / api_full）","type":"text"},{"k":"host","label":"OpenAPI 地址（只读模式）","type":"text"},{"k":"api_base","label":"API 地址（全能模式，默认 api.guangyapan.com）","type":"text"},{"k":"account_base","label":"账号服务地址（默认 account.guangyapan.com）","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"refresh_token","label":"RefreshToken（可选，自动续期）","type":"password"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"device_id","label":"设备 ID（可选）","type":"text"},{"k":"allow_upload","label":"未命中秒传时允许实传（默认 false 护额）","type":"bool"},{"k":"root_path","label":"根路径","type":"text"}]`),
