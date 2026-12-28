@@ -155,10 +155,17 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return []map[string]any{}, nil
 	}
-	candidates := [][]byte{trimmed}
-	if idx := bytes.IndexAny(trimmed, "[{"); idx > 0 {
-		candidates = append(candidates, bytes.TrimSpace(trimmed[idx:]))
+	var candidates [][]byte
+	if trimmed[0] == '[' || trimmed[0] == '{' {
+		candidates = append(candidates, trimmed)
 	}
+	// Try every subsequent '[' / '{' offset so log prefixes like "[INFO] ..." never block JSON decoding.
+	for i := 0; i < len(trimmed); i++ {
+		if (trimmed[i] == '[' || trimmed[i] == '{') && (i > 0 || len(candidates) == 0) {
+			candidates = append(candidates, bytes.TrimSpace(trimmed[i:]))
+		}
+	}
+	var explicitErr error
 	for _, cand := range candidates {
 		if len(cand) == 0 {
 			continue
@@ -175,6 +182,29 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 		if cand[0] == '{' {
 			var obj map[string]any
 			if err := decodeJSONUseNumber(cand, &obj); err == nil {
+				if okVal, hasOK := obj["ok"].(bool); hasOK && !okVal {
+					msg := "tgcli returned ok=false"
+					for _, ek := range []string{"error", "err", "message"} {
+						if s, ok := obj[ek].(string); ok && strings.TrimSpace(s) != "" {
+							msg = strings.TrimSpace(s)
+							break
+						}
+					}
+					explicitErr = errors.New(msg)
+					continue
+				}
+				for _, ek := range []string{"error", "err"} {
+					if s, ok := obj[ek].(string); ok && strings.TrimSpace(s) != "" {
+						explicitErr = errors.New(strings.TrimSpace(s))
+						break
+					} else if m, ok := obj[ek].(map[string]any); ok && len(m) > 0 {
+						explicitErr = errors.New("tgcli returned error object")
+						break
+					}
+				}
+				if explicitErr != nil {
+					return nil, explicitErr
+				}
 				for _, key := range []string{"messages", "channels", "items", "data", "results"} {
 					if arr, ok := obj[key].([]any); ok {
 						rows := make([]map[string]any, 0, len(arr))
@@ -202,6 +232,9 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 				return []map[string]any{}, nil
 			}
 		}
+	}
+	if explicitErr != nil {
+		return nil, explicitErr
 	}
 	return nil, errors.New("invalid JSON list output from tgcli")
 }

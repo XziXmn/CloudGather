@@ -129,11 +129,24 @@ func (e *Engine) SetProviders(ps ...SearchProvider) {
 // SetNotifier overrides outbound notification delivery (for tests).
 func (e *Engine) SetNotifier(fn func(context.Context, notify.Event)) { e.notifyFn = fn }
 
-// ReleaseSubLock drops the per-subscription mutex entry after delete/archive removal.
+// ReleaseSubLock drops the per-subscription mutex entry only when uncontended to prevent lock splitting.
 func (e *Engine) ReleaseSubLock(subID string) {
 	e.lockMu.Lock()
-	delete(e.subLocks, subID)
-	e.lockMu.Unlock()
+	defer e.lockMu.Unlock()
+	if m, ok := e.subLocks[subID]; ok && m.TryLock() {
+		m.Unlock()
+		delete(e.subLocks, subID)
+	}
+}
+
+// Stop cancels all pending debounced cascade timers cleanly.
+func (e *Engine) Stop() {
+	e.cascadeMu.Lock()
+	defer e.cascadeMu.Unlock()
+	for k, t := range e.cascadeTimers {
+		t.Stop()
+		delete(e.cascadeTimers, k)
+	}
 }
 
 func (e *Engine) scheduleCascade(pipelineID, subpath string) {
@@ -154,15 +167,115 @@ func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	if t, ok := e.cascadeTimers[key]; ok {
 		t.Stop()
 	}
-	e.cascadeTimers[key] = time.AfterFunc(e.cascadeDebounce, func() {
+	var self *time.Timer
+	self = time.AfterFunc(e.cascadeDebounce, func() {
 		e.cascadeMu.Lock()
-		delete(e.cascadeTimers, key)
+		if e.cascadeTimers[key] == self {
+			delete(e.cascadeTimers, key)
+		}
 		e.cascadeMu.Unlock()
 		if _, err := e.runner.Run(context.Background(), pipelineID, "subscription", subpath, false, false); err != nil {
 			log.Printf("subscription cascade run warning (%s): %v", pipelineID, err)
 		}
 	})
+	e.cascadeTimers[key] = self
 	e.cascadeMu.Unlock()
+}
+
+func seasonHintWithPath(name, fullPath string) int {
+	if sh := ExtractSeasonHint(name); sh > 0 {
+		return sh
+	}
+	if fullPath != "" {
+		return ExtractSeasonHint(fullPath)
+	}
+	return 0
+}
+
+func extractEntryEpisodes(s store.Subscription, name string) []int {
+	if s.MediaType == "movie" {
+		if matchMovieTitle(name, s) {
+			return []int{1}
+		}
+		return nil
+	}
+	return ExtractEpisodes(name)
+}
+
+func (e *Engine) snapshotDirEntries(ctx context.Context, drv storage.Driver, rootDir string, maxDepth int) map[string]bool {
+	out := make(map[string]bool)
+	if drv == nil || strings.TrimSpace(rootDir) == "" {
+		return out
+	}
+	type node struct {
+		p     string
+		depth int
+	}
+	queue := []node{{p: rootDir, depth: 0}}
+	visited := make(map[string]bool)
+	for len(queue) > 0 && len(out) < 2000 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur.p] {
+			continue
+		}
+		visited[cur.p] = true
+		items, err := drv.List(ctx, cur.p)
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			if it.IsDir {
+				low := strings.ToLower(it.Name)
+				if cur.depth < maxDepth && low != "@eadir" && low != "#recycle" && low != ".git" {
+					queue = append(queue, node{p: it.Path, depth: cur.depth + 1})
+				}
+				continue
+			}
+			out[it.Path] = true
+		}
+	}
+	return out
+}
+
+func (e *Engine) listNewDirEntries(ctx context.Context, drv storage.Driver, rootDir string, maxDepth int, before map[string]bool) []storage.Entry {
+	if drv == nil || strings.TrimSpace(rootDir) == "" {
+		return nil
+	}
+	type node struct {
+		p     string
+		depth int
+	}
+	queue := []node{{p: rootDir, depth: 0}}
+	visited := make(map[string]bool)
+	var added []storage.Entry
+	seen := 0
+	for len(queue) > 0 && seen < 2000 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur.p] {
+			continue
+		}
+		visited[cur.p] = true
+		items, err := drv.List(ctx, cur.p)
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			seen++
+			if it.IsDir {
+				low := strings.ToLower(it.Name)
+				if cur.depth < maxDepth && low != "@eadir" && low != "#recycle" && low != ".git" {
+					queue = append(queue, node{p: it.Path, depth: cur.depth + 1})
+				}
+				continue
+			}
+			if !before[it.Path] {
+				added = append(added, it)
+			}
+		}
+	}
+	return added
 }
 
 func normalizeCandidateEpisodes(s store.Subscription, eps []int) []int {
@@ -330,14 +443,11 @@ func (e *Engine) reconcileDisk(ctx context.Context, s store.Subscription) (int, 
 				continue
 			}
 			if s.MediaType != "movie" {
-				if sh := ExtractSeasonHint(it.Name); sh > 0 && sh != season {
+				if sh := seasonHintWithPath(it.Name, it.Path); sh > 0 && sh != season {
 					continue
 				}
 			}
-			foundEps := ExtractEpisodes(it.Name)
-			if len(foundEps) == 0 && s.MediaType == "movie" && matchMovieTitle(it.Name, s) {
-				foundEps = []int{1}
-			}
+			foundEps := extractEntryEpisodes(s, it.Name)
 			if len(foundEps) == 0 {
 				continue
 			}
@@ -475,11 +585,11 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 				continue
 			}
 			if s.MediaType != "movie" {
-				if sh := ExtractSeasonHint(ent.Name); sh > 0 && sh != season {
+				if sh := seasonHintWithPath(ent.Name, ent.RelPath); sh > 0 && sh != season {
 					continue
 				}
 			}
-			eps := normalizeCandidateEpisodes(s, ExtractEpisodes(ent.Name))
+			eps := normalizeCandidateEpisodes(s, extractEntryEpisodes(s, ent.Name))
 			matchesMissing := false
 			for _, en := range eps {
 				if missSet[en] {
@@ -943,13 +1053,13 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 				continue
 			}
 			if s.MediaType != "movie" {
-				if sh := ExtractSeasonHint(ent.Name); sh > 0 && sh != season {
+				if sh := seasonHintWithPath(ent.Name, ent.RelPath); sh > 0 && sh != season {
 					continue
 				}
 			}
 			allVideoIDs = append(allVideoIDs, ent.FileID)
 			if len(missingSet) > 0 {
-				entEps := normalizeCandidateEpisodes(s, ExtractEpisodes(ent.Name))
+				entEps := normalizeCandidateEpisodes(s, extractEntryEpisodes(s, ent.Name))
 				matchedMissing := false
 				for _, ep := range entEps {
 					if missingSet[ep] {
@@ -978,6 +1088,10 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 	}
 	if len(fileIDs) == 0 {
 		return errors.New("分享内未找到可转存的有效视频文件")
+	}
+	var beforeFiles map[string]bool
+	if s.AllowUpgrade {
+		beforeFiles = e.snapshotDirEntries(ctx, drv, dstDir, 2)
 	}
 	saveRes, err := sd.SaveShare(ctx, ref, fileIDs, dstDir)
 	if err != nil {
@@ -1013,6 +1127,10 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 	}
 
 	// Reconcile disk/cloud to capture exact landed file paths (never record directory dstDir as LandedPath).
+	var newlyLanded []storage.Entry
+	if s.AllowUpgrade && beforeFiles != nil {
+		newlyLanded = e.listNewDirEntries(ctx, drv, dstDir, 2, beforeFiles)
+	}
 	_, afterMap, _ := e.reconcileDisk(ctx, s)
 
 	// Safe upgrade: strict non-downgrade partial order & never pass whole-pack size as single-episode expected size.
@@ -1028,6 +1146,32 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			newFID = afterEp.LandedFileID
 			if afterEp.LandedSize > 0 {
 				newSize = afterEp.LandedSize
+			}
+		}
+		// Fallback for upgrade rounds where reconcileDisk kept the old path due to identical rule tier/priority.
+		if prev, ok := prevEps[ep]; ok && len(newlyLanded) > 0 && (newPath == "" || newPath == prev.LandedPath) {
+			for _, it := range newlyLanded {
+				if !IsVideoFileName(it.Name) || IsJunkMediaName(it.Name) {
+					continue
+				}
+				if s.MediaType != "movie" {
+					if sh := seasonHintWithPath(it.Name, it.Path); sh > 0 && sh != season {
+						continue
+					}
+				}
+				for _, matchedEp := range extractEntryEpisodes(s, it.Name) {
+					if matchedEp == ep {
+						newPath = it.Path
+						newFID = it.FileID
+						if it.SizeByte > 0 {
+							newSize = it.SizeByte
+						}
+						break
+					}
+				}
+				if newPath != "" && newPath != prev.LandedPath {
+					break
+				}
 			}
 		}
 		if !saveRes.Completed && newPath == "" {
@@ -1065,6 +1209,10 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 
 // CheckOne executes the full 7-step deterministic subscription cycle for one show.
 func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSummary, error) {
+	return e.checkOneWithSeeds(ctx, subID, trigger, nil)
+}
+
+func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, seedCands []Candidate) (CheckSummary, error) {
 	lock := e.subLock(subID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -1189,6 +1337,9 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 	sum.Errors = append(sum.Errors, oldErrs...)
 
 	allCands := append([]Candidate(nil), oldCands...)
+	if len(seedCands) > 0 {
+		allCands = append(allCands, seedCands...)
+	}
 
 	// Step 3b: Only mark episodes covered by QUALIFIED old-source candidates (never deadlock upgrade/filters).
 	coveredByOld := make(map[int]bool)
@@ -1230,7 +1381,7 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 				continue
 			}
 			if e.registry != nil {
-				if ok, until := e.registry.Allow(prov.Name(), time.Now().UTC()); !ok {
+				if ok, until := e.registry.Acquire(ctx, prov.Name()); !ok {
 					if until != "" {
 						cmu.Lock()
 						sum.Errors = append(sum.Errors, prov.Name()+": 冷却中至 "+until)
@@ -1612,9 +1763,10 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 			continue
 		}
 		matched = append(matched, s.ID)
-		// Directly persist matched parsed candidates using unified rule set & composite fingerprint.
+		// Directly persist matched parsed candidates and feed them into checkOneWithSeeds for full policy evaluation.
 		subCopy := s
 		ruleSet := e.effectiveRuleSet(subCopy)
+		var seedCands []Candidate
 		for _, cand := range cands {
 			cCopy := cand
 			cCopy.SubscriptionID = subCopy.ID
@@ -1623,6 +1775,7 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 				continue
 			}
 			best := ranked[0]
+			seedCands = append(seedCands, best)
 			initStatus := "pending_approval"
 			note := "来自 TG 实时推送候选"
 			if subCopy.AutoMode == "auto" && best.Confidence >= 0.5 && best.Confidence < 0.85 {
@@ -1632,6 +1785,7 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 			_, _, _ = e.persistCandidate(best, initStatus, note)
 		}
 		sid := s.ID
+		seeds := seedCands
 		if _, busy := e.ingestPending.LoadOrStore(sid, struct{}{}); !busy {
 			go func() {
 				defer e.ingestPending.Delete(sid)
@@ -1639,7 +1793,7 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 				defer func() { <-e.ingestSem }()
 				bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer cancel()
-				_, _ = e.CheckOne(bgCtx, sid, "tg_push")
+				_, _ = e.checkOneWithSeeds(bgCtx, sid, "tg_push", seeds)
 			}()
 		}
 	}
@@ -1741,7 +1895,7 @@ func (e *Engine) SearchAllSources(ctx context.Context, q SearchQuery) ([]Candida
 	var wg sync.WaitGroup
 	for _, p := range e.providers {
 		if e.registry != nil {
-			if ok, until := e.registry.Allow(p.Name(), time.Now().UTC()); !ok {
+			if ok, until := e.registry.Acquire(ctx, p.Name()); !ok {
 				if until != "" {
 					mu.Lock()
 					errs = append(errs, p.Name()+": 冷却中至 "+until)

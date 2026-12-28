@@ -1471,6 +1471,38 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			return false, true
 		}
 		newInfo, nerr := newDrv.Stat(ctx, newPath)
+		if (nerr != nil || newInfo.IsDir) {
+			// Fallback: locate a currently verified episode landed path different from oldPath.
+			if eps, eerr := db.ListSubscriptionEpisodes(item.TaskID); eerr == nil {
+				for _, ep := range eps {
+					if ep.Status != "verified" || strings.TrimSpace(ep.LandedPath) == "" || strings.TrimSpace(ep.TargetStorageID) == "" {
+						continue
+					}
+					candSID := strings.TrimSpace(ep.TargetStorageID)
+					candPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep.LandedPath), "\\", "/"), "/"))
+					if candPath == "/" || strings.Contains(candPath, "..") || (candSID == oldSID && candPath == oldPath) {
+						continue
+					}
+					if !allowedRoot(candSID, candPath) {
+						continue
+					}
+					cSt, cerr := db.GetStorage(candSID, true)
+					if cerr != nil {
+						continue
+					}
+					cDrv, cerr := storage.OpenDriverWithDB(db, cSt)
+					if cerr != nil {
+						continue
+					}
+					if ci, cerr := cDrv.Stat(ctx, candPath); cerr == nil && !ci.IsDir {
+						if item.ExpectedSize <= 0 || ci.SizeByte >= item.ExpectedSize {
+							newSID, newPath, newInfo, nerr = candSID, candPath, ci, nil
+							break
+						}
+					}
+				}
+			}
+		}
 		if nerr != nil || newInfo.IsDir {
 			_ = db.UpdateCleanupStatus(id, "blocked", "无法确认新版本文件已落盘存在，已拦截删除")
 			return false, true

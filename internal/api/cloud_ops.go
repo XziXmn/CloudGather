@@ -126,6 +126,7 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 				extraPatch[k] = v
 			}
 			_ = s.DB.PatchStorageTokens(cur.ID, in.Username, in.Password, res.Token, "", extraPatch)
+			storage.InvalidateSharedDriver(cur.ID)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(cur.ID)
 			}
@@ -207,6 +208,7 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 				extraPatch[k] = v
 			}
 			_ = s.DB.PatchStorageTokens(cur.ID, "", "", res.Token, "", extraPatch)
+			storage.InvalidateSharedDriver(cur.ID)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(cur.ID)
 			}

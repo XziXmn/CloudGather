@@ -30,7 +30,22 @@ func TestWaveCBridgeParsingAuthAndEntities(t *testing.T) {
 		t.Fatalf("caption/entity URL missing: %q", txt)
 	}
 
-	// 2. withAuth rejects non-GET with 405 JSON
+	// 2. Log prefix containing '[' must not block decoding the following JSON array/object.
+	noisy := "[INFO] start fetching...\n[{\"id\":1,\"text\":\"ok\"}]"
+	rows2, err := parseTGCLIList([]byte(noisy))
+	if err != nil || len(rows2) != 1 {
+		t.Fatalf("expected noisy [INFO] prefix to decode real JSON array, got %+v err=%v", rows2, err)
+	}
+
+	// 3. Explicit ok=false or error field must fail instead of returning empty slice.
+	if _, err := parseTGCLIList([]byte(`{"ok":false,"error":"session expired"}`)); err == nil || !strings.Contains(err.Error(), "session expired") {
+		t.Fatalf("expected explicit ok=false error, got %v", err)
+	}
+	if _, err := parseTGCLIList([]byte(`{"error":{"code":401}}`)); err == nil {
+		t.Fatal("expected error object to return non-nil error")
+	}
+
+	// 4. withAuth rejects non-GET with 405 JSON
 	bridgeToken = "tok123"
 	h := withAuth(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})

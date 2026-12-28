@@ -164,7 +164,7 @@ func TestPan123Round13Fixes(t *testing.T) {
 	}
 
 	// Test CheckRapidUpload sends duplicate=1.
-	_, err = d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 10, MD5: "abc123", DstDirRel: "/"})
+	_, err = d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 10, MD5: "0123456789abcdef0123456789abcdef", DstDirRel: "/"})
 	if err != nil || rapidDup.Load() != 1 {
 		t.Fatalf("expected rapid upload duplicate=1, got %d err=%v", rapidDup.Load(), err)
 	}

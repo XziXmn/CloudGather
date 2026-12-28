@@ -239,6 +239,9 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 	buf := make([]byte, chunkSize)
 	partNum := 1
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n, rerr := io.ReadFull(file, buf)
 		if n > 0 {
 			chunk := buf[:n]
@@ -360,10 +363,12 @@ func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, e
 		if i == 59 {
 			break
 		}
+		t := time.NewTimer(500 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return "", ctx.Err()
-		case <-time.After(500 * time.Millisecond):
+		case <-t.C:
 		}
 	}
 	return "", fmt.Errorf("等待光鸭上传任务完成超时（taskId=%s）", taskID)
@@ -393,14 +398,15 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 	fileName := path.Base(cleanRel)
 	parentDir := path.Dir(cleanRel)
-	if overwrite {
-		if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
-			_ = g.Remove(ctx, []string{cleanRel})
-		}
-	} else {
-		if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+	var oldFileID string
+	uploadName := fileName
+	if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+		if !overwrite {
 			return existing, nil
 		}
+		// Never delete the old file before the replacement succeeds.
+		oldFileID = existing.FileID
+		uploadName = ".cirro_tmp_" + strconv.FormatInt(time.Now().UnixNano(), 36) + "_" + fileName
 	}
 	parentID, err := g.EnsureDir(ctx, parentDir)
 	if err != nil {
@@ -446,6 +452,42 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		return storage.Entry{}, err
 	}
 
+	finalizeEntry := func(fid string) (storage.Entry, error) {
+		if oldFileID != "" && fid != "" && fid != oldFileID {
+			var delOut struct {
+				Data struct {
+					TaskID string `json:"taskId"`
+				} `json:"data"`
+			}
+			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+				"fileIds": []string{oldFileID},
+			}, &delOut); err != nil {
+				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败：%w", uploadName, err)
+			}
+			if err := g.waitTaskDone(ctx, delOut.Data.TaskID); err != nil {
+				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但等待旧文件删除完成失败：%w", uploadName, err)
+			}
+			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
+				"fileId":  fid,
+				"newName": fileName,
+			}, nil); err != nil {
+				return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, err)
+			}
+			g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanRel))
+		}
+		return storage.Entry{
+			ID:       "gy_" + fid,
+			FileID:   fid,
+			Name:     fileName,
+			Path:     cleanRel,
+			SizeByte: written,
+			Size:     storage.FormatBytes(written),
+			Hash:     md5Hex,
+			Kind:     storage.DetectKind(fileName, false),
+			Mtime:    time.Now().Format(time.RFC3339),
+		}, nil
+	}
+
 	var tokResp struct {
 		Code int             `json:"code"`
 		Msg  string          `json:"msg"`
@@ -455,7 +497,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	resBody := map[string]any{"fileSize": written, "md5": md5Hex}
 	if err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/get_res_center_token", map[string]any{
 		"capacity": 2,
-		"name":     fileName,
+		"name":     uploadName,
 		"res":      resBody,
 		"parentId": parentID,
 	}, &tokResp, &code, true); err != nil {
@@ -478,17 +520,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			}
 			return storage.Entry{}, werr
 		}
-		return storage.Entry{
-			ID:       "gy_" + fid,
-			FileID:   fid,
-			Name:     fileName,
-			Path:     cleanRel,
-			SizeByte: written,
-			Size:     storage.FormatBytes(written),
-			Hash:     md5Hex,
-			Kind:     storage.DetectKind(fileName, false),
-			Mtime:    time.Now().Format(time.RFC3339),
-		}, nil
+		return finalizeEntry(fid)
 	}
 	if taskID != "" && gcidHex != "" {
 		var flashResp struct {
@@ -508,17 +540,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 				}
 				return storage.Entry{}, werr
 			}
-			return storage.Entry{
-				ID:       "gy_" + fid,
-				FileID:   fid,
-				Name:     fileName,
-				Path:     cleanRel,
-				SizeByte: written,
-				Size:     storage.FormatBytes(written),
-				Hash:     md5Hex,
-				Kind:     storage.DetectKind(fileName, false),
-				Mtime:    time.Now().Format(time.RFC3339),
-			}, nil
+			return finalizeEntry(fid)
 		}
 	}
 	if !g.allowUpload {
@@ -534,15 +556,5 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		cleanupZombie()
 		return storage.Entry{}, werr
 	}
-	return storage.Entry{
-		ID:       "gy_" + fid,
-		FileID:   fid,
-		Name:     fileName,
-		Path:     cleanRel,
-		SizeByte: written,
-		Size:     storage.FormatBytes(written),
-		Hash:     md5Hex,
-		Kind:     storage.DetectKind(fileName, false),
-		Mtime:    time.Now().Format(time.RFC3339),
-	}, nil
+	return finalizeEntry(fid)
 }

@@ -78,7 +78,7 @@ var (
 	reEpRange       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（])(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*0*(\d{1,4})\s*(?:[集话話期])?`)
 	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~E]\s*0*(\d{1,4}))?`)
 	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
-	reEpUpdateTo    = regexp.MustCompile(`(?i)(?:更新?至|更至|全)\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|k|p|d)\b|([集话話期]?))`)
+	reEpUpdateTo    = regexp.MustCompile(`(?i)(?:更新?至|更至|全)\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|kb|tb|k|p|d|x)\b|(秒|分|分钟|小时|时|天|年|月|日|周|版|声道|帧|位|兆|倍)|([集话話期]?))`)
 	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[【（])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]】）]))`)
 	reSeasonHint    = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
 	reFileSizeGB    = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*gb\b`)
@@ -255,8 +255,8 @@ func ExtractEpisodes(text string) []int {
 		addRange(a, b)
 	}
 	for _, m := range reEpUpdateTo.FindAllStringSubmatch(text, -1) {
-		// Ignore technical labels like "全4K", "全1080P", "全3D", "全60fps", "全10bit".
-		if m[2] != "" {
+		// Ignore technical/duration labels like "全4K", "全1080P", "全3D", "全60fps", "全10bit", "全60帧", "全120分钟".
+		if m[2] != "" || m[3] != "" {
 			continue
 		}
 		if n, err := strconv.Atoi(m[1]); err == nil {

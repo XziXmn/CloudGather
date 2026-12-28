@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
@@ -137,6 +138,22 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 	}, nil
 }
 
+func tokenExpiresAtRFC3339(expiresIn int64) string {
+	if expiresIn <= 0 {
+		return ""
+	}
+	var ttl time.Duration
+	if expiresIn <= 120 {
+		ttl = time.Duration(expiresIn*4/5) * time.Second
+	} else {
+		ttl = time.Duration(expiresIn)*time.Second - 2*time.Minute
+	}
+	if ttl < 10*time.Second {
+		ttl = 10 * time.Second
+	}
+	return time.Now().Add(ttl).Format(time.RFC3339)
+}
+
 func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string) (*storage.QRPollResult, error) {
 	devCode := strings.TrimSpace(state["device_code"])
 	if devCode == "" {
@@ -159,17 +176,21 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 		return nil, err
 	}
 	if strings.TrimSpace(out.AccessToken) != "" {
+		extraOut := map[string]any{
+			"auth_mode":     modeFull,
+			"device_id":     d.deviceID,
+			"client_id":     d.clientID,
+			"refresh_token": strings.TrimSpace(out.RefreshToken),
+		}
+		if expStr := tokenExpiresAtRFC3339(out.ExpiresIn); expStr != "" {
+			extraOut["token_expires_at"] = expStr
+		}
 		return &storage.QRPollResult{
 			Status:       "authorized",
 			Message:      "光鸭扫码登录成功",
 			Token:        strings.TrimSpace(out.AccessToken),
 			RefreshToken: strings.TrimSpace(out.RefreshToken),
-			Extra: map[string]any{
-				"auth_mode":     modeFull,
-				"device_id":     d.deviceID,
-				"client_id":     d.clientID,
-				"refresh_token": strings.TrimSpace(out.RefreshToken),
-			},
+			Extra:        extraOut,
 		}, nil
 	}
 	switch out.Error {
@@ -309,6 +330,7 @@ func (a *authProvider) VerifySMSLogin(ctx context.Context, phone, verifyCode str
 	var out struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int64  `json:"expires_in"`
 		Error        string `json:"error"`
 		ErrorDesc    string `json:"error_description"`
 	}
@@ -332,15 +354,19 @@ func (a *authProvider) VerifySMSLogin(ctx context.Context, phone, verifyCode str
 		}
 		return nil, fmt.Errorf("光鸭短信登录失败：%s (HTTP %d)", msg, code)
 	}
+	extraOut := map[string]any{
+		"auth_mode":     modeFull,
+		"device_id":     d.deviceID,
+		"client_id":     d.clientID,
+		"refresh_token": strings.TrimSpace(out.RefreshToken),
+	}
+	if expStr := tokenExpiresAtRFC3339(out.ExpiresIn); expStr != "" {
+		extraOut["token_expires_at"] = expStr
+	}
 	return &storage.LoginResult{
 		Token:        strings.TrimSpace(out.AccessToken),
 		RefreshToken: strings.TrimSpace(out.RefreshToken),
-		Extra: map[string]any{
-			"auth_mode":     modeFull,
-			"device_id":     d.deviceID,
-			"client_id":     d.clientID,
-			"refresh_token": strings.TrimSpace(out.RefreshToken),
-		},
-		Message: "光鸭验证码登录成功",
+		Extra:        extraOut,
+		Message:      "光鸭验证码登录成功",
 	}, nil
 }

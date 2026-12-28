@@ -1094,7 +1094,7 @@ func (d *DB) EnqueueUpgradeDeletionItem(subID, subTitle, oldStorageID, oldPath, 
 			subID, srcRef,
 		).Scan(&existingID); err == nil && existingID > 0 {
 			_, err := txd.conn().Exec(
-				`UPDATE deletion_queue SET target_ref=?, expected_size=?, due_at=?, reason=?, updated_at=? WHERE id=?`,
+				`UPDATE deletion_queue SET target_ref=?, expected_size=?, due_at=?, status='ready', reason=?, updated_at=? WHERE id=?`,
 				targetRef, expectedSize, due, reason, nowStr, existingID,
 			)
 			return err

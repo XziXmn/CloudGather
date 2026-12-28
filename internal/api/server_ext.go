@@ -401,6 +401,7 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			saved, err := s.DB.SaveStorage(in)
 			if err == nil {
+				storage.InvalidateSharedDriver(saved.ID)
 				s.MediaWarp.InvalidateStorage(saved.ID)
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "保存了存储连接「"+saved.Name+"」", "storage.save", nil)
 			}
@@ -422,6 +423,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err := s.DB.DeleteStorage(in.ID); err != nil {
 				return nil, err
 			}
+			storage.InvalidateSharedDriver(in.ID)
 			s.MediaWarp.InvalidateStorage(in.ID)
 			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "移除了存储「"+prev.Name+"」", "storage.delete", prev)
 			return map[string]any{"deleted": in.ID, "auditId": aid}, nil

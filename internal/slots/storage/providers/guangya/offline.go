@@ -75,12 +75,6 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	if err != nil {
 		return storage.OfflineTask{}, err
 	}
-	body := map[string]any{
-		"url":      targetURL,
-		"parentId": parentID,
-	}
-	newName := strings.TrimSpace(req.NewName)
-	fileIndexes := req.FileIndexes
 	if len(targetURL) == 40 {
 		isHex := true
 		for _, c := range targetURL {
@@ -93,6 +87,12 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 			targetURL = "magnet:?xt=urn:btih:" + strings.ToLower(targetURL)
 		}
 	}
+	body := map[string]any{
+		"url":      targetURL,
+		"parentId": parentID,
+	}
+	newName := strings.TrimSpace(req.NewName)
+	fileIndexes := req.FileIndexes
 	if strings.HasPrefix(strings.ToLower(targetURL), "magnet:") && (len(fileIndexes) == 0 || newName == "") {
 		if rsv, rerr := g.ResolveOffline(ctx, targetURL); rerr == nil {
 			if newName == "" && strings.TrimSpace(rsv.Title) != "" {

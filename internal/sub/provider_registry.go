@@ -46,6 +46,28 @@ func NewProviderBudget() *ProviderBudget {
 	}
 }
 
+// Reserve atomically books the next rate-limit slot for provider id without skipping concurrent callers.
+// When cooldown is active, allowed is false and cooldownUntil is non-empty.
+func (b *ProviderBudget) Reserve(id string, minInterval time.Duration, now time.Time) (bool, time.Duration, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until, ok := b.cooldown[id]; ok && now.Before(until) {
+		return false, 0, until.UTC().Format(time.RFC3339)
+	}
+	var wait time.Duration
+	if minInterval > 0 {
+		if last, ok := b.lastCall[id]; ok {
+			nextSlot := last.Add(minInterval)
+			if now.Before(nextSlot) {
+				wait = nextSlot.Sub(now)
+				b.lastCall[id] = nextSlot
+				return true, wait, ""
+			}
+		}
+	}
+	b.lastCall[id] = now
+	return true, 0, ""
+}
 // Allow reports whether provider id may be queried right now and records lastCall when allowed.
 func (b *ProviderBudget) Allow(id string, minInterval time.Duration, now time.Time) (bool, string) {
 	b.mu.Lock()
@@ -177,6 +199,35 @@ func (r *ProviderRegistry) Allow(id string, now time.Time) (bool, string) {
 		minInterval = time.Duration(ent.desc.MinIntervalS) * time.Second
 	}
 	return r.budget.Allow(pid, minInterval, now)
+}
+
+// Acquire reserves a rate-limit slot for provider id and waits until the slot opens (respecting ctx).
+func (r *ProviderRegistry) Acquire(ctx context.Context, id string) (bool, string) {
+	if r == nil || r.budget == nil {
+		return true, ""
+	}
+	pid := strings.ToLower(strings.TrimSpace(id))
+	r.mu.RLock()
+	ent, ok := r.entries[pid]
+	r.mu.RUnlock()
+	var minInterval time.Duration
+	if ok && ent.desc.MinIntervalS > 0 {
+		minInterval = time.Duration(ent.desc.MinIntervalS) * time.Second
+	}
+	allowed, wait, until := r.budget.Reserve(pid, minInterval, time.Now().UTC())
+	if !allowed {
+		return false, until
+	}
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false, ""
+		case <-t.C:
+		}
+	}
+	return true, ""
 }
 
 // AllowProvider checks whether provider id should run for this subscription's sourceSites whitelist.

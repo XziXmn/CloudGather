@@ -237,10 +237,11 @@ type TieredCache struct {
 	memHits      atomic.Int64
 	diskHits     atomic.Int64
 	misses       atomic.Int64
-	epoch         atomic.Uint64
-	evicting      atomic.Bool
-	needReEvict   atomic.Bool
-	lastEvictNano atomic.Int64
+	epoch            atomic.Uint64
+	evicting         atomic.Bool
+	needReEvict      atomic.Bool
+	reEvictScheduled atomic.Bool
+	lastEvictNano    atomic.Int64
 }
 
 func NewTieredCache(name string, maxMemMB int, diskEnabled bool, diskDir string, maxDiskMB int) *TieredCache {
@@ -594,21 +595,47 @@ func readDiskCacheMetaOnly(p string) (diskCacheMeta, bool) {
 	return meta, true
 }
 
+const diskEvictMinInterval = 5 * time.Second
+
+func (c *TieredCache) scheduleReEvict(delay time.Duration) {
+	if delay < 50*time.Millisecond {
+		delay = 50 * time.Millisecond
+	}
+	if !c.reEvictScheduled.CompareAndSwap(false, true) {
+		return
+	}
+	time.AfterFunc(delay, func() {
+		c.reEvictScheduled.Store(false)
+		if c.needReEvict.Load() {
+			c.evictDiskIfNeeded()
+		}
+	})
+}
+
 func (c *TieredCache) evictDiskIfNeeded() {
 	now := time.Now()
-	if prev := c.lastEvictNano.Load(); prev > 0 && now.Sub(time.Unix(0, prev)) < 5*time.Second {
-		c.needReEvict.Store(true)
-		return
+	if prev := c.lastEvictNano.Load(); prev > 0 {
+		if elapsed := now.Sub(time.Unix(0, prev)); elapsed < diskEvictMinInterval {
+			c.needReEvict.Store(true)
+			c.scheduleReEvict(diskEvictMinInterval - elapsed)
+			return
+		}
 	}
 	if !c.evicting.CompareAndSwap(false, true) {
 		c.needReEvict.Store(true)
+		c.scheduleReEvict(diskEvictMinInterval)
 		return
 	}
 	c.lastEvictNano.Store(now.UnixNano())
 	defer func() {
 		c.evicting.Store(false)
-		if c.needReEvict.Swap(false) && time.Since(time.Unix(0, c.lastEvictNano.Load())) >= 5*time.Second {
-			go c.evictDiskIfNeeded()
+		if c.needReEvict.Swap(false) {
+			if elapsed := time.Since(time.Unix(0, c.lastEvictNano.Load())); elapsed >= diskEvictMinInterval {
+				go c.evictDiskIfNeeded()
+			} else {
+				c.needReEvict.Store(true)
+				c.scheduleReEvict(diskEvictMinInterval - elapsed)
+			}
 		}
 	}()
 
@@ -692,16 +719,25 @@ func (c *TieredCache) evictDiskIfNeeded() {
 	if c.epoch.Load() != startEpoch {
 		return
 	}
-	removeIfUnchanged := func(f fileMeta) bool {
+	removeIfUnchanged := func(f fileMeta, isExpired bool) bool {
 		info, err := os.Stat(f.path)
-		if err != nil || info.Size() != f.size {
+		if err != nil {
+			return false
+		}
+		if isExpired {
+			// Re-check metadata under diskMu so a concurrent rewrite of the same key is never deleted.
+			if meta, ok := readDiskCacheMetaOnly(f.path); ok && time.Now().Before(time.Unix(0, meta.ExpiresAt)) {
+				return false
+			}
+		} else if info.Size() != f.size || info.ModTime().After(f.modTime) {
+			// Skip files rewritten or refreshed after the lock-free scan phase.
 			return false
 		}
 		return os.Remove(f.path) == nil
 	}
 	var removedBytes, removedCount int64
 	for _, f := range expired {
-		if removeIfUnchanged(f) {
+		if removeIfUnchanged(f, true) {
 			removedBytes += f.size
 			removedCount++
 		}
@@ -711,7 +747,7 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		if curBytes <= target {
 			break
 		}
-		if removeIfUnchanged(f) {
+		if removeIfUnchanged(f, false) {
 			curBytes -= f.size
 			removedBytes += f.size
 			removedCount++

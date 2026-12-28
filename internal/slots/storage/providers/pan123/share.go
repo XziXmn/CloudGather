@@ -469,7 +469,7 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		}
 	}
 	if needFetchMeta {
-		_, _ = p.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 3, MaxItems: 1000})
+		_, _ = p.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 2000})
 	}
 
 	fileList := make([]map[string]any, 0, len(fileIDs))

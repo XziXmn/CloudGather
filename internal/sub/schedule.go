@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -131,6 +132,51 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 	seasonNum := effectiveSeasonNum(s)
 	var info engine.ShowScheduleInfo
 	var err error
+	if s.MediaType == "movie" {
+		st := "upcoming"
+		airDate := ""
+		title := s.Title
+		if s.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+			if mMeta, merr := engine.FetchTMDBMovieFull(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, "w500", s.TMDBID, 0); merr == nil {
+				if strings.TrimSpace(mMeta.Title) != "" {
+					title = strings.TrimSpace(mMeta.Title)
+				}
+				if strings.TrimSpace(mMeta.Premiered) != "" {
+					airDate = strings.TrimSpace(mMeta.Premiered)
+				}
+				info.PosterURL = mMeta.PosterURL
+				info.BackdropURL = mMeta.FanartURL
+				info.Overview = mMeta.Plot
+				if v, perr := strconv.ParseFloat(strings.TrimSpace(mMeta.Rating), 64); perr == nil {
+					info.VoteAverage = v
+				}
+			} else {
+				err = merr
+			}
+		}
+		ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
+		delay := time.Duration(ov.DelayMin) * time.Minute
+		if delay < 0 {
+			delay = 0
+		}
+		now := time.Now().UTC()
+		if airDate == "" {
+			if s.Year > 0 && s.Year <= now.Year() {
+				st = "missing"
+			}
+		} else if t, ok := parseEpisodeAirTime(airDate, ov); ok && !now.Before(t.Add(delay)) {
+			st = "missing"
+		}
+		_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{
+			SubscriptionID: s.ID,
+			SeasonNum:      1,
+			EpisodeNum:     1,
+			Title:          title,
+			AirDate:        airDate,
+			Status:         st,
+		})
+		return info, err
+	}
 	if s.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
 		if strings.TrimSpace(s.EpisodeGroup) != "" {
 			info, err = engine.FetchTMDBEpisodeGroupSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, strings.TrimSpace(s.EpisodeGroup), seasonNum)

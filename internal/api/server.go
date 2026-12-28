@@ -288,6 +288,12 @@ func (s *Server) registerBusOps() {
 			return err
 		}
 		_, err := s.DB.SaveStorage(prev)
+		if err == nil {
+			storage.InvalidateSharedDriver(prev.ID)
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(prev.ID)
+			}
+		}
 		return err
 	})
 	s.Bus.RegisterRollback("fs.rename_batch", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
@@ -906,6 +912,7 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
 		}
 		saved, err := s.DB.SaveStorage(in)
 		if err == nil {
+			storage.InvalidateSharedDriver(saved.ID)
 			s.MediaWarp.InvalidateStorage(saved.ID)
 			if pct, label, ok := s.refreshStorageQuota(r.Context(), saved.ID); ok {
 				saved.UsedPct = pct
@@ -1007,6 +1014,7 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 			writeResult(w, nil, err)
 			return
 		}
+		storage.InvalidateSharedDriver(id)
 		s.MediaWarp.InvalidateStorage(id)
 		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "存储连接", "移除了存储「"+prev.Name+"」", "storage.delete", prev)
 		writeJSON(w, 200, map[string]any{"deleted": id, "auditId": aid})
@@ -1044,9 +1052,12 @@ func (s *Server) refreshStorageQuota(ctx context.Context, storageID string) (int
 
 func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
 	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
-		if err := s.DB.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch); err == nil && s.MediaWarp != nil {
-			s.MediaWarp.InvalidateStorage(storageID)
-		} else if err != nil {
+		if err := s.DB.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch); err == nil {
+			storage.InvalidateSharedDriver(storageID)
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(storageID)
+			}
+		} else {
 			return err
 		}
 		return nil

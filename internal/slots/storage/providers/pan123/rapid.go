@@ -18,9 +18,6 @@ func (p *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	if strings.TrimSpace(probe.Name) == "" || probe.SizeByte < 0 {
 		return storage.RapidUploadResult{}, errors.New("秒传探测需要有效的文件名与体积")
 	}
-	if p.authMode == "web" {
-		return p.webCheckRapidUpload(ctx, probe)
-	}
 	etag := strings.ToLower(strings.TrimSpace(probe.MD5))
 	if etag == "" {
 		return storage.RapidUploadResult{Matched: false}, nil
@@ -32,6 +29,9 @@ func (p *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return storage.RapidUploadResult{}, errors.New("秒传探测需要合法的十六进制 MD5")
 		}
+	}
+	if p.authMode == "web" {
+		return p.webCheckRapidUpload(ctx, probe)
 	}
 	parentIDStr, err := p.EnsureDir(ctx, probe.DstDirRel)
 	if err != nil {

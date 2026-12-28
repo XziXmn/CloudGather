@@ -19,11 +19,43 @@ import (
 // CmdRunnerFunc abstracts subprocess execution so HgemeProvider is deterministically testable offline.
 type CmdRunnerFunc func(ctx context.Context, name string, args ...string) (stdout, stderr []byte, exitCode int, err error)
 
+const (
+	hgemeMaxStdoutBytes = 8 << 20
+	hgemeMaxStderrBytes = 256 << 10
+)
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rem := c.max - c.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	// Report full consumption so the subprocess never blocks on a full pipe.
+	return len(p), nil
+}
+
+func (c *cappedBuffer) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.buf.Bytes()...)
+}
+
 func defaultCmdRunner(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := &cappedBuffer{max: hgemeMaxStdoutBytes}
+	errBuf := &cappedBuffer{max: hgemeMaxStderrBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	err := cmd.Run()
 	exitCode := 0
 	if err != nil {
@@ -186,10 +218,6 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 			}
 		}
 	}
-	h.stateMu.Lock()
-	h.lastRunAt = h.nowFn()
-	h.stateMu.Unlock()
-
 	limit := q.Limit
 	if limit <= 0 || limit > 10 {
 		limit = 5
@@ -198,6 +226,9 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	stdout, stderr, exitCode, err := h.cmdRunner(runCtx, "python3", args...)
+	h.stateMu.Lock()
+	h.lastRunAt = h.nowFn()
+	h.stateMu.Unlock()
 	errText := strings.ToLower(string(stderr))
 	if exitCode == 2 || strings.Contains(errText, "anti_bot") || strings.Contains(errText, "rate_limited") {
 		h.tripCircuit("检测到 anti_bot / rate_limited（exit=" + strconv.Itoa(exitCode) + "）")
@@ -206,8 +237,20 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 	if err != nil {
 		return nil, fmt.Errorf("hgeme 执行失败（exit=%d）", exitCode)
 	}
+	var singleObj hgemeJSONResult
 	var results []hgemeJSONResult
-	if uerr := json.Unmarshal(bytes.TrimSpace(stdout), &results); uerr != nil {
+	rawTrim := bytes.TrimSpace(stdout)
+	if len(rawTrim) > 0 && rawTrim[0] == '{' {
+		if uerr := json.Unmarshal(rawTrim, &singleObj); uerr != nil {
+			return nil, fmt.Errorf("hgeme 输出 JSON 解析失败")
+		}
+		st := strings.ToLower(strings.TrimSpace(singleObj.State))
+		if st == "anti_bot" || st == "rate_limited" {
+			h.tripCircuit("JSON state=" + st)
+			return nil, fmt.Errorf("hgeme 触发反爬保护，已进入熔断冷却")
+		}
+		results = []hgemeJSONResult{singleObj}
+	} else if uerr := json.Unmarshal(rawTrim, &results); uerr != nil {
 		return nil, fmt.Errorf("hgeme 输出 JSON 解析失败")
 	}
 
@@ -292,6 +335,8 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 			})
 		}
 	}
+	h.stateMu.Lock()
 	h.tripCount = 0
+	h.stateMu.Unlock()
 	return out, nil
 }

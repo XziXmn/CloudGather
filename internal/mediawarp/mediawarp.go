@@ -1386,16 +1386,32 @@ func extractMediaServerCredParts(r *http.Request) []string {
 	return parts
 }
 
+func mediaWarpCredResourceKey(rawPath string) string {
+	p := strings.TrimSpace(strings.ReplaceAll(rawPath, "\\", "/"))
+	if p == "" {
+		return "/"
+	}
+	return strings.ToLower(path.Clean("/" + p))
+}
+
 func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig *http.Request) bool {
-	// Hash normalized credentials per namespace to cache upstream HEAD verification (60s allow / 10s deny).
+	return s.verifyUpstreamCredFor(ctx, target, orig, orig.URL.Path, orig.URL.RawQuery)
+}
+
+func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, orig *http.Request, probePath, probeQuery string) bool {
+	// Hash normalized credentials + resource path per namespace so one item's 404/deny never poisons or grants another item.
 	credParts := extractMediaServerCredParts(orig)
 	// Fail-closed: never cache or accept empty credential sets (prevents cross-request key collision).
 	if len(credParts) == 0 {
 		return false
 	}
+	if probePath == "" {
+		probePath = orig.URL.Path
+	}
 	ns := mediaWarpNamespace(target)
+	resKey := mediaWarpCredResourceKey(stripTargetPath(probePath, target.Path))
 	sum := sha256.Sum256([]byte(strings.Join(credParts, "\n")))
-	cacheKey := ns + "|" + base64.RawURLEncoding.EncodeToString(sum[:16])
+	cacheKey := ns + "|" + resKey + "|" + base64.RawURLEncoding.EncodeToString(sum[:16])
 	now := time.Now()
 	s.credMu.RLock()
 	if item, ok := s.credCache[cacheKey]; ok && now.Before(item.expiresAt) {
@@ -1405,8 +1421,8 @@ func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig 
 	s.credMu.RUnlock()
 
 	probeURL := *target
-	probeURL.Path = joinUpstreamPath(target.Path, orig.URL.Path)
-	probeURL.RawQuery = orig.URL.RawQuery
+	probeURL.Path = joinUpstreamPath(target.Path, probePath)
+	probeURL.RawQuery = probeQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, probeURL.String(), nil)
 	if err != nil {
 		return false
@@ -1797,6 +1813,7 @@ func (s *Service) rewriteUpstreamSubtitleTarget(r *http.Request, ns string) (upP
 }
 
 func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
+	origPath, origQuery := r.URL.Path, r.URL.RawQuery
 	ns := mediaWarpNamespace(target)
 	upPath, upQuery := s.rewriteUpstreamSubtitleTarget(r, ns)
 	normURL := *r.URL
@@ -1809,8 +1826,10 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		if hit, status := s.subtitleCache.Get(cacheKey); hit != nil {
 			trustedLAN, _ := r.Context().Value(directLANCtxKey{}).(bool)
 			lanOK := mw.LanBypass && trustedLAN
-			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCred(r.Context(), target, r)) {
-				// Do not leak cached private subtitles to unauthenticated callers; defer to upstream auth.
+			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCredFor(r.Context(), target, r, upPath, upQuery)) {
+				// Do not leak cached private subtitles to unauthenticated callers; restore original request and defer to upstream auth.
+				r.URL.Path = origPath
+				r.URL.RawQuery = origQuery
 				r.Host = target.Host
 				rp.ServeHTTP(w, r)
 				return
@@ -1923,17 +1942,11 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 var errSubtitleTranscodeBusy = errors.New("subtitle transcode busy")
 
 func credCacheTag(r *http.Request) string {
-	if !hasMediaServerCredential(r) {
+	parts := extractMediaServerCredParts(r)
+	if len(parts) == 0 {
 		return "anon"
 	}
-	raw := strings.Join([]string{
-		r.Header.Get("X-Emby-Token"),
-		r.Header.Get("X-MediaBrowser-Token"),
-		r.Header.Get("Authorization"),
-		queryParamFold(r.URL.Query(), "api_key"),
-		queryParamFold(r.URL.Query(), "X-Plex-Token"),
-	}, "\x00")
-	sum := sha256.Sum256([]byte(raw))
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return "u_" + base64.RawURLEncoding.EncodeToString(sum[:8])
 }
 
