@@ -197,3 +197,140 @@ CREATE TABLE IF NOT EXISTS metadata_cache (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_metadata_cache_exp ON metadata_cache(expires_at);
+
+-- ---------------- Subscriptions & Multi-Source Discovery (M2/M3) ----------------
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id                     TEXT PRIMARY KEY,
+  title                  TEXT NOT NULL,
+  aliases_json           TEXT NOT NULL DEFAULT '[]',
+  media_type             TEXT NOT NULL DEFAULT 'tv',       -- tv|anime|variety|movie
+  year                   INTEGER NOT NULL DEFAULT 0,
+  season_num             INTEGER NOT NULL DEFAULT 1,
+  tmdb_id                INTEGER NOT NULL DEFAULT 0,
+  bgm_id                 INTEGER NOT NULL DEFAULT 0,
+  imdb_id                TEXT NOT NULL DEFAULT '',
+  primary_storage_id     TEXT NOT NULL,
+  primary_dst_path       TEXT NOT NULL,
+  secondary_storage_id   TEXT NOT NULL DEFAULT '',
+  secondary_dst_path     TEXT NOT NULL DEFAULT '',
+  routing_policy         TEXT NOT NULL DEFAULT 'prefer_primary', -- prefer_primary|match_source_drive|mirror_both
+  linked_pipeline_id     TEXT NOT NULL DEFAULT '',
+  auto_mode              TEXT NOT NULL DEFAULT 'auto',           -- auto|ask_first
+  zh_only                INTEGER NOT NULL DEFAULT 1,
+  min_quality            TEXT NOT NULL DEFAULT '1080p',          -- all|4k|1080p|720p
+  min_seeds              INTEGER NOT NULL DEFAULT 5,
+  allow_upgrade          INTEGER NOT NULL DEFAULT 0,
+  schedule_override_json TEXT NOT NULL DEFAULT '{}',
+  status                 TEXT NOT NULL DEFAULT 'airing',         -- airing|completed|paused
+  window_state           TEXT NOT NULL DEFAULT 'UPCOMING',       -- UPCOMING|WINDOW_ACTIVE|CAUGHT_UP|MISSING_ALERT|COMPLETED
+  window_retry_count     INTEGER NOT NULL DEFAULT 0,
+  last_check_at          TEXT NOT NULL DEFAULT '',
+  next_check_at          TEXT NOT NULL DEFAULT '',
+  last_error             TEXT NOT NULL DEFAULT '',
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subs_due ON subscriptions(status, next_check_at);
+
+CREATE TABLE IF NOT EXISTS subscription_sources (
+  id                 TEXT PRIMARY KEY,
+  subscription_id    TEXT NOT NULL,
+  source_type        TEXT NOT NULL,                 -- share_guangya|share_123|hgeme_detail|magnet_set
+  source_url         TEXT NOT NULL,
+  pass_code          TEXT NOT NULL DEFAULT '',
+  label              TEXT NOT NULL DEFAULT '',
+  snapshot_json      TEXT NOT NULL DEFAULT '{}',
+  status             TEXT NOT NULL DEFAULT 'active',-- active|expired|disabled_self_share|manual_disabled
+  fail_count         INTEGER NOT NULL DEFAULT 0,
+  last_checked_at    TEXT NOT NULL DEFAULT '',
+  last_new_item_at   TEXT NOT NULL DEFAULT '',
+  last_error         TEXT NOT NULL DEFAULT '',
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  UNIQUE(subscription_id, source_type, source_url),
+  FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sub_sources_sub ON subscription_sources(subscription_id, status);
+
+CREATE TABLE IF NOT EXISTS subscription_episodes (
+  id                   TEXT PRIMARY KEY,
+  subscription_id      TEXT NOT NULL,
+  season_num           INTEGER NOT NULL,
+  episode_num          INTEGER NOT NULL,
+  title                TEXT NOT NULL DEFAULT '',
+  air_date             TEXT NOT NULL DEFAULT '',
+  status               TEXT NOT NULL DEFAULT 'upcoming', -- upcoming|missing|offline_pending|saved|verified
+  target_storage_id    TEXT NOT NULL DEFAULT '',
+  landed_path          TEXT NOT NULL DEFAULT '',
+  landed_file_id       TEXT NOT NULL DEFAULT '',
+  landed_size          INTEGER NOT NULL DEFAULT 0,
+  quality_rank         INTEGER NOT NULL DEFAULT 9,       -- 0=4K 1=1080P 2=720P 3=其他 9=未知
+  has_zh_sub           INTEGER NOT NULL DEFAULT 0,
+  source_origin        TEXT NOT NULL DEFAULT '',
+  updated_at           TEXT NOT NULL,
+  UNIQUE(subscription_id, season_num, episode_num),
+  FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date);
+
+CREATE TABLE IF NOT EXISTS subscription_candidates (
+  id                  TEXT PRIMARY KEY,
+  subscription_id     TEXT NOT NULL,
+  fingerprint         TEXT NOT NULL UNIQUE,
+  origin              TEXT NOT NULL,                 -- old_share|old_detail|tg|hgeme
+  origin_ref          TEXT NOT NULL DEFAULT '',
+  kind                TEXT NOT NULL,                 -- share_guangya|share_123|magnet
+  title               TEXT NOT NULL,
+  url                 TEXT NOT NULL,
+  pass_code           TEXT NOT NULL DEFAULT '',
+  info_hash           TEXT NOT NULL DEFAULT '',
+  share_file_ids_json TEXT NOT NULL DEFAULT '[]',
+  episodes_json       TEXT NOT NULL DEFAULT '[]',
+  has_zh_sub          INTEGER NOT NULL DEFAULT 0,
+  quality_rank        INTEGER NOT NULL DEFAULT 3,
+  size_bytes          INTEGER NOT NULL DEFAULT 0,
+  seeds               INTEGER NOT NULL DEFAULT -1,
+  activity_label      TEXT NOT NULL DEFAULT '',
+  confidence          REAL NOT NULL DEFAULT 0,
+  score               REAL NOT NULL DEFAULT 0,
+  status              TEXT NOT NULL DEFAULT 'pending_approval', -- pending_approval|needs_ai_review|approved|executed|rejected|failed
+  decision_note       TEXT NOT NULL DEFAULT '',
+  raw_meta_json       TEXT NOT NULL DEFAULT '{}',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC);
+
+CREATE TABLE IF NOT EXISTS subscription_offline_jobs (
+  id              TEXT PRIMARY KEY,
+  subscription_id TEXT NOT NULL,
+  candidate_id    TEXT NOT NULL DEFAULT '',
+  storage_id      TEXT NOT NULL,
+  provider        TEXT NOT NULL,                 -- guangya|pan123
+  remote_task_id  TEXT NOT NULL,
+  magnet_url      TEXT NOT NULL,
+  target_dir      TEXT NOT NULL,
+  episodes_json   TEXT NOT NULL DEFAULT '[]',
+  status          TEXT NOT NULL DEFAULT 'pending', -- pending|running|completed|failed|archived
+  progress        INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS tg_source_channels (
+  id              TEXT PRIMARY KEY,
+  chat_ref        TEXT NOT NULL UNIQUE,
+  title           TEXT NOT NULL DEFAULT '',
+  drive_tags_json TEXT NOT NULL DEFAULT '["guangya","123","magnet"]',
+  priority        INTEGER NOT NULL DEFAULT 100,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  last_cursor_iso TEXT NOT NULL DEFAULT '',
+  last_checked_at TEXT NOT NULL DEFAULT '',
+  last_error      TEXT NOT NULL DEFAULT '',
+  updated_at      TEXT NOT NULL
+);

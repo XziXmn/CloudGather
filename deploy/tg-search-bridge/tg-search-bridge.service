@@ -1,0 +1,16 @@
+[Unit]
+Description=Cirro V2 tg-search-bridge (Tailscale-only wrapper for tgcli)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yunwei/private-tools/tg-search-bridge
+# Set BRIDGE_LISTEN to Tailscale IP (e.g. 100.123.104.75:18790) and load BRIDGE_TOKEN from 0600 env file.
+EnvironmentFile=/opt/yunwei/private-tools/tg-search-bridge/bridge.env
+ExecStart=/opt/yunwei/private-tools/tg-search-bridge/tg-search-bridge
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

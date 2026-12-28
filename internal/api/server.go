@@ -684,12 +684,18 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	hasBangumiToken := sys.BangumiToken != ""
 	hasFanartKey := sys.FanartAPIKey != ""
 	hasMetaAiKey := sys.MetaAIAPIKey != ""
+	hasTgBridgeToken := sys.TgBridgeToken != ""
+	hasTgIngestSecret := sys.TgIngestSecret != ""
+	hasNotifyTgToken := sys.NotifyTGBotToken != ""
 	hasAdminPass := sys.AdminPassword != ""
 	sys.AdminPassword = ""
 	sys.TmdbAPIKey = ""
 	sys.BangumiToken = ""
 	sys.FanartAPIKey = ""
 	sys.MetaAIAPIKey = ""
+	sys.TgBridgeToken = ""
+	sys.TgIngestSecret = ""
+	sys.NotifyTGBotToken = ""
 	sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
 	mw, _ := s.DB.GetMediaWarpSettings()
 	mwPublic := mw
@@ -722,6 +728,9 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"hasBangumiToken":    hasBangumiToken,
 		"hasFanartKey":       hasFanartKey,
 		"hasMetaAiKey":       hasMetaAiKey,
+		"hasTgBridgeToken":   hasTgBridgeToken,
+		"hasTgIngestSecret":  hasTgIngestSecret,
+		"hasNotifyTgToken":   hasNotifyTgToken,
 		"metadataCacheCount": s.DB.CountMetadataCache(),
 		"hasAdminPass":       hasAdminPass,
 		"mediawarp":    mwPublic,
@@ -1512,6 +1521,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		sys.BangumiToken = ""
 		sys.FanartAPIKey = ""
 		sys.MetaAIAPIKey = ""
+		sys.TgBridgeToken = ""
+		sys.TgIngestSecret = ""
+		sys.NotifyTGBotToken = ""
 		sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
 		writeJSON(w, 200, sys)
 		return
@@ -1595,6 +1607,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	in.BangumiToken = ""
 	in.FanartAPIKey = ""
 	in.MetaAIAPIKey = ""
+	in.TgBridgeToken = ""
+	in.TgIngestSecret = ""
+	in.NotifyTGBotToken = ""
 	in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
 	writeJSON(w, 200, in)
 }

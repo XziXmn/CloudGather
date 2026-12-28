@@ -1,0 +1,847 @@
+package sub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
+	"github.com/XziXmn/CloudGather/v2/internal/notify"
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// CheckSummary reports the outcome of one 7-step subscription check cycle.
+type CheckSummary struct {
+	SubscriptionID string   `json:"subscriptionId"`
+	Trigger        string   `json:"trigger"`
+	Reconciled     int      `json:"reconciled"`
+	MissingEps     []int    `json:"missingEps,omitempty"`
+	OldShareHits   int      `json:"oldShareHits"`
+	NewCandidates  int      `json:"newCandidates"`
+	AutoExecuted   int      `json:"autoExecuted"`
+	QueuedReview   int      `json:"queuedReview"`
+	QueuedApproval int      `json:"queuedApproval"`
+	WindowState    string   `json:"windowState"`
+	NextCheckAt    string   `json:"nextCheckAt,omitempty"`
+	Errors         []string `json:"errors,omitempty"`
+}
+
+// Engine orchestrates the deterministic 7-step subscription loop, offline job tracking,
+// TG Push ingestion, health auditing, and downstream pipeline cascading.
+type Engine struct {
+	db           *store.DB
+	runner       *engine.Runner
+	providers    []SearchProvider
+	driverOpener func(st store.Storage) (storage.Driver, error)
+	notifyFn     func(ctx context.Context, ev notify.Event)
+
+	lockMu   sync.Mutex
+	subLocks map[string]*sync.Mutex
+}
+
+// NewEngine wires up a subscription Engine with default TG + hgeme providers and quiet notifier.
+func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.Storage) (storage.Driver, error)) *Engine {
+	e := &Engine{
+		db:           db,
+		runner:       runner,
+		driverOpener: driverOpener,
+		subLocks:     make(map[string]*sync.Mutex),
+	}
+	if e.driverOpener == nil {
+		e.driverOpener = storage.OpenDriver
+	}
+	e.notifyFn = func(ctx context.Context, ev notify.Event) {
+		sys, _ := db.GetSystemSettings()
+		_ = notify.Send(ctx, notify.Config{
+			WebhookURL: sys.NotifyWebhookURL,
+			MuseURL:    sys.NotifyMuseURL,
+			MuseChatID: sys.NotifyMuseChatID,
+			TGBotToken: sys.NotifyTGBotToken,
+			TGChatID:   sys.NotifyTGChatID,
+			ProxyURL:   sys.ProxyURL,
+		}, ev)
+	}
+	tgProv := NewTGSearchProvider(db)
+	hgProv := NewHgemeProvider(db, func(reason string, cooldown time.Duration) {
+		e.notifyFn(context.Background(), notify.Event{
+			Type:  "anti_bot_trip",
+			Title: "hgeme 触发反爬保护已熔断",
+			Items: []string{reason, fmt.Sprintf("冷却时间：%s", cooldown)},
+		})
+	})
+	e.providers = []SearchProvider{tgProv, hgProv}
+	return e
+}
+
+// SetProviders overrides discovery providers (primarily for unit tests or custom plugins).
+func (e *Engine) SetProviders(ps ...SearchProvider) { e.providers = ps }
+
+// SetNotifier overrides outbound notification delivery (for tests).
+func (e *Engine) SetNotifier(fn func(context.Context, notify.Event)) { e.notifyFn = fn }
+
+func (e *Engine) subLock(subID string) *sync.Mutex {
+	e.lockMu.Lock()
+	defer e.lockMu.Unlock()
+	m, ok := e.subLocks[subID]
+	if !ok {
+		m = &sync.Mutex{}
+		e.subLocks[subID] = m
+	}
+	return m
+}
+
+func (e *Engine) openStorage(id string) (store.Storage, storage.Driver, error) {
+	st, err := e.db.GetStorage(id, true)
+	if err != nil {
+		return store.Storage{}, nil, err
+	}
+	drv, err := e.driverOpener(st)
+	if err != nil {
+		return st, nil, err
+	}
+	return st, drv, nil
+}
+
+func (e *Engine) resolveTargetStorage(s store.Subscription, candKind string) (store.Storage, storage.Driver, string, error) {
+	type targetOpt struct {
+		sid string
+		dst string
+	}
+	var order []targetOpt
+	if s.RoutingPolicy == "match_source_drive" {
+		if candKind == "share_guangya" {
+			if st, err := e.db.GetStorage(s.PrimaryStorageID, false); err == nil && st.DriverType == "guangya" {
+				order = append(order, targetOpt{s.PrimaryStorageID, s.PrimaryDstPath})
+			} else if s.SecondaryStorageID != "" {
+				order = append(order, targetOpt{s.SecondaryStorageID, s.SecondaryDstPath})
+			}
+		} else if candKind == "share_123" {
+			if st, err := e.db.GetStorage(s.PrimaryStorageID, false); err == nil && strings.HasPrefix(st.DriverType, "pan123") {
+				order = append(order, targetOpt{s.PrimaryStorageID, s.PrimaryDstPath})
+			} else if s.SecondaryStorageID != "" {
+				order = append(order, targetOpt{s.SecondaryStorageID, s.SecondaryDstPath})
+			}
+		}
+	}
+	order = append(order, targetOpt{s.PrimaryStorageID, s.PrimaryDstPath})
+	if s.SecondaryStorageID != "" && s.SecondaryDstPath != "" {
+		order = append(order, targetOpt{s.SecondaryStorageID, s.SecondaryDstPath})
+	}
+	seen := make(map[string]bool)
+	var lastErr error
+	for _, opt := range order {
+		if opt.sid == "" || seen[opt.sid] {
+			continue
+		}
+		seen[opt.sid] = true
+		st, drv, err := e.openStorage(opt.sid)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		caps := storage.CapabilitiesOf(drv)
+		if candKind == "magnet" {
+			if caps.CanOffline {
+				return st, drv, opt.dst, nil
+			}
+			continue
+		}
+		if (candKind == "share_guangya" && st.DriverType == "guangya") ||
+			(candKind == "share_123" && strings.HasPrefix(st.DriverType, "pan123")) {
+			return st, drv, opt.dst, nil
+		}
+	}
+	if lastErr != nil {
+		return store.Storage{}, nil, "", lastErr
+	}
+	return store.Storage{}, nil, "", fmt.Errorf("未找到支持 %s 的目标存储", candKind)
+}
+
+func (e *Engine) reconcileDisk(ctx context.Context, s store.Subscription) (int, map[int]store.SubscriptionEpisode, error) {
+	eps, _ := e.db.ListSubscriptionEpisodes(s.ID)
+	epMap := make(map[int]store.SubscriptionEpisode, len(eps))
+	for _, ep := range eps {
+		epMap[ep.EpisodeNum] = ep
+	}
+	reconciled := 0
+	scanTarget := func(sid, dst string) {
+		if sid == "" || dst == "" {
+			return
+		}
+		_, drv, err := e.openStorage(sid)
+		if err != nil {
+			return
+		}
+		items, err := drv.List(ctx, dst)
+		if err != nil {
+			return
+		}
+		for _, it := range items {
+			if it.IsDir || !IsVideoFileName(it.Name) || IsJunkMediaName(it.Name) {
+				continue
+			}
+			foundEps := ExtractEpisodes(it.Name)
+			qr := DetectQualityRank(it.Name)
+			zh := DetectChineseSub(it.Name)
+			for _, en := range foundEps {
+				cur, exists := epMap[en]
+				if exists && cur.Status == "verified" && !s.AllowUpgrade {
+					continue
+				}
+				if exists && cur.Status == "verified" && cur.QualityRank <= qr && (cur.HasZhSub || !zh) {
+					continue
+				}
+				if !exists || cur.Status != "verified" {
+					_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, en, sid, it.Path, it.FileID, it.SizeByte, qr, zh, "reconcile")
+					reconciled++
+					updated := cur
+					updated.EpisodeNum = en
+					updated.SeasonNum = s.SeasonNum
+					updated.Status = "verified"
+					updated.TargetStorageID = sid
+					updated.LandedPath = it.Path
+					updated.LandedSize = it.SizeByte
+					updated.QualityRank = qr
+					updated.HasZhSub = zh
+					epMap[en] = updated
+				}
+			}
+		}
+	}
+	scanTarget(s.PrimaryStorageID, s.PrimaryDstPath)
+	if s.SecondaryStorageID != "" {
+		scanTarget(s.SecondaryStorageID, s.SecondaryDstPath)
+	}
+	return reconciled, epMap, nil
+}
+
+type sourceSnapshot struct {
+	SeenIDs map[string]bool `json:"seenIds"`
+}
+
+func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, missingEps []int) ([]Candidate, []string) {
+	sources, err := e.db.ListSubscriptionSources(s.ID)
+	if err != nil {
+		return nil, nil
+	}
+	missSet := make(map[int]bool, len(missingEps))
+	for _, n := range missingEps {
+		missSet[n] = true
+	}
+	var cands []Candidate
+	var errs []string
+	now := time.Now().Format(time.RFC3339)
+
+	for _, src := range sources {
+		if src.Status != "active" {
+			continue
+		}
+		if src.SourceType != "share_guangya" && src.SourceType != "share_123" {
+			continue
+		}
+		_, drv, dstRel, err := e.resolveTargetStorage(s, src.SourceType)
+		if err != nil {
+			errs = append(errs, "老源缺少可用存储："+err.Error())
+			continue
+		}
+		sd, ok := drv.(storage.ShareDriver)
+		if !ok {
+			continue
+		}
+		ref, err := sd.ParseShareURL(src.SourceURL, src.PassCode)
+		if err != nil {
+			_ = e.db.UpdateSubscriptionSourceState(src.ID, "expired", src.SnapshotJSON, src.FailCount+1, now, src.LastNewItemAt, err.Error())
+			continue
+		}
+		res, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 2000})
+		if err != nil {
+			fails := src.FailCount + 1
+			newStatus := "active"
+			if errors.Is(err, storage.ErrSelfShare) {
+				newStatus = "disabled_self_share"
+			} else if errors.Is(err, storage.ErrShareExpired) || fails >= 2 {
+				newStatus = "expired"
+			}
+			_ = e.db.UpdateSubscriptionSourceState(src.ID, newStatus, src.SnapshotJSON, fails, now, src.LastNewItemAt, err.Error())
+			errs = append(errs, fmt.Sprintf("老源失败(%s): %v", src.SourceType, err))
+			if newStatus == "expired" {
+				e.notifyFn(ctx, notify.Event{
+					Type:  "source_expired",
+					Title: fmt.Sprintf("《%s》老源已失效", s.Title),
+					Items: []string{src.SourceURL, err.Error()},
+				})
+			}
+			continue
+		}
+
+		var snap sourceSnapshot
+		_ = json.Unmarshal([]byte(src.SnapshotJSON), &snap)
+		if snap.SeenIDs == nil {
+			snap.SeenIDs = make(map[string]bool)
+		}
+		var newFileIDs []string
+		var hitEps []int
+		bestName := s.Title
+		bestQR := 3
+		hasZh := false
+		var totalSize int64
+		for _, ent := range res.Entries {
+			if ent.IsDir || !IsVideoFileName(ent.Name) || IsJunkMediaName(ent.Name) {
+				continue
+			}
+			eps := ExtractEpisodes(ent.Name)
+			matchesMissing := false
+			for _, en := range eps {
+				if missSet[en] {
+					matchesMissing = true
+					break
+				}
+			}
+			if !matchesMissing && snap.SeenIDs[ent.FileID] {
+				continue
+			}
+			if matchesMissing {
+				newFileIDs = append(newFileIDs, ent.FileID)
+				hitEps = append(hitEps, eps...)
+				totalSize += ent.SizeByte
+				if qr := DetectQualityRank(ent.Name); qr < bestQR {
+					bestQR = qr
+					bestName = ent.Name
+				}
+				if DetectChineseSub(ent.Name) {
+					hasZh = true
+				}
+			}
+			snap.SeenIDs[ent.FileID] = true
+		}
+		snapRaw, _ := json.Marshal(snap)
+		lastNew := src.LastNewItemAt
+		if len(newFileIDs) > 0 {
+			lastNew = now
+			sort.Ints(hitEps)
+			cands = append(cands, Candidate{
+				SubscriptionID: s.ID,
+				Fingerprint:    "share:" + src.ID + ":" + ShortHash8(strings.Join(newFileIDs, ",")),
+				Origin:         "old_share",
+				OriginRef:      src.ID,
+				Kind:           src.SourceType,
+				Title:          bestName,
+				URL:            src.SourceURL,
+				PassCode:       src.PassCode,
+				ShareFileIDs:   newFileIDs,
+				Episodes:       hitEps,
+				SeasonHint:     s.SeasonNum,
+				HasChineseSub:  hasZh,
+				QualityRank:    bestQR,
+				SizeBytes:      totalSize,
+				Seeds:          -1,
+				ActivityLabel:  ActivityLabel(-1),
+				RawMeta:        map[string]any{"dstDirRel": dstRel, "sourceId": src.ID},
+			})
+		}
+		_ = e.db.UpdateSubscriptionSourceState(src.ID, "active", string(snapRaw), 0, now, lastNew, "")
+	}
+	return cands, errs
+}
+
+func (e *Engine) persistCandidate(c Candidate, status, note string) (store.SubscriptionCandidate, bool, error) {
+	sc := store.SubscriptionCandidate{
+		SubscriptionID: c.SubscriptionID,
+		Fingerprint:    c.Fingerprint,
+		Origin:         c.Origin,
+		OriginRef:      c.OriginRef,
+		Kind:           c.Kind,
+		Title:          c.Title,
+		URL:            c.URL,
+		PassCode:       c.PassCode,
+		InfoHash:       c.InfoHash,
+		ShareFileIDs:   c.ShareFileIDs,
+		Episodes:       c.Episodes,
+		HasZhSub:       c.HasChineseSub,
+		QualityRank:    c.QualityRank,
+		SizeBytes:      c.SizeBytes,
+		Seeds:          c.Seeds,
+		ActivityLabel:  c.ActivityLabel,
+		Confidence:     c.Confidence,
+		Score:          c.Score,
+		Status:         status,
+		DecisionNote:   note,
+		RawMeta:        c.RawMeta,
+	}
+	return e.db.UpsertSubscriptionCandidate(sc)
+}
+
+func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c Candidate, prevEps map[int]store.SubscriptionEpisode) error {
+	st, drv, dstDir, err := e.resolveTargetStorage(s, c.Kind)
+	if err != nil {
+		return err
+	}
+	caps := storage.CapabilitiesOf(drv)
+	if c.Kind == "magnet" {
+		od, ok := drv.(storage.OfflineDriver)
+		if !ok || !caps.CanOffline {
+			return storage.ErrNotSupported
+		}
+		resv, _ := od.ResolveOffline(ctx, c.URL)
+		targetURL := c.URL
+		if resv.ResolvedURL != "" {
+			targetURL = resv.ResolvedURL
+		}
+		task, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
+			URL:         targetURL,
+			ResType:     resv.ResType,
+			DstDirRel:   dstDir,
+			NewName:     c.Title,
+			FileIndexes: resv.RecommendIndexes,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = e.db.CreateOfflineJob(store.SubscriptionOfflineJob{
+			SubscriptionID: s.ID,
+			CandidateID:    c.ID,
+			StorageID:      st.ID,
+			Provider:       st.DriverType,
+			RemoteTaskID:   task.TaskID,
+			MagnetURL:      targetURL,
+			TargetDir:      dstDir,
+			Episodes:       c.Episodes,
+			Status:         "running",
+			Progress:       task.Progress,
+		})
+		for _, ep := range c.Episodes {
+			_ = e.db.SetEpisodeStatus(s.ID, s.SeasonNum, ep, "offline_pending")
+		}
+		return err
+	}
+
+	sd, ok := drv.(storage.ShareDriver)
+	if !ok || !caps.CanShare {
+		return storage.ErrShareChannelNotConfigured
+	}
+	ref, err := sd.ParseShareURL(c.URL, c.PassCode)
+	if err != nil {
+		return err
+	}
+	fileIDs := c.ShareFileIDs
+	if len(fileIDs) == 0 {
+		listed, lerr := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 2000})
+		if lerr != nil {
+			return lerr
+		}
+		for _, ent := range listed.Entries {
+			if !ent.IsDir && IsVideoFileName(ent.Name) && !IsJunkMediaName(ent.Name) {
+				fileIDs = append(fileIDs, ent.FileID)
+			}
+		}
+	}
+	if len(fileIDs) == 0 {
+		return errors.New("分享内未找到可转存的有效视频文件")
+	}
+	_, err = sd.SaveShare(ctx, ref, fileIDs, dstDir)
+	if err != nil {
+		if errors.Is(err, storage.ErrSelfShare) && c.Origin == "old_share" && c.OriginRef != "" {
+			_ = e.db.UpdateSubscriptionSourceState(c.OriginRef, "disabled_self_share", "{}", 1, time.Now().Format(time.RFC3339), "", err.Error())
+		}
+		return err
+	}
+
+	// Bind new share as a recurring old source for future incremental updates.
+	if c.Origin != "old_share" {
+		_, _ = e.db.UpsertSubscriptionSource(store.SubscriptionSource{
+			SubscriptionID: s.ID,
+			SourceType:     c.Kind,
+			SourceURL:      c.URL,
+			PassCode:       c.PassCode,
+			Label:          c.Title,
+			Status:         "active",
+		})
+	}
+
+	// Safe upgrade: if replacing an existing verified lower-quality episode, enqueue old path to deletion_queue.
+	for _, ep := range c.Episodes {
+		if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" {
+			if c.QualityRank < prev.QualityRank || (c.HasChineseSub && !prev.HasZhSub) {
+				_ = e.db.EnqueueDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, "订阅洗版替换旧版本（延迟保护）", prev.LandedSize, 72)
+			}
+		}
+		_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, st.ID, dstDir, "", c.SizeBytes, c.QualityRank, c.HasChineseSub, c.Origin)
+	}
+
+	// Cascade downstream pipeline (STRM / rename / scrape / media refresh).
+	if s.LinkedPipelineID != "" && e.runner != nil {
+		_, _ = e.runner.Run(ctx, s.LinkedPipelineID, "subscription", "", false, false)
+	}
+	e.notifyFn(ctx, notify.Event{
+		Type:  "new_episodes",
+		Title: fmt.Sprintf("《%s》新集已转存到账", s.Title),
+		Items: []string{fmt.Sprintf("集数：%v · %s", c.Episodes, c.Title)},
+	})
+	return nil
+}
+
+// CheckOne executes the full 7-step deterministic subscription cycle for one show.
+func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSummary, error) {
+	lock := e.subLock(subID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	sum := CheckSummary{SubscriptionID: subID, Trigger: trigger}
+	s, err := e.db.GetSubscription(subID)
+	if err != nil {
+		return sum, err
+	}
+	now := time.Now()
+	nowStr := now.Format(time.RFC3339)
+
+	// Step 1: Reconcile target directories on disk/cloud to prevent duplicate saves.
+	reconciled, epMap, _ := e.reconcileDisk(ctx, s)
+	sum.Reconciled = reconciled
+
+	// Step 2: Determine due missing episodes.
+	ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
+	delay := time.Duration(ov.DelayMin) * time.Minute
+	var missing []int
+	for _, ep := range epMap {
+		if ep.Status == "verified" || ep.Status == "offline_pending" || ep.Status == "saved" {
+			continue
+		}
+		if ep.Status == "missing" {
+			missing = append(missing, ep.EpisodeNum)
+			continue
+		}
+		if airT, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !now.Before(airT.Add(delay)) {
+			missing = append(missing, ep.EpisodeNum)
+		}
+	}
+	sort.Ints(missing)
+	sum.MissingEps = missing
+
+	if len(missing) == 0 {
+		eps, _ := e.db.ListSubscriptionEpisodes(s.ID)
+		ws, nr, nt, _ := ComputeNextCheck(s, eps, now, false)
+		sum.WindowState = ws
+		if !nt.IsZero() {
+			sum.NextCheckAt = nt.Format(time.RFC3339)
+		}
+		_ = e.db.UpdateSubscriptionRuntime(s.ID, "", ws, nr, nowStr, sum.NextCheckAt, "")
+		return sum, nil
+	}
+
+	// Step 3a: Priority 1 — incremental diff on bound old share sources.
+	oldCands, oldErrs := e.checkOldSources(ctx, s, missing)
+	sum.OldShareHits = len(oldCands)
+	sum.Errors = append(sum.Errors, oldErrs...)
+
+	allCands := append([]Candidate(nil), oldCands...)
+
+	// Step 3b: Priority 2+3 — parallel discovery via TG + hgeme if old sources didn't hit.
+	if len(oldCands) == 0 {
+		q := SearchQuery{
+			SubscriptionID: s.ID,
+			Keyword:        s.Title,
+			Aliases:        s.Aliases,
+			MediaType:      s.MediaType,
+			SeasonNum:      s.SeasonNum,
+			Year:           s.Year,
+			AfterISO:       s.LastCheckAt,
+			Limit:          10,
+		}
+		var wg sync.WaitGroup
+		var cmu sync.Mutex
+		for _, prov := range e.providers {
+			wg.Add(1)
+			go func(p SearchProvider) {
+				defer wg.Done()
+				res, perr := p.Search(ctx, q)
+				cmu.Lock()
+				if perr != nil {
+					sum.Errors = append(sum.Errors, p.Name()+": "+perr.Error())
+				}
+				allCands = append(allCands, res...)
+				cmu.Unlock()
+			}(prov)
+		}
+		wg.Wait()
+	}
+
+	// Step 4: Unified filter, confidence scoring & ranking.
+	ranked := ScoreAndRankCandidates(s, missing, allCands)
+	sum.NewCandidates = len(ranked)
+
+	// Step 5 & 6: Policy decision (auto >= 0.85 / gray-zone AI review / ask_first or missing share cap).
+	if len(ranked) > 0 {
+		best := ranked[0]
+		canAuto := s.AutoMode == "auto" && best.Confidence >= 0.85
+		// Gray-zone tie check between two distinct top candidates.
+		tieConflict := len(ranked) > 1 && ranked[1].Score >= best.Score-3.0 && ranked[1].URL != best.URL
+		if canAuto && !tieConflict {
+			stored, _, _ := e.persistCandidate(best, "approved", "高置信度自动匹配")
+			best.ID = stored.ID
+			if err := e.executeCandidate(ctx, s, best, epMap); err != nil {
+				sum.Errors = append(sum.Errors, err.Error())
+				if errors.Is(err, storage.ErrShareChannelNotConfigured) {
+					_ = e.db.UpdateCandidateDecision(stored.ID, "pending_approval", "目标存储未配置分享转存通道")
+					sum.QueuedApproval++
+				} else {
+					_ = e.db.UpdateCandidateDecision(stored.ID, "failed", err.Error())
+				}
+			} else {
+				_ = e.db.UpdateCandidateDecision(stored.ID, "executed", "自动执行成功")
+				sum.AutoExecuted++
+			}
+		} else if s.AutoMode == "auto" && (best.Confidence >= 0.5 || tieConflict) {
+			if _, isNew, _ := e.persistCandidate(best, "needs_ai_review", "灰区候选或多源冲突，等待 AI 裁决"); isNew {
+				sum.QueuedReview++
+				e.notifyFn(ctx, notify.Event{
+					Type:  "needs_review",
+					Title: fmt.Sprintf("《%s》发现待 AI 裁决候选", s.Title),
+					Items: []string{fmt.Sprintf("%s（置信度 %.2f）", best.Title, best.Confidence)},
+				})
+			}
+		} else {
+			if _, isNew, _ := e.persistCandidate(best, "pending_approval", "等待人工确认转存"); isNew {
+				sum.QueuedApproval++
+				e.notifyFn(ctx, notify.Event{
+					Type:  "needs_review",
+					Title: fmt.Sprintf("《%s》发现新候选待确认", s.Title),
+					Items: []string{best.Title},
+				})
+			}
+		}
+	}
+
+	// Step 7: Advance window state machine & persist runtime status.
+	epsAfter, _ := e.db.ListSubscriptionEpisodes(s.ID)
+	ws, nr, nt, alertMissing := ComputeNextCheck(s, epsAfter, now, false)
+	sum.WindowState = ws
+	if !nt.IsZero() {
+		sum.NextCheckAt = nt.Format(time.RFC3339)
+	}
+	nextStatus := ""
+	if ws == "COMPLETED" {
+		nextStatus = "completed"
+	}
+	lastErr := strings.Join(sum.Errors, "；")
+	_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, nowStr, sum.NextCheckAt, lastErr)
+	if alertMissing {
+		e.notifyFn(ctx, notify.Event{
+			Type:  "missing_alert",
+			Title: fmt.Sprintf("《%s》超 48 小时仍缺集", s.Title),
+			Items: []string{fmt.Sprintf("缺失集数：%v", missing)},
+		})
+	}
+	return sum, nil
+}
+
+// ApproveCandidate executes a queued candidate manually or via AI decision.
+func (e *Engine) ApproveCandidate(ctx context.Context, candID, note string) error {
+	sc, err := e.db.GetSubscriptionCandidate(candID)
+	if err != nil {
+		return err
+	}
+	s, err := e.db.GetSubscription(sc.SubscriptionID)
+	if err != nil {
+		return err
+	}
+	_, epMap, _ := e.reconcileDisk(ctx, s)
+	c := Candidate{
+		ID:             sc.ID,
+		SubscriptionID: sc.SubscriptionID,
+		Fingerprint:    sc.Fingerprint,
+		Origin:         sc.Origin,
+		OriginRef:      sc.OriginRef,
+		Kind:           sc.Kind,
+		Title:          sc.Title,
+		URL:            sc.URL,
+		PassCode:       sc.PassCode,
+		InfoHash:       sc.InfoHash,
+		ShareFileIDs:   sc.ShareFileIDs,
+		Episodes:       sc.Episodes,
+		HasChineseSub:  sc.HasZhSub,
+		QualityRank:    sc.QualityRank,
+		SizeBytes:      sc.SizeBytes,
+	}
+	if err := e.executeCandidate(ctx, s, c, epMap); err != nil {
+		_ = e.db.UpdateCandidateDecision(sc.ID, "failed", err.Error())
+		return err
+	}
+	if note == "" {
+		note = "已批准并执行"
+	}
+	return e.db.UpdateCandidateDecision(sc.ID, "executed", note)
+}
+
+// RejectCandidate marks a candidate rejected with optional reason.
+func (e *Engine) RejectCandidate(candID, note string) error {
+	return e.db.UpdateCandidateDecision(candID, "rejected", note)
+}
+
+// PollOfflineJobs refreshes active offline download tasks and triggers downstream pipeline on completion.
+func (e *Engine) PollOfflineJobs(ctx context.Context) {
+	jobs, err := e.db.ListActiveOfflineJobs()
+	if err != nil {
+		return
+	}
+	for _, j := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		_, drv, err := e.openStorage(j.StorageID)
+		if err != nil {
+			continue
+		}
+		od, ok := drv.(storage.OfflineDriver)
+		if !ok {
+			continue
+		}
+		tk, err := od.GetOfflineTask(ctx, j.RemoteTaskID)
+		if err != nil {
+			_ = e.db.UpdateOfflineJob(j.ID, j.Status, j.Progress, err.Error())
+			continue
+		}
+		_ = e.db.UpdateOfflineJob(j.ID, tk.Status, tk.Progress, tk.ErrorMsg)
+		if tk.Status == "completed" {
+			s, serr := e.db.GetSubscription(j.SubscriptionID)
+			if serr != nil {
+				continue
+			}
+			for _, ep := range j.Episodes {
+				_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, j.StorageID, j.TargetDir, tk.FileID, 0, 1, s.ZhOnly, "offline")
+			}
+			_ = e.db.UpdateOfflineJob(j.ID, "archived", 100, "")
+			if s.LinkedPipelineID != "" && e.runner != nil {
+				_, _ = e.runner.Run(ctx, s.LinkedPipelineID, "subscription", "", false, false)
+			}
+			e.notifyFn(ctx, notify.Event{
+				Type:  "new_episodes",
+				Title: fmt.Sprintf("《%s》离线任务已完成", s.Title),
+				Items: []string{fmt.Sprintf("集数：%v", j.Episodes)},
+			})
+		}
+	}
+}
+
+// IngestTGMessage handles push notifications from Tencent Cloud tg-search-bridge watcher.
+func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text string) ([]string, error) {
+	cands := ParseTGMessage(chatRef, msgID, text)
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	subs, err := e.db.ListSubscriptions()
+	if err != nil {
+		return nil, err
+	}
+	lowText := strings.ToLower(text)
+	var matched []string
+	for _, s := range subs {
+		if s.Status != "airing" {
+			continue
+		}
+		hit := strings.Contains(lowText, strings.ToLower(s.Title))
+		if !hit {
+			for _, al := range s.Aliases {
+				if t := strings.TrimSpace(al); t != "" && strings.Contains(lowText, strings.ToLower(t)) {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			continue
+		}
+		matched = append(matched, s.ID)
+		sid := s.ID
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			_, _ = e.CheckOne(bgCtx, sid, "tg_push")
+		}()
+	}
+	return matched, nil
+}
+
+// RunDueChecks runs CheckOne for all due airing subscriptions with bounded concurrency (2).
+func (e *Engine) RunDueChecks(ctx context.Context) {
+	due, err := e.db.ListDueSubscriptions(time.Now().Format(time.RFC3339))
+	if err != nil || len(due) == 0 {
+		return
+	}
+	sem := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	for _, s := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(id string) {
+			defer func() { <-sem; wg.Done() }()
+			_, _ = e.CheckOne(ctx, id, "schedule")
+		}(s.ID)
+	}
+	wg.Wait()
+}
+
+// SyncAllSchedules refreshes release calendars for all airing subscriptions.
+func (e *Engine) SyncAllSchedules(ctx context.Context) {
+	subs, err := e.db.ListSubscriptions()
+	if err != nil {
+		return
+	}
+	for _, s := range subs {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.Status == "airing" {
+			_, _ = SyncSubscriptionSchedule(ctx, e.db, s)
+		}
+	}
+}
+
+// RunHealthAudit probes discovery providers and alerts on unhealthy channels.
+func (e *Engine) RunHealthAudit(ctx context.Context) {
+	var warns []string
+	for _, p := range e.providers {
+		h := p.Health(ctx)
+		if !h.Healthy && h.Detail != "" && !strings.Contains(h.Detail, "未配置") {
+			warns = append(warns, fmt.Sprintf("%s：%s", h.Name, h.Detail))
+		}
+	}
+	if len(warns) > 0 {
+		e.notifyFn(ctx, notify.Event{
+			Type:  "credential_warn",
+			Title: "订阅检索通道健康告警",
+			Items: warns,
+		})
+	}
+}
+
+// SearchAllSources performs an immediate cross-source search across all registered providers.
+func (e *Engine) SearchAllSources(ctx context.Context, q SearchQuery) ([]Candidate, []string) {
+	var mu sync.Mutex
+	var all []Candidate
+	var errs []string
+	var wg sync.WaitGroup
+	for _, p := range e.providers {
+		wg.Add(1)
+		go func(prov SearchProvider) {
+			defer wg.Done()
+			res, err := prov.Search(ctx, q)
+			mu.Lock()
+			if err != nil {
+				errs = append(errs, prov.Name()+": "+err.Error())
+			}
+			all = append(all, res...)
+			mu.Unlock()
+		}(p)
+	}
+	wg.Wait()
+	return all, errs
+}

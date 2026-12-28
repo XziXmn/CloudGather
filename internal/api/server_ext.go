@@ -883,6 +883,9 @@ func (s *Server) registerExtendedBusOps() {
 			sys.BangumiToken = ""
 			sys.FanartAPIKey = ""
 			sys.MetaAIAPIKey = ""
+			sys.TgBridgeToken = ""
+			sys.TgIngestSecret = ""
+			sys.NotifyTGBotToken = ""
 			sys.WebhookToken = "[REDACTED]"
 			return sys, err
 		},
@@ -910,7 +913,8 @@ func (s *Server) registerExtendedBusOps() {
 					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") {
 					continue
 				}
-				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") || strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") {
+				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") || strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") ||
+					strings.EqualFold(k, "tgBridgeToken") || strings.EqualFold(k, "tgIngestSecret") || strings.EqualFold(k, "notifyTgBotToken") {
 					var sv string
 					if err := json.Unmarshal(v, &sv); err != nil || strings.TrimSpace(sv) == "" {
 						continue
@@ -947,6 +951,9 @@ func (s *Server) registerExtendedBusOps() {
 			in.BangumiToken = ""
 			in.FanartAPIKey = ""
 			in.MetaAIAPIKey = ""
+			in.TgBridgeToken = ""
+			in.TgIngestSecret = ""
+			in.NotifyTGBotToken = ""
 			in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
 			in.WebhookToken = "[REDACTED]"
 			return in, nil

@@ -16,8 +16,16 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
+// SubscriptionHooks allows internal/sub to attach periodic tasks without import cycles.
+type SubscriptionHooks struct {
+	CheckDue      func(context.Context)
+	PollOffline   func(context.Context)
+	SyncSchedules func(context.Context)
+	HealthAudit   func(context.Context)
+}
+
 // Scheduler manages Cron schedules, periodic due cleanups, offline storage recovery probes,
-// and recursive debounced fsnotify local folder watchers.
+// subscription hooks, and recursive debounced fsnotify local folder watchers.
 type Scheduler struct {
 	db          *store.DB
 	runner      *Runner
@@ -26,6 +34,15 @@ type Scheduler struct {
 	watchCancel context.CancelFunc
 	ctx         context.Context
 	cancel      context.CancelFunc
+	subHooks    *SubscriptionHooks
+}
+
+// SetSubscriptionHooks registers subscription scheduler callbacks and must be followed by Reload/Start.
+func (s *Scheduler) SetSubscriptionHooks(h SubscriptionHooks) {
+	s.mu.Lock()
+	cp := h
+	s.subHooks = &cp
+	s.mu.Unlock()
 }
 
 func NewScheduler(db *store.DB, runner *Runner) *Scheduler {
@@ -144,6 +161,26 @@ func (s *Scheduler) reloadLocked() error {
 	_, _ = s.cron.AddFunc("17 4 * * *", func() {
 		s.db.PruneOldRecords()
 	})
+
+	// Subscription engine periodic hooks (respects global SchedulerRunning toggle)
+	if h := s.subHooks; h != nil {
+		if h.CheckDue != nil {
+			fn := h.CheckDue
+			_, _ = s.cron.AddFunc("*/10 * * * *", func() { fn(runCtx) })
+		}
+		if h.PollOffline != nil {
+			fn := h.PollOffline
+			_, _ = s.cron.AddFunc("*/3 * * * *", func() { fn(runCtx) })
+		}
+		if h.SyncSchedules != nil {
+			fn := h.SyncSchedules
+			_, _ = s.cron.AddFunc("30 4 * * *", func() { fn(runCtx) })
+		}
+		if h.HealthAudit != nil {
+			fn := h.HealthAudit
+			_, _ = s.cron.AddFunc("0 */6 * * *", func() { fn(runCtx) })
+		}
+	}
 
 	// Background offline storage health recovery probe
 	_, _ = s.cron.AddFunc("*/5 * * * *", func() {

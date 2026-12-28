@@ -1943,7 +1943,10 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 		return preSnap, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	tables := []string{"kv_config", "storages", "pipelines", "plugins", "media_assets", "deletion_queue", "file_states"}
+	tables := []string{
+		"kv_config", "storages", "pipelines", "plugins", "media_assets", "deletion_queue", "file_states",
+		"subscriptions", "subscription_sources", "subscription_episodes", "subscription_candidates", "subscription_offline_jobs", "tg_source_channels",
+	}
 	for _, tbl := range tables {
 		// Copy intersection of columns so older backups remain restorable across schema additions.
 		mainCols := make(map[string]bool)

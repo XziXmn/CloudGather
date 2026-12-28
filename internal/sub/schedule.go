@@ -1,0 +1,246 @@
+package sub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// ScheduleOverride allows manual release-time rules for shows whose TMDB calendar lags.
+type ScheduleOverride struct {
+	Days       []int  `json:"days"` // 1=Mon .. 7=Sun (or 0=Sun)
+	Time       string `json:"time"` // "12:00"
+	TZ         string `json:"tz"`   // "Asia/Shanghai"
+	DelayMin   int    `json:"delay_min"`
+	MaxEpisode int    `json:"max_episode"`
+}
+
+func ParseScheduleOverride(raw string) (ScheduleOverride, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "{}" {
+		return ScheduleOverride{}, false
+	}
+	var ov ScheduleOverride
+	if err := json.Unmarshal([]byte(s), &ov); err != nil {
+		return ScheduleOverride{}, false
+	}
+	if len(ov.Days) == 0 && ov.Time == "" && ov.DelayMin == 0 && ov.MaxEpisode == 0 {
+		return ScheduleOverride{}, false
+	}
+	return ov, true
+}
+
+func loadOverrideLoc(ov ScheduleOverride) *time.Location {
+	if tz := strings.TrimSpace(ov.TZ); tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
+func parseHHMM(raw string) (hour, min int) {
+	hour, min = 12, 0
+	p := strings.SplitN(strings.TrimSpace(raw), ":", 2)
+	if len(p) != 2 {
+		return
+	}
+	_, _ = fmt.Sscanf(p[0], "%d", &hour)
+	_, _ = fmt.Sscanf(p[1], "%d", &min)
+	if hour < 0 || hour > 23 {
+		hour = 12
+	}
+	if min < 0 || min > 59 {
+		min = 0
+	}
+	return
+}
+
+// nextOverrideAirTime returns the next scheduled release timestamp strictly after after.
+func nextOverrideAirTime(ov ScheduleOverride, after time.Time) time.Time {
+	loc := loadOverrideLoc(ov)
+	h, m := parseHHMM(ov.Time)
+	base := after.In(loc)
+	if len(ov.Days) == 0 {
+		cand := time.Date(base.Year(), base.Month(), base.Day(), h, m, 0, 0, loc)
+		if !cand.After(base) {
+			cand = cand.AddDate(0, 0, 1)
+		}
+		return cand
+	}
+	want := make(map[time.Weekday]bool)
+	for _, d := range ov.Days {
+		if d == 7 || d == 0 {
+			want[time.Sunday] = true
+		} else if d >= 1 && d <= 6 {
+			want[time.Weekday(d)] = true
+		}
+	}
+	for offset := 0; offset <= 14; offset++ {
+		day := base.AddDate(0, 0, offset)
+		if !want[day.Weekday()] {
+			continue
+		}
+		cand := time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, loc)
+		if cand.After(base) {
+			return cand
+		}
+	}
+	return base.Add(24 * time.Hour)
+}
+
+func parseEpisodeAirTime(raw string, ov ScheduleOverride) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	if d, err := time.Parse("2006-01-02", s); err == nil {
+		loc := loadOverrideLoc(ov)
+		h, m := parseHHMM(ov.Time)
+		return time.Date(d.Year(), d.Month(), d.Day(), h, m, 0, 0, loc), true
+	}
+	return time.Time{}, false
+}
+
+// SyncSubscriptionSchedule pulls episode release dates from TMDB/Bangumi (or applies manual override).
+func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscription) (engine.ShowScheduleInfo, error) {
+	sys, _ := db.GetSystemSettings()
+	var info engine.ShowScheduleInfo
+	var err error
+	if s.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+		info, err = engine.FetchTMDBShowSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, s.SeasonNum)
+	} else if s.BangumiID > 0 {
+		info, err = engine.FetchBangumiShowSchedule(ctx, db, sys.BangumiToken, sys.ProxyURL, s.BangumiID)
+	}
+	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
+	if len(info.Episodes) > 0 {
+		for _, ep := range info.Episodes {
+			st := "upcoming"
+			if t, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !time.Now().Before(t) {
+				st = "missing"
+			}
+			_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{
+				SubscriptionID: s.ID,
+				SeasonNum:      ep.Season,
+				EpisodeNum:     ep.Episode,
+				Title:          ep.Title,
+				AirDate:        ep.AirDate,
+				Status:         st,
+			})
+		}
+	} else if hasOv && ov.MaxEpisode > 0 {
+		// Seed episodes purely from manual schedule override when TMDB/Bangumi unavailable.
+		existing, _ := db.ListSubscriptionEpisodes(s.ID)
+		have := make(map[int]bool, len(existing))
+		for _, e := range existing {
+			have[e.EpisodeNum] = true
+		}
+		for ep := 1; ep <= ov.MaxEpisode; ep++ {
+			if have[ep] {
+				continue
+			}
+			_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{
+				SubscriptionID: s.ID,
+				SeasonNum:      s.SeasonNum,
+				EpisodeNum:     ep,
+				Status:         "upcoming",
+			})
+		}
+	}
+	return info, err
+}
+
+// Backoff durations for active release window retries (+30m -> +2h -> +6h -> +12h -> +24h -> +48h).
+var windowBackoffs = []time.Duration{
+	30 * time.Minute,
+	2 * time.Hour,
+	6 * time.Hour,
+	12 * time.Hour,
+	24 * time.Hour,
+	48 * time.Hour,
+}
+
+// ComputeNextCheck advances the subscription window state machine based on current episode ledger.
+func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now time.Time, showEnded bool) (windowState string, nextRetry int, nextCheck time.Time, shouldAlertMissing bool) {
+	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
+	delay := time.Duration(ov.DelayMin) * time.Minute
+	if delay < 0 {
+		delay = 0
+	}
+
+	hasMissing := false
+	hasUpcoming := false
+	allVerified := len(eps) > 0
+	var earliestUpcoming time.Time
+
+	for _, e := range eps {
+		if e.Status == "verified" {
+			continue
+		}
+		allVerified = false
+		if e.Status == "offline_pending" || e.Status == "saved" {
+			// Actively tracked by offline poller; check gently every 30m.
+			continue
+		}
+		airT, hasAir := parseEpisodeAirTime(e.AirDate, ov)
+		if hasAir {
+			triggerT := airT.Add(delay)
+			if !now.Before(triggerT) {
+				hasMissing = true
+			} else {
+				hasUpcoming = true
+				if earliestUpcoming.IsZero() || triggerT.Before(earliestUpcoming) {
+					earliestUpcoming = triggerT
+				}
+			}
+		} else if e.Status == "missing" {
+			hasMissing = true
+		} else {
+			hasUpcoming = true
+		}
+	}
+
+	if hasMissing {
+		idx := s.WindowRetryCount
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(windowBackoffs) {
+			// Over 48h missed -> switch to MISSING_ALERT daily retry.
+			shouldAlertMissing = s.WindowState != "MISSING_ALERT"
+			return "MISSING_ALERT", idx + 1, now.Add(24 * time.Hour), shouldAlertMissing
+		}
+		return "WINDOW_ACTIVE", idx + 1, now.Add(windowBackoffs[idx]), false
+	}
+
+	if allVerified && (showEnded || (hasOv && ov.MaxEpisode > 0 && len(eps) >= ov.MaxEpisode)) {
+		return "COMPLETED", 0, time.Time{}, false
+	}
+	if !earliestUpcoming.IsZero() {
+		state := "UPCOMING"
+		if len(eps) > 0 && !allVerified {
+			for _, e := range eps {
+				if e.Status == "verified" {
+					state = "CAUGHT_UP"
+					break
+				}
+			}
+		}
+		return state, 0, earliestUpcoming, false
+	}
+	if hasOv {
+		return "CAUGHT_UP", 0, nextOverrideAirTime(ov, now).Add(delay), false
+	}
+	if hasUpcoming {
+		return "UPCOMING", 0, now.Add(6 * time.Hour), false
+	}
+	return "CAUGHT_UP", 0, now.Add(12 * time.Hour), false
+}

@@ -1,0 +1,429 @@
+package sub
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// Candidate represents one discovered resource normalized across all discovery providers.
+type Candidate struct {
+	ID             string         `json:"id,omitempty"`
+	SubscriptionID string         `json:"subscriptionId,omitempty"`
+	Fingerprint    string         `json:"fingerprint"`
+	Origin         string         `json:"origin"` // old_share|old_detail|tg|hgeme
+	OriginRef      string         `json:"originRef"`
+	Kind           string         `json:"kind"` // share_guangya|share_123|magnet
+	Title          string         `json:"title"`
+	URL            string         `json:"url"`
+	PassCode       string         `json:"passCode,omitempty"`
+	InfoHash       string         `json:"infoHash,omitempty"`
+	ShareFileIDs   []string       `json:"shareFileIds,omitempty"`
+	Episodes       []int          `json:"episodes,omitempty"`
+	SeasonHint     int            `json:"seasonHint,omitempty"`
+	HasChineseSub  bool           `json:"hasChineseSub"`
+	QualityRank    int            `json:"qualityRank"` // 0=4K 1=1080P/高码/蓝光 2=720P 3=其他
+	SizeBytes      int64          `json:"sizeBytes,omitempty"`
+	Seeds          int            `json:"seeds"` // -1 = unknown
+	ActivityLabel  string         `json:"activityLabel,omitempty"`
+	Confidence     float64        `json:"confidence"`
+	Score          float64        `json:"score"`
+	RawMeta        map[string]any `json:"rawMeta,omitempty"`
+	DiscoveredAt   string         `json:"discoveredAt,omitempty"`
+}
+
+// SearchQuery describes a cross-source discovery request.
+type SearchQuery struct {
+	SubscriptionID string
+	Keyword        string
+	Aliases        []string
+	MediaType      string // tv|anime|variety|movie
+	SeasonNum      int
+	Year           int
+	AfterISO       string
+	Limit          int
+}
+
+// ProviderHealth summarizes the live availability of a discovery source.
+type ProviderHealth struct {
+	Name    string `json:"name"`
+	Healthy bool   `json:"healthy"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+// SearchProvider is the pluggable discovery slot implemented by TGSearchProvider and HgemeProvider.
+type SearchProvider interface {
+	Name() string
+	Search(ctx context.Context, q SearchQuery) ([]Candidate, error)
+	Health(ctx context.Context) ProviderHealth
+}
+
+var (
+	reZhCNKeywords  = regexp.MustCompile(`(?:中字|简中|繁中|双字|双语|简体|繁体|特效字幕|内嵌中字|内封中字|国语|粤语|国粤|官中|汉化)`)
+	reZhENBoundary  = regexp.MustCompile(`(?i)\b(?:chs|cht|chi|sc|tc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb)\b`)
+	reQuality4K     = regexp.MustCompile(`(?i)(?:2160p|4k|uhd)`)
+	reQuality1080P  = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
+	reQuality720P   = regexp.MustCompile(`(?i)(?:720p)`)
+	reJunkName      = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
+	reEpRange       = regexp.MustCompile(`(?i)(?:EP?|第)\s*0*(\d{1,3})\s*[-~至到]\s*0*(\d{1,3})\s*(?:[集话話期])?`)
+	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,3})(?:\s*[-~E]\s*0*(\d{1,3}))?`)
+	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:[-~](\d{2,3}))?(?:$|[\s._\-\)\]])`)
+	reEpUpdateTo    = regexp.MustCompile(`(?:更新?至|更至|全)\s*0*(\d{1,3})\s*(?:[集话話期])?`)
+	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,3})\s*[集话話期]|(?:^|[\s._\-\(\[])E[Pp]?\s*0*(\d{1,3})(?:$|[\s._\-\)\]]))`)
+	reSeasonHint    = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
+	reVideoFileExts = map[string]bool{
+		".mkv": true, ".mp4": true, ".mov": true, ".avi": true, ".ts": true,
+		".m2ts": true, ".iso": true, ".flv": true, ".wmv": true, ".webm": true, ".rmvb": true,
+	}
+	reBTIH = regexp.MustCompile(`(?i)urn:btih:([A-Za-z0-9]{32,40})`)
+)
+
+// IsVideoFileName reports whether name carries a supported video extension.
+func IsVideoFileName(name string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	return reVideoFileExts[ext]
+}
+
+// IsJunkMediaName filters promotional files, samples, installers, and non-video clutter.
+func IsJunkMediaName(name string) bool {
+	t := strings.TrimSpace(name)
+	if t == "" {
+		return true
+	}
+	return reJunkName.MatchString(t)
+}
+
+// DetectChineseSub checks Chinese subtitle/audio markers with word boundaries so English words never false-match.
+func DetectChineseSub(text string) bool {
+	return reZhCNKeywords.MatchString(text) || reZhENBoundary.MatchString(text)
+}
+
+// DetectQualityRank maps resolution/source labels to 0=4K, 1=1080P/BluRay/HQ, 2=720P, 3=other.
+func DetectQualityRank(text string) int {
+	switch {
+	case reQuality4K.MatchString(text):
+		return 0
+	case reQuality1080P.MatchString(text):
+		return 1
+	case reQuality720P.MatchString(text):
+		return 2
+	default:
+		return 3
+	}
+}
+
+// ActivityLabel converts magnet seed counts into human-readable tiers matching hgeme_search.py.
+func ActivityLabel(seeds int) string {
+	switch {
+	case seeds >= 100:
+		return "极活跃"
+	case seeds >= 20:
+		return "高活跃"
+	case seeds >= 5:
+		return "中活跃"
+	case seeds >= 1:
+		return "低活跃"
+	case seeds == 0:
+		return "无做种"
+	default:
+		return "活跃度未知"
+	}
+}
+
+// ExtractInfoHash extracts a normalized lowercase BTIH hash from a magnet URL.
+func ExtractInfoHash(magnetURL string) string {
+	m := reBTIH.FindStringSubmatch(magnetURL)
+	if len(m) == 2 {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+// ShortHash8 returns the first 8 hex chars of SHA-256 for deterministic fingerprints.
+func ShortHash8(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+func parseCNSeason(s string) int {
+	if n, err := strconv.Atoi(s); err == nil {
+		return n
+	}
+	switch s {
+	case "一":
+		return 1
+	case "二":
+		return 2
+	case "三":
+		return 3
+	case "四":
+		return 4
+	case "五":
+		return 5
+	case "六":
+		return 6
+	case "七":
+		return 7
+	case "八":
+		return 8
+	case "九":
+		return 9
+	case "十":
+		return 10
+	default:
+		return 0
+	}
+}
+
+// ExtractSeasonHint parses a season number from a post or filename, returning 0 when unspecified.
+func ExtractSeasonHint(text string) int {
+	m := reSeasonHint.FindStringSubmatch(text)
+	if len(m) == 0 {
+		return 0
+	}
+	if m[1] != "" {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+			return n
+		}
+	}
+	if m[2] != "" {
+		return parseCNSeason(m[2])
+	}
+	if m[3] != "" {
+		if n, err := strconv.Atoi(m[3]); err == nil && n >= 0 && n <= 99 {
+			return n
+		}
+	}
+	return 0
+}
+
+// ExtractEpisodes extracts deduplicated ascending episode numbers from filenames or TG post text.
+func ExtractEpisodes(text string) []int {
+	seen := make(map[int]bool)
+	add := func(n int) {
+		if n > 0 && n <= 2000 {
+			seen[n] = true
+		}
+	}
+	addRange := func(a, b int) {
+		if a <= 0 || b < a || b-a > 200 {
+			return
+		}
+		for i := a; i <= b; i++ {
+			add(i)
+		}
+	}
+	for _, m := range reEpSE.FindAllStringSubmatch(text, -1) {
+		e1, _ := strconv.Atoi(m[2])
+		if m[3] != "" {
+			e2, _ := strconv.Atoi(m[3])
+			addRange(e1, e2)
+		} else {
+			add(e1)
+		}
+	}
+	for _, m := range reEpX.FindAllStringSubmatch(text, -1) {
+		e1, _ := strconv.Atoi(m[2])
+		if m[3] != "" {
+			e2, _ := strconv.Atoi(m[3])
+			addRange(e1, e2)
+		} else {
+			add(e1)
+		}
+	}
+	for _, m := range reEpRange.FindAllStringSubmatch(text, -1) {
+		a, _ := strconv.Atoi(m[1])
+		b, _ := strconv.Atoi(m[2])
+		addRange(a, b)
+	}
+	for _, m := range reEpUpdateTo.FindAllStringSubmatch(text, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			if strings.Contains(m[0], "全") || strings.Contains(m[0], "更") {
+				addRange(1, n)
+			} else {
+				add(n)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		for _, m := range reEpSingle.FindAllStringSubmatch(text, -1) {
+			raw := m[1]
+			if raw == "" {
+				raw = m[2]
+			}
+			if n, err := strconv.Atoi(raw); err == nil {
+				add(n)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func minQualityMaxRank(minQ string) int {
+	switch strings.ToLower(strings.TrimSpace(minQ)) {
+	case "4k", "2160p":
+		return 0
+	case "1080p", "1080":
+		return 1
+	case "720p", "720":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func normalizeMatchText(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// ComputeConfidence estimates [0..1] title/year/season/episode match confidence for a candidate.
+func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) float64 {
+	hay := normalizeMatchText(c.Title)
+	titleHit := false
+	if sub.Title != "" && strings.Contains(hay, normalizeMatchText(sub.Title)) {
+		titleHit = true
+	}
+	if !titleHit {
+		for _, al := range sub.Aliases {
+			if strings.TrimSpace(al) != "" && strings.Contains(hay, normalizeMatchText(al)) {
+				titleHit = true
+				break
+			}
+		}
+	}
+	if !titleHit && c.Origin == "old_share" {
+		// Already bound old share inherits strong title trust.
+		titleHit = true
+	}
+	if !titleHit {
+		return 0.25
+	}
+	conf := 0.72
+	if sub.SeasonNum > 0 && c.SeasonHint > 0 {
+		if c.SeasonHint == sub.SeasonNum {
+			conf += 0.12
+		} else {
+			return 0.30
+		}
+	}
+	if sub.Year > 0 && strings.Contains(hay, strconv.Itoa(sub.Year)) {
+		conf += 0.05
+	}
+	if len(missingEps) > 0 && len(c.Episodes) > 0 {
+		missSet := make(map[int]bool, len(missingEps))
+		for _, e := range missingEps {
+			missSet[e] = true
+		}
+		hit := false
+		for _, e := range c.Episodes {
+			if missSet[e] {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			conf += 0.10
+		} else {
+			conf -= 0.20
+		}
+	} else if c.Origin == "old_share" {
+		conf += 0.14
+	}
+	if c.HasChineseSub {
+		conf += 0.05
+	}
+	if conf > 1.0 {
+		conf = 1.0
+	}
+	if conf < 0 {
+		conf = 0
+	}
+	return conf
+}
+
+// ScoreAndRankCandidates filters candidates against subscription preferences and sorts deterministically.
+func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Candidate) []Candidate {
+	maxQR := minQualityMaxRank(sub.MinQuality)
+	missSet := make(map[int]bool, len(missingEps))
+	for _, e := range missingEps {
+		missSet[e] = true
+	}
+	out := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		if IsJunkMediaName(c.Title) {
+			continue
+		}
+		if c.QualityRank == 0 && !reQuality4K.MatchString(c.Title) {
+			c.QualityRank = DetectQualityRank(c.Title)
+		}
+		if c.ActivityLabel == "" {
+			c.ActivityLabel = ActivityLabel(c.Seeds)
+		}
+		if sub.ZhOnly && !c.HasChineseSub && c.Origin != "old_share" {
+			continue
+		}
+		if c.QualityRank > maxQR {
+			continue
+		}
+		if c.Kind == "magnet" && sub.MinSeeds > 0 && c.Seeds >= 0 && c.Seeds < sub.MinSeeds {
+			continue
+		}
+		c.Confidence = ComputeConfidence(sub, missingEps, c)
+		if c.Confidence < 0.45 {
+			continue
+		}
+		// Channel cost bonus: old share > new cloud share > magnet offline
+		originScore := 0.0
+		switch {
+		case c.Origin == "old_share":
+			originScore = 40.0
+		case c.Kind == "share_guangya" || c.Kind == "share_123":
+			originScore = 25.0
+		default:
+			originScore = 5.0
+		}
+		epHitCount := 0
+		for _, e := range c.Episodes {
+			if missSet[e] {
+				epHitCount++
+			}
+		}
+		zhBonus := 0.0
+		if c.HasChineseSub {
+			zhBonus = 20.0
+		}
+		qualityScore := float64(3-c.QualityRank) * 8.0
+		seedScore := 0.0
+		if c.Seeds > 0 {
+			if c.Seeds > 100 {
+				seedScore = 10.0
+			} else {
+				seedScore = float64(c.Seeds) / 10.0
+			}
+		}
+		c.Score = originScore + zhBonus + qualityScore + seedScore + float64(epHitCount)*5.0 + c.Confidence*10.0
+		out = append(out, c)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].QualityRank < out[j].QualityRank
+	})
+	return out
+}

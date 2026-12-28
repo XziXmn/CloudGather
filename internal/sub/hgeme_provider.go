@@ -1,0 +1,277 @@
+package sub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// CmdRunnerFunc abstracts subprocess execution so HgemeProvider is deterministically testable offline.
+type CmdRunnerFunc func(ctx context.Context, name string, args ...string) (stdout, stderr []byte, exitCode int, err error)
+
+func defaultCmdRunner(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return outBuf.Bytes(), errBuf.Bytes(), exitCode, err
+}
+
+// HgemeProvider executes the local hgeme_search.py script serially with an anti-bot circuit breaker.
+type HgemeProvider struct {
+	db        *store.DB
+	cmdRunner CmdRunnerFunc
+	onTrip    func(reason string, cooldown time.Duration)
+	minGap    time.Duration
+	nowFn     func() time.Time
+
+	mu          sync.Mutex
+	lastRunAt   time.Time
+	tripCount   int
+	openUntil   time.Time
+	lastTripMsg string
+}
+
+func NewHgemeProvider(db *store.DB, onTrip func(reason string, cooldown time.Duration)) *HgemeProvider {
+	return &HgemeProvider{
+		db:        db,
+		cmdRunner: defaultCmdRunner,
+		onTrip:    onTrip,
+		minGap:    3 * time.Second,
+		nowFn:     time.Now,
+	}
+}
+
+func (h *HgemeProvider) Name() string { return "hgeme" }
+
+func (h *HgemeProvider) Health(_ context.Context) ProviderHealth {
+	sys, _ := h.db.GetSystemSettings()
+	script := strings.TrimSpace(sys.HgemeScriptPath)
+	if script == "" {
+		return ProviderHealth{Name: h.Name(), Healthy: false, Detail: "未配置 hgeme_search.py 路径"}
+	}
+	if _, err := os.Stat(script); err != nil {
+		return ProviderHealth{Name: h.Name(), Healthy: false, Detail: "脚本文件不存在"}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.nowFn().Before(h.openUntil) {
+		return ProviderHealth{Name: h.Name(), Healthy: false, Detail: "反爬熔断冷却中：" + h.lastTripMsg}
+	}
+	return ProviderHealth{Name: h.Name(), Healthy: true, Detail: "就绪"}
+}
+
+func (h *HgemeProvider) tripCircuit(reason string) {
+	h.tripCount++
+	cool := 30 * time.Minute
+	if h.tripCount >= 2 {
+		cool = 60 * time.Minute
+	}
+	h.openUntil = h.nowFn().Add(cool)
+	h.lastTripMsg = reason
+	if h.onTrip != nil {
+		h.onTrip(reason, cool)
+	}
+}
+
+func hgemeKindArg(mediaType string) string {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "movie":
+		return "mv"
+	case "anime":
+		return "ac"
+	case "tv", "variety":
+		return "tv"
+	default:
+		return "all"
+	}
+}
+
+func parseSeedsAny(v any) int {
+	switch tv := v.(type) {
+	case float64:
+		return int(tv)
+	case int:
+		return tv
+	case string:
+		t := strings.TrimSpace(tv)
+		if t == "" || t == "未知" {
+			return -1
+		}
+		if n, err := strconv.Atoi(t); err == nil {
+			return n
+		}
+	}
+	return -1
+}
+
+type hgemeJSONResult struct {
+	Title       string `json:"title"`
+	URL         string `json:"url"`
+	State       string `json:"state"`
+	PanItems    []struct {
+		Provider string `json:"provider"`
+		Name     string `json:"name"`
+		URL      string `json:"url"`
+		Code     string `json:"code"`
+		Pwd      string `json:"pwd"`
+	} `json:"pan_items"`
+	MagnetItems []struct {
+		Name   string `json:"name"`
+		Magnet string `json:"magnet"`
+		Size   string `json:"size"`
+		Seeds  any    `json:"seeds"`
+	} `json:"magnet_items"`
+}
+
+func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, error) {
+	sys, _ := h.db.GetSystemSettings()
+	script := strings.TrimSpace(sys.HgemeScriptPath)
+	if script == "" {
+		return nil, nil
+	}
+
+	// Strictly serialize all hgeme calls (concurrency = 1) with circuit breaker and >=3s interval.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.nowFn()
+	if now.Before(h.openUntil) {
+		return nil, fmt.Errorf("hgeme 熔断冷却中（剩余 %s）：%s", h.openUntil.Sub(now).Round(time.Second), h.lastTripMsg)
+	}
+	if !h.lastRunAt.IsZero() && h.minGap > 0 {
+		wait := h.minGap - now.Sub(h.lastRunAt)
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	h.lastRunAt = h.nowFn()
+
+	limit := q.Limit
+	if limit <= 0 || limit > 10 {
+		limit = 5
+	}
+	args := []string{script, q.Keyword, "--json", "--pan", "guangya,123,magnet", "--kind", hgemeKindArg(q.MediaType), "--limit", strconv.Itoa(limit)}
+	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	stdout, stderr, exitCode, err := h.cmdRunner(runCtx, "python3", args...)
+	errText := strings.ToLower(string(stderr))
+	if exitCode == 2 || strings.Contains(errText, "anti_bot") || strings.Contains(errText, "rate_limited") {
+		h.tripCircuit("检测到 anti_bot / rate_limited（exit=" + strconv.Itoa(exitCode) + "）")
+		return nil, fmt.Errorf("hgeme 触发反爬保护，已进入熔断冷却")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("hgeme 执行失败（exit=%d）", exitCode)
+	}
+	var results []hgemeJSONResult
+	if uerr := json.Unmarshal(bytes.TrimSpace(stdout), &results); uerr != nil {
+		return nil, fmt.Errorf("hgeme 输出 JSON 解析失败")
+	}
+
+	var out []Candidate
+	for _, r := range results {
+		st := strings.ToLower(strings.TrimSpace(r.State))
+		if st == "anti_bot" || st == "rate_limited" {
+			h.tripCircuit("JSON state=" + st)
+			return out, fmt.Errorf("hgeme 触发反爬保护，已进入熔断冷却")
+		}
+		originRef := "hgeme:" + r.URL
+		for _, pi := range r.PanItems {
+			u := strings.TrimSpace(pi.URL)
+			if u == "" {
+				continue
+			}
+			kind := ""
+			lowP := strings.ToLower(pi.Provider)
+			lowU := strings.ToLower(u)
+			if lowP == "guangya" || strings.Contains(lowU, "guangyapan.com") {
+				kind = "share_guangya"
+			} else if lowP == "123" || strings.Contains(lowU, "123pan") || strings.Contains(lowU, "123684") || strings.Contains(lowU, "123865") || strings.Contains(lowU, "123912") {
+				kind = "share_123"
+			} else {
+				continue
+			}
+			title := strings.TrimSpace(pi.Name)
+			if title == "" {
+				title = r.Title
+			}
+			pass := strings.TrimSpace(pi.Code)
+			if pass == "" {
+				pass = strings.TrimSpace(pi.Pwd)
+			}
+			out = append(out, Candidate{
+				SubscriptionID: q.SubscriptionID,
+				Fingerprint:    "hgeme:" + ShortHash8(r.URL+"|"+u),
+				Origin:         "hgeme",
+				OriginRef:      originRef,
+				Kind:           kind,
+				Title:          title,
+				URL:            u,
+				PassCode:       pass,
+				Episodes:       ExtractEpisodes(title + " " + r.Title),
+				SeasonHint:     ExtractSeasonHint(title + " " + r.Title),
+				HasChineseSub:  DetectChineseSub(title + " " + r.Title),
+				QualityRank:    DetectQualityRank(title),
+				Seeds:          -1,
+				ActivityLabel:  ActivityLabel(-1),
+			})
+		}
+		for _, mi := range r.MagnetItems {
+			mag := strings.TrimSpace(mi.Magnet)
+			if mag == "" {
+				continue
+			}
+			ih := ExtractInfoHash(mag)
+			title := strings.TrimSpace(mi.Name)
+			if title == "" {
+				title = r.Title
+			}
+			seeds := parseSeedsAny(mi.Seeds)
+			fpKey := ih
+			if fpKey == "" {
+				fpKey = ShortHash8(mag)
+			}
+			out = append(out, Candidate{
+				SubscriptionID: q.SubscriptionID,
+				Fingerprint:    "mag:" + fpKey,
+				Origin:         "hgeme",
+				OriginRef:      originRef,
+				Kind:           "magnet",
+				Title:          title,
+				URL:            mag,
+				InfoHash:       ih,
+				Episodes:       ExtractEpisodes(title + " " + r.Title),
+				SeasonHint:     ExtractSeasonHint(title + " " + r.Title),
+				HasChineseSub:  DetectChineseSub(title + " " + r.Title),
+				QualityRank:    DetectQualityRank(title),
+				Seeds:          seeds,
+				ActivityLabel:  ActivityLabel(seeds),
+			})
+		}
+	}
+	h.tripCount = 0
+	return out, nil
+}

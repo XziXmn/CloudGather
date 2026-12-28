@@ -174,6 +174,13 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`)
 
+	// Re-ensure subscription indexes on upgraded databases (schemaSQL already executes CREATE TABLE IF NOT EXISTS).
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_subs_due ON subscriptions(status, next_check_at)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_sources_sub ON subscription_sources(subscription_id, status)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
+
 	// Recover stale 'running' or 'queued' rows left over after an ungraceful shutdown/crash.
 	now := nowISO()
 	_, _ = d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status IN ('running', 'queued')`, now)
@@ -662,6 +669,15 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 		}
 		if strings.TrimSpace(s.MetaAIAPIKey) == "" && prev.MetaAIAPIKey != "" {
 			s.MetaAIAPIKey = prev.MetaAIAPIKey
+		}
+		if strings.TrimSpace(s.TgBridgeToken) == "" && prev.TgBridgeToken != "" {
+			s.TgBridgeToken = prev.TgBridgeToken
+		}
+		if strings.TrimSpace(s.TgIngestSecret) == "" && prev.TgIngestSecret != "" {
+			s.TgIngestSecret = prev.TgIngestSecret
+		}
+		if strings.TrimSpace(s.NotifyTGBotToken) == "" && prev.NotifyTGBotToken != "" {
+			s.NotifyTGBotToken = prev.NotifyTGBotToken
 		}
 		if strings.TrimSpace(s.WebhookToken) == "" && prev.WebhookToken != "" {
 			s.WebhookToken = prev.WebhookToken

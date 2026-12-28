@@ -1570,8 +1570,107 @@ func detectArtworkExt(data []byte, contentType, rawURL string) string {
 	if strings.Contains(ct, "webp") || strings.HasSuffix(strings.ToLower(rawURL), ".webp") {
 		return ".webp"
 	}
-	if strings.Contains(ct, "jpeg") || strings.Contains(ct, "jpg") {
+	if strings.Contains(ct, "jpeg") || strings.HasSuffix(strings.ToLower(rawURL), ".jpg") {
 		return ".jpg"
 	}
 	return ""
+}
+
+// ScheduleEpisodeItem represents one episode's air date for subscription scheduling.
+type ScheduleEpisodeItem struct {
+	Season  int    `json:"season"`
+	Episode int    `json:"episode"`
+	Title   string `json:"title"`
+	AirDate string `json:"airDate"`
+}
+
+// ShowScheduleInfo summarizes a show's airing status and episode release calendar.
+type ShowScheduleInfo struct {
+	Status        string                `json:"status"` // Returning Series|Ended|Canceled|airing|completed
+	TotalEpisodes int                   `json:"totalEpisodes"`
+	NextAirDate   string                `json:"nextAirDate,omitempty"`
+	NextSeason    int                   `json:"nextSeason,omitempty"`
+	NextEpisode   int                   `json:"nextEpisode,omitempty"`
+	Episodes      []ScheduleEpisodeItem `json:"episodes"`
+}
+
+// FetchTMDBShowSchedule retrieves TV status and season episode air dates via existing cached clients.
+func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, proxyURL string, tmdbID, seasonNum int) (ShowScheduleInfo, error) {
+	if strings.TrimSpace(apiKey) == "" || tmdbID <= 0 {
+		return ShowScheduleInfo{}, fmt.Errorf("missing TMDB key or id")
+	}
+	if seasonNum < 0 {
+		seasonNum = 1
+	}
+	tv, err := FetchTMDBTVFull(ctx, db, apiKey, lang, proxyURL, "balanced", tmdbID, 0)
+	if err != nil {
+		return ShowScheduleInfo{}, err
+	}
+	sm, err := FetchTMDBSeasonFull(ctx, db, apiKey, lang, proxyURL, "balanced", tmdbID, seasonNum)
+	if err != nil {
+		return ShowScheduleInfo{}, err
+	}
+	info := ShowScheduleInfo{
+		Status:        tv.Status,
+		TotalEpisodes: len(sm.Episodes),
+		Episodes:      make([]ScheduleEpisodeItem, 0, len(sm.Episodes)),
+	}
+	epNums := make([]int, 0, len(sm.Episodes))
+	for n := range sm.Episodes {
+		epNums = append(epNums, n)
+	}
+	sort.Ints(epNums)
+	today := time.Now().Format("2006-01-02")
+	for _, n := range epNums {
+		ep := sm.Episodes[n]
+		info.Episodes = append(info.Episodes, ScheduleEpisodeItem{
+			Season:  seasonNum,
+			Episode: ep.Episode,
+			Title:   ep.Title,
+			AirDate: ep.Aired,
+		})
+		if info.NextAirDate == "" && ep.Aired != "" && ep.Aired >= today {
+			info.NextAirDate = ep.Aired
+			info.NextSeason = seasonNum
+			info.NextEpisode = ep.Episode
+		}
+	}
+	return info, nil
+}
+
+// FetchBangumiShowSchedule retrieves anime episode air dates via Bangumi v0 episodes API.
+func FetchBangumiShowSchedule(ctx context.Context, db *store.DB, token, proxyURL string, subjectID int) (ShowScheduleInfo, error) {
+	if subjectID <= 0 {
+		return ShowScheduleInfo{}, fmt.Errorf("invalid bangumi subject id")
+	}
+	norm, _, err := FetchBangumiEpisodes(ctx, db, token, proxyURL, subjectID)
+	if err != nil {
+		return ShowScheduleInfo{}, err
+	}
+	info := ShowScheduleInfo{
+		Status:        "airing",
+		TotalEpisodes: len(norm),
+		Episodes:      make([]ScheduleEpisodeItem, 0, len(norm)),
+	}
+	epNums := make([]int, 0, len(norm))
+	for n := range norm {
+		epNums = append(epNums, n)
+	}
+	sort.Ints(epNums)
+	today := time.Now().Format("2006-01-02")
+	for _, n := range epNums {
+		ep := norm[n]
+		info.Episodes = append(info.Episodes, ScheduleEpisodeItem{
+			Season:  ep.Season,
+			Episode: ep.Episode,
+			Title:   ep.Title,
+			AirDate: ep.Aired,
+		})
+		if info.NextAirDate == "" && ep.Aired != "" && ep.Aired >= today {
+			info.NextAirDate = ep.Aired
+			info.NextSeason = ep.Season
+			info.NextEpisode = ep.Episode
+		}
+	}
+	return info, nil
 }

@@ -479,6 +479,16 @@ type SystemSettings struct {
 	DefaultMaxDeletePct      int    `json:"defaultMaxDeletePct"`
 	DefaultMinFileCount      int    `json:"defaultMinFileCount"`
 	DefaultGraceRuns         int    `json:"defaultGraceRuns"`
+	// Subscription discovery (TG bridge / hgeme) & outbound quiet notifier
+	TgBridgeURL      string `json:"tgBridgeUrl,omitempty"`
+	TgBridgeToken    string `json:"tgBridgeToken,omitempty"`
+	TgIngestSecret   string `json:"tgIngestSecret,omitempty"`
+	HgemeScriptPath  string `json:"hgemeScriptPath,omitempty"`
+	NotifyWebhookURL string `json:"notifyWebhookUrl,omitempty"`
+	NotifyMuseURL    string `json:"notifyMuseUrl,omitempty"`
+	NotifyMuseChatID string `json:"notifyMuseChatId,omitempty"`
+	NotifyTGBotToken string `json:"notifyTgBotToken,omitempty"`
+	NotifyTGChatID   string `json:"notifyTgChatId,omitempty"`
 }
 
 // DefaultMediaWarpSettings returns sane defaults for MediaWarp.
