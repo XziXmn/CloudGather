@@ -830,12 +830,25 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
+		ID: "metadata.cache_clear", Domain: "media", Summary: "清空持久化元数据刮削缓存（TMDB/Bangumi/Fanart）", Perm: bus.PermConfig,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			cleared, err := s.DB.ClearMetadataCache()
+			if err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "元数据缓存", fmt.Sprintf("清空了 %d 条元数据缓存", cleared), "metadata.cache_clear", nil)
+			return map[string]any{"cleared": cleared, "remaining": 0}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
 		ID: "settings.get", Domain: "system", Summary: "读取全局脱敏系统设置", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			sys, err := s.DB.GetSystemSettings()
 			sys.AdminPassword = ""
 			sys.TmdbAPIKey = ""
 			sys.BangumiToken = ""
+			sys.FanartAPIKey = ""
+			sys.MetaAIAPIKey = ""
 			sys.WebhookToken = "[REDACTED]"
 			return sys, err
 		},
@@ -863,7 +876,7 @@ func (s *Server) registerExtendedBusOps() {
 					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") {
 					continue
 				}
-				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") {
+				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") || strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") {
 					var sv string
 					if err := json.Unmarshal(v, &sv); err != nil || strings.TrimSpace(sv) == "" {
 						continue
@@ -898,6 +911,8 @@ func (s *Server) registerExtendedBusOps() {
 			in.AdminPassword = ""
 			in.TmdbAPIKey = ""
 			in.BangumiToken = ""
+			in.FanartAPIKey = ""
+			in.MetaAIAPIKey = ""
 			in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
 			in.WebhookToken = "[REDACTED]"
 			return in, nil

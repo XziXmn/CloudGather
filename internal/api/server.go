@@ -502,6 +502,19 @@ func (s *Server) Handler() http.Handler {
 
 	// System settings, webhooks, backups, migration & diagnostics
 	mux.HandleFunc("/api/v2/settings", s.handleSettings)
+	mux.HandleFunc("/api/v2/metadata/cache/clear", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		cleared, err := s.DB.ClearMetadataCache()
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "元数据缓存", fmt.Sprintf("清空了 %d 条元数据缓存", cleared), "metadata.cache_clear", nil)
+		writeJSON(w, 200, map[string]any{"cleared": cleared, "remaining": 0})
+	})
 	mux.HandleFunc("/api/v2/webhook/reset", s.handleWebhookReset)
 	mux.HandleFunc("/api/v2/webhook/test", s.handleWebhookTest)
 	mux.HandleFunc("/api/v2/webhook/userscript.user.js", s.handleUserscript)
@@ -668,10 +681,14 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	sys, _ := s.DB.GetSystemSettings()
 	hasTmdbKey := sys.TmdbAPIKey != ""
 	hasBangumiToken := sys.BangumiToken != ""
+	hasFanartKey := sys.FanartAPIKey != ""
+	hasMetaAiKey := sys.MetaAIAPIKey != ""
 	hasAdminPass := sys.AdminPassword != ""
 	sys.AdminPassword = ""
 	sys.TmdbAPIKey = ""
 	sys.BangumiToken = ""
+	sys.FanartAPIKey = ""
+	sys.MetaAIAPIKey = ""
 	sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
 	mw, _ := s.DB.GetMediaWarpSettings()
 	mwPublic := mw
@@ -700,9 +717,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"backups":         backups,
 		"mediaServers":    servers,
 		"settings":        sys,
-		"hasTmdbKey":      hasTmdbKey,
-		"hasBangumiToken": hasBangumiToken,
-		"hasAdminPass":    hasAdminPass,
+		"hasTmdbKey":         hasTmdbKey,
+		"hasBangumiToken":    hasBangumiToken,
+		"hasFanartKey":       hasFanartKey,
+		"hasMetaAiKey":       hasMetaAiKey,
+		"metadataCacheCount": s.DB.CountMetadataCache(),
+		"hasAdminPass":       hasAdminPass,
 		"mediawarp":    mwPublic,
 		"mediawarpStats": s.MediaWarp.Stats(),
 		"sampleUrl":    s.MediaWarp.BuildSampleURL(mw),
@@ -1455,6 +1475,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		sys.AdminPassword = ""
 		sys.TmdbAPIKey = ""
 		sys.BangumiToken = ""
+		sys.FanartAPIKey = ""
+		sys.MetaAIAPIKey = ""
 		sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
 		writeJSON(w, 200, sys)
 		return
@@ -1536,6 +1558,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	in.AdminPassword = ""
 	in.TmdbAPIKey = ""
 	in.BangumiToken = ""
+	in.FanartAPIKey = ""
+	in.MetaAIAPIKey = ""
 	in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
 	writeJSON(w, 200, in)
 }

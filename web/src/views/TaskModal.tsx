@@ -1486,31 +1486,81 @@ export function TaskModal() {
 
         {activeNodeObj.type === 'metadata_scrape' && (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-2.5">
-              <KSelect value={activeNodeObj.config.source || 'tmdb'} onValueChange={v => updateCfg({ source: v })} options={[{ value: 'tmdb', label: 'TMDB' }, { value: 'bangumi', label: 'Bangumi' }]} />
-              <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }, { value: 'ja-JP', label: '日文' }, { value: 'en-US', label: '英文' }]} />
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <KSelect
+                value={activeNodeObj.config.source || 'tmdb'}
+                onValueChange={v => updateCfg({ source: v })}
+                options={[
+                  { value: 'tmdb', label: 'TMDB' },
+                  { value: 'bangumi', label: 'Bangumi' },
+                  { value: 'hybrid', label: 'TMDB + Bangumi 联合' },
+                ]}
+              />
+              <KSelect
+                value={activeNodeObj.config.lang || 'zh-CN'}
+                onValueChange={v => updateCfg({ lang: v })}
+                options={[
+                  { value: 'zh-CN', label: '简体中文' },
+                  { value: 'zh-TW', label: '繁体中文' },
+                  { value: 'ja-JP', label: '日文' },
+                  { value: 'en-US', label: '英文' },
+                ]}
+              />
             </div>
+            <KSelect
+              value={activeNodeObj.config.imageQuality || 'original'}
+              onValueChange={v => updateCfg({ imageQuality: v })}
+              options={[
+                { value: 'original', label: '图片画质：原图 (original)' },
+                { value: 'balanced', label: '图片画质：均衡省空间 (balanced)' },
+              ]}
+            />
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-              <SwitchRow title="写入标准 NFO 文件" checked={activeNodeObj.config.writeNfo !== false} onCheckedChange={v => updateCfg({ writeNfo: v })} />
-              <SwitchRow title="下载海报封面" checked={activeNodeObj.config.downloadPoster !== false} onCheckedChange={v => updateCfg({ downloadPoster: v })} />
+              <SwitchRow title="写入标准全字段 NFO（无 CDATA）" checked={activeNodeObj.config.writeNfo !== false} onCheckedChange={v => updateCfg({ writeNfo: v })} />
+              <SwitchRow title="下载海报 (poster.jpg)" checked={activeNodeObj.config.downloadPoster !== false} onCheckedChange={v => updateCfg({ downloadPoster: v })} />
+              <SwitchRow title="下载背景图 (fanart.jpg)" checked={activeNodeObj.config.downloadFanart !== false} onCheckedChange={v => updateCfg({ downloadFanart: v })} />
+              <SwitchRow title="下载透明 Logo (clearlogo.png)" checked={activeNodeObj.config.downloadClearlogo !== false} onCheckedChange={v => updateCfg({ downloadClearlogo: v })} />
+              <SwitchRow title="下载季海报 (seasonXX-poster.jpg)" checked={activeNodeObj.config.downloadSeasonPoster !== false} onCheckedChange={v => updateCfg({ downloadSeasonPoster: v })} />
+              <SwitchRow title="下载单集剧照 (-thumb.jpg)" checked={activeNodeObj.config.downloadEpisodeThumb !== false} onCheckedChange={v => updateCfg({ downloadEpisodeThumb: v })} />
               <SwitchRow title="保留已有刮削不覆盖" checked={activeNodeObj.config.keepExisting !== false} onCheckedChange={v => updateCfg({ keepExisting: v })} />
             </div>
             <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
-              TMDB / Bangumi 密钥与代理请在「插件 → 媒体刮削」中统一管理。
+              TMDB / Bangumi / Fanart.tv 密钥与代理请在「插件 → 媒体刮削」中统一管理。
             </div>
           </div>
         )}
 
         {activeNodeObj.type === 'metadata_complete' && (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-2.5">
-              <KSelect value={activeNodeObj.config.source || 'tmdb'} onValueChange={v => updateCfg({ source: v })} options={[{ value: 'tmdb', label: 'TMDB' }, { value: 'bangumi', label: 'Bangumi' }]} />
-              <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文' }, { value: 'zh-TW', label: '繁体中文' }, { value: 'ja-JP', label: '日文' }, { value: 'en-US', label: '英文' }]} />
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <KSelect
+                value={activeNodeObj.config.source || 'tmdb'}
+                onValueChange={v => updateCfg({ source: v })}
+                options={[
+                  { value: 'tmdb', label: 'TMDB' },
+                  { value: 'bangumi', label: 'Bangumi' },
+                  { value: 'hybrid', label: 'TMDB + Bangumi 联合' },
+                ]}
+              />
+              <KSelect
+                value={activeNodeObj.config.lang || 'zh-CN'}
+                onValueChange={v => updateCfg({ lang: v })}
+                options={[
+                  { value: 'zh-CN', label: '简体中文' },
+                  { value: 'zh-TW', label: '繁体中文' },
+                  { value: 'ja-JP', label: '日文' },
+                  { value: 'en-US', label: '英文' },
+                ]}
+              />
             </div>
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
               <SwitchRow title="仅补缺 NFO 文件" checked={activeNodeObj.config.fillNfo !== false} onCheckedChange={v => updateCfg({ fillNfo: v })} />
               <SwitchRow title="仅补缺海报 (poster.jpg)" checked={activeNodeObj.config.fillPoster !== false} onCheckedChange={v => updateCfg({ fillPoster: v })} />
               <SwitchRow title="仅补缺背景图 (fanart.jpg)" checked={Boolean(activeNodeObj.config.fillFanart)} onCheckedChange={v => updateCfg({ fillFanart: v })} />
+              <SwitchRow title="仅补缺透明 Logo (clearlogo.png)" checked={activeNodeObj.config.fillClearlogo !== false} onCheckedChange={v => updateCfg({ fillClearlogo: v })} />
+              <SwitchRow title="仅补缺季海报 (seasonXX-poster.jpg)" checked={activeNodeObj.config.fillSeasonPoster !== false} onCheckedChange={v => updateCfg({ fillSeasonPoster: v })} />
+              <SwitchRow title="仅补缺单集剧照 (-thumb.jpg)" checked={activeNodeObj.config.fillEpisodeThumb !== false} onCheckedChange={v => updateCfg({ fillEpisodeThumb: v })} />
+              <SwitchRow title="补齐已有 NFO 的占位标题与空简介" checked={activeNodeObj.config.fillMissingFields !== false} onCheckedChange={v => updateCfg({ fillMissingFields: v })} />
             </div>
           </div>
         )}
@@ -1519,9 +1569,13 @@ export function TaskModal() {
           <div className="space-y-3">
             <KSelect value={activeNodeObj.config.lang || 'zh-CN'} onValueChange={v => updateCfg({ lang: v })} options={[{ value: 'zh-CN', label: '简体中文 (zh-CN)' }, { value: 'zh-TW', label: '繁体中文 (zh-TW)' }]} />
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-              <SwitchRow title="汉化影片标题（title）" checked={activeNodeObj.config.translateTitle !== false} onCheckedChange={v => updateCfg({ translateTitle: v })} />
+              <SwitchRow title="汉化影片与单集标题（title）" checked={activeNodeObj.config.translateTitle !== false} onCheckedChange={v => updateCfg({ translateTitle: v })} />
               <SwitchRow title="汉化剧情简介（plot）" checked={activeNodeObj.config.translatePlot !== false} onCheckedChange={v => updateCfg({ translatePlot: v })} />
-              <SwitchRow title="仅处理非中文条目" checked={activeNodeObj.config.onlyNonChinese !== false} onCheckedChange={v => updateCfg({ onlyNonChinese: v })} />
+              <SwitchRow title="汉化英文类型标签（genre）" checked={activeNodeObj.config.translateGenre !== false} onCheckedChange={v => updateCfg({ translateGenre: v })} />
+              <SwitchRow title="汉化宣传标语（tagline）" checked={activeNodeObj.config.translateTagline !== false} onCheckedChange={v => updateCfg({ translateTagline: v })} />
+              <SwitchRow title="仅处理外文条目（含日文假名）" checked={activeNodeObj.config.onlyNonChinese !== false} onCheckedChange={v => updateCfg({ onlyNonChinese: v })} />
+              <SwitchRow title="番剧缺中文时自动回退 Bangumi" checked={activeNodeObj.config.fallbackBangumi !== false} onCheckedChange={v => updateCfg({ fallbackBangumi: v })} />
+              <SwitchRow title="启用 AI 翻译兜底（需在插件中配置密钥）" checked={Boolean(activeNodeObj.config.aiFallback)} onCheckedChange={v => updateCfg({ aiFallback: v })} />
             </div>
           </div>
         )}

@@ -86,9 +86,9 @@ export const MODULE_CATALOG: ModuleDef[] = [
   { type: 'file_sync', name: '文件同步', short: '文件同步', category: 'core', categoryLabel: '核心同步', desc: '将源文件同步到目标存储，支持复制、硬链接与软链接', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
   { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心同步', desc: '扫描视频生成 .strm 播放文件，支持目录时间检查与 BDMV 合并', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
   { type: 'sidecar_sync', name: '元数据下载', short: '元数据下载', category: 'media', categoryLabel: '元数据', desc: '同步同目录的字幕、海报与 NFO 文件', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
-  { type: 'metadata_scrape', name: '自动刮削', short: '自动刮削', category: 'media', categoryLabel: '元数据', desc: '识别影片信息，写入标准 NFO 并下载海报封面', defaultConfig: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true } },
-  { type: 'metadata_complete', name: '刮削补全', short: '刮削补全', category: 'media', categoryLabel: '元数据', desc: '仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有文件', defaultConfig: { source: 'tmdb', lang: 'zh-CN', fillNfo: true, fillPoster: true, fillFanart: false } },
-  { type: 'metadata_zh', name: '元数据汉化', short: '元数据汉化', category: 'media', categoryLabel: '元数据', desc: '将已有英文 NFO 中的标题与简介替换为中文', defaultConfig: { lang: 'zh-CN', translateTitle: true, translatePlot: true, onlyNonChinese: true } },
+  { type: 'metadata_scrape', name: '自动刮削', short: '自动刮削', category: 'media', categoryLabel: '元数据', desc: '完整四层 NFO（movie/tvshow/season/episode）与高清海报、背景、ClearLogo、季海报、单集剧照刮削', defaultConfig: { source: 'tmdb', lang: 'zh-CN', imageQuality: 'original', writeNfo: true, downloadPoster: true, downloadFanart: true, downloadClearlogo: true, downloadSeasonPoster: true, downloadEpisodeThumb: true, keepExisting: true, maxActors: '15', concurrency: '4' } },
+  { type: 'metadata_complete', name: '刮削补全', short: '刮削补全', category: 'media', categoryLabel: '元数据', desc: '复用已有 NFO ID 精准补缺三层 NFO、海报、Logo、剧照与占位标题/空简介', defaultConfig: { source: 'tmdb', lang: 'zh-CN', fillNfo: true, fillPoster: true, fillFanart: false, fillClearlogo: true, fillSeasonPoster: true, fillEpisodeThumb: true, fillMissingFields: true, concurrency: '4' } },
+  { type: 'metadata_zh', name: '元数据汉化', short: '元数据汉化', category: 'media', categoryLabel: '元数据', desc: '多级中文回退 + 日文假名检测 + 类型词典 + Bangumi 补全 + 可选 AI 翻译兜底', defaultConfig: { lang: 'zh-CN', translateTitle: true, translatePlot: true, translateGenre: true, translateTagline: true, onlyNonChinese: true, fallbackBangumi: true, aiFallback: false } },
   { type: 'cover_extract', name: '封面提取', short: '封面提取', category: 'media', categoryLabel: '元数据', desc: '优先获取网盘缩略图，无图时调用 ffmpeg 截帧生成', defaultConfig: { preferCloudThumb: true, ffmpegFallback: true, sec: '12', width: '640', template: '{name}.jpg' } },
   { type: 'strm_rename', name: 'STRM 重命名', short: 'STRM 重命名', category: 'rules', categoryLabel: '命名与规则', desc: '缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm）', defaultConfig: { pattern: '{short}{(,cloud,)}.strm', cloudLabel: '', maxTitleLen: '24', stripEnglishAlias: true } },
   { type: 'strm_rewrite', name: '链接替换', short: '链接替换', category: 'rules', categoryLabel: '命名与规则', desc: '签名前替换 STRM 中的域名或路径片段，支持正则', defaultConfig: { from: '', to: '', regex: false } },
@@ -897,6 +897,12 @@ interface AppContextValue {
   setHasTmdbKey: (v: boolean) => void
   hasBangumiToken: boolean
   setHasBangumiToken: (v: boolean) => void
+  hasFanartKey: boolean
+  setHasFanartKey: (v: boolean) => void
+  hasMetaAiKey: boolean
+  setHasMetaAiKey: (v: boolean) => void
+  metadataCacheCount: number
+  setMetadataCacheCount: (v: number) => void
   mediaAssets: MediaAssetRow[]
   setMediaAssets: React.Dispatch<React.SetStateAction<MediaAssetRow[]>>
   auditStats: LibraryAuditStats
@@ -1064,6 +1070,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [hasAdminPass, setHasAdminPass] = useState(false)
   const [hasTmdbKey, setHasTmdbKey] = useState(false)
   const [hasBangumiToken, setHasBangumiToken] = useState(false)
+  const [hasFanartKey, setHasFanartKey] = useState(false)
+  const [hasMetaAiKey, setHasMetaAiKey] = useState(false)
+  const [metadataCacheCount, setMetadataCacheCount] = useState(0)
   const [moduleCatalog, setModuleCatalog] = useState<ModuleDef[]>(MODULE_CATALOG)
   const [sampleUrl, setSampleUrl] = useState('')
   const [systemSettings, setSystemSettings] = useState<Record<string, any>>({
@@ -1140,6 +1149,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (typeof data.hasAdminPass === 'boolean') setHasAdminPass(data.hasAdminPass)
         if (typeof data.hasTmdbKey === 'boolean') setHasTmdbKey(data.hasTmdbKey)
         if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
+        if (typeof data.hasFanartKey === 'boolean') setHasFanartKey(data.hasFanartKey)
+        if (typeof data.hasMetaAiKey === 'boolean') setHasMetaAiKey(data.hasMetaAiKey)
+        if (typeof data.metadataCacheCount === 'number') setMetadataCacheCount(data.metadataCacheCount)
         if (Array.isArray(data.assets)) {
           setMediaAssets(data.assets)
         }
@@ -1354,6 +1366,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         hasAdminPass, setHasAdminPass,
         hasTmdbKey, setHasTmdbKey,
         hasBangumiToken, setHasBangumiToken,
+        hasFanartKey, setHasFanartKey,
+        hasMetaAiKey, setHasMetaAiKey,
+        metadataCacheCount, setMetadataCacheCount,
         mediaAssets, setMediaAssets,
         auditStats, setAuditStats,
         backendOnline,

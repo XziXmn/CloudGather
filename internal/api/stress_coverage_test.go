@@ -301,5 +301,23 @@ func TestNight7APIEndpointsFullCoverage(t *testing.T) {
 	if cacheScopeLabel("image") == "" || cacheScopeLabel("subtitle") == "" || cacheScopeLabel("all") == "" {
 		t.Fatalf("cacheScopeLabel returned empty")
 	}
+
+	// Metadata secret redaction + cache clear endpoint & Bus op
+	if rec := doReq(http.MethodPut, "/api/v2/settings", `{"fanartApiKey":"fa_secret_999","metaAiApiKey":"ai_secret_888"}`); rec.Code != 200 || strings.Contains(rec.Body.String(), "fa_secret_999") || strings.Contains(rec.Body.String(), "ai_secret_888") {
+		t.Fatalf("settings PUT leaked new metadata secrets: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/api/v2/bootstrap", ""); rec.Code != 200 || strings.Contains(rec.Body.String(), "fa_secret_999") || strings.Contains(rec.Body.String(), "ai_secret_888") || !strings.Contains(rec.Body.String(), `"hasFanartKey":true`) || !strings.Contains(rec.Body.String(), `"hasMetaAiKey":true`) {
+		t.Fatalf("bootstrap leaked secrets or missing flags: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/api/v2/settings", ""); rec.Code != 200 || strings.Contains(rec.Body.String(), "fa_secret_999") || strings.Contains(rec.Body.String(), "ai_secret_888") {
+		t.Fatalf("settings GET leaked new metadata secrets: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = db.SetMetadataCache("k_test", "tmdb", `{"ok":true}`, time.Hour)
+	if rec := doReq(http.MethodGet, "/api/v2/metadata/cache/clear", ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET metadata cache clear, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/api/v2/metadata/cache/clear", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"cleared":1`) {
+		t.Fatalf("metadata cache clear failed: %d %s", rec.Code, rec.Body.String())
+	}
 	_ = bytes.Buffer{}
 }

@@ -225,6 +225,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ scope }),
     }),
+  clearMetadataCache: () =>
+    reqJSON<{ cleared: number; remaining: number }>('/api/v2/metadata/cache/clear', {
+      method: 'POST',
+    }),
   runLibraryAudit: (dir?: string) =>
     reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[] }>(
       `/api/v2/library/audit${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,

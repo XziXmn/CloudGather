@@ -92,6 +92,12 @@ export function PluginsView() {
     setHasTmdbKey,
     hasBangumiToken,
     setHasBangumiToken,
+    hasFanartKey,
+    setHasFanartKey,
+    hasMetaAiKey,
+    setHasMetaAiKey,
+    metadataCacheCount,
+    setMetadataCacheCount,
     mediaAssets,
     setMediaAssets,
     auditStats,
@@ -107,6 +113,7 @@ export function PluginsView() {
 
   const [activeExtDraft, setActiveExtDraft] = useState<typeof extensions[0] | null>(null)
   const [savingPluginId, setSavingPluginId] = useState<string | null>(null)
+  const [clearingMetaCache, setClearingMetaCache] = useState(false)
 
   // Health Audit workbench state
   const auditDefaultDir = String(extensions.find(e => e.id === 'ext_audit')?.fields.find(f => f.k === 'auditDir')?.val || '')
@@ -266,6 +273,30 @@ export function PluginsView() {
       }
       if (mx > 0 && mx < mn) {
         return '最大体积不能小于最小体积（设为 0 表示不限）'
+      }
+    }
+    if (draft.id === 'ext_scrape') {
+      const maRaw = String(map.maxActors ?? '15').trim()
+      const ma = maRaw === '' ? 0 : Number(maRaw)
+      if (!Number.isFinite(ma) || !Number.isInteger(ma) || ma < 0 || ma > 100) {
+        return '演员表最大数量须为 0–100 的整数'
+      }
+      const ccRaw = String(map.concurrency ?? '4').trim()
+      const cc = ccRaw === '' ? 4 : Number(ccRaw)
+      if (!Number.isFinite(cc) || !Number.isInteger(cc) || cc < 1 || cc > 8) {
+        return '并发刮削线程数须为 1–8 的整数'
+      }
+    }
+    if (draft.id === 'ext_complete') {
+      const ccRaw = String(map.concurrency ?? '4').trim()
+      const cc = ccRaw === '' ? 4 : Number(ccRaw)
+      if (!Number.isFinite(cc) || !Number.isInteger(cc) || cc < 1 || cc > 8) {
+        return '并发补全线程数须为 1–8 的整数'
+      }
+    }
+    if (draft.id === 'ext_zh' && Boolean(map.aiFallback) && String(map.aiBaseUrl || '').trim()) {
+      if (!/^https?:\/\/\S+$/i.test(String(map.aiBaseUrl).trim())) {
+        return 'AI 接口地址须以 http:// 或 https:// 开头'
       }
     }
     return ''
@@ -940,13 +971,23 @@ body = '''
                     if (activeExtDraft.id === 'ext_scrape') {
                       const tKey = String(cfg.tmdbApiKey || '').trim()
                       const bTok = String(cfg.bangumiToken || '').trim()
+                      const fKey = String(cfg.fanartApiKey || '').trim()
                       if (tKey) setHasTmdbKey(true)
                       if (bTok) setHasBangumiToken(true)
+                      if (fKey) setHasFanartKey(true)
                       setSystemSettings(prev => ({
                         ...prev,
                         ...(cfg.lang ? { tmdbLang: String(cfg.lang) } : {}),
                         proxyUrl: String(cfg.proxyUrl || '').trim(),
                       }))
+                      const cleaned = {
+                        ...activeExtDraft,
+                        fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
+                      }
+                      setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? cleaned : x)))
+                    } else if (activeExtDraft.id === 'ext_zh') {
+                      const aKey = String(cfg.aiApiKey || '').trim()
+                      if (aKey) setHasMetaAiKey(true)
                       const cleaned = {
                         ...activeExtDraft,
                         fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
@@ -973,6 +1014,38 @@ body = '''
         {activeExtDraft && (
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
             <p className="text-[12.5px] text-muted-foreground">{activeExtDraft.desc}</p>
+            {activeExtDraft.id === 'ext_scrape' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-subtle/60 px-3.5 py-2.5 text-[12px]">
+                <span className="text-muted-foreground num">
+                  持久化元数据缓存：<strong className="text-foreground">{metadataCacheCount}</strong> 条（TMDB / Bangumi / Fanart.tv）
+                </span>
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  disabled={clearingMetaCache}
+                  onClick={async () => {
+                    if (clearingMetaCache) return
+                    setClearingMetaCache(true)
+                    try {
+                      if (backendOnline) {
+                        const res = await api.clearMetadataCache()
+                        setMetadataCacheCount(res.remaining ?? 0)
+                        toast.success(`已清空 ${res.cleared ?? 0} 条元数据缓存`)
+                      } else {
+                        setMetadataCacheCount(0)
+                        toast.success('已清空元数据缓存（预览态）')
+                      }
+                    } catch (e: any) {
+                      toast.error(e.message)
+                    } finally {
+                      setClearingMetaCache(false)
+                    }
+                  }}
+                >
+                  {clearingMetaCache ? '清空中...' : '清空元数据缓存'}
+                </KButton>
+              </div>
+            )}
             {activeExtDraft.id === 'ext_name' && (() => {
               const fm = Object.fromEntries(activeExtDraft.fields.map(f => [f.k, f.val]))
               const setField = (key: string, val: any) =>
@@ -1082,6 +1155,23 @@ body = '''
                       options={[
                         { value: 'tmdb', label: 'TMDB（电影 / 剧集通用）' },
                         { value: 'bangumi', label: 'Bangumi（番剧 / 动画）' },
+                        { value: 'hybrid', label: 'TMDB + Bangumi 联合（推荐番剧与综合库）' },
+                      ]}
+                    />
+                  </div>
+                ) : activeExtDraft.id === 'ext_scrape' && f.k === 'imageQuality' ? (
+                  <div key={f.k} className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">{f.label}</label>
+                    <KSelect
+                      value={String(f.val || 'original')}
+                      onValueChange={v =>
+                        setActiveExtDraft(d =>
+                          d ? { ...d, fields: d.fields.map((fd, i) => (i === idx ? { ...fd, val: v } : fd)) } : null,
+                        )
+                      }
+                      options={[
+                        { value: 'original', label: '原图画质 (original，推荐)' },
+                        { value: 'balanced', label: '均衡省空间 (balanced)' },
                       ]}
                     />
                   </div>
@@ -1116,11 +1206,17 @@ body = '''
                           ? (hasTmdbKey ? '已配置，留空保持不变' : '在 themoviedb.org 设置页申请')
                           : activeExtDraft.id === 'ext_scrape' && f.k === 'bangumiToken'
                             ? (hasBangumiToken ? '已配置，留空保持不变' : '留空也可搜索公开条目')
-                            : activeExtDraft.id === 'ext_scrape' && f.k === 'proxyUrl'
-                              ? 'http://127.0.0.1:7890'
-                              : isSensitiveKey(f.k)
-                                ? '留空保持原有密钥不变'
-                                : undefined
+                            : activeExtDraft.id === 'ext_scrape' && f.k === 'fanartApiKey'
+                              ? (hasFanartKey ? '已配置，留空保持不变' : '在 fanart.tv 免费申请个人密钥')
+                              : activeExtDraft.id === 'ext_zh' && f.k === 'aiApiKey'
+                                ? (hasMetaAiKey ? '已配置，留空保持不变' : '兼容 OpenAI / DeepSeek / 硅基流动')
+                                : activeExtDraft.id === 'ext_scrape' && f.k === 'proxyUrl'
+                                  ? 'http://127.0.0.1:7890'
+                                  : activeExtDraft.id === 'ext_zh' && f.k === 'aiBaseUrl'
+                                    ? 'https://api.openai.com/v1'
+                                    : isSensitiveKey(f.k)
+                                      ? '留空保持原有密钥不变'
+                                      : undefined
                       }
                       value={String(f.val)}
                       onChange={e =>
