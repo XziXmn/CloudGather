@@ -310,6 +310,9 @@ func (s *Server) registerSubscriptionMPBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if in.TMDBID <= 0 {
+				return nil, fmt.Errorf("tmdbId 必须大于 0")
+			}
 			sys, _ := s.DB.GetSystemSettings()
 			return engine.FetchTMDBEpisodeGroups(ctx, s.DB, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, in.TMDBID)
 		},
@@ -348,6 +351,11 @@ func (s *Server) completeSubscription(id string, removeActive bool, actor, actor
 
 func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscribeConfig, actor, actorKind string) error {
 	for mt, def := range cfgs {
+		switch mt {
+		case "tv", "movie", "anime", "variety":
+		default:
+			return fmt.Errorf("默认模板媒体类型无效：%s（仅支持 tv/movie/anime/variety）", mt)
+		}
 		if hasDotDotSegment(def.PrimaryDstPath) || hasDotDotSegment(def.SecondaryDstPath) {
 			return fmt.Errorf("默认模板「%s」目标目录包含非法路径穿越段（..）", mt)
 		}
@@ -380,7 +388,19 @@ func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscr
 		}
 	}
 	s.settingsMu.Lock()
-	err := s.DB.SaveDefaultSubscribeConfigs(cfgs)
+	toSave := cfgs
+	if actorKind != "human" {
+		cur, _ := s.DB.GetDefaultSubscribeConfigs()
+		merged := make(map[string]store.DefaultSubscribeConfig, len(cur)+len(cfgs))
+		for k, v := range cur {
+			merged[k] = v
+		}
+		for k, v := range cfgs {
+			merged[k] = v
+		}
+		toSave = merged
+	}
+	err := s.DB.SaveDefaultSubscribeConfigs(toSave)
 	s.settingsMu.Unlock()
 	if err != nil {
 		return err

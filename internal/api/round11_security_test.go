@@ -85,8 +85,8 @@ func TestRound11SecurityAndIsolation(t *testing.T) {
 
 	// 3. settings.update blocks AI from modifying proxyUrl; human sending <redacted> keeps original.
 	aiCfg := bus.Principal{Name: "ai", Kind: "ai", Perms: []string{bus.PermConfig}}
-	if _, err := srv.Bus.Call(context.Background(), aiCfg, "settings.update", json.RawMessage(`{"proxyUrl":"http://evil:1234"}`)); err != nil {
-		t.Fatal(err)
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "settings.update", json.RawMessage(`{"proxyUrl":"http://evil:1234"}`)); err == nil || !strings.Contains(err.Error(), "安全保护") {
+		t.Fatalf("expected AI proxyUrl update blocked with explicit error, got err=%v", err)
 	}
 	afterAI, _ := db.GetSystemSettings()
 	if afterAI.ProxyURL != sys.ProxyURL {
@@ -111,10 +111,13 @@ func TestRound11SecurityAndIsolation(t *testing.T) {
 		t.Fatalf("mediawarp.get leaked upstream secret: %s", string(mwGetBytes))
 	}
 
-	// 5. mediawarp.update blocks privileged fields for AI (including case variants).
+	// 5. mediawarp.update blocks privileged fields for AI (including case variants) with explicit error; safe field alone succeeds.
 	aiMwPatch := `{"proxyBind":"0.0.0.0","PROXYPORT":19999,"proxyUpstream":"http://evil:9999","signEnabled":false,"lanBypass":true,"baseUrl":"http://evil.local","cacheDir":"/tmp/evil","ttl":"2h"}`
-	if _, err := srv.Bus.Call(context.Background(), aiCfg, "mediawarp.update", json.RawMessage(aiMwPatch)); err != nil {
-		t.Fatal(err)
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "mediawarp.update", json.RawMessage(aiMwPatch)); err == nil || !strings.Contains(err.Error(), "安全保护") {
+		t.Fatalf("expected AI privileged mediawarp.update rejected explicitly, got err=%v", err)
+	}
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "mediawarp.update", json.RawMessage(`{"ttl":"2h"}`)); err != nil {
+		t.Fatalf("expected safe mediawarp.update(ttl) allowed for AI, got err=%v", err)
 	}
 	mwAfter, _ := db.GetMediaWarpSettings()
 	if mwAfter.ProxyPort != 8097 || mwAfter.ProxyUpstream != mw.ProxyUpstream || mwAfter.TTL != "2h" {

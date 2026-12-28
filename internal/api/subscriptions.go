@@ -295,8 +295,8 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.bind_source", Domain: "subscription", Summary: "为订阅绑定一个持续更新的老源（支持一键撤销）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["subscriptionId","sourceType","sourceUrl"],"properties":{"subscriptionId":{"type":"string"},"sourceType":{"type":"string","enum":["share_guangya","share_123","hgeme_detail","magnet_set"]},"sourceUrl":{"type":"string"},"passCode":{"type":"string"},"label":{"type":"string"}}}`),
+		ID: "sub.bind_source", Domain: "subscription", Summary: "为订阅绑定一个持续更新的云盘分享老源（支持一键撤销）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["subscriptionId","sourceType","sourceUrl"],"properties":{"subscriptionId":{"type":"string"},"sourceType":{"type":"string","enum":["share_guangya","share_123"]},"sourceUrl":{"type":"string"},"passCode":{"type":"string"},"label":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in store.SubscriptionSource
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -307,9 +307,14 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 	s.Bus.RegisterRollback("sub.bind_source", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
 		var payload struct {
-			ID string `json:"id"`
+			ID   string                    `json:"id"`
+			Prev *store.SubscriptionSource `json:"prev"`
 		}
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &payload); err != nil {
+			return err
+		}
+		if payload.Prev != nil {
+			_, err := s.DB.UpsertSubscriptionSource(*payload.Prev)
 			return err
 		}
 		if payload.ID == "" {
@@ -466,6 +471,29 @@ func (s *Server) registerSubscriptionBusOps() {
 			var in store.TGSourceChannel
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			var rawFields map[string]json.RawMessage
+			_ = json.Unmarshal(raw, &rawFields)
+			hasEnabled := false
+			for k := range rawFields {
+				if strings.EqualFold(k, "enabled") {
+					hasEnabled = true
+					break
+				}
+			}
+			if !hasEnabled {
+				exists := false
+				if list, lerr := s.DB.ListTGSourceChannels(false); lerr == nil {
+					for _, ch := range list {
+						if (in.ID != "" && ch.ID == in.ID) || strings.EqualFold(ch.ChatRef, strings.TrimSpace(in.ChatRef)) {
+							exists = true
+							break
+						}
+					}
+				}
+				if !exists {
+					in.Enabled = true
+				}
 			}
 			return s.upsertTGChannelWithUndo(p.Name, p.Kind, in)
 		},
@@ -777,20 +805,31 @@ func (s *Server) bindSubscriptionSource(actor, actorKind string, in store.Subscr
 	}
 	if in.SourceType == "" {
 		low := strings.ToLower(in.SourceURL)
-		switch {
-		case strings.Contains(low, "123"):
+		if strings.Contains(low, "123") {
 			in.SourceType = "share_123"
-		case strings.Contains(low, "magnet:"):
-			in.SourceType = "magnet_set"
-		default:
+		} else {
 			in.SourceType = "share_guangya"
+		}
+	}
+	if in.SourceType != "share_guangya" && in.SourceType != "share_123" {
+		return nil, fmt.Errorf("不支持的老源类型：%s（仅支持 share_guangya 或 share_123）", in.SourceType)
+	}
+	var prevPtr *store.SubscriptionSource
+	if existing, lerr := s.DB.ListSubscriptionSources(in.SubscriptionID); lerr == nil {
+		for i := range existing {
+			if (in.ID != "" && existing[i].ID == in.ID) ||
+				(existing[i].SourceType == in.SourceType && existing[i].SourceURL == strings.TrimSpace(in.SourceURL)) {
+				cp := existing[i]
+				prevPtr = &cp
+				break
+			}
 		}
 	}
 	saved, err := s.DB.UpsertSubscriptionSource(in)
 	if err != nil {
 		return nil, err
 	}
-	aid, _ := s.DB.RecordAuditAndUndo(actor, actorKind, "连载订阅", "绑定了老源（"+saved.SourceType+"）", "sub.bind_source", map[string]any{"id": saved.ID})
+	aid, _ := s.DB.RecordAuditAndUndo(actor, actorKind, "连载订阅", "绑定了老源（"+saved.SourceType+"）", "sub.bind_source", map[string]any{"id": saved.ID, "prev": prevPtr})
 	return map[string]any{"source": saved, "id": saved.ID, "auditId": aid}, nil
 }
 
@@ -1004,9 +1043,13 @@ func (s *Server) execStorageShareList(ctx context.Context, req shareListReq) (st
 	}
 	if req.MaxDepth <= 0 {
 		req.MaxDepth = 5
+	} else if req.MaxDepth > 10 {
+		req.MaxDepth = 10
 	}
 	if req.MaxItems <= 0 {
 		req.MaxItems = 1000
+	} else if req.MaxItems > 2000 {
+		req.MaxItems = 2000
 	}
 	return sd.ListShare(ctx, ref, storage.ShareListOptions{
 		ParentID: req.ParentID,
@@ -1029,6 +1072,9 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (st
 	}
 	if len(req.FileIDs) == 0 {
 		return storage.ShareSaveResult{}, fmt.Errorf("fileIds 不能为空")
+	}
+	if hasDotDotSegment(req.DstDirRel) {
+		return storage.ShareSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
@@ -1056,9 +1102,41 @@ type offlineAddReq struct {
 	FileIndexes []int  `json:"fileIndexes"`
 }
 
+func isAllowedOfflineURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "magnet:") || strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") ||
+		strings.HasPrefix(low, "ed2k://") || strings.HasPrefix(low, "ftp://") {
+		return true
+	}
+	if len(s) == 40 {
+		for _, r := range s {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (storage.OfflineTask, error) {
 	if strings.TrimSpace(req.StorageID) == "" || strings.TrimSpace(req.URL) == "" {
 		return storage.OfflineTask{}, fmt.Errorf("storageId 和 url 不能为空")
+	}
+	if !isAllowedOfflineURL(req.URL) {
+		return storage.OfflineTask{}, fmt.Errorf("不支持的离线任务链接协议（仅支持 magnet/http/https/ed2k/ftp 或 40 位 InfoHash）")
+	}
+	if hasDotDotSegment(req.DstDirRel) {
+		return storage.OfflineTask{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
+	}
+	if strings.TrimSpace(req.NewName) != "" {
+		if err := storage.ValidateSafeFilename(req.NewName); err != nil {
+			return storage.OfflineTask{}, err
+		}
 	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {

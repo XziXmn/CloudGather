@@ -354,7 +354,11 @@ func (s *Server) readResource(uri string) (any, error) {
 		}
 		return out, nil
 	case "cirro://library/audit":
-		return s.db.ListMediaAssets("", "")
+		assets, err := s.db.ListMediaAssets("", "")
+		for i := range assets {
+			assets[i].StrmTarget = store.SanitizeURLSecrets(assets[i].StrmTarget)
+		}
+		return assets, err
 	case "cirro://mediawarp/stats":
 		mw, err := s.db.GetMediaWarpSettings()
 		if err != nil {

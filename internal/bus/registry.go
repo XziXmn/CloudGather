@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
@@ -172,6 +173,10 @@ func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) (err e
 	}
 	if entry.UndoneAt != "" {
 		return fmt.Errorf("该操作已撤销，无需重复操作")
+	}
+	trimmedPayload := strings.TrimSpace(entry.PayloadJSON)
+	if trimmedPayload == "" || trimmedPayload == "{}" || trimmedPayload == "null" {
+		return fmt.Errorf("该撤销记录的回滚载荷已过期清理，无法撤销")
 	}
 	requiredPerm := PermClean
 	if op, ok := r.Get(entry.OperationID); ok {

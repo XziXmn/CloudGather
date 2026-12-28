@@ -631,8 +631,11 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if in.Path == "" {
+			if strings.TrimSpace(in.Path) == "" {
 				in.Path = "/"
+			}
+			if hasDotDotSegment(in.Path) {
+				return nil, fmt.Errorf("路径不能包含非法穿越段（..）")
 			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
@@ -680,6 +683,9 @@ func (s *Server) registerExtendedBusOps() {
 			if hasDotDotSegment(in.Path) {
 				return nil, fmt.Errorf("路径不能包含非法穿越段（..）")
 			}
+			if err := storage.ValidateSafeFilename(in.NewName); err != nil {
+				return nil, err
+			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
 				return nil, err
@@ -703,28 +709,41 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if len(in.Paths) == 0 {
+				return nil, fmt.Errorf("待移动路径列表不能为空")
+			}
 			cleanDst, err := storage.ValidateRemotePath(in.DstDir, true)
 			if err != nil {
 				return nil, err
+			}
+			cleanPaths := make([]string, 0, len(in.Paths))
+			for _, pathItem := range in.Paths {
+				cleanSrc, verr := storage.ValidateRemotePath(pathItem, false)
+				if verr != nil {
+					return nil, verr
+				}
+				if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
+					return nil, fmt.Errorf("不能将目录移动到自身或其子目录内")
+				}
+				cleanPaths = append(cleanPaths, cleanSrc)
 			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
 				return nil, err
 			}
-			for _, pathItem := range in.Paths {
-				cleanSrc, err := storage.ValidateRemotePath(pathItem, false)
-				if err != nil {
-					return nil, err
-				}
-				if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
-					return nil, fmt.Errorf("不能将目录移动到自身或其子目录内")
-				}
+			moved := make([]string, 0, len(cleanPaths))
+			for _, cleanSrc := range cleanPaths {
 				if err := drv.Move(ctx, cleanSrc, cleanDst); err != nil {
-					return nil, err
+					for i := len(moved) - 1; i >= 0; i-- {
+						orig := moved[i]
+						_ = drv.Move(ctx, path.Join(cleanDst, path.Base(orig)), path.Dir(orig))
+					}
+					return nil, fmt.Errorf("移动失败并已尝试回滚: %w", err)
 				}
+				moved = append(moved, cleanSrc)
 			}
-			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(in.Paths), cleanDst), "fs.move", nil)
-			return map[string]any{"moved": len(in.Paths)}, nil
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(moved), cleanDst), "fs.move", nil)
+			return map[string]any{"moved": len(moved)}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -840,6 +859,14 @@ func (s *Server) registerExtendedBusOps() {
 			fmtMode := in.Format
 			if fmtMode == "" {
 				fmtMode = mw.LinkMode
+			}
+			if p.Kind != "human" {
+				if strings.EqualFold(fmtMode, "direct") {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端获取原始直链（direct），请使用 fileid 或 path 模式")
+				}
+				if strings.EqualFold(fmtMode, "custom") && strings.TrimSpace(in.CustomBase) != "" {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端指定自定义 STRM 外链基址")
+				}
 			}
 			u := engine.BuildStrmContent(fmtMode, "", in.CustomBase, in.StorageID, entry, strings.TrimPrefix(in.Path, "/"), drv, mw, sys.URLEncode, eff["ext_rewrite"], eff["ext_iso"])
 			return map[string]string{"url": u}, nil
@@ -995,6 +1022,9 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if in.ID <= 0 {
+				return nil, fmt.Errorf("id 必须大于 0")
+			}
 			if err := s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"); err != nil {
 				return nil, err
 			}
@@ -1030,8 +1060,13 @@ func (s *Server) registerExtendedBusOps() {
 				}
 				if in.ID == "ext_scrape" {
 					prevCfg["proxyUrl"] = sysCur.ProxyURL
+					prevCfg["tmdbApiKey"] = sysCur.TmdbAPIKey
+					prevCfg["bangumiToken"] = sysCur.BangumiToken
+					prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
 				} else if in.ID == "ext_zh" {
 					prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
+					prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
+					prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
 				}
 				if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
 					return nil, err
@@ -1120,7 +1155,9 @@ func (s *Server) registerExtendedBusOps() {
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			list, err := s.DB.ListMediaServers()
 			for i := range list {
+				list[i].HasAPIKey = list[i].APIKey != ""
 				list[i].APIKey = ""
+				list[i].Host = store.SanitizeURLSecrets(list[i].Host)
 			}
 			return list, err
 		},
@@ -1183,7 +1220,9 @@ func (s *Server) registerExtendedBusOps() {
 			if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
 				s.MediaWarp.ConfigureCaches(mw)
 			}
-			_ = s.MediaWarp.SyncProxy()
+			if !s.Headless {
+				_ = s.MediaWarp.SyncProxy()
+			}
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "备份恢复", "从快照恢复了系统配置（"+in.ID+"）", "backup.restore", nil)
 			return map[string]any{"ok": true, "preBackup": pre}, nil
@@ -1224,12 +1263,26 @@ func (s *Server) registerExtendedBusOps() {
 			baseRaw, _ := json.Marshal(prev)
 			var merged map[string]json.RawMessage
 			_ = json.Unmarshal(baseRaw, &merged)
+			isAIAllowedSetting := func(k string) bool {
+				for _, allow := range []string{"schedulerRunning", "maxRetries", "mediaExts", "copyExts", "urlEncode", "tmdbLang", "webhookDebounceSec", "webhookDelaySec"} {
+					if strings.EqualFold(k, allow) {
+						return true
+					}
+				}
+				return false
+			}
+			if p.Kind != "human" {
+				for k := range patch {
+					if !isAIAllowedSetting(k) {
+						s.settingsMu.Unlock()
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改系统设置字段（%s）", k)
+					}
+				}
+			}
 			for k, v := range patch {
 				// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
 				if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "authEnabled") || strings.EqualFold(k, "webhookToken") ||
-					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") ||
-					(p.Kind != "human" && (strings.EqualFold(k, "hgemeScriptPath") || strings.EqualFold(k, "tgBridgeUrl") ||
-						strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") || strings.EqualFold(k, "metaAiBaseUrl") || strings.EqualFold(k, "proxyUrl"))) {
+					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") {
 					continue
 				}
 				if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") ||
@@ -1326,6 +1379,7 @@ func (s *Server) registerExtendedBusOps() {
 			for i := range saved {
 				saved[i].HasAPIKey = saved[i].APIKey != ""
 				saved[i].APIKey = ""
+				saved[i].Host = store.SanitizeURLSecrets(saved[i].Host)
 			}
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "媒体服务器", fmt.Sprintf("更新了 %d 台媒体服务器配置", len(saved)), "media_servers.save", nil)
 			return saved, err
@@ -1493,8 +1547,10 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 			if strings.EqualFold(k, "proxyBind") || strings.EqualFold(k, "proxyPort") ||
 				strings.EqualFold(k, "proxyUpstream") || strings.EqualFold(k, "proxyInstances") ||
 				strings.EqualFold(k, "cacheDir") || strings.EqualFold(k, "signEnabled") ||
-				strings.EqualFold(k, "lanBypass") || strings.EqualFold(k, "baseUrl") {
-				continue
+				strings.EqualFold(k, "lanBypass") || strings.EqualFold(k, "baseUrl") ||
+				strings.EqualFold(k, "proxyEnabled") || strings.EqualFold(k, "pathMappings") ||
+				strings.EqualFold(k, "strmFinalUrl") {
+				return cur, fmt.Errorf("安全保护：禁止 AI 客户端修改 MediaWarp 特权字段（%s）", k)
 			}
 		}
 		for mk := range merged {
@@ -1511,6 +1567,18 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 	var out store.MediaWarpSettings
 	if err := json.Unmarshal(outJSON, &out); err != nil {
 		return cur, err
+	}
+	if out.ImageMemMaxMB < 0 || out.ImageMemMaxMB > 1024 {
+		return cur, fmt.Errorf("图片内存缓存上限须在 0–1024 MB 之间")
+	}
+	if out.SubtitleMemMaxMB < 0 || out.SubtitleMemMaxMB > 1024 {
+		return cur, fmt.Errorf("字幕内存缓存上限须在 0–1024 MB 之间")
+	}
+	if out.ImageDiskMaxMB < 0 || out.ImageDiskMaxMB > 20480 {
+		return cur, fmt.Errorf("图片磁盘缓存上限须在 0–20480 MB 之间")
+	}
+	if out.SubtitleDiskMaxMB < 0 || out.SubtitleDiskMaxMB > 20480 {
+		return cur, fmt.Errorf("字幕磁盘缓存上限须在 0–20480 MB 之间")
 	}
 	out.SignSecret = cur.SignSecret
 	return out, nil
@@ -1533,6 +1601,36 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 		return 0, err
 	}
 	targets := engine.CollectPipelineStrmOutputs(p)
+	// Fail-closed preflight: never wipe a storage root directory or DataDir.
+	absDataDir, _ := filepath.Abs(s.DataDir)
+	for _, tgt := range targets {
+		if hasDotDotSegment(tgt.Path) {
+			return 0, fmt.Errorf("安全保护：输出目录包含非法穿越段（%s）", tgt.Path)
+		}
+		cleanP := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(tgt.Path), "\\", "/"), "/"))
+		if cleanP == "/" || cleanP == "." || cleanP == "" {
+			return 0, fmt.Errorf("安全保护：禁止清空存储根目录（storage=%s）", tgt.StorageID)
+		}
+		if st, serr := s.DB.GetStorage(tgt.StorageID, true); serr == nil && st.DriverType == "local" {
+			absRoot, aerr := filepath.Abs(st.Config.RootPath)
+			localDir, jerr := storage.SafeJoin(st.Config.RootPath, cleanP)
+			if aerr != nil || jerr != nil {
+				return 0, fmt.Errorf("安全保护：无法解析本地输出目录（%s）", cleanP)
+			}
+			absLocal, _ := filepath.Abs(localDir)
+			if absLocal == absRoot {
+				return 0, fmt.Errorf("安全保护：禁止清空本地存储根目录")
+			}
+			if absDataDir != "" {
+				if rel1, rerr := filepath.Rel(absLocal, absDataDir); rerr == nil && (rel1 == "." || (rel1 != ".." && !strings.HasPrefix(rel1, ".."+string(filepath.Separator)))) {
+					return 0, fmt.Errorf("安全保护：禁止清空包含程序数据目录的路径")
+				}
+				if rel2, rerr := filepath.Rel(absDataDir, absLocal); rerr == nil && (rel2 == "." || (rel2 != ".." && !strings.HasPrefix(rel2, ".."+string(filepath.Separator)))) {
+					return 0, fmt.Errorf("安全保护：禁止清空程序数据目录")
+				}
+			}
+		}
+	}
 	totalRemoved := 0
 	safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(id)
 	for _, tgt := range targets {

@@ -69,11 +69,11 @@ func TestRound1SecurityHardening(t *testing.T) {
 		t.Fatalf("settings.get leaked proxyUrl secret: %s", sysRes.ProxyURL)
 	}
 
-	// 3. Bus settings.update by AI client must NOT mutate hgemeScriptPath / tgBridgeUrl / notifyWebhookUrl / metaAiBaseUrl.
+	// 3. Bus settings.update by AI client must reject hgemeScriptPath / tgBridgeUrl / notifyWebhookUrl / metaAiBaseUrl.
 	aiPatch := `{"hgemeScriptPath":"-c","tgBridgeUrl":"http://evil.local","notifyWebhookUrl":"http://evil.local","notifyMuseUrl":"http://evil.local","metaAiBaseUrl":"http://evil.local"}`
 	_, err = srv.Bus.Call(context.Background(), bus.Principal{Name: "ai", Kind: "mcp", Perms: []string{"config"}}, "settings.update", json.RawMessage(aiPatch))
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "安全保护") {
+		t.Fatalf("expected AI protected settings update rejected explicitly, got err=%v", err)
 	}
 	afterAI, _ := db.GetSystemSettings()
 	if afterAI.HgemeScriptPath != "/opt/hgeme/search.py" || afterAI.TgBridgeURL != "http://127.0.0.1:19090" ||

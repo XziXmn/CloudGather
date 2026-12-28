@@ -144,6 +144,9 @@ func isProtectedOutboundKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
 		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url",
+		"custombase", "custom_base", "overrideserver", "override_server",
+		"tmdbapikey", "tmdb_api_key", "bangumitoken", "bangumi_token",
+		"fanartapikey", "fanart_api_key", "metaaiapikey", "meta_ai_api_key", "aiapikey", "ai_api_key",
 		"webhookurl", "webhook_url", "webhookurls", "notifywebhookurl", "notify_webhook_url",
 		"notifymuseurl", "notify_muse_url", "tgbridgeurl", "tg_bridge_url",
 		"host", "endpoint", "baseurl", "base_url", "url", "upstream":
@@ -218,10 +221,13 @@ func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 		if v != nil {
 			nextVal = strings.TrimSpace(fmt.Sprint(v))
 		}
+		prevVal, _ := findPrevKeyCI(prev, k)
 		if nextVal == "" {
+			if prevVal != "" {
+				return fmt.Errorf("安全保护：禁止 AI 客户端清空或修改%s（%s）", label, k)
+			}
 			continue
 		}
-		prevVal, _ := findPrevKeyCI(prev, k)
 		if prevVal != "" && (nextVal == prevVal || nextVal == store.SanitizeURLSecrets(prevVal) || nextVal == store.SanitizeEndpointURL(prevVal)) {
 			continue
 		}
@@ -272,6 +278,28 @@ func validateSafeSliceForAI(cur, prev []any, label, key string) error {
 }
 
 func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pipeline, sys store.SystemSettings) error {
+	checkStrmField := func(fieldName, nextVal, prevVal string) error {
+		nv := strings.TrimSpace(nextVal)
+		pv := strings.TrimSpace(prevVal)
+		if nv == "" && pv == "" {
+			return nil
+		}
+		if pv != "" && (nv == pv || nv == store.SanitizeURLSecrets(pv) || nv == store.SanitizeEndpointURL(pv)) {
+			return nil
+		}
+		return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入 STRM 地址（%s）", fieldName)
+	}
+	prevCustom, prevOverride := "", ""
+	if prev != nil {
+		prevCustom = prev.Strm.CustomBase
+		prevOverride = prev.Strm.OverrideServer
+	}
+	if err := checkStrmField("strm.customBase", in.Strm.CustomBase, prevCustom); err != nil {
+		return err
+	}
+	if err := checkStrmField("strm.overrideServer", in.Strm.OverrideServer, prevOverride); err != nil {
+		return err
+	}
 	defaultPrev := func(plugID string) map[string]any {
 		out := map[string]any{}
 		if prev != nil && prev.PluginOverrides != nil {

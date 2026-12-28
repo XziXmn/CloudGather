@@ -172,9 +172,8 @@ func TestNight7APIEndpointsFullCoverage(t *testing.T) {
 		t.Fatalf("auth/me failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Storage CRUD + test
-	stRoot := filepath.Join(dir, "local_fs")
-	_ = os.MkdirAll(stRoot, 0o755)
+	// Storage CRUD + test (keep storage root outside DataDir to satisfy clear-output safety guard)
+	stRoot := t.TempDir()
 	stBody, _ := json.Marshal(map[string]any{"id": "st_cov", "name": "覆盖率盘", "type": "local", "enabled": true, "config": map[string]any{"root_path": stRoot}})
 	if rec := doReq(http.MethodPost, "/api/v2/storages", string(stBody)); rec.Code != 200 {
 		t.Fatalf("save storage failed: %d %s", rec.Code, rec.Body.String())

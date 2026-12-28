@@ -437,6 +437,11 @@ type rapidExportReq struct {
 	Recursive bool     `json:"recursive"`
 }
 
+var (
+	rapidLocalHashSem        = make(chan struct{}, 2)
+	rapidExportLocalMaxBytes int64 = 8 << 30
+)
+
 func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq) (map[string]any, error) {
 	if strings.TrimSpace(req.StorageID) == "" {
 		return nil, fmt.Errorf("storageId 不能为空")
@@ -513,6 +518,8 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 
 	out := make([]storage.RapidFileEntry, 0, len(targets))
 	baseTrim := strings.TrimRight(path.Clean("/"+strings.TrimPrefix(dirPath, "/")), "/")
+	var hashedBytes int64
+	hashBudgetExceeded := false
 	for _, it := range targets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -523,22 +530,41 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 		}
 		md5Hex := strings.ToLower(strings.TrimSpace(it.Hash))
 		gcidHex := ""
-		// For local storage (or entries lacking cloud hash), compute MD5 + GCID directly.
+		// For local storage (or entries lacking cloud hash), compute MD5 + GCID under bounded concurrency and byte budget.
 		if md5Hex == "" && st.DriverType == "local" {
+			if rapidExportLocalMaxBytes > 0 && it.SizeByte > 0 && (hashedBytes+it.SizeByte > rapidExportLocalMaxBytes) {
+				hashBudgetExceeded = true
+				continue
+			}
+			select {
+			case rapidLocalHashSem <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			rc, sz, oerr := drv.OpenRead(ctx, it.Path)
 			if oerr == nil {
 				if sz <= 0 {
 					sz = it.SizeByte
 				}
+				if rapidExportLocalMaxBytes > 0 && sz > 0 && (hashedBytes+sz > rapidExportLocalMaxBytes) {
+					_ = rc.Close()
+					<-rapidLocalHashSem
+					hashBudgetExceeded = true
+					continue
+				}
 				m, g, herr := storage.CalculateFileHashesContext(ctx, rc, sz)
 				_ = rc.Close()
+				<-rapidLocalHashSem
 				if herr != nil {
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
 				} else {
+					hashedBytes += sz
 					md5Hex, gcidHex = m, g
 				}
+			} else {
+				<-rapidLocalHashSem
 			}
 		}
 		if md5Hex == "" && gcidHex == "" {
@@ -556,12 +582,16 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	res := map[string]any{
 		"count":   len(out),
 		"entries": out,
 		"casJson": casJSON,
 		"lines":   storage.EncodeRapidLines(out),
-	}, nil
+	}
+	if hashBudgetExceeded {
+		res["hashBudgetExceeded"] = true
+	}
+	return res, nil
 }
 
 type rapidUploadLocalReq struct {

@@ -246,11 +246,12 @@ func (s *Server) registerBusOps() {
 				ID             string `json:"id"`
 				Subpath        string `json:"subpath"`
 				ForceOverwrite bool   `json:"forceOverwrite"`
+				Sync           bool   `json:"sync"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.Runner.Run(context.Background(), in.ID, p.Kind, in.Subpath, in.ForceOverwrite, false)
+			return s.Runner.Run(context.Background(), in.ID, p.Kind, in.Subpath, in.ForceOverwrite, in.Sync)
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -267,13 +268,25 @@ func (s *Server) registerBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if p.Kind != "human" {
-				var prev *store.Pipeline
-				if in.ID != "" {
-					if pv, gerr := s.DB.GetPipeline(in.ID); gerr == nil {
-						prev = &pv
-					}
+			var rawFields map[string]json.RawMessage
+			_ = json.Unmarshal(raw, &rawFields)
+			hasEnabled := false
+			for k := range rawFields {
+				if strings.EqualFold(k, "enabled") {
+					hasEnabled = true
+					break
 				}
+			}
+			var prev *store.Pipeline
+			if in.ID != "" {
+				if pv, gerr := s.DB.GetPipeline(in.ID); gerr == nil {
+					prev = &pv
+				}
+			}
+			if prev == nil && !hasEnabled {
+				in.Enabled = true
+			}
+			if p.Kind != "human" {
 				sysCur, _ := s.DB.GetSystemSettings()
 				if err := s.validatePipelineOutboundForAI(in, prev, sysCur); err != nil {
 					return nil, err
@@ -413,7 +426,12 @@ func (s *Server) registerBusOps() {
 		InputSchema: json.RawMessage(`{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"integer"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ IDs []int64 `json:"ids"` }
-			_ = json.Unmarshal(raw, &in)
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, fmt.Errorf("参数格式无效：%w", err)
+			}
+			if len(in.IDs) == 0 {
+				return nil, fmt.Errorf("ids 不能为空")
+			}
 			del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "安全清源", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 			return map[string]int{"deleted": del, "blocked": blk}, nil
@@ -431,7 +449,11 @@ func (s *Server) registerBusOps() {
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"dir":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ Dir string `json:"dir"` }
-			_ = json.Unmarshal(raw, &in)
+			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+				if err := json.Unmarshal(trimmed, &in); err != nil {
+					return nil, fmt.Errorf("参数格式无效：%w", err)
+				}
+			}
 			if plugins, perr := s.DB.ListPlugins(); perr == nil {
 				for _, pl := range plugins {
 					if pl.ID == "ext_audit" {
@@ -465,6 +487,9 @@ func (s *Server) registerBusOps() {
 				return nil, err
 			}
 			capped := capAuditAssets(assets, 200)
+			for i := range capped {
+				capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
+			}
 			return map[string]any{"stats": stats, "assets": capped, "truncated": len(assets) > len(capped)}, nil
 		},
 	})
@@ -1749,6 +1774,7 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 		for i := range list {
 			list[i].HasAPIKey = list[i].APIKey != ""
 			list[i].APIKey = ""
+			list[i].Host = store.SanitizeURLSecrets(list[i].Host)
 		}
 		writeResult(w, list, err)
 		return
@@ -1776,6 +1802,7 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 	for i := range saved {
 		saved[i].HasAPIKey = saved[i].APIKey != ""
 		saved[i].APIKey = ""
+		saved[i].Host = store.SanitizeURLSecrets(saved[i].Host)
 	}
 	writeResult(w, saved, err)
 }
@@ -1808,7 +1835,9 @@ func (s *Server) syncProxyWithMediaServers(saved []store.MediaServer) {
 		}
 		if changed {
 			_ = s.DB.SaveMediaWarpSettings(mw)
-			_ = s.MediaWarp.SyncProxy()
+			if !s.Headless {
+				_ = s.MediaWarp.SyncProxy()
+			}
 		}
 	}
 }

@@ -95,6 +95,20 @@ func buildDoctorReport(dataDir string) (map[string]any, error) {
 		}
 	}
 
+	if !writable {
+		ffmpegPath, ffmpegErr := exec.LookPath("ffmpeg")
+		return map[string]any{
+			"ok":               false,
+			"version":          api.AppVersion,
+			"dataDir":          dataDir,
+			"dataWritable":     false,
+			"sqliteQuickCheck": "skipped",
+			"ffmpegAvailable":  ffmpegErr == nil && ffmpegPath != "",
+			"ffmpegPath":       ffmpegPath,
+			"writeError":       writeErr,
+		}, nil
+	}
+
 	srv, err := openServer(dataDir)
 	if err != nil {
 		return nil, err
@@ -381,11 +395,15 @@ func runMCP(args []string) {
 func runCLI(args []string) {
 	fs := flag.NewFlagSet("cli", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
+	syncFlag := fs.Bool("sync", false, "Wait synchronously for supported operations (e.g. pipeline.run)")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	pos := fs.Args()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	srv, err := openServer(*dataDir)
 	if err != nil {
@@ -417,7 +435,19 @@ func runCLI(args []string) {
 	if len(pos) > 1 {
 		rawArgs = json.RawMessage(pos[1])
 	}
-	out, err := srv.Bus.Call(context.Background(), bus.AdminPrincipal(), opID, rawArgs)
+	if *syncFlag && opID == "pipeline.run" {
+		var m map[string]any
+		if json.Unmarshal(rawArgs, &m) == nil {
+			if m == nil {
+				m = map[string]any{}
+			}
+			m["sync"] = true
+			if b, merr := json.Marshal(m); merr == nil {
+				rawArgs = b
+			}
+		}
+	}
+	out, err := srv.Bus.Call(ctx, bus.AdminPrincipal(), opID, rawArgs)
 	if err != nil {
 		log.Printf("error: %v", err)
 		stopServerQuietly(srv)

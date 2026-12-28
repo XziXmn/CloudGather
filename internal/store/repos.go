@@ -1587,7 +1587,9 @@ func (d *DB) ListAuditLogs(limit int) ([]AuditEntry, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := d.sql.Query(`SELECT id,actor,actor_kind,scope,action,undo_id,undone,created_at FROM audit_logs ORDER BY created_at DESC, rowid DESC LIMIT ?`, limit)
+	rows, err := d.sql.Query(`SELECT a.id,a.actor,a.actor_kind,a.scope,a.action,a.undo_id,a.undone,a.created_at,COALESCE(u.payload_json,'')
+		FROM audit_logs a LEFT JOIN undo_journal u ON a.undo_id = u.id
+		ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1596,13 +1598,14 @@ func (d *DB) ListAuditLogs(limit int) ([]AuditEntry, error) {
 	for rows.Next() {
 		var a AuditEntry
 		var undone int
-		var created string
-		if err := rows.Scan(&a.ID, &a.Actor, &a.Kind, &a.Scope, &a.Action, &a.UndoID, &undone, &created); err != nil {
+		var created, payloadJSON string
+		if err := rows.Scan(&a.ID, &a.Actor, &a.Kind, &a.Scope, &a.Action, &a.UndoID, &undone, &created, &payloadJSON); err != nil {
 			return nil, err
 		}
 		a.Time = shortTime(created)
-		a.Reversible = a.UndoID != ""
 		a.Undone = undone != 0
+		trimmedPayload := strings.TrimSpace(payloadJSON)
+		a.Reversible = a.UndoID != "" && !a.Undone && trimmedPayload != "" && trimmedPayload != "{}" && trimmedPayload != "null"
 		out = append(out, a)
 	}
 	return out, rows.Err()
