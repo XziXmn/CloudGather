@@ -1927,7 +1927,8 @@ export function mergeRuntimeTaskStats(fresh: TaskItem, prev?: TaskItem): TaskIte
     fresh.total === 0 &&
     fresh.ok === 0 &&
     fresh.skip === 0 &&
-    fresh.fail === 0
+    fresh.fail === 0 &&
+    (!fresh.lastRun || fresh.lastRun === prev.lastRun)
   ) {
     return {
       ...fresh,
@@ -1948,7 +1949,8 @@ export function mergeRuntimeTaskStats(fresh: TaskItem, prev?: TaskItem): TaskIte
     fresh.skip === 0 &&
     fresh.fail === 0 &&
     (prev.ok > 0 || prev.skip > 0 || prev.fail > 0) &&
-    (!fresh.lastRun || fresh.lastRun === prev.lastRun)
+    Boolean(fresh.lastRun) &&
+    fresh.lastRun === prev.lastRun
   ) {
     const sum = prev.ok + prev.skip + prev.fail
     return {
@@ -1958,6 +1960,7 @@ export function mergeRuntimeTaskStats(fresh: TaskItem, prev?: TaskItem): TaskIte
       fail: prev.fail,
       done: sum,
       total: sum,
+      progress: sum > 0 ? 100 : fresh.progress,
       lastRun: fresh.lastRun || prev.lastRun,
       ...(fresh.enabled === false ? { activeStep: undefined, speed: '' } : {}),
     }

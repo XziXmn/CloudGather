@@ -13,12 +13,24 @@ export async function copyText(text: string, okMsg = '已复制到剪贴板') {
     } else {
       const ta = document.createElement('textarea')
       ta.value = text
+      ta.readOnly = true
+      ta.setAttribute('aria-hidden', 'true')
       ta.style.position = 'fixed'
       ta.style.opacity = '0'
-      document.body.appendChild(ta)
-      ta.select()
-      document.execCommand('copy')
-      document.body.removeChild(ta)
+      const activeEl = document.activeElement as HTMLElement | null
+      const container = activeEl?.closest('[role="dialog"]') || document.body
+      container.appendChild(ta)
+      let copied = false
+      try {
+        ta.focus()
+        ta.select()
+        copied = document.execCommand('copy')
+      } finally {
+        container.removeChild(ta)
+      }
+      if (!copied) {
+        throw new Error('execCommand copy returned false')
+      }
     }
     toast.success(okMsg)
     return true

@@ -299,10 +299,14 @@ export function StorageModal() {
           })
           .catch(() => { /* silent background quota/health refresh */ })
       }
-      toast.success(editing ? '存储连接已更新' : `已登录并添加「${saved.name}」`)
-      if (saveGenRef.current === myGen) closeStorageModal()
+      if (saveGenRef.current === myGen) {
+        toast.success(editing ? '存储连接已更新' : `已登录并添加「${saved.name}」`)
+        closeStorageModal()
+      }
     } catch (e: any) {
-      toast.error(`保存失败：${e.message}`)
+      if (saveGenRef.current === myGen) {
+        toast.error(`保存失败：${e.message}`)
+      }
     } finally {
       if (saveGenRef.current === myGen) {
         savingRef.current = false

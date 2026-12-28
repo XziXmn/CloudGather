@@ -169,10 +169,17 @@ export function App() {
                 type="button"
                 title="未连接到后端服务，当前展示为本地演示数据，点击尝试重连"
                 onClick={() => {
-                  void refreshBootstrap().then(ok => {
-                    if (ok) toast.success('已重新连接后端服务')
-                    else toast.error('暂无法连接后端服务')
-                  })
+                  let sawUnauth = false
+                  const onUnauth = () => { sawUnauth = true }
+                  window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
+                  void refreshBootstrap()
+                    .then(ok => {
+                      if (ok) toast.success('已重新连接后端服务')
+                      else if (!sawUnauth) toast.error('暂无法连接后端服务')
+                    })
+                    .finally(() => {
+                      window.removeEventListener('cirro:unauthorized', onUnauth)
+                    })
                 }}
                 className="inline-flex shrink-0 whitespace-nowrap rounded-md border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text hover:opacity-85 sm:text-[11px]"
               >
@@ -220,8 +227,12 @@ export function App() {
                 type="button"
                 title="退出登录"
                 onClick={async () => {
-                  try { await api.logout() } catch { /* ignore */ }
-                  window.location.reload()
+                  try {
+                    await api.logout()
+                    window.location.reload()
+                  } catch (e: any) {
+                    toast.error(`退出失败：${e?.message || '请稍后重试'}`)
+                  }
                 }}
                 className="pressable rounded-lg border border-border bg-card px-2.5 py-1 text-[12px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
               >

@@ -168,6 +168,8 @@ export function RuleGroupDialog({
   const busy = saving || deleting
   const userInteractedRef = React.useRef(false)
 
+  const markInteracted = () => { userInteractedRef.current = true }
+
   const selectGroup = (g: FilterRuleGroupItem) => {
     userInteractedRef.current = true
     setActiveId(g.id)
@@ -215,7 +217,12 @@ export function RuleGroupDialog({
         }
       })
       .catch((e: any) => {
-        if (!cancelled) toast.error(`读取规则组失败：${e.message}`)
+        if (!cancelled) {
+          toast.error(`读取规则组失败：${e.message}`)
+          if (!userInteractedRef.current && !groups.some(g => g.id === activeId)) {
+            startNew()
+          }
+        }
       })
     return () => {
       cancelled = true
@@ -250,11 +257,20 @@ export function RuleGroupDialog({
         isDefaultUpgrade,
         sortOrder,
       })
-      const refreshed = await api.listFilterRuleGroups()
-      setGroups(refreshed.groups || [])
-      onChanged(refreshed.groups || [])
+      const optimistic = groups.some(x => x.id === saved.id)
+        ? groups.map(x => (x.id === saved.id ? saved : x))
+        : [...groups, saved]
+      setGroups(optimistic)
+      onChanged(optimistic)
       selectGroup(saved)
       toast.success(`已保存规则组「${saved.name}」`)
+      void api.listFilterRuleGroups()
+        .then(refreshed => {
+          const list = refreshed.groups || []
+          setGroups(list)
+          onChanged(list)
+        })
+        .catch(() => {})
     } catch (e: any) {
       toast.error(e.message)
     } finally {
@@ -264,17 +280,24 @@ export function RuleGroupDialog({
 
   const handleDelete = async () => {
     if (!activeId || !backendOnline) return
+    const deletedId = activeId
     setDeleting(true)
     try {
-      await api.deleteFilterRuleGroup(activeId)
-      const refreshed = await api.listFilterRuleGroups()
-      const list = refreshed.groups || []
-      setGroups(list)
-      onChanged(list)
-      if (list.length > 0) selectGroup(list[0])
+      await api.deleteFilterRuleGroup(deletedId)
+      const remaining = groups.filter(x => x.id !== deletedId)
+      setGroups(remaining)
+      onChanged(remaining)
+      if (remaining.length > 0) selectGroup(remaining[0])
       else startNew()
       setDeleteConfirmOpen(false)
       toast.success('已删除规则组')
+      void api.listFilterRuleGroups()
+        .then(refreshed => {
+          const list = refreshed.groups || []
+          setGroups(list)
+          onChanged(list)
+        })
+        .catch(() => {})
     } catch (e: any) {
       toast.error(e.message)
     } finally {
@@ -361,7 +384,7 @@ export function RuleGroupDialog({
           </div>
 
           {/* Right Builder */}
-          <div className="min-h-0 space-y-4 p-4 sm:overflow-y-auto [scrollbar-gutter:stable]">
+          <fieldset disabled={busy} className="min-w-0 space-y-4 p-4 sm:overflow-y-auto [scrollbar-gutter:stable] disabled:opacity-75">
             {(missingDefaultSub || missingDefaultUpgrade) && (
               <div className="rounded-xl border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] px-3.5 py-2 text-[12px] warning-text">
                 提示：当前未设置默认
@@ -372,14 +395,14 @@ export function RuleGroupDialog({
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div className="space-y-1 sm:col-span-1">
                 <label className="text-[12px] font-medium text-muted-foreground">规则组名称</label>
-                <KInput value={name} onChange={e => { userInteractedRef.current = true; setName(e.target.value) }} placeholder="例如：4K 中字优先" />
+                <KInput value={name} onChange={e => { markInteracted(); setName(e.target.value) }} placeholder="例如：4K 中字优先" />
               </div>
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">适用类型</label>
                 <KSelect
                   aria-label="适用类型"
                   value={mediaType || '__all__'}
-                  onValueChange={v => setMediaType(v === '__all__' ? '' : v)}
+                  onValueChange={v => { markInteracted(); setMediaType(v === '__all__' ? '' : v) }}
                   options={[
                     { value: '__all__', label: '全部类型' },
                     { value: 'tv', label: '剧集' },
@@ -391,20 +414,20 @@ export function RuleGroupDialog({
               </div>
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">分类标签</label>
-                <KInput value={category} onChange={e => setCategory(e.target.value)} placeholder="通用 / 国漫 / 发烧" />
+                <KInput value={category} onChange={e => { markInteracted(); setCategory(e.target.value) }} placeholder="通用 / 国漫 / 发烧" />
               </div>
             </div>
 
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-              <SwitchRow title="设为全局默认「普通订阅」规则组" checked={isDefaultSub} onCheckedChange={setIsDefaultSub} />
-              <SwitchRow title="设为全局默认「洗版升级」规则组" checked={isDefaultUpgrade} onCheckedChange={setIsDefaultUpgrade} />
+              <SwitchRow title="设为全局默认「普通订阅」规则组" checked={isDefaultSub} disabled={busy} onCheckedChange={v => { markInteracted(); setIsDefaultSub(v) }} />
+              <SwitchRow title="设为全局默认「洗版升级」规则组" checked={isDefaultUpgrade} disabled={busy} onCheckedChange={v => { markInteracted(); setIsDefaultUpgrade(v) }} />
             </div>
 
             {/* Priority Tiers */}
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[12.5px] font-medium text-foreground">优先级层级（从高到低，依次匹配；点击标签切换 要求 / !排除 / 取消）</div>
-                <KButton variant="outline" size="sm" onClick={() => { setLayers(prev => [...prev, '']); setTestResult(null) }}>
+                <KButton variant="outline" size="sm" onClick={() => { markInteracted(); setLayers(prev => [...prev, '']); setTestResult(null) }}>
                   <IconPlus className="h-3.5 w-3.5" /> 新增层级
                 </KButton>
               </div>
@@ -415,7 +438,7 @@ export function RuleGroupDialog({
                     <KInput
                       className="min-w-[160px] flex-1 font-mono text-[12px]"
                       value={layer}
-                      onChange={e => { setLayers(prev => prev.map((x, i) => (i === idx ? e.target.value : x))); setTestResult(null) }}
+                      onChange={e => { markInteracted(); setLayers(prev => prev.map((x, i) => (i === idx ? e.target.value : x))); setTestResult(null) }}
                       placeholder="例如：4K & CNSUB & !BLU"
                     />
                     <div className="flex shrink-0 items-center gap-0.5">
@@ -426,6 +449,7 @@ export function RuleGroupDialog({
                         disabled={idx === 0}
                         aria-label="上移层级"
                         onClick={() => {
+                          markInteracted()
                           setLayers(prev => {
                             const next = prev.slice()
                             ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
@@ -443,6 +467,7 @@ export function RuleGroupDialog({
                         disabled={idx === layers.length - 1}
                         aria-label="下移层级"
                         onClick={() => {
+                          markInteracted()
                           setLayers(prev => {
                             const next = prev.slice()
                             ;[next[idx], next[idx + 1]] = [next[idx + 1], next[idx]]
@@ -460,6 +485,7 @@ export function RuleGroupDialog({
                         disabled={layers.length <= 1}
                         aria-label="删除层级"
                         onClick={() => {
+                          markInteracted()
                           setLayers(prev => prev.filter((_, i) => i !== idx))
                           setTestResult(null)
                         }}
@@ -477,6 +503,7 @@ export function RuleGroupDialog({
                           type="button"
                           title={b.description}
                           onClick={() => {
+                            markInteracted()
                             setLayers(prev => prev.map((x, i) => (i === idx ? toggleTokenInLayer(x, b.name) : x)))
                             setTestResult(null)
                           }}
@@ -528,7 +555,7 @@ export function RuleGroupDialog({
                 </div>
               )}
             </div>
-          </div>
+          </fieldset>
         </div>
       </KDialog>
 

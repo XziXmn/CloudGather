@@ -80,11 +80,14 @@ export function SubEditDialog({
     setTab('basic')
     setIdentifyResults([])
     if (mode === 'default') {
+      defaultInitKeyRef.current = 'default:tv'
       setDefType('tv')
+      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
     } else if (!form.id) {
       const mt = form.mediaType || 'tv'
       prevTemplateRef.current = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[mt], mt)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode])
 
   useEffect(() => {

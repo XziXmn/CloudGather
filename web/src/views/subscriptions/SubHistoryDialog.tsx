@@ -21,10 +21,14 @@ export function SubHistoryDialog({
   const [debouncedQ, setDebouncedQ] = useState('')
   const [items, setItems] = useState<SubscriptionHistoryItem[]>([])
   const [loading, setLoading] = useState(false)
-  const [busyId, setBusyId] = useState<string | null>(null)
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set())
   const [brokenIds, setBrokenIds] = useState<Set<string>>(new Set())
   const [deleteTarget, setDeleteTarget] = useState<SubscriptionHistoryItem | null>(null)
   const reqRef = useRef(0)
+
+  const addBusy = (id: string) => setBusyIds(prev => new Set(prev).add(id))
+  const delBusy = (id: string) => setBusyIds(prev => { const n = new Set(prev); n.delete(id); return n })
+  const anyBusy = busyIds.size > 0
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQ(q.trim()), 250)
@@ -35,6 +39,10 @@ export function SubHistoryDialog({
     if (!open) {
       reqRef.current += 1
       setDeleteTarget(null)
+      setQ('')
+      setDebouncedQ('')
+      setMediaType('all')
+      setBrokenIds(new Set())
     }
   }, [open])
 
@@ -65,13 +73,13 @@ export function SubHistoryDialog({
     <>
       <KDialog
         open={open}
-        onOpenChange={onOpenChange}
+        onOpenChange={v => { if (!v && anyBusy) return; onOpenChange(v) }}
         title="订阅历史归档"
         className="!w-[min(780px,calc(100vw-24px))] sm:h-[min(640px,calc(100vh-48px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground num">共 {items.length} 条记录</span>
-            <KButton variant="primary" onClick={() => onOpenChange(false)}>关闭</KButton>
+            <KButton variant="primary" disabled={anyBusy} onClick={() => onOpenChange(false)}>关闭</KButton>
           </>
         }
       >
@@ -140,9 +148,9 @@ export function SubHistoryDialog({
                       <KButton
                         variant="outline"
                         size="sm"
-                        disabled={busyId === h.id}
+                        disabled={busyIds.has(h.id)}
                         onClick={async () => {
-                          setBusyId(h.id)
+                          addBusy(h.id)
                           try {
                             await api.resubscribeFromHistory(h.id)
                             toast.success(`已重新订阅「${h.title}」`)
@@ -150,7 +158,7 @@ export function SubHistoryDialog({
                           } catch (e: any) {
                             toast.error(e.message)
                           } finally {
-                            setBusyId(null)
+                            delBusy(h.id)
                           }
                         }}
                       >
@@ -161,7 +169,7 @@ export function SubHistoryDialog({
                         size="icon"
                         className="destructive-text"
                         aria-label={`删除历史 ${h.title}`}
-                        disabled={busyId === h.id}
+                        disabled={busyIds.has(h.id)}
                         onClick={() => setDeleteTarget(h)}
                       >
                         <IconTrash className="h-3.5 w-3.5" />
@@ -181,11 +189,11 @@ export function SubHistoryDialog({
         desc="将永久删除该条历史归档快照，不会影响云盘内已落盘文件。"
         confirmText="确认删除"
         danger
-        onCancel={() => { if (!busyId) setDeleteTarget(null) }}
+        onCancel={() => { if (!anyBusy) setDeleteTarget(null) }}
         onConfirm={async () => {
           if (!deleteTarget) return
           const targetId = deleteTarget.id
-          setBusyId(targetId)
+          addBusy(targetId)
           try {
             await api.deleteSubscriptionHistory(targetId)
             setItems(prev => prev.filter(x => x.id !== targetId))
@@ -194,7 +202,7 @@ export function SubHistoryDialog({
           } catch (e: any) {
             toast.error(e.message)
           } finally {
-            setBusyId(null)
+            delBusy(targetId)
           }
         }}
       />

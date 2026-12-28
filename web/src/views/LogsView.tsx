@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { IconClose, IconRefresh, IconSearch, IconUndo } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
-import { hydrateTasksFromRuns, normalizePipeline, useApp } from '@/data/store'
+import { hydrateTasksFromRuns, mergeRuntimeTaskStats, normalizePipeline, useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   ConfirmModal,
@@ -267,7 +267,11 @@ export function LogsView() {
                                 if (Array.isArray(fresh)) setRuns(fresh)
                                 else if (Array.isArray(boot?.runs)) setRuns(boot.runs)
                                 if (boot && Array.isArray(boot.pipelines)) {
-                                  setTasks(hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns))
+                                  setTasks(prev => {
+                                    const hydrated = hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns)
+                                    const prevMap = new Map(prev.map(t => [t.id, t]))
+                                    return hydrated.map(t => mergeRuntimeTaskStats(t, prevMap.get(t.id)))
+                                  })
                                 }
                                 if (res?.stopped) toast.success('已请求终止该任务及排队运行')
                                 else toast.info('该运行已结束，已刷新最新状态')
@@ -407,7 +411,7 @@ export function LogsView() {
               )}
               <span className="text-[13px] text-muted-foreground">执行删除前会再次核验远端文件存在性与大小一致性，避免误删唯一副本。</span>
             </div>
-            <KButton variant="primary" size="sm" disabled={cleanSel.size === 0} onClick={() => setCleanConfirm(true)}>
+            <KButton variant="primary" size="sm" disabled={cleanSel.size === 0 || dismissingIds.size > 0} onClick={() => setCleanConfirm(true)}>
               校验并清理 ({cleanSel.size})
             </KButton>
           </div>
@@ -456,10 +460,12 @@ export function LogsView() {
                       disabled={dismissingIds.has(c.id)}
                       onClick={async () => {
                         setDismissingIds(prev => new Set(prev).add(c.id))
+                        tabReqRef.current += 1
                         try {
                           if (backendOnline) {
                             await api.dismissCleanup(c.id)
                           }
+                          tabReqRef.current += 1
                           setCleanupQueue(p => p.filter(x => x.id !== c.id))
                           setCleanSel(p => { const n = new Set(p); n.delete(c.id); return n })
                           toast('已忽略该待清理项')
@@ -520,8 +526,13 @@ export function LogsView() {
                         try {
                           if (backendOnline) {
                             await api.undoAudit(au.id)
-                            await refreshBootstrap()
-                            toast.success(`已撤销：${au.action}`)
+                            const ok = await refreshBootstrap()
+                            if (ok) {
+                              toast.success(`已撤销：${au.action}`)
+                            } else {
+                              setAuditLog(prev => prev.map(x => (x.id === au.id ? { ...x, undone: true } : x)))
+                              toast.warning('已撤销，但刷新页面状态失败，请手动刷新')
+                            }
                             return
                           }
                           undoAudit(au.id)
@@ -553,9 +564,11 @@ export function LogsView() {
         danger
         onCancel={() => setClearLogsConfirm(false)}
         onConfirm={async () => {
+          tabReqRef.current += 1
           if (backendOnline) {
             try { await api.clearLogs() } catch (e: any) { toast.error(e.message); return }
           }
+          tabReqRef.current += 1
           setLiveLogs([])
           setClearLogsConfirm(false)
           toast.success('已清空全部实时日志')
@@ -570,14 +583,22 @@ export function LogsView() {
         danger
         onCancel={() => setCleanConfirm(false)}
         onConfirm={async () => {
-          const ids = [...cleanSel]
+          const ids = [...cleanSel].filter(id => !dismissingIds.has(id))
+          if (ids.length === 0) {
+            setCleanConfirm(false)
+            return
+          }
+          tabReqRef.current += 1
           if (backendOnline) {
             try {
               const res = await api.executeCleanup(ids)
+              tabReqRef.current += 1
               const fresh = await api.listCleanup().catch(() => null)
               if (Array.isArray(fresh)) {
                 syncCleanupQueue(fresh)
               } else {
+                const doneSet = new Set(ids)
+                setCleanupQueue(p => p.filter(x => !doneSet.has(x.id)))
                 setCleanSel(new Set())
               }
               api.listAudit().then(a => Array.isArray(a) && setAuditLog(a)).catch(() => {})

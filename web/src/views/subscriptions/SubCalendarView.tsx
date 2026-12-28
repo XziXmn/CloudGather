@@ -42,7 +42,11 @@ export function SubCalendarView({
       subscriptions
         .filter(s => s.status === 'airing' && (typeFilter === 'all' || s.mediaType === typeFilter))
         .slice()
-        .sort((a, b) => (a.nextCheckAt || '9999').localeCompare(b.nextCheckAt || '9999')),
+        .sort((a, b) => {
+          const ta = parseLocalDateSafe(a.nextCheckAt)?.getTime() ?? Number.POSITIVE_INFINITY
+          const tb = parseLocalDateSafe(b.nextCheckAt)?.getTime() ?? Number.POSITIVE_INFINITY
+          return ta - tb
+        }),
     [subscriptions, typeFilter],
   )
 

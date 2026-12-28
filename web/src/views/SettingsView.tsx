@@ -342,7 +342,7 @@ export function SettingsView() {
   const [notifyTgChatId, setNotifyTgChatId] = useState(String(systemSettings.notifyTgChatId ?? ''))
 
   const lastSyncedSysRef = React.useRef<Record<string, any> | null>(null)
-  const forceSyncSysSegRef = React.useRef<'general' | 'policy' | 'sub_notify' | 'auth' | null>(null)
+  const forceSyncSysSegRef = React.useRef<'general' | 'policy' | 'sub_notify' | 'auth' | 'cleanup' | null>(null)
   const authDraftRef = React.useRef({ authEnabled, globalCleanup })
   authDraftRef.current = { authEnabled, globalCleanup }
   const mediaServersRef = React.useRef(mediaServers)
@@ -414,7 +414,9 @@ export function SettingsView() {
     const generalClean = forceSeg === 'general' || !prev || (
       generalDraftRef.current.maxRetries === String(prev.maxRetries ?? 3) &&
       generalDraftRef.current.maxStorages === String(prev.maxStorages ?? 2) &&
-      generalDraftRef.current.maxTasks === String(prev.maxTasks ?? 4) &&
+      generalDraftRef.current.maxTasks === String(prev.maxTasks ?? 4)
+    )
+    const cleanupClean = forceSeg === 'cleanup' || !prev || (
       authDraftRef.current.globalCleanup === Boolean(prev.globalCleanup ?? true)
     )
     const policyClean = forceSeg === 'policy' || !prev || (
@@ -450,6 +452,8 @@ export function SettingsView() {
       setMaxRetries(String(systemSettings.maxRetries ?? 3))
       setMaxStorages(String(systemSettings.maxStorages ?? 2))
       setMaxTasks(String(systemSettings.maxTasks ?? 4))
+    }
+    if (cleanupClean) {
       setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
     }
     if (policyClean) {
@@ -485,6 +489,8 @@ export function SettingsView() {
       mergedPrev.maxRetries = systemSettings.maxRetries
       mergedPrev.maxStorages = systemSettings.maxStorages
       mergedPrev.maxTasks = systemSettings.maxTasks
+    }
+    if (cleanupClean) {
       mergedPrev.globalCleanup = systemSettings.globalCleanup
     }
     if (policyClean) {
@@ -2055,13 +2061,16 @@ export function SettingsView() {
                       setGlobalCleanup(v)
                       if (backendOnline) {
                         try {
-                          setSystemSettings(await api.saveSettings({ globalCleanup: v }))
+                          const saved = await api.saveSettings({ globalCleanup: v })
+                          forceSyncSysSegRef.current = 'cleanup'
+                          setSystemSettings(saved)
                           toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
                         } catch (e: any) {
                           setGlobalCleanup(prev)
                           toast.error(e.message)
                         }
                       } else {
+                        forceSyncSysSegRef.current = 'cleanup'
                         setSystemSettings({ ...systemSettings, globalCleanup: v })
                         toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
                       }

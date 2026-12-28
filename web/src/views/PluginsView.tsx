@@ -159,8 +159,10 @@ export function PluginsView() {
     const prev = lastSyncedWhRef.current
     const forced = forceSyncWhKeysRef.current
     forceSyncWhKeysRef.current = new Set()
-    const timingClean = forced.has('webhookDebounceSec') || forced.has('webhookDelaySec') || !prev || (
-      whDraftsRef.current.whDebounce === String(prev.webhookDebounceSec ?? 2) &&
+    const debounceClean = forced.has('webhookDebounceSec') || !prev || (
+      whDraftsRef.current.whDebounce === String(prev.webhookDebounceSec ?? 2)
+    )
+    const delayClean = forced.has('webhookDelaySec') || !prev || (
       whDraftsRef.current.whDelay === String(prev.webhookDelaySec ?? 0)
     )
     const cd2Clean = forced.has('cd2Mappings') || !prev || (
@@ -178,10 +180,8 @@ export function PluginsView() {
     if (cd2Clean && Array.isArray(systemSettings.cd2Mappings)) setCd2Mappings(systemSettings.cd2Mappings)
     if (mpClean && Array.isArray(systemSettings.mpMappings)) setMpMappings(systemSettings.mpMappings)
     if (embyPrefixClean && systemSettings.embyStrmPrefix !== undefined) setEmbyPrefix(String(systemSettings.embyStrmPrefix || '/strm'))
-    if (timingClean) {
-      setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
-      setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
-    }
+    if (debounceClean) setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
+    if (delayClean) setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
     const mergedPrev: Record<string, any> = prev ? { ...prev } : { ...systemSettings }
     mergedPrev.cd2Enabled = systemSettings.cd2Enabled
     mergedPrev.mpEnabled = systemSettings.mpEnabled
@@ -189,10 +189,8 @@ export function PluginsView() {
     if (cd2Clean) mergedPrev.cd2Mappings = systemSettings.cd2Mappings
     if (mpClean) mergedPrev.mpMappings = systemSettings.mpMappings
     if (embyPrefixClean) mergedPrev.embyStrmPrefix = systemSettings.embyStrmPrefix
-    if (timingClean) {
-      mergedPrev.webhookDebounceSec = systemSettings.webhookDebounceSec
-      mergedPrev.webhookDelaySec = systemSettings.webhookDelaySec
-    }
+    if (debounceClean) mergedPrev.webhookDebounceSec = systemSettings.webhookDebounceSec
+    if (delayClean) mergedPrev.webhookDelaySec = systemSettings.webhookDelaySec
     lastSyncedWhRef.current = mergedPrev
   }, [systemSettings])
 
@@ -1027,7 +1025,24 @@ body = '''
                       const aKey = String(cfg.aiApiKey || '').trim()
                       if (aKey) setHasMetaAiKey(true)
                     }
-                    const redactUrlCreds = (s: string) => s.replace(/(\/\/)[^/@\s]+@/g, '$1<redacted>@')
+                    const redactUrlCreds = (raw: string): string => {
+                      const s = raw.trim()
+                      if (!s) return ''
+                      try {
+                        const u = new URL(s)
+                        if (u.username) u.username = '<redacted>'
+                        if (u.password) u.password = '<redacted>'
+                        const q = u.search ? '?<redacted>' : ''
+                        const h = u.hash ? '#<redacted>' : ''
+                        const base = u.toString().split(/[?#]/)[0]
+                        return `${base}${q}${h}`.replace(/%3Credacted%3E/gi, '<redacted>')
+                      } catch {
+                        return s
+                          .replace(/(\/\/)[^/@\s]+@/g, '$1<redacted>@')
+                          .replace(/\?[^#\s]*/, '?<redacted>')
+                          .replace(/#[^\s]*/, '#<redacted>')
+                      }
+                    }
                     const cleaned = {
                       ...activeExtDraft,
                       fields: activeExtDraft.fields.map(fd => {

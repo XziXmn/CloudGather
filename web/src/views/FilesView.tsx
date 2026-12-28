@@ -105,6 +105,7 @@ export function FilesView() {
   const [offlineDeleteTarget, setOfflineDeleteTarget] = useState<StorageOfflineTask | null>(null)
   const [offlineDeleteFiles, setOfflineDeleteFiles] = useState(false)
   const [offlineBusy, setOfflineBusy] = useState(false)
+  const [offlineWriting, setOfflineWriting] = useState(false)
 
   // Cloud Share Transfer Dialog
   const [shareOpen, setShareOpen] = useState(false)
@@ -117,6 +118,7 @@ export function FilesView() {
   const [shareSelected, setShareSelected] = useState<Set<string>>(new Set())
   const [shareTruncated, setShareTruncated] = useState(false)
   const [shareBusy, setShareBusy] = useState(false)
+  const [shareWriting, setShareWriting] = useState(false)
 
   // Single-row quick delete confirm
   const [singleDelTarget, setSingleDelTarget] = useState<FileEntry | null>(null)
@@ -133,6 +135,7 @@ export function FilesView() {
   const [rapidAllowRealUpload, setRapidAllowRealUpload] = useState(false)
   const [rapidUploadResult, setRapidUploadResult] = useState<RapidUploadLocalResult | null>(null)
   const [rapidBusy, setRapidBusy] = useState(false)
+  const [rapidWriting, setRapidWriting] = useState(false)
 
   const curStorageObj = storages.find(s => s.id === storageId)
   const curCaps = storageCapabilities[storageId]
@@ -163,7 +166,7 @@ export function FilesView() {
       const res = await api.listStorageOfflineTasks(reqStorageId, page, PAGE_SIZE)
       if (storageSeqRef.current !== seq || offlineOpenGenRef.current !== openGen) return
       const incoming = res.tasks || []
-      const keepPagination = !append && (offlinePageRef.current > 1 || offlineLenRef.current > PAGE_SIZE)
+      const keepPagination = silent && !append && (offlinePageRef.current > 1 || offlineLenRef.current > PAGE_SIZE)
       setOfflineTasks(prev => {
         if (!append && !keepPagination) return incoming
         if (!append) {
@@ -187,17 +190,21 @@ export function FilesView() {
     }
   }, [backendOnline, canOfflineCur, storageId])
 
-  const closeOfflineModal = () => {
+  const closeOfflineModal = (force = false) => {
+    if (!force && offlineWriting) return
     offlineOpenGenRef.current += 1
     offlineActionReqRef.current += 1
     setOfflineBusy(false)
+    setOfflineWriting(false)
     setOfflineDeleteTarget(null)
     setOfflineOpen(false)
   }
 
-  const closeRapidModal = () => {
+  const closeRapidModal = (force = false) => {
+    if (!force && rapidWriting) return
     rapidReqRef.current += 1
     setRapidBusy(false)
+    setRapidWriting(false)
     setRapidOpen(false)
   }
 
@@ -212,9 +219,11 @@ export function FilesView() {
     setShareParsedPassCode('')
   }
 
-  const closeShareModal = () => {
+  const closeShareModal = (force = false) => {
+    if (!force && shareWriting) return
     shareReqRef.current += 1
     setShareBusy(false)
+    setShareWriting(false)
     setShareOpen(false)
   }
 
@@ -278,9 +287,14 @@ export function FilesView() {
     offlineActionReqRef.current += 1
     rapidReqRef.current += 1
     setMoveTargetStorage(storageId)
+    setLiveEntries(null)
+    setDirError('')
     setShareBusy(false)
+    setShareWriting(false)
     setOfflineBusy(false)
+    setOfflineWriting(false)
     setRapidBusy(false)
+    setRapidWriting(false)
     setOfflineDeleteTarget(null)
     // Clear stale cloud modal state whenever switching storage.
     setOfflineUrl('')
@@ -394,8 +408,10 @@ export function FilesView() {
   const [previewPending, setPreviewPending] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [applyingRename, setApplyingRename] = useState(false)
+  const renameSessionRef = React.useRef(0)
 
   const openRenameWorkbench = () => {
+    renameSessionRef.current += 1
     const allVideos = rawItems.filter(f => !f.isDir && f.kind === 'video')
     if (selected.size > 0 && !allVideos.some(f => selected.has(f.id))) {
       toast.warning('当前勾选项不包含视频文件，已为你切换至本目录全部视频')
@@ -616,11 +632,14 @@ export function FilesView() {
       if (applyingRename || previewPending || previewError || regexError) return
       if (backendOnline) {
         const appliedLoc = `${storageId}:${pathSegs.join('/')}`
+        const mySession = renameSessionRef.current
         setApplyingRename(true)
         try {
           const res = await api.renameApply(curRenamePayload())
+          if (renameSessionRef.current !== mySession) return
           setSelected(new Set())
           await reloadLiveDir()
+          if (renameSessionRef.current !== mySession) return
           setRenameOpen(false)
           const undo = async () => {
             if (!res?.auditId) return
@@ -664,7 +683,7 @@ export function FilesView() {
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <div className="flex items-center gap-3 min-w-0 flex-1">
-            <KButton variant="outline" size="sm" onClick={() => setRenameOpen(false)}>
+            <KButton variant="outline" size="sm" disabled={applyingRename} onClick={() => { renameSessionRef.current += 1; setRenameOpen(false) }}>
               <IconArrowLeft className="h-3.5 w-3.5" /> 返回文件
             </KButton>
             <h1 className="min-w-0 flex-1 truncate text-[17px] font-semibold text-foreground" title={`批量重命名 · ${curStorageName} / ${pathSegs.join(' / ') || '根目录'}`}>
@@ -674,7 +693,7 @@ export function FilesView() {
           <div className="max-w-full overflow-x-auto pb-0.5">
             <KTabs
               value={rnMode}
-              onValueChange={setRnMode}
+              onValueChange={v => { if (!applyingRename) setRnMode(v) }}
               items={[
                 { value: 'meta', label: '影片匹配' },
                 { value: 'template', label: '模板命名' },
@@ -694,6 +713,8 @@ export function FilesView() {
                   <KSelect
                     value={rnSource}
                     onValueChange={v => {
+                      identifyReqRef.current += 1
+                      setIdLoading(false)
                       setRnSource(v)
                       setIdResults([])
                       setPickedMeta(null)
@@ -1085,6 +1106,31 @@ export function FilesView() {
       toast.warning('当前仅支持在同一存储内移动文件，请保持目标存储与当前存储一致')
       return
     }
+    const rawDst = moveTargetPath.trim().replace(/\\/g, '/')
+    if (!rawDst) {
+      toast.warning('请填写目标目录路径')
+      return
+    }
+    if (rawDst.split('/').some(seg => seg === '..')) {
+      toast.warning('目标目录路径不能包含 ..')
+      return
+    }
+    const normDst = ('/' + rawDst).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
+    const curDir = ('/' + pathSegs.join('/')).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
+    if (moveTargetStorage === storageId) {
+      if (normDst === curDir) {
+        toast.warning('目标目录与当前所在目录相同，无需移动')
+        return
+      }
+      for (const f of chosen) {
+        if (!f.isDir) continue
+        const itemPath = ('/' + (f.path || [...pathSegs, f.name].join('/'))).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
+        if (normDst === itemPath || normDst.startsWith(itemPath + '/')) {
+          toast.warning(`不能将目录「${f.name}」移动到自身或其子目录下`)
+          return
+        }
+      }
+    }
     setFsBusy('move')
     try {
       if (backendOnline) {
@@ -1187,6 +1233,10 @@ export function FilesView() {
               variant="outline"
               size="sm"
               onClick={() => {
+                setShareUrl('')
+                setSharePassCode('')
+                setShareParsedUrl('')
+                setShareParsedPassCode('')
                 setShareEntries([])
                 setSharePathStack([])
                 setShareSelected(new Set())
@@ -1207,6 +1257,9 @@ export function FilesView() {
                 setOfflineName('')
                 setOfflineResolved([])
                 setOfflineSelectedIdx(new Set())
+                setOfflineTasks([])
+                setOfflinePage(1)
+                setOfflineHasMore(false)
                 setOfflineTab('new')
                 setOfflineOpen(true)
                 void refreshOfflineTasks(1, false, false)
@@ -1232,7 +1285,7 @@ export function FilesView() {
           <KButton variant="outline" size="sm" onClick={() => { setMkdirName(''); setMkdirOpen(true) }}>
             <IconPlus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
-          <KButton variant="outline" size="sm" onClick={openRenameWorkbench}>
+          <KButton variant="outline" size="sm" disabled={dirLoading || Boolean(dirError)} onClick={openRenameWorkbench}>
             <IconRename className="h-3.5 w-3.5" /> 批量重命名
           </KButton>
           <KButton
@@ -1653,14 +1706,14 @@ export function FilesView() {
       {/* Cloud Share Transfer Modal */}
       <KDialog
         open={shareOpen}
-        onOpenChange={v => !v && closeShareModal()}
+        onOpenChange={v => { if (!v) closeShareModal() }}
         title={`分享转存 · ${curStorageObj?.name || ''}`}
         className="!w-[min(680px,calc(100vw-24px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground">转存至当前目录：/{pathSegs.join('/')}</span>
             <div className="flex items-center gap-2">
-              <KButton variant="outline" onClick={closeShareModal}>关闭</KButton>
+              <KButton variant="outline" disabled={shareWriting} onClick={() => closeShareModal()}>关闭</KButton>
               <KButton
                 variant="primary"
                 disabled={
@@ -1674,6 +1727,7 @@ export function FilesView() {
                   const seq = storageSeqRef.current
                   const reqId = ++shareReqRef.current
                   setShareBusy(true)
+                  setShareWriting(true)
                   try {
                     const res = await api.saveStorageShare(storageId, {
                       url: shareParsedUrl,
@@ -1684,12 +1738,15 @@ export function FilesView() {
                     if (storageSeqRef.current !== seq || shareReqRef.current !== reqId) return
                     toast.success(`已转存 ${res.savedCount ?? shareSelected.size} 项至当前目录`)
                     setShareSelected(new Set())
-                    closeShareModal()
+                    closeShareModal(true)
                     reloadLiveDir()
                   } catch (e: any) {
                     if (storageSeqRef.current === seq && shareReqRef.current === reqId) toast.error(`转存失败：${e.message}`)
                   } finally {
-                    if (storageSeqRef.current === seq && shareReqRef.current === reqId) setShareBusy(false)
+                    if (storageSeqRef.current === seq && shareReqRef.current === reqId) {
+                      setShareBusy(false)
+                      setShareWriting(false)
+                    }
                   }
                 }}
               >
@@ -1819,13 +1876,13 @@ export function FilesView() {
       {/* Cloud Offline Download Modal */}
       <KDialog
         open={offlineOpen}
-        onOpenChange={v => !v && closeOfflineModal()}
+        onOpenChange={v => { if (!v) closeOfflineModal() }}
         title={`离线下载 · ${curStorageObj?.name || ''}`}
         className="!w-[min(640px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
-            <KButton variant="primary" onClick={closeOfflineModal}>关闭</KButton>
+            <KButton variant="primary" disabled={offlineWriting} onClick={() => closeOfflineModal()}>关闭</KButton>
           </>
         }
       >
@@ -1906,6 +1963,7 @@ export function FilesView() {
                     const openGen = offlineOpenGenRef.current
                     const reqId = ++offlineActionReqRef.current
                     setOfflineBusy(true)
+                    setOfflineWriting(true)
                     try {
                       await api.addStorageOffline(storageId, {
                         url: offlineResolvedUrl || offlineUrl.trim(),
@@ -1925,7 +1983,10 @@ export function FilesView() {
                     } catch (e: any) {
                       if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
                     } finally {
-                      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) setOfflineBusy(false)
+                      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) {
+                        setOfflineBusy(false)
+                        setOfflineWriting(false)
+                      }
                     }
                   }}
                 >
@@ -2076,20 +2137,26 @@ export function FilesView() {
                 disabled={offlineBusy}
                 onClick={async () => {
                   if (!offlineDeleteTarget) return
+                  const targetId = offlineDeleteTarget.taskId
                   const seq = storageSeqRef.current
                   const openGen = offlineOpenGenRef.current
                   const reqId = ++offlineActionReqRef.current
                   setOfflineBusy(true)
+                  setOfflineWriting(true)
                   try {
-                    await api.deleteStorageOfflineTasks(storageId, [offlineDeleteTarget.taskId], offlineDeleteFiles)
+                    await api.deleteStorageOfflineTasks(storageId, [targetId], offlineDeleteFiles)
                     if (storageSeqRef.current !== seq || offlineOpenGenRef.current !== openGen || offlineActionReqRef.current !== reqId) return
                     toast.success('已删除离线任务')
+                    setOfflineTasks(prev => prev.filter(x => x.taskId !== targetId))
                     setOfflineDeleteTarget(null)
                     await refreshOfflineTasks(1, false, false)
                   } catch (e: any) {
                     if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) toast.error(e.message)
                   } finally {
-                    if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) setOfflineBusy(false)
+                    if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) {
+                      setOfflineBusy(false)
+                      setOfflineWriting(false)
+                    }
                   }
                 }}
               >
@@ -2115,13 +2182,13 @@ export function FilesView() {
       {/* Rapid Upload (.cas / Hash Link / Local Upload) Modal */}
       <KDialog
         open={rapidOpen}
-        onOpenChange={v => !v && closeRapidModal()}
+        onOpenChange={v => { if (!v) closeRapidModal() }}
         title={`秒传文件工具 · ${curStorageObj?.name || ''}`}
         className="!w-[min(660px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground">零流量哈希秒传，支持 .cas JSON、哈希清单与本地秒传上传</span>
-            <KButton variant="primary" onClick={closeRapidModal}>关闭</KButton>
+            <KButton variant="primary" disabled={rapidWriting} onClick={() => closeRapidModal()}>关闭</KButton>
           </>
         }
       >
@@ -2172,6 +2239,7 @@ export function FilesView() {
                     const seq = storageSeqRef.current
                     const reqId = ++rapidReqRef.current
                     setRapidBusy(true)
+                    setRapidWriting(true)
                     try {
                       const res = await api.importRapidFiles(storageId, {
                         dstDirRel: '/' + pathSegs.join('/'),
@@ -2184,7 +2252,10 @@ export function FilesView() {
                     } catch (e: any) {
                       if (storageSeqRef.current === seq && rapidReqRef.current === reqId) toast.error(`导入失败：${e.message}`)
                     } finally {
-                      if (storageSeqRef.current === seq && rapidReqRef.current === reqId) setRapidBusy(false)
+                      if (storageSeqRef.current === seq && rapidReqRef.current === reqId) {
+                        setRapidBusy(false)
+                        setRapidWriting(false)
+                      }
                     }
                   }}
                 >
@@ -2318,6 +2389,7 @@ export function FilesView() {
                         const seq = storageSeqRef.current
                         const reqId = ++rapidReqRef.current
                         setRapidBusy(true)
+                        setRapidWriting(true)
                         setRapidUploadResult(null)
                         try {
                           const res = await api.rapidUploadLocal(storageId, {
@@ -2340,7 +2412,10 @@ export function FilesView() {
                         } catch (e: any) {
                           if (storageSeqRef.current === seq && rapidReqRef.current === reqId) toast.error(`上传失败：${e.message}`)
                         } finally {
-                          if (storageSeqRef.current === seq && rapidReqRef.current === reqId) setRapidBusy(false)
+                          if (storageSeqRef.current === seq && rapidReqRef.current === reqId) {
+                            setRapidBusy(false)
+                            setRapidWriting(false)
+                          }
                         }
                       }}
                     >
