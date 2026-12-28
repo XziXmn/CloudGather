@@ -1,0 +1,159 @@
+import React, { useCallback, useEffect, useState } from 'react'
+import { toast } from 'sonner'
+import { IconVideoFile, IconRefresh, IconSearch, IconTrash } from '@/components/icons/AppIcons'
+import { KButton, KDialog, KInput, KTabs } from '@/components/kit/KitPrimitives'
+import { api, type SubscriptionHistoryItem } from '@/lib/api'
+import { MEDIA_TYPE_LABEL, fmtShortTime, posterProxyUrl } from './constants'
+
+export function SubHistoryDialog({
+  open,
+  onOpenChange,
+  backendOnline,
+  onResubscribed,
+}: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  backendOnline: boolean
+  onResubscribed: () => Promise<void> | void
+}) {
+  const [mediaType, setMediaType] = useState('all')
+  const [q, setQ] = useState('')
+  const [items, setItems] = useState<SubscriptionHistoryItem[]>([])
+  const [loading, setLoading] = useState(false)
+  const [busyId, setBusyId] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    if (!backendOnline) {
+      setItems([])
+      return
+    }
+    setLoading(true)
+    try {
+      setItems(await api.listSubscriptionHistory(mediaType, q.trim(), 60, 0))
+    } catch (e: any) {
+      toast.error(`读取订阅历史失败：${e.message}`)
+    } finally {
+      setLoading(false)
+    }
+  }, [backendOnline, mediaType, q])
+
+  useEffect(() => {
+    if (open) void load()
+  }, [open, load])
+
+  return (
+    <KDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="订阅历史归档"
+      className="!w-[min(780px,calc(100vw-24px))] sm:h-[min(640px,calc(100vh-48px))]"
+      footer={
+        <>
+          <span className="text-[12px] text-muted-foreground num">共 {items.length} 条记录</span>
+          <KButton variant="primary" onClick={() => onOpenChange(false)}>关闭</KButton>
+        </>
+      }
+    >
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="max-w-full overflow-x-auto pb-0.5">
+            <KTabs
+              value={mediaType}
+              onValueChange={setMediaType}
+              layoutId="sub-hist-type"
+              items={[
+                { value: 'all', label: '全部' },
+                { value: 'tv', label: '剧集' },
+                { value: 'anime', label: '番剧' },
+                { value: 'variety', label: '综艺' },
+                { value: 'movie', label: '电影' },
+              ]}
+            />
+          </div>
+          <div className="relative w-full sm:w-52">
+            <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <KInput className="pl-8" placeholder="搜索剧名..." value={q} onChange={e => setQ(e.target.value)} />
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1 [scrollbar-gutter:stable]">
+          {loading ? (
+            <div className="py-12 text-center text-[13px] text-muted-foreground">加载中...</div>
+          ) : items.length === 0 ? (
+            <div className="rounded-xl border border-border bg-subtle/40 py-12 text-center text-[13px] text-muted-foreground">
+              暂无已归档的订阅历史快照。
+            </div>
+          ) : (
+            items.map(h => {
+              const pUrl = posterProxyUrl(h.posterUrl, backendOnline)
+              return (
+                <div key={h.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <div className="grid h-14 w-10 shrink-0 place-items-center overflow-hidden rounded-md border border-border/70 bg-subtle text-muted-foreground/60">
+                      {pUrl ? <img src={pUrl} alt={h.title} className="h-full w-full object-cover" /> : <IconVideoFile className="h-4 w-4" />}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[14px] font-medium text-foreground">{h.title}</span>
+                        {h.mediaType !== 'movie' && <span className="text-[11.5px] text-muted-foreground num">S{String(h.seasonNum || 1).padStart(2, '0')}</span>}
+                        <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{MEDIA_TYPE_LABEL[h.mediaType] || h.mediaType}</span>
+                        {h.allowUpgrade && (
+                          <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] primary-text num">优先级 {h.finalPriority}</span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11.5px] text-muted-foreground num">
+                        完成时间：{fmtShortTime(h.completedAt)} · {h.totalEpisode > 0 ? `共 ${h.totalEpisode} 集` : '全集'} · {h.archiveReason === 'manual' ? '手动归档' : '自动完结'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <KButton
+                      variant="outline"
+                      size="sm"
+                      disabled={busyId === h.id}
+                      onClick={async () => {
+                        setBusyId(h.id)
+                        try {
+                          await api.resubscribeFromHistory(h.id)
+                          toast.success(`已重新订阅「${h.title}」`)
+                          await onResubscribed()
+                        } catch (e: any) {
+                          toast.error(e.message)
+                        } finally {
+                          setBusyId(null)
+                        }
+                      }}
+                    >
+                      <IconRefresh className="h-3.5 w-3.5" /> 重新订阅
+                    </KButton>
+                    <KButton
+                      variant="ghost"
+                      size="icon"
+                      className="destructive-text"
+                      aria-label={`删除历史 ${h.title}`}
+                      disabled={busyId === h.id}
+                      onClick={async () => {
+                        setBusyId(h.id)
+                        try {
+                          await api.deleteSubscriptionHistory(h.id)
+                          setItems(prev => prev.filter(x => x.id !== h.id))
+                          toast.success('已删除历史记录')
+                        } catch (e: any) {
+                          toast.error(e.message)
+                        } finally {
+                          setBusyId(null)
+                        }
+                      }}
+                    >
+                      <IconTrash className="h-3.5 w-3.5" />
+                    </KButton>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </div>
+      </div>
+    </KDialog>
+  )
+}

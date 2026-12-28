@@ -213,6 +213,27 @@ export interface SubscriptionItem {
   minSeeds: number
   allowUpgrade: boolean
   scheduleOverrideJson: string
+  posterUrl?: string
+  backdropUrl?: string
+  voteAverage?: number
+  overview?: string
+  keyword?: string
+  quality?: string
+  resolution?: string
+  effect?: string
+  includeRegex?: string
+  excludeRegex?: string
+  filterGroupIds?: string[]
+  customWords?: string
+  sourceSites?: string[]
+  startEpisode?: number
+  totalEpisode?: number
+  manualTotalEpisode?: boolean
+  lackEpisode?: number
+  episodeGroup?: string
+  searchIntervalHours?: number
+  bestVersionFull?: boolean
+  currentPriority?: number
   status: 'airing' | 'completed' | 'paused' | string
   windowState: 'UPCOMING' | 'WINDOW_ACTIVE' | 'CAUGHT_UP' | 'MISSING_ALERT' | 'COMPLETED' | string
   windowRetryCount: number
@@ -254,8 +275,107 @@ export interface SubscriptionEpisodeItem {
   landedSize: number
   qualityRank: number
   hasZhSub: boolean
+  priority?: number
   sourceOrigin: string
   updatedAt: string
+}
+
+export interface FilterRuleGroupItem {
+  id: string
+  name: string
+  mediaType: string
+  category: string
+  ruleString: string
+  isDefaultSub: boolean
+  isDefaultUpgrade: boolean
+  sortOrder: number
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface BuiltinRuleSpecItem {
+  name: string
+  label: string
+  category: string
+  description: string
+}
+
+export interface SubscriptionHistoryItem {
+  id: string
+  originalSubId: string
+  title: string
+  aliases: string[]
+  mediaType: string
+  year: number
+  seasonNum: number
+  tmdbId: number
+  bgmId: number
+  imdbId: string
+  posterUrl: string
+  backdropUrl: string
+  voteAverage: number
+  overview: string
+  episodeGroup: string
+  startEpisode: number
+  totalEpisode: number
+  primaryStorageId: string
+  primaryDstPath: string
+  secondaryStorageId: string
+  secondaryDstPath: string
+  routingPolicy: string
+  linkedPipelineId: string
+  allowUpgrade: boolean
+  bestVersionFull: boolean
+  finalPriority: number
+  filterSnapshot: Record<string, any>
+  archiveReason: string
+  completedAt: string
+}
+
+export interface DefaultSubscribeConfig {
+  primaryStorageId?: string
+  primaryDstPath?: string
+  secondaryStorageId?: string
+  secondaryDstPath?: string
+  routingPolicy?: string
+  linkedPipelineId?: string
+  autoMode?: string
+  zhOnly?: boolean
+  minQuality?: string
+  minSeeds?: number
+  quality?: string
+  resolution?: string
+  effect?: string
+  includeRegex?: string
+  excludeRegex?: string
+  filterGroupIds?: string[]
+  customWords?: string
+  sourceSites?: string[]
+  searchIntervalHours?: number
+  allowUpgrade?: boolean
+  bestVersionFull?: boolean
+}
+
+export interface DiscoveryProviderStatus {
+  descriptor: {
+    id: string
+    name: string
+    kinds: string[]
+    supportsSubs: boolean
+    minIntervalS: number
+  }
+  healthy: boolean
+  detail?: string
+  cooldownUntil?: string
+}
+
+export interface TMDBEpisodeGroupItem {
+  id: string
+  name: string
+  description: string
+  type: number
+  episodeCount: number
+  groupCount: number
 }
 
 export interface SubscriptionCandidateItem {
@@ -264,7 +384,7 @@ export interface SubscriptionCandidateItem {
   fingerprint: string
   origin: 'old_share' | 'old_detail' | 'tg' | 'hgeme' | string
   originRef: string
-  kind: 'share_guangya' | 'share_123' | 'magnet' | string
+  kind: 'share_guangya' | 'share_123' | 'rapid' | 'magnet' | string
   title: string
   url: string
   passCode: string
@@ -279,6 +399,8 @@ export interface SubscriptionCandidateItem {
   activityLabel: string
   confidence: number
   score: number
+  rulePriority?: number
+  matchedTier?: number
   status: 'pending_approval' | 'needs_ai_review' | 'approved' | 'executed' | 'rejected' | 'failed' | string
   decisionNote: string
   rawMeta?: Record<string, any>
@@ -505,6 +627,34 @@ export const api = {
     reqJSON<SubscriptionOfflineJobItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/offline-jobs`),
   retryOfflineJob: (jobId: string) =>
     reqJSON<SubscriptionOfflineJobItem>(`/api/v2/subscriptions/offline-jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' }),
+  resetSubscription: (id: string) =>
+    reqJSON<SubscriptionItem>(`/api/v2/subscriptions/${encodeURIComponent(id)}/reset`, { method: 'POST' }),
+  completeSubscription: (id: string, archiveRemove = true) =>
+    reqJSON<{ history: SubscriptionHistoryItem; removed: boolean }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/complete`, { method: 'POST', body: JSON.stringify({ archiveRemove }) }),
+  batchSubscriptions: (ids: string[], action: 'pause' | 'resume' | 'delete' | 'check') =>
+    reqJSON<{ ok: number; failed: number; errors?: string[] }>('/api/v2/subscriptions/batch', { method: 'POST', body: JSON.stringify({ ids, action }) }),
+  listSubscriptionHistory: (mediaType = 'all', q = '', limit = 50, offset = 0) =>
+    reqJSON<SubscriptionHistoryItem[]>(`/api/v2/subscriptions/history?mediaType=${encodeURIComponent(mediaType)}&q=${encodeURIComponent(q)}&limit=${limit}&offset=${offset}`),
+  deleteSubscriptionHistory: (id: string) =>
+    reqJSON<{ deleted: string }>(`/api/v2/subscriptions/history/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  resubscribeFromHistory: (id: string) =>
+    reqJSON<SubscriptionItem>(`/api/v2/subscriptions/history/${encodeURIComponent(id)}/resubscribe`, { method: 'POST' }),
+  getDefaultSubscribeConfigs: () =>
+    reqJSON<Record<string, DefaultSubscribeConfig>>('/api/v2/subscriptions/defaults'),
+  saveDefaultSubscribeConfigs: (cfgs: Record<string, DefaultSubscribeConfig>) =>
+    reqJSON<Record<string, DefaultSubscribeConfig>>('/api/v2/subscriptions/defaults', { method: 'PUT', body: JSON.stringify(cfgs) }),
+  listFilterRuleGroups: () =>
+    reqJSON<{ groups: FilterRuleGroupItem[]; builtins: BuiltinRuleSpecItem[] }>('/api/v2/subscriptions/rule-groups'),
+  saveFilterRuleGroup: (body: Partial<FilterRuleGroupItem> & { name: string; ruleString: string }) =>
+    reqJSON<FilterRuleGroupItem>('/api/v2/subscriptions/rule-groups', { method: 'POST', body: JSON.stringify(body) }),
+  deleteFilterRuleGroup: (id: string) =>
+    reqJSON<{ deleted: string }>(`/api/v2/subscriptions/rule-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testFilterRuleGroup: (body: { title: string; ruleString?: string; groupIds?: string[]; origLang?: string }) =>
+    reqJSON<{ matched: boolean; tierIndex: number; totalTiers: number; priority: number; matchedExpr: string }>('/api/v2/subscriptions/rule-groups/test', { method: 'POST', body: JSON.stringify(body) }),
+  listDiscoveryProviders: () =>
+    reqJSON<DiscoveryProviderStatus[]>('/api/v2/subscriptions/providers'),
+  listTMDBEpisodeGroups: (tmdbId: number) =>
+    reqJSON<TMDBEpisodeGroupItem[]>(`/api/v2/subscriptions/tmdb/${tmdbId}/episode-groups`),
 
   listTGChannels: (onlyEnabled = false) =>
     reqJSON<TGSourceChannelItem[]>(`/api/v2/tg/channels${onlyEnabled ? '?onlyEnabled=1' : ''}`),
