@@ -102,6 +102,8 @@ type StrmOptions struct {
 	URLEncode       bool     `json:"urlEncode"`
 	BDMVMerge       bool     `json:"bdmvMerge"`
 	Overwrite       bool     `json:"overwrite"`
+	CompareContent  bool     `json:"compareContent,omitempty"`
+	PreserveMtime   bool     `json:"preserveMtime,omitempty"`
 	Sub             bool     `json:"sub"`
 	Img             bool     `json:"img"`
 	Nfo             bool     `json:"nfo"`

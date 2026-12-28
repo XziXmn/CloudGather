@@ -495,9 +495,7 @@ func MarshalSeasonNFO(s RichSeasonMeta) ([]byte, error) {
 	return marshalNFOXML(n)
 }
 
-// MarshalEpisodeNFO serializes an episodedetails NFO.
-// IMPORTANT: <tmdbid> and <uniqueid type="tmdb"> use EpisodeTMDBID ONLY (never ShowTMDBID).
-func MarshalEpisodeNFO(e RichEpisodeMeta) ([]byte, error) {
+func toXMLEpisodeNFO(e RichEpisodeMeta) xmlEpisodeNFO {
 	var thumbs []xmlThumb
 	if e.StillURL != "" {
 		thumbs = append(thumbs, xmlThumb{Aspect: "thumb", Preview: e.StillURL, URL: e.StillURL})
@@ -510,7 +508,7 @@ func MarshalEpisodeNFO(e RichEpisodeMeta) ([]byte, error) {
 	if e.EpisodeTMDBID == 0 && e.BangumiEpID > 0 {
 		prov = "bangumi"
 	}
-	n := xmlEpisodeNFO{
+	return xmlEpisodeNFO{
 		Title:             e.Title,
 		OriginalTitle:     e.OriginalTitle,
 		ShowTitle:         e.ShowTitle,
@@ -536,7 +534,34 @@ func MarshalEpisodeNFO(e RichEpisodeMeta) ([]byte, error) {
 		Actors:            buildXMLActors(e.Actors),
 		Thumbs:            thumbs,
 	}
-	return marshalNFOXML(n)
+}
+
+// MarshalEpisodeNFO serializes an episodedetails NFO.
+// IMPORTANT: <tmdbid> and <uniqueid type="tmdb"> use EpisodeTMDBID ONLY (never ShowTMDBID).
+func MarshalEpisodeNFO(e RichEpisodeMeta) ([]byte, error) {
+	return marshalNFOXML(toXMLEpisodeNFO(e))
+}
+
+// MarshalMultiEpisodeNFO serializes multiple consecutive episodedetails blocks under a single XML header
+// conforming to Kodi/Emby/Jellyfin multi-episode NFO specs.
+func MarshalMultiEpisodeNFO(eps []RichEpisodeMeta) ([]byte, error) {
+	if len(eps) == 0 {
+		return nil, fmt.Errorf("empty episodes slice")
+	}
+	if len(eps) == 1 {
+		return MarshalEpisodeNFO(eps[0])
+	}
+	var buf bytes.Buffer
+	buf.WriteString(nfoXMLHeader)
+	for _, ep := range eps {
+		body, err := xml.MarshalIndent(toXMLEpisodeNFO(ep), "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(body)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes(), nil
 }
 
 func nonZeroRating(r string) string {

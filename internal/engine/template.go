@@ -22,16 +22,20 @@ type MediaParsedInfo struct {
 }
 
 var (
-	magicVarRe      = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,3})(?:[-_]?[Ee](\d{1,3})|-(\d{2,3})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
-	dateYMDRe       = regexp.MustCompile(`(?:19|20)\d{2}-\d{2}-\d{2}`)
-	partTagRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(CD|Disc|Part)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])`)
-	yearDigitsRe    = regexp.MustCompile(`(?:19|20)\d{2}`)
-	qualityRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])`)
-	noisePrefixRe   = regexp.MustCompile(`^(?:\[[^\]]*\]|【[^】]*】)\s*`)
-	techNoiseRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,4}E\d{1,3}(?:[-_]?[Ee]\d{1,3})?|\d{1,2}x\d{2,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR10P|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
-	editionNoiseRe  = regexp.MustCompile(`(?i)(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])`)
-	cjkLatinSplitRe = regexp.MustCompile(`^([\p{Han}][\p{Han}0-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
+	magicVarRe           = regexp.MustCompile(`\{([^}]*)\}`)
+	epRe                 = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】])|-\s*(\d{2,4})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
+	spEpRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])`)
+	cnEpRe               = regexp.MustCompile(`第\s*([零一二三四五六七八九十百]+)\s*[集话話]`)
+	seasonTagRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S(\d{1,2})|Season[\s._-]*(\d{1,2})|第\s*(\d{1,2})\s*季)(?:$|[\s._\-\)\]】])`)
+	dateYMDRe            = regexp.MustCompile(`(?:19|20)\d{2}-\d{2}-\d{2}`)
+	partTagRe            = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(CD|Disc|Part)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])`)
+	yearDigitsRe         = regexp.MustCompile(`(?:19|20)\d{2}`)
+	qualityRe            = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])`)
+	noisePrefixRe        = regexp.MustCompile(`^(?:\[[^\]]*\]|【[^】]*】)\s*`)
+	techNoiseRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,4}E\d{1,4}(?:[-_]?[Ee]\d{1,4})?|\d{1,2}x\d{2,4}|第\s*\d{1,4}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR10P|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
+	editionNoiseRe       = regexp.MustCompile(`(?i)(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])`)
+	protectedLatinTailRe = regexp.MustCompile(`(?i)^(?:I|II|III|IV|V|VI|VII|VIII|IX|X|Zero|OVA|OAD|SP|Final|Plus|EX|DX|GT|Z|S|Part\s*\d+|Season\s*\d+|Vol\.?\s*\d+)$`)
+	pureLatinAliasRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
 )
 
 // StripMediaCompoundExt splits compound .<video>.strm suffixes cleanly from stem.
@@ -134,7 +138,22 @@ func findReleaseYear(s string, maxEnd int) (year string, cutPos int) {
 }
 
 func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
-	stem := strings.TrimSpace(rawStem)
+	origStem := strings.TrimSpace(rawStem)
+	stem := origStem
+	preSeason := -1
+	if sloc := seasonTagRe.FindStringSubmatchIndex(origStem); len(sloc) > 0 && sloc[0] == 0 {
+		sm := seasonTagRe.FindStringSubmatch(origStem)
+		sStr := sm[1]
+		if sStr == "" {
+			sStr = sm[2]
+		}
+		if sStr == "" {
+			sStr = sm[3]
+		}
+		if sNum, err := strconv.Atoi(sStr); err == nil && sNum >= 0 && sNum <= 99 {
+			preSeason = sNum
+		}
+	}
 	// Remove leading release group tags like [Nekomoe] or 【压制组】
 	for {
 		next := noisePrefixRe.ReplaceAllString(stem, "")
@@ -158,7 +177,7 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 		m := epRe.FindStringSubmatch(stem)
 		// Guard against YYYY-MM-DD dates misclassified as S01E<month> by the anime "- 05 -" branch.
 		isDateHit := false
-		if m[10] != "" && loc[0] >= 4 {
+		if m[11] != "" && loc[0] >= 4 {
 			if dloc := dateYMDRe.FindStringIndex(stem); dloc != nil && loc[0] >= dloc[0] && loc[0] < dloc[1] {
 				isDateHit = true
 			}
@@ -197,6 +216,55 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 			case m[10] != "":
 				info.Season = 1
 				info.Episode, _ = strconv.Atoi(m[10])
+			case m[11] != "":
+				info.Season = 1
+				info.Episode, _ = strconv.Atoi(m[11])
+			}
+		}
+	}
+	if info.Episode == 0 {
+		if loc := spEpRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
+			m := spEpRe.FindStringSubmatch(stem)
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				epPos = loc[0]
+				info.Season = 0
+				info.Episode = n
+				info.HasExplicitSeason = true
+			}
+		}
+	}
+	if info.Episode == 0 {
+		if loc := cnEpRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
+			m := cnEpRe.FindStringSubmatch(stem)
+			if n := chineseNumToInt(m[1]); n > 0 {
+				epPos = loc[0]
+				info.Season = 1
+				info.Episode = n
+			}
+		}
+	}
+	if info.Episode > 0 && !info.HasExplicitSeason {
+		if preSeason >= 0 {
+			info.Season = preSeason
+			info.HasExplicitSeason = true
+		} else if epPos > 0 {
+			if sloc := seasonTagRe.FindStringSubmatchIndex(stem[:epPos]); len(sloc) > 0 {
+				sm := seasonTagRe.FindStringSubmatch(stem[:epPos])
+				sStr := sm[1]
+				if sStr == "" {
+					sStr = sm[2]
+				}
+				if sStr == "" {
+					sStr = sm[3]
+				}
+				if sNum, err := strconv.Atoi(sStr); err == nil && sNum >= 0 && sNum <= 99 {
+					info.Season = sNum
+					info.HasExplicitSeason = true
+					// Also pull cutPos earlier if season tag is leading prefix like [S02] Show - 05
+					if sloc[0] < epPos && strings.Trim(stem[:sloc[0]], " \t._-([{【") != "" {
+						epPos = sloc[0]
+					}
+				}
 			}
 		}
 	}
@@ -284,15 +352,27 @@ func ParseMediaInfo(filename string) (title, year string, season, episode int, q
 	return info.Title, info.Year, info.Season, info.Episode, info.Quality
 }
 
-// ShortenMediaTitle trims release noise, optional trailing English subtitle after a Chinese main title,
-// and enforces a safe rune-level max length (word-boundary aware for Latin titles).
+// ShortenMediaTitle trims release noise, optional trailing English subtitle after a Chinese main title
+// (while preserving Roman numerals / OVA / SP / Part suffixes), and enforces a safe rune-level max length.
 func ShortenMediaTitle(rawTitle string, stripEnglishAlias bool, maxRunes int) string {
 	s := extractCleanTitleAndYear(rawTitle).Title
 	if stripEnglishAlias && hasHanRune(s) {
-		if m := cjkLatinSplitRe.FindStringSubmatch(s); len(m) > 1 {
-			cand := strings.Trim(strings.TrimSpace(m[1]), " .-_·:：—")
-			if cand != "" {
-				s = cand
+		rs := []rune(s)
+		lastHan := -1
+		for i := len(rs) - 1; i >= 0; i-- {
+			if unicode.Is(unicode.Han, rs[i]) {
+				lastHan = i
+				break
+			}
+		}
+		if lastHan >= 0 && lastHan+1 < len(rs) {
+			after := string(rs[lastHan+1:])
+			if spIdx := strings.IndexAny(after, " \t"); spIdx >= 0 {
+				prefix := strings.Trim(strings.TrimSpace(string(rs[:lastHan+1])+after[:spIdx]), " .-_·:：—")
+				tail := strings.TrimSpace(after[spIdx:])
+				if prefix != "" && tail != "" && pureLatinAliasRe.MatchString(tail) && !protectedLatinTailRe.MatchString(tail) {
+					s = prefix
+				}
 			}
 		}
 	}
@@ -359,9 +439,10 @@ type RenameRequest struct {
 	SeqPad              int      `json:"seqPad"`
 	PickedTitle         string   `json:"pickedTitle,omitempty"`
 	PickedOriginalTitle string   `json:"pickedOriginalTitle,omitempty"`
-	PickedYear          string   `json:"pickedYear,omitempty"`
-	PickedTMDBID        int      `json:"pickedTmdbId,omitempty"`
-	SkipIDs             []string `json:"skipIds"`
+	PickedYear          string            `json:"pickedYear,omitempty"`
+	PickedTMDBID        int               `json:"pickedTmdbId,omitempty"`
+	EpisodeTitles       map[string]string `json:"episodeTitles,omitempty"`
+	SkipIDs             []string          `json:"skipIds"`
 	Files               []struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -435,6 +516,14 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 					tpl = "{title}{ (,year,)}"
 				}
 			}
+			epTitle := ""
+			if len(req.EpisodeTitles) > 0 && hasEpisode {
+				if v := strings.TrimSpace(req.EpisodeTitles[se]); v != "" {
+					epTitle = v
+				} else if v := strings.TrimSpace(req.EpisodeTitles[fmt.Sprintf("S%sE%s", seasonStr, epStr)]); v != "" {
+					epTitle = v
+				}
+			}
 			vars := map[string]string{
 				"title":          title,
 				"title_original": origTitle,
@@ -445,8 +534,8 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				"season":         seasonStr,
 				"episode":        epStr,
 				"quality":        quality,
-				"episode_name":   "",
-				"ep_title":       "",
+				"episode_name":   epTitle,
+				"ep_title":       epTitle,
 				"tmdbid":         tmdbStr,
 			}
 			rendered := strings.TrimSpace(RenderMagicTemplate(tpl, vars))

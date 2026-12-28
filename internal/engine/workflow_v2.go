@@ -187,6 +187,14 @@ func (r *Runner) executeWorkflowV2(
 
 	var prevOut *store.WorkflowEndpoint
 	prevFailed := false
+	anyUpstreamExecuted := false
+	totalExtraChanged := 0
+	strmNodeCount := 0
+	for _, n := range wf.Nodes {
+		if n.Enabled && n.Type == "strm_gen" {
+			strmNodeCount++
+		}
+	}
 	executedLabels := make([]string, 0, len(wf.Nodes))
 
 	for idx, node := range wf.Nodes {
@@ -543,6 +551,7 @@ func (r *Runner) executeWorkflowV2(
 			rec.Skip += skipCnt
 			rec.Fail += failCnt
 			rec.BytesTotal += bytesSum
+			anyUpstreamExecuted = true
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
 			if ctx.Err() != nil || (len(filtered) > 0 && okCnt == 0 && skipCnt == 0 && failCnt > 0) {
 				prevFailed = true
@@ -554,13 +563,16 @@ func (r *Runner) executeWorkflowV2(
 			updateStep("strm")
 			executedLabels = append(executedLabels, "STRM 生成")
 			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
-			outID, outPath := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
+			outID, baseOutPath := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
+			outPath := baseOutPath
+			scopePrefix := ""
 			if subpath != "" {
 				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
 					inPath = joinSubpath(inPath, subpath)
 				}
 				if node.Output == nil || node.Output.Mode != "prev" {
-					outPath = joinSubpath(outPath, subpath)
+					outPath = joinSubpath(baseOutPath, subpath)
+					scopePrefix = subpath
 				}
 			}
 			_, srcDrv, ok1 := openVerifiedStorage(inID, "STRM 输入", true)
@@ -620,6 +632,12 @@ func (r *Runner) executeWorkflowV2(
 			if _, ok := node.Config["overwrite"]; ok {
 				runP.Strm.Overwrite = cfgBool(node.Config, "overwrite", runP.Strm.Overwrite)
 			}
+			if _, ok := node.Config["compareContent"]; ok {
+				runP.Strm.CompareContent = cfgBool(node.Config, "compareContent", runP.Strm.CompareContent)
+			}
+			if _, ok := node.Config["preserveMtime"]; ok {
+				runP.Strm.PreserveMtime = cfgBool(node.Config, "preserveMtime", runP.Strm.PreserveMtime)
+			}
 			if _, ok := node.Config["keepLocalAsset"]; ok {
 				runP.Strm.KeepLocalAsset = cfgBool(node.Config, "keepLocalAsset", runP.Strm.KeepLocalAsset)
 				runP.Strm.KeepLocal = runP.Strm.KeepLocalAsset
@@ -655,17 +673,30 @@ func (r *Runner) executeWorkflowV2(
 				runP.Strm.UpdateMode = "incremental"
 				runP.Strm.SyncDeleteCloud = false
 			}
+			scopeKey := p.ID
+			if strmNodeCount > 1 && strings.TrimSpace(node.ID) != "" {
+				scopeKey = p.ID + "_" + strings.TrimSpace(node.ID)
+			}
+			stateBaseDir := ""
+			if scopePrefix != "" && dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {
+				if j, jerr := storage.SafeJoin(dstSt.Config.RootPath, baseOutPath); jerr == nil {
+					stateBaseDir = j
+				}
+			}
 			r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("[节点 %d · STRM 生成] %s → %s（模式：%s）", idx+1, inPath, outPath, runP.Strm.Format))
-			ss := r.ExecuteStrmModule(
+			ss := r.ExecuteStrmModuleWithScope(
 				ctx, runP, &rec, inID, srcDrv, dstSt, dstDrv,
 				inPath, outPath, nodePlugins,
 				hasSidecar, sidecarCfg,
 				hasCover, coverCfg,
 				forceOverwrite,
+				scopeKey, scopePrefix, stateBaseDir,
 			)
 			rec.OK += ss.Created
 			rec.Skip += ss.Skipped
 			rec.Fail += ss.Failed
+			anyUpstreamExecuted = true
+			totalExtraChanged += ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
 			if ss.ExtraSynced > 0 {
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已同步附属文件 %d 个", ss.ExtraSynced))
 			}
@@ -728,6 +759,7 @@ func (r *Runner) executeWorkflowV2(
 			rec.OK += okCnt
 			rec.Skip += skipCnt
 			rec.Fail += failCnt
+			anyUpstreamExecuted = true
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
 			prevFailed = ctx.Err() != nil || (failCnt > 0 && okCnt == 0 && skipCnt == 0)
 
@@ -764,6 +796,7 @@ func (r *Runner) executeWorkflowV2(
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed
+			anyUpstreamExecuted = true
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 刮削补全] %s：补齐 %d · 跳过 %d · 失败 %d", idx+1, inPath, filled, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
 			prevFailed = false
@@ -798,6 +831,7 @@ func (r *Runner) executeWorkflowV2(
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed
+			anyUpstreamExecuted = true
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 元数据汉化] %s：更新 %d · 跳过 %d · 失败 %d", idx+1, inPath, updated, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
 			prevFailed = false
@@ -805,6 +839,11 @@ func (r *Runner) executeWorkflowV2(
 		case "media_refresh":
 			updateStep("refresh")
 			executedLabels = append(executedLabels, "自动刷新")
+			onlyOnChange := cfgBool(node.Config, "onlyOnChange", true)
+			if onlyOnChange && anyUpstreamExecuted && (rec.OK+totalExtraChanged) == 0 {
+				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("[节点 %d · 自动刷新] 本轮无新增或变更文件，已跳过媒体库刷新", idx+1))
+				continue
+			}
 			_, refreshPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
 			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
 				refreshPath = joinSubpath(refreshPath, subpath)

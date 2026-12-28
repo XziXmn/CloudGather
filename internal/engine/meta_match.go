@@ -13,12 +13,14 @@ import (
 type ExplicitIDs struct {
 	TMDBID    int
 	IMDBID    string
+	TVDBID    string
 	BangumiID int
 }
 
 var (
 	reExplicitTMDB    = regexp.MustCompile(`(?i)[\[{【(]tmdb(?:id)?[=_\-\s:]+(\d+)[\]}】)]`)
 	reExplicitIMDB    = regexp.MustCompile(`(?i)[\[{【(]imdb(?:id)?[=_\-\s:]+(tt\d{6,10})[\]}】)]`)
+	reExplicitTVDB    = regexp.MustCompile(`(?i)[\[{【(]tvdb(?:id)?[=_\-\s:]+(\d+)[\]}】)]`)
 	reExplicitBangumi = regexp.MustCompile(`(?i)[\[{【(](?:bangumi|bgm)(?:id)?[=_\-\s:]+(\d+)[\]}】)]`)
 	reBareIMDB        = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
 
@@ -49,6 +51,9 @@ func ExtractExplicitIDs(fullPath string) ExplicitIDs {
 		ids.IMDBID = strings.ToLower(m[1])
 	} else if m := reBareIMDB.FindStringSubmatch(fullPath); len(m) == 2 {
 		ids.IMDBID = strings.ToLower(m[1])
+	}
+	if m := reExplicitTVDB.FindStringSubmatch(fullPath); len(m) == 2 {
+		ids.TVDBID = m[1]
 	}
 	if m := reExplicitBangumi.FindStringSubmatch(fullPath); len(m) == 2 {
 		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
@@ -93,24 +98,47 @@ func ParseSeasonDirName(dirName string) (seasonNum int, ok bool) {
 }
 
 func chineseNumToInt(s string) int {
-	digits := map[rune]int{'零': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
-	rs := []rune(s)
+	digits := map[rune]int{'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	rs := []rune(strings.TrimSpace(s))
+	if len(rs) == 0 {
+		return 0
+	}
 	if len(rs) == 1 {
 		if rs[0] == '十' {
 			return 10
 		}
+		if rs[0] == '百' {
+			return 100
+		}
 		return digits[rs[0]]
 	}
-	if len(rs) == 2 && rs[0] == '十' {
-		return 10 + digits[rs[1]]
+	total := 0
+	cur := 0
+	for _, r := range rs {
+		switch r {
+		case '百':
+			if cur == 0 {
+				cur = 1
+			}
+			total += cur * 100
+			cur = 0
+		case '十':
+			if cur == 0 {
+				cur = 1
+			}
+			total += cur * 10
+			cur = 0
+		case '零':
+			cur = 0
+		default:
+			if d, ok := digits[r]; ok {
+				cur = d
+			} else {
+				return 0
+			}
+		}
 	}
-	if len(rs) == 2 && rs[1] == '十' {
-		return digits[rs[0]] * 10
-	}
-	if len(rs) == 3 && rs[1] == '十' {
-		return digits[rs[0]]*10 + digits[rs[2]]
-	}
-	return 0
+	return total + cur
 }
 
 // IsExcludedMetaDir reports whether a directory segment should be skipped from scraping.
@@ -129,6 +157,7 @@ type MediaPathContext struct {
 	Year         string
 	Season       int
 	Episode      int
+	EpisodeEnd   int
 	HasSeasonDir bool
 	ShowRootRel  string // relative directory path for tvshow.nfo (empty if flat root)
 	SeasonDirRel string // relative directory path for season.nfo (empty if no season dir)
@@ -164,8 +193,9 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 	}
 
 	cleanName := normalizeMediaFilenameForParse(fileName)
-	fTitle, fYear, fSeason, fEp, _ := ParseMediaInfo(cleanName)
-	hasExplicitSE := reHasExplicitSE.MatchString(cleanName)
+	parsed := ParseMediaInfoFull(cleanName)
+	fTitle, fYear, fSeason, fEp := parsed.Title, parsed.Year, parsed.Season, parsed.Episode
+	hasExplicitSE := parsed.HasExplicitSeason || reHasExplicitSE.MatchString(cleanName)
 	if !hasExplicitSE && fSeason == 0 {
 		fSeason = 1
 	}
@@ -188,6 +218,9 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 	if fEp > 0 {
 		ctx.IsEpisode = true
 		ctx.Episode = fEp
+		if parsed.EpisodeEnd > fEp {
+			ctx.EpisodeEnd = parsed.EpisodeEnd
+		}
 		if ctx.HasSeasonDir {
 			// Keep file's explicit SxxEyy (including S00!) if present; otherwise trust season dir.
 			if hasExplicitSE {
@@ -221,12 +254,14 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 		// Clean explicit ID tags from parent folder before parsing title/year.
 		cleanParent := reExplicitTMDB.ReplaceAllString(parentSeg, "")
 		cleanParent = reExplicitIMDB.ReplaceAllString(cleanParent, "")
+		cleanParent = reExplicitTVDB.ReplaceAllString(cleanParent, "")
 		cleanParent = reExplicitBangumi.ReplaceAllString(cleanParent, "")
 		pTitle, pYear, _, _, _ = ParseMediaInfo(strings.TrimSpace(cleanParent) + ".mkv")
 	}
 
 	fTitleClean := strings.TrimSpace(reExplicitTMDB.ReplaceAllString(fTitle, ""))
 	fTitleClean = strings.TrimSpace(reExplicitIMDB.ReplaceAllString(fTitleClean, ""))
+	fTitleClean = strings.TrimSpace(reExplicitTVDB.ReplaceAllString(fTitleClean, ""))
 	fTitleClean = strings.TrimSpace(reExplicitBangumi.ReplaceAllString(fTitleClean, ""))
 	_, isPureDigits := parseIntSafe(fTitleClean)
 
@@ -416,6 +451,8 @@ func SelectBestCandidate(cands []MediaIdentifyResult, chsTitle, engTitle, year s
 		cand   MediaIdentifyResult
 		tier   int // lower is better (1..4)
 		score  float64
+		sim    float64
+		exact  bool
 		origIx int
 	}
 	ranked := make([]scored, 0, len(cands))
@@ -458,13 +495,16 @@ func SelectBestCandidate(cands []MediaIdentifyResult, chsTitle, engTitle, year s
 			}
 		}
 		score := 0.65*sim + 0.20*rankW + 0.15*vote + yBonus
-		ranked = append(ranked, scored{cand: c, tier: tier, score: score, origIx: i})
+		ranked = append(ranked, scored{cand: c, tier: tier, score: score, sim: sim, exact: exact, origIx: i})
 	}
 	best := ranked[0]
 	for _, cur := range ranked[1:] {
 		if cur.tier < best.tier || (cur.tier == best.tier && cur.score > best.score) {
 			best = cur
 		}
+	}
+	if (strings.TrimSpace(chsTitle) != "" || strings.TrimSpace(engTitle) != "") && !best.exact && best.sim < 0.55 {
+		return MediaIdentifyResult{}, false
 	}
 	return best.cand, true
 }

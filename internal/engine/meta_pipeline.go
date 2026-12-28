@@ -3,17 +3,126 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
+
+func isNegCacheHit(db *store.DB, key string) bool {
+	if db == nil || key == "" {
+		return false
+	}
+	raw, ok := db.GetMetadataCache(key)
+	if !ok || raw == "" {
+		return false
+	}
+	var payload struct {
+		Miss bool `json:"miss"`
+	}
+	return json.Unmarshal([]byte(raw), &payload) == nil && payload.Miss
+}
+
+func setNegCache(db *store.DB, key, provider string, ttl time.Duration) {
+	if db == nil || key == "" {
+		return
+	}
+	_ = db.SetMetadataCache(key, provider, `{"miss":true}`, ttl)
+}
+
+func placeSpecialEpisode(em *RichEpisodeMeta, regularSeasons []int, seasonCache map[int]RichSeasonMeta, fallbackPremiered string) {
+	if em == nil || em.Season != 0 || strings.TrimSpace(em.Aired) == "" {
+		return
+	}
+	aired := strings.TrimSpace(em.Aired)
+	if len(regularSeasons) == 0 {
+		if fallbackPremiered != "" {
+			if aired < fallbackPremiered {
+				em.AirsBeforeSeason = 1
+			} else {
+				em.AirsAfterSeason = 1
+			}
+		}
+		return
+	}
+	type sSpan struct {
+		num   int
+		first string
+		last  string
+		eps   []RichEpisodeMeta
+	}
+	spans := make([]sSpan, 0, len(regularSeasons))
+	for _, sNum := range regularSeasons {
+		sm := seasonCache[sNum]
+		epNums := make([]int, 0, len(sm.Episodes))
+		for eNum := range sm.Episodes {
+			epNums = append(epNums, eNum)
+		}
+		sort.Ints(epNums)
+		var ordered []RichEpisodeMeta
+		first, last := strings.TrimSpace(sm.Premiered), ""
+		for _, eNum := range epNums {
+			ep := sm.Episodes[eNum]
+			if d := strings.TrimSpace(ep.Aired); d != "" {
+				ordered = append(ordered, ep)
+				if first == "" || d < first {
+					first = d
+				}
+				if last == "" || d > last {
+					last = d
+				}
+			}
+		}
+		if first == "" && last == "" {
+			continue
+		}
+		if last == "" {
+			last = first
+		}
+		spans = append(spans, sSpan{num: sNum, first: first, last: last, eps: ordered})
+	}
+	if len(spans) == 0 {
+		if fallbackPremiered != "" {
+			if aired < fallbackPremiered {
+				em.AirsBeforeSeason = 1
+			} else {
+				em.AirsAfterSeason = 1
+			}
+		}
+		return
+	}
+	if aired < spans[0].first {
+		em.AirsBeforeSeason = spans[0].num
+		return
+	}
+	for i, sp := range spans {
+		if aired >= sp.first && aired <= sp.last {
+			for _, ep := range sp.eps {
+				if aired < strings.TrimSpace(ep.Aired) {
+					em.AirsBeforeSeason = sp.num
+					em.AirsBeforeEpisode = ep.Episode
+					return
+				}
+			}
+			em.AirsAfterSeason = sp.num
+			return
+		}
+		if i+1 < len(spans) && aired > sp.last && aired < spans[i+1].first {
+			em.AirsBeforeSeason = spans[i+1].num
+			return
+		}
+	}
+	em.AirsAfterSeason = spans[len(spans)-1].num
+}
 
 func clampMetaConc(cfg map[string]any) int {
 	c := cfgInt(cfg, "concurrency", 4)
@@ -107,10 +216,23 @@ func resolveFullMovieMeta(
 	if imdbID == "" {
 		imdbID = mctx.IDs.IMDBID
 	}
+	tvdbID := existing.TVDBID
+	if tvdbID == "" {
+		tvdbID = mctx.IDs.TVDBID
+	}
+	hasExplicitID := tmdbID > 0 || bgmID > 0 || imdbID != "" || tvdbID != ""
+	negKey := ""
+	if !hasExplicitID {
+		negKey = fmt.Sprintf("neg:meta:movie:%s:%s:%s", source, normalizeCompareTitle(mctx.Title), mctx.Year)
+		if isNegCacheHit(db, negKey) {
+			return RichMediaMeta{}, fmt.Errorf("未匹配到电影「%s」（负缓存命中）", mctx.Title)
+		}
+	}
 	if source == "bangumi" {
 		if bgmID == 0 {
 			best, ok := SearchBangumiMultiStep(ctx, bgmTok, proxyURL, mctx.ChsTitle, mctx.EngTitle, mctx.Title, mctx.Year)
 			if !ok {
+				setNegCache(db, negKey, "bangumi", 7*24*time.Hour)
 				return RichMediaMeta{}, fmt.Errorf("Bangumi 未匹配到「%s」", mctx.Title)
 			}
 			bgmID = best.BangumiID
@@ -126,7 +248,12 @@ func resolveFullMovieMeta(
 		return meta, nil
 	}
 	if tmdbID == 0 && imdbID != "" && tmdbKey != "" {
-		if _, tid, err := FindTMDBByIMDB(ctx, db, tmdbKey, lang, proxyURL, imdbID); err == nil {
+		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "imdb_id", imdbID); err == nil {
+			tmdbID = tid
+		}
+	}
+	if tmdbID == 0 && tvdbID != "" && tmdbKey != "" {
+		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "tvdb_id", tvdbID); err == nil {
 			tmdbID = tid
 		}
 	}
@@ -136,6 +263,7 @@ func resolveFullMovieMeta(
 		}
 	}
 	if tmdbID == 0 {
+		setNegCache(db, negKey, "tmdb", 7*24*time.Hour)
 		return RichMediaMeta{}, fmt.Errorf("未匹配到电影「%s」", mctx.Title)
 	}
 	meta, err := FetchTMDBMovieFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, tmdbID, maxActors)
@@ -146,6 +274,8 @@ func resolveFullMovieMeta(
 		if bgmID == 0 && containsHan(mctx.ChsTitle) {
 			if res, berr := IdentifyBangumi(ctx, bgmTok, proxyURL, mctx.ChsTitle); berr == nil && len(res) > 0 {
 				if best, ok := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, meta.Year); ok {
+					bgmID = best.BangumiID
+				} else if best, ok := SelectBestCandidate(res, meta.Title, meta.OriginalTitle, meta.Year); ok {
 					bgmID = best.BangumiID
 				}
 			}
@@ -186,10 +316,23 @@ func resolveFullTVMeta(
 	if imdbID == "" {
 		imdbID = mctx.IDs.IMDBID
 	}
+	tvdbID := existing.TVDBID
+	if tvdbID == "" {
+		tvdbID = mctx.IDs.TVDBID
+	}
+	hasExplicitID := tmdbID > 0 || bgmID > 0 || imdbID != "" || tvdbID != ""
+	negKey := ""
+	if !hasExplicitID {
+		negKey = fmt.Sprintf("neg:meta:tv:%s:%s:%s", source, normalizeCompareTitle(mctx.Title), mctx.Year)
+		if isNegCacheHit(db, negKey) {
+			return RichMediaMeta{}, fmt.Errorf("未匹配到剧集「%s」（负缓存命中）", mctx.Title)
+		}
+	}
 	if source == "bangumi" {
 		if bgmID == 0 {
 			best, ok := SearchBangumiMultiStep(ctx, bgmTok, proxyURL, mctx.ChsTitle, mctx.EngTitle, mctx.Title, mctx.Year)
 			if !ok {
+				setNegCache(db, negKey, "bangumi", 7*24*time.Hour)
 				return RichMediaMeta{}, fmt.Errorf("Bangumi 未匹配到剧集「%s」", mctx.Title)
 			}
 			bgmID = best.BangumiID
@@ -205,7 +348,12 @@ func resolveFullTVMeta(
 		return meta, nil
 	}
 	if tmdbID == 0 && imdbID != "" && tmdbKey != "" {
-		if _, tid, err := FindTMDBByIMDB(ctx, db, tmdbKey, lang, proxyURL, imdbID); err == nil {
+		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "imdb_id", imdbID); err == nil {
+			tmdbID = tid
+		}
+	}
+	if tmdbID == 0 && tvdbID != "" && tmdbKey != "" {
+		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "tvdb_id", tvdbID); err == nil {
 			tmdbID = tid
 		}
 	}
@@ -221,6 +369,7 @@ func resolveFullTVMeta(
 		}
 	}
 	if tmdbID == 0 {
+		setNegCache(db, negKey, "tmdb", 7*24*time.Hour)
 		return RichMediaMeta{}, fmt.Errorf("未匹配到剧集「%s」", mctx.Title)
 	}
 	meta, err := FetchTMDBTVFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, tmdbID, maxActors)
@@ -235,6 +384,8 @@ func resolveFullTVMeta(
 			}
 			if res, berr := IdentifyBangumi(ctx, bgmTok, proxyURL, q); berr == nil && len(res) > 0 {
 				if best, ok := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, meta.Year); ok {
+					bgmID = best.BangumiID
+				} else if best, ok := SelectBestCandidate(res, meta.Title, meta.OriginalTitle, meta.Year); ok {
 					bgmID = best.BangumiID
 				}
 			}
@@ -363,6 +514,9 @@ func RunMetadataScrape(
 		}
 		if mctx.IsEpisode {
 			key := mctx.ShowRootRel
+			if key == "" {
+				key = "flat:" + normalizeCompareTitle(mctx.Title) + "|" + mctx.Year
+			}
 			showGroups[key] = append(showGroups[key], scrapeItem{entry: f, rel: rel, mctx: mctx})
 		} else {
 			movies = append(movies, scrapeItem{entry: f, rel: rel, mctx: mctx})
@@ -373,123 +527,171 @@ func RunMetadataScrape(
 	dirCache := make(map[string]map[string]bool)
 	var dirMu sync.Mutex
 
-	// 1. Movies
-	for _, it := range movies {
-		if ctx.Err() != nil {
-			break
+	// 1. Movies (bounded concurrent pool)
+	if len(movies) > 0 {
+		var mOkA, mSkipA, mFailA int64
+		mCh := make(chan scrapeItem, len(movies))
+		for _, it := range movies {
+			mCh <- it
 		}
-		relDir := it.mctx.FileDirRel
-		outDir := cleanSlashPath(path.Join(outPath, relDir))
-		stemBase, _ := StripMediaCompoundExt(path.Base(it.rel))
-		stemRel := cleanSlashPath(path.Join(outDir, stemBase))
-		nfoPath := stemRel + ".nfo"
-		standaloneDir := relDir != "" && movieDirCount[relDir] == 1
+		close(mCh)
+		mWorkers := conc
+		if mWorkers > len(movies) {
+			mWorkers = len(movies)
+		}
+		var mwg sync.WaitGroup
+		for w := 0; w < mWorkers; w++ {
+			mwg.Add(1)
+			go func() {
+				defer mwg.Done()
+				for it := range mCh {
+					if ctx.Err() != nil {
+						return
+					}
+					relDir := it.mctx.FileDirRel
+					outDir := cleanSlashPath(path.Join(outPath, relDir))
+					stemBase, _ := StripMediaCompoundExt(path.Base(it.rel))
+					stemRel := cleanSlashPath(path.Join(outDir, stemBase))
+					nfoPath := stemRel + ".nfo"
+					standaloneDir := relDir != "" && movieDirCount[relDir] == 1
 
-		var existing ParsedNFOEx
-		nfoExists := false
-		if ex, ok := readExistingNFO(ctx, dstDrv, nfoPath); ok {
-			existing = ex
-			nfoExists = true
-		} else if standaloneDir {
-			if ex, ok := readExistingNFO(ctx, dstDrv, cleanSlashPath(path.Join(outDir, "movie.nfo"))); ok {
-				existing = ex
-				nfoExists = true
-			}
-		}
-		if existing.Locked && keepExisting {
-			skipCnt++
-			continue
-		}
+					var existing ParsedNFOEx
+					nfoExists := false
+					if ex, ok := readExistingNFO(ctx, dstDrv, nfoPath); ok {
+						existing = ex
+						nfoExists = true
+					} else if standaloneDir {
+						if ex, ok := readExistingNFO(ctx, dstDrv, cleanSlashPath(path.Join(outDir, "movie.nfo"))); ok {
+							existing = ex
+							nfoExists = true
+						}
+					}
+					if existing.Locked && keepExisting {
+						atomic.AddInt64(&mSkipA, 1)
+						continue
+					}
 
-		needNfo := writeNfo && (!keepExisting || !nfoExists)
-		posterStem := "poster"
-		fanartStem := "fanart"
-		logoStem := "clearlogo"
-		if !standaloneDir {
-			posterStem = stemBase + "-poster"
-			fanartStem = stemBase + "-fanart"
-			logoStem = stemBase + "-clearlogo"
-		}
-		posterAliases := []string{posterStem}
-		fanartAliases := []string{fanartStem}
-		logoAliases := []string{logoStem}
-		if standaloneDir {
-			fanartAliases = append(fanartAliases, "backdrop")
-			logoAliases = append(logoAliases, "logo")
-		}
-		needPoster := dlPoster && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, posterAliases, dirCache, &dirMu))
-		needFanart := dlFanart && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, fanartAliases, dirCache, &dirMu))
-		needLogo := dlLogo && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, logoAliases, dirCache, &dirMu))
-		if !needNfo && !needPoster && !needFanart && !needLogo {
-			skipCnt++
-			continue
-		}
+					needNfo := writeNfo && (!keepExisting || !nfoExists)
+					posterStem := "poster"
+					fanartStem := "fanart"
+					logoStem := "clearlogo"
+					if !standaloneDir {
+						posterStem = stemBase + "-poster"
+						fanartStem = stemBase + "-fanart"
+						logoStem = stemBase + "-clearlogo"
+					}
+					posterAliases := []string{posterStem}
+					fanartAliases := []string{fanartStem}
+					logoAliases := []string{logoStem}
+					if standaloneDir {
+						fanartAliases = append(fanartAliases, "backdrop")
+						logoAliases = append(logoAliases, "logo")
+					}
+					needPoster := dlPoster && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, posterAliases, dirCache, &dirMu))
+					needFanart := dlFanart && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, fanartAliases, dirCache, &dirMu))
+					needLogo := dlLogo && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, logoAliases, dirCache, &dirMu))
+					if !needNfo && !needPoster && !needFanart && !needLogo {
+						atomic.AddInt64(&mSkipA, 1)
+						continue
+					}
 
-		meta, merr := resolveFullMovieMeta(ctx, db, source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality, maxActors, it.mctx, existing)
-		if merr != nil {
-			failCnt++
-			if logFn != nil {
-				logFn("warn", fmt.Sprintf("电影刮削未命中「%s」：%v", it.mctx.Title, merr))
-			}
-			continue
+					meta, merr := resolveFullMovieMeta(ctx, db, source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality, maxActors, it.mctx, existing)
+					if merr != nil {
+						atomic.AddInt64(&mFailA, 1)
+						if logFn != nil {
+							logFn("warn", fmt.Sprintf("电影刮削未命中「%s」：%v", it.mctx.Title, merr))
+						}
+						continue
+					}
+					didOK := false
+					if needNfo {
+						xmlBytes, xerr := MarshalMovieNFO(meta)
+						if xerr != nil {
+							atomic.AddInt64(&mFailA, 1)
+						} else if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(xmlBytes)), bytes.NewReader(xmlBytes), !keepExisting); werr != nil {
+							atomic.AddInt64(&mFailA, 1)
+						} else {
+							markDirListing(dirCache, &dirMu, nfoPath)
+							didOK = true
+						}
+					}
+					if needPoster && meta.PosterURL != "" {
+						if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, posterStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+							atomic.AddInt64(&mFailA, 1)
+						} else if n > 0 {
+							didOK = true
+						}
+					}
+					if needFanart && meta.FanartURL != "" {
+						if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, fanartStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+							atomic.AddInt64(&mFailA, 1)
+						} else if n > 0 {
+							didOK = true
+						}
+					}
+					if needLogo && meta.ClearLogoURL != "" {
+						if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, logoStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+							atomic.AddInt64(&mFailA, 1)
+						} else if n > 0 {
+							didOK = true
+						}
+					}
+					if didOK {
+						atomic.AddInt64(&mOkA, 1)
+					} else {
+						atomic.AddInt64(&mSkipA, 1)
+					}
+				}
+			}()
 		}
-		didOK := false
-		if needNfo {
-			xmlBytes, xerr := MarshalMovieNFO(meta)
-			if xerr != nil {
-				failCnt++
-			} else if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(xmlBytes)), bytes.NewReader(xmlBytes), !keepExisting); werr != nil {
-				failCnt++
-			} else {
-				markDirListing(dirCache, &dirMu, nfoPath)
-				didOK = true
-			}
-		}
-		if needPoster && meta.PosterURL != "" {
-			if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, posterStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
-				failCnt++
-			} else if n > 0 {
-				didOK = true
-			}
-		}
-		if needFanart && meta.FanartURL != "" {
-			if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, fanartStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
-				failCnt++
-			} else if n > 0 {
-				didOK = true
-			}
-		}
-		if needLogo && meta.ClearLogoURL != "" {
-			if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, logoStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
-				failCnt++
-			} else if n > 0 {
-				didOK = true
-			}
-		}
-		if didOK {
-			okCnt++
-		} else {
-			skipCnt++
-		}
+		mwg.Wait()
+		okCnt += int(mOkA)
+		skipCnt += int(mSkipA)
+		failCnt += int(mFailA)
 	}
 
 	// 2. TV Shows: Phase 1 (series + season metadata serial per show), Phase 2 (episodes bounded parallel)
-	for showRootRel, eps := range showGroups {
+	for groupKey, eps := range showGroups {
 		if ctx.Err() != nil {
 			break
 		}
 		if len(eps) == 0 {
 			continue
 		}
+		isFlat := strings.HasPrefix(groupKey, "flat:")
+		showRootRel := groupKey
+		if isFlat {
+			showRootRel = ""
+		}
 		showOutDir := cleanSlashPath(path.Join(outPath, showRootRel))
 		tvshowNFOPath := cleanSlashPath(path.Join(showOutDir, "tvshow.nfo"))
 		var existingShow ParsedNFOEx
 		showNFOExists := false
-		if ex, ok := readExistingNFO(ctx, dstDrv, tvshowNFOPath); ok {
-			existingShow = ex
-			showNFOExists = true
+		if !isFlat {
+			if ex, ok := readExistingNFO(ctx, dstDrv, tvshowNFOPath); ok {
+				existingShow = ex
+				showNFOExists = true
+			}
 		}
+		// Pick best representative: explicit ID > non-Specials season > first item.
 		repCtx := eps[0].mctx
+		bestRepScore := -1
+		for _, ep := range eps {
+			score := 0
+			if ep.mctx.IDs.TMDBID > 0 || ep.mctx.IDs.IMDBID != "" || ep.mctx.IDs.TVDBID != "" || ep.mctx.IDs.BangumiID > 0 {
+				score += 4
+			}
+			if ep.mctx.Season > 0 {
+				score += 2
+			}
+			if ep.mctx.Year != "" {
+				score += 1
+			}
+			if score > bestRepScore {
+				bestRepScore = score
+				repCtx = ep.mctx
+			}
+		}
 		if existingShow.Locked && keepExisting {
 			skipCnt += len(eps)
 			continue
@@ -503,25 +705,27 @@ func RunMetadataScrape(
 			continue
 		}
 
-		// L1: tvshow.nfo + poster/fanart/clearlogo at show root
-		if writeNfo && (!keepExisting || !showNFOExists) {
-			if raw, xerr := MarshalTVShowNFO(showMeta); xerr == nil {
-				if _, werr := dstDrv.WriteStream(ctx, tvshowNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
-					markDirListing(dirCache, &dirMu, tvshowNFOPath)
-					okCnt++
-				} else {
-					failCnt++
+		// L1: tvshow.nfo + poster/fanart/clearlogo at show root (skipped for flat root to avoid cross-show overwrite)
+		if !isFlat {
+			if writeNfo && (!keepExisting || !showNFOExists) {
+				if raw, xerr := MarshalTVShowNFO(showMeta); xerr == nil {
+					if _, werr := dstDrv.WriteStream(ctx, tvshowNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
+						markDirListing(dirCache, &dirMu, tvshowNFOPath)
+						okCnt++
+					} else {
+						failCnt++
+					}
 				}
 			}
-		}
-		if dlPoster && showMeta.PosterURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"poster"}, dirCache, &dirMu)) {
-			_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "poster"))}, !keepExisting, dirCache, &dirMu)
-		}
-		if dlFanart && showMeta.FanartURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"fanart", "backdrop"}, dirCache, &dirMu)) {
-			_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "fanart"))}, !keepExisting, dirCache, &dirMu)
-		}
-		if dlLogo && showMeta.ClearLogoURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"clearlogo", "logo"}, dirCache, &dirMu)) {
-			_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "clearlogo"))}, !keepExisting, dirCache, &dirMu)
+			if dlPoster && showMeta.PosterURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"poster"}, dirCache, &dirMu)) {
+				_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "poster"))}, !keepExisting, dirCache, &dirMu)
+			}
+			if dlFanart && showMeta.FanartURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"fanart", "backdrop"}, dirCache, &dirMu)) {
+				_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "fanart"))}, !keepExisting, dirCache, &dirMu)
+			}
+			if dlLogo && showMeta.ClearLogoURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"clearlogo", "logo"}, dirCache, &dirMu)) {
+				_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "clearlogo"))}, !keepExisting, dirCache, &dirMu)
+			}
 		}
 
 		// L2: Season metadata cached per season
@@ -589,35 +793,66 @@ func RunMetadataScrape(
 			}
 			seasonCache[sNum] = sm
 
-			// Write season.nfo + seasonXX-poster at show root + poster inside season dir.
-			sDirRel := seasonDirs[sNum]
-			if sDirRel != "" && writeNfo {
-				sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
-				sNFOPath := cleanSlashPath(path.Join(sOutDir, "season.nfo"))
-				if !keepExisting || !fileExistsByStat(ctx, dstDrv, sNFOPath) {
-					if raw, xerr := MarshalSeasonNFO(sm); xerr == nil {
-						_, _ = dstDrv.WriteStream(ctx, sNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting)
-						markDirListing(dirCache, &dirMu, sNFOPath)
-					}
-				}
-			}
-			if dlSeasonPoster && sm.PosterURL != "" {
-				var targets []string
-				rootStem := seasonPosterRootName(sNum)
-				if !keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{rootStem}, dirCache, &dirMu) {
-					targets = append(targets, cleanSlashPath(path.Join(showOutDir, rootStem)))
-				}
-				if sDirRel != "" {
+			// Write season.nfo + seasonXX-poster at show root + poster inside season dir (skip shared root when flat).
+			if !isFlat {
+				sDirRel := seasonDirs[sNum]
+				if sDirRel != "" && writeNfo {
 					sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
-					if !keepExisting || !artworkAliasExists(ctx, dstDrv, sOutDir, []string{"poster"}, dirCache, &dirMu) {
-						targets = append(targets, cleanSlashPath(path.Join(sOutDir, "poster")))
+					sNFOPath := cleanSlashPath(path.Join(sOutDir, "season.nfo"))
+					if !keepExisting || !fileExistsByStat(ctx, dstDrv, sNFOPath) {
+						if raw, xerr := MarshalSeasonNFO(sm); xerr == nil {
+							_, _ = dstDrv.WriteStream(ctx, sNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting)
+							markDirListing(dirCache, &dirMu, sNFOPath)
+						}
 					}
 				}
-				if len(targets) > 0 {
-					_, _ = saveArtworkToTargets(ctx, dstDrv, sm.PosterURL, proxyURL, targets, !keepExisting, dirCache, &dirMu)
+				if dlSeasonPoster && sm.PosterURL != "" {
+					var targets []string
+					rootStem := seasonPosterRootName(sNum)
+					if !keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{rootStem}, dirCache, &dirMu) {
+						targets = append(targets, cleanSlashPath(path.Join(showOutDir, rootStem)))
+					}
+					if sDirRel != "" {
+						sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
+						if !keepExisting || !artworkAliasExists(ctx, dstDrv, sOutDir, []string{"poster"}, dirCache, &dirMu) {
+							targets = append(targets, cleanSlashPath(path.Join(sOutDir, "poster")))
+						}
+					}
+					if len(targets) > 0 {
+						_, _ = saveArtworkToTargets(ctx, dstDrv, sm.PosterURL, proxyURL, targets, !keepExisting, dirCache, &dirMu)
+					}
 				}
 			}
 		}
+
+		// Ensure all regular seasons aired dates are known when placing S00 specials.
+		hasSpecials := false
+		for _, ep := range eps {
+			if ep.mctx.Season == 0 {
+				hasSpecials = true
+				break
+			}
+		}
+		if hasSpecials && showMeta.TMDBID > 0 && tmdbKey != "" {
+			maxReg := showMeta.TotalSeasons
+			if maxReg <= 0 {
+				maxReg = 1
+			}
+			for sn := 1; sn <= maxReg && sn <= 10; sn++ {
+				if _, ok := seasonCache[sn]; !ok {
+					if fetched, ferr := FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, showMeta.TMDBID, sn); ferr == nil {
+						seasonCache[sn] = fetched
+					}
+				}
+			}
+		}
+		var regularSeasons []int
+		for sn := range seasonCache {
+			if sn > 0 {
+				regularSeasons = append(regularSeasons, sn)
+			}
+		}
+		sort.Ints(regularSeasons)
 
 		// L3: Bounded concurrent episode writer pool
 		var okA, skipA, failA int64
@@ -663,17 +898,41 @@ func RunMetadataScrape(
 						if em.Title == "" {
 							em.Title = fmt.Sprintf("第 %d 集", ep.mctx.Episode)
 						}
-						if ep.mctx.Season == 0 && em.Aired != "" && showMeta.Premiered != "" {
-							if em.Aired < showMeta.Premiered {
-								em.AirsBeforeSeason = 1
-							} else {
-								em.AirsAfterSeason = 1
-							}
+						if ep.mctx.Season == 0 {
+							placeSpecialEpisode(&em, regularSeasons, seasonCache, showMeta.Premiered)
 						}
 					}
 					didOK := false
 					if needNfo {
-						if raw, xerr := MarshalEpisodeNFO(em); xerr == nil {
+						var raw []byte
+						var xerr error
+						if ep.mctx.EpisodeEnd > ep.mctx.Episode && ep.mctx.EpisodeEnd-ep.mctx.Episode <= 6 {
+							multi := make([]RichEpisodeMeta, 0, ep.mctx.EpisodeEnd-ep.mctx.Episode+1)
+							for en := ep.mctx.Episode; en <= ep.mctx.EpisodeEnd; en++ {
+								item, ok := sm.Episodes[en]
+								if !ok {
+									item = RichEpisodeMeta{
+										Season:    ep.mctx.Season,
+										Episode:   en,
+										Title:     fmt.Sprintf("第 %d 集", en),
+										ShowTitle: showMeta.Title,
+									}
+								} else {
+									item.ShowTitle = showMeta.Title
+									if item.Title == "" {
+										item.Title = fmt.Sprintf("第 %d 集", en)
+									}
+									if ep.mctx.Season == 0 {
+										placeSpecialEpisode(&item, regularSeasons, seasonCache, showMeta.Premiered)
+									}
+								}
+								multi = append(multi, item)
+							}
+							raw, xerr = MarshalMultiEpisodeNFO(multi)
+						} else {
+							raw, xerr = MarshalEpisodeNFO(em)
+						}
+						if xerr == nil {
 							if _, werr := dstDrv.WriteStream(ctx, epNFO, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
 								markDirListing(dirCache, &dirMu, epNFO)
 								didOK = true
@@ -884,6 +1143,8 @@ func RunMetadataZhWithDB(
 	if err != nil {
 		return 0, 0, 1
 	}
+	aiConsecFails := 0
+	aiTripped := false
 	for _, f := range files {
 		if ctx.Err() != nil {
 			break
@@ -904,6 +1165,16 @@ func RunMetadataZhWithDB(
 		}
 		parsed := ParseNFOExtended(raw)
 		if parsed.UnsafeXML || parsed.Locked {
+			skipped++
+			continue
+		}
+		zhSkipKey := ""
+		if parsed.TMDBID > 0 {
+			zhSkipKey = fmt.Sprintf("neg:zh:%s:tmdb:%d:%s", parsed.RootTag, parsed.TMDBID, lang)
+		} else if parsed.BangumiID > 0 {
+			zhSkipKey = fmt.Sprintf("neg:zh:%s:bgm:%d:%s", parsed.RootTag, parsed.BangumiID, lang)
+		}
+		if zhSkipKey != "" && isNegCacheHit(db, zhSkipKey) {
 			skipped++
 			continue
 		}
@@ -961,7 +1232,12 @@ func RunMetadataZhWithDB(
 			} else {
 				tid := parsed.TMDBID
 				if tid == 0 && parsed.IMDBID != "" {
-					if _, foundID, err := FindTMDBByIMDB(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, parsed.IMDBID); err == nil {
+					if _, foundID, err := FindTMDBByExternalID(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "imdb_id", parsed.IMDBID); err == nil {
+						tid = foundID
+					}
+				}
+				if tid == 0 && parsed.TVDBID != "" {
+					if _, foundID, err := FindTMDBByExternalID(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "tvdb_id", parsed.TVDBID); err == nil {
 						tid = foundID
 					}
 				}
@@ -1045,33 +1321,49 @@ func RunMetadataZhWithDB(
 			}
 		}
 
-		// 3. Optional OpenAI-compatible AI translation fallback (never writes foreign text on failure)
-		if aiFallback && aiBase != "" && aiKey != "" && wantHan {
-			if needTitle && parsed.Title != "" && NeedsChineseLocalization(parsed.Title) {
-				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, parsed.Title, "title"); terr == nil {
-					patches["title"] = zh
-				} else {
+		// 3. Optional OpenAI-compatible AI translation fallback (circuit-breaker after 3 consecutive failures)
+		if aiFallback && aiBase != "" && aiKey != "" && wantHan && !aiTripped {
+			callAI := func(text, field string) (string, bool) {
+				if aiTripped {
+					return "", false
+				}
+				zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, text, field)
+				if terr != nil {
 					failed++
+					aiConsecFails++
+					if aiConsecFails >= 3 {
+						aiTripped = true
+					}
+					return "", false
+				}
+				aiConsecFails = 0
+				return zh, true
+			}
+			if needTitle && parsed.Title != "" && NeedsChineseLocalization(parsed.Title) {
+				if zh, ok := callAI(parsed.Title, "title"); ok {
+					patches["title"] = zh
 				}
 			}
 			if needPlot && parsed.Plot != "" && NeedsChineseLocalization(parsed.Plot) {
-				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, parsed.Plot, "plot"); terr == nil {
+				if zh, ok := callAI(parsed.Plot, "plot"); ok {
 					patches["plot"] = zh
-				} else {
-					failed++
 				}
 			}
 			if needTagline && parsed.Tagline != "" && NeedsChineseLocalization(parsed.Tagline) {
-				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, parsed.Tagline, "tagline"); terr == nil {
+				if zh, ok := callAI(parsed.Tagline, "tagline"); ok {
 					patches["tagline"] = zh
-				} else {
-					failed++
 				}
 			}
 		}
 
+		if p, ok := patches["plot"]; ok && strings.TrimSpace(p) != "" {
+			patches["outline"] = p
+		}
 		outBytes, changed := PatchNFOFields(raw, patches, translateGenre)
 		if !changed {
+			if zhSkipKey != "" && !aiTripped && (needTitle || needPlot || needTagline) {
+				setNegCache(db, zhSkipKey, "zh", 30*24*time.Hour)
+			}
 			skipped++
 			continue
 		}

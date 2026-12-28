@@ -660,35 +660,40 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			targetStID, targetPath := pl.DstStorage, pl.DstPath
-			if pl.Workflow != nil {
-				for _, n := range pl.Workflow.Nodes {
-					if n.Enabled && n.Type == "strm_gen" && n.Output != nil && n.Output.Mode == "explicit" && n.Output.StorageID != "" {
-						targetStID, targetPath = n.Output.StorageID, n.Output.Path
-						break
-					}
+			targets := engine.CollectPipelineStrmOutputs(pl)
+			totalReplaced := 0
+			undoMap := make(map[string]string)
+			localFound := 0
+			for _, tgt := range targets {
+				st, err := s.DB.GetStorage(tgt.StorageID, true)
+				if err != nil {
+					return nil, err
+				}
+				if st.DriverType != "local" {
+					continue
+				}
+				localFound++
+				fullDir, err := storage.SafeJoin(st.Config.RootPath, tgt.Path)
+				if err != nil {
+					return nil, err
+				}
+				n, partUndo, err := engine.RewriteStrmContents(fullDir, in.Find, in.Replace)
+				if err != nil {
+					return nil, err
+				}
+				totalReplaced += n
+				for k, v := range partUndo {
+					undoMap[k] = v
 				}
 			}
-			st, err := s.DB.GetStorage(targetStID, true)
-			if err != nil {
-				return nil, err
-			}
-			if st.DriverType != "local" {
+			if localFound == 0 {
 				return nil, fmt.Errorf("STRM 批量替换仅支持本地存储输出目录")
 			}
-			fullDir, err := storage.SafeJoin(st.Config.RootPath, targetPath)
-			if err != nil {
-				return nil, err
-			}
-			n, undoMap, err := engine.RewriteStrmContents(fullDir, in.Find, in.Replace)
-			if err != nil {
-				return nil, err
-			}
 			var aid string
-			if n > 0 {
-				aid, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", n), "pipeline.rewrite_strm", undoMap)
+			if totalReplaced > 0 {
+				aid, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 维护", fmt.Sprintf("替换了 %d 个 STRM 链接内容", totalReplaced), "pipeline.rewrite_strm", undoMap)
 			}
-			return map[string]any{"replaced": n, "auditId": aid}, nil
+			return map[string]any{"replaced": totalReplaced, "auditId": aid}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -1068,6 +1073,7 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 		req.Files[i].Path = fp
 		req.Files[i].Name = realOld
 	}
+	s.enrichRenameEpisodeTitles(ctx, &req)
 	preview := engine.ComputeRenamePreview(req)
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
@@ -1157,54 +1163,52 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 	if err != nil {
 		return 0, err
 	}
-	dstID, dstPath := p.DstStorage, p.DstPath
-	if p.Workflow != nil {
-		for _, n := range p.Workflow.Nodes {
-			if n.Enabled && n.Type == "strm_gen" && n.Output != nil && n.Output.StorageID != "" {
-				dstID = n.Output.StorageID
-				if n.Output.Path != "" {
-					dstPath = n.Output.Path
+	targets := engine.CollectPipelineStrmOutputs(p)
+	totalRemoved := 0
+	safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(id)
+	for _, tgt := range targets {
+		st, err := s.DB.GetStorage(tgt.StorageID, true)
+		if err != nil {
+			return totalRemoved, err
+		}
+		drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(sid)
+			}
+		})
+		if err != nil {
+			return totalRemoved, err
+		}
+		items, err := drv.List(ctx, tgt.Path)
+		if err != nil {
+			return totalRemoved, err
+		}
+		paths := make([]string, 0, len(items))
+		for _, it := range items {
+			paths = append(paths, it.Path)
+		}
+		if len(paths) > 0 {
+			if err := drv.Remove(ctx, paths); err != nil {
+				return totalRemoved, err
+			}
+			totalRemoved += len(paths)
+		}
+		if st.DriverType == "local" {
+			if localDir, serr := storage.SafeJoin(st.Config.RootPath, tgt.Path); serr == nil {
+				_ = os.Remove(filepath.Join(localDir, "strm_protection_state.json"))
+				_ = os.Remove(filepath.Join(localDir, ".cirro_protect_"+safeID+".json"))
+				if matches, gerr := filepath.Glob(filepath.Join(localDir, ".cirro_protect_"+safeID+"_*.json")); gerr == nil {
+					for _, mf := range matches {
+						_ = os.Remove(mf)
+					}
 				}
-				break
 			}
 		}
 	}
-	st, err := s.DB.GetStorage(dstID, true)
-	if err != nil {
-		return 0, err
-	}
-	drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
-		if s.MediaWarp != nil {
-			s.MediaWarp.InvalidateStorage(sid)
-		}
-	})
-	if err != nil {
-		return 0, err
-	}
-	items, err := drv.List(ctx, dstPath)
-	if err != nil {
-		return 0, err
-	}
-	paths := make([]string, 0, len(items))
-	for _, it := range items {
-		paths = append(paths, it.Path)
-	}
-	if len(paths) > 0 {
-		if err := drv.Remove(ctx, paths); err != nil {
-			return 0, err
-		}
-	}
 	_ = s.DB.ClearPipelineFileStates(id)
-	if st.DriverType == "local" {
-		if localDir, serr := storage.SafeJoin(st.Config.RootPath, dstPath); serr == nil {
-			_ = os.Remove(filepath.Join(localDir, "strm_protection_state.json"))
-			safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(id)
-			_ = os.Remove(filepath.Join(localDir, ".cirro_protect_"+safeID+".json"))
-		}
-	}
 	if actor == "" {
 		actor, actorKind = "我", "human"
 	}
-	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "任务管理", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, len(paths)), "pipeline.clear_output", nil)
-	return len(paths), nil
+	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "任务管理", fmt.Sprintf("清空了「%s」输出目录（%d 项）", p.Name, totalRemoved), "pipeline.clear_output", nil)
+	return totalRemoved, nil
 }

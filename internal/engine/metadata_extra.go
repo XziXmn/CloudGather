@@ -438,10 +438,11 @@ func LocalizeNFOContent(xmlBytes []byte, zhTitle, zhPlot string, translateTitle,
 }
 
 var (
-	reTrailingParenTag = regexp.MustCompile(`^(.*?)\s*[\(（]([^()（）]{1,24})[\)）]$`)
-	reTrailingDashTag  = regexp.MustCompile(`(?i)^(.+)-(123pan|123云盘|123盘|光鸭|光鸭云盘|guangya|openlist|webdav|local|本地存储|alist|115|quark|夸克|aliyun|阿里云盘|baidu|百度网盘|uc|pikpak)$`)
-	reRegionCodeTag    = regexp.MustCompile(`(?i)^(?:US|UK|GB|JP|KR|CN|AU|CA|FR|DE|HK|TW|ES|IT)$`)
-	reSmallDisambigNum = regexp.MustCompile(`^\d{1,2}$`)
+	reTrailingParenTag  = regexp.MustCompile(`^(.*?)\s*[\(（]([^()（）]{1,24})[\)）]$`)
+	reTrailingDashTag   = regexp.MustCompile(`(?i)^(.+)-(123pan|123云盘|123盘|光鸭|光鸭云盘|guangya|openlist|webdav|local|本地存储|alist|115|quark|夸克|aliyun|阿里云盘|baidu|百度网盘|uc|pikpak)$`)
+	reProtectedParenTag = regexp.MustCompile(`(?i)^(?:剧场版|劇場版|特别篇|特別篇|番外|无删减|無刪減|导演剪辑版|重制版|TV版|OVA|OAD|The\s+Movie|Part\s*\d+|第.{1,4}季)$`)
+	reRegionCodeTag     = regexp.MustCompile(`(?i)^(?:US|UK|GB|JP|KR|CN|AU|CA|FR|DE|HK|TW|ES|IT)$`)
+	reSmallDisambigNum  = regexp.MustCompile(`^\d{1,2}$`)
 )
 
 func normalizeMediaFilenameForParse(name string) string {
@@ -461,7 +462,7 @@ func normalizeMediaFilenameForParse(name string) string {
 							isYear = true
 						}
 					}
-					if reSmallDisambigNum.MatchString(tag) || (!isYear && !reRegionCodeTag.MatchString(tag)) {
+					if reSmallDisambigNum.MatchString(tag) || (!isYear && !reRegionCodeTag.MatchString(tag) && !reProtectedParenTag.MatchString(tag)) {
 						stem = prefix
 						changed = true
 					}

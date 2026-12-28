@@ -583,6 +583,12 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		if _, ok := strmMod.Config["overwrite"]; ok {
 			p.Strm.Overwrite = cfgBool(strmMod.Config, "overwrite", p.Strm.Overwrite)
 		}
+		if _, ok := strmMod.Config["compareContent"]; ok {
+			p.Strm.CompareContent = cfgBool(strmMod.Config, "compareContent", p.Strm.CompareContent)
+		}
+		if _, ok := strmMod.Config["preserveMtime"]; ok {
+			p.Strm.PreserveMtime = cfgBool(strmMod.Config, "preserveMtime", p.Strm.PreserveMtime)
+		}
 		if _, ok := strmMod.Config["keepLocalAsset"]; ok {
 			p.Strm.KeepLocalAsset = cfgBool(strmMod.Config, "keepLocalAsset", p.Strm.KeepLocalAsset)
 			p.Strm.KeepLocal = p.Strm.KeepLocalAsset
@@ -644,6 +650,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	}
 
 	executedLabels := make([]string, 0, len(mods))
+	anyUpstreamExecuted := false
+	totalExtraChanged := 0
 
 	// Preserve subpath directory hierarchy on target & intermediate storage roots.
 	effectiveTargetRoot := p.DstPath
@@ -879,6 +887,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				rec.Skip += total.skip
 				rec.Fail += total.fail
 				rec.BytesTotal += total.bytes
+				anyUpstreamExecuted = true
 			}
 		}
 	}
@@ -948,17 +957,26 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				runP.Strm.UpdateMode = "incremental"
 				runP.Strm.SyncDeleteCloud = false
 			}
+			stateBaseDir := ""
+			if subpath != "" && dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {
+				if j, jerr := storage.SafeJoin(dstSt.Config.RootPath, p.DstPath); jerr == nil {
+					stateBaseDir = j
+				}
+			}
 			r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [STRM 生成]（模式：%s，更新：%s）→ %s", runP.Strm.Format, runP.Strm.UpdateMode, effectiveTargetRoot))
-			ss := r.ExecuteStrmModule(
+			ss := r.ExecuteStrmModuleWithScope(
 				ctx, runP, &rec, strmSrcID, strmSrcDrv, dstSt, dstDrv,
 				strmScanRoot, effectiveTargetRoot, effPlugins,
 				hasSidecar, sidecarMod.Config,
 				hasCover, coverMod.Config,
 				forceOverwrite,
+				p.ID, subpath, stateBaseDir,
 			)
 			rec.OK += ss.Created
 			rec.Skip += ss.Skipped
 			rec.Fail += ss.Failed
+			anyUpstreamExecuted = true
+			totalExtraChanged += ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
 			if ss.ExtraSynced > 0 {
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已同步刮削与字幕等附属文件 %d 个", ss.ExtraSynced))
 			}
@@ -1007,6 +1025,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			rec.OK += okCnt
 			rec.Skip += skipCnt
 			rec.Fail += failCnt
+			anyUpstreamExecuted = true
 
 		case "metadata_complete":
 			updateStep("metadata")
@@ -1020,6 +1039,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed
+			anyUpstreamExecuted = true
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("刮削补全完成：补齐 %d · 已有跳过 %d · 失败 %d", filled, skipped, failed))
 
 		case "metadata_zh":
@@ -1034,11 +1054,17 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed
+			anyUpstreamExecuted = true
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("元数据汉化完成：更新 %d · 跳过 %d · 失败 %d", updated, skipped, failed))
 
 		case "media_refresh":
 			updateStep("refresh")
 			executedLabels = append(executedLabels, "自动刷新")
+			onlyOnChange := cfgBool(refreshMod.Config, "onlyOnChange", true)
+			if onlyOnChange && anyUpstreamExecuted && (rec.OK+totalExtraChanged) == 0 {
+				r.log(rec.ID, p.ID, p.Name, "info", "模块 [自动刷新] 本轮无新增或变更文件，已跳过媒体库刷新")
+				continue
+			}
 			servers, _ := r.db.ListMediaServers()
 			targetServers := p.Refresh.Servers
 			hasExplicitServers := false
@@ -1816,6 +1842,14 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 			req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/Library/Refresh", nil)
 		}
 	case "plex":
+		if strings.TrimSpace(targetPath) != "" {
+			if secKey := lookupPlexSectionKey(ctx, c, base, srv.APIKey, targetPath); secKey != "" {
+				q := url.Values{}
+				q.Set("path", targetPath)
+				req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+"/library/sections/"+url.PathEscape(secKey)+"/refresh?"+q.Encode(), nil)
+				break
+			}
+		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/library/sections/all/refresh", nil)
 	case "fnos":
 		body, _ := json.Marshal(map[string]any{"path": targetPath})
@@ -1845,6 +1879,59 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 		return fmt.Errorf("「%s」刷新失败（HTTP %d），请检查地址与 API 密钥", srv.Name, resp.StatusCode)
 	}
 	return nil
+}
+
+func lookupPlexSectionKey(ctx context.Context, c *http.Client, base, token, targetPath string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/library/sections", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("X-Plex-Token", token)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return ""
+	}
+	var payload struct {
+		MediaContainer struct {
+			Directory []struct {
+				Key      string `json:"key"`
+				Location []struct {
+					Path string `json:"path"`
+				} `json:"Location"`
+			} `json:"Directory"`
+		} `json:"MediaContainer"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err != nil {
+		return ""
+	}
+	normTarget := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(targetPath), "\\", "/"), "/")
+	if normTarget == "" {
+		return ""
+	}
+	bestKey := ""
+	bestLen := -1
+	for _, dir := range payload.MediaContainer.Directory {
+		for _, loc := range dir.Location {
+			normLoc := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(loc.Path), "\\", "/"), "/")
+			if normLoc == "" {
+				continue
+			}
+			if normTarget == normLoc || strings.HasPrefix(normTarget, normLoc+"/") {
+				if len(normLoc) > bestLen {
+					bestLen = len(normLoc)
+					bestKey = dir.Key
+				}
+			}
+		}
+	}
+	return bestKey
 }
 
 // TestMediaServer pings a configured media server to verify reachability and API key.

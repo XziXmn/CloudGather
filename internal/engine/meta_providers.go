@@ -881,27 +881,52 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 	return sm, nil
 }
 
-// FindTMDBByIMDB resolves an IMDb ID (tt...) to TMDB mediaType & ID via /3/find.
-func FindTMDBByIMDB(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, imdbID string) (string, int, error) {
-	id := strings.ToLower(strings.TrimSpace(imdbID))
-	if strings.TrimSpace(apiKey) == "" || !strings.HasPrefix(id, "tt") {
-		return "", 0, fmt.Errorf("invalid imdb lookup params")
-	}
-	cacheKey := "tmdb:imdb:" + id
-	if cached, ok := db.GetMetadataCache(cacheKey); ok {
-		var pair struct {
-			Type string `json:"type"`
-			ID   int    `json:"id"`
+// FindTMDBByExternalID resolves an IMDb (imdb_id) or TVDB (tvdb_id) identifier to TMDB mediaType & ID via /3/find,
+// with positive (30d) and negative (7d) caching in SQLite metadata_cache.
+func FindTMDBByExternalID(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, externalSource, externalID string) (string, int, error) {
+	src := strings.ToLower(strings.TrimSpace(externalSource))
+	id := strings.TrimSpace(externalID)
+	if src == "imdb_id" {
+		id = strings.ToLower(id)
+		if !strings.HasPrefix(id, "tt") {
+			return "", 0, fmt.Errorf("invalid imdb lookup params")
 		}
-		if json.Unmarshal([]byte(cached), &pair) == nil && pair.ID > 0 {
-			return pair.Type, pair.ID, nil
+	} else if src == "tvdb_id" {
+		if id == "" {
+			return "", 0, fmt.Errorf("invalid tvdb lookup params")
+		}
+	} else {
+		return "", 0, fmt.Errorf("unsupported external_source: %s", externalSource)
+	}
+	if strings.TrimSpace(apiKey) == "" {
+		return "", 0, fmt.Errorf("missing tmdb api key")
+	}
+	if strings.TrimSpace(lang) == "" {
+		lang = "zh-CN"
+	}
+	cacheKey := "tmdb:ext:" + src + ":" + id
+	if db != nil {
+		if cached, ok := db.GetMetadataCache(cacheKey); ok {
+			var pair struct {
+				Type string `json:"type"`
+				ID   int    `json:"id"`
+				Miss bool   `json:"miss"`
+			}
+			if json.Unmarshal([]byte(cached), &pair) == nil {
+				if pair.Miss {
+					return "", 0, fmt.Errorf("缓存命中：未找到外部 ID %s (%s) 对应的 TMDB 条目", id, src)
+				}
+				if pair.ID > 0 {
+					return pair.Type, pair.ID, nil
+				}
+			}
 		}
 	}
 	if err := tmdbLimiter.wait(ctx); err != nil {
 		return "", 0, err
 	}
-	u := fmt.Sprintf("%s/3/find/%s?api_key=%s&external_source=imdb_id&language=%s",
-		strings.TrimRight(tmdbAPIBase, "/"), url.PathEscape(id), url.QueryEscape(apiKey), url.QueryEscape(lang))
+	u := fmt.Sprintf("%s/3/find/%s?api_key=%s&external_source=%s&language=%s",
+		strings.TrimRight(tmdbAPIBase, "/"), url.PathEscape(id), url.QueryEscape(apiKey), url.QueryEscape(src), url.QueryEscape(lang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", 0, err
@@ -932,11 +957,34 @@ func FindTMDBByIMDB(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, i
 		mt, tid = "tv", p.TVResults[0].ID
 	}
 	if tid == 0 {
-		return "", 0, fmt.Errorf("未找到 IMDb ID %s 对应的 TMDB 条目", id)
+		if db != nil {
+			negRaw, _ := json.Marshal(map[string]any{"miss": true})
+			_ = db.SetMetadataCache(cacheKey, "tmdb", string(negRaw), 7*24*time.Hour)
+		}
+		return "", 0, fmt.Errorf("未找到外部 ID %s (%s) 对应的 TMDB 条目", id, src)
 	}
-	raw, _ := json.Marshal(map[string]any{"type": mt, "id": tid})
-	_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), 30*24*time.Hour)
+	if db != nil {
+		raw, _ := json.Marshal(map[string]any{"type": mt, "id": tid})
+		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), 30*24*time.Hour)
+	}
 	return mt, tid, nil
+}
+
+// FindTMDBByIMDB resolves an IMDb ID (tt...) to TMDB mediaType & ID via /3/find.
+func FindTMDBByIMDB(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, imdbID string) (string, int, error) {
+	id := strings.ToLower(strings.TrimSpace(imdbID))
+	if db != nil && strings.HasPrefix(id, "tt") {
+		if cached, ok := db.GetMetadataCache("tmdb:imdb:" + id); ok {
+			var pair struct {
+				Type string `json:"type"`
+				ID   int    `json:"id"`
+			}
+			if json.Unmarshal([]byte(cached), &pair) == nil && pair.ID > 0 {
+				return pair.Type, pair.ID, nil
+			}
+		}
+	}
+	return FindTMDBByExternalID(ctx, db, apiKey, lang, proxyURL, "imdb_id", id)
 }
 
 // SearchTMDBMultiStep tries [chs+year, chs, eng+year, eng] and selects the best candidate by tiered scoring.

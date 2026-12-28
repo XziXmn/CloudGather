@@ -918,9 +918,58 @@ func isFourDigitYear(s string) bool {
 	return true
 }
 
-// ExecuteStrmModule runs the full SmartStrm + V1 STRM generation pipeline with:
-// dir_time_check pruning + Chtimes, BDMV merging, 4 link modes, pre-sign rewrite,
-// full-directory sidecar sync (with same-name .(media_ext).copy_ext), and 5-fold protection.
+// StrmOutputTarget identifies one enabled STRM output root of a pipeline (supports multi strm_gen nodes).
+type StrmOutputTarget struct {
+	StorageID string
+	Path      string
+	NodeID    string
+}
+
+// CollectPipelineStrmOutputs returns deduplicated local/remote STRM output targets across all enabled strm_gen nodes.
+func CollectPipelineStrmOutputs(p store.Pipeline) []StrmOutputTarget {
+	out := make([]StrmOutputTarget, 0)
+	seen := make(map[string]bool)
+	add := func(stID, pth, nodeID string) {
+		stID = strings.TrimSpace(stID)
+		if stID == "" {
+			return
+		}
+		cleanP := cleanSlashPath(pth)
+		key := stID + "|" + cleanP
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, StrmOutputTarget{StorageID: stID, Path: cleanP, NodeID: nodeID})
+	}
+	if p.Workflow != nil && len(p.Workflow.Nodes) > 0 {
+		var prevOut *store.WorkflowEndpoint
+		for _, n := range p.Workflow.Nodes {
+			if !n.Enabled {
+				continue
+			}
+			switch n.Type {
+			case "file_sync":
+				outFallbackID, outFallbackPath := p.DstStorage, p.DstPath
+				if p.MidStorage != "" {
+					outFallbackID, outFallbackPath = p.MidStorage, p.MidPath
+				}
+				oID, oPath := resolveNodeEndpoint(n.Output, nil, outFallbackID, outFallbackPath)
+				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
+			case "strm_gen":
+				oID, oPath := resolveNodeEndpoint(n.Output, prevOut, p.DstStorage, p.DstPath)
+				add(oID, oPath, n.ID)
+				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
+			}
+		}
+	}
+	if len(out) == 0 {
+		add(p.DstStorage, p.DstPath, "")
+	}
+	return out
+}
+
+// ExecuteStrmModule runs the full SmartStrm + V1 STRM generation pipeline with default pipeline scope.
 func (r *Runner) ExecuteStrmModule(
 	ctx context.Context,
 	p store.Pipeline,
@@ -937,6 +986,36 @@ func (r *Runner) ExecuteStrmModule(
 	coverEnabled bool,
 	coverCfg map[string]any,
 	forceOverwrite bool,
+) StrmRunStats {
+	return r.ExecuteStrmModuleWithScope(
+		ctx, p, rec, srcStorageID, srcDrv, dstSt, dstDrv,
+		scanRoot, targetRoot, effPlugins,
+		sidecarEnabled, sidecarCfg, coverEnabled, coverCfg,
+		forceOverwrite, p.ID, "", "",
+	)
+}
+
+// ExecuteStrmModuleWithScope runs the full SmartStrm + V1 STRM generation pipeline with explicit
+// protection state scoping (scopeKey isolates multi strm_gen nodes; scopePrefix isolates subpath syncs).
+func (r *Runner) ExecuteStrmModuleWithScope(
+	ctx context.Context,
+	p store.Pipeline,
+	rec *store.RunRecord,
+	srcStorageID string,
+	srcDrv storage.Driver,
+	dstSt store.Storage,
+	dstDrv storage.Driver,
+	scanRoot string,
+	targetRoot string,
+	effPlugins map[string]ResolvedPlugin,
+	sidecarEnabled bool,
+	sidecarCfg map[string]any,
+	coverEnabled bool,
+	coverCfg map[string]any,
+	forceOverwrite bool,
+	scopeKey string,
+	scopePrefix string,
+	stateBaseDir string,
 ) StrmRunStats {
 	stats := StrmRunStats{}
 	sys, _ := r.db.GetSystemSettings()
@@ -982,8 +1061,8 @@ func (r *Runner) ExecuteStrmModule(
 
 	urlEncode := p.Strm.URLEncode
 	dirTimeCheck := p.Strm.DirTimeCheck
-	// Full overwrite must bypass dir_time_check pruning so all files are regenerated.
-	if forceOverwrite {
+	// Full overwrite or content-compare healing must bypass dir_time_check pruning so changed URLs are detected.
+	if forceOverwrite || p.Strm.CompareContent {
 		dirTimeCheck = false
 	}
 	updateMode := p.Strm.UpdateMode
@@ -1183,20 +1262,41 @@ func (r *Runner) ExecuteStrmModule(
 			}
 		}
 
+		var prebuiltContent string
+		hasPrebuilt := false
+		shouldOverwrite := forceOverwrite || p.Strm.Overwrite
 		if localStrmPath != "" && !forceOverwrite && !p.Strm.Overwrite {
 			if _, err := os.Stat(localStrmPath); err == nil {
-				stats.Skipped++
-				_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
-				continue
+				if p.Strm.CompareContent {
+					prebuiltContent = BuildStrmContentContext(
+						ctx,
+						p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
+						srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
+					)
+					hasPrebuilt = true
+					if existingRaw, rerr := os.ReadFile(localStrmPath); rerr == nil && strings.TrimSpace(string(existingRaw)) == strings.TrimSpace(prebuiltContent) {
+						stats.Skipped++
+						_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, int64(len(existingRaw)), f.MtimeNs, "", "STRM_SYNCED")
+						continue
+					}
+					shouldOverwrite = true
+				} else {
+					stats.Skipped++
+					_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
+					continue
+				}
 			}
 		}
 
-		content := BuildStrmContentContext(
-			ctx,
-			p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
-			srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
-		)
-		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), forceOverwrite || p.Strm.Overwrite)
+		content := prebuiltContent
+		if !hasPrebuilt {
+			content = BuildStrmContentContext(
+				ctx,
+				p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
+				srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
+			)
+		}
+		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), shouldOverwrite)
 		if werr != nil {
 			stats.Failed++
 			if localStrmPath != "" {
@@ -1209,6 +1309,10 @@ func (r *Runner) ExecuteStrmModule(
 		}
 		stats.Created++
 		if localStrmPath != "" {
+			if p.Strm.PreserveMtime && f.MtimeNs > 0 {
+				ft := time.Unix(0, f.MtimeNs)
+				_ = os.Chtimes(localStrmPath, ft, ft)
+			}
 			stats.GeneratedLocalPaths = append(stats.GeneratedLocalPaths, localStrmPath)
 			parent := filepath.Dir(localStrmPath)
 			if !bdmvLocalDirs[parent] && !failedLocalDirs[parent] {
@@ -1299,16 +1403,22 @@ func (r *Runner) ExecuteStrmModule(
 					stats.DeletionSkipReason = gateReason
 					r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
 				} else if len(toDelete) > 0 {
-					// Anchor protection state file to pipeline root output directory (independent of subpath).
+					// Anchor protection state file to pipeline/node root output directory (independent of subpath).
 					stateRootDir := localTargetDir
-					if dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {
+					if strings.TrimSpace(stateBaseDir) != "" {
+						stateRootDir = stateBaseDir
+					} else if dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {
 						if j, jerr := storage.SafeJoin(dstSt.Config.RootPath, p.DstPath); jerr == nil {
 							stateRootDir = j
 						}
 					}
-					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, p.ID, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
+					effectiveScopeKey := strings.TrimSpace(scopeKey)
+					if effectiveScopeKey == "" {
+						effectiveScopeKey = p.ID
+					}
+					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, effectiveScopeKey, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
 					mgr.SetMinFileCount(p.Safety.MinFileCount)
-					approved, protCnt, retCnt := mgr.Process(toDelete, present, managedTotal, walkRes.complete)
+					approved, protCnt, retCnt := mgr.ProcessScoped(toDelete, present, managedTotal, walkRes.complete, scopePrefix)
 					stats.ProtectedKept = protCnt
 					stats.ProtectedReturned = retCnt
 					if protCnt > 0 {
@@ -1632,49 +1742,51 @@ func relUnderRootStrm(fullPath, scanRoot, fallbackName string) string {
 	return fallbackName
 }
 
-// ReconstructStrmCache scans an existing local STRM output directory (adapting Workflow v2 strm_gen output)
+// ReconstructStrmCache scans all existing local STRM output directories (adapting multiple Workflow v2 strm_gen nodes)
 // and registers all .strm files in file_states so sync-mode deletion knows task ownership (V1 port).
 func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
-	dstID, dstPath := p.DstStorage, p.DstPath
-	if p.Workflow != nil {
-		for _, n := range p.Workflow.Nodes {
-			if n.Enabled && n.Type == "strm_gen" && n.Output != nil && n.Output.StorageID != "" {
-				dstID = n.Output.StorageID
-				if n.Output.Path != "" {
-					dstPath = n.Output.Path
-				}
-				break
+	targets := CollectPipelineStrmOutputs(p)
+	localTargets := 0
+	totalCount := 0
+	var lastErr error
+	for _, tgt := range targets {
+		dstSt, err := db.GetStorage(tgt.StorageID, true)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if dstSt.DriverType != "local" {
+			continue
+		}
+		localTargets++
+		localDir, err := storage.SafeJoin(dstSt.Config.RootPath, tgt.Path)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		strms := collectExistingStrms(localDir)
+		for _, sp := range strms {
+			relFromTarget, err := filepath.Rel(localDir, sp)
+			if err != nil {
+				continue
+			}
+			info, err := os.Stat(sp)
+			if err != nil {
+				continue
+			}
+			stateKey := filepath.ToSlash(filepath.Join(tgt.Path, filepath.ToSlash(relFromTarget)))
+			if err := db.UpsertFileState(p.ID, stateKey, "", info.Size(), info.ModTime().UnixNano(), "", "STRM_SYNCED"); err == nil {
+				totalCount++
 			}
 		}
 	}
-	dstSt, err := db.GetStorage(dstID, true)
-	if err != nil {
-		return 0, err
-	}
-	if dstSt.DriverType != "local" {
+	if localTargets == 0 {
+		if lastErr != nil {
+			return 0, lastErr
+		}
 		return 0, fmt.Errorf("缓存重构仅支持本地 STRM 输出目录")
 	}
-	localDir, err := storage.SafeJoin(dstSt.Config.RootPath, dstPath)
-	if err != nil {
-		return 0, err
-	}
-	strms := collectExistingStrms(localDir)
-	count := 0
-	for _, sp := range strms {
-		relFromTarget, err := filepath.Rel(localDir, sp)
-		if err != nil {
-			continue
-		}
-		info, err := os.Stat(sp)
-		if err != nil {
-			continue
-		}
-		stateKey := filepath.ToSlash(filepath.Join(dstPath, filepath.ToSlash(relFromTarget)))
-		if err := db.UpsertFileState(p.ID, stateKey, "", info.Size(), info.ModTime().UnixNano(), "", "STRM_SYNCED"); err == nil {
-			count++
-		}
-	}
-	return count, nil
+	return totalCount, nil
 }
 
 // ---------------- Real TMDB & Bangumi Metadata Client ----------------

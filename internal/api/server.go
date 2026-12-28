@@ -1157,7 +1157,85 @@ func (s *Server) handleRenamePreview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.enrichRenameEpisodeTitles(r.Context(), &req)
 	writeJSON(w, 200, engine.ComputeRenamePreview(req))
+}
+
+func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.RenameRequest) {
+	if req == nil || req.Mode != "template" || req.PickedTMDBID <= 0 || len(req.EpisodeTitles) > 0 {
+		return
+	}
+	tplLow := strings.ToLower(req.Template)
+	if !strings.Contains(tplLow, "episode_name") && !strings.Contains(tplLow, "ep_title") {
+		return
+	}
+	sys, _ := s.DB.GetSystemSettings()
+	tmdbKey := strings.TrimSpace(sys.TmdbAPIKey)
+	lang := strings.TrimSpace(sys.TmdbLang)
+	proxyURL := strings.TrimSpace(sys.ProxyURL)
+	if tmdbKey == "" {
+		if plugs, err := s.DB.ListPlugins(); err == nil {
+			for _, pl := range plugs {
+				if pl.ID == "ext_scrape" && pl.Config != nil {
+					if v, ok := pl.Config["tmdbApiKey"].(string); ok && strings.TrimSpace(v) != "" {
+						tmdbKey = strings.TrimSpace(v)
+					}
+					if lang == "" {
+						if v, ok := pl.Config["lang"].(string); ok {
+							lang = strings.TrimSpace(v)
+						}
+					}
+					if proxyURL == "" {
+						if v, ok := pl.Config["proxyUrl"].(string); ok {
+							proxyURL = strings.TrimSpace(v)
+						}
+					}
+				}
+			}
+		}
+	}
+	if tmdbKey == "" {
+		return
+	}
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	seenSeasons := make(map[int]bool)
+	seasons := make([]int, 0, 4)
+	for _, f := range req.Files {
+		info := engine.ParseMediaInfoFull(f.Name)
+		if info.Episode <= 0 {
+			continue
+		}
+		sn := info.Season
+		if !info.HasExplicitSeason && sn <= 0 {
+			sn = 1
+		}
+		if !seenSeasons[sn] && len(seasons) < 5 {
+			seenSeasons[sn] = true
+			seasons = append(seasons, sn)
+		}
+	}
+	if len(seasons) == 0 {
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	titles := make(map[string]string)
+	for _, sn := range seasons {
+		sm, err := engine.FetchTMDBSeasonFull(fetchCtx, s.DB, tmdbKey, lang, proxyURL, "original", req.PickedTMDBID, sn)
+		if err != nil {
+			continue
+		}
+		for epNum, em := range sm.Episodes {
+			if em.Title != "" && !engine.IsGenericEpisodeTitle(em.Title, "") {
+				titles[fmt.Sprintf("S%02dE%02d", sn, epNum)] = em.Title
+			}
+		}
+	}
+	if len(titles) > 0 {
+		req.EpisodeTitles = titles
+	}
 }
 
 func (s *Server) handleRenameApply(w http.ResponseWriter, r *http.Request) {

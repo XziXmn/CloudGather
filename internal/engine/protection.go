@@ -122,8 +122,26 @@ func (m *StrmProtectionManager) toAbs(rel string) string {
 // Process evaluates candidate deletions against threshold, delete ratio, grace scans,
 // regression recovery, and scan completeness.
 func (m *StrmProtectionManager) Process(toDelete, present []string, totalExisting int, scanComplete bool) (approved []string, protectedCount int, returnedCount int) {
+	return m.ProcessScoped(toDelete, present, totalExisting, scanComplete, "")
+}
+
+// ProcessScoped evaluates candidate deletions scoped to scopePrefix so partial subpath runs
+// never purge or release grace-run counters belonging to unrelated sibling directories.
+func (m *StrmProtectionManager) ProcessScoped(toDelete, present []string, totalExisting int, scanComplete bool, scopePrefix string) (approved []string, protectedCount int, returnedCount int) {
 	if !scanComplete {
 		return nil, len(m.Protected), 0
+	}
+
+	scope := strings.Trim(filepath.ToSlash(strings.TrimSpace(scopePrefix)), "/")
+	if scope == "." {
+		scope = ""
+	}
+	inScope := func(rel string) bool {
+		if scope == "" {
+			return true
+		}
+		cleanRel := strings.Trim(filepath.ToSlash(rel), "/")
+		return cleanRel == scope || strings.HasPrefix(cleanRel, scope+"/")
 	}
 
 	presentSet := make(map[string]bool, len(present))
@@ -132,7 +150,7 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 	}
 
 	// 1. Regression detection: files that reappeared reset their deletion counter,
-	// and ghost entries that are neither present nor pending deletion are purged.
+	// and ghost entries strictly inside scopePrefix that are neither present nor pending deletion are purged.
 	toDeleteSet := make(map[string]bool, len(toDelete))
 	for _, p := range toDelete {
 		toDeleteSet[m.toRel(p)] = true
@@ -143,7 +161,7 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 			delete(m.Protected, rel)
 			returnedCount++
 			dirty = true
-		} else if !toDeleteSet[rel] {
+		} else if !toDeleteSet[rel] && inScope(rel) {
 			delete(m.Protected, rel)
 			dirty = true
 		}
@@ -202,14 +220,14 @@ func (m *StrmProtectionManager) Process(toDelete, present []string, totalExistin
 		return append([]string{}, toDelete...), len(m.Protected), returnedCount
 	}
 
-	// 3. Protection engaged: increment confirmation count and release only those meeting graceScans.
+	// 3. Protection engaged: increment confirmation count and release only those meeting graceScans within scope.
 	for _, p := range toDelete {
 		rel := m.toRel(p)
 		m.Protected[rel]++
 	}
 	approved = make([]string, 0)
 	for rel, cnt := range m.Protected {
-		if cnt >= m.GraceScans {
+		if cnt >= m.GraceScans && inScope(rel) {
 			approved = append(approved, m.toAbs(rel))
 			delete(m.Protected, rel)
 		}
