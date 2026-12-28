@@ -451,6 +451,10 @@ type SystemSettings struct {
 	TmdbAPIKey         string        `json:"tmdbApiKey,omitempty"`
 	TmdbLang           string        `json:"tmdbLang"`
 	BangumiToken       string        `json:"bangumiToken,omitempty"`
+	FanartAPIKey       string        `json:"fanartApiKey,omitempty"`
+	MetaAIBaseURL      string        `json:"metaAiBaseUrl,omitempty"`
+	MetaAIAPIKey       string        `json:"metaAiApiKey,omitempty"`
+	MetaAIModel        string        `json:"metaAiModel,omitempty"`
 	AuthEnabled        bool          `json:"authEnabled"`
 	AdminPassword      string        `json:"adminPassword,omitempty"`
 	McpEnabled         bool          `json:"mcpEnabled"`

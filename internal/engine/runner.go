@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -975,101 +974,38 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		case "metadata_scrape":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "自动刮削")
-			src := cfgStr(metaMod.Config, "source", p.Metadata.Source)
-			lang := cfgStr(metaMod.Config, "lang", p.Metadata.Lang)
-			writeNfo := cfgBool(metaMod.Config, "writeNfo", p.Metadata.WriteNfo)
-			downloadPoster := cfgBool(metaMod.Config, "downloadPoster", p.Metadata.DownloadPoster)
-			keepExisting := cfgBool(metaMod.Config, "keepExisting", p.Metadata.KeepExisting)
+			scrapeCfg := cloneMap(effPlugins["ext_scrape"].Config)
+			for k, v := range metaMod.Config {
+				scrapeCfg[k] = v
+			}
+			if strings.TrimSpace(cfgStr(scrapeCfg, "source", "")) == "" {
+				scrapeCfg["source"] = p.Metadata.Source
+			}
+			if strings.TrimSpace(cfgStr(scrapeCfg, "lang", "")) == "" {
+				scrapeCfg["lang"] = p.Metadata.Lang
+			}
+			if _, ok := metaMod.Config["writeNfo"]; !ok {
+				scrapeCfg["writeNfo"] = p.Metadata.WriteNfo
+			}
+			if _, ok := metaMod.Config["downloadPoster"]; !ok {
+				scrapeCfg["downloadPoster"] = p.Metadata.DownloadPoster
+			}
+			if _, ok := metaMod.Config["keepExisting"]; !ok {
+				scrapeCfg["keepExisting"] = p.Metadata.KeepExisting
+			}
+			src := cfgStr(scrapeCfg, "source", "tmdb")
+			lang := cfgStr(scrapeCfg, "lang", sys.TmdbLang)
 			r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("开始模块 [自动刮削]：%s（%s）", src, lang))
-			if !writeNfo && !downloadPoster {
-				continue
-			}
-			if src == "tmdb" && strings.TrimSpace(sys.TmdbAPIKey) == "" {
-				rec.Fail++
-				r.log(rec.ID, p.ID, p.Name, "warn", "未配置 TMDB API 密钥，跳过自动刮削（避免写入空壳 NFO）")
-				continue
-			}
 			_, dstDrv, ok := openVerifiedDst("自动刮削")
 			if !ok {
 				continue
 			}
-			files, ferr := walkStorage(ctx, srcDrv, scanRoot)
-			if ferr != nil {
-				rec.Fail++
-				r.log(rec.ID, p.ID, p.Name, "err", "扫描源目录失败："+SanitizeErrForLog(ferr))
-				continue
-			}
-			filtered := filterEntries(files, p.Filter, effPlugins["ext_skip"])
-			for _, f := range filtered {
-				if ctx.Err() != nil {
-					break
-				}
-				if f.Kind != "video" {
-					continue
-				}
-				rel := relUnderRoot(f.Path, scanRoot, f.Name)
-				normBase := normalizeMediaFilenameForParse(path.Base(rel))
-				normStem, _ := StripMediaCompoundExt(normBase)
-				stemRel := path.Join(path.Dir(rel), normStem)
-				nfoRel := filepath.ToSlash(filepath.Join(effectiveTargetRoot, stemRel+".nfo"))
-				posterRel := filepath.ToSlash(filepath.Join(effectiveTargetRoot, stemRel+"-poster.jpg"))
-				needNfo := writeNfo
-				if needNfo && keepExisting {
-					if _, serr := dstDrv.Stat(ctx, nfoRel); serr == nil {
-						needNfo = false
-					}
-				}
-				needPoster := downloadPoster
-				if needPoster && keepExisting {
-					if _, serr := dstDrv.Stat(ctx, posterRel); serr == nil {
-						needPoster = false
-					}
-				}
-				if !needNfo && !needPoster {
-					rec.Skip++
-					continue
-				}
-				title, year, season, ep, _ := ParseMediaInfo(normBase)
-				mediaType := map[bool]string{true: "tv", false: "movie"}[ep > 0]
-				var meta MediaIdentifyResult
-				matched := false
-				if src == "tmdb" {
-					if res, err := IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, title, year); err == nil && len(res) > 0 {
-						meta, matched = res[0], true
-					}
-				} else if src == "bangumi" {
-					if res, err := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, title); err == nil && len(res) > 0 {
-						meta, matched = res[0], true
-					}
-				}
-				if !matched {
-					rec.Fail++
-					continue
-				}
-				didOK := false
-				if needNfo {
-					nfo := FormatStandardNFO(meta, season, ep)
-					if _, werr := dstDrv.WriteStream(ctx, nfoRel, int64(len(nfo)), strings.NewReader(nfo), !keepExisting); werr != nil {
-						rec.Fail++
-					} else {
-						didOK = true
-					}
-				}
-				if needPoster && meta.PosterURL != "" {
-					if imgData, derr := DownloadPosterImage(ctx, meta.PosterURL, sys.ProxyURL); derr != nil || len(imgData) == 0 {
-						rec.Fail++
-					} else if _, werr := dstDrv.WriteStream(ctx, posterRel, int64(len(imgData)), bytes.NewReader(imgData), !keepExisting); werr != nil {
-						rec.Fail++
-					} else {
-						didOK = true
-					}
-				}
-				if didOK {
-					rec.OK++
-				} else {
-					rec.Skip++
-				}
-			}
+			okCnt, skipCnt, failCnt := RunMetadataScrape(ctx, r.db, srcDrv, scanRoot, dstDrv, effectiveTargetRoot, sys, scrapeCfg, p.Filter, effPlugins["ext_skip"], func(level, msg string) {
+				r.log(rec.ID, p.ID, p.Name, level, msg)
+			})
+			rec.OK += okCnt
+			rec.Skip += skipCnt
+			rec.Fail += failCnt
 
 		case "metadata_complete":
 			updateStep("metadata")
@@ -1079,7 +1015,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			if !ok {
 				continue
 			}
-			filled, skipped, failed := RunMetadataComplete(ctx, dstDrv, effectiveTargetRoot, sys, metaCompleteMod.Config, nil)
+			filled, skipped, failed := RunMetadataCompleteWithDB(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaCompleteMod.Config, nil)
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed
@@ -1093,7 +1029,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			if !ok {
 				continue
 			}
-			updated, skipped, failed := RunMetadataZh(ctx, dstDrv, effectiveTargetRoot, sys, metaZhMod.Config, nil)
+			updated, skipped, failed := RunMetadataZhWithDB(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaZhMod.Config, nil)
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed

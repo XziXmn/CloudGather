@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -1662,6 +1661,7 @@ func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
 type MediaIdentifyResult struct {
 	Provider      string `json:"provider"`
 	TMDBID        int    `json:"tmdbId,omitempty"`
+	BangumiID     int    `json:"bangumiId,omitempty"`
 	MediaType     string `json:"mediaType"` // movie | tv
 	Title         string `json:"title"`
 	OriginalTitle string `json:"originalTitle"`
@@ -1727,14 +1727,17 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 	if mediaType == "movie" || mediaType == "tv" {
 		endpointType = mediaType
 	}
-	u := fmt.Sprintf("https://api.themoviedb.org/3/search/%s?api_key=%s&language=%s&query=%s",
-		endpointType, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(query))
+	u := fmt.Sprintf("%s/3/search/%s?api_key=%s&language=%s&query=%s",
+		strings.TrimRight(tmdbAPIBase, "/"), endpointType, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(query))
 	if year != "" {
 		if endpointType == "tv" {
 			u += "&first_air_date_year=" + url.QueryEscape(year)
 		} else if endpointType == "movie" {
 			u += "&year=" + url.QueryEscape(year)
 		}
+	}
+	if err := tmdbLimiter.wait(ctx); err != nil {
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -1791,11 +1794,11 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 		}
 		poster := ""
 		if it.PosterPath != "" {
-			poster = "https://image.tmdb.org/t/p/w342" + it.PosterPath
+			poster = strings.TrimRight(tmdbImgBase, "/") + "/w500" + it.PosterPath
 		}
 		backdrop := ""
 		if it.BackdropPath != "" {
-			backdrop = "https://image.tmdb.org/t/p/w780" + it.BackdropPath
+			backdrop = strings.TrimRight(tmdbImgBase, "/") + "/w1280" + it.BackdropPath
 		}
 		out = append(out, MediaIdentifyResult{
 			Provider:      "tmdb",
@@ -1816,18 +1819,77 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 	return out, nil
 }
 
-// IdentifyBangumi queries Bangumi's public subject search API.
+// IdentifyBangumi queries Bangumi v0 search API first and falls back to legacy search.
+// Bangumi Subject ID is stored strictly in BangumiID (never polluting TMDBID).
 func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]MediaIdentifyResult, error) {
-	u := fmt.Sprintf("https://api.bgm.tv/search/subject/%s?type=2&responseGroup=medium&max_results=8", url.PathEscape(query))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
 	}
-	req.Header.Set("User-Agent", "Cirro/2.0 (media-manager)")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	base := strings.TrimRight(bgmAPIBase, "/")
+
+	// 1. Prefer Bangumi v0 POST /v0/search/subjects
+	body, _ := json.Marshal(map[string]any{
+		"keyword": q,
+		"filter":  map[string]any{"type": []int{2}},
+	})
+	if resp, err := bgmRequest(ctx, http.MethodPost, base+"/v0/search/subjects?limit=10", token, proxyURL, bytes.NewReader(body)); err == nil {
+		var v0 struct {
+			Data []struct {
+				ID       int    `json:"id"`
+				Name     string `json:"name"`
+				NameCN   string `json:"name_cn"`
+				Date     string `json:"date"`
+				Platform string `json:"platform"`
+				Summary  string `json:"summary"`
+				Rating   struct {
+					Score float64 `json:"score"`
+				} `json:"rating"`
+				Images struct {
+					Common string `json:"common"`
+					Large  string `json:"large"`
+				} `json:"images"`
+			} `json:"data"`
+		}
+		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&v0)
+		sc := resp.StatusCode
+		_ = resp.Body.Close()
+		if sc < 400 && derr == nil && len(v0.Data) > 0 {
+			out := make([]MediaIdentifyResult, 0, len(v0.Data))
+			for _, it := range v0.Data {
+				title := strings.TrimSpace(it.NameCN)
+				if title == "" {
+					title = strings.TrimSpace(it.Name)
+				}
+				yr := ""
+				if len(it.Date) >= 4 {
+					yr = it.Date[:4]
+				}
+				mt := "tv"
+				if strings.Contains(it.Platform, "剧场版") {
+					mt = "movie"
+				}
+				out = append(out, MediaIdentifyResult{
+					Provider:      "bangumi",
+					BangumiID:     it.ID,
+					MediaType:     mt,
+					Title:         title,
+					OriginalTitle: it.Name,
+					Year:          yr,
+					Rating:        fmt.Sprintf("%.1f", it.Rating.Score),
+					Overview:      it.Summary,
+					PosterURL:     cleanBangumiImageURL(it.Images.Large),
+					BackdropURL:   cleanBangumiImageURL(it.Images.Large),
+				})
+			}
+			return out, nil
+		}
 	}
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+
+	// 2. Legacy GET search fallback (clean punctuation that breaks Bangumi legacy search).
+	cleanQ := strings.NewReplacer("-", " ", "!", " ", "@", " ").Replace(q)
+	u := fmt.Sprintf("%s/search/subject/%s?type=2&responseGroup=medium&max_results=8", base, url.PathEscape(cleanQ))
+	resp, err := bgmRequest(ctx, http.MethodGet, u, token, proxyURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -1837,12 +1899,12 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 	}
 	var payload struct {
 		List []struct {
-			ID     int    `json:"id"`
-			Name   string `json:"name"`
-			NameCN string `json:"name_cn"`
+			ID      int    `json:"id"`
+			Name    string `json:"name"`
+			NameCN  string `json:"name_cn"`
 			AirDate string `json:"air_date"`
 			Summary string `json:"summary"`
-			Rating struct {
+			Rating  struct {
 				Score float64 `json:"score"`
 			} `json:"rating"`
 			Images struct {
@@ -1864,64 +1926,66 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		if len(it.AirDate) >= 4 {
 			yr = it.AirDate[:4]
 		}
+		poster := cleanBangumiImageURL(it.Images.Large)
+		if poster == "" {
+			poster = cleanBangumiImageURL(it.Images.Common)
+		}
 		out = append(out, MediaIdentifyResult{
 			Provider:      "bangumi",
-			TMDBID:        it.ID,
+			BangumiID:     it.ID,
 			MediaType:     "tv",
 			Title:         title,
 			OriginalTitle: it.Name,
 			Year:          yr,
 			Rating:        fmt.Sprintf("%.1f", it.Rating.Score),
 			Overview:      it.Summary,
-			PosterURL:     it.Images.Common,
-			BackdropURL:   it.Images.Large,
+			PosterURL:     poster,
+			BackdropURL:   cleanBangumiImageURL(it.Images.Large),
 		})
 	}
 	return out, nil
 }
 
-// FormatStandardNFO produces Emby/Kodi-compatible XML metadata.
+// FormatStandardNFO produces Emby/Jellyfin/Kodi/Infuse-compatible XML metadata without CDATA.
+// Fixes legacy bug where Bangumi IDs were mislabeled as TMDB IDs.
 func FormatStandardNFO(meta MediaIdentifyResult, season, episode int) string {
-	esc := func(s string) string {
-		var b strings.Builder
-		_ = xml.EscapeText(&b, []byte(s))
-		return b.String()
+	bgmID := meta.BangumiID
+	tmdbID := meta.TMDBID
+	if meta.Provider == "bangumi" && bgmID == 0 && tmdbID > 0 {
+		bgmID = tmdbID
+		tmdbID = 0
 	}
 	if meta.MediaType == "tv" && episode > 0 {
-		var buf bytes.Buffer
-		fmt.Fprintf(&buf, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<episodedetails>\n")
-		fmt.Fprintf(&buf, "  <title>%s</title>\n", esc(meta.Title))
-		fmt.Fprintf(&buf, "  <season>%d</season>\n  <episode>%d</episode>\n", season, episode)
-		if meta.Year != "" {
-			fmt.Fprintf(&buf, "  <year>%s</year>\n", esc(meta.Year))
+		ep := RichEpisodeMeta{
+			EpisodeTMDBID: tmdbID,
+			BangumiEpID:   bgmID,
+			Season:        season,
+			Episode:       episode,
+			Title:         meta.Title,
+			OriginalTitle: meta.OriginalTitle,
+			Plot:          meta.Overview,
+			Year:          meta.Year,
+			Rating:        meta.Rating,
 		}
-		if meta.Overview != "" {
-			fmt.Fprintf(&buf, "  <plot>%s</plot>\n", esc(meta.Overview))
+		if raw, err := MarshalEpisodeNFO(ep); err == nil {
+			return string(raw)
 		}
-		if meta.TMDBID > 0 {
-			fmt.Fprintf(&buf, "  <uniqueid type=\"tmdb\">%d</uniqueid>\n", meta.TMDBID)
-		}
-		buf.WriteString("</episodedetails>\n")
-		return buf.String()
 	}
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<movie>\n")
-	fmt.Fprintf(&buf, "  <title>%s</title>\n", esc(meta.Title))
-	if meta.OriginalTitle != "" {
-		fmt.Fprintf(&buf, "  <originaltitle>%s</originaltitle>\n", esc(meta.OriginalTitle))
+	mm := RichMediaMeta{
+		Provider:      meta.Provider,
+		MediaType:     meta.MediaType,
+		TMDBID:        tmdbID,
+		BangumiID:     bgmID,
+		Title:         meta.Title,
+		OriginalTitle: meta.OriginalTitle,
+		Year:          meta.Year,
+		Rating:        meta.Rating,
+		Plot:          meta.Overview,
+		PosterURL:     meta.PosterURL,
+		FanartURL:     meta.BackdropURL,
 	}
-	if meta.Year != "" {
-		fmt.Fprintf(&buf, "  <year>%s</year>\n", esc(meta.Year))
+	if raw, err := MarshalMovieNFO(mm); err == nil {
+		return string(raw)
 	}
-	if meta.Rating != "" {
-		fmt.Fprintf(&buf, "  <rating>%s</rating>\n", esc(meta.Rating))
-	}
-	if meta.Overview != "" {
-		fmt.Fprintf(&buf, "  <plot>%s</plot>\n", esc(meta.Overview))
-	}
-	if meta.TMDBID > 0 {
-		fmt.Fprintf(&buf, "  <uniqueid type=\"tmdb\" default=\"true\">%d</uniqueid>\n", meta.TMDBID)
-	}
-	buf.WriteString("</movie>\n")
-	return buf.String()
+	return ""
 }

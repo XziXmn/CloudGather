@@ -747,29 +747,49 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 		}
 	case "ext_scrape":
 		return []PluginField{
-			{Key: "source", Label: "默认识别源（tmdb / bangumi）", Val: strDefault(cfg["source"], "tmdb")},
+			{Key: "source", Label: "默认识别源（tmdb / bangumi / hybrid）", Val: strDefault(cfg["source"], "tmdb")},
 			{Key: "lang", Label: "默认匹配语言", Val: strDefault(cfg["lang"], "zh-CN")},
 			{Key: "tmdbApiKey", Label: "TMDB API 密钥", Val: strDefault(cfg["tmdbApiKey"], "")},
 			{Key: "bangumiToken", Label: "Bangumi 访问令牌（可选）", Val: strDefault(cfg["bangumiToken"], "")},
+			{Key: "fanartApiKey", Label: "Fanart.tv API 密钥（可选，增强 ClearLogo/Banner）", Val: strDefault(cfg["fanartApiKey"], "")},
 			{Key: "proxyUrl", Label: "网络代理地址（国内访问 TMDB 建议配置）", Val: strDefault(cfg["proxyUrl"], "")},
-			{Key: "writeNfo", Label: "默认写入标准 NFO 文件", Type: "bool", Val: boolDefault(cfg["writeNfo"], true)},
-			{Key: "downloadPoster", Label: "默认下载海报封面", Type: "bool", Val: boolDefault(cfg["downloadPoster"], true)},
+			{Key: "imageQuality", Label: "图片清晰度档位（original 原图 / balanced 均衡）", Val: strDefault(cfg["imageQuality"], "original")},
+			{Key: "writeNfo", Label: "默认写入标准全字段 NFO 文件", Type: "bool", Val: boolDefault(cfg["writeNfo"], true)},
+			{Key: "downloadPoster", Label: "下载海报（poster.jpg）", Type: "bool", Val: boolDefault(cfg["downloadPoster"], true)},
+			{Key: "downloadFanart", Label: "下载背景图（fanart.jpg）", Type: "bool", Val: boolDefault(cfg["downloadFanart"], true)},
+			{Key: "downloadClearlogo", Label: "下载透明标题 Logo（clearlogo.png）", Type: "bool", Val: boolDefault(cfg["downloadClearlogo"], true)},
+			{Key: "downloadSeasonPoster", Label: "下载季海报（seasonXX-poster.jpg）", Type: "bool", Val: boolDefault(cfg["downloadSeasonPoster"], true)},
+			{Key: "downloadEpisodeThumb", Label: "下载单集剧照（-thumb.jpg）", Type: "bool", Val: boolDefault(cfg["downloadEpisodeThumb"], true)},
 			{Key: "keepExisting", Label: "保留已有刮削不覆盖", Type: "bool", Val: boolDefault(cfg["keepExisting"], true)},
+			{Key: "maxActors", Label: "演员表最大数量（0 不写演员）", Val: strDefault(cfg["maxActors"], "15")},
+			{Key: "concurrency", Label: "并发刮削线程数（1–8）", Val: strDefault(cfg["concurrency"], "4")},
 		}
 	case "ext_complete":
 		return []PluginField{
-			{Key: "source", Label: "默认补全源（tmdb / bangumi）", Val: strDefault(cfg["source"], "tmdb")},
+			{Key: "source", Label: "默认补全源（tmdb / bangumi / hybrid）", Val: strDefault(cfg["source"], "tmdb")},
 			{Key: "lang", Label: "默认匹配语言", Val: strDefault(cfg["lang"], "zh-CN")},
 			{Key: "fillNfo", Label: "仅补缺 NFO 文件", Type: "bool", Val: boolDefault(cfg["fillNfo"], true)},
 			{Key: "fillPoster", Label: "仅补缺海报（poster.jpg）", Type: "bool", Val: boolDefault(cfg["fillPoster"], true)},
 			{Key: "fillFanart", Label: "仅补缺背景图（fanart.jpg）", Type: "bool", Val: boolDefault(cfg["fillFanart"], false)},
+			{Key: "fillClearlogo", Label: "仅补缺透明 Logo（clearlogo.png）", Type: "bool", Val: boolDefault(cfg["fillClearlogo"], true)},
+			{Key: "fillSeasonPoster", Label: "仅补缺季海报（seasonXX-poster.jpg）", Type: "bool", Val: boolDefault(cfg["fillSeasonPoster"], true)},
+			{Key: "fillEpisodeThumb", Label: "仅补缺单集剧照（-thumb.jpg）", Type: "bool", Val: boolDefault(cfg["fillEpisodeThumb"], true)},
+			{Key: "fillMissingFields", Label: "补齐已有 NFO 的占位标题与空简介", Type: "bool", Val: boolDefault(cfg["fillMissingFields"], true)},
+			{Key: "concurrency", Label: "并发补全线程数（1–8）", Val: strDefault(cfg["concurrency"], "4")},
 		}
 	case "ext_zh":
 		return []PluginField{
 			{Key: "lang", Label: "目标中文区域（zh-CN / zh-TW）", Val: strDefault(cfg["lang"], "zh-CN")},
-			{Key: "translateTitle", Label: "汉化影片标题（title）", Type: "bool", Val: boolDefault(cfg["translateTitle"], true)},
+			{Key: "translateTitle", Label: "汉化影片与单集标题（title）", Type: "bool", Val: boolDefault(cfg["translateTitle"], true)},
 			{Key: "translatePlot", Label: "汉化剧情简介（plot）", Type: "bool", Val: boolDefault(cfg["translatePlot"], true)},
-			{Key: "onlyNonChinese", Label: "仅处理非中文条目", Type: "bool", Val: boolDefault(cfg["onlyNonChinese"], true)},
+			{Key: "translateGenre", Label: "汉化英文类型标签（genre）", Type: "bool", Val: boolDefault(cfg["translateGenre"], true)},
+			{Key: "translateTagline", Label: "汉化宣传标语（tagline）", Type: "bool", Val: boolDefault(cfg["translateTagline"], true)},
+			{Key: "onlyNonChinese", Label: "仅处理外文条目（含日文假名检测）", Type: "bool", Val: boolDefault(cfg["onlyNonChinese"], true)},
+			{Key: "fallbackBangumi", Label: "番剧缺中文时自动回退 Bangumi", Type: "bool", Val: boolDefault(cfg["fallbackBangumi"], true)},
+			{Key: "aiFallback", Label: "启用 OpenAI 兼容 AI 翻译兜底", Type: "bool", Val: boolDefault(cfg["aiFallback"], false)},
+			{Key: "aiBaseUrl", Label: "AI 接口地址（如 https://api.openai.com/v1）", Val: strDefault(cfg["aiBaseUrl"], "")},
+			{Key: "aiApiKey", Label: "AI API 密钥（可选，加密留空保秘）", Val: strDefault(cfg["aiApiKey"], "")},
+			{Key: "aiModel", Label: "AI 模型名（如 gpt-4o-mini / deepseek-chat）", Val: strDefault(cfg["aiModel"], "")},
 		}
 	case "ext_name":
 		return []PluginField{
@@ -866,13 +886,16 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	if cfg == nil {
 		cfg = map[string]any{}
 	}
-	// For ext_scrape, SystemSettings is the single source of truth for secrets & proxyUrl.
+	// For ext_scrape & ext_zh, SystemSettings is the single source of truth for secrets & endpoints.
 	// Never keep stale plaintext secret copies in plugins.config_json to prevent rollback overwrites.
-	var newTmdbKey, newBangumiTok, newLang, newProxy string
+	var newTmdbKey, newBangumiTok, newFanartKey, newLang, newProxy string
+	var newAIBase, newAIKey, newAIModel string
 	hasProxyField := false
+	hasAIBase, hasAIModel := false, false
 	if id == "ext_scrape" {
 		newTmdbKey = strings.TrimSpace(strDefault(cfg["tmdbApiKey"], ""))
 		newBangumiTok = strings.TrimSpace(strDefault(cfg["bangumiToken"], ""))
+		newFanartKey = strings.TrimSpace(strDefault(cfg["fanartApiKey"], ""))
 		newLang = strings.TrimSpace(strDefault(cfg["lang"], ""))
 		if _, ok := cfg["proxyUrl"]; ok {
 			hasProxyField = true
@@ -880,7 +903,25 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		}
 		clean := make(map[string]any, len(cfg))
 		for k, v := range cfg {
-			if k == "tmdbApiKey" || k == "bangumiToken" || k == "proxyUrl" {
+			if k == "tmdbApiKey" || k == "bangumiToken" || k == "fanartApiKey" || k == "proxyUrl" {
+				continue
+			}
+			clean[k] = v
+		}
+		cfg = clean
+	} else if id == "ext_zh" {
+		newAIKey = strings.TrimSpace(strDefault(cfg["aiApiKey"], ""))
+		if _, ok := cfg["aiBaseUrl"]; ok {
+			hasAIBase = true
+			newAIBase = strings.TrimSpace(strDefault(cfg["aiBaseUrl"], ""))
+		}
+		if _, ok := cfg["aiModel"]; ok {
+			hasAIModel = true
+			newAIModel = strings.TrimSpace(strDefault(cfg["aiModel"], ""))
+		}
+		clean := make(map[string]any, len(cfg))
+		for k, v := range cfg {
+			if k == "aiApiKey" {
 				continue
 			}
 			clean[k] = v
@@ -916,6 +957,9 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		if newBangumiTok != "" {
 			sys.BangumiToken = newBangumiTok
 		}
+		if newFanartKey != "" {
+			sys.FanartAPIKey = newFanartKey
+		}
 		if newLang != "" {
 			sys.TmdbLang = newLang
 		}
@@ -924,6 +968,29 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		}
 		if serr := d.SaveSystemSettings(sys); serr != nil {
 			return serr
+		}
+	} else if id == "ext_zh" {
+		sys, serr := d.GetSystemSettings()
+		if serr != nil {
+			return serr
+		}
+		dirty := false
+		if newAIKey != "" {
+			sys.MetaAIAPIKey = newAIKey
+			dirty = true
+		}
+		if hasAIBase {
+			sys.MetaAIBaseURL = newAIBase
+			dirty = true
+		}
+		if hasAIModel {
+			sys.MetaAIModel = newAIModel
+			dirty = true
+		}
+		if dirty {
+			if serr := d.SaveSystemSettings(sys); serr != nil {
+				return serr
+			}
 		}
 	}
 	return nil
@@ -1312,9 +1379,66 @@ func (d *DB) PruneOldRecords() {
 	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM metadata_cache WHERE expires_at <= ?`, now.Format(time.RFC3339))
 
 	d.pruneOldBackups(maxRetainedBackups)
 	_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+}
+
+/* ---------------- Persistent Metadata Cache ---------------- */
+
+func (d *DB) GetMetadataCache(key string) (string, bool) {
+	if d == nil || strings.TrimSpace(key) == "" {
+		return "", false
+	}
+	var payload, expiresAt string
+	err := d.conn().QueryRow(`SELECT payload, expires_at FROM metadata_cache WHERE cache_key=?`, key).Scan(&payload, &expiresAt)
+	if err != nil {
+		return "", false
+	}
+	if expiresAt != "" && expiresAt <= nowISO() {
+		return "", false
+	}
+	return payload, true
+}
+
+func (d *DB) SetMetadataCache(key, provider, payload string, ttl time.Duration) error {
+	if d == nil || strings.TrimSpace(key) == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	now := time.Now()
+	exp := now.Add(ttl).Format(time.RFC3339)
+	_, err := d.conn().Exec(
+		`INSERT INTO metadata_cache(cache_key, provider, payload, expires_at, updated_at)
+		 VALUES(?,?,?,?,?)
+		 ON CONFLICT(cache_key) DO UPDATE SET provider=excluded.provider, payload=excluded.payload, expires_at=excluded.expires_at, updated_at=excluded.updated_at`,
+		key, provider, payload, exp, now.Format(time.RFC3339),
+	)
+	return err
+}
+
+func (d *DB) ClearMetadataCache() (int64, error) {
+	if d == nil {
+		return 0, nil
+	}
+	res, err := d.sql.Exec(`DELETE FROM metadata_cache`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (d *DB) CountMetadataCache() int {
+	if d == nil {
+		return 0
+	}
+	var cnt int
+	_ = d.conn().QueryRow(`SELECT COUNT(*) FROM metadata_cache WHERE expires_at > ?`, nowISO()).Scan(&cnt)
+	return cnt
 }
 
 func (d *DB) pruneOldBackups(keep int) {

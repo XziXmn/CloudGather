@@ -506,9 +506,9 @@ func (d *DB) seedDefaults() error {
 	// Seed or refresh metadata of the 13 built-in plugins (4 media plugins + 9 STRM/sync rule plugins).
 	defaults := []PluginItem{
 		{ID: "ext_audit", Name: "健康巡检", Desc: "一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件", Enabled: true, Config: map[string]any{"auditDir": ""}},
-		{ID: "ext_scrape", Name: "媒体刮削", Desc: "统一配置 TMDB / Bangumi 识别密钥、语言、代理与默认刮削规则", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "tmdbApiKey": "", "bangumiToken": "", "proxyUrl": "", "writeNfo": true, "downloadPoster": true, "keepExisting": true}},
-		{ID: "ext_complete", Name: "刮削补全", Desc: "仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有刮削文件", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "fillNfo": true, "fillPoster": true, "fillFanart": false}},
-		{ID: "ext_zh", Name: "元数据汉化", Desc: "将已有英文 NFO 的标题与剧情简介替换为中文，保留原有评分与结构", Enabled: true, Config: map[string]any{"lang": "zh-CN", "translateTitle": true, "translatePlot": true, "onlyNonChinese": true}},
+		{ID: "ext_scrape", Name: "媒体刮削", Desc: "统一配置 TMDB / Bangumi / Fanart.tv 识别密钥、语言、代理、图片质量与默认刮削规则", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "tmdbApiKey": "", "bangumiToken": "", "fanartApiKey": "", "proxyUrl": "", "imageQuality": "original", "writeNfo": true, "downloadPoster": true, "downloadFanart": true, "downloadClearlogo": true, "downloadSeasonPoster": true, "downloadEpisodeThumb": true, "keepExisting": true, "maxActors": "15", "concurrency": "4"}},
+		{ID: "ext_complete", Name: "刮削补全", Desc: "优先复用已有 NFO 的 TMDB/Bangumi ID 精准补缺三层 NFO、海报、Logo、剧照与缺失字段", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "fillNfo": true, "fillPoster": true, "fillFanart": false, "fillClearlogo": true, "fillSeasonPoster": true, "fillEpisodeThumb": true, "fillMissingFields": true, "concurrency": "4"}},
+		{ID: "ext_zh", Name: "元数据汉化", Desc: "多级中文回退（zh-CN→SG→TW→HK）+ 英文类型汉化 + 番剧 Bangumi 补全 + 可选 AI 翻译兜底", Enabled: true, Config: map[string]any{"lang": "zh-CN", "translateTitle": true, "translatePlot": true, "translateGenre": true, "translateTagline": true, "onlyNonChinese": true, "fallbackBangumi": true, "aiFallback": false, "aiBaseUrl": "", "aiApiKey": "", "aiModel": ""}},
 		{ID: "ext_rewrite", Name: "STRM 内容替换", Desc: "生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换", Enabled: false, Config: map[string]any{"from": "", "to": "", "regex": false}},
 		{ID: "ext_clean", Name: "非法文件名修正", Desc: "去除非法字符，支持 230 字节兼容性截断并保留 -poster/-thumb/.zh-CN 后缀", Enabled: false, Config: map[string]any{"replace": "_", "trim": true, "compatTruncate": true}},
 		{ID: "ext_fnos", Name: "飞牛影视刷新", Desc: "任务完成后通知飞牛影视增量扫描指定媒体库目录", Enabled: true, Config: map[string]any{"debounce": "8", "host": "", "token": ""}},
@@ -656,6 +656,12 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 		}
 		if strings.TrimSpace(s.BangumiToken) == "" && prev.BangumiToken != "" {
 			s.BangumiToken = prev.BangumiToken
+		}
+		if strings.TrimSpace(s.FanartAPIKey) == "" && prev.FanartAPIKey != "" {
+			s.FanartAPIKey = prev.FanartAPIKey
+		}
+		if strings.TrimSpace(s.MetaAIAPIKey) == "" && prev.MetaAIAPIKey != "" {
+			s.MetaAIAPIKey = prev.MetaAIAPIKey
 		}
 		if strings.TrimSpace(s.WebhookToken) == "" && prev.WebhookToken != "" {
 			s.WebhookToken = prev.WebhookToken

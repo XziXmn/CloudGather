@@ -1,0 +1,1054 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+func clampMetaConc(cfg map[string]any) int {
+	c := cfgInt(cfg, "concurrency", 4)
+	if c < 1 {
+		return 1
+	}
+	if c > 8 {
+		return 8
+	}
+	return c
+}
+
+// artworkAliasExists checks whether any alias/extension for an artwork stem already exists in dir.
+func artworkAliasExists(ctx context.Context, drv storage.Driver, dir string, aliases []string, cache map[string]map[string]bool, mu *sync.Mutex) bool {
+	mu.Lock()
+	listing, ok := cache[dir]
+	mu.Unlock()
+	if !ok {
+		entries, err := drv.List(ctx, dir)
+		listing = make(map[string]bool)
+		if err == nil {
+			for _, e := range entries {
+				if !e.IsDir {
+					listing[strings.ToLower(e.Name)] = true
+				}
+			}
+		}
+		mu.Lock()
+		cache[dir] = listing
+		mu.Unlock()
+	}
+	exts := []string{".jpg", ".jpeg", ".png", ".webp"}
+	for _, stem := range aliases {
+		ls := strings.ToLower(stem)
+		for _, ext := range exts {
+			if listing[ls+ext] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func markDirListing(cache map[string]map[string]bool, mu *sync.Mutex, filePath string) {
+	dir := path.Dir(filePath)
+	name := strings.ToLower(path.Base(filePath))
+	mu.Lock()
+	if m, ok := cache[dir]; ok {
+		m[name] = true
+	}
+	mu.Unlock()
+}
+
+func seasonPosterRootName(seasonNum int) string {
+	if seasonNum == 0 {
+		return "season-specials-poster"
+	}
+	return fmt.Sprintf("season%02d-poster", seasonNum)
+}
+
+func readExistingNFO(ctx context.Context, drv storage.Driver, nfoPath string) (ParsedNFOEx, bool) {
+	rc, _, err := drv.OpenRead(ctx, nfoPath)
+	if err != nil {
+		return ParsedNFOEx{}, false
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(rc, 2<<20))
+	_ = rc.Close()
+	if rerr != nil || len(raw) == 0 {
+		return ParsedNFOEx{}, false
+	}
+	return ParseNFOExtended(raw), true
+}
+
+func resolveFullMovieMeta(
+	ctx context.Context,
+	db *store.DB,
+	source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality string,
+	maxActors int,
+	mctx MediaPathContext,
+	existing ParsedNFOEx,
+) (RichMediaMeta, error) {
+	tmdbID := existing.TMDBID
+	if tmdbID == 0 {
+		tmdbID = mctx.IDs.TMDBID
+	}
+	bgmID := existing.BangumiID
+	if bgmID == 0 {
+		bgmID = mctx.IDs.BangumiID
+	}
+	imdbID := existing.IMDBID
+	if imdbID == "" {
+		imdbID = mctx.IDs.IMDBID
+	}
+	if source == "bangumi" {
+		if bgmID == 0 {
+			res, err := IdentifyBangumi(ctx, bgmTok, proxyURL, mctx.Title)
+			if err != nil || len(res) == 0 {
+				return RichMediaMeta{}, fmt.Errorf("Bangumi 未匹配到「%s」", mctx.Title)
+			}
+			best, _ := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, mctx.Year)
+			bgmID = best.BangumiID
+		}
+		meta, err := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID)
+		if err != nil {
+			return RichMediaMeta{}, err
+		}
+		meta.MediaType = "movie"
+		return meta, nil
+	}
+	if tmdbID == 0 && imdbID != "" && tmdbKey != "" {
+		if _, tid, err := FindTMDBByIMDB(ctx, db, tmdbKey, lang, proxyURL, imdbID); err == nil {
+			tmdbID = tid
+		}
+	}
+	if tmdbID == 0 && tmdbKey != "" {
+		if best, ok := SearchTMDBMultiStep(ctx, tmdbKey, lang, proxyURL, "movie", mctx.ChsTitle, mctx.EngTitle, mctx.Year); ok {
+			tmdbID = best.TMDBID
+		}
+	}
+	if tmdbID == 0 {
+		return RichMediaMeta{}, fmt.Errorf("未匹配到电影「%s」", mctx.Title)
+	}
+	meta, err := FetchTMDBMovieFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, tmdbID, maxActors)
+	if err != nil {
+		return RichMediaMeta{}, err
+	}
+	if source == "hybrid" {
+		if bgmID == 0 && containsHan(mctx.ChsTitle) {
+			if res, berr := IdentifyBangumi(ctx, bgmTok, proxyURL, mctx.ChsTitle); berr == nil && len(res) > 0 {
+				if best, ok := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, meta.Year); ok {
+					bgmID = best.BangumiID
+				}
+			}
+		}
+		if bgmID > 0 {
+			if bm, berr := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID); berr == nil {
+				meta.BangumiID = bm.BangumiID
+				if !containsHan(meta.Title) && containsHan(bm.Title) {
+					meta.Title = bm.Title
+				}
+				if (!IsUsefulPlot(meta.Plot) || NeedsChineseLocalization(meta.Plot)) && IsUsefulPlot(bm.Plot) {
+					meta.Plot = bm.Plot
+				}
+			}
+		}
+	}
+	EnrichWithFanart(ctx, db, fanartKey, proxyURL, lang, &meta)
+	return meta, nil
+}
+
+func resolveFullTVMeta(
+	ctx context.Context,
+	db *store.DB,
+	source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality string,
+	maxActors int,
+	mctx MediaPathContext,
+	existing ParsedNFOEx,
+) (RichMediaMeta, error) {
+	tmdbID := existing.TMDBID
+	if tmdbID == 0 {
+		tmdbID = mctx.IDs.TMDBID
+	}
+	bgmID := existing.BangumiID
+	if bgmID == 0 {
+		bgmID = mctx.IDs.BangumiID
+	}
+	imdbID := existing.IMDBID
+	if imdbID == "" {
+		imdbID = mctx.IDs.IMDBID
+	}
+	if source == "bangumi" {
+		if bgmID == 0 {
+			res, err := IdentifyBangumi(ctx, bgmTok, proxyURL, mctx.Title)
+			if err != nil || len(res) == 0 {
+				return RichMediaMeta{}, fmt.Errorf("Bangumi 未匹配到剧集「%s」", mctx.Title)
+			}
+			best, _ := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, mctx.Year)
+			bgmID = best.BangumiID
+		}
+		meta, err := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID)
+		if err != nil {
+			return RichMediaMeta{}, err
+		}
+		meta.MediaType = "tv"
+		return meta, nil
+	}
+	if tmdbID == 0 && imdbID != "" && tmdbKey != "" {
+		if _, tid, err := FindTMDBByIMDB(ctx, db, tmdbKey, lang, proxyURL, imdbID); err == nil {
+			tmdbID = tid
+		}
+	}
+	if tmdbID == 0 && tmdbKey != "" {
+		if best, ok := SearchTMDBMultiStep(ctx, tmdbKey, lang, proxyURL, "tv", mctx.ChsTitle, mctx.EngTitle, mctx.Year); ok {
+			tmdbID = best.TMDBID
+		}
+		// Fallback for multi-season show: drop year (TMDB stores first-season air year only).
+		if tmdbID == 0 && mctx.Year != "" {
+			if best, ok := SearchTMDBMultiStep(ctx, tmdbKey, lang, proxyURL, "tv", mctx.ChsTitle, mctx.EngTitle, ""); ok {
+				tmdbID = best.TMDBID
+			}
+		}
+	}
+	if tmdbID == 0 {
+		return RichMediaMeta{}, fmt.Errorf("未匹配到剧集「%s」", mctx.Title)
+	}
+	meta, err := FetchTMDBTVFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, tmdbID, maxActors)
+	if err != nil {
+		return RichMediaMeta{}, err
+	}
+	if source == "hybrid" {
+		if bgmID == 0 {
+			q := mctx.ChsTitle
+			if q == "" {
+				q = meta.Title
+			}
+			if res, berr := IdentifyBangumi(ctx, bgmTok, proxyURL, q); berr == nil && len(res) > 0 {
+				if best, ok := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, meta.Year); ok {
+					bgmID = best.BangumiID
+				}
+			}
+		}
+		if bgmID > 0 {
+			if bm, berr := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID); berr == nil {
+				meta.BangumiID = bm.BangumiID
+				meta.Provider = "hybrid"
+				if !containsHan(meta.Title) && containsHan(bm.Title) {
+					meta.Title = bm.Title
+				}
+				if (!IsUsefulPlot(meta.Plot) || NeedsChineseLocalization(meta.Plot)) && IsUsefulPlot(bm.Plot) {
+					meta.Plot = bm.Plot
+				}
+				if len(meta.Actors) == 0 && len(bm.Actors) > 0 {
+					meta.Actors = bm.Actors
+				}
+			}
+		}
+	}
+	EnrichWithFanart(ctx, db, fanartKey, proxyURL, lang, &meta)
+	return meta, nil
+}
+
+func saveArtworkToTargets(
+	ctx context.Context,
+	drv storage.Driver,
+	imageURL, proxyURL string,
+	targets []string, // full paths without extension
+	overwrite bool,
+	cache map[string]map[string]bool,
+	mu *sync.Mutex,
+) (saved int, err error) {
+	if imageURL == "" || len(targets) == 0 {
+		return 0, nil
+	}
+	data, ext, err := DownloadArtworkChecked(ctx, imageURL, proxyURL)
+	if err != nil {
+		return 0, err
+	}
+	for _, base := range targets {
+		dst := base + ext
+		if _, werr := drv.WriteStream(ctx, dst, int64(len(data)), bytes.NewReader(data), overwrite); werr != nil {
+			return saved, werr
+		}
+		markDirListing(cache, mu, dst)
+		saved++
+	}
+	return saved, nil
+}
+
+// RunMetadataScrape executes professional 3-tier TV (tvshow/season/episode) & full-field Movie scraping.
+func RunMetadataScrape(
+	ctx context.Context,
+	db *store.DB,
+	srcDrv storage.Driver,
+	inPath string,
+	dstDrv storage.Driver,
+	outPath string,
+	sys store.SystemSettings,
+	cfg map[string]any,
+	filter store.FilterOptions,
+	skipPlug ResolvedPlugin,
+	logFn func(level, msg string),
+) (okCnt, skipCnt, failCnt int) {
+	source := strings.ToLower(cfgNonEmptyStr(cfg, "source", "tmdb"))
+	lang := cfgNonEmptyStr(cfg, "lang", sys.TmdbLang)
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	tmdbKey := cfgNonEmptyStr(cfg, "tmdbApiKey", sys.TmdbAPIKey)
+	bgmTok := cfgNonEmptyStr(cfg, "bangumiToken", sys.BangumiToken)
+	fanartKey := cfgNonEmptyStr(cfg, "fanartApiKey", sys.FanartAPIKey)
+	proxyURL := cfgNonEmptyStr(cfg, "proxyUrl", sys.ProxyURL)
+	imgQuality := cfgNonEmptyStr(cfg, "imageQuality", "original")
+	writeNfo := cfgBool(cfg, "writeNfo", true)
+	dlPoster := cfgBool(cfg, "downloadPoster", true)
+	dlFanart := cfgBool(cfg, "downloadFanart", true)
+	dlLogo := cfgBool(cfg, "downloadClearlogo", true)
+	dlSeasonPoster := cfgBool(cfg, "downloadSeasonPoster", true)
+	dlEpThumb := cfgBool(cfg, "downloadEpisodeThumb", true)
+	keepExisting := cfgBool(cfg, "keepExisting", true)
+	maxActors := cfgInt(cfg, "maxActors", 15)
+	conc := clampMetaConc(cfg)
+
+	if !writeNfo && !dlPoster && !dlFanart && !dlLogo && !dlSeasonPoster && !dlEpThumb {
+		return 0, 0, 0
+	}
+	if (source == "tmdb" || source == "hybrid") && strings.TrimSpace(tmdbKey) == "" {
+		if logFn != nil {
+			logFn("warn", "未配置 TMDB API 密钥（请在「插件 → 媒体刮削」配置），跳过自动刮削")
+		}
+		return 0, 0, 1
+	}
+
+	files, err := walkStorage(ctx, srcDrv, inPath)
+	if err != nil {
+		if logFn != nil {
+			logFn("err", "扫描刮削输入目录失败："+SanitizeErrForLog(err))
+		}
+		return 0, 0, 1
+	}
+	filtered := filterEntries(files, filter, skipPlug)
+
+	type scrapeItem struct {
+		entry storage.Entry
+		rel   string
+		mctx  MediaPathContext
+	}
+	var movies []scrapeItem
+	showGroups := make(map[string][]scrapeItem)
+	movieDirCount := make(map[string]int)
+
+	for _, f := range filtered {
+		if f.IsDir {
+			continue
+		}
+		if f.Kind != "video" && !strings.EqualFold(filepath.Ext(f.Name), ".strm") {
+			continue
+		}
+		rel := relUnderRoot(f.Path, inPath, f.Name)
+		mctx := AnalyzeMediaPath(rel)
+		if mctx.Skip {
+			skipCnt++
+			continue
+		}
+		if mctx.IsEpisode {
+			key := mctx.ShowRootRel
+			showGroups[key] = append(showGroups[key], scrapeItem{entry: f, rel: rel, mctx: mctx})
+		} else {
+			movies = append(movies, scrapeItem{entry: f, rel: rel, mctx: mctx})
+			movieDirCount[mctx.FileDirRel]++
+		}
+	}
+
+	dirCache := make(map[string]map[string]bool)
+	var dirMu sync.Mutex
+
+	// 1. Movies
+	for _, it := range movies {
+		if ctx.Err() != nil {
+			break
+		}
+		relDir := it.mctx.FileDirRel
+		outDir := cleanSlashPath(path.Join(outPath, relDir))
+		stemBase, _ := StripMediaCompoundExt(path.Base(it.rel))
+		stemRel := cleanSlashPath(path.Join(outDir, stemBase))
+		nfoPath := stemRel + ".nfo"
+		standaloneDir := relDir != "" && movieDirCount[relDir] == 1
+
+		var existing ParsedNFOEx
+		nfoExists := false
+		if ex, ok := readExistingNFO(ctx, dstDrv, nfoPath); ok {
+			existing = ex
+			nfoExists = true
+		} else if standaloneDir {
+			if ex, ok := readExistingNFO(ctx, dstDrv, cleanSlashPath(path.Join(outDir, "movie.nfo"))); ok {
+				existing = ex
+				nfoExists = true
+			}
+		}
+		if existing.Locked && keepExisting {
+			skipCnt++
+			continue
+		}
+
+		needNfo := writeNfo && (!keepExisting || !nfoExists)
+		posterStem := "poster"
+		fanartStem := "fanart"
+		logoStem := "clearlogo"
+		if !standaloneDir {
+			posterStem = stemBase + "-poster"
+			fanartStem = stemBase + "-fanart"
+			logoStem = stemBase + "-clearlogo"
+		}
+		posterAliases := []string{posterStem}
+		fanartAliases := []string{fanartStem}
+		logoAliases := []string{logoStem}
+		if standaloneDir {
+			fanartAliases = append(fanartAliases, "backdrop")
+			logoAliases = append(logoAliases, "logo")
+		}
+		needPoster := dlPoster && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, posterAliases, dirCache, &dirMu))
+		needFanart := dlFanart && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, fanartAliases, dirCache, &dirMu))
+		needLogo := dlLogo && (!keepExisting || !artworkAliasExists(ctx, dstDrv, outDir, logoAliases, dirCache, &dirMu))
+		if !needNfo && !needPoster && !needFanart && !needLogo {
+			skipCnt++
+			continue
+		}
+
+		meta, merr := resolveFullMovieMeta(ctx, db, source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality, maxActors, it.mctx, existing)
+		if merr != nil {
+			failCnt++
+			if logFn != nil {
+				logFn("warn", fmt.Sprintf("电影刮削未命中「%s」：%v", it.mctx.Title, merr))
+			}
+			continue
+		}
+		didOK := false
+		if needNfo {
+			xmlBytes, xerr := MarshalMovieNFO(meta)
+			if xerr != nil {
+				failCnt++
+			} else if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(xmlBytes)), bytes.NewReader(xmlBytes), !keepExisting); werr != nil {
+				failCnt++
+			} else {
+				markDirListing(dirCache, &dirMu, nfoPath)
+				didOK = true
+			}
+		}
+		if needPoster && meta.PosterURL != "" {
+			if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, posterStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+				failCnt++
+			} else if n > 0 {
+				didOK = true
+			}
+		}
+		if needFanart && meta.FanartURL != "" {
+			if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, fanartStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+				failCnt++
+			} else if n > 0 {
+				didOK = true
+			}
+		}
+		if needLogo && meta.ClearLogoURL != "" {
+			if n, aerr := saveArtworkToTargets(ctx, dstDrv, meta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(outDir, logoStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+				failCnt++
+			} else if n > 0 {
+				didOK = true
+			}
+		}
+		if didOK {
+			okCnt++
+		} else {
+			skipCnt++
+		}
+	}
+
+	// 2. TV Shows: Phase 1 (series + season metadata serial per show), Phase 2 (episodes bounded parallel)
+	for showRootRel, eps := range showGroups {
+		if ctx.Err() != nil {
+			break
+		}
+		if len(eps) == 0 {
+			continue
+		}
+		showOutDir := cleanSlashPath(path.Join(outPath, showRootRel))
+		tvshowNFOPath := cleanSlashPath(path.Join(showOutDir, "tvshow.nfo"))
+		var existingShow ParsedNFOEx
+		showNFOExists := false
+		if ex, ok := readExistingNFO(ctx, dstDrv, tvshowNFOPath); ok {
+			existingShow = ex
+			showNFOExists = true
+		}
+		repCtx := eps[0].mctx
+		if existingShow.Locked && keepExisting {
+			skipCnt += len(eps)
+			continue
+		}
+		showMeta, serr := resolveFullTVMeta(ctx, db, source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality, maxActors, repCtx, existingShow)
+		if serr != nil {
+			failCnt += len(eps)
+			if logFn != nil {
+				logFn("warn", fmt.Sprintf("剧集刮削未命中「%s」：%v", repCtx.Title, serr))
+			}
+			continue
+		}
+
+		// L1: tvshow.nfo + poster/fanart/clearlogo at show root
+		if writeNfo && (!keepExisting || !showNFOExists) {
+			if raw, xerr := MarshalTVShowNFO(showMeta); xerr == nil {
+				if _, werr := dstDrv.WriteStream(ctx, tvshowNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
+					markDirListing(dirCache, &dirMu, tvshowNFOPath)
+					okCnt++
+				} else {
+					failCnt++
+				}
+			}
+		}
+		if dlPoster && showMeta.PosterURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"poster"}, dirCache, &dirMu)) {
+			_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "poster"))}, !keepExisting, dirCache, &dirMu)
+		}
+		if dlFanart && showMeta.FanartURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"fanart", "backdrop"}, dirCache, &dirMu)) {
+			_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "fanart"))}, !keepExisting, dirCache, &dirMu)
+		}
+		if dlLogo && showMeta.ClearLogoURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"clearlogo", "logo"}, dirCache, &dirMu)) {
+			_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "clearlogo"))}, !keepExisting, dirCache, &dirMu)
+		}
+
+		// L2: Season metadata cached per season
+		seasonCache := make(map[int]RichSeasonMeta)
+		seasonDirs := make(map[int]string)
+		for _, ep := range eps {
+			if ep.mctx.SeasonDirRel != "" {
+				seasonDirs[ep.mctx.Season] = ep.mctx.SeasonDirRel
+			}
+		}
+		var bgmNorm, bgmSpec map[int]RichEpisodeMeta
+		if showMeta.BangumiID > 0 && (source == "bangumi" || source == "hybrid") {
+			bgmNorm, bgmSpec, _ = FetchBangumiEpisodes(ctx, db, bgmTok, proxyURL, showMeta.BangumiID)
+		}
+
+		seasonsSeen := make(map[int]bool)
+		for _, ep := range eps {
+			sNum := ep.mctx.Season
+			if seasonsSeen[sNum] {
+				continue
+			}
+			seasonsSeen[sNum] = true
+			var sm RichSeasonMeta
+			if showMeta.TMDBID > 0 && tmdbKey != "" {
+				if fetched, ferr := FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, showMeta.TMDBID, sNum); ferr == nil {
+					sm = fetched
+				}
+			}
+			if sm.Episodes == nil {
+				sm.SeasonNumber = sNum
+				sm.Episodes = make(map[int]RichEpisodeMeta)
+			}
+			if sm.PosterURL == "" && showMeta.SeasonPosters != nil {
+				sm.PosterURL = showMeta.SeasonPosters[sNum]
+			}
+			// Merge Bangumi episodes (especially helpful for anime/OVA titles & missing overviews).
+			if showMeta.BangumiID > 0 {
+				var bgmMap map[int]RichEpisodeMeta
+				if sNum == 0 {
+					bgmMap = bgmSpec
+					if len(bgmMap) == 0 {
+						// Independent OVA subject fallback (Bangumi stores them as type=Normal).
+						bgmMap = bgmNorm
+					}
+				} else {
+					bgmMap = bgmNorm
+				}
+				for eNum, bep := range bgmMap {
+					cur, exists := sm.Episodes[eNum]
+					if !exists {
+						bep.Season = sNum
+						bep.ShowTitle = showMeta.Title
+						sm.Episodes[eNum] = bep
+					} else {
+						cur.BangumiEpID = bep.BangumiEpID
+						if (IsGenericEpisodeTitle(cur.Title, "") || !containsHan(cur.Title)) && containsHan(bep.Title) {
+							cur.Title = bep.Title
+						}
+						if (!IsUsefulPlot(cur.Plot) || NeedsChineseLocalization(cur.Plot)) && IsUsefulPlot(bep.Plot) {
+							cur.Plot = bep.Plot
+						}
+						sm.Episodes[eNum] = cur
+					}
+				}
+			}
+			seasonCache[sNum] = sm
+
+			// Write season.nfo + seasonXX-poster at show root + poster inside season dir.
+			sDirRel := seasonDirs[sNum]
+			if sDirRel != "" && writeNfo {
+				sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
+				sNFOPath := cleanSlashPath(path.Join(sOutDir, "season.nfo"))
+				if !keepExisting || !fileExistsByStat(ctx, dstDrv, sNFOPath) {
+					if raw, xerr := MarshalSeasonNFO(sm); xerr == nil {
+						_, _ = dstDrv.WriteStream(ctx, sNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting)
+						markDirListing(dirCache, &dirMu, sNFOPath)
+					}
+				}
+			}
+			if dlSeasonPoster && sm.PosterURL != "" {
+				var targets []string
+				rootStem := seasonPosterRootName(sNum)
+				if !keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{rootStem}, dirCache, &dirMu) {
+					targets = append(targets, cleanSlashPath(path.Join(showOutDir, rootStem)))
+				}
+				if sDirRel != "" {
+					sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
+					if !keepExisting || !artworkAliasExists(ctx, dstDrv, sOutDir, []string{"poster"}, dirCache, &dirMu) {
+						targets = append(targets, cleanSlashPath(path.Join(sOutDir, "poster")))
+					}
+				}
+				if len(targets) > 0 {
+					_, _ = saveArtworkToTargets(ctx, dstDrv, sm.PosterURL, proxyURL, targets, !keepExisting, dirCache, &dirMu)
+				}
+			}
+		}
+
+		// L3: Bounded concurrent episode writer pool
+		var okA, skipA, failA int64
+		epCh := make(chan scrapeItem, len(eps))
+		for _, ep := range eps {
+			epCh <- ep
+		}
+		close(epCh)
+		workers := conc
+		if workers > len(eps) {
+			workers = len(eps)
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for ep := range epCh {
+					if ctx.Err() != nil {
+						return
+					}
+					epOutDir := cleanSlashPath(path.Join(outPath, ep.mctx.FileDirRel))
+					stemBase, _ := StripMediaCompoundExt(path.Base(ep.rel))
+					epNFO := cleanSlashPath(path.Join(epOutDir, stemBase+".nfo"))
+					thumbStem := stemBase + "-thumb"
+					needNfo := writeNfo && (!keepExisting || !fileExistsByStat(ctx, dstDrv, epNFO))
+					needThumb := dlEpThumb && (!keepExisting || !artworkAliasExists(ctx, dstDrv, epOutDir, []string{thumbStem}, dirCache, &dirMu))
+					if !needNfo && !needThumb {
+						atomic.AddInt64(&skipA, 1)
+						continue
+					}
+					sm := seasonCache[ep.mctx.Season]
+					em, found := sm.Episodes[ep.mctx.Episode]
+					if !found {
+						em = RichEpisodeMeta{
+							Season:    ep.mctx.Season,
+							Episode:   ep.mctx.Episode,
+							Title:     fmt.Sprintf("第 %d 集", ep.mctx.Episode),
+							ShowTitle: showMeta.Title,
+						}
+					} else {
+						em.ShowTitle = showMeta.Title
+						if em.Title == "" {
+							em.Title = fmt.Sprintf("第 %d 集", ep.mctx.Episode)
+						}
+						if ep.mctx.Season == 0 && em.Aired != "" && showMeta.Premiered != "" {
+							if em.Aired < showMeta.Premiered {
+								em.AirsBeforeSeason = 1
+							} else {
+								em.AirsAfterSeason = 1
+							}
+						}
+					}
+					didOK := false
+					if needNfo {
+						if raw, xerr := MarshalEpisodeNFO(em); xerr == nil {
+							if _, werr := dstDrv.WriteStream(ctx, epNFO, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
+								markDirListing(dirCache, &dirMu, epNFO)
+								didOK = true
+							} else {
+								atomic.AddInt64(&failA, 1)
+							}
+						}
+					}
+					if needThumb && em.StillURL != "" {
+						if n, aerr := saveArtworkToTargets(ctx, dstDrv, em.StillURL, proxyURL, []string{cleanSlashPath(path.Join(epOutDir, thumbStem))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+							atomic.AddInt64(&failA, 1)
+						} else if n > 0 {
+							didOK = true
+						}
+					}
+					if didOK {
+						atomic.AddInt64(&okA, 1)
+					} else {
+						atomic.AddInt64(&skipA, 1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		okCnt += int(okA)
+		skipCnt += int(skipA)
+		failCnt += int(failA)
+	}
+	return okCnt, skipCnt, failCnt
+}
+
+func fileExistsByStat(ctx context.Context, drv storage.Driver, p string) bool {
+	_, err := drv.Stat(ctx, p)
+	return err == nil
+}
+
+// RunMetadataCompleteWithDB upgrades completion to reuse existing NFO TMDB/Bangumi IDs,
+// fill missing artwork (poster/fanart/clearlogo/season-poster/episode-thumb), and patch placeholder titles/plots.
+func RunMetadataCompleteWithDB(
+	ctx context.Context,
+	db *store.DB,
+	dstDrv storage.Driver,
+	targetRoot string,
+	sys store.SystemSettings,
+	cfg map[string]any,
+	lookupFn func(ctx context.Context, mediaType, title, year string) (MediaIdentifyResult, bool),
+) (filled, skipped, failed int) {
+	// Keep fast test-hook compatibility when lookupFn is explicitly injected.
+	if lookupFn != nil {
+		return RunMetadataComplete(ctx, dstDrv, targetRoot, sys, cfg, lookupFn)
+	}
+	source := strings.ToLower(cfgNonEmptyStr(cfg, "source", "tmdb"))
+	lang := cfgNonEmptyStr(cfg, "lang", sys.TmdbLang)
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	fillNfo := cfgBool(cfg, "fillNfo", true)
+	fillPoster := cfgBool(cfg, "fillPoster", true)
+	fillFanart := cfgBool(cfg, "fillFanart", false)
+	fillLogo := cfgBool(cfg, "fillClearlogo", true)
+	fillSeasonPoster := cfgBool(cfg, "fillSeasonPoster", true)
+	fillEpThumb := cfgBool(cfg, "fillEpisodeThumb", true)
+	fillMissingFields := cfgBool(cfg, "fillMissingFields", true)
+	if !fillNfo && !fillPoster && !fillFanart && !fillLogo && !fillSeasonPoster && !fillEpThumb && !fillMissingFields {
+		return 0, 0, 0
+	}
+	if (source == "tmdb" || source == "hybrid") && strings.TrimSpace(sys.TmdbAPIKey) == "" {
+		return 0, 0, 1
+	}
+
+	// First pass: run scrape with keepExisting=true (automatically reuses existing NFO IDs & fills missing layers/artwork).
+	scrapeCfg := cloneMap(cfg)
+	scrapeCfg["source"] = source
+	scrapeCfg["lang"] = lang
+	scrapeCfg["writeNfo"] = fillNfo
+	scrapeCfg["downloadPoster"] = fillPoster
+	scrapeCfg["downloadFanart"] = fillFanart
+	scrapeCfg["downloadClearlogo"] = fillLogo
+	scrapeCfg["downloadSeasonPoster"] = fillSeasonPoster
+	scrapeCfg["downloadEpisodeThumb"] = fillEpThumb
+	scrapeCfg["keepExisting"] = true
+	filled, skipped, failed = RunMetadataScrape(ctx, db, dstDrv, targetRoot, dstDrv, targetRoot, sys, scrapeCfg, store.FilterOptions{}, ResolvedPlugin{}, nil)
+
+	// Second pass: optionally patch placeholder titles ("第 1 集") and empty plots inside existing NFOs.
+	if fillMissingFields && sys.TmdbAPIKey != "" {
+		files, err := walkStorage(ctx, dstDrv, targetRoot)
+		if err == nil {
+			for _, f := range files {
+				if ctx.Err() != nil || f.IsDir || !strings.EqualFold(filepath.Ext(f.Name), ".nfo") {
+					continue
+				}
+				rc, _, rerr := dstDrv.OpenRead(ctx, f.Path)
+				if rerr != nil {
+					continue
+				}
+				raw, _ := io.ReadAll(io.LimitReader(rc, 2<<20))
+				_ = rc.Close()
+				parsed := ParseNFOExtended(raw)
+				if parsed.UnsafeXML || parsed.Locked || parsed.RootTag != "episodedetails" || parsed.Episode <= 0 {
+					continue
+				}
+				stem, _ := StripMediaCompoundExt(f.Name)
+				needTitle := IsGenericEpisodeTitle(parsed.Title, stem)
+				needPlot := !IsUsefulPlot(parsed.Plot)
+				if !needTitle && !needPlot {
+					continue
+				}
+				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
+				if showID <= 0 {
+					continue
+				}
+				sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season)
+				if serr != nil {
+					failed++
+					continue
+				}
+				em, ok := sm.Episodes[parsed.Episode]
+				if !ok {
+					continue
+				}
+				patches := make(map[string]string)
+				if needTitle && !IsGenericEpisodeTitle(em.Title, "") {
+					patches["title"] = em.Title
+				}
+				if needPlot && IsUsefulPlot(em.Plot) {
+					patches["plot"] = em.Plot
+					patches["outline"] = em.Plot
+				}
+				if parsed.Aired == "" && em.Aired != "" {
+					patches["aired"] = em.Aired
+				}
+				if len(patches) == 0 {
+					continue
+				}
+				outBytes, changed := PatchNFOFields(raw, patches, false)
+				if changed {
+					if _, werr := dstDrv.WriteStream(ctx, f.Path, int64(len(outBytes)), bytes.NewReader(outBytes), true); werr == nil {
+						filled++
+					} else {
+						failed++
+					}
+				}
+			}
+		}
+	}
+	return filled, skipped, failed
+}
+
+// RunMetadataZhWithDB upgrades localization with kana detection, multi-region TMDB fallback,
+// English <genre> dictionary mapping, Bangumi anime fallback, and optional OpenAI-compatible translation.
+func RunMetadataZhWithDB(
+	ctx context.Context,
+	db *store.DB,
+	dstDrv storage.Driver,
+	targetRoot string,
+	sys store.SystemSettings,
+	cfg map[string]any,
+	lookupFn func(ctx context.Context, mediaType string, tmdbID int, query, year string) (MediaIdentifyResult, bool),
+) (updated, skipped, failed int) {
+	if lookupFn != nil {
+		return RunMetadataZh(ctx, dstDrv, targetRoot, sys, cfg, lookupFn)
+	}
+	lang := cfgNonEmptyStr(cfg, "lang", sys.TmdbLang)
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	wantHan := strings.HasPrefix(strings.ToLower(lang), "zh")
+	translateTitle := cfgBool(cfg, "translateTitle", true)
+	translatePlot := cfgBool(cfg, "translatePlot", true)
+	translateGenre := cfgBool(cfg, "translateGenre", true)
+	translateTagline := cfgBool(cfg, "translateTagline", true)
+	onlyNonChinese := cfgBool(cfg, "onlyNonChinese", true)
+	fallbackBangumi := cfgBool(cfg, "fallbackBangumi", true)
+	aiFallback := cfgBool(cfg, "aiFallback", false)
+	aiBase := cfgNonEmptyStr(cfg, "aiBaseUrl", sys.MetaAIBaseURL)
+	aiKey := cfgNonEmptyStr(cfg, "aiApiKey", sys.MetaAIAPIKey)
+	aiModel := cfgNonEmptyStr(cfg, "aiModel", sys.MetaAIModel)
+
+	if !translateTitle && !translatePlot && !translateGenre && !translateTagline {
+		return 0, 0, 0
+	}
+	if strings.TrimSpace(sys.TmdbAPIKey) == "" && !aiFallback && !translateGenre {
+		return 0, 0, 1
+	}
+
+	files, err := walkStorage(ctx, dstDrv, targetRoot)
+	if err != nil {
+		return 0, 0, 1
+	}
+	for _, f := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		if f.IsDir || !strings.EqualFold(filepath.Ext(f.Name), ".nfo") {
+			continue
+		}
+		rc, _, rerr := dstDrv.OpenRead(ctx, f.Path)
+		if rerr != nil {
+			failed++
+			continue
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(rc, 2<<20))
+		_ = rc.Close()
+		if rerr != nil || len(raw) == 0 {
+			failed++
+			continue
+		}
+		parsed := ParseNFOExtended(raw)
+		if parsed.UnsafeXML || parsed.Locked {
+			skipped++
+			continue
+		}
+		needTitle := translateTitle && (!onlyNonChinese || parsed.Title == "" || NeedsChineseLocalization(parsed.Title))
+		needPlot := translatePlot && (!onlyNonChinese || parsed.Plot == "" || NeedsChineseLocalization(parsed.Plot))
+		needTagline := translateTagline && parsed.Tagline != "" && (!onlyNonChinese || NeedsChineseLocalization(parsed.Tagline))
+		needGenre := translateGenre && len(parsed.Genres) > 0
+		if !needTitle && !needPlot && !needTagline && !needGenre {
+			skipped++
+			continue
+		}
+
+		patches := make(map[string]string)
+		mediaType := "movie"
+		if parsed.RootTag == "tvshow" || parsed.RootTag == "episodedetails" || parsed.RootTag == "season" {
+			mediaType = "tv"
+		}
+		query := parsed.OriginalTitle
+		if query == "" {
+			query = parsed.Title
+		}
+
+		// 1. TMDB multi-region fallback (zero extra request for movie/tvshow via translations!)
+		if (needTitle || needPlot || needTagline) && sys.TmdbAPIKey != "" {
+			if parsed.RootTag == "episodedetails" && parsed.Episode > 0 && parsed.HasSeason {
+				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
+				if showID > 0 {
+					if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
+						if em, ok := sm.Episodes[parsed.Episode]; ok {
+							if needTitle && em.Title != "" && (!wantHan || !NeedsChineseLocalization(em.Title)) {
+								patches["title"] = em.Title
+								needTitle = false
+							}
+							if needPlot && em.Plot != "" && (!wantHan || !NeedsChineseLocalization(em.Plot)) {
+								patches["plot"] = em.Plot
+								needPlot = false
+							}
+						}
+					}
+				}
+			} else if parsed.RootTag == "season" && parsed.HasSeason {
+				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
+				if showID > 0 {
+					if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
+						if needTitle && sm.Title != "" && (!wantHan || !NeedsChineseLocalization(sm.Title)) {
+							patches["title"] = sm.Title
+							needTitle = false
+						}
+						if needPlot && sm.Plot != "" && (!wantHan || !NeedsChineseLocalization(sm.Plot)) {
+							patches["plot"] = sm.Plot
+							needPlot = false
+						}
+					}
+				}
+			} else {
+				tid := parsed.TMDBID
+				if tid == 0 && parsed.IMDBID != "" {
+					if _, foundID, err := FindTMDBByIMDB(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, parsed.IMDBID); err == nil {
+						tid = foundID
+					}
+				}
+				if tid == 0 && query != "" {
+					chs, eng := SplitChsEngTitles(query)
+					if best, ok := SearchTMDBMultiStep(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, chs, eng, parsed.Year); ok {
+						tid = best.TMDBID
+					}
+				}
+				if tid > 0 {
+					var m RichMediaMeta
+					var merr error
+					if mediaType == "tv" {
+						m, merr = FetchTMDBTVFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", tid, 0)
+					} else {
+						m, merr = FetchTMDBMovieFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", tid, 0)
+					}
+					if merr == nil {
+						if needTitle && m.Title != "" && (!wantHan || !NeedsChineseLocalization(m.Title)) {
+							patches["title"] = m.Title
+							needTitle = false
+						}
+						if needPlot && m.Plot != "" && (!wantHan || !NeedsChineseLocalization(m.Plot)) {
+							patches["plot"] = m.Plot
+							needPlot = false
+						}
+						if needTagline && m.Tagline != "" && (!wantHan || !NeedsChineseLocalization(m.Tagline)) {
+							patches["tagline"] = m.Tagline
+							needTagline = false
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Bangumi fallback for anime if still missing Chinese
+		if fallbackBangumi && (needTitle || needPlot) && (parsed.RootTag == "tvshow" || parsed.RootTag == "movie" || parsed.RootTag == "episodedetails") {
+			bgmID := parsed.BangumiID
+			if bgmID == 0 && parsed.RootTag != "episodedetails" && query != "" {
+				if res, berr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, query); berr == nil && len(res) > 0 {
+					chs, eng := SplitChsEngTitles(query)
+					if best, ok := SelectBestCandidate(res, chs, eng, parsed.Year); ok {
+						bgmID = best.BangumiID
+					}
+				}
+			}
+			if bgmID > 0 {
+				if parsed.RootTag == "episodedetails" && parsed.Episode > 0 {
+					if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr == nil {
+						mp := norm
+						if parsed.Season == 0 {
+							mp = spec
+						}
+						if em, ok := mp[parsed.Episode]; ok {
+							if needTitle && containsHan(em.Title) && !NeedsChineseLocalization(em.Title) {
+								patches["title"] = em.Title
+								needTitle = false
+							}
+							if needPlot && IsUsefulPlot(em.Plot) && !NeedsChineseLocalization(em.Plot) {
+								patches["plot"] = em.Plot
+								needPlot = false
+							}
+						}
+					}
+				} else if bm, berr := FetchBangumiSubjectFull(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); berr == nil {
+					if needTitle && containsHan(bm.Title) && !NeedsChineseLocalization(bm.Title) {
+						patches["title"] = bm.Title
+						needTitle = false
+					}
+					if needPlot && IsUsefulPlot(bm.Plot) && !NeedsChineseLocalization(bm.Plot) {
+						patches["plot"] = bm.Plot
+						needPlot = false
+					}
+				}
+			}
+		}
+
+		// 3. Optional OpenAI-compatible AI translation fallback (never writes foreign text on failure)
+		if aiFallback && aiBase != "" && aiKey != "" && wantHan {
+			if needTitle && parsed.Title != "" && NeedsChineseLocalization(parsed.Title) {
+				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, parsed.Title, "title"); terr == nil {
+					patches["title"] = zh
+				} else {
+					failed++
+				}
+			}
+			if needPlot && parsed.Plot != "" && NeedsChineseLocalization(parsed.Plot) {
+				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, parsed.Plot, "plot"); terr == nil {
+					patches["plot"] = zh
+				} else {
+					failed++
+				}
+			}
+			if needTagline && parsed.Tagline != "" && NeedsChineseLocalization(parsed.Tagline) {
+				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, parsed.Tagline, "tagline"); terr == nil {
+					patches["tagline"] = zh
+				} else {
+					failed++
+				}
+			}
+		}
+
+		outBytes, changed := PatchNFOFields(raw, patches, translateGenre)
+		if !changed {
+			skipped++
+			continue
+		}
+		if _, werr := dstDrv.WriteStream(ctx, f.Path, int64(len(outBytes)), bytes.NewReader(outBytes), true); werr != nil {
+			failed++
+			continue
+		}
+		updated++
+	}
+	return updated, skipped, failed
+}

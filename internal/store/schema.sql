@@ -188,3 +188,12 @@ CREATE TABLE IF NOT EXISTS backups (
   verified   INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS metadata_cache (
+  cache_key  TEXT PRIMARY KEY,
+  provider   TEXT NOT NULL DEFAULT '',
+  payload    TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metadata_cache_exp ON metadata_cache(expires_at);
