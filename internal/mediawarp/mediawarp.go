@@ -1157,7 +1157,7 @@ var (
 	reEmbyBaseHTMLPlayer = regexp.MustCompile(`(?i)^/web/modules/htmlvideoplayer/basehtmlplayer\.js$`)
 	reFNTVStream         = regexp.MustCompile(`^/v/api/v1/stream$`)
 
-	reEmbyImage    = regexp.MustCompile(`(?i)^(/emby)?/Items/[\w-]+/Images(/.*)?$`)
+	reEmbyImage    = regexp.MustCompile(`(?i)^(/emby)?/(Items|Users|Persons|Genres|MusicGenres|Studios|Artists|Years)/[^/]+/Images(/.*)?$`)
 	reFNTVImage    = regexp.MustCompile(`^/v/api/v1/sys/img/[\w-]{2}/[\w-]{2}/[\w-]+\.[\w]+$`)
 	reEmbySubtitle = regexp.MustCompile(`(?i)^(/emby)?/Videos/[\w-]+(?:/[\w-]+)?/Subtitles/\d+(?:/\d+)?/Stream(\.(ass|ssa|srt|vtt))?$`)
 	reFNTVSubtitle = regexp.MustCompile(`^/v/api/v1/subtitle/dl/[\w-]+$`)
@@ -1278,6 +1278,17 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 	s.ConfigureCaches(mw)
 	ns := mediaWarpNamespace(target)
 	rp := httputil.NewSingleHostReverseProxy(target)
+	origDirector := rp.Director
+	rp.Director = func(outReq *http.Request) {
+		origDirector(outReq)
+		// Narrow Accept-Encoding on paths modified by ModifyResponse so upstream never sends
+		// brotli/zstd/deflate payloads that readBody cannot decode for JSON/JS rewriting.
+		if needsResponseRewrite(outReq.URL.Path, mw) {
+			if ae := outReq.Header.Get("Accept-Encoding"); ae != "" {
+				outReq.Header.Set("Accept-Encoding", normalizeRewriteAcceptEncoding(ae))
+			}
+		}
+	}
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 	}
@@ -1321,7 +1332,7 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		}
 		isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
 		// 1. Poster / image L1+L2 cache (Emby, Jellyfin, FNTV)
-		if isReadMethod && mw.ImageCacheEnabled && (reEmbyImage.MatchString(r.URL.Path) || reFNTVImage.MatchString(r.URL.Path)) {
+		if isReadMethod && mw.ImageCacheEnabled && !hasDotDotSegment(r.URL.Path) && (reEmbyImage.MatchString(r.URL.Path) || reFNTVImage.MatchString(r.URL.Path)) {
 			s.handleCachedImage(w, r, target, rp, mw)
 			return
 		}
@@ -1678,12 +1689,76 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	writeCachedHTTPResponse(w, r, item, hdrState)
 }
 
+func hasDotDotSegment(urlPath string) bool {
+	if strings.Contains(urlPath, "\\") {
+		return true
+	}
+	for _, seg := range strings.Split(urlPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func needsResponseRewrite(reqPath string, mw store.MediaWarpSettings) bool {
+	if reEmbyPlaybackInfo.MatchString(reqPath) || reFNTVStream.MatchString(reqPath) {
+		return true
+	}
+	return mw.ForceDirectPlay && reEmbyBaseHTMLPlayer.MatchString(reqPath)
+}
+
+func normalizeRewriteAcceptEncoding(raw string) string {
+	low := strings.ToLower(raw)
+	hasUnsupported := false
+	acceptsGzip := false
+	for _, part := range strings.Split(low, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		tok, params, hasSemi := strings.Cut(part, ";")
+		tok = strings.TrimSpace(tok)
+		zeroQ := false
+		if hasSemi {
+			for _, p := range strings.Split(params, ";") {
+				pk, pv, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.TrimSpace(pk) == "q" {
+					if qv, err := strconv.ParseFloat(strings.TrimSpace(pv), 64); err == nil && qv <= 0 {
+						zeroQ = true
+					}
+				}
+			}
+		}
+		switch tok {
+		case "gzip":
+			if !zeroQ {
+				acceptsGzip = true
+			}
+		case "identity":
+			// already decoded safely
+		default:
+			hasUnsupported = true
+		}
+	}
+	if !hasUnsupported {
+		return raw
+	}
+	if acceptsGzip {
+		return "gzip"
+	}
+	return "identity"
+}
+
+var reEmbyCrossOriginMethod = regexp.MustCompile(`(getCrossOriginValue\s*=\s*function\s*\([^)]*\)\s*\{[^}]{0,160}?)"anonymous"`)
+
 func rewriteBaseHTMLPlayer(resp *http.Response) error {
 	raw, modifiable, err := readBody(resp)
 	if err != nil || !modifiable {
 		return nil
 	}
 	updated := bytes.ReplaceAll(raw, []byte(`mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"`), []byte("null"))
+	updated = reEmbyCrossOriginMethod.ReplaceAll(updated, []byte("${1}null"))
 	writeBody(resp, updated)
 	return nil
 }

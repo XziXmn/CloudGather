@@ -1182,3 +1182,138 @@ func TestNight2MediaWarpPerfAndHardening(t *testing.T) {
 		t.Fatalf("oversized >8 MiB subtitle must NOT be transcoded")
 	}
 }
+
+func TestNASRound3Emby410EncodingAndImagePatterns(t *testing.T) {
+	// 1. Accept-Encoding narrowing helper
+	if got := normalizeRewriteAcceptEncoding("gzip, deflate, br, zstd"); got != "gzip" {
+		t.Fatalf("expected gzip, got %q", got)
+	}
+	if got := normalizeRewriteAcceptEncoding("br, zstd"); got != "identity" {
+		t.Fatalf("expected identity when only br/zstd sent, got %q", got)
+	}
+	if got := normalizeRewriteAcceptEncoding("gzip;q=0, br"); got != "identity" {
+		t.Fatalf("expected identity when gzip;q=0, got %q", got)
+	}
+	if got := normalizeRewriteAcceptEncoding("gzip"); got != "gzip" {
+		t.Fatalf("expected pure gzip untouched, got %q", got)
+	}
+
+	// 2. Upstream verifies narrowed Accept-Encoding on rewrite endpoints, untouched passthrough on others,
+	//    and returns gzip-encoded PlaybackInfo that ModifyResponse decodes and rewrites properly.
+	var lastAE sync.Map
+	imgPNG := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAE.Store(r.URL.Path, r.Header.Get("Accept-Encoding"))
+		switch {
+		case reEmbyPlaybackInfo.MatchString(r.URL.Path):
+			w.Header().Set("Content-Type", "application/json")
+			raw := []byte(`{"MediaSources":[{"Id":"m1","Path":"/v/a.mkv","SupportsTranscoding":true}]}`)
+			if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				w.Header().Set("Content-Encoding", "gzip")
+				gz := gzip.NewWriter(w)
+				_, _ = gz.Write(raw)
+				_ = gz.Close()
+				return
+			}
+			_, _ = w.Write(raw)
+			return
+		case r.URL.Path == "/web/modules/htmlvideoplayer/basehtmlplayer.js":
+			w.Header().Set("Content-Type", "application/x-javascript")
+			_, _ = w.Write([]byte(`BaseHtmlPlayer.prototype.getCrossOriginValue=function(m,p){return p==="DirectPlay"?null:"anonymous"}`))
+			return
+		case strings.Contains(r.URL.Path, "/Images/"):
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(imgPNG)
+			return
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Version":"4.10.3.0"}`))
+		}
+	}))
+	defer up.Close()
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "r3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.DisableTranscode = true
+	mw.ForceDirectPlay = true
+	mw.ImageCacheEnabled = true
+	mw.ImageMemMaxMB = 16
+	mw.Prewarm = false
+	u, _ := url.Parse(up.URL)
+	proxy := httptest.NewServer(svc.NewProxyHandler(u, mw))
+	defer proxy.Close()
+
+	client := &http.Client{}
+	doReq := func(p, ae string) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, proxy.URL+p, nil)
+		if ae != "" {
+			req.Header.Set("Accept-Encoding", ae)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", p, err)
+		}
+		return resp
+	}
+
+	// PlaybackInfo receives br,zstd,deflate,gzip -> upstream sees gzip, response decoded & rewritten
+	rPB := doReq("/emby/Items/42/PlaybackInfo", "br, zstd, deflate, gzip")
+	pbBody, _ := io.ReadAll(rPB.Body)
+	_ = rPB.Body.Close()
+	if ae, _ := lastAE.Load("/emby/Items/42/PlaybackInfo"); ae != "gzip" {
+		t.Fatalf("PlaybackInfo upstream Accept-Encoding should be gzip, got %v", ae)
+	}
+	if !strings.Contains(string(pbBody), `"SupportsTranscoding":false`) {
+		t.Fatalf("gzipped PlaybackInfo should be rewritten, got %s", string(pbBody))
+	}
+
+	// basehtmlplayer.js with br,zstd only -> upstream sees identity, crossOrigin method patched
+	rJS := doReq("/web/modules/htmlvideoplayer/basehtmlplayer.js", "br, zstd")
+	jsBody, _ := io.ReadAll(rJS.Body)
+	_ = rJS.Body.Close()
+	if ae, _ := lastAE.Load("/web/modules/htmlvideoplayer/basehtmlplayer.js"); ae != "identity" {
+		t.Fatalf("basehtmlplayer.js upstream Accept-Encoding should be identity, got %v", ae)
+	}
+	if strings.Contains(string(jsBody), `"anonymous"`) {
+		t.Fatalf("expected anonymous removed in getCrossOriginValue, got %s", string(jsBody))
+	}
+
+	// Passthrough endpoint keeps client Accept-Encoding unchanged
+	rInfo := doReq("/emby/System/Info/Public", "gzip, deflate, br, zstd")
+	_ = rInfo.Body.Close()
+	if ae, _ := lastAE.Load("/emby/System/Info/Public"); ae != "gzip, deflate, br, zstd" {
+		t.Fatalf("passthrough Accept-Encoding should stay intact, got %v", ae)
+	}
+
+	// Extended Emby image patterns hit L1 cache on second request
+	imgPaths := []string{
+		"/emby/Users/u12345/Images/Primary",
+		"/emby/Persons/%E6%A2%81%E6%9C%9D%E4%BC%9F/Images/Primary",
+		"/emby/Genres/Action/Images/Primary",
+		"/emby/Studios/A24/Images/Primary",
+		"/emby/Artists/Jay/Images/Primary",
+		"/emby/Years/2026/Images/Primary",
+	}
+	for _, ip := range imgPaths {
+		r1 := doReq(ip, "")
+		_ = r1.Body.Close()
+		if r1.Header.Get("X-Cirro-Cache") != "MISS" {
+			t.Fatalf("%s first request expected MISS, got %q", ip, r1.Header.Get("X-Cirro-Cache"))
+		}
+		r2 := doReq(ip, "")
+		_ = r2.Body.Close()
+		if r2.Header.Get("X-Cirro-Cache") != "HIT-MEM" {
+			t.Fatalf("%s second request expected HIT-MEM, got %q", ip, r2.Header.Get("X-Cirro-Cache"))
+		}
+	}
+
+	// Traversal segment must NOT enter image cache handler
+	if !hasDotDotSegment("/emby/Users/../secret/Images/Primary") {
+		t.Fatalf("expected hasDotDotSegment to catch ..")
+	}
+}
