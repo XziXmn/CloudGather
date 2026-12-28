@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/base64"
@@ -51,6 +52,11 @@ func GCIDBlockSize(fileSize int64) int64 {
 
 // CalculateFileHashes computes lowercase MD5 and uppercase GCID in a single streaming pass.
 func CalculateFileHashes(r io.Reader, size int64) (md5Hex, gcidHex string, err error) {
+	return CalculateFileHashesContext(context.Background(), r, size)
+}
+
+// CalculateFileHashesContext computes lowercase MD5 and uppercase GCID while honoring context cancellation.
+func CalculateFileHashesContext(ctx context.Context, r io.Reader, size int64) (md5Hex, gcidHex string, err error) {
 	chunkSize := GCIDBlockSize(size)
 	md5Hasher := md5.New()
 	gcidOuter := sha1.New()
@@ -59,6 +65,9 @@ func CalculateFileHashes(r io.Reader, size int64) (md5Hex, gcidHex string, err e
 	var inChunk int64
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
 		n, rerr := r.Read(buf)
 		if n > 0 {
 			data := buf[:n]

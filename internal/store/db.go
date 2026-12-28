@@ -184,6 +184,8 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_status ON file_states(pipeline_id, status)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_media_assets_state_title ON media_assets(state, title)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_updated ON deletion_queue(status, updated_at)`)
@@ -197,8 +199,10 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_status_updated ON subscription_candidates(status, updated_at)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_sub_updated ON subscription_offline_jobs(subscription_id, updated_at DESC)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_updated ON subscription_offline_jobs(updated_at DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_filter_rule_groups_sort ON filter_rule_groups(sort_order, name)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_completed ON subscription_history(completed_at DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)`)
 
@@ -280,6 +284,7 @@ func (d *DB) runIncrementalMigrations() error {
 					`DROP TABLE subscription_candidates`,
 					`ALTER TABLE subscription_candidates_new RENAME TO subscription_candidates`,
 					`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`,
+					`CREATE INDEX IF NOT EXISTS idx_sub_cand_status_updated ON subscription_candidates(status, updated_at)`,
 				}
 				for _, q := range stmts {
 					if _, e := txd.conn().Exec(q); e != nil {

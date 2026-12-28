@@ -302,8 +302,24 @@ func (d *DB) DeleteStorage(id string) error {
 				}
 			}
 		}
-		if pCnt > 0 || sCnt > 0 || oCnt > 0 || mwCnt > 0 {
-			return fmt.Errorf("存储正在被 %d 个任务、%d 个订阅、%d 个活跃离线任务、%d 条播放映射引用，请先解除关联或删除对应条目后再移除", pCnt, sCnt, oCnt, mwCnt)
+		defSubCnt := 0
+		if sys, serr := txd.GetSystemSettings(); serr == nil {
+			for _, cfg := range sys.DefaultSubscribeConfigs {
+				if cfg.PrimaryStorageID == id || cfg.SecondaryStorageID == id {
+					defSubCnt++
+				}
+			}
+		}
+		var upDelCnt int
+		escID := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(id) + ":%"
+		if err := txd.conn().QueryRow(
+			`SELECT COUNT(*) FROM deletion_queue WHERE origin='sub_upgrade' AND status IN ('ready','blocked') AND (source_path LIKE ? ESCAPE '\' OR target_ref LIKE ? ESCAPE '\')`,
+			escID, escID,
+		).Scan(&upDelCnt); err != nil {
+			return err
+		}
+		if pCnt > 0 || sCnt > 0 || oCnt > 0 || mwCnt > 0 || defSubCnt > 0 || upDelCnt > 0 {
+			return fmt.Errorf("存储正在被 %d 个任务、%d 个订阅、%d 个活跃离线任务、%d 条播放映射、%d 条默认订阅模板、%d 条活跃洗版清理项引用，请先解除关联或删除对应条目后再移除", pCnt, sCnt, oCnt, mwCnt, defSubCnt, upDelCnt)
 		}
 		_, err := txd.conn().Exec(`DELETE FROM storages WHERE id=?`, id)
 		return err
@@ -796,12 +812,12 @@ func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (s
 
 // HasAnyStrmHistory reports whether this pipeline has ever persisted a STRM_SYNCED entry.
 func (d *DB) HasAnyStrmHistory(pipelineID string) (bool, error) {
-	var cnt int
-	err := d.sql.QueryRow(`SELECT COUNT(1) FROM file_states WHERE pipeline_id=? AND status='STRM_SYNCED'`, pipelineID).Scan(&cnt)
+	var exists int
+	err := d.sql.QueryRow(`SELECT EXISTS(SELECT 1 FROM file_states WHERE pipeline_id=? AND status='STRM_SYNCED' LIMIT 1)`, pipelineID).Scan(&exists)
 	if err != nil {
 		return false, err
 	}
-	return cnt > 0, nil
+	return exists != 0, nil
 }
 
 func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {

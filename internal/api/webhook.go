@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	maxPendingWebhookTimers = 1024
-	maxQASBatchTasks        = 16
+	maxPendingWebhookTimers      = 1024
+	maxQASBatchTasks             = 16
+	maxCD2WebhookItems           = 128
+	maxWebhookRefreshConcurrency = 8
 )
 
 // WebhookDispatcher handles delay and per-(task, subpath) debounce scheduling
@@ -31,6 +33,7 @@ type WebhookDispatcher struct {
 	mu         sync.Mutex
 	stopped    bool
 	timers     map[string]*time.Timer
+	refreshSem chan struct{}
 	runner     *engine.Runner
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -41,10 +44,47 @@ func NewWebhookDispatcher(runner *engine.Runner) *WebhookDispatcher {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &WebhookDispatcher{
 		timers:     make(map[string]*time.Timer),
+		refreshSem: make(chan struct{}, maxWebhookRefreshConcurrency),
 		runner:     runner,
 		baseCtx:    ctx,
 		baseCancel: cancel,
 	}
+}
+
+// IsStopped reports whether the dispatcher is shutting down.
+func (d *WebhookDispatcher) IsStopped() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopped
+}
+
+// SubmitRefresh runs a bounded, shutdown-tracked asynchronous directory refresh task.
+func (d *WebhookDispatcher) SubmitRefresh(fn func(ctx context.Context)) bool {
+	if fn == nil {
+		return false
+	}
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return false
+	}
+	select {
+	case d.refreshSem <- struct{}{}:
+	default:
+		d.mu.Unlock()
+		return false
+	}
+	ctx := d.baseCtx
+	d.wg.Add(1)
+	d.mu.Unlock()
+	go func() {
+		defer d.wg.Done()
+		defer func() { <-d.refreshSem }()
+		rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer rCancel()
+		fn(rCtx)
+	}()
+	return true
 }
 
 // Stop cancels all pending debounced/delayed webhook triggers cleanly before DB shutdown.
@@ -68,7 +108,7 @@ func (d *WebhookDispatcher) Stop() {
 	}
 }
 
-func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, delaySec, debounceSec int, overrides *engine.RunOverrides) {
+func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, delaySec, debounceSec int, overrides *engine.RunOverrides) bool {
 	wait := delaySec
 	if debounceSec > wait {
 		wait = debounceSec
@@ -84,26 +124,26 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 		d.mu.Lock()
 		if d.stopped {
 			d.mu.Unlock()
-			return
+			return false
 		}
 		ctx := d.baseCtx
 		d.wg.Add(1)
 		d.mu.Unlock()
 		defer d.wg.Done()
 		_, _ = d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
-		return
+		return true
 	}
 	key := pipelineID + "|" + normSub
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
-		return
+		return false
 	}
 	if old, ok := d.timers[key]; ok {
 		old.Stop()
 	} else if len(d.timers) >= maxPendingWebhookTimers {
 		d.mu.Unlock()
-		return
+		return false
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(time.Duration(wait)*time.Second, func() {
@@ -121,6 +161,7 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 	})
 	d.timers[key] = timer
 	d.mu.Unlock()
+	return true
 }
 
 // WebhookPayload unifies QAS, CloudSaver, web_save, CloudDrive2, MoviePilot, Emby delete and a_task.
@@ -284,7 +325,30 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		subEndpoint = strings.ToLower(strings.TrimSpace(parts[1]))
 	}
 	result := s.processWebhookPayload(r.Context(), sys, subEndpoint, p, false)
+	if code, ok := result["_httpStatus"].(int); ok {
+		delete(result, "_httpStatus")
+		writeJSON(w, code, result)
+		return
+	}
 	writeJSON(w, 200, result)
+}
+
+func (s *Server) webhookBackpressureResult(adapter string, dropped int, extra map[string]any) map[string]any {
+	status := http.StatusTooManyRequests
+	if s.WebhookDisp != nil && s.WebhookDisp.IsStopped() {
+		status = http.StatusServiceUnavailable
+	}
+	out := map[string]any{
+		"accepted":    false,
+		"adapter":     adapter,
+		"dropped":     dropped,
+		"reason":      "Webhook 调度队列已满或服务正在停机",
+		"_httpStatus": status,
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
 }
 
 func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSettings, subEndpoint string, p WebhookPayload, dryRun bool) map[string]any {
@@ -319,7 +383,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			debounce = clampWebhookSec(sys.WebhookDebounceSec)
 		}
 		if !dryRun {
-			s.WebhookDisp.Schedule(pl.ID, "webhook", p.Subpath, delay, debounce, nil)
+			if !s.WebhookDisp.Schedule(pl.ID, "webhook", p.Subpath, delay, debounce, nil) {
+				return s.webhookBackpressureResult("direct", 1, map[string]any{"matched": []string{pl.Name}, "subpath": p.Subpath})
+			}
 		}
 		return map[string]any{"accepted": true, "adapter": "direct", "matched": []string{pl.Name}, "subpath": p.Subpath}
 	}
@@ -360,7 +426,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			MediaSizeMB:    p.Strm.MediaSize,
 		}
 		if !dryRun {
-			s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, delay, debounce, ov)
+			if !s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, delay, debounce, ov) {
+				return s.webhookBackpressureResult("a_task", 1, map[string]any{"matched": []string{pl.Name}, "subpath": sub})
+			}
 			_, _ = s.DB.AppendLog("", pl.ID, "Webhook", "info", fmt.Sprintf("收到 a_task 回调触发「%s」（子目录：%s）", pl.Name, sub))
 		}
 		return map[string]any{"accepted": true, "adapter": "a_task", "matched": []string{pl.Name}, "subpath": sub}
@@ -372,6 +440,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		fixedPath := applyXListFix(p.SavePath, p.XListPathFix)
 		matched := make([]string, 0)
 		seenIDs := make(map[string]bool)
+		scheduled, dropped := 0, 0
 		for _, nm := range names {
 			if len(matched) >= maxQASBatchTasks {
 				break
@@ -391,18 +460,22 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			}
 			matched = append(matched, pl.Name)
 			if !dryRun {
-				// Force OpenList refresh asynchronously so webhook responds quickly.
+				// Force OpenList refresh asynchronously inside bounded dispatcher pool.
 				if st, err := s.DB.GetStorage(pl.SrcStorage, true); err == nil && st.DriverType == "openlist" {
-					cfgCopy := st.Config
+					stCopy := st
 					targetDir := pl.SrcPath
 					if sub != "" {
 						targetDir = filepath.ToSlash(filepath.Join(pl.SrcPath, sub))
 					}
-					go func() {
-						rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer rCancel()
-						_ = storage.NewOpenListDriver(cfgCopy).RefreshDir(rCtx, targetDir)
-					}()
+					s.WebhookDisp.SubmitRefresh(func(rCtx context.Context) {
+						drv, oerr := storage.OpenDriverWithDB(s.DB, stCopy, s.invalidateMediaWarpOnPersist)
+						if oerr != nil {
+							return
+						}
+						if rd, ok := drv.(interface{ RefreshDir(context.Context, string) error }); ok {
+							_ = rd.RefreshDir(rCtx, targetDir)
+						}
+					})
 				}
 				delay := clampWebhookSec(p.Delay)
 				if delay == 0 {
@@ -412,18 +485,30 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				if debounce == 0 {
 					debounce = clampWebhookSec(sys.WebhookDebounceSec)
 				}
-				s.WebhookDisp.Schedule(pl.ID, "webhook:"+event, sub, delay, debounce, nil)
+				if s.WebhookDisp.Schedule(pl.ID, "webhook:"+event, sub, delay, debounce, nil) {
+					scheduled++
+				} else {
+					dropped++
+				}
 			}
 		}
 		if !dryRun {
 			_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 %s 回调，匹配任务：%v（路径：%s）", event, matched, fixedPath))
+			if dropped > 0 && scheduled == 0 {
+				return s.webhookBackpressureResult(event, dropped, map[string]any{"matched": matched, "resolvedPath": fixedPath})
+			}
 		}
-		return map[string]any{"accepted": len(matched) > 0, "adapter": event, "matched": matched, "resolvedPath": fixedPath}
+		res := map[string]any{"accepted": len(matched) > 0, "adapter": event, "matched": matched, "resolvedPath": fixedPath}
+		if dropped > 0 {
+			res["dropped"] = dropped
+		}
+		return res
 	}
 
 	// 4. Web userscript save (web_save)
 	if event == "web_save" {
 		matched := make([]string, 0)
+		scheduled, dropped := 0, 0
 		pipelines, _ := s.DB.ListPipelines()
 		dt := strings.ToLower(strings.TrimSpace(p.DriveType))
 		delay := clampWebhookSec(p.Delay)
@@ -446,11 +531,22 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			if rel, ok := relativeSubpath(pl.SrcPath, p.SavePath); ok {
 				matched = append(matched, pl.Name)
 				if !dryRun {
-					s.WebhookDisp.Schedule(pl.ID, "webhook:web_save", rel, delay, debounce, nil)
+					if s.WebhookDisp.Schedule(pl.ID, "webhook:web_save", rel, delay, debounce, nil) {
+						scheduled++
+					} else {
+						dropped++
+					}
 				}
 			}
 		}
-		return map[string]any{"accepted": len(matched) > 0, "adapter": "web_save", "matched": matched, "savepath": p.SavePath}
+		if !dryRun && dropped > 0 && scheduled == 0 {
+			return s.webhookBackpressureResult("web_save", dropped, map[string]any{"matched": matched, "savepath": p.SavePath})
+		}
+		res := map[string]any{"accepted": len(matched) > 0, "adapter": "web_save", "matched": matched, "savepath": p.SavePath}
+		if dropped > 0 {
+			res["dropped"] = dropped
+		}
+		return res
 	}
 
 	// 5. CloudDrive2 /file_notify
@@ -467,6 +563,11 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		if err := json.Unmarshal(p.Data, &items); err != nil || len(items) == 0 {
 			return map[string]any{"accepted": false, "adapter": "clouddrive2", "reason": "CloudDrive2 data 为空或格式无效"}
 		}
+		truncated := false
+		if len(items) > maxCD2WebhookItems {
+			items = items[:maxCD2WebhookItems]
+			truncated = true
+		}
 		delay := clampWebhookSec(p.Delay)
 		if delay == 0 {
 			delay = clampWebhookSec(sys.WebhookDelaySec)
@@ -476,6 +577,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			debounce = clampWebhookSec(sys.WebhookDebounceSec)
 		}
 		matched := make([]string, 0)
+		seenTargets := make(map[string]bool)
+		scheduled, dropped := 0, 0
 		pipelines, _ := s.DB.ListPipelines()
 		for _, it := range items {
 			candidate := it.DestinationFile
@@ -499,6 +602,11 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			if !okMap {
 				continue
 			}
+			dedupKey := targetStID + "\x00" + mappedPath
+			if seenTargets[dedupKey] {
+				continue
+			}
+			seenTargets[dedupKey] = true
 			for _, pl := range pipelines {
 				if !pl.Enabled {
 					continue
@@ -509,15 +617,33 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				if rel, ok := relativeSubpath(pl.SrcPath, mappedPath); ok {
 					matched = append(matched, pl.Name)
 					if !dryRun {
-						s.WebhookDisp.Schedule(pl.ID, "webhook:cd2", rel, delay, debounce, nil)
+						if s.WebhookDisp.Schedule(pl.ID, "webhook:cd2", rel, delay, debounce, nil) {
+							scheduled++
+						} else {
+							dropped++
+						}
 					}
 				}
 			}
 		}
 		if !dryRun {
 			_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 CloudDrive2 文件变更通知，匹配任务：%v", matched))
+			if dropped > 0 && scheduled == 0 {
+				extra := map[string]any{"matched": matched}
+				if truncated {
+					extra["truncated"] = true
+				}
+				return s.webhookBackpressureResult("clouddrive2", dropped, extra)
+			}
 		}
-		return map[string]any{"accepted": len(matched) > 0, "adapter": "clouddrive2", "matched": matched}
+		res := map[string]any{"accepted": len(matched) > 0, "adapter": "clouddrive2", "matched": matched}
+		if truncated {
+			res["truncated"] = true
+		}
+		if dropped > 0 {
+			res["dropped"] = dropped
+		}
+		return res
 	}
 
 	// 6. Emby delete sync (strictly validates .strm suffix, prefix boundary, remote containment & empty dir check)
@@ -745,6 +871,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					debounce = 2
 				}
 				matched := make([]string, 0)
+				scheduled, dropped := 0, 0
 				pipelines, _ := s.DB.ListPipelines()
 				for _, pl := range pipelines {
 					if !pl.Enabled {
@@ -756,14 +883,25 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					if rel, ok := relativeSubpath(pl.SrcPath, mapped); ok {
 						matched = append(matched, pl.Name)
 						if !dryRun {
-							s.WebhookDisp.Schedule(pl.ID, "webhook:moviepilot", rel, delay, debounce, nil)
+							if s.WebhookDisp.Schedule(pl.ID, "webhook:moviepilot", rel, delay, debounce, nil) {
+								scheduled++
+							} else {
+								dropped++
+							}
 						}
 					}
 				}
 				if !dryRun {
 					_, _ = s.DB.AppendLog("", "", "Webhook", "info", fmt.Sprintf("收到 MoviePilot 整理完成通知，匹配任务：%v（防抖 %ds）", matched, debounce))
+					if dropped > 0 && scheduled == 0 {
+						return s.webhookBackpressureResult("moviepilot", dropped, map[string]any{"matched": matched, "mappedPath": mapped, "debounce": debounce})
+					}
 				}
-				return map[string]any{"accepted": len(matched) > 0, "adapter": "moviepilot", "matched": matched, "mappedPath": mapped, "debounce": debounce}
+				res := map[string]any{"accepted": len(matched) > 0, "adapter": "moviepilot", "matched": matched, "mappedPath": mapped, "debounce": debounce}
+				if dropped > 0 {
+					res["dropped"] = dropped
+				}
+				return res
 			}
 		}
 	}

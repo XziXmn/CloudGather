@@ -10,11 +10,13 @@ import (
 
 // MigrationReport summarizes an idempotent V1 -> V2 config import.
 type MigrationReport struct {
-	FromDir          string `json:"fromDir"`
-	ImportedStorages int    `json:"importedStorages"`
-	ImportedTasks    int    `json:"importedTasks"`
-	FrozenCleanups   int    `json:"frozenCleanups"`
-	SkippedExisting  int    `json:"skippedExisting"`
+	FromDir                string   `json:"fromDir"`
+	ImportedStorages       int      `json:"importedStorages"`
+	ImportedTasks          int      `json:"importedTasks"`
+	FrozenCleanups         int      `json:"frozenCleanups"`
+	SkippedExisting        int      `json:"skippedExisting"`
+	SystemSettingsMigrated bool     `json:"systemSettingsMigrated,omitempty"`
+	Warnings               []string `json:"warnings,omitempty"`
 }
 
 func unwrapConfigObj(raw []byte) map[string]any {
@@ -71,8 +73,20 @@ func uniqueStorageName(d *DB, base string) (string, error) {
 // MigrateV1Config imports V1 JSON files idempotently (supporting both wrapped object & legacy array shapes)
 // without modifying any original file.
 func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, error) {
+	fromDir = strings.TrimSpace(fromDir)
+	if fromDir == "" {
+		return MigrationReport{}, fmt.Errorf("V1 配置目录不能为空")
+	}
+	info, err := os.Stat(fromDir)
+	if err != nil {
+		return MigrationReport{}, fmt.Errorf("V1 配置目录不存在或无法访问：%w", err)
+	}
+	if !info.IsDir() {
+		return MigrationReport{}, fmt.Errorf("V1 配置路径不是有效目录：%s", fromDir)
+	}
 	runMigrate := func(txd *DB) (MigrationReport, error) {
 		rep := MigrationReport{FromDir: fromDir}
+		seenFrozen := make(map[string]bool)
 
 		importStorage := func(filename, id, name, driverType string) error {
 			p := filepath.Join(fromDir, filename)
@@ -127,67 +141,84 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 			return rep, err
 		}
 
-		// Import system.json & extensions.json if present.
-		if !dryRun {
-			sys, err := txd.GetSystemSettings()
-			if err != nil {
-				return rep, err
-			}
-			sysDirty := false
-			if raw, err := os.ReadFile(filepath.Join(fromDir, "system.json")); err == nil {
-				if m := unwrapConfigObj(raw); m != nil {
-					if v, ok := m["sync_retry_count"].(float64); ok {
-						sys.MaxRetries = int(v)
-						sysDirty = true
-					}
-					if v, ok := m["max_concurrent_storages"].(float64); ok {
-						sys.MaxStorages = int(v)
-						sysDirty = true
-					}
-					if v, ok := m["enable_verified_delete"].(bool); ok {
-						sys.GlobalCleanup = v
-						sysDirty = true
-					}
-				}
-			}
-			if raw, err := os.ReadFile(filepath.Join(fromDir, "extensions.json")); err == nil {
-				var obj map[string]any
-				if json.Unmarshal(raw, &obj) == nil {
-					extMap := obj
-					if inner, ok := obj["extensions"].(map[string]any); ok {
-						extMap = inner
-					}
-					splitExts := func(s string) []string {
-						var out []string
-						for _, x := range strings.Split(s, ",") {
-							t := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(x)), ".")
-							if t != "" {
-								out = append(out, t)
-							}
-						}
-						return out
-					}
-					if s, ok := extMap["subtitle"].(string); ok && s != "" {
-						sys.SubExts = splitExts(s)
-						sysDirty = true
-					}
-					if s, ok := extMap["image"].(string); ok && s != "" {
-						sys.ImgExts = splitExts(s)
-						sysDirty = true
-					}
-					if s, ok := extMap["nfo"].(string); ok && s != "" {
-						sys.NfoExts = splitExts(s)
-						sysDirty = true
-					}
-					if s, ok := extMap["other"].(string); ok && s != "" {
-						sys.OtherExts = splitExts(s)
-						sysDirty = true
-					}
-				}
-			}
-			if sysDirty {
-				if err := txd.SaveSystemSettings(sys); err != nil {
+		// Import system.json & extensions.json only on first migration (idempotent protection for V2 settings).
+		var sysMigratedMarker string
+		sysAlreadyMigrated := txd.conn().QueryRow(`SELECT value_json FROM kv_config WHERE namespace='migration' AND key='v1_system_migrated'`).Scan(&sysMigratedMarker) == nil
+		sysRaw, sysErr := os.ReadFile(filepath.Join(fromDir, "system.json"))
+		extRaw, extErr := os.ReadFile(filepath.Join(fromDir, "extensions.json"))
+		if sysErr == nil || extErr == nil {
+			if sysAlreadyMigrated {
+				rep.SkippedExisting++
+			} else {
+				sys, err := txd.GetSystemSettings()
+				if err != nil {
 					return rep, err
+				}
+				sysDirty := false
+				if sysErr == nil {
+					if m := unwrapConfigObj(sysRaw); m != nil {
+						if v, ok := m["sync_retry_count"].(float64); ok {
+							sys.MaxRetries = int(v)
+							sysDirty = true
+						}
+						if v, ok := m["max_concurrent_storages"].(float64); ok {
+							sys.MaxStorages = int(v)
+							sysDirty = true
+						}
+						if v, ok := m["enable_verified_delete"].(bool); ok {
+							sys.GlobalCleanup = v
+							sysDirty = true
+						}
+					}
+				}
+				if extErr == nil {
+					var obj map[string]any
+					if json.Unmarshal(extRaw, &obj) == nil {
+						extMap := obj
+						if inner, ok := obj["extensions"].(map[string]any); ok {
+							extMap = inner
+						}
+						splitExts := func(s string) []string {
+							var out []string
+							for _, x := range strings.Split(s, ",") {
+								t := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(x)), ".")
+								if t != "" {
+									out = append(out, t)
+								}
+							}
+							return out
+						}
+						if s, ok := extMap["subtitle"].(string); ok && s != "" {
+							sys.SubExts = splitExts(s)
+							sysDirty = true
+						}
+						if s, ok := extMap["image"].(string); ok && s != "" {
+							sys.ImgExts = splitExts(s)
+							sysDirty = true
+						}
+						if s, ok := extMap["nfo"].(string); ok && s != "" {
+							sys.NfoExts = splitExts(s)
+							sysDirty = true
+						}
+						if s, ok := extMap["other"].(string); ok && s != "" {
+							sys.OtherExts = splitExts(s)
+							sysDirty = true
+						}
+					}
+				}
+				if sysDirty {
+					rep.SystemSettingsMigrated = true
+					if !dryRun {
+						if err := txd.SaveSystemSettings(sys); err != nil {
+							return rep, err
+						}
+						if _, err := txd.conn().Exec(
+							`INSERT OR REPLACE INTO kv_config(namespace,key,value_json,updated_at) VALUES('migration','v1_system_migrated','"true"',?)`,
+							nowISO(),
+						); err != nil {
+							return rep, err
+						}
+					}
 				}
 			}
 		}
@@ -365,6 +396,11 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 				if src == "" {
 					continue
 				}
+				if seenFrozen[src] {
+					rep.SkippedExisting++
+					continue
+				}
+				seenFrozen[src] = true
 				var exists int
 				if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
 					return rep, err
@@ -418,35 +454,82 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 					cronExpr = "12 4 * * *"
 				}
 				schedText := strDefault(it["schedule"], strDefault(it["cron_expression"], "每天 04:12"))
+				taskName := strDefault(it["name"], fmt.Sprintf("V1 STRM 任务 %d", i+1))
+				srcStorage := strDefault(it["src_storage"], "openlist-default")
+				if _, oerr := txd.GetStorage(srcStorage, false); oerr != nil {
+					if srcStorage == "openlist-default" {
+						if _, werr := txd.GetStorage("webdav-default", false); werr == nil {
+							srcStorage = "webdav-default"
+						}
+					}
+					if _, serr := txd.GetStorage(srcStorage, false); serr != nil {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("STRM 任务「%s」绑定的源存储 %s 尚未配置，请在存储设置中补全", taskName, srcStorage))
+					}
+				}
+				strmOpts := StrmOptions{
+					Format:          "fileid",
+					Structure:       structure,
+					UpdateMode:      updateMode,
+					DirTimeCheck:    true,
+					URLEncode:       true,
+					BDMVMerge:       true,
+					Overwrite:       boolDefault(it["overwrite"], false),
+					Sub:             boolDefault(it["subtitle"], true),
+					Img:             boolDefault(it["image"], true),
+					Nfo:             boolDefault(it["nfo"], true),
+					KeepLocal:       true,
+					KeepLocalAsset:  true,
+					SyncDeleteCloud: updateMode == "sync",
+				}
+				refreshOpts := RefreshOptions{Servers: []string{}, Mode: "targeted"}
+				mods := []TaskModule{
+					{
+						ID:      "mod_strm_gen_1",
+						Type:    "strm_gen",
+						Enabled: true,
+						Order:   0,
+						Config: map[string]any{
+							"format":         strmOpts.Format,
+							"structure":      strmOpts.Structure,
+							"updateMode":     strmOpts.UpdateMode,
+							"dirTimeCheck":   strmOpts.DirTimeCheck,
+							"urlEncode":      strmOpts.URLEncode,
+							"bdmvMerge":      strmOpts.BDMVMerge,
+							"overwrite":      strmOpts.Overwrite,
+							"sub":            strmOpts.Sub,
+							"img":            strmOpts.Img,
+							"nfo":            strmOpts.Nfo,
+							"keepLocal":      strmOpts.KeepLocal,
+							"keepLocalAsset": strmOpts.KeepLocalAsset,
+						},
+					},
+					{
+						ID:      "mod_media_refresh_2",
+						Type:    "media_refresh",
+						Enabled: true,
+						Order:   1,
+						Config: map[string]any{
+							"servers": refreshOpts.Servers,
+							"mode":    refreshOpts.Mode,
+						},
+					},
+				}
 				p := Pipeline{
 					ID:           id,
-					Name:         strDefault(it["name"], fmt.Sprintf("V1 STRM 任务 %d", i+1)),
+					Name:         taskName,
 					Steps:        []string{"strm", "refresh"},
+					Modules:      mods,
 					Enabled:      boolDefault(it["enabled"], true),
 					Status:       "idle",
 					ScheduleMode: "cron",
 					ScheduleText: schedText,
 					CronExpr:     cronExpr,
-					SrcStorage:   strDefault(it["src_storage"], "openlist-default"),
+					SrcStorage:   srcStorage,
 					SrcPath:      firstStr(it, "source_dir", "remote_path", "src_path"),
 					DstStorage:   "local-default",
 					DstPath:      firstStr(it, "target_dir", "local_path", "dst_path", "output_dir"),
-					Strm: StrmOptions{
-						Format:          "fileid",
-						Structure:       structure,
-						UpdateMode:      updateMode,
-						DirTimeCheck:    true,
-						URLEncode:       true,
-						BDMVMerge:       true,
-						Overwrite:       boolDefault(it["overwrite"], false),
-						Sub:             boolDefault(it["subtitle"], true),
-						Img:             boolDefault(it["image"], true),
-						Nfo:             boolDefault(it["nfo"], true),
-						KeepLocal:       true,
-						KeepLocalAsset:  true,
-						SyncDeleteCloud: updateMode == "sync",
-					},
-					Refresh: RefreshOptions{Servers: []string{"飞牛影视"}, Mode: "targeted"},
+					Strm:         strmOpts,
+					Refresh:      refreshOpts,
 				}
 				if _, err := txd.SavePipeline(p); err != nil {
 					return rep, err
@@ -461,6 +544,11 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 				if src == "" {
 					continue
 				}
+				if seenFrozen[src] {
+					rep.SkippedExisting++
+					continue
+				}
+				seenFrozen[src] = true
 				var exists int
 				if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
 					return rep, err
@@ -492,7 +580,7 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 		return runMigrate(d)
 	}
 	var rep MigrationReport
-	err := d.withTx(func(txd *DB) error {
+	err = d.withTx(func(txd *DB) error {
 		var merr error
 		rep, merr = runMigrate(txd)
 		return merr

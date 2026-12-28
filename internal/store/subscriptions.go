@@ -465,8 +465,13 @@ func (d *DB) UpdateSubscriptionRuntime(id, status, windowState string, retryCoun
 }
 
 func (d *DB) DeleteSubscription(id string) error {
-	_, err := d.sql.Exec(`DELETE FROM subscriptions WHERE id=?`, id)
-	return err
+	return d.withTx(func(txd *DB) error {
+		if _, err := txd.conn().Exec(`DELETE FROM deletion_queue WHERE pipeline_id=? AND origin='sub_upgrade' AND status IN ('ready','blocked')`, id); err != nil {
+			return err
+		}
+		_, err := txd.conn().Exec(`DELETE FROM subscriptions WHERE id=?`, id)
+		return err
+	})
 }
 
 /* ---------------- Sources ---------------- */
@@ -1185,14 +1190,59 @@ func (d *DB) SaveFilterRuleGroup(g FilterRuleGroup) (FilterRuleGroup, error) {
 }
 
 func (d *DB) DeleteFilterRuleGroup(id string) error {
-	res, err := d.sql.Exec(`DELETE FROM filter_rule_groups WHERE id=?`, id)
-	if err != nil {
-		return err
-	}
-	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return d.withTx(func(txd *DB) error {
+		res, err := txd.conn().Exec(`DELETE FROM filter_rule_groups WHERE id=?`, id)
+		if err != nil {
+			return err
+		}
+		if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+			return sql.ErrNoRows
+		}
+		type subRuleRef struct {
+			id  string
+			raw string
+		}
+		rows, err := txd.conn().Query(`SELECT id, filter_group_ids_json FROM subscriptions WHERE filter_group_ids_json != '[]' AND filter_group_ids_json != ''`)
+		if err != nil {
+			return err
+		}
+		var refs []subRuleRef
+		for rows.Next() {
+			var r subRuleRef
+			if serr := rows.Scan(&r.id, &r.raw); serr == nil {
+				refs = append(refs, r)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return rerr
+		}
+		_ = rows.Close()
+		now := nowISO()
+		for _, r := range refs {
+			var ids []string
+			if json.Unmarshal([]byte(r.raw), &ids) != nil || len(ids) == 0 {
+				continue
+			}
+			kept := make([]string, 0, len(ids))
+			changed := false
+			for _, x := range ids {
+				if x == id {
+					changed = true
+					continue
+				}
+				kept = append(kept, x)
+			}
+			if !changed {
+				continue
+			}
+			b, _ := json.Marshal(kept)
+			if _, err := txd.conn().Exec(`UPDATE subscriptions SET filter_group_ids_json=?, updated_at=? WHERE id=?`, string(b), now, r.id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 /* ---------------- Subscription History ---------------- */
@@ -1407,6 +1457,9 @@ func (d *DB) ArchiveSubscription(id, reason string, removeActive bool) (Subscrip
 			return err
 		}
 		if removeActive {
+			if _, err := txd.conn().Exec(`DELETE FROM deletion_queue WHERE pipeline_id=? AND origin='sub_upgrade' AND status IN ('ready','blocked')`, id); err != nil {
+				return err
+			}
 			if _, err := txd.conn().Exec(`DELETE FROM subscriptions WHERE id=?`, id); err != nil {
 				return err
 			}

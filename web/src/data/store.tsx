@@ -1368,6 +1368,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           sawReadyOnce = true
         })
+        es.addEventListener('resync', () => {
+          scheduleReconnectSync()
+        })
         es.addEventListener('log', evt => {
           try {
             const parsed = JSON.parse((evt as MessageEvent).data)

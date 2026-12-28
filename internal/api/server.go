@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
@@ -34,6 +35,16 @@ import (
 )
 
 const AppVersion = "v2.0.0-beta.5"
+
+type sseSubscriber struct {
+	ch           chan string
+	dropped      atomic.Bool
+	droppedCount atomic.Int32
+}
+
+func isCriticalSSEEvent(eventType string) bool {
+	return eventType == "pipeline" || eventType == "run" || eventType == "subscription"
+}
 
 type loginFailState struct {
 	count       int
@@ -58,7 +69,7 @@ type Server struct {
 	Headless    bool
 
 	sseMu        sync.Mutex
-	sseSubs      map[chan string]struct{}
+	sseSubs      map[*sseSubscriber]struct{}
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 
@@ -103,7 +114,7 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 		AuthSess:   storage.NewAuthSessionManager(),
 		DataDir:    dataDir,
 		WebFS:      webFS,
-		sseSubs:    make(map[chan string]struct{}),
+		sseSubs:    make(map[*sseSubscriber]struct{}),
 		shutdownCh: make(chan struct{}),
 		sessions:       make(map[string]time.Time),
 		loginFails:     make(map[string]loginFailState),
@@ -133,18 +144,37 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 }
 
 // Broadcast pushes an SSE JSON event to all connected browsers.
+// Critical lifecycle events evict one oldest buffered message on backpressure and flag resync.
 func (s *Server) Broadcast(eventType string, payload any) {
 	raw, err := json.Marshal(map[string]any{"type": eventType, "data": payload, "ts": time.Now().Unix()})
 	if err != nil {
 		return
 	}
 	msg := fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, raw)
+	critical := isCriticalSSEEvent(eventType)
 	s.sseMu.Lock()
 	defer s.sseMu.Unlock()
-	for ch := range s.sseSubs {
+	for sub := range s.sseSubs {
 		select {
-		case ch <- msg:
+		case sub.ch <- msg:
 		default:
+			if critical {
+				select {
+				case <-sub.ch:
+				default:
+				}
+				select {
+				case sub.ch <- msg:
+					sub.dropped.Store(true)
+					sub.droppedCount.Add(1)
+				default:
+					sub.dropped.Store(true)
+					sub.droppedCount.Add(1)
+				}
+			} else {
+				sub.dropped.Store(true)
+				sub.droppedCount.Add(1)
+			}
 		}
 	}
 }
@@ -791,18 +821,18 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	sub := &sseSubscriber{ch: make(chan string, 32)}
 	s.sseMu.Lock()
 	if len(s.sseSubs) >= 128 {
 		s.sseMu.Unlock()
 		http.Error(w, "too many SSE connections", http.StatusTooManyRequests)
 		return
 	}
-	ch := make(chan string, 32)
-	s.sseSubs[ch] = struct{}{}
+	s.sseSubs[sub] = struct{}{}
 	s.sseMu.Unlock()
 	defer func() {
 		s.sseMu.Lock()
-		delete(s.sseSubs, ch)
+		delete(s.sseSubs, sub)
 		s.sseMu.Unlock()
 	}()
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -814,6 +844,20 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fl.Flush()
+	flushResync := func() bool {
+		if !sub.dropped.Swap(false) {
+			return true
+		}
+		if sub.droppedCount.Swap(0) >= 256 {
+			return false
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if _, err := fmt.Fprintf(w, "event: resync\ndata: {\"type\":\"resync\"}\n\n"); err != nil {
+			return false
+		}
+		fl.Flush()
+		return true
+	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -822,18 +866,24 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.shutdownCh:
 			return
-		case msg := <-ch:
+		case msg := <-sub.ch:
 			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := w.Write([]byte(msg)); err != nil {
 				return
 			}
 			fl.Flush()
+			if !flushResync() {
+				return
+			}
 		case <-ping.C:
 			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
 				return
 			}
 			fl.Flush()
+			if !flushResync() {
+				return
+			}
 		}
 	}
 }

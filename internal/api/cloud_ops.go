@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
@@ -383,9 +384,17 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 	matched := 0
 	missed := 0
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		safeName := path.Base(e.Name)
 		if verr := storage.ValidateSafeFilename(safeName); verr != nil {
 			results = append(results, itemResult{Name: e.Name, DstDir: baseDir, Error: verr.Error()})
+			missed++
+			continue
+		}
+		if hasDotDotSegment(e.Path) {
+			results = append(results, itemResult{Name: e.Name, DstDir: baseDir, Error: "清单路径包含非法穿越段，已拒绝导入"})
 			missed++
 			continue
 		}
@@ -404,7 +413,7 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 		})
 		ir := itemResult{Name: e.Name, DstDir: dstDir, Matched: res.Matched, FileID: res.FileID}
 		if rerr != nil {
-			ir.Error = rerr.Error()
+			ir.Error = engine.SanitizeErrForLog(rerr)
 			missed++
 		} else if res.Matched {
 			matched++
@@ -450,11 +459,23 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 
 	var targets []storage.Entry
 	if len(req.Paths) > 0 {
+		if len(req.Paths) > 500 {
+			return nil, fmt.Errorf("单次秒传导出最多支持 500 个文件路径（当前 %d 个），请分批导出", len(req.Paths))
+		}
+		seenPaths := make(map[string]bool, len(req.Paths))
 		for _, p := range req.Paths {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if hasDotDotSegment(p) {
 				continue
 			}
-			ent, serr := drv.Stat(ctx, p)
+			normP := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/"))
+			if seenPaths[normP] {
+				continue
+			}
+			seenPaths[normP] = true
+			ent, serr := drv.Stat(ctx, normP)
 			if serr == nil && !ent.IsDir {
 				targets = append(targets, ent)
 			}
@@ -466,6 +487,9 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 		}
 		queue := []walkNode{{p: dirPath, depth: 0}}
 		for len(queue) > 0 && len(targets) < 500 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			cur := queue[0]
 			queue = queue[1:]
 			list, lerr := drv.List(ctx, cur.p)
@@ -490,6 +514,9 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 	out := make([]storage.RapidFileEntry, 0, len(targets))
 	baseTrim := strings.TrimRight(path.Clean("/"+strings.TrimPrefix(dirPath, "/")), "/")
 	for _, it := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		relName := it.Name
 		if baseTrim != "" && strings.HasPrefix(it.Path, baseTrim+"/") {
 			relName = strings.TrimPrefix(it.Path, baseTrim+"/")
@@ -503,9 +530,13 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 				if sz <= 0 {
 					sz = it.SizeByte
 				}
-				m, g, herr := storage.CalculateFileHashes(rc, sz)
+				m, g, herr := storage.CalculateFileHashesContext(ctx, rc, sz)
 				_ = rc.Close()
-				if herr == nil {
+				if herr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				} else {
 					md5Hex, gcidHex = m, g
 				}
 			}
@@ -570,7 +601,7 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 		}
 	}
 
-	md5Hex, gcidHex, err := storage.CalculateFileHashes(rc, sz)
+	md5Hex, gcidHex, err := storage.CalculateFileHashesContext(ctx, rc, sz)
 	if err != nil {
 		return nil, err
 	}

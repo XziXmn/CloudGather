@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS file_states (
   PRIMARY KEY (pipeline_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid);
+CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_status ON file_states(pipeline_id, status);
 
 CREATE TABLE IF NOT EXISTS deletion_queue (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +144,7 @@ CREATE TABLE IF NOT EXISTS media_assets (
   updated_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_media_assets_state ON media_assets(state);
+CREATE INDEX IF NOT EXISTS idx_media_assets_state_title ON media_assets(state, title);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS media_assets_fts USING fts5(
   title, original_title, local_path, content='media_assets', content_rowid='rowid'
@@ -350,6 +352,7 @@ CREATE TABLE IF NOT EXISTS subscription_offline_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_sub_offline_sub_updated ON subscription_offline_jobs(subscription_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sub_offline_updated ON subscription_offline_jobs(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS tg_source_channels (
   id              TEXT PRIMARY KEY,
@@ -410,5 +413,6 @@ CREATE TABLE IF NOT EXISTS subscription_history (
   completed_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sub_history_completed ON subscription_history(completed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
