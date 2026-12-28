@@ -174,10 +174,10 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`)
 
-	// Recover stale 'running' rows left over after an ungraceful shutdown/crash.
+	// Recover stale 'running' or 'queued' rows left over after an ungraceful shutdown/crash.
 	now := nowISO()
-	_, _ = d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status='running'`, now)
-	_, _ = d.sql.Exec(`UPDATE pipelines SET status='idle', active_step='' WHERE status='running'`)
+	_, _ = d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status IN ('running', 'queued')`, now)
+	_, _ = d.sql.Exec(`UPDATE pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`)
 	return nil
 }
 

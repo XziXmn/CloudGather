@@ -1986,6 +1986,9 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
 		return preSnap, err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`); err != nil {
+		return preSnap, err
+	}
 	if err := tx.Commit(); err != nil {
 		return preSnap, err
 	}

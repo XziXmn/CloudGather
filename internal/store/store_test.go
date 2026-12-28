@@ -453,3 +453,51 @@ func TestNight7StoreRepoFullCoverage(t *testing.T) {
 		t.Fatalf("GetBackupByID mismatch: %+v err=%v", got, err)
 	}
 }
+
+func TestNASRound8CrashRecoveryRecoversRunningAndQueued(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "r8_crash.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl1, err := db.SavePipeline(Pipeline{Name: "RunP", Enabled: true, SrcStorage: "local-default", DstStorage: "local-default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl2, err := db.SavePipeline(Pipeline{Name: "QueueP", Enabled: true, SrcStorage: "local-default", DstStorage: "local-default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateRun(RunRecord{ID: "r_run", TaskID: pl1.ID, TaskName: pl1.Name, Status: "running", Start: nowISO()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateRun(RunRecord{ID: "r_que", TaskID: pl2.ID, TaskName: pl2.Name, Status: "queued", Start: nowISO()}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.SQL().Exec(`UPDATE pipelines SET status='running', active_step='strm_gen' WHERE id=?`, pl1.ID)
+	_, _ = db.SQL().Exec(`UPDATE pipelines SET status='queued', active_step='wait' WHERE id=?`, pl2.ID)
+	_ = db.Close()
+
+	// Re-open triggers crash recovery
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	runs, err := db2.ListRuns(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if r.Status != "error" || !strings.Contains(r.ErrorMessage, "服务重启") {
+			t.Fatalf("expected stale run %s recovered to error, got %+v", r.ID, r)
+		}
+	}
+	for _, id := range []string{pl1.ID, pl2.ID} {
+		p, err := db2.GetPipeline(id)
+		if err != nil || p.Status != "idle" || p.ActiveStep != "" {
+			t.Fatalf("expected stale pipeline %s reset to idle, got %+v err=%v", id, p, err)
+		}
+	}
+}

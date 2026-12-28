@@ -604,3 +604,68 @@ func TestNASRound6IdentifySmartStrmURLGuardAndWebhookDebounce(t *testing.T) {
 		t.Fatalf("expected no duplicate ext with .{ext}, got %+v", rows2)
 	}
 }
+
+func TestNASRound8IPv6LoginRateLimitAndBackupRestoreResetsStatus(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "r8.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := NewServer(db, dir, nil)
+	h := srv.Handler()
+
+	sys, _ := db.GetSystemSettings()
+	sys.AuthEnabled = true
+	sys.AdminPassword = "R8Test!Password"
+	if err := db.SaveSystemSettings(sys); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 5 failed logins from IPv6 #1 lock only IPv6 #1, NOT IPv6 #2
+	for i := 0; i < 5; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"wrong"}`))
+		req.RemoteAddr = "[2001:db8::1]:12345"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	recLocked := httptest.NewRecorder()
+	reqLocked := httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"R8Test!Password"}`))
+	reqLocked.RemoteAddr = "[2001:db8::1]:22222"
+	h.ServeHTTP(recLocked, reqLocked)
+	if recLocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected IPv6 #1 locked with 429, got %d", recLocked.Code)
+	}
+
+	recOther := httptest.NewRecorder()
+	reqOther := httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"R8Test!Password"}`))
+	reqOther.RemoteAddr = "[2001:db8::2]:54321"
+	h.ServeHTTP(recOther, reqOther)
+	if recOther.Code != http.StatusOK {
+		t.Fatalf("expected IPv6 #2 NOT affected by IPv6 #1 lock, got %d %s", recOther.Code, recOther.Body.String())
+	}
+
+	// 2. Snapshot taken while pipeline is running/queued resets to idle upon RestoreBackup
+	pl, err := db.SavePipeline(store.Pipeline{Name: "SnapRunning", Enabled: true, SrcStorage: "local-default", DstStorage: "local-default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.SQL().Exec(`UPDATE pipelines SET status='running', active_step='strm_gen' WHERE id=?`, pl.ID)
+	snap, err := engine.CreateBackup(db, filepath.Join(dir, "backups"), AppVersion, "while-running")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeletePipeline(pl.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.RestoreBackup(db, srv.Runner, filepath.Join(dir, "backups"), AppVersion, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := db.GetPipeline(pl.ID)
+	if err != nil || restored.Status != "idle" || restored.ActiveStep != "" {
+		t.Fatalf("expected restored pipeline reset to idle, got %+v err=%v", restored, err)
+	}
+}

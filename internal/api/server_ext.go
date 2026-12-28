@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -126,7 +127,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientIP := r.RemoteAddr
-	if host, _, err := strings.Cut(clientIP, ":"); err && host != "" {
+	if host, _, err := net.SplitHostPort(clientIP); err == nil && host != "" {
 		clientIP = host
 	}
 	s.loginMu.Lock()
