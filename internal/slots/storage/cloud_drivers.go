@@ -33,9 +33,10 @@ func parseAnyTimeNs(raw string) int64 {
 		time.RFC1123Z,
 		"2006-01-02 15:04:05",
 		"2006-01-02T15:04:05",
+		"01/02/2006 15:04:05",
 	}
 	for _, layout := range layouts {
-		if layout == "2006-01-02 15:04:05" || layout == "2006-01-02T15:04:05" {
+		if layout == "2006-01-02 15:04:05" || layout == "2006-01-02T15:04:05" || layout == "01/02/2006 15:04:05" {
 			if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
 				return t.UnixNano()
 			}

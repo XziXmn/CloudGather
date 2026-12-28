@@ -97,9 +97,10 @@ func ProcessBDMVFiles(files []storage.Entry) []storage.Entry {
 
 // EncodeURLPath segments path parts cleanly while preserving slashes and handling #, ?, % and Unicode.
 func EncodeURLPath(rawPath string) string {
+	strictReplacer := strings.NewReplacer("&", "%26", "+", "%2B", "=", "%3D", ";", "%3B", ",", "%2C")
 	segs := strings.Split(strings.ReplaceAll(rawPath, "\\", "/"), "/")
 	for i, s := range segs {
-		segs[i] = url.PathEscape(s)
+		segs[i] = strictReplacer.Replace(url.PathEscape(s))
 	}
 	return strings.Join(segs, "/")
 }

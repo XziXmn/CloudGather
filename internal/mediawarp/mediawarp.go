@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -636,6 +637,10 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 
 	target, driverType, rootPath, err := s.resolveCachedURLWithMeta(r.Context(), storageID, relPath, fileID)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "media file not found", http.StatusNotFound)
+			return
+		}
 		http.Error(w, "resolve failed", http.StatusBadGateway)
 		return
 	}

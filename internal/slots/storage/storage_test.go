@@ -363,3 +363,54 @@ func TestNight4WebDAVStreamingAndStat(t *testing.T) {
 		t.Fatalf("expected HEAD fallback stat with non-negative size, got %+v err=%v", headStat, err)
 	}
 }
+
+func TestNASRound1OpenListFieldsStrictEscapeAndNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/fs/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"total": 1,
+					"content": []map[string]any{
+						{"name": "A & B + [4K].mkv", "size": 2048, "is_dir": false, "modified": "12/12/2026 21:42:26", "thumb": "https://img.example/t.jpg"},
+					},
+				},
+			})
+		case "/api/fs/get":
+			var req struct {
+				Path string `json:"path"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if strings.Contains(req.Path, "missing") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "object not found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{"name": "A & B + [4K].mkv", "size": 2048, "modified": "12/12/2026 21:42:26", "thumb": "https://img.example/t.jpg", "raw_url": "https://cdn.example/video.mkv"},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	ol := NewOpenListDriver(store.StorageConfig{Host: srv.URL, Token: "tok", RootPath: "/"})
+	items, err := ol.List(context.Background(), "/")
+	if err != nil || len(items) != 1 || items[0].ThumbURL != "https://img.example/t.jpg" || items[0].MtimeNs == 0 {
+		t.Fatalf("expected thumb & parsed non-ISO mtime from OpenList v4.2, got %+v err=%v", items, err)
+	}
+	st, err := ol.Stat(context.Background(), "/A & B + [4K].mkv")
+	if err != nil || st.ThumbURL != "https://img.example/t.jpg" || st.MtimeNs == 0 {
+		t.Fatalf("expected Stat thumb & mtime, got %+v err=%v", st, err)
+	}
+	if _, _, err := ol.ResolveDirectURL(context.Background(), "/missing.mkv", ""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for OpenList object not found, got %v", err)
+	}
+	if _, err := ol.Stat(context.Background(), "/missing.mkv"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for OpenList Stat missing, got %v", err)
+	}
+	dl := ol.DirectLinkURL("/dir/A & B + [4K].mkv")
+	if strings.Contains(dl, "&") || strings.Contains(dl, "+") || !strings.Contains(dl, "%26") || !strings.Contains(dl, "%2B") {
+		t.Fatalf("expected strict escaping for & and + in DirectLinkURL, got %s", dl)
+	}
+}

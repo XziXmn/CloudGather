@@ -282,6 +282,7 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 					Size     int64  `json:"size"`
 					IsDir    bool   `json:"is_dir"`
 					Modified string `json:"modified"`
+					Thumb    string `json:"thumb"`
 				} `json:"content"`
 			} `json:"data"`
 		}
@@ -310,6 +311,7 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 				Size:     store.FormatBytes(it.Size),
 				Mtime:    it.Modified,
 				MtimeNs:  parseAnyTimeNs(it.Modified),
+				ThumbURL: strings.TrimSpace(it.Thumb),
 				Kind:     DetectKind(it.Name, it.IsDir),
 			})
 		}
@@ -384,22 +386,39 @@ func (o *OpenListDriver) Remove(ctx context.Context, relPaths []string) error {
 
 func (o *OpenListDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 	var resp struct {
-		Code int `json:"code"`
-		Data struct {
-			ID     string `json:"id"`
-			Name   string `json:"name"`
-			Size   int64  `json:"size"`
-			IsDir  bool   `json:"is_dir"`
-			RawURL string `json:"raw_url"`
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			Size     int64  `json:"size"`
+			IsDir    bool   `json:"is_dir"`
+			Modified string `json:"modified"`
+			Thumb    string `json:"thumb"`
+			RawURL   string `json:"raw_url"`
 		} `json:"data"`
 	}
 	if err := o.postJSON(ctx, "/api/fs/get", map[string]any{"path": joinRemote(o.root, relPath)}, &resp); err != nil {
 		return Entry{}, err
 	}
 	if resp.Code != 200 {
-		return Entry{}, fmt.Errorf("openlist stat code %d", resp.Code)
+		if resp.Code == 404 || strings.Contains(strings.ToLower(resp.Message), "not found") {
+			return Entry{}, fmt.Errorf("openlist stat object not found (code=%d): %w", resp.Code, os.ErrNotExist)
+		}
+		return Entry{}, fmt.Errorf("openlist stat code %d: %s", resp.Code, resp.Message)
 	}
-	return Entry{FileID: resp.Data.ID, Name: resp.Data.Name, Path: relPath, IsDir: resp.Data.IsDir, SizeByte: resp.Data.Size, Size: store.FormatBytes(resp.Data.Size), Kind: DetectKind(resp.Data.Name, resp.Data.IsDir)}, nil
+	return Entry{
+		FileID:   resp.Data.ID,
+		Name:     resp.Data.Name,
+		Path:     relPath,
+		IsDir:    resp.Data.IsDir,
+		SizeByte: resp.Data.Size,
+		Size:     store.FormatBytes(resp.Data.Size),
+		Mtime:    resp.Data.Modified,
+		MtimeNs:  parseAnyTimeNs(resp.Data.Modified),
+		ThumbURL: strings.TrimSpace(resp.Data.Thumb),
+		Kind:     DetectKind(resp.Data.Name, resp.Data.IsDir),
+	}, nil
 }
 
 // RefreshDir forces OpenList to bypass cache and refresh the remote directory listing.
@@ -417,9 +436,14 @@ func (o *OpenListDriver) DirectLinkURL(relPath string) string {
 	full := joinRemote(o.root, relPath)
 	segs := strings.Split(full, "/")
 	for i, s := range segs {
-		segs[i] = url.PathEscape(s)
+		segs[i] = escapeStrictPathSeg(s)
 	}
 	return base + "/d" + strings.Join(segs, "/")
+}
+
+func escapeStrictPathSeg(s string) string {
+	esc := url.PathEscape(s)
+	return strings.NewReplacer("&", "%26", "+", "%2B", "=", "%3D", ";", "%3B", ",", "%2C").Replace(esc)
 }
 
 func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
@@ -500,8 +524,9 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 
 func (o *OpenListDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
 	var resp struct {
-		Code int `json:"code"`
-		Data struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
 			RawURL string `json:"raw_url"`
 		} `json:"data"`
 	}
@@ -509,7 +534,10 @@ func (o *OpenListDriver) ResolveDirectURL(ctx context.Context, relPath, fileID s
 		return "", 0, err
 	}
 	if resp.Code != 200 || resp.Data.RawURL == "" {
-		return "", 0, fmt.Errorf("openlist direct url unavailable (code=%d)", resp.Code)
+		if resp.Code == 404 || strings.Contains(strings.ToLower(resp.Message), "not found") {
+			return "", 0, fmt.Errorf("openlist object not found (code=%d): %w", resp.Code, os.ErrNotExist)
+		}
+		return "", 0, fmt.Errorf("openlist direct url unavailable (code=%d): %s", resp.Code, resp.Message)
 	}
 	return resp.Data.RawURL, 10 * time.Minute, nil
 }
