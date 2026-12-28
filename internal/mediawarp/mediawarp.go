@@ -358,11 +358,19 @@ func (s *Service) rememberMediaSource(sourceID, mediaPath string) {
 	s.msMu.Unlock()
 }
 
+func normalizeSubtitleMapKey(raw string) string {
+	ns, p, ok := strings.Cut(raw, "|")
+	if !ok {
+		return strings.ToLower(path.Clean(raw))
+	}
+	return strings.ToLower(strings.TrimSpace(ns)) + "|" + strings.ToLower(path.Clean("/"+strings.TrimPrefix(p, "/")))
+}
+
 func (s *Service) rememberSubtitleOrigPath(rewrittenPath, origPath string) {
 	if rewrittenPath == "" || origPath == "" {
 		return
 	}
-	key := strings.ToLower(path.Clean(rewrittenPath))
+	key := normalizeSubtitleMapKey(rewrittenPath)
 	s.subMu.Lock()
 	if _, exists := s.subPathMap[key]; !exists {
 		s.subOrder = append(s.subOrder, key)
@@ -379,7 +387,7 @@ func (s *Service) rememberSubtitleOrigPath(rewrittenPath, origPath string) {
 }
 
 func (s *Service) lookupSubtitleOrigPath(rewrittenPath string) string {
-	key := strings.ToLower(path.Clean(rewrittenPath))
+	key := normalizeSubtitleMapKey(rewrittenPath)
 	s.subMu.RLock()
 	v := s.subPathMap[key]
 	s.subMu.RUnlock()
@@ -1596,7 +1604,7 @@ func (s *Service) rewriteUpstreamSubtitleTarget(r *http.Request, ns string) (upP
 }
 
 func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
-	ns := strings.ToLower(target.Host)
+	ns := mediaWarpNamespace(target)
 	upPath, upQuery := s.rewriteUpstreamSubtitleTarget(r, ns)
 	normURL := *r.URL
 	normURL.Path = upPath

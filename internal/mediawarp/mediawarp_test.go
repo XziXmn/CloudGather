@@ -1317,3 +1317,186 @@ func TestNASRound3Emby410EncodingAndImagePatterns(t *testing.T) {
 		t.Fatalf("expected hasDotDotSegment to catch ..")
 	}
 }
+
+func TestNASRound7SubtitleNamespaceFallbackDiskCacheAndPathSign(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "mw-cache")
+	srtUTF8 := "1\n00:00:01,000 --> 00:00:03,000\n你好，Cirro 动态字幕！\n"
+	vttSample := "WEBVTT\n\n00:01.000 --> 00:03.500\n<v Alice>Hello WebVTT</v>\n"
+
+	var subHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/emby/Items/77/PlaybackInfo":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"MediaSources":[{"Id":"ms77","Path":"/v/demo.mkv","MediaStreams":[{"Type":"Subtitle","IsExternal":true,"Codec":"subrip","DeliveryUrl":"/emby/Videos/77/ms77/Subtitles/0/Stream.srt?api_key=abc"}]}]}`))
+		case "/emby/Videos/77/ms77/Subtitles/0/Stream.srt":
+			subHits.Add(1)
+			w.Header().Set("Content-Type", "application/x-subrip")
+			_, _ = w.Write([]byte(srtUTF8))
+		case "/emby/Videos/77/ms77/Subtitles/1/Stream.vtt":
+			subHits.Add(1)
+			w.Header().Set("Content-Type", "text/vtt")
+			_, _ = w.Write([]byte(vttSample))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer up.Close()
+
+	db, err := store.Open(filepath.Join(dir, "r7.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mw := store.DefaultMediaWarpSettings()
+	mw.CacheDir = cacheDir
+	mw.SubtitleCacheEnabled = true
+	mw.SubtitleDiskEnabled = true
+	mw.SubtitleMemMaxMB = 8
+	mw.SubtitleDiskMaxMB = 32
+	mw.SubtitleTranscodeEnabled = true
+	mw.SubtitleSRT2ASS = true
+	mw.SubtitleVTT2ASS = true
+	mw.SubtitleRewritePlaybackInfo = true
+	mw.SubtitleCacheTTL = "24h"
+	mw.Prewarm = false
+	_ = db.SaveMediaWarpSettings(mw)
+
+	svc1 := NewService(db)
+	svc1.SetCacheDir(cacheDir)
+	u, _ := url.Parse(up.URL)
+	px1 := httptest.NewServer(svc1.NewProxyHandler(u, mw))
+	defer px1.Close()
+
+	// 1. PlaybackInfo rewrites SRT delivery URL to .ass?_mw_src_ext=srt and stores mapping with full mediaWarpNamespace
+	rPB, err := http.Get(px1.URL + "/emby/Items/77/PlaybackInfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbRaw, _ := io.ReadAll(rPB.Body)
+	_ = rPB.Body.Close()
+	if !strings.Contains(string(pbRaw), "Stream.ass") || !strings.Contains(string(pbRaw), "_mw_src_ext=srt") {
+		t.Fatalf("expected rewritten subtitle url in PlaybackInfo, got %s", string(pbRaw))
+	}
+
+	// 2. Client STRIPS _mw_src_ext query param; namespace fallback MUST resolve original Stream.srt and transcode!
+	rSub1, err := http.Get(px1.URL + "/emby/Videos/77/ms77/Subtitles/0/Stream.ass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subBody1, _ := io.ReadAll(rSub1.Body)
+	_ = rSub1.Body.Close()
+	if rSub1.StatusCode != 200 || rSub1.Header.Get("X-Cirro-Subtitle-Transcoded") != "srt2ass" || rSub1.Header.Get("X-Cirro-Cache") != "MISS" {
+		t.Fatalf("expected 200 srt2ass MISS via namespace fallback, got status=%d trans=%q cache=%q body=%s",
+			rSub1.StatusCode, rSub1.Header.Get("X-Cirro-Subtitle-Transcoded"), rSub1.Header.Get("X-Cirro-Cache"), string(subBody1))
+	}
+	if !strings.Contains(string(subBody1), "你好，Cirro 动态字幕！") {
+		t.Fatalf("transcoded ASS missing dialogue: %s", string(subBody1))
+	}
+
+	// Also verify VTT -> ASS dynamic transcode
+	rVTT, err := http.Get(px1.URL + "/emby/Videos/77/ms77/Subtitles/1/Stream.vtt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vttBody, _ := io.ReadAll(rVTT.Body)
+	_ = rVTT.Body.Close()
+	if rVTT.StatusCode != 200 || rVTT.Header.Get("X-Cirro-Subtitle-Transcoded") != "vtt2ass" || !strings.Contains(string(vttBody), "Hello WebVTT") {
+		t.Fatalf("expected vtt2ass transcode, status=%d trans=%q body=%s", rVTT.StatusCode, rVTT.Header.Get("X-Cirro-Subtitle-Transcoded"), string(vttBody))
+	}
+
+	// 3. Simulated restart: new Service instance hits L2 disk cache (HIT-DISK) without upstream call
+	svc2 := NewService(db)
+	svc2.SetCacheDir(cacheDir)
+	px2 := httptest.NewServer(svc2.NewProxyHandler(u, mw))
+	defer px2.Close()
+	hitsBeforeRestart := subHits.Load()
+	rDisk, err := http.Get(px2.URL + "/emby/Videos/77/ms77/Subtitles/0/Stream.ass?_mw_src_ext=srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rDisk.Body.Close()
+	if rDisk.Header.Get("X-Cirro-Cache") != "HIT-DISK" || subHits.Load() != hitsBeforeRestart {
+		t.Fatalf("expected HIT-DISK after restart without upstream fetch, cache=%q hitsBefore=%d after=%d",
+			rDisk.Header.Get("X-Cirro-Cache"), hitsBeforeRestart, subHits.Load())
+	}
+
+	// 4. Modifying SubtitleASSStyle invalidates fingerprint and triggers fresh transcode
+	mwStyle := mw
+	mwStyle.SubtitleASSStyle = []string{
+		"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+		"Style: Default,Noto Sans,72,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1",
+	}
+	px3 := httptest.NewServer(svc2.NewProxyHandler(u, mwStyle))
+	defer px3.Close()
+	rStyle, err := http.Get(px3.URL + "/emby/Videos/77/ms77/Subtitles/0/Stream.ass?_mw_src_ext=srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	styleBody, _ := io.ReadAll(rStyle.Body)
+	_ = rStyle.Body.Close()
+	if rStyle.Header.Get("X-Cirro-Cache") != "MISS" || !strings.Contains(string(styleBody), "Noto Sans,72") {
+		t.Fatalf("expected style fingerprint change to miss & rebuild ASS, cache=%q", rStyle.Header.Get("X-Cirro-Cache"))
+	}
+
+	// 5. Path-signed /play/s/{exp}/{sig}/path/... & lanBypass + X-Forwarded-For enforcement
+	olMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"raw_url": "https://cdn.example/signed.mkv"}})
+	}))
+	defer olMock.Close()
+	_, _ = db.SaveStorage(store.Storage{
+		ID: "ol_r7", Name: "OL7", DriverType: "openlist", Enabled: true,
+		Config: store.StorageConfig{Host: olMock.URL, Token: "t", RootPath: "/"},
+	})
+	mwSign := mw
+	mwSign.Enabled = true
+	mwSign.SignEnabled = true
+	mwSign.LanBypass = true
+	mwSign.SignSecret = "r7_secret_key"
+	_ = db.SaveMediaWarpSettings(mwSign)
+
+	exp := time.Now().Add(time.Hour).Unix()
+	canon := "/play/path/ol_r7/movies/Demo.mkv"
+	sig := SignPlayPath(mwSign.SignSecret, canon, exp)
+
+	// Valid path-signed from public IP -> 302
+	reqOK := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/play/s/%d/%s/path/ol_r7/movies/Demo.mkv", exp, sig), nil)
+	reqOK.RemoteAddr = "203.0.113.11:4444"
+	recOK := httptest.NewRecorder()
+	svc2.HandlePlay(recOK, reqOK)
+	if recOK.Code != http.StatusFound || recOK.Header().Get("Location") != "https://cdn.example/signed.mkv" {
+		t.Fatalf("expected 302 for valid path-signed URL, got %d %s", recOK.Code, recOK.Header().Get("Location"))
+	}
+
+	// Tampered sig -> 403
+	badSig := sig[:len(sig)-1] + "X"
+	if badSig == sig {
+		badSig = sig[:len(sig)-1] + "Y"
+	}
+	reqBad := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/play/s/%d/%s/path/ol_r7/movies/Demo.mkv", exp, badSig), nil)
+	reqBad.RemoteAddr = "203.0.113.11:4444"
+	recBad := httptest.NewRecorder()
+	svc2.HandlePlay(recBad, reqBad)
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tampered path-signed sig, got %d", recBad.Code)
+	}
+
+	// lanBypass=true + loopback direct -> 302, but with X-Forwarded-For -> 403
+	reqLan := httptest.NewRequest(http.MethodGet, canon, nil)
+	reqLan.RemoteAddr = "127.0.0.1:5555"
+	recLan := httptest.NewRecorder()
+	svc2.HandlePlay(recLan, reqLan)
+	if recLan.Code != http.StatusFound {
+		t.Fatalf("expected 302 for trusted direct LAN with lanBypass=true, got %d", recLan.Code)
+	}
+	reqXFF := httptest.NewRequest(http.MethodGet, canon, nil)
+	reqXFF.RemoteAddr = "127.0.0.1:5555"
+	reqXFF.Header.Set("X-Forwarded-For", "203.0.113.99")
+	recXFF := httptest.NewRecorder()
+	svc2.HandlePlay(recXFF, reqXFF)
+	if recXFF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-Forwarded-For present even on loopback, got %d", recXFF.Code)
+	}
+}
