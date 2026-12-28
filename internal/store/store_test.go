@@ -478,12 +478,25 @@ func TestNASRound8CrashRecoveryRecoversRunningAndQueued(t *testing.T) {
 	_, _ = db.SQL().Exec(`UPDATE pipelines SET status='queued', active_step='wait' WHERE id=?`, pl2.ID)
 	_ = db.Close()
 
-	// Re-open triggers crash recovery
+	// Re-open alone must NOT clobber active runs (read-only CLI/doctor commands may open DB).
 	db2, err := Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db2.Close()
+
+	runsBefore, err := db2.ListRuns(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runsBefore {
+		if r.Status != "running" && r.Status != "queued" {
+			t.Fatalf("Open() unexpectedly mutated active run %s: %+v", r.ID, r)
+		}
+	}
+	if err := db2.RecoverStaleRuns(); err != nil {
+		t.Fatal(err)
+	}
 
 	runs, err := db2.ListRuns(10)
 	if err != nil {

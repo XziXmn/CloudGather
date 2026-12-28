@@ -219,6 +219,9 @@ func runServe(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if err := srv.DB.RecoverStaleRuns(); err != nil {
+		log.Printf("recover stale runs warning: %v", err)
+	}
 	if err := srv.Scheduler.Start(ctx); err != nil {
 		log.Printf("scheduler start warning: %v", err)
 	}
@@ -240,27 +243,32 @@ func runServe(args []string) {
 		}
 	}()
 
+	var serveErr error
 	select {
 	case <-ctx.Done():
 	case err := <-errCh:
+		serveErr = err
 		log.Printf("http server error: %v", err)
 	}
 	// Graceful shutdown order:
-	// 1. Stop accepting new HTTP/SSE/MediaWarp traffic immediately
+	// 1. Stop accepting new HTTP/SSE/MediaWarp traffic and halt triggers immediately
 	srv.BeginShutdown()
+	srv.WebhookDisp.Stop()
+	srv.Scheduler.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		_ = httpSrv.Close()
 	}
 	srv.MediaWarp.StopProxy()
-	// 2. Halt event/cron triggers so no new runs start
-	srv.WebhookDisp.Stop()
-	srv.Scheduler.Stop()
-	// 3. Cancel & wait for active pipeline runs before closing DB
+	// 2. Cancel & wait for active pipeline runs before closing DB
 	runStopCtx, runCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer runCancel()
 	srv.Runner.Shutdown(runStopCtx)
+	if serveErr != nil {
+		_ = srv.DB.Close()
+		os.Exit(1)
+	}
 }
 
 func runMCP(args []string) {

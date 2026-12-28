@@ -57,6 +57,54 @@ func EffectivePlugins(global []store.PluginItem, overrides map[string]map[string
 	return out
 }
 
+func isBlockedWebhookOverrideKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "" {
+		return true
+	}
+	for _, sub := range []string{"host", "url", "proxy", "endpoint", "token", "key", "secret", "password", "auth"} {
+		if strings.Contains(lk, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyWebhookPluginOverrides merges external webhook plugin overrides safely:
+// blocks all credential/URL/proxy/host keys, never enables globally disabled plugins,
+// and ignores unknown plugin IDs.
+func ApplyWebhookPluginOverrides(base map[string]ResolvedPlugin, ov map[string]map[string]any) map[string]ResolvedPlugin {
+	if len(ov) == 0 {
+		return base
+	}
+	out := clonePlugins(base)
+	for k, v := range ov {
+		cur, exists := out[k]
+		if !exists {
+			continue
+		}
+		merged := make(map[string]any, len(cur.Config)+len(v))
+		for ck, cv := range cur.Config {
+			merged[ck] = cv
+		}
+		en := cur.Enabled
+		for ck, cv := range v {
+			if strings.EqualFold(ck, "enabled") {
+				if b, ok := cv.(bool); ok && (!b || cur.Enabled) {
+					en = b
+				}
+				continue
+			}
+			if isBlockedWebhookOverrideKey(ck) {
+				continue
+			}
+			merged[ck] = cv
+		}
+		out[k] = ResolvedPlugin{ID: cur.ID, Enabled: en, Config: merged}
+	}
+	return out
+}
+
 func cfgStr(cfg map[string]any, key, def string) string {
 	if cfg == nil {
 		return def

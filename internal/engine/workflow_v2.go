@@ -266,34 +266,10 @@ func (r *Runner) executeWorkflowV2(
 			}
 		}
 
-		// Apply single-run Webhook overrides after node modifiers (highest priority, merge without wiping existing keys).
+		// Apply single-run Webhook overrides after node modifiers (strictly filtered, never enables disabled plugins).
 		nodeP := p
-		var overridePlugins map[string]map[string]any
 		if overrides != nil {
-			overridePlugins = overrides.Plugins
-			for k, v := range overrides.Plugins {
-				base := nodePlugins[k]
-				merged := make(map[string]any, len(base.Config)+len(v))
-				for ck, cv := range base.Config {
-					merged[ck] = cv
-				}
-				for ck, cv := range v {
-					// Block Webhook overrides from injecting remote hosts, proxies, or credentials.
-					lk := strings.ToLower(strings.TrimSpace(ck))
-					if lk == "host" || lk == "proxyurl" || lk == "proxy_url" || lk == "token" || lk == "apikey" || lk == "api_key" || lk == "secret" || lk == "password" {
-						continue
-					}
-					merged[ck] = cv
-				}
-				en := base.Enabled
-				if b, ok := v["enabled"].(bool); ok {
-					// Allow Webhook to disable an enabled plugin, never re-enable a globally disabled one.
-					if !b || base.Enabled {
-						en = b
-					}
-				}
-				nodePlugins[k] = ResolvedPlugin{ID: k, Enabled: en, Config: merged}
-			}
+			nodePlugins = ApplyWebhookPluginOverrides(nodePlugins, overrides.Plugins)
 			if overrides.MediaSizeMB != nil {
 				nodeP.Filter.MinSize = strconv.Itoa(*overrides.MediaSizeMB)
 				nodeP.Filter.MinUnit = "MB"
@@ -722,20 +698,15 @@ func (r *Runner) executeWorkflowV2(
 					outPath = joinSubpath(outPath, subpath)
 				}
 			}
-			// Inherit defaults from ext_scrape plugin; honor enabled switch & webhook overrides highest.
+			// Inherit defaults from filtered nodePlugins["ext_scrape"]; never bypass global disabled switch.
 			scrapePlug := nodePlugins["ext_scrape"]
-			if _, hasOverride := overridePlugins["ext_scrape"]; !hasOverride && scrapePlug.ID != "" && !scrapePlug.Enabled {
+			if scrapePlug.ID != "" && !scrapePlug.Enabled {
 				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「媒体刮削」已停用，跳过自动刮削节点")
 				continue
 			}
 			scrapeCfg := cloneMap(scrapePlug.Config)
 			for k, v := range node.Config {
 				scrapeCfg[k] = v
-			}
-			if ov, ok := overridePlugins["ext_scrape"]; ok {
-				for k, v := range ov {
-					scrapeCfg[k] = v
-				}
 			}
 			if strings.TrimSpace(cfgStr(scrapeCfg, "source", "")) == "" {
 				scrapeCfg["source"] = cfgNonEmptyStr(map[string]any{"source": p.Metadata.Source}, "source", "tmdb")
@@ -776,18 +747,13 @@ func (r *Runner) executeWorkflowV2(
 				break
 			}
 			compPlug := nodePlugins["ext_complete"]
-			if _, hasOverride := overridePlugins["ext_complete"]; !hasOverride && compPlug.ID != "" && !compPlug.Enabled {
+			if compPlug.ID != "" && !compPlug.Enabled {
 				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「刮削补全」已停用，跳过刮削补全节点")
 				continue
 			}
 			mergedCfg := cloneMap(compPlug.Config)
 			for k, v := range node.Config {
 				mergedCfg[k] = v
-			}
-			if ov, ok := overridePlugins["ext_complete"]; ok {
-				for k, v := range ov {
-					mergedCfg[k] = v
-				}
 			}
 			if strings.TrimSpace(cfgStr(mergedCfg, "source", "")) == "" {
 				mergedCfg["source"] = "tmdb"
@@ -814,18 +780,13 @@ func (r *Runner) executeWorkflowV2(
 				break
 			}
 			zhPlug := nodePlugins["ext_zh"]
-			if _, hasOverride := overridePlugins["ext_zh"]; !hasOverride && zhPlug.ID != "" && !zhPlug.Enabled {
+			if zhPlug.ID != "" && !zhPlug.Enabled {
 				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「元数据汉化」已停用，跳过元数据汉化节点")
 				continue
 			}
 			mergedCfg := cloneMap(zhPlug.Config)
 			for k, v := range node.Config {
 				mergedCfg[k] = v
-			}
-			if ov, ok := overridePlugins["ext_zh"]; ok {
-				for k, v := range ov {
-					mergedCfg[k] = v
-				}
 			}
 			updated, skipped, failed := RunMetadataZhWithDB(ctx, r.db, dstDrv, inPath, sys, mergedCfg, nil)
 			rec.OK += updated

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -276,6 +277,10 @@ func (s *Server) readResource(uri string) (any, error) {
 			return nil, err
 		}
 		mw.SignSecret = ""
+		mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
+		for i := range mw.ProxyInstances {
+			mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)
+		}
 		if s.statsProvider != nil {
 			return map[string]any{"stats": s.statsProvider(), "settings": mw}, nil
 		}
@@ -336,8 +341,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := bus.Principal{ID: client.ID, Name: client.Name, Kind: "ai", Perms: client.Perms}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if r.ContentLength > 4<<20 {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "read error", http.StatusBadRequest)
 		return
 	}

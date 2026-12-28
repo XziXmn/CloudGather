@@ -36,6 +36,7 @@ const AppVersion = "v2.0.0-beta.5"
 type loginFailState struct {
 	count       int
 	lockedUntil time.Time
+	lastFailAt  time.Time
 }
 
 // Server coordinates DB, Bus, Runner, Scheduler, MediaWarp, MCP and embedded Web UI.
@@ -160,6 +161,7 @@ func (s *Server) registerBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "webhook.test", Domain: "webhook", Summary: "模拟测试外部 Webhook 通知内容与任务匹配结果（不实际执行任务）", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"event":{"type":"string"},"path":{"type":"string"},"subpath":{"type":"string"},"pipelineId":{"type":"string"},"storageId":{"type":"string"},"name":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var wp WebhookPayload
 			if err := json.Unmarshal(raw, &wp); err != nil {
@@ -399,9 +401,12 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "audit.undo", Domain: "audit", Summary: "按操作账本 ID 一键撤销变更", Perm: bus.PermRead,
+		ID: "audit.undo", Domain: "audit", Summary: "按操作账本 ID 一键撤销变更（按原操作权限校验）", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			if !p.HasPerm(bus.PermRun) && !p.HasPerm(bus.PermConfig) && !p.HasPerm(bus.PermClean) {
+				return nil, fmt.Errorf("当前密钥权限不足，撤销操作至少需要 run / config / clean 之一")
+			}
 			var in struct{ ID string `json:"id"` }
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -587,7 +592,7 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	return withCORS(s.withAuth(mux))
+	return withCORS(withBodyLimit(s.withAuth(mux)))
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -622,8 +627,26 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func withBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v2/") && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			if r.ContentLength > 4<<20 {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体超过 4MB 上限"})
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func writeResult(w http.ResponseWriter, v any, err error) {
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体超过 4MB 上限"})
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": engine.SanitizeErrForLog(err)})
 		return
 	}
@@ -632,12 +655,12 @@ func writeResult(w http.ResponseWriter, v any, err error) {
 
 func readJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	return json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(dst)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func readJSONOptional(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}
@@ -1476,7 +1499,7 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer r.Body.Close()
-	patchRaw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	patchRaw, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
@@ -1488,7 +1511,7 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	merged, err := mergeMediaWarpPatch(cur, patchRaw)
+	merged, err := mergeMediaWarpPatch(cur, patchRaw, true)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
@@ -1555,11 +1578,14 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	s.msMu.Lock()
 	if err := s.DB.SaveMediaServers(list); err != nil {
+		s.msMu.Unlock()
 		writeResult(w, nil, err)
 		return
 	}
 	saved, err := s.DB.ListMediaServers()
+	s.msMu.Unlock()
 	if err == nil {
 		s.syncProxyWithMediaServers(saved)
 	}
@@ -1858,11 +1884,13 @@ func (s *Server) handleWebhookReset(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
+	s.settingsMu.Lock()
 	sys, _ := s.DB.GetSystemSettings()
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	sys.WebhookToken = "wh_" + hex.EncodeToString(b)
 	_ = s.DB.SaveSystemSettings(sys)
+	s.settingsMu.Unlock()
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "外部回调", "重置了回调安全密钥", "webhook.reset", nil)
 	writeJSON(w, 200, map[string]string{"webhookToken": sys.WebhookToken})
 }

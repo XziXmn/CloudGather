@@ -640,13 +640,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			p.Filter.MinSize = strconv.Itoa(*overrides.MediaSizeMB)
 			p.Filter.MinUnit = "MB"
 		}
-		for k, v := range overrides.Plugins {
-			en := true
-			if b, ok := v["enabled"].(bool); ok {
-				en = b
-			}
-			effPlugins[k] = ResolvedPlugin{ID: k, Enabled: en, Config: v}
-		}
+		effPlugins = ApplyWebhookPluginOverrides(effPlugins, overrides.Plugins)
 	}
 
 	executedLabels := make([]string, 0, len(mods))
@@ -2223,34 +2217,27 @@ func RewriteStrmContents(dirPath, findText, replaceText string) (int, map[string
 func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	storages, _ := db.ListStorages(false)
 	pipelines, _ := db.ListPipelines()
+	for i := range pipelines {
+		pipelines[i] = store.MaskPipelineSecrets(pipelines[i])
+	}
 	runs, _ := db.ListRuns(50)
 	plugins, _ := db.ListPlugins()
 	sys, _ := db.GetSystemSettings()
-	sys.AdminPassword = ""
-	sys.WebhookToken = "[REDACTED]"
-	if sys.TmdbAPIKey != "" {
-		sys.TmdbAPIKey = "[REDACTED]"
-	}
-	if sys.BangumiToken != "" {
-		sys.BangumiToken = "[REDACTED]"
-	}
-	if sys.ProxyURL != "" && strings.Contains(sys.ProxyURL, "@") {
-		sys.ProxyURL = "[REDACTED_PROXY]"
-	}
+	sys = store.SanitizeSystemSettings(sys, "[REDACTED]")
 	for i := range plugins {
 		if plugins[i].Config != nil {
 			plugins[i].Config = store.MaskExtra(plugins[i].Config)
-			if pURL, ok := plugins[i].Config["proxyUrl"].(string); ok && strings.Contains(pURL, "@") {
-				plugins[i].Config["proxyUrl"] = "[REDACTED_PROXY]"
+			if pURL, ok := plugins[i].Config["proxyUrl"].(string); ok && pURL != "" {
+				plugins[i].Config["proxyUrl"] = store.SanitizeURLSecrets(pURL)
 			}
 		}
 		for j := range plugins[i].Fields {
 			k := strings.ToLower(plugins[i].Fields[j].Key)
 			if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
 				plugins[i].Fields[j].Val = ""
-			} else if k == "proxyurl" {
-				if pURL, ok := plugins[i].Fields[j].Val.(string); ok && strings.Contains(pURL, "@") {
-					plugins[i].Fields[j].Val = "[REDACTED_PROXY]"
+			} else if k == "proxyurl" || k == "proxy_url" {
+				if pURL, ok := plugins[i].Fields[j].Val.(string); ok && pURL != "" {
+					plugins[i].Fields[j].Val = store.SanitizeURLSecrets(pURL)
 				}
 			}
 		}
@@ -2263,6 +2250,10 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	}
 	mw, _ := db.GetMediaWarpSettings()
 	mw.SignSecret = "[REDACTED]"
+	mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
+	for i := range mw.ProxyInstances {
+		mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)
+	}
 	payload := map[string]any{
 		"version":      version,
 		"dataDir":      dataDir,

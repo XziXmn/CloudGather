@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -110,6 +111,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct{ Password string `json:"password"` }
 	if err := readJSON(r, &in); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体超过 4MB 上限"})
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": "无效请求"})
 		return
 	}
@@ -130,11 +136,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if host, _, err := net.SplitHostPort(clientIP); err == nil && host != "" {
 		clientIP = host
 	}
+	now := time.Now()
 	s.loginMu.Lock()
-	if st, ok := s.loginFails[clientIP]; ok && time.Now().Before(st.lockedUntil) {
-		s.loginMu.Unlock()
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试次数过多，请 5 分钟后再试"})
-		return
+	if st, ok := s.loginFails[clientIP]; ok {
+		if now.Before(st.lockedUntil) {
+			s.loginMu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试次数过多，请 5 分钟后再试"})
+			return
+		}
+		if !st.lastFailAt.IsZero() && now.Sub(st.lastFailAt) > 15*time.Minute {
+			delete(s.loginFails, clientIP)
+		}
 	}
 	s.loginMu.Unlock()
 
@@ -156,10 +168,32 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginMu.Lock()
+	// Prune expired entries and bound map size to prevent memory exhaustion DoS.
+	if len(s.loginFails) >= 4096 {
+		var oldestIP string
+		var oldestAt time.Time
+		for ip, fst := range s.loginFails {
+			if (fst.lockedUntil.IsZero() || now.After(fst.lockedUntil)) && (fst.lastFailAt.IsZero() || now.Sub(fst.lastFailAt) > 15*time.Minute) {
+				delete(s.loginFails, ip)
+				continue
+			}
+			if oldestIP == "" || fst.lastFailAt.Before(oldestAt) {
+				oldestIP = ip
+				oldestAt = fst.lastFailAt
+			}
+		}
+		if len(s.loginFails) >= 4096 && oldestIP != "" {
+			delete(s.loginFails, oldestIP)
+		}
+	}
 	st := s.loginFails[clientIP]
+	if !st.lastFailAt.IsZero() && now.Sub(st.lastFailAt) > 15*time.Minute {
+		st.count = 0
+	}
 	st.count++
+	st.lastFailAt = now
 	if st.count >= 5 {
-		st.lockedUntil = time.Now().Add(5 * time.Minute)
+		st.lockedUntil = now.Add(5 * time.Minute)
 		st.count = 0
 	}
 	s.loginFails[clientIP] = st
@@ -188,6 +222,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -291,11 +326,18 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "storage.save", Domain: "storage", Summary: "创建或更新存储连接", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string"},"config":{"type":"object"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string"},"enabled":{"type":"boolean"},"config":{"type":"object"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var rawMap map[string]json.RawMessage
+			_ = json.Unmarshal(raw, &rawMap)
 			var in store.Storage
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if in.ID == "" {
+				if _, hasEnabled := rawMap["enabled"]; !hasEnabled {
+					in.Enabled = true
+				}
 			}
 			if in.Config.RootPath == "" && in.RootPath != "" {
 				in.Config.RootPath = in.RootPath
@@ -303,7 +345,21 @@ func (s *Server) registerExtendedBusOps() {
 			if in.Config.Host == "" && in.Host != "" {
 				in.Config.Host = in.Host
 			}
+			var prev *store.Storage
+			if in.ID != "" {
+				if pv, gerr := s.DB.GetStorage(in.ID, true); gerr == nil {
+					prev = &pv
+				}
+			}
 			if p.Kind != "human" && strings.EqualFold(in.DriverType, "local") {
+				if prev == nil || !strings.EqualFold(prev.DriverType, "local") {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端新建本地目录存储或挂载宿主机目录")
+				}
+				cleanNew := filepath.Clean(strings.TrimSpace(in.Config.RootPath))
+				cleanPrev := filepath.Clean(strings.TrimSpace(prev.Config.RootPath))
+				if cleanNew != cleanPrev {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改本地存储挂载根目录")
+				}
 				absTarget, aerr := filepath.Abs(in.Config.RootPath)
 				absData, derr := filepath.Abs(s.DataDir)
 				if aerr == nil && derr == nil {
@@ -318,10 +374,8 @@ func (s *Server) registerExtendedBusOps() {
 			if p.Kind != "human" && in.Config.Extra != nil {
 				protectedBaseKeys := []string{"api_base", "account_base", "web_api_base", "login_api_base", "external_share_url"}
 				var prevExtra map[string]any
-				if in.ID != "" {
-					if prev, gerr := s.DB.GetStorage(in.ID, true); gerr == nil {
-						prevExtra = prev.Config.Extra
-					}
+				if prev != nil {
+					prevExtra = prev.Config.Extra
 				}
 				for _, bk := range protectedBaseKeys {
 					nv, has := in.Config.Extra[bk]
@@ -343,6 +397,7 @@ func (s *Server) registerExtendedBusOps() {
 			saved, err := s.DB.SaveStorage(in)
 			if err == nil {
 				s.MediaWarp.InvalidateStorage(saved.ID)
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "保存了存储连接「"+saved.Name+"」", "storage.save", nil)
 			}
 			return saved, err
 		},
@@ -432,7 +487,11 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]bool{"ok": true}, drv.Mkdir(ctx, in.Path)
+			if err := drv.Mkdir(ctx, in.Path); err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", "创建了目录："+in.Path, "fs.mkdir", nil)
+			return map[string]bool{"ok": true}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -453,7 +512,11 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]bool{"ok": true}, drv.Rename(ctx, in.Path, in.NewName)
+			if err := drv.Rename(ctx, in.Path, in.NewName); err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("重命名 %s → %s", in.Path, in.NewName), "fs.rename", nil)
+			return map[string]bool{"ok": true}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -488,6 +551,7 @@ func (s *Server) registerExtendedBusOps() {
 					return nil, err
 				}
 			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(in.Paths), cleanDst), "fs.move", nil)
 			return map[string]any{"moved": len(in.Paths)}, nil
 		},
 	})
@@ -544,7 +608,7 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.rename_preview", Domain: "fs", Summary: "预览 4 模式批量重命名结果", Perm: bus.PermRead,
-		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"},"pickedTitle":{"type":"string"},"pickedOriginalTitle":{"type":"string"},"pickedYear":{"type":"string"},"pickedTmdbId":{"type":"integer"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object","required":["id","name","path"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"}}}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"},"pickedTitle":{"type":"string"},"pickedOriginalTitle":{"type":"string"},"pickedYear":{"type":"string"},"pickedTmdbId":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var req engine.RenameRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
@@ -555,12 +619,13 @@ func (s *Server) registerExtendedBusOps() {
 					return nil, fmt.Errorf("正则表达式无效：%w", err)
 				}
 			}
+			s.enrichRenameEpisodeTitles(ctx, &req)
 			return engine.ComputeRenamePreview(req), nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "fs.rename_apply", Domain: "fs", Summary: "执行批量重命名事务（支持一键撤销）", Perm: bus.PermClean,
-		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object"}},"skipIds":{"type":"array","items":{"type":"string"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"},"pickedTitle":{"type":"string"},"pickedOriginalTitle":{"type":"string"},"pickedYear":{"type":"string"},"pickedTmdbId":{"type":"integer"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dirPath","mode","files"],"properties":{"storageId":{"type":"string"},"dirPath":{"type":"string"},"mode":{"type":"string","enum":["meta","template","regex","seq"]},"files":{"type":"array","items":{"type":"object","required":["id","name","path"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"path":{"type":"string"}}}},"skipIds":{"type":"array","items":{"type":"string"}},"template":{"type":"string"},"regexFind":{"type":"string"},"regexRep":{"type":"string"},"seqPrefix":{"type":"string"},"seqSuffix":{"type":"string"},"seqStart":{"type":"integer"},"seqStep":{"type":"integer"},"seqPad":{"type":"integer"},"pickedTitle":{"type":"string"},"pickedOriginalTitle":{"type":"string"},"pickedYear":{"type":"string"},"pickedTmdbId":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var req engine.RenameRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
@@ -643,6 +708,8 @@ func (s *Server) registerExtendedBusOps() {
 			saved, err := s.DB.SavePipeline(pl)
 			_ = s.Scheduler.Reload()
 			if err == nil {
+				saved = store.MaskPipelineSecrets(saved)
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", fmt.Sprintf("%s了任务「%s」", map[bool]string{true: "启用", false: "暂停"}[saved.Enabled], saved.Name), "pipeline.toggle", nil)
 				s.Broadcast("pipeline", saved)
 			}
 			return saved, err
@@ -741,7 +808,11 @@ func (s *Server) registerExtendedBusOps() {
 	s.Bus.Register(bus.Operation{
 		ID: "logs.clear", Domain: "log", Summary: "清空实时运行日志显示", Perm: bus.PermClean,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return map[string]bool{"ok": true}, s.DB.ClearLogs()
+			if err := s.DB.ClearLogs(); err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "运行日志", "清空了实时运行日志", "logs.clear", nil)
+			return map[string]bool{"ok": true}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -752,7 +823,11 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return map[string]bool{"ok": true}, s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略")
+			if err := s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"); err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "待清理队列", fmt.Sprintf("忽略了待清理项 #%d", in.ID), "cleanup.dismiss", nil)
+			return map[string]bool{"ok": true}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -775,7 +850,22 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 STRM 代理、多端口播放反代、图片/字幕缓存与动态转码配置（支持局部字段更新）", Perm: bus.PermConfig,
+		ID: "mediawarp.get", Domain: "mediawarp", Summary: "读取脱敏后的 MediaWarp（302 播放/反代/缓存/字幕）配置与统计", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			mw, err := s.DB.GetMediaWarpSettings()
+			if err != nil {
+				return nil, err
+			}
+			mw.SignSecret = ""
+			mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
+			for i := range mw.ProxyInstances {
+				mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)
+			}
+			return map[string]any{"settings": mw, "stats": s.MediaWarp.Stats()}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 STRM 代理、多端口播放反代、图片/字幕缓存与动态转码配置（AI 仅可调整安全参数）", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"signEnabled":{"type":"boolean"},"ttl":{"type":"string"},"lanBypass":{"type":"boolean"},"linkMode":{"type":"string","enum":["fileid","path"]},"baseUrl":{"type":"string"},"strmFinalUrl":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyBind":{"type":"string"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"pathMappings":{"type":"array","items":{"type":"object","properties":{"serverPrefix":{"type":"string"},"storageId":{"type":"string"},"storagePrefix":{"type":"string"}}}},"proxyInstances":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"bind":{"type":"string"},"port":{"type":"integer"},"mediaServerId":{"type":"string"},"upstream":{"type":"string"},"serverType":{"type":"string"}}}},"disableTranscode":{"type":"boolean"},"forceDirectPlay":{"type":"boolean"},"prewarm":{"type":"boolean"},"infuseIsoFix":{"type":"boolean"},"clientFilterMode":{"type":"string","enum":["off","whitelist","blacklist"]},"clientFilterList":{"type":"array","items":{"type":"string"}},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageMemMaxMb":{"type":"integer"},"imageDiskEnabled":{"type":"boolean"},"imageDiskMaxMb":{"type":"integer"},"imageOriginal":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleCacheTtl":{"type":"string"},"subtitleMemMaxMb":{"type":"integer"},"subtitleDiskEnabled":{"type":"boolean"},"subtitleDiskMaxMb":{"type":"integer"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"},"subtitleRewritePlaybackInfo":{"type":"boolean"},"subtitleAssStyle":{"type":"array","items":{"type":"string"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			s.mwMu.Lock()
@@ -784,7 +874,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			merged, err := mergeMediaWarpPatch(cur, raw)
+			merged, err := mergeMediaWarpPatch(cur, raw, p.Kind == "human")
 			if err != nil {
 				return nil, err
 			}
@@ -912,22 +1002,12 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "settings.get", Domain: "system", Summary: "读取全局脱敏系统设置", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			sys, err := s.DB.GetSystemSettings()
-			sys.AdminPassword = ""
-			sys.TmdbAPIKey = ""
-			sys.BangumiToken = ""
-			sys.FanartAPIKey = ""
-			sys.MetaAIAPIKey = ""
-			sys.TgBridgeToken = ""
-			sys.TgIngestSecret = ""
-			sys.NotifyTGBotToken = ""
-			sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
-			sys.WebhookToken = "[REDACTED]"
-			return sys, err
+			return store.SanitizeSystemSettings(sys, ""), err
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "settings.update", Domain: "system", Summary: "局部更新全局系统设置（留空保留敏感密钥）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"schedulerRunning":{"type":"boolean"},"maxRetries":{"type":"integer"},"strmRootDir":{"type":"string"},"mediaExts":{"type":"array","items":{"type":"string"}},"copyExts":{"type":"array","items":{"type":"string"}},"urlEncode":{"type":"boolean"},"tmdbLang":{"type":"string"},"proxyUrl":{"type":"string"},"webhookDebounceSec":{"type":"integer"},"webhookDelaySec":{"type":"integer"}}}`),
+		ID: "settings.update", Domain: "system", Summary: "局部更新全局系统设置（留空保留敏感密钥，AI 禁止修改出站地址与代理）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"schedulerRunning":{"type":"boolean"},"maxRetries":{"type":"integer"},"mediaExts":{"type":"array","items":{"type":"string"}},"copyExts":{"type":"array","items":{"type":"string"}},"urlEncode":{"type":"boolean"},"tmdbLang":{"type":"string"},"webhookDebounceSec":{"type":"integer"},"webhookDelaySec":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var patch map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &patch); err != nil {
@@ -947,8 +1027,16 @@ func (s *Server) registerExtendedBusOps() {
 				if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "authEnabled") || strings.EqualFold(k, "webhookToken") ||
 					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") ||
 					(p.Kind != "human" && (strings.EqualFold(k, "hgemeScriptPath") || strings.EqualFold(k, "tgBridgeUrl") ||
-						strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") || strings.EqualFold(k, "metaAiBaseUrl"))) {
+						strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") || strings.EqualFold(k, "metaAiBaseUrl") || strings.EqualFold(k, "proxyUrl"))) {
 					continue
+				}
+				if strings.EqualFold(k, "proxyUrl") {
+					var sv string
+					if err := json.Unmarshal(v, &sv); err == nil {
+						if strings.Contains(sv, "<redacted>") || strings.Contains(sv, "[REDACTED") || (prev.ProxyURL != "" && sv == store.SanitizeURLSecrets(prev.ProxyURL)) {
+							continue
+						}
+					}
 				}
 				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") || strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") ||
 					strings.EqualFold(k, "tgBridgeToken") || strings.EqualFold(k, "tgIngestSecret") || strings.EqualFold(k, "notifyTgBotToken") {
@@ -983,17 +1071,7 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "系统设置", "更新了全局系统设置", "settings.update", nil)
-			in.AdminPassword = ""
-			in.TmdbAPIKey = ""
-			in.BangumiToken = ""
-			in.FanartAPIKey = ""
-			in.MetaAIAPIKey = ""
-			in.TgBridgeToken = ""
-			in.TgIngestSecret = ""
-			in.NotifyTGBotToken = ""
-			in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
-			in.WebhookToken = "[REDACTED]"
-			return in, nil
+			return store.SanitizeSystemSettings(in, ""), nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -1006,10 +1084,13 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			s.msMu.Lock()
 			if err := s.DB.SaveMediaServers(in.Servers); err != nil {
+				s.msMu.Unlock()
 				return nil, err
 			}
 			saved, err := s.DB.ListMediaServers()
+			s.msMu.Unlock()
 			if err == nil {
 				s.syncProxyWithMediaServers(saved)
 			}
@@ -1115,7 +1196,7 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	return map[string]any{"applied": len(applied), "auditId": aid}, nil
 }
 
-func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage) (store.MediaWarpSettings, error) {
+func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, allowPrivileged bool) (store.MediaWarpSettings, error) {
 	baseJSON, err := json.Marshal(cur)
 	if err != nil {
 		return cur, err
@@ -1132,6 +1213,19 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage) 
 		// Never allow clients/AI to overwrite the internal HMAC signSecret via partial patch.
 		if strings.EqualFold(k, "signSecret") {
 			continue
+		}
+		if !allowPrivileged {
+			if strings.EqualFold(k, "proxyBind") || strings.EqualFold(k, "proxyPort") ||
+				strings.EqualFold(k, "proxyUpstream") || strings.EqualFold(k, "proxyInstances") ||
+				strings.EqualFold(k, "cacheDir") || strings.EqualFold(k, "signEnabled") ||
+				strings.EqualFold(k, "lanBypass") || strings.EqualFold(k, "baseUrl") {
+				continue
+			}
+		}
+		for mk := range merged {
+			if strings.EqualFold(mk, k) && mk != k {
+				delete(merged, mk)
+			}
 		}
 		merged[k] = v
 	}

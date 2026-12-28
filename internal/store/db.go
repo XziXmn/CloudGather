@@ -181,11 +181,20 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
 
-	// Recover stale 'running' or 'queued' rows left over after an ungraceful shutdown/crash.
-	now := nowISO()
-	_, _ = d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status IN ('running', 'queued')`, now)
-	_, _ = d.sql.Exec(`UPDATE pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`)
+	// Recover stale running/queued rows only via explicit db.RecoverStaleRuns() called by runServe
+	// so read-only commands (doctor/cli/mcp) never clobber an active cirro serve instance.
 	return nil
+}
+
+// RecoverStaleRuns marks orphaned 'running' or 'queued' rows as interrupted on daemon startup.
+func (d *DB) RecoverStaleRuns() error {
+	now := nowISO()
+	_, err1 := d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status IN ('running', 'queued')`, now)
+	_, err2 := d.sql.Exec(`UPDATE pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`)
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 // Close closes the underlying SQLite connection.
@@ -420,6 +429,45 @@ func MaskPipelineSecrets(p Pipeline) Pipeline {
 		p.Workflow = &wfCopy
 	}
 	return p
+}
+
+// SanitizeEndpointURL strips userinfo, query, and path tokens from webhook/notification endpoints.
+func SanitizeEndpointURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	return u.Scheme + "://" + u.Host + "/<redacted>"
+}
+
+// SanitizeSystemSettings returns a copy of sys with all secrets and sensitive endpoint URLs redacted.
+// secretPlaceholder is used for non-empty secret fields (e.g. "[REDACTED]" for diagnostics, "" for API/MCP).
+func SanitizeSystemSettings(sys SystemSettings, secretPlaceholder string) SystemSettings {
+	redact := func(v string) string {
+		if strings.TrimSpace(v) == "" {
+			return ""
+		}
+		return secretPlaceholder
+	}
+	sys.AdminPassword = ""
+	sys.WebhookToken = "[REDACTED]"
+	sys.TmdbAPIKey = redact(sys.TmdbAPIKey)
+	sys.BangumiToken = redact(sys.BangumiToken)
+	sys.FanartAPIKey = redact(sys.FanartAPIKey)
+	sys.MetaAIAPIKey = redact(sys.MetaAIAPIKey)
+	sys.TgBridgeToken = redact(sys.TgBridgeToken)
+	sys.TgIngestSecret = redact(sys.TgIngestSecret)
+	sys.NotifyTGBotToken = redact(sys.NotifyTGBotToken)
+	sys.ProxyURL = SanitizeURLSecrets(sys.ProxyURL)
+	sys.TgBridgeURL = SanitizeURLSecrets(sys.TgBridgeURL)
+	sys.MetaAIBaseURL = SanitizeURLSecrets(sys.MetaAIBaseURL)
+	sys.NotifyWebhookURL = SanitizeEndpointURL(sys.NotifyWebhookURL)
+	sys.NotifyMuseURL = SanitizeEndpointURL(sys.NotifyMuseURL)
+	return sys
 }
 
 // MergeExtraSecrets preserves existing secret keys in Extra when incoming omits or blanks them.
