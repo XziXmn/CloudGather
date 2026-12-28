@@ -47,6 +47,7 @@ export function App() {
     cleanupQueue,
     systemSettings,
     backendOnline,
+    refreshBootstrap,
   } = useApp()
 
   const hasCleanupDot = cleanupQueue.some(c => {
@@ -164,12 +165,19 @@ export function App() {
               />
             </span>
             {!backendOnline && (
-              <span
-                title="未连接到后端服务，当前展示为本地演示数据"
-                className="hidden rounded-md border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[11px] font-medium warning-text sm:inline-flex"
+              <button
+                type="button"
+                title="未连接到后端服务，当前展示为本地演示数据，点击尝试重连"
+                onClick={() => {
+                  void refreshBootstrap().then(ok => {
+                    if (ok) toast.success('已重新连接后端服务')
+                    else toast.error('暂无法连接后端服务')
+                  })
+                }}
+                className="inline-flex shrink-0 whitespace-nowrap rounded-md border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text hover:opacity-85 sm:text-[11px]"
               >
                 演示模式
-              </span>
+              </button>
             )}
           </div>
 

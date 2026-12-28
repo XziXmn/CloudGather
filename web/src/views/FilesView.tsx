@@ -89,6 +89,7 @@ export function FilesView() {
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
   const [fsBusy, setFsBusy] = useState<'' | 'mkdir' | 'rename' | 'move' | 'delete'>('')
+  const [runningDirBusy, setRunningDirBusy] = useState(false)
 
   // Cloud Offline Download Dialog
   const [offlineOpen, setOfflineOpen] = useState(false)
@@ -282,13 +283,13 @@ export function FilesView() {
     setSelected(new Set())
   }, [])
 
-  const reloadLiveDir = React.useCallback(() => {
-    if (!backendOnline || !storageId || !storages.some(s => s.id === storageId)) return
+  const reloadLiveDir = React.useCallback((): Promise<void> => {
+    if (!backendOnline || !storageId || !storages.some(s => s.id === storageId)) return Promise.resolve()
     const reqId = ++listReqRef.current
     const p = '/' + pathSegs.join('/')
     setDirLoading(true)
     setDirError('')
-    api.listFiles(storageId, p)
+    return api.listFiles(storageId, p)
       .then(list => {
         if (listReqRef.current !== reqId) return
         const nextList = list || []
@@ -309,8 +310,13 @@ export function FilesView() {
       })
   }, [backendOnline, storageId, storages, pathSegs])
 
+  const reloadLiveDirRef = React.useRef(reloadLiveDir)
+  reloadLiveDirRef.current = reloadLiveDir
+  const curLocationRef = React.useRef(`${storageId}:${pathSegs.join('/')}`)
+  curLocationRef.current = `${storageId}:${pathSegs.join('/')}`
+
   React.useEffect(() => {
-    reloadLiveDir()
+    void reloadLiveDir()
   }, [reloadLiveDir])
 
   // Batch Rename Workbench
@@ -345,6 +351,8 @@ export function FilesView() {
       toast.warning('当前勾选项不包含视频文件，已为你切换至本目录全部视频')
     }
     setRnSkipped(new Set())
+    setIdQuery('')
+    setIdYear('')
     setPickedMeta(null)
     setIdResults([])
     setIdSearched(false)
@@ -404,6 +412,7 @@ export function FilesView() {
   }
 
   const selectedKey = [...selected].sort().join('|')
+  const skipKey = [...rnSkipped].sort().join('|')
   const rawSig = rawItems.map(f => `${f.id}:${f.name}:${f.path || ''}`).join('|')
 
   React.useEffect(() => {
@@ -432,7 +441,7 @@ export function FilesView() {
         })
     }, 180)
     return () => clearTimeout(timer)
-  }, [renameOpen, backendOnline, storageId, pathSegs, selectedKey, rawSig, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, regexError])
+  }, [renameOpen, backendOnline, storageId, pathSegs, selectedKey, skipKey, rawSig, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, regexError])
 
   // Narrow selected IDs to currently visible rows whenever filter or directory contents change.
   React.useEffect(() => {
@@ -509,10 +518,17 @@ export function FilesView() {
         seq += Math.max(1, Number(rnStep) || 1)
         next = `${rnPrefix}${String(cur).padStart(Math.max(1, Number(rnPad) || 2), '0')}${rnSeqSuffix}${ext}`
       }
-      seen.set(next.toLowerCase(), (seen.get(next.toLowerCase()) || 0) + 1)
+      if (rnSkipped.has(f.id)) {
+        seen.set(f.name.toLowerCase(), (seen.get(f.name.toLowerCase()) || 0) + 1)
+      } else {
+        seen.set(next.toLowerCase(), (seen.get(next.toLowerCase()) || 0) + 1)
+      }
       return { id: f.id, path: f.path || '/' + [...pathSegs, f.name].join('/'), oldName: f.name, newName: next }
     })
-    return rows.map(r => ({ ...r, conflict: (seen.get(r.newName.toLowerCase()) || 0) > 1 }))
+    return rows.map(r => ({
+      ...r,
+      conflict: !rnSkipped.has(r.id) && (seen.get(r.newName.toLowerCase()) || 0) > 1,
+    }))
   }
 
   if (renameOpen) {
@@ -523,16 +539,20 @@ export function FilesView() {
     const applyRename = async () => {
       if (applyingRename || previewPending || previewError || regexError) return
       if (backendOnline) {
+        const appliedLoc = `${storageId}:${pathSegs.join('/')}`
         setApplyingRename(true)
         try {
           const res = await api.renameApply(curRenamePayload())
-          reloadLiveDir()
+          setSelected(new Set())
+          await reloadLiveDir()
           setRenameOpen(false)
           const undo = async () => {
             if (!res?.auditId) return
             try {
               await api.undoAudit(res.auditId)
-              reloadLiveDir()
+              if (curLocationRef.current === appliedLoc) {
+                await reloadLiveDirRef.current()
+              }
               toast.success('已撤销批量重命名')
             } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
           }
@@ -557,6 +577,7 @@ export function FilesView() {
         toast.success('已撤销批量重命名')
       }
       addAudit(`批量重命名「${pathSegs[pathSegs.length - 1] || '当前目录'}」（${applyList.length} 项）`, curStorageName, true, undo)
+      setSelected(new Set())
       setRenameOpen(false)
       toast.success(`已重命名 ${applyList.length} 个文件`, {
         action: { label: '一键撤销', onClick: undo },
@@ -574,20 +595,22 @@ export function FilesView() {
               批量重命名 · {curStorageName} / {pathSegs.join(' / ') || '根目录'}
             </h1>
           </div>
-          <KTabs
-            value={rnMode}
-            onValueChange={setRnMode}
-            items={[
-              { value: 'meta', label: '影片匹配' },
-              { value: 'template', label: '模板命名' },
-              { value: 'regex', label: '正则替换' },
-              { value: 'seq', label: '顺序命名' },
-            ]}
-          />
+          <div className="max-w-full overflow-x-auto pb-0.5">
+            <KTabs
+              value={rnMode}
+              onValueChange={setRnMode}
+              items={[
+                { value: 'meta', label: '影片匹配' },
+                { value: 'template', label: '模板命名' },
+                { value: 'regex', label: '正则替换' },
+                { value: 'seq', label: '顺序命名' },
+              ]}
+            />
+          </div>
         </div>
 
         <div className="soft-card grid overflow-hidden md:grid-cols-[310px_minmax(0,1fr)]">
-          <div className="space-y-4 border-b border-border bg-subtle p-5 md:border-b-0 md:border-r">
+          <div className="min-w-0 space-y-4 border-b border-border bg-subtle p-5 md:border-b-0 md:border-r">
             {rnMode === 'meta' && (
               <>
                 <div className="space-y-1">
@@ -859,7 +882,6 @@ export function FilesView() {
                     <div className="pt-1">
                       <KCheckbox
                         checked={checked}
-                        disabled={p.conflict}
                         aria-label={`包含 ${p.oldName}`}
                         onCheckedChange={() =>
                           setRnSkipped(prev => {
@@ -1061,15 +1083,20 @@ export function FilesView() {
               <KButton
                 variant="outline"
                 size="sm"
+                disabled={runningDirBusy}
                 onClick={async () => {
+                  if (runningDirBusy) return
                   const sub = curPath.replace((matchedTask.srcPath || '').replace(/\/+$/, ''), '').replace(/^\//, '')
                   if (backendOnline) {
-                    try { await api.runPipeline(matchedTask.id, { subpath: sub }) } catch (e: any) { toast.error(e.message); return }
+                    setRunningDirBusy(true)
+                    try { await api.runPipeline(matchedTask.id, { subpath: sub }) }
+                    catch (e: any) { toast.error(e.message); return }
+                    finally { setRunningDirBusy(false) }
                   }
                   toast.success(`已运行「${matchedTask.name}」当前目录`)
                 }}
               >
-                运行当前目录
+                {runningDirBusy ? '启动中...' : '运行当前目录'}
               </KButton>
             ) : null
           })()}
@@ -1312,6 +1339,7 @@ export function FilesView() {
                         variant="ghost"
                         size="icon"
                         title="复制 STRM 地址"
+                        aria-label={`复制 ${f.name} 的 STRM 地址`}
                         onClick={async () => {
                           const fullPath = f.path || '/' + [...pathSegs, f.name].join('/')
                           if (backendOnline) {
@@ -1364,25 +1392,21 @@ export function FilesView() {
               return (
                 <div
                   key={f.id}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      if (f.isDir) enterDir([...pathSegs, f.name])
-                      else setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })
-                    }
-                  }}
-                  onClick={() => f.isDir ? enterDir([...pathSegs, f.name]) : setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })}
                   className={cn(
-                    'relative flex cursor-pointer flex-col gap-2 rounded-xl border bg-subtle p-3 text-left transition-colors hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                    'relative flex flex-col gap-2 rounded-xl border bg-subtle p-3 text-left transition-colors hover:border-primary/40',
                     checked ? 'border-primary bg-primary-soft/40' : 'border-border',
                   )}
                 >
-                  <div className="absolute left-2.5 top-2.5 z-10 rounded bg-card/85 p-0.5 backdrop-blur-sm" onClick={e => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    aria-label={f.isDir ? `打开文件夹 ${f.name}` : `选择文件 ${f.name}`}
+                    onClick={() => f.isDir ? enterDir([...pathSegs, f.name]) : setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })}
+                    className="absolute inset-0 z-0 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                  />
+                  <div className="absolute left-2.5 top-2.5 z-10 rounded bg-card/85 p-0.5 backdrop-blur-sm">
                     <KCheckbox checked={checked} aria-label={`选择 ${f.name}`} onCheckedChange={() => setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })} />
                   </div>
-                  <div className="grid h-20 place-items-center overflow-hidden rounded-lg bg-card text-muted-foreground">
+                  <div className="pointer-events-none relative z-[1] grid h-20 place-items-center overflow-hidden rounded-lg bg-card text-muted-foreground">
                     {f.thumbUrl && !brokenThumbs.has(f.thumbUrl) ? (
                       <img
                         src={f.thumbUrl}
@@ -1399,8 +1423,8 @@ export function FilesView() {
                       <IconSubtitle className="h-6 w-6 text-muted-foreground" />
                     )}
                   </div>
-                  <span className="truncate text-[13px] font-medium text-foreground">{f.name}</span>
-                  <span className="text-[11.5px] text-muted-foreground num">{f.size} · {f.mtime}</span>
+                  <span className="pointer-events-none relative z-[1] truncate text-[13px] font-medium text-foreground">{f.name}</span>
+                  <span className="pointer-events-none relative z-[1] text-[11.5px] text-muted-foreground num">{f.size} · {f.mtime}</span>
                 </div>
               )
             })}
@@ -1416,7 +1440,7 @@ export function FilesView() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 12 }}
             transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-            className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 shadow-xl sm:bottom-6 sm:gap-2 sm:px-4"
+            className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-card px-3.5 py-2 shadow-xl sm:bottom-6 sm:flex-nowrap sm:gap-2 sm:rounded-full sm:px-4 sm:py-1.5 sm:whitespace-nowrap"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
             {selected.size === 1 && (

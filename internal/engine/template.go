@@ -461,6 +461,10 @@ type RenameRequest struct {
 func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 	rows := make([]RenamePreviewRow, 0, len(req.Files))
 	seen := make(map[string]int)
+	skipSet := make(map[string]bool, len(req.SkipIDs))
+	for _, sid := range req.SkipIDs {
+		skipSet[sid] = true
+	}
 	seq := req.SeqStart
 	if seq < 0 {
 		seq = 0
@@ -577,10 +581,17 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		if next == "" {
 			next = f.Name
 		}
-		seen[strings.ToLower(next)]++
+		if skipSet[f.ID] {
+			seen[strings.ToLower(f.Name)]++
+		} else {
+			seen[strings.ToLower(next)]++
+		}
 		rows = append(rows, RenamePreviewRow{ID: f.ID, Path: f.Path, OldName: f.Name, NewName: next})
 	}
 	for i := range rows {
+		if skipSet[rows[i].ID] {
+			continue
+		}
 		if seen[strings.ToLower(rows[i].NewName)] > 1 {
 			rows[i].Conflict = true
 		}

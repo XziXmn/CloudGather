@@ -310,34 +310,26 @@ export function PluginsView() {
     return (
       <div
         key={ext.id}
-        role="button"
-        tabIndex={0}
-        aria-label={`配置插件 ${ext.name}`}
-        onKeyDown={e => {
-          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault()
-            if (isAudit) setTab('audit')
-            else setActiveExtDraft(JSON.parse(JSON.stringify(ext)))
-          }
-        }}
-        onClick={() => {
-          if (isAudit) {
-            setTab('audit')
-          } else {
-            setActiveExtDraft(JSON.parse(JSON.stringify(ext)))
-          }
-        }}
         className={cn(
-          'task-card flex cursor-pointer flex-col justify-between gap-3 p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+          'task-card relative flex flex-col justify-between gap-3 p-4 transition-colors',
           !ext.enabled && 'border-dashed bg-subtle/40',
         )}
       >
-        <div className="space-y-2.5">
+        <button
+          type="button"
+          aria-label={`配置插件 ${ext.name}`}
+          onClick={() => {
+            if (isAudit) setTab('audit')
+            else setActiveExtDraft(JSON.parse(JSON.stringify(ext)))
+          }}
+          className="absolute inset-0 z-0 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+        />
+        <div className="pointer-events-none relative z-10 space-y-2.5">
           <div className="flex items-start justify-between gap-3">
             <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-subtle text-foreground/80">
               <Icon className="h-4 w-4" />
             </div>
-            <div onClick={e => e.stopPropagation()}>
+            <div className="pointer-events-auto">
               <KSwitch
                 checked={ext.enabled}
                 disabled={savingPluginId === ext.id}
@@ -379,7 +371,7 @@ export function PluginsView() {
             </p>
           </div>
         </div>
-        <div className="flex items-center justify-between pt-0.5 text-[12px]">
+        <div className="pointer-events-none relative z-10 flex items-center justify-between pt-0.5 text-[12px]">
           <StatusText tone={ext.enabled ? 'success' : 'muted'}>{ext.enabled ? '已启用' : '已停用'}</StatusText>
           <span className="inline-flex items-center gap-0.5 text-muted-foreground">
             <span>{isAudit ? '打开巡检' : '点击配置'}</span>
@@ -991,7 +983,7 @@ body = '''
                       setSystemSettings(prev => ({
                         ...prev,
                         ...(cfg.lang ? { tmdbLang: String(cfg.lang) } : {}),
-                        proxyUrl: String(cfg.proxyUrl || '').trim(),
+                        proxyUrl: String(cfg.proxyUrl || '').trim().replace(/(\/\/)[^/@\s]+@/, '$1<redacted>@'),
                       }))
                     } else if (activeExtDraft.id === 'ext_zh') {
                       const aKey = String(cfg.aiApiKey || '').trim()
@@ -1248,8 +1240,10 @@ body = '''
         onCancel={() => setEmbyDelConfirmOpen(false)}
         onConfirm={async () => {
           const ok = await saveWebhookPatch({ embyDeleteSync: true })
-          if (ok) setEmbyDelOn(true)
-          setEmbyDelConfirmOpen(false)
+          if (ok) {
+            setEmbyDelOn(true)
+            setEmbyDelConfirmOpen(false)
+          }
         }}
       />
 

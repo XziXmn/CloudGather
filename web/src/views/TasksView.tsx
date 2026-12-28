@@ -692,24 +692,20 @@ export function TasksView() {
                     ease: [0.23, 1, 0.32, 1],
                     delay: Math.min(index * 0.032, 0.14),
                   }}
-                  onClick={() => openDetail(t.id)}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={`查看任务 ${t.name} 详情`}
-                  onKeyDown={e => {
-                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault()
-                      openDetail(t.id)
-                    }
-                  }}
                   className={cn(
-                    'task-card task-card-pad flex cursor-pointer flex-col justify-between gap-4 p-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                    'task-card task-card-pad relative flex flex-col justify-between gap-4 p-5',
                     spanClass,
                   )}
                 >
+                  <button
+                    type="button"
+                    aria-label={`查看任务 ${t.name} 详情`}
+                    onClick={() => openDetail(t.id)}
+                    className="absolute inset-0 z-0 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                  />
                   {isSpotlight ? (
                     /* Spotlight Full-Width Running Card */
-                    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] lg:items-center">
+                    <div className="pointer-events-none relative z-10 grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] lg:items-center">
                       <div className="min-w-0 space-y-3">
                         <div className="flex flex-wrap items-center gap-2.5">
                           {renderStatus(t)}
@@ -761,10 +757,7 @@ export function TasksView() {
                             {t.total > 0 ? `${t.done}/${t.total}` : '扫描中'}{t.speed ? ` · ${t.speed}` : ''}
                           </span>
                         </div>
-                        <div
-                          className="flex items-center justify-end gap-2 pt-0.5"
-                          onClick={e => e.stopPropagation()}
-                        >
+                        <div className="pointer-events-auto flex items-center justify-end gap-2 pt-0.5">
                           <KButton
                             variant="outline"
                             size="sm"
@@ -786,10 +779,10 @@ export function TasksView() {
                   ) : (
                     /* Asymmetric Bento Regular Card */
                     <>
-                      <div className="space-y-2.5">
+                      <div className="pointer-events-none relative z-10 space-y-2.5">
                         <div className="flex items-start justify-between gap-3">
                           <StepChain steps={t.steps} modules={t.modules} workflowNodes={t.workflow?.nodes} compact />
-                          <div className="shrink-0 pt-0.5" onClick={e => e.stopPropagation()}>
+                          <div className="pointer-events-auto shrink-0 pt-0.5">
                             <KSwitch
                               checked={t.enabled}
                               disabled={t.status === 'running' || t.status === 'queued' || togglingIds.includes(t.id)}
@@ -849,12 +842,12 @@ export function TasksView() {
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-3 pt-0.5">
+                      <div className="pointer-events-none relative z-10 flex items-center justify-between gap-3 pt-0.5">
                         <div className="flex min-w-0 items-center gap-2.5">
                           {renderStatus(t)}
                           <span className="truncate text-[12px] text-muted-foreground num">{t.scheduleText}</span>
                         </div>
-                        <div className="flex shrink-0 items-center gap-1" onClick={e => e.stopPropagation()}>
+                        <div className="pointer-events-auto flex shrink-0 items-center gap-1">
                           <KButton variant="ghost" size="sm" onClick={() => openEditTask(t)}>
                             <IconEdit className="h-3.5 w-3.5" /> 编辑
                           </KButton>
@@ -913,7 +906,7 @@ export function TasksView() {
               >
                 编辑配置
               </KButton>
-              <KButton variant="primary" disabled={stoppingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
+              <KButton variant="primary" disabled={stoppingIds.includes(detailTask.id) || startingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
                 {detailTask.status === 'running' ? (
                   <>
                     <IconStop className="h-3.5 w-3.5" /> 停止运行
@@ -1057,7 +1050,7 @@ export function TasksView() {
                               const rec = await api.runPipeline(detailTask.id, { forceOverwrite: true })
                               const isQueued = rec?.status === 'queued'
                               setTasks(prev => prev.map(t => (t.id === detailTask.id ? { ...t, status: isQueued ? 'queued' : 'running', progress: 0, done: 0, total: 0, speed: '', currentFile: isQueued ? '正在排队等待运行槽位...' : '正在强制覆盖扫描...' } : t)))
-                            } catch (e: any) { toast.error(e.message); return }
+                            } catch (e: any) { toast.error(e.message); return false }
                           }
                           toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
                         },
@@ -1104,7 +1097,7 @@ export function TasksView() {
                             try {
                               const res = await api.clearOutput(detailTask.id)
                               toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
-                            } catch (e: any) { toast.error(e.message) }
+                            } catch (e: any) { toast.error(e.message); return false }
                           } else {
                             toast.success('已清空任务输出目录')
                           }
@@ -1130,7 +1123,7 @@ export function TasksView() {
                             try {
                               const res = await api.deletePipeline(detailTask.id)
                               auditId = res?.auditId || ''
-                            } catch (e: any) { toast.error(e.message); return }
+                            } catch (e: any) { toast.error(e.message); return false }
                           }
                           setTasks(prev => prev.filter(x => x.id !== detailTask.id))
                           setDetailTaskId(null)

@@ -75,6 +75,70 @@ const INTERVAL_CRON: Record<string, string> = {
   '每 6 小时': '0 */6 * * *',
 }
 
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function buildCronFromSimple(day: string, time: string): { ok: boolean; normTime: string; cronExpr: string; scheduleText: string } {
+  const m = time.trim().match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return { ok: false, normTime: time, cronExpr: '', scheduleText: '' }
+  const hh = Number(m[1])
+  const mm = Number(m[2])
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return { ok: false, normTime: time, cronExpr: '', scheduleText: '' }
+  }
+  const normTime = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+  const dow = day === '每周一' ? '1' : day === '每周五' ? '5' : '*'
+  return { ok: true, normTime, cronExpr: `${mm} ${hh} * * ${dow}`, scheduleText: `${day} ${normTime}` }
+}
+
+function deriveScheduleText(mode: ScheduleMode, cronExpr: string): string {
+  if (mode === 'watch') return '实时监听'
+  if (mode === 'webhook') return 'Webhook'
+  const expr = (cronExpr || '').trim()
+  if (mode === 'interval') {
+    const matched = Object.entries(INTERVAL_CRON).find(([, c]) => c === expr)
+    return matched ? matched[0] : (expr ? `Cron: ${expr}` : '每 30 分钟')
+  }
+  const parsed = parseStandardCron(expr)
+  if (parsed.ok) return `${parsed.day} ${parsed.time}`
+  return expr ? `Cron: ${expr}` : '定时计划'
+}
+
+function hasUpstreamOutput(nodes: WorkflowNode[], idx: number): boolean {
+  for (let i = idx - 1; i >= 0; i--) {
+    const n = nodes[i]
+    if (n.enabled && n.type !== 'media_refresh') return true
+  }
+  return false
+}
+
+function resolveEffectiveOutput(nodes: WorkflowNode[], idx: number): WorkflowEndpoint | null {
+  for (let i = idx; i >= 0; i--) {
+    const n = nodes[i]
+    if (!n.enabled || n.type === 'media_refresh') continue
+    if (n.output?.mode === 'explicit' && n.output.storageId && (n.output.path || '').trim()) {
+      return { mode: 'explicit', storageId: n.output.storageId, path: n.output.path }
+    }
+    if (n.type === 'metadata_complete' || n.type === 'metadata_zh') {
+      if (n.input?.mode === 'explicit' && n.input.storageId && (n.input.path || '').trim()) {
+        return { mode: 'explicit', storageId: n.input.storageId, path: n.input.path }
+      }
+      continue
+    }
+    if (n.output?.mode === 'prev') continue
+    if (n.input?.mode === 'explicit' && n.input.storageId && (n.input.path || '').trim()) {
+      return { mode: 'explicit', storageId: n.input.storageId, path: n.input.path }
+    }
+  }
+  return null
+}
+
+function normalizeStringList(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  return v.map(x => String(x).trim()).filter(Boolean)
+}
+
 function NodeIcon({ type, className }: { type: TaskModuleType; className?: string }) {
   switch (type) {
     case 'file_sync': return <IconFileSync className={className} />
@@ -288,30 +352,13 @@ export function TaskModal() {
     return () => { alive = false }
   }, [picker?.storageId, picker?.path, pickerReloadTick, backendOnline])
 
-  useEffect(() => {
-    if (!taskModal.open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return
-      if (e.key !== 'Escape' || e.defaultPrevented) return
-      // Never dismiss the workflow editor when Escape is closing an open dropdown/popover.
-      if (document.querySelector('[data-state="open"][role="listbox"], [data-radix-popper-content-wrapper]')) return
-      if (!jsonOpen && insertAt === null && !attachModNodeId) {
-        if (picker) setPicker(null)
-        else if (mobileInspectorOpen) setMobileInspectorOpen(false)
-        else closeTaskModal()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [taskModal.open, jsonOpen, insertAt, attachModNodeId, picker, mobileInspectorOpen])
-
   if (!taskModal.open) return null
 
   const storageOpts = storages.map(s => ({ value: s.id, label: s.name }))
 
-  const makeDefaultNode = (type: TaskModuleType, index: number): WorkflowNode => {
+  const makeDefaultNode = (type: TaskModuleType, index: number, curNodes: WorkflowNode[] = wf.nodes): WorkflowNode => {
     const def = defOf(type)
-    const isFirst = index === 0
+    const canPrev = hasUpstreamOutput(curNodes, index)
     const base: WorkflowNode = {
       id: makeNodeId(type),
       type,
@@ -320,26 +367,26 @@ export function TaskModal() {
       modifiers: [],
     }
     if (type === 'file_sync') {
-      base.input = isFirst
-        ? { mode: 'explicit', storageId: defStorageId, path: '/媒体下载/新片' }
-        : { mode: 'prev' }
+      base.input = canPrev
+        ? { mode: 'prev' }
+        : { mode: 'explicit', storageId: defStorageId, path: '/媒体下载/新片' }
       base.output = { mode: 'explicit', storageId: defStorageId, path: '/影视归档' }
     } else if (type === 'strm_gen') {
-      base.input = isFirst
-        ? { mode: 'explicit', storageId: defStorageId, path: '/电影' }
-        : { mode: 'prev' }
+      base.input = canPrev
+        ? { mode: 'prev' }
+        : { mode: 'explicit', storageId: defStorageId, path: '/电影' }
       base.output = { mode: 'explicit', storageId: defStorageId, path: '/strm/电影' }
     } else if (type === 'metadata_scrape') {
-      base.input = isFirst
-        ? { mode: 'explicit', storageId: defStorageId, path: '/电影' }
-        : { mode: 'prev' }
-      base.output = isFirst
-        ? { mode: 'explicit', storageId: defStorageId, path: '/strm/电影' }
-        : { mode: 'prev' }
+      base.input = canPrev
+        ? { mode: 'prev' }
+        : { mode: 'explicit', storageId: defStorageId, path: '/电影' }
+      base.output = canPrev
+        ? { mode: 'prev' }
+        : { mode: 'explicit', storageId: defStorageId, path: '/strm/电影' }
     } else if (type === 'metadata_complete' || type === 'metadata_zh') {
-      base.input = isFirst
-        ? { mode: 'explicit', storageId: defStorageId, path: '/strm/电影' }
-        : { mode: 'prev' }
+      base.input = canPrev
+        ? { mode: 'prev' }
+        : { mode: 'explicit', storageId: defStorageId, path: '/strm/电影' }
       base.output = { mode: 'prev' }
     } else if (type === 'media_refresh') {
       base.input = { mode: 'prev' }
@@ -349,7 +396,7 @@ export function TaskModal() {
   }
 
   const insertNode = (type: TaskModuleType, idx: number) => {
-    const node = makeDefaultNode(type, idx)
+    const node = makeDefaultNode(type, idx, wf.nodes)
     setWf(prev => {
       const next = [...prev.nodes]
       next.splice(idx, 0, node)
@@ -451,36 +498,52 @@ export function TaskModal() {
     toast.success('已展开场景工作流，点击任意节点即可调参')
   }
 
-  const normalizeHeadNode = (nodes: WorkflowNode[]): WorkflowNode[] => {
-    if (nodes.length === 0) return nodes
-    const first = nodes[0]
-    const needExplicitIn = first.type !== 'media_refresh' && first.input?.mode === 'prev'
-    const needExplicitOut = first.type === 'metadata_scrape' && first.output?.mode === 'prev'
-    if (!needExplicitIn && !needExplicitOut) return nodes
-    const patched: WorkflowNode = {
-      ...first,
-      ...(needExplicitIn ? { input: { mode: 'explicit', storageId: defStorageId, path: '/' } } : {}),
-      ...(needExplicitOut ? { output: { mode: 'explicit', storageId: defStorageId, path: '/' } } : {}),
-    }
-    return [patched, ...nodes.slice(1)]
+  const normalizeHeadNode = (nodes: WorkflowNode[], inheritedOut?: WorkflowEndpoint | null): { nodes: WorkflowNode[]; notified: 'inherited' | 'cleared' | null } => {
+    if (nodes.length === 0) return { nodes, notified: null }
+    let notified: 'inherited' | 'cleared' | null = null
+    const next = nodes.map((n, i) => {
+      if (n.type === 'media_refresh') return n
+      if (hasUpstreamOutput(nodes, i)) return n
+      const needExplicitIn = n.input?.mode === 'prev'
+      const needExplicitOut = n.type === 'metadata_scrape' && n.output?.mode === 'prev'
+      if (!needExplicitIn && !needExplicitOut) return n
+      const fallbackEp: WorkflowEndpoint = inheritedOut
+        ? { ...inheritedOut }
+        : { mode: 'explicit', storageId: defStorageId, path: '' }
+      if (inheritedOut) notified = 'inherited'
+      else if (notified !== 'inherited') notified = 'cleared'
+      return {
+        ...n,
+        ...(needExplicitIn ? { input: fallbackEp } : {}),
+        ...(needExplicitOut ? { output: fallbackEp } : {}),
+      }
+    })
+    return { nodes: next, notified }
   }
 
   const moveNode = (idx: number, delta: -1 | 1) => {
     const t = idx + delta
     if (t < 0 || t >= wf.nodes.length) return
-    setWf(prev => {
-      const next = [...prev.nodes]
-      const [item] = next.splice(idx, 1)
-      next.splice(t, 0, item)
-      return { version: 2, nodes: normalizeHeadNode(next) }
-    })
+    const next = [...wf.nodes]
+    const [item] = next.splice(idx, 1)
+    next.splice(t, 0, item)
+    const { nodes: patched, notified } = normalizeHeadNode(next)
+    setWf({ version: 2, nodes: patched })
+    if (notified === 'cleared') toast.info('已调整节点顺序，请为前置节点指定输入目录')
   }
 
   const removeNode = (nodeId: string) => {
-    setWf(prev => {
-      const next = prev.nodes.filter(n => n.id !== nodeId)
-      return { version: 2, nodes: normalizeHeadNode(next) }
-    })
+    const idx = wf.nodes.findIndex(n => n.id === nodeId)
+    if (idx < 0) return
+    const inheritedOut = resolveEffectiveOutput(wf.nodes, idx)
+    const remaining = wf.nodes.filter(n => n.id !== nodeId)
+    const { nodes: patched, notified } = normalizeHeadNode(remaining, inheritedOut)
+    setWf({ version: 2, nodes: patched })
+    if (notified === 'inherited') {
+      toast.info('已删除节点，下游已自动承接原上游目录，请核对')
+    } else if (notified === 'cleared') {
+      toast.info('已删除前置节点，请手动为下游节点指定输入目录')
+    }
     if (sel.kind !== 'trigger' && sel.nodeId === nodeId) {
       setSel({ kind: 'trigger' })
       setPicker(null)
@@ -571,13 +634,17 @@ export function TaskModal() {
       return
     }
     if (draft.scheduleMode === 'cron') {
-      if (advCron && !isValidCron5(draft.cronExpr)) {
-        failWith('Cron 表达式需为合法 5 段格式（如 17 3 * * *）', { kind: 'trigger' })
-        return
-      }
-      if (!advCron && !/^([01]\d|2[0-3]):[0-5]\d$/.test(cronTime.trim())) {
-        failWith('执行时间格式应为 HH:MM（00:00–23:59）', { kind: 'trigger' })
-        return
+      if (advCron) {
+        if (!isValidCron5(draft.cronExpr)) {
+          failWith('Cron 表达式需为合法 5 段格式（如 17 3 * * *）', { kind: 'trigger' })
+          return
+        }
+      } else {
+        const res = buildCronFromSimple(cronDay, cronTime)
+        if (!res.ok) {
+          failWith('执行时间格式应为 HH:MM（00:00–23:59）', { kind: 'trigger' })
+          return
+        }
       }
     }
     if (draft.mountCheck && !draft.mountFile.trim()) {
@@ -730,14 +797,18 @@ export function TaskModal() {
             </div>
           )}
         </div>
-        {ep.mode === 'prev' && allowPrev && activeNodeIdx > 0 ? (
+        {ep.mode === 'prev' && allowPrev && hasUpstreamOutput(wf.nodes, activeNodeIdx) ? (
           <div className="text-[12px] text-muted-foreground">
             {(() => {
-              const prevActive = wf.nodes.slice(0, activeNodeIdx).reverse().find(n => n.enabled && n.output)
+              const prevActive = wf.nodes.slice(0, activeNodeIdx).reverse().find(n => n.enabled && n.type !== 'media_refresh')
               return prevActive
                 ? `自动使用上一步「${defOf(prevActive.type).name}」的输出目录`
                 : '前面暂无已启用且含输出的节点，请切换为「指定目录」'
             })()}
+          </div>
+        ) : ep.mode === 'prev' && allowPrev ? (
+          <div className="rounded-lg border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] px-2.5 py-2 text-[12px] warning-text">
+            前面暂无已启用且含输出的节点，请切换为「指定目录」
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-[128px_minmax(0,1fr)_auto]">
@@ -838,7 +909,7 @@ export function TaskModal() {
             />
             {ovSafety && (
               <div className="space-y-2.5">
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted-foreground">最大比例 %</label>
                     <KInput type="number" min={0} max={100} className="num" value={draft.safety.maxDeletePct || ''} onChange={e => setDraft(d => ({ ...d, safety: { ...d.safety, maxDeletePct: Number(e.target.value) || 0 } }))} />
@@ -991,11 +1062,19 @@ export function TaskModal() {
                 const m = v as ScheduleMode
                 if (m === 'interval') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每 30 分钟', cronExpr: '*/30 * * * *' }))
                 else if (m === 'cron') {
-                  const [hh, mm] = (cronTime || '03:17').split(':').map(Number)
-                  const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
-                  setDraft(d => ({ ...d, scheduleMode: m, scheduleText: `${cronDay} ${cronTime}`, cronExpr: `${mm || 17} ${hh || 3} * * ${dow}` }))
-                } else if (m === 'watch') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '实时监听' }))
-                else setDraft(d => ({ ...d, scheduleMode: m, scheduleText: 'Webhook' }))
+                  if (advCron && isValidCron5(draft.cronExpr)) {
+                    setDraft(d => ({ ...d, scheduleMode: m, scheduleText: deriveScheduleText('cron', d.cronExpr) }))
+                  } else {
+                    const built = buildCronFromSimple(cronDay, cronTime || '03:17')
+                    if (built.ok) {
+                      setCronTime(built.normTime)
+                      setDraft(d => ({ ...d, scheduleMode: m, scheduleText: built.scheduleText, cronExpr: built.cronExpr }))
+                    } else {
+                      setDraft(d => ({ ...d, scheduleMode: m, scheduleText: `${cronDay} ${cronTime || '03:17'}` }))
+                    }
+                  }
+                } else if (m === 'watch') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '实时监听', cronExpr: '' }))
+                else setDraft(d => ({ ...d, scheduleMode: m, scheduleText: 'Webhook', cronExpr: '' }))
               }}
               items={[
                 { value: 'interval', label: '间隔' },
@@ -1026,10 +1105,10 @@ export function TaskModal() {
                       value={cronDay}
                       onValueChange={v => {
                         setCronDay(v)
-                        const tp = /^\d{2}:\d{2}$/.test(cronTime) ? cronTime : '03:17'
-                        const [hh, mm] = tp.split(':').map(Number)
-                        const dow = v === '每周一' ? '1' : v === '每周五' ? '5' : '*'
-                        setDraft(d => ({ ...d, scheduleText: `${v} ${tp}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
+                        const built = buildCronFromSimple(v, cronTime || '03:17')
+                        if (built.ok) {
+                          setDraft(d => ({ ...d, scheduleText: built.scheduleText, cronExpr: built.cronExpr }))
+                        }
                       }}
                       options={[
                         { value: '每天', label: '每天执行' },
@@ -1040,17 +1119,21 @@ export function TaskModal() {
                   </div>
                   <KInput
                     className="w-24 num"
+                    aria-label="定时执行时间"
                     value={cronTime}
                     onChange={e => {
                       const raw = e.target.value
                       setCronTime(raw)
-                      const m = raw.match(/^(\d{1,2}):(\d{2})$/)
-                      if (m) {
-                        const hh = Math.min(23, Math.max(0, Number(m[1])))
-                        const mm = Math.min(59, Math.max(0, Number(m[2])))
-                        const norm = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
-                        const dow = cronDay === '每周一' ? '1' : cronDay === '每周五' ? '5' : '*'
-                        setDraft(d => ({ ...d, scheduleText: `${cronDay} ${norm}`, cronExpr: `${mm} ${hh} * * ${dow}` }))
+                      const built = buildCronFromSimple(cronDay, raw)
+                      if (built.ok) {
+                        setDraft(d => ({ ...d, scheduleText: built.scheduleText, cronExpr: built.cronExpr }))
+                      }
+                    }}
+                    onBlur={() => {
+                      const built = buildCronFromSimple(cronDay, cronTime)
+                      if (built.ok) {
+                        setCronTime(built.normTime)
+                        setDraft(d => ({ ...d, scheduleText: built.scheduleText, cronExpr: built.cronExpr }))
                       }
                     }}
                   />
@@ -1070,7 +1153,21 @@ export function TaskModal() {
                   </KButton>
                 </div>
                 <div className="flex justify-end">
-                  <button type="button" onClick={() => setAdvCron(v => !v)} className="text-[12px] primary-text hover:underline">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextAdv = !advCron
+                      if (!nextAdv) {
+                        const built = buildCronFromSimple(cronDay, cronTime || '03:17')
+                        if (built.ok) {
+                          setCronTime(built.normTime)
+                          setDraft(d => ({ ...d, scheduleText: built.scheduleText, cronExpr: built.cronExpr }))
+                        }
+                      }
+                      setAdvCron(nextAdv)
+                    }}
+                    className="text-[12px] primary-text hover:underline"
+                  >
                     {advCron ? '收起 Cron 表达式' : '高级 Cron 表达式'}
                   </button>
                 </div>
@@ -1122,6 +1219,7 @@ export function TaskModal() {
             </div>
             <div className="flex items-center gap-1.5">
               <KSwitch
+                aria-label={`启用或停用挂件 ${mDef.name}`}
                 checked={activeModObj.enabled}
                 onCheckedChange={v =>
                   updateNode(activeNodeObj.id, n => ({
@@ -1130,7 +1228,7 @@ export function TaskModal() {
                   }))
                 }
               />
-              <KButton variant="ghost" size="icon" className="destructive-text" onClick={() => removeModifier(activeNodeObj.id, activeModObj.id)}>
+              <KButton variant="ghost" size="icon" aria-label={`移除挂件 ${mDef.name}`} className="destructive-text" onClick={() => removeModifier(activeNodeObj.id, activeModObj.id)}>
                 <IconTrash className="h-4 w-4" />
               </KButton>
             </div>
@@ -1370,8 +1468,8 @@ export function TaskModal() {
             </div>
           </div>
           <div className="flex items-center gap-1">
-            <KSwitch checked={activeNodeObj.enabled} onCheckedChange={v => updateNode(activeNodeObj.id, n => ({ ...n, enabled: v }))} />
-            <KButton variant="ghost" size="icon" className="destructive-text" title="删除节点" onClick={() => removeNode(activeNodeObj.id)}>
+            <KSwitch aria-label={`启用或停用节点 ${nDef.name}`} checked={activeNodeObj.enabled} onCheckedChange={v => updateNode(activeNodeObj.id, n => ({ ...n, enabled: v }))} />
+            <KButton variant="ghost" size="icon" aria-label={`删除节点 ${nDef.name}`} className="destructive-text" title="删除节点" onClick={() => removeNode(activeNodeObj.id)}>
               <IconTrash className="h-4 w-4" />
             </KButton>
           </div>
@@ -1641,8 +1739,22 @@ export function TaskModal() {
           aria-describedby={undefined}
           onPointerDownOutside={e => e.preventDefault()}
           onEscapeKeyDown={e => {
+            if (document.querySelector('[data-state="open"][role="listbox"], [data-radix-popper-content-wrapper]')) {
+              e.preventDefault()
+              return
+            }
             if (insertAt !== null || attachModNodeId !== null || jsonOpen) {
               e.preventDefault()
+              return
+            }
+            if (picker) {
+              e.preventDefault()
+              setPicker(null)
+              return
+            }
+            if (mobileInspectorOpen) {
+              e.preventDefault()
+              setMobileInspectorOpen(false)
             }
           }}
           className="fixed inset-0 z-[91] flex items-center justify-center p-2 focus:outline-none sm:p-5"
@@ -1687,6 +1799,7 @@ export function TaskModal() {
                   workflow: wf,
                   filter: draft.filter,
                   safety: draft.safety,
+                  ...(draft.pluginOverrides && Object.keys(draft.pluginOverrides).length > 0 ? { pluginOverrides: draft.pluginOverrides } : {}),
                 }, null, 2))
                 setJsonOpen(true)
               }}
@@ -1750,6 +1863,7 @@ export function TaskModal() {
                   type="button"
                   onClick={() => setInsertAt(0)}
                   title="在此处插入节点"
+                  aria-label="在流程开头插入节点"
                   className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-[var(--primary-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                 >
                   <IconPlus className="h-3.5 w-3.5" />
@@ -1794,28 +1908,29 @@ export function TaskModal() {
                   const def = defOf(node.type)
                   const isNodeSel = sel.kind === 'node' && sel.nodeId === node.id
                   const allowedMods = MODIFIERS_BY_NODE[node.type] || []
+                  const brokenPrev = node.enabled && node.type !== 'media_refresh' && node.input?.mode === 'prev' && !hasUpstreamOutput(wf.nodes, idx)
                   return (
                     <React.Fragment key={node.id}>
                       <div
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            setPicker(null)
-                            setSel({ kind: 'node', nodeId: node.id })
-                            setMobileInspectorOpen(true)
-                          }
-                        }}
-                        onClick={() => { setPicker(null); setSel({ kind: 'node', nodeId: node.id }); setMobileInspectorOpen(true) }}
                         className={cn(
-                          'w-full cursor-pointer rounded-2xl border bg-card p-4 shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
-                          isNodeSel ? 'border-primary ring-2 ring-primary/20' : 'border-border hover:border-primary/45',
+                          'relative w-full rounded-2xl border bg-card p-4 shadow-sm transition-colors',
+                          isNodeSel
+                            ? 'border-primary ring-2 ring-primary/20'
+                            : brokenPrev
+                              ? 'border-[hsl(var(--warning)/0.65)]'
+                              : 'border-border hover:border-primary/45',
                           !node.enabled && 'opacity-60',
                         )}
                       >
+                        <button
+                          type="button"
+                          aria-label={`选择节点 ${idx + 1}：${def.name}`}
+                          aria-pressed={isNodeSel}
+                          onClick={() => { setPicker(null); setSel({ kind: 'node', nodeId: node.id }); setMobileInspectorOpen(true) }}
+                          className="absolute inset-0 z-0 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                        />
                         {/* Header */}
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="pointer-events-none relative z-10 flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2.5">
                             <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-muted text-[11px] font-semibold text-foreground/80 ring-1 ring-border num">
                               {idx + 1}
@@ -1829,14 +1944,20 @@ export function TaskModal() {
                               <NodeIcon type={node.type} className="h-[18px] w-[18px]" />
                             </span>
                             <span className="truncate text-[14.5px] font-semibold text-foreground">{def.name}</span>
+                            {brokenPrev && (
+                              <span className="shrink-0 rounded border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text">
+                                待设输入
+                              </span>
+                            )}
                           </div>
-                          <div className="flex shrink-0 items-center gap-1" onClick={e => e.stopPropagation()}>
+                          <div className="pointer-events-auto flex shrink-0 items-center gap-1">
                             <button
                               type="button"
                               disabled={idx === 0}
                               onClick={() => moveNode(idx, -1)}
                               className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
                               title="上移"
+                              aria-label={`上移节点 ${def.name}`}
                             >
                               <IconArrowUp className="h-3.5 w-3.5" />
                             </button>
@@ -1846,10 +1967,12 @@ export function TaskModal() {
                               onClick={() => moveNode(idx, 1)}
                               className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-25"
                               title="下移"
+                              aria-label={`下移节点 ${def.name}`}
                             >
                               <IconArrowDown className="h-3.5 w-3.5" />
                             </button>
                             <KSwitch
+                              aria-label={`启用或停用节点 ${def.name}`}
                               checked={node.enabled}
                               onCheckedChange={v => updateNode(node.id, n => ({ ...n, enabled: v }))}
                             />
@@ -1857,7 +1980,7 @@ export function TaskModal() {
                         </div>
 
                         {/* Flow I/O summary bar */}
-                        <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-xl bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
+                        <div className="pointer-events-none relative z-10 mt-3 flex flex-wrap items-center gap-1.5 rounded-xl bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
                           {node.type === 'media_refresh' ? (
                             <span className="truncate">
                               通知：<strong className="font-medium text-foreground">{(Array.isArray(node.config.servers) && node.config.servers.length ? node.config.servers.join('、') : '未选择服务器')}</strong>（{node.config.mode === 'library' ? '刷新全库' : '定向目录'}）
@@ -1868,7 +1991,9 @@ export function TaskModal() {
                             </span>
                           ) : (
                             <>
-                              <span className="truncate font-mono text-[11.5px] text-foreground/85">{describeEndpoint(node.input)}</span>
+                              <span className={cn('truncate font-mono text-[11.5px]', brokenPrev ? 'warning-text font-medium' : 'text-foreground/85')}>
+                                {brokenPrev ? '上游缺失，请指定目录' : describeEndpoint(node.input)}
+                              </span>
                               <IconArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/80" />
                               <span className="truncate font-mono text-[11.5px] text-foreground/85">{describeEndpoint(node.output)}</span>
                             </>
@@ -1877,7 +2002,7 @@ export function TaskModal() {
 
                         {/* Inline Modifiers (no more separate left group!) */}
                         {allowedMods.length > 0 && (
-                          <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5" onClick={e => e.stopPropagation()}>
+                          <div className="relative z-10 mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
                             {(node.modifiers || []).map(m => {
                               const mDef = defOf(m.type)
                               const isModSel = sel.kind === 'mod' && sel.modId === m.id
@@ -1918,6 +2043,7 @@ export function TaskModal() {
                           type="button"
                           onClick={() => setInsertAt(idx + 1)}
                           title="在此处插入节点"
+                          aria-label={`在节点 ${idx + 1} 之后插入节点`}
                           className="grid h-6 w-6 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:border-primary hover:bg-primary-soft hover:text-[var(--primary-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                         >
                           <IconPlus className="h-3.5 w-3.5" />
@@ -2108,27 +2234,44 @@ export function TaskModal() {
                           }
                         }
                       }
-                      const nextWf = normalizeHeadNode(normalizeWorkflowFromTask({ workflow: { version: 2, nodes: rawWf.nodes } }).nodes)
+                      const { nodes: nextWf } = normalizeHeadNode(normalizeWorkflowFromTask({ workflow: { version: 2, nodes: rawWf.nodes } }).nodes)
                       setWf({ version: 2, nodes: nextWf })
                       setSel(nextWf[0] ? { kind: 'node', nodeId: nextWf[0].id } : { kind: 'trigger' })
                     }
                     if (obj.scheduleMode !== undefined && !['interval', 'cron', 'watch', 'webhook'].includes(obj.scheduleMode)) {
                       throw new Error(`不支持的 scheduleMode：${String(obj.scheduleMode)}`)
                     }
+                    const nextMode = (obj.scheduleMode || draft.scheduleMode) as ScheduleMode
+                    const nextCron = nextMode === 'watch' || nextMode === 'webhook'
+                      ? ''
+                      : (typeof obj.cronExpr === 'string' ? obj.cronExpr : draft.cronExpr)
+                    const nextSchedText = typeof obj.scheduleText === 'string' && obj.scheduleText.trim()
+                      ? obj.scheduleText
+                      : deriveScheduleText(nextMode, nextCron)
+                    const safeFilter = isPlainObject(obj.filter)
+                      ? {
+                          ...obj.filter,
+                          ...(obj.filter.exts !== undefined ? { exts: normalizeStringList(obj.filter.exts) } : {}),
+                          ...(obj.filter.skipKeywords !== undefined ? { skipKeywords: normalizeStringList(obj.filter.skipKeywords) } : {}),
+                        }
+                      : null
+                    const safeSafety = isPlainObject(obj.safety) ? obj.safety : null
+                    const safePluginOverrides = isPlainObject(obj.pluginOverrides) ? obj.pluginOverrides : null
                     setDraft(d => ({
                       ...d,
                       ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
                       ...(typeof obj.enabled === 'boolean' ? { enabled: obj.enabled } : {}),
-                      ...(obj.scheduleMode ? { scheduleMode: obj.scheduleMode } : {}),
-                      ...(typeof obj.scheduleText === 'string' ? { scheduleText: obj.scheduleText } : {}),
-                      ...(typeof obj.cronExpr === 'string' ? { cronExpr: obj.cronExpr } : {}),
+                      scheduleMode: nextMode,
+                      scheduleText: nextSchedText,
+                      cronExpr: nextCron,
                       ...(typeof obj.mountCheck === 'boolean' ? { mountCheck: obj.mountCheck } : {}),
                       ...(typeof obj.mountFile === 'string' ? { mountFile: obj.mountFile } : {}),
-                      ...(obj.filter && typeof obj.filter === 'object' ? { filter: { ...d.filter, ...obj.filter } } : {}),
-                      ...(obj.safety && typeof obj.safety === 'object' ? { safety: { ...d.safety, ...obj.safety } } : {}),
+                      ...(safeFilter ? { filter: { ...d.filter, ...safeFilter } } : {}),
+                      ...(safeSafety ? { safety: { ...d.safety, ...safeSafety } } : {}),
+                      ...(safePluginOverrides ? { pluginOverrides: safePluginOverrides } : {}),
                     }))
-                    if (obj.scheduleMode === 'cron' && typeof obj.cronExpr === 'string') {
-                      const parsed = parseStandardCron(obj.cronExpr)
+                    if (nextMode === 'cron' && nextCron) {
+                      const parsed = parseStandardCron(nextCron)
                       if (parsed.ok) {
                         setCronDay(parsed.day)
                         setCronTime(parsed.time)
@@ -2136,6 +2279,8 @@ export function TaskModal() {
                       } else {
                         setAdvCron(true)
                       }
+                    } else if (nextMode !== 'cron') {
+                      setAdvCron(false)
                     }
                     setJsonOpen(false)
                     toast.success('已应用 Workflow JSON v2 到当前画布')

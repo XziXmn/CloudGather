@@ -248,7 +248,7 @@ export function SettingsView() {
     title: string
     desc: string
     confirmText: string
-    action: () => void | Promise<void>
+    action: () => void | boolean | Promise<void | boolean>
   }>(null)
 
   const [globalCleanup, setGlobalCleanup] = useState(Boolean(systemSettings.globalCleanup ?? true))
@@ -263,6 +263,12 @@ export function SettingsView() {
   const [refreshingMsId, setRefreshingMsId] = useState<string | null>(null)
   const [testingInstanceId, setTestingInstanceId] = useState<string | null>(null)
   const [verifyingBackupId, setVerifyingBackupId] = useState<string | null>(null)
+  const [msEditingOrigHost, setMsEditingOrigHost] = useState('')
+  const [togglingMsIds, setTogglingMsIds] = useState<string[]>([])
+  const [togglingMcp, setTogglingMcp] = useState(false)
+  const [togglingSched, setTogglingSched] = useState(false)
+  const [togglingCleanup, setTogglingCleanup] = useState(false)
+  const [migratingLegacy, setMigratingLegacy] = useState(false)
   const normalizeProxyInstances = (cfg: typeof mediaWarp): ProxyInstance[] => {
     if (Array.isArray(cfg.proxyInstances) && cfg.proxyInstances.length > 0) {
       return cfg.proxyInstances.map((pi, idx) => ({
@@ -372,16 +378,6 @@ export function SettingsView() {
     setNotifyTgChatId(String(systemSettings.notifyTgChatId ?? ''))
   }, [systemSettings])
 
-  React.useEffect(() => {
-    setMwDraft({ ...mediaWarp, proxyInstances: normalizeProxyInstances(mediaWarp) })
-    setClientFilterText((mediaWarp.clientFilterList || []).join(', '))
-    setImgMemDraft(String(mediaWarp.imageMemMaxMb ?? 64))
-    setImgDiskDraft(String(mediaWarp.imageDiskMaxMb ?? 512))
-    setSubMemDraft(String(mediaWarp.subtitleMemMaxMb ?? 16))
-    setSubDiskDraft(String(mediaWarp.subtitleDiskMaxMb ?? 128))
-    setAssStyleText((mediaWarp.subtitleAssStyle?.length ? mediaWarp.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
-  }, [mediaWarp])
-
   const gatewayDirty =
     mwDraft.enabled !== mediaWarp.enabled ||
     mwDraft.signEnabled !== mediaWarp.signEnabled ||
@@ -390,6 +386,119 @@ export function SettingsView() {
     mwDraft.baseUrl !== mediaWarp.baseUrl ||
     mwDraft.linkMode !== mediaWarp.linkMode ||
     mwDraft.ttl !== mediaWarp.ttl
+
+  const savedInstancesNorm = React.useMemo(() => normalizeProxyInstances(mediaWarp), [mediaWarp])
+  const proxyDirty =
+    JSON.stringify({
+      proxyInstances: mwDraft.proxyInstances || [],
+      disableTranscode: mwDraft.disableTranscode,
+      forceDirectPlay: mwDraft.forceDirectPlay,
+      prewarm: mwDraft.prewarm,
+      infuseIsoFix: mwDraft.infuseIsoFix,
+      pathMappings: mwDraft.pathMappings || [],
+      clientFilterMode: mwDraft.clientFilterMode,
+      clientFilterList: clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    }) !==
+    JSON.stringify({
+      proxyInstances: savedInstancesNorm,
+      disableTranscode: mediaWarp.disableTranscode,
+      forceDirectPlay: mediaWarp.forceDirectPlay,
+      prewarm: mediaWarp.prewarm,
+      infuseIsoFix: mediaWarp.infuseIsoFix,
+      pathMappings: mediaWarp.pathMappings || [],
+      clientFilterMode: mediaWarp.clientFilterMode,
+      clientFilterList: (mediaWarp.clientFilterList || []).map(s => s.trim()).filter(Boolean),
+    })
+
+  const cacheDirty =
+    (mwDraft.cacheDir || '') !== (mediaWarp.cacheDir || '') ||
+    mwDraft.imageCacheEnabled !== mediaWarp.imageCacheEnabled ||
+    (mwDraft.imageCacheTtl || '72h') !== (mediaWarp.imageCacheTtl || '72h') ||
+    imgMemDraft !== String(mediaWarp.imageMemMaxMb ?? 64) ||
+    imgDiskDraft !== String(mediaWarp.imageDiskMaxMb ?? 512) ||
+    mwDraft.imageDiskEnabled !== mediaWarp.imageDiskEnabled ||
+    Boolean(mwDraft.imageOriginal) !== Boolean(mediaWarp.imageOriginal) ||
+    mwDraft.subtitleCacheEnabled !== mediaWarp.subtitleCacheEnabled ||
+    (mwDraft.subtitleCacheTtl || '2h') !== (mediaWarp.subtitleCacheTtl || '2h') ||
+    subMemDraft !== String(mediaWarp.subtitleMemMaxMb ?? 16) ||
+    subDiskDraft !== String(mediaWarp.subtitleDiskMaxMb ?? 128) ||
+    mwDraft.subtitleDiskEnabled !== mediaWarp.subtitleDiskEnabled ||
+    mwDraft.subtitleTranscodeEnabled !== mediaWarp.subtitleTranscodeEnabled ||
+    mwDraft.subtitleSrt2Ass !== mediaWarp.subtitleSrt2Ass ||
+    mwDraft.subtitleVtt2Ass !== mediaWarp.subtitleVtt2Ass ||
+    mwDraft.subtitleRewritePlaybackInfo !== mediaWarp.subtitleRewritePlaybackInfo ||
+    assStyleText !== (mediaWarp.subtitleAssStyle?.length ? mediaWarp.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n')
+
+  const mwDirtyRef = React.useRef({ gateway: false, proxy: false, cache: false })
+  mwDirtyRef.current = { gateway: gatewayDirty, proxy: proxyDirty, cache: cacheDirty }
+
+  const prevMediaWarpRef = React.useRef(mediaWarp)
+  React.useEffect(() => {
+    if (prevMediaWarpRef.current === mediaWarp) return
+    prevMediaWarpRef.current = mediaWarp
+    const dirty = mwDirtyRef.current
+    setMwDraft(prev => ({
+      ...prev,
+      ...(!dirty.gateway
+        ? {
+            enabled: mediaWarp.enabled,
+            signEnabled: mediaWarp.signEnabled,
+            lanBypass: mediaWarp.lanBypass,
+            strmFinalUrl: mediaWarp.strmFinalUrl,
+            baseUrl: mediaWarp.baseUrl,
+            linkMode: mediaWarp.linkMode,
+            ttl: mediaWarp.ttl,
+          }
+        : {}),
+      ...(!dirty.proxy
+        ? {
+            proxyEnabled: mediaWarp.proxyEnabled,
+            proxyBind: mediaWarp.proxyBind,
+            proxyPort: mediaWarp.proxyPort,
+            proxyUpstream: mediaWarp.proxyUpstream,
+            proxyInstances: normalizeProxyInstances(mediaWarp),
+            disableTranscode: mediaWarp.disableTranscode,
+            forceDirectPlay: mediaWarp.forceDirectPlay,
+            prewarm: mediaWarp.prewarm,
+            infuseIsoFix: mediaWarp.infuseIsoFix,
+            pathMappings: mediaWarp.pathMappings,
+            clientFilterMode: mediaWarp.clientFilterMode,
+            clientFilterList: mediaWarp.clientFilterList,
+          }
+        : {}),
+      ...(!dirty.cache
+        ? {
+            cacheDir: mediaWarp.cacheDir,
+            imageCacheEnabled: mediaWarp.imageCacheEnabled,
+            imageCacheTtl: mediaWarp.imageCacheTtl,
+            imageMemMaxMb: mediaWarp.imageMemMaxMb,
+            imageDiskEnabled: mediaWarp.imageDiskEnabled,
+            imageDiskMaxMb: mediaWarp.imageDiskMaxMb,
+            imageOriginal: mediaWarp.imageOriginal,
+            subtitleCacheEnabled: mediaWarp.subtitleCacheEnabled,
+            subtitleCacheTtl: mediaWarp.subtitleCacheTtl,
+            subtitleMemMaxMb: mediaWarp.subtitleMemMaxMb,
+            subtitleDiskEnabled: mediaWarp.subtitleDiskEnabled,
+            subtitleDiskMaxMb: mediaWarp.subtitleDiskMaxMb,
+            subtitleTranscodeEnabled: mediaWarp.subtitleTranscodeEnabled,
+            subtitleSrt2Ass: mediaWarp.subtitleSrt2Ass,
+            subtitleVtt2Ass: mediaWarp.subtitleVtt2Ass,
+            subtitleRewritePlaybackInfo: mediaWarp.subtitleRewritePlaybackInfo,
+            subtitleAssStyle: mediaWarp.subtitleAssStyle,
+          }
+        : {}),
+    }))
+    if (!dirty.proxy) {
+      setClientFilterText((mediaWarp.clientFilterList || []).join(', '))
+    }
+    if (!dirty.cache) {
+      setImgMemDraft(String(mediaWarp.imageMemMaxMb ?? 64))
+      setImgDiskDraft(String(mediaWarp.imageDiskMaxMb ?? 512))
+      setSubMemDraft(String(mediaWarp.subtitleMemMaxMb ?? 16))
+      setSubDiskDraft(String(mediaWarp.subtitleDiskMaxMb ?? 128))
+      setAssStyleText((mediaWarp.subtitleAssStyle?.length ? mediaWarp.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
+    }
+  }, [mediaWarp])
 
   const sampleUrl = (() => {
     if (backendOnline && serverSampleUrl && !gatewayDirty && !savingMw) return serverSampleUrl
@@ -443,6 +552,9 @@ export function SettingsView() {
       }))
       const usedPorts = new Set<number>()
       for (const pi of instances) {
+        if (!pi.enabled && (!Number.isFinite(pi.port) || pi.port === 0)) {
+          continue
+        }
         if (!Number.isInteger(pi.port) || pi.port < 1 || pi.port > 65535) {
           toast.error(`反代实例「${pi.name}」的监听端口必须在 1–65535 之间`)
           return
@@ -457,6 +569,17 @@ export function SettingsView() {
             toast.error(`请为启用的反代实例「${pi.name}」填写合法的 http:// 或 https:// 上游地址`)
             return
           }
+        }
+      }
+      const validStorageIds = new Set(storages.map(s => s.id))
+      for (const pm of mwDraft.pathMappings || []) {
+        if (!String(pm.serverPrefix || '').trim()) {
+          toast.error('路径映射的「服务器路径前缀」不能为空')
+          return
+        }
+        if (!pm.storageId || !validStorageIds.has(pm.storageId)) {
+          toast.error(`路径映射「${pm.serverPrefix}」请选择有效的目标存储`)
+          return
         }
       }
       const cleanedFilterList = clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
@@ -521,6 +644,18 @@ export function SettingsView() {
     setSavingMw(true)
     try {
       const res = await api.saveMediaWarp(patch)
+      // Mark the just-saved segment clean before updating mediaWarp so the other two tabs keep unsaved edits.
+      mwDirtyRef.current = { ...mwDirtyRef.current, [segment]: false }
+      if (segment === 'proxy' && Array.isArray(res.settings?.clientFilterList)) {
+        setClientFilterText(res.settings.clientFilterList.join(', '))
+      }
+      if (segment === 'cache') {
+        setImgMemDraft(String(res.settings?.imageMemMaxMb ?? 64))
+        setImgDiskDraft(String(res.settings?.imageDiskMaxMb ?? 512))
+        setSubMemDraft(String(res.settings?.subtitleMemMaxMb ?? 16))
+        setSubDiskDraft(String(res.settings?.subtitleDiskMaxMb ?? 128))
+        setAssStyleText((res.settings?.subtitleAssStyle?.length ? res.settings.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
+      }
       setMediaWarp(res.settings)
       setMediaWarpStats(res.stats)
       setServerSampleUrl(res.sampleUrl)
@@ -591,22 +726,18 @@ export function SettingsView() {
                 {storages.map(s => (
                   <div
                     key={s.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => openEditStorage(s)}
-                    onKeyDown={e => {
-                      if (e.target !== e.currentTarget) return
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        openEditStorage(s)
-                      }
-                    }}
                     className={cn(
-                      'task-card flex cursor-pointer flex-col gap-3 p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                      'task-card relative flex flex-col gap-3 p-4',
                       s.status === 'offline' && 'border-[hsl(var(--warning)/0.45)]',
                     )}
                   >
-                    <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      aria-label={`编辑存储连接 ${s.name}`}
+                      onClick={() => openEditStorage(s)}
+                      className="absolute inset-0 z-0 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                    />
+                    <div className="pointer-events-none relative z-10 flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-[14.5px] font-semibold text-foreground">{s.name}</span>
@@ -665,7 +796,7 @@ export function SettingsView() {
                         </div>
                       )
                     })()}
-                    <div className="flex items-center justify-end gap-1.5 pt-0.5" onClick={e => e.stopPropagation()}>
+                    <div className="relative z-10 flex items-center justify-end gap-1.5 pt-0.5">
                       <KButton
                         variant="outline"
                         size="sm"
@@ -713,7 +844,7 @@ export function SettingsView() {
                             action: async () => {
                               if (backendOnline) {
                                 let res: any
-                                try { res = await api.deleteStorage(s.id) } catch (e: any) { toast.error(e.message); return }
+                                try { res = await api.deleteStorage(s.id) } catch (e: any) { toast.error(e.message); return false }
                                 const snap = { ...s }
                                 setStorages(p => p.filter(x => x.id !== s.id))
                                 const undo = async () => {
@@ -899,9 +1030,9 @@ export function SettingsView() {
                   value={playbackSub}
                   onValueChange={v => setPlaybackSub(v as 'gateway' | 'proxy' | 'cache')}
                   items={[
-                    { value: 'gateway', label: 'STRM 代理' },
-                    { value: 'proxy', label: '播放反代' },
-                    { value: 'cache', label: '图片与字幕缓存' },
+                    { value: 'gateway', label: gatewayDirty ? 'STRM 代理 ·' : 'STRM 代理' },
+                    { value: 'proxy', label: proxyDirty ? '播放反代 ·' : '播放反代' },
+                    { value: 'cache', label: cacheDirty ? '图片与字幕缓存 ·' : '图片与字幕缓存' },
                   ]}
                 />
                 <div className="flex items-center gap-2.5">
@@ -940,7 +1071,7 @@ export function SettingsView() {
                         为 .strm 播放链接提供直链解析、加密防盗链与预跟随跳转 · {mwDraft.enabled ? `缓存命中率 ${mediaWarpStats.cacheHitRate} · 已解析 ${mediaWarpStats.redirected302} 次` : '已停用'}
                       </p>
                     </div>
-                    <KSwitch checked={mwDraft.enabled} onCheckedChange={v => setMwDraft(p => ({ ...p, enabled: v }))} />
+                    <KSwitch aria-label="启用或停用 STRM 代理（302 解析服务）" checked={mwDraft.enabled} onCheckedChange={v => setMwDraft(p => ({ ...p, enabled: v }))} />
                   </div>
                   <div className="space-y-1">
                     <SwitchRow disabled={!mwDraft.enabled} title="安全签名" desc="为播放链接附加加密签名，防止外链盗刷与路径猜解" checked={mwDraft.signEnabled} onCheckedChange={v => setMwDraft(p => ({ ...p, signEnabled: v }))} />
@@ -1028,7 +1159,7 @@ export function SettingsView() {
                   const usedMs = new Set(instances.map(pi => pi.mediaServerId).filter(Boolean))
                   const freeMs = mediaServers.find(ms => !usedMs.has(ms.id))
                   const nextInst: ProxyInstance = {
-                    id: 'pi_' + Date.now().toString(36),
+                    id: `pi_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
                     name: freeMs ? `${freeMs.name} 反代` : `反代实例 ${instances.length + 1}`,
                     enabled: true,
                     bind: '0.0.0.0',
@@ -1311,7 +1442,7 @@ export function SettingsView() {
                             if (!backendOnline) { toast.info('当前为离线演示模式'); return }
                             setClearingScope('image')
                             try { const res = await api.clearMediaWarpCache('image'); setMediaWarpStats(res.stats); toast.success('已清空图片缓存') }
-                            catch (e: any) { toast.error(e.message) } finally { setClearingScope(null) }
+                            catch (e: any) { toast.error(e.message); return false } finally { setClearingScope(null) }
                           },
                         })}
                       >
@@ -1365,7 +1496,7 @@ export function SettingsView() {
                             if (!backendOnline) { toast.info('当前为离线演示模式'); return }
                             setClearingScope('subtitle')
                             try { const res = await api.clearMediaWarpCache('subtitle'); setMediaWarpStats(res.stats); toast.success('已清空字幕缓存') }
-                            catch (e: any) { toast.error(e.message) } finally { setClearingScope(null) }
+                            catch (e: any) { toast.error(e.message); return false } finally { setClearingScope(null) }
                           },
                         })}
                       >
@@ -1481,7 +1612,7 @@ export function SettingsView() {
               <div className="soft-card divide-y divide-border/75 overflow-hidden">
                 <div className="flex items-center justify-between px-5 py-3.5">
                   <span className="text-[15px] font-semibold text-foreground">媒体服务器</span>
-                  <KButton variant="outline" size="sm" onClick={() => { setMsEditingId(null); setMsEditingHasKey(false); setMsDraft({ name: '', type: 'emby', host: 'http://127.0.0.1:8096', apiKey: '', autoRefresh: true }); setMsAddOpen(true) }}>
+                  <KButton variant="outline" size="sm" onClick={() => { setMsEditingId(null); setMsEditingHasKey(false); setMsEditingOrigHost(''); setMsDraft({ name: '', type: 'emby', host: 'http://127.0.0.1:8096', apiKey: '', autoRefresh: true }); setMsAddOpen(true) }}>
                     <IconPlus className="h-3.5 w-3.5" /> 添加服务器
                   </KButton>
                 </div>
@@ -1505,6 +1636,7 @@ export function SettingsView() {
                         onClick={() => {
                           setMsEditingId(ms.id)
                           setMsEditingHasKey(Boolean(ms.hasApiKey))
+                          setMsEditingOrigHost(ms.host || '')
                           setMsDraft({ name: ms.name, type: ms.type, host: ms.host, apiKey: '', autoRefresh: ms.autoRefresh })
                           setMsAddOpen(true)
                         }}
@@ -1557,7 +1689,7 @@ export function SettingsView() {
                             try {
                               setMediaServers(await api.saveMediaServers(next))
                               api.getMediaWarp().then(r => { if (r?.settings) setMediaWarp(r.settings); if (r?.stats) setMediaWarpStats(r.stats) }).catch(() => {})
-                            } catch (e: any) { toast.error(e.message); return }
+                            } catch (e: any) { toast.error(e.message); return false }
                           } else setMediaServers(next)
                           toast.success(`已移除「${ms.name}」`)
                         },
@@ -1566,14 +1698,18 @@ export function SettingsView() {
                         <span>自动刷新</span>
                         <KSwitch
                           checked={ms.autoRefresh}
+                          disabled={togglingMsIds.includes(ms.id) || savingSection === 'ms'}
                           aria-label={`任务完成后自动刷新 ${ms.name}`}
                           onCheckedChange={async v => {
+                          if (togglingMsIds.includes(ms.id) || savingSection === 'ms') return
                           const prev = mediaServers
                           const next = mediaServers.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x))
+                          setTogglingMsIds(ids => [...ids, ms.id])
                           setMediaServers(next)
                           if (backendOnline) {
                             try { setMediaServers(await api.saveMediaServers(next)) } catch (e: any) { setMediaServers(prev); toast.error(e.message) }
                           }
+                          setTogglingMsIds(ids => ids.filter(id => id !== ms.id))
                         }} />
                       </div>
                     </div>
@@ -1606,9 +1742,12 @@ export function SettingsView() {
                   </div>
                   <KSwitch
                     checked={mcpEnabled}
+                    disabled={togglingMcp}
                     aria-label="启用或关闭 MCP 能力开放"
                     onCheckedChange={async v => {
+                      if (togglingMcp) return
                       const prev = mcpEnabled
+                      setTogglingMcp(true)
                       setMcpEnabled(v)
                       if (backendOnline) {
                         try {
@@ -1619,6 +1758,7 @@ export function SettingsView() {
                           toast.error(e.message)
                         }
                       }
+                      setTogglingMcp(false)
                     }}
                   />
                 </div>
@@ -1730,7 +1870,7 @@ export function SettingsView() {
                             confirmText: '确认吊销',
                             action: async () => {
                               if (backendOnline) {
-                                try { await api.revokeMcpClient(c.id) } catch (e: any) { toast.error(e.message); return }
+                                try { await api.revokeMcpClient(c.id) } catch (e: any) { toast.error(e.message); return false }
                               }
                               setMcpClients(p => p.filter(x => x.id !== c.id))
                               toast.success('已吊销客户端密钥')
@@ -1759,8 +1899,11 @@ export function SettingsView() {
                     title="后台计划调度总开关"
                     desc="关闭后立即暂停全部定时任务，仍可手动触发"
                     checked={schedulerRunning}
+                    disabled={togglingSched}
                     onCheckedChange={async v => {
+                      if (togglingSched) return
                       const prev = schedulerRunning
+                      setTogglingSched(true)
                       setSchedulerRunning(v)
                       if (backendOnline) {
                         try {
@@ -1773,14 +1916,18 @@ export function SettingsView() {
                       } else {
                         toast.success(v ? '已恢复后台计划调度' : '已暂停后台计划调度')
                       }
+                      setTogglingSched(false)
                     }}
                   />
                   <SwitchRow
                     title="可复核自动清源总开关"
                     desc="控制延迟清理队列是否自动执行到期删除"
                     checked={globalCleanup}
+                    disabled={togglingCleanup}
                     onCheckedChange={async v => {
+                      if (togglingCleanup) return
                       const prev = globalCleanup
+                      setTogglingCleanup(true)
                       setGlobalCleanup(v)
                       if (backendOnline) {
                         try {
@@ -1794,6 +1941,7 @@ export function SettingsView() {
                         setSystemSettings({ ...systemSettings, globalCleanup: v })
                         toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
                       }
+                      setTogglingCleanup(false)
                     }}
                   />
                 </div>
@@ -1812,7 +1960,7 @@ export function SettingsView() {
                     <KInput type="number" min={1} max={12} value={maxTasks} onChange={e => setMaxTasks(e.target.value)} className="num" />
                   </div>
                 </div>
-                <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
                   <button
                     type="button"
                     onClick={() => { setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
@@ -2073,7 +2221,7 @@ export function SettingsView() {
                                 await api.restoreBackup(b.id)
                                 toast.success('快照恢复完成，正在重新加载...')
                                 setTimeout(() => window.location.reload(), 600)
-                              } catch (e: any) { toast.error(`恢复失败：${e.message}`) }
+                              } catch (e: any) { toast.error(`恢复失败：${e.message}`); return false }
                             },
                           })
                         }
@@ -2382,6 +2530,11 @@ export function SettingsView() {
                   const host = msDraft.host.trim()
                   if (!host) { toast.error('请填写服务器地址'); return }
                   if (!/^https?:\/\/\S+/i.test(host)) { toast.error('服务器地址须以 http:// 或 https:// 开头'); return }
+                  const hostChanged = Boolean(msEditingId && msEditingHasKey && normalizeBaseUrl(host) !== normalizeBaseUrl(msEditingOrigHost))
+                  if (hostChanged && !msDraft.apiKey.trim()) {
+                    toast.error('修改服务器地址后需重新填写 API 密钥（安全策略禁止跨地址复用）')
+                    return
+                  }
                   const prevItem = msEditingId ? mediaServers.find(x => x.id === msEditingId) : null
                   const item = {
                     id: msEditingId || 'ms_' + Date.now(),
@@ -2457,8 +2610,19 @@ export function SettingsView() {
               className="font-mono text-[12px]"
               value={msDraft.apiKey}
               onChange={e => setMsDraft(d => ({ ...d, apiKey: e.target.value }))}
-              placeholder={msEditingId && msEditingHasKey ? '已配置，留空保持不变' : '用于鉴权测试与触发定向刷新'}
+              placeholder={
+                msEditingId && msEditingHasKey && normalizeBaseUrl(msDraft.host) !== normalizeBaseUrl(msEditingOrigHost)
+                  ? '修改地址后需重新填写密钥（安全策略禁止跨地址复用）'
+                  : msEditingId && msEditingHasKey
+                    ? '已配置，留空保持不变'
+                    : '用于鉴权测试与触发定向刷新'
+              }
             />
+            {msEditingId && msEditingHasKey && normalizeBaseUrl(msDraft.host) !== normalizeBaseUrl(msEditingOrigHost) && !msDraft.apiKey.trim() && (
+              <div className="rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-2.5 py-1.5 text-[11.5px] warning-text">
+                检测到服务器地址已变更，为防止凭据泄露，请重新填写 API 密钥后再保存。
+              </div>
+            )}
           </div>
           <SwitchRow title="任务完成后自动刷新" checked={msDraft.autoRefresh} onCheckedChange={v => setMsDraft(d => ({ ...d, autoRefresh: v }))} />
         </div>
@@ -2476,22 +2640,25 @@ export function SettingsView() {
               <KButton variant="outline" onClick={() => setMigrateOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
-                disabled={backendOnline && (Boolean(migrateErr) || !migratePreview)}
+                disabled={migratingLegacy || (backendOnline && (Boolean(migrateErr) || !migratePreview))}
                 onClick={async () => {
+                  if (migratingLegacy) return
                   if (backendOnline) {
+                    setMigratingLegacy(true)
                     try {
                       const rep = await api.applyMigrate()
                       toast.success(`已无损导入 ${rep.importedTasks ?? 0} 条任务、${rep.importedStorages ?? 0} 个存储，正在刷新...`)
                       setMigrateOpen(false)
                       setTimeout(() => window.location.reload(), 500)
                     } catch (e: any) { toast.error(e.message) }
+                    finally { setMigratingLegacy(false) }
                     return
                   }
                   toast.success('旧版配置已无损导入（预览态）')
                   setMigrateOpen(false)
                 }}
               >
-                开始无损导入
+                {migratingLegacy ? '导入中...' : '开始无损导入'}
               </KButton>
             </div>
           </>
@@ -2525,8 +2692,8 @@ export function SettingsView() {
         danger
         onCancel={() => setConfirmState(null)}
         onConfirm={async () => {
-          if (confirmState?.action) await confirmState.action()
-          setConfirmState(null)
+          const res = await confirmState?.action()
+          if (res !== false) setConfirmState(null)
         }}
       />
     </div>

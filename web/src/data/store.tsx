@@ -560,6 +560,7 @@ export interface RunRecord {
 
 export interface LiveLogLine {
   id?: number
+  _seq?: number
   runId?: string
   t: string
   lvl: 'info' | 'ok' | 'warn' | 'err'
@@ -992,6 +993,7 @@ interface AppContextValue {
   auditStats: LibraryAuditStats
   setAuditStats: React.Dispatch<React.SetStateAction<LibraryAuditStats>>
   backendOnline: boolean
+  refreshBootstrap: () => Promise<boolean>
   appVersion: string
   configPath: string
   capabilitiesCount: number
@@ -1240,10 +1242,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     defaultGraceRuns: 3,
   })
 
+  const syncSeqRef = React.useRef(0)
+  const logSeqRef = React.useRef(1)
+  const resyncTimerRef = React.useRef<number | null>(null)
+  const refreshBootstrapRef = React.useRef<() => Promise<boolean>>(async () => false)
+
+  const attachLogSeq = (line: LiveLogLine): LiveLogLine =>
+    line.id != null || line._seq != null ? line : { ...line, _seq: logSeqRef.current++ }
+
+  const refreshBootstrap = React.useCallback(() => refreshBootstrapRef.current(), [])
+
   useEffect(() => {
     let active = true
     let es: EventSource | null = null
     let onUnauth: (() => void) | null = null
+    let retryTimer: number | null = null
+    let retryAttempt = 0
+    const RETRY_DELAYS_MS = [2000, 5000, 10000]
 
     const applyBootstrapSnapshot = (data: Record<string, any>) => {
       if (data.version) setAppVersion(String(data.version))
@@ -1259,19 +1274,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (Array.isArray(data.pipelines)) setTasks(data.pipelines.map(normalizePipeline))
       if (Array.isArray(data.plugins)) setExtensions(data.plugins)
       if (Array.isArray(data.runs)) setRuns(data.runs)
-      if (Array.isArray(data.logs)) setLiveLogs(data.logs)
+      if (Array.isArray(data.logs)) setLiveLogs((data.logs as LiveLogLine[]).map(attachLogSeq))
       if (Array.isArray(data.cleanup)) setCleanupQueue(data.cleanup)
       if (Array.isArray(data.audit)) setAuditLog(data.audit)
       if (Array.isArray(data.mcpClients)) setMcpClients(data.mcpClients)
       if (Array.isArray(data.backups)) setBackups(data.backups)
       if (Array.isArray(data.mediaServers)) setMediaServers(data.mediaServers)
       if (data.settings) {
-        setSystemSettings(data.settings)
+        // Deep-compare so SSE reconnects never replace object identity and clobber unsaved form drafts.
+        const nextSettingsJson = JSON.stringify(data.settings)
+        setSystemSettings((prev: Record<string, any>) => (JSON.stringify(prev) === nextSettingsJson ? prev : data.settings))
         if (typeof data.settings.schedulerRunning === 'boolean') setSchedulerRunning(data.settings.schedulerRunning)
         if (typeof data.settings.mcpEnabled === 'boolean') setMcpEnabled(data.settings.mcpEnabled)
         if (data.settings.webhookToken) setWebhookToken(data.settings.webhookToken)
       }
-      if (data.mediawarp) setMediaWarp(data.mediawarp)
+      if (data.mediawarp) {
+        const nextMwJson = JSON.stringify(data.mediawarp)
+        setMediaWarp(prev => (JSON.stringify(prev) === nextMwJson ? prev : data.mediawarp))
+      }
       if (data.mediawarpStats) setMediaWarpStats(data.mediawarpStats)
       if (typeof data.hasAdminPass === 'boolean') setHasAdminPass(data.hasAdminPass)
       if (typeof data.hasTmdbKey === 'boolean') setHasTmdbKey(data.hasTmdbKey)
@@ -1300,139 +1320,178 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    api
-      .bootstrap()
-      .then(data => {
-        if (!active) return
+    const doRefreshBootstrap = async (): Promise<boolean> => {
+      const seq = ++syncSeqRef.current
+      try {
+        const fresh = await api.bootstrap()
+        if (!active || seq !== syncSeqRef.current) return false
         setBackendOnline(true)
-        applyBootstrapSnapshot(data)
-        let sawReadyOnce = false
-        try {
-          es = new EventSource('/api/v2/events')
-          onUnauth = () => {
-            es?.close()
-            es = null
+        applyBootstrapSnapshot(fresh)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const scheduleReconnectSync = () => {
+      if (resyncTimerRef.current != null) window.clearTimeout(resyncTimerRef.current)
+      resyncTimerRef.current = window.setTimeout(() => {
+        resyncTimerRef.current = null
+        if (!active) return
+        void doRefreshBootstrap()
+        void api.getMediaWarp().then(res => { if (active && res?.stats) setMediaWarpStats(res.stats) }).catch(() => {})
+      }, 1500)
+    }
+
+    const ensureSSE = () => {
+      if (!active || es) return
+      let sawReadyOnce = false
+      try {
+        es = new EventSource('/api/v2/events')
+        onUnauth = () => {
+          es?.close()
+          es = null
+        }
+        window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
+        es.addEventListener('ready', () => {
+          if (sawReadyOnce) {
+            scheduleReconnectSync()
           }
-          window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
-          es.addEventListener('ready', () => {
-            if (sawReadyOnce) {
-              // Full state resync after SSE reconnect so no card or badge stays stale.
-              api.bootstrap()
-                .then(fresh => {
-                  if (!active) return
-                  applyBootstrapSnapshot(fresh)
-                })
-                .catch(() => {})
-              void api.getMediaWarp().then(res => { if (active && res?.stats) setMediaWarpStats(res.stats) }).catch(() => {})
+          sawReadyOnce = true
+        })
+        es.addEventListener('log', evt => {
+          try {
+            const parsed = JSON.parse((evt as MessageEvent).data)
+            const line = parsed?.data as LiveLogLine | undefined
+            if (line) {
+              const withSeq = attachLogSeq(line)
+              setLiveLogs(prev => {
+                if (withSeq.id && prev.some(x => x.id === withSeq.id)) return prev
+                return [withSeq, ...prev].slice(0, 200)
+              })
             }
-            sawReadyOnce = true
-          })
-          es.addEventListener('log', evt => {
-            try {
-              const parsed = JSON.parse((evt as MessageEvent).data)
-              const line = parsed?.data as LiveLogLine | undefined
-              if (line) {
-                setLiveLogs(prev => {
-                  if (line.id && prev.some(x => x.id === line.id)) return prev
-                  return [line, ...prev].slice(0, 200)
-                })
+          } catch { /* ignore */ }
+        })
+        es.addEventListener('subscription', evt => {
+          try {
+            const parsed = JSON.parse((evt as MessageEvent).data)
+            const subItem = parsed?.data
+            if (!subItem?.id) return
+            if (subItem.deleted) {
+              setSubscriptions(prev => prev.filter(x => x.id !== subItem.id))
+            } else {
+              setSubscriptions(prev =>
+                prev.some(x => x.id === subItem.id)
+                  ? prev.map(x => (x.id === subItem.id ? { ...x, ...subItem } : x))
+                  : [subItem as SubscriptionItem, ...prev],
+              )
+            }
+          } catch { /* ignore */ }
+        })
+        es.addEventListener('pipeline', evt => {
+          try {
+            const parsed = JSON.parse((evt as MessageEvent).data)
+            const p = parsed?.data
+            if (p?.id) {
+              if (p.deleted) {
+                setTasks(prev => prev.filter(t => t.id !== p.id))
+                return
               }
-            } catch { /* ignore */ }
-          })
-          es.addEventListener('subscription', evt => {
-            try {
-              const parsed = JSON.parse((evt as MessageEvent).data)
-              const subItem = parsed?.data
-              if (!subItem?.id) return
-              if (subItem.deleted) {
-                setSubscriptions(prev => prev.filter(x => x.id !== subItem.id))
-              } else {
-                setSubscriptions(prev =>
-                  prev.some(x => x.id === subItem.id)
-                    ? prev.map(x => (x.id === subItem.id ? { ...x, ...subItem } : x))
-                    : [subItem as SubscriptionItem, ...prev],
-                )
-              }
-            } catch { /* ignore */ }
-          })
-          es.addEventListener('pipeline', evt => {
-            try {
-              const parsed = JSON.parse((evt as MessageEvent).data)
-              const p = parsed?.data
-              if (p?.id) {
-                if (p.deleted) {
-                  setTasks(prev => prev.filter(t => t.id !== p.id))
-                  return
+              setTasks(prev => {
+                const exists = prev.some(t => t.id === p.id)
+                if (!exists) {
+                  return p.name ? [normalizePipeline(p), ...prev] : prev
                 }
-                setTasks(prev => {
-                  const exists = prev.some(t => t.id === p.id)
-                  if (!exists) {
-                    return p.name ? [normalizePipeline(p), ...prev] : prev
-                  }
-                  return prev.map(t => {
-                    if (t.id !== p.id) return t
-                    const becameRunning = t.status !== 'running' && p.status === 'running'
-                    return normalizePipeline({
-                      ...t,
-                      ...p,
-                      ...(becameRunning ? { progress: p.progress ?? 0, done: p.done ?? 0, total: p.total ?? 0, speed: p.speed ?? '' } : {}),
-                    })
+                return prev.map(t => {
+                  if (t.id !== p.id) return t
+                  const becameRunning = t.status !== 'running' && p.status === 'running'
+                  return normalizePipeline({
+                    ...t,
+                    ...p,
+                    ...(becameRunning ? { progress: p.progress ?? 0, done: p.done ?? 0, total: p.total ?? 0, speed: p.speed ?? '' } : {}),
                   })
                 })
-              }
-            } catch { /* ignore */ }
-          })
-          es.addEventListener('run', evt => {
-            try {
-              const parsed = JSON.parse((evt as MessageEvent).data)
-              const r = parsed?.data
-              if (r?.id) {
-                setRuns(prev => {
-                  const idx = prev.findIndex(x => x.id === r.id)
-                  if (idx >= 0) {
-                    const next = prev.slice()
-                    next[idx] = { ...next[idx], ...r }
-                    return next
-                  }
-                  return [r, ...prev].slice(0, 100)
-                })
-                if (r.taskId && r.status && r.status !== 'running' && r.status !== 'queued') {
-                  setTasks(prev =>
-                    prev.map(t =>
-                      t.id === r.taskId
-                        ? {
-                            ...t,
-                            status:
-                              r.status === 'ok'
-                                ? (t.enabled ? 'idle' : 'paused')
-                                : r.status === 'error'
-                                  ? 'error'
-                                  : r.status === 'offline'
-                                    ? 'offline'
-                                    : r.status === 'cancelled'
-                                      ? (t.enabled ? 'idle' : 'paused')
-                                      : t.status,
-                            ok: r.ok ?? t.ok,
-                            skip: r.skip ?? t.skip,
-                            fail: r.fail ?? t.fail,
-                            lastRun: r.start || t.lastRun,
-                            currentFile: '',
-                            speed: '',
-                          }
-                        : t,
-                    ),
-                  )
+              })
+            }
+          } catch { /* ignore */ }
+        })
+        es.addEventListener('run', evt => {
+          try {
+            const parsed = JSON.parse((evt as MessageEvent).data)
+            const r = parsed?.data
+            if (r?.id) {
+              setRuns(prev => {
+                const idx = prev.findIndex(x => x.id === r.id)
+                if (idx >= 0) {
+                  const next = prev.slice()
+                  next[idx] = { ...next[idx], ...r }
+                  return next
                 }
+                return [r, ...prev].slice(0, 100)
+              })
+              if (r.taskId && r.status && r.status !== 'running' && r.status !== 'queued') {
+                setTasks(prev =>
+                  prev.map(t =>
+                    t.id === r.taskId
+                      ? {
+                          ...t,
+                          status:
+                            r.status === 'ok'
+                              ? (t.enabled ? 'idle' : 'paused')
+                              : r.status === 'error'
+                                ? 'error'
+                                : r.status === 'offline'
+                                  ? 'offline'
+                                  : r.status === 'cancelled'
+                                    ? (t.enabled ? 'idle' : 'paused')
+                                    : t.status,
+                          ok: r.ok ?? t.ok,
+                          skip: r.skip ?? t.skip,
+                          fail: r.fail ?? t.fail,
+                          lastRun: r.start || t.lastRun,
+                          currentFile: '',
+                          speed: '',
+                        }
+                      : t,
+                  ),
+                )
               }
-            } catch { /* ignore */ }
-          })
-        } catch { /* ignore */ }
+            }
+          } catch { /* ignore */ }
+        })
+      } catch { /* ignore */ }
+    }
+
+    refreshBootstrapRef.current = async () => {
+      const ok = await doRefreshBootstrap()
+      if (ok) ensureSSE()
+      return ok
+    }
+
+    const initialLoad = () => {
+      if (!active) return
+      void doRefreshBootstrap().then(ok => {
+        if (!active) return
+        if (ok) {
+          ensureSSE()
+          return
+        }
+        if (retryAttempt < RETRY_DELAYS_MS.length) {
+          const delay = RETRY_DELAYS_MS[retryAttempt++]
+          retryTimer = window.setTimeout(initialLoad, delay)
+        }
       })
-      .catch(() => {
-        /* Standalone frontend preview mode — keeps rich demo dataset */
-      })
+    }
+
+    initialLoad()
+
     return () => {
       active = false
+      if (retryTimer != null) window.clearTimeout(retryTimer)
+      if (resyncTimerRef.current != null) {
+        window.clearTimeout(resyncTimerRef.current)
+        resyncTimerRef.current = null
+      }
       if (onUnauth) window.removeEventListener('cirro:unauthorized', onUnauth)
       es?.close()
     }
@@ -1537,6 +1596,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         mediaAssets, setMediaAssets,
         auditStats, setAuditStats,
         backendOnline,
+        refreshBootstrap,
         appVersion,
         configPath,
         capabilitiesCount,
@@ -1615,12 +1675,36 @@ export function synthesizeModulesFromLegacy(steps: TaskStep[], backup: any, strm
 
 export function normalizeWorkflowFromTask(raw: Partial<TaskItem>): WorkflowSpec {
   if (raw.workflow && Array.isArray(raw.workflow.nodes) && raw.workflow.nodes.length > 0) {
+    const seenNodeIds = new Set<string>()
+    for (const n of raw.workflow.nodes) {
+      if (typeof n.id === 'string' && n.id.trim()) seenNodeIds.add(n.id.trim())
+    }
+    const allocUniqueId = (base: string, pool: Set<string>) => {
+      let cand = base
+      let suffix = 2
+      while (pool.has(cand)) cand = `${base}_${suffix++}`
+      pool.add(cand)
+      return cand
+    }
+    const usedNodeIds = new Set<string>()
     return {
       version: 2,
       nodes: raw.workflow.nodes.map((n, i) => {
         const def = MODULE_CATALOG.find(c => c.type === n.type)
+        const rawNid = typeof n.id === 'string' ? n.id.trim() : ''
+        const nid = rawNid && !usedNodeIds.has(rawNid)
+          ? (usedNodeIds.add(rawNid), rawNid)
+          : allocUniqueId(`node_${n.type}_${i + 1}`, new Set([...seenNodeIds, ...usedNodeIds]))
+        usedNodeIds.add(nid)
+        const seenModIds = new Set<string>()
+        if (Array.isArray(n.modifiers)) {
+          for (const m of n.modifiers) {
+            if (typeof m.id === 'string' && m.id.trim()) seenModIds.add(m.id.trim())
+          }
+        }
+        const usedModIds = new Set<string>()
         return {
-          id: n.id || `node_${n.type}_${i + 1}`,
+          id: nid,
           type: n.type,
           enabled: n.enabled !== false,
           input: n.input ? { ...n.input } : undefined,
@@ -1629,8 +1713,13 @@ export function normalizeWorkflowFromTask(raw: Partial<TaskItem>): WorkflowSpec 
           modifiers: Array.isArray(n.modifiers)
             ? n.modifiers.map((m, j) => {
                 const mdef = MODULE_CATALOG.find(c => c.type === m.type)
+                const rawMid = typeof m.id === 'string' ? m.id.trim() : ''
+                const mid = rawMid && !usedModIds.has(rawMid)
+                  ? (usedModIds.add(rawMid), rawMid)
+                  : allocUniqueId(`mod_${m.type}_${i + 1}_${j + 1}`, new Set([...seenModIds, ...usedModIds]))
+                usedModIds.add(mid)
                 return {
-                  id: m.id || `mod_${m.type}_${i + 1}_${j + 1}`,
+                  id: mid,
                   type: m.type,
                   enabled: m.enabled !== false,
                   config: { ...(mdef?.defaultConfig || {}), ...(m.config || {}) },
@@ -1705,6 +1794,9 @@ export function projectTaskFromWorkflow(base: TaskItem, wf: WorkflowSpec): TaskI
   let midOut: WorkflowEndpoint | undefined
   const hasBackup = wf.nodes.some(n => n.enabled && n.type === 'file_sync')
   const hasStrm = wf.nodes.some(n => n.enabled && n.type === 'strm_gen')
+  let nextBackup = { ...base.backup }
+  let nextStrm = { ...base.strm }
+  let nextMetadata = { ...base.metadata }
   let nextRefresh = { ...base.refresh }
   for (const n of wf.nodes) {
     if (n.enabled) {
@@ -1713,10 +1805,18 @@ export function projectTaskFromWorkflow(base: TaskItem, wf: WorkflowSpec): TaskI
         lastOut = n.output
         if (hasBackup && hasStrm && n.type === 'file_sync' && !midOut) midOut = n.output
       }
-      if (n.type === 'file_sync') stepsSet.add('backup')
-      else if (n.type === 'strm_gen') stepsSet.add('strm')
-      else if (n.type === 'metadata_scrape' || n.type === 'metadata_complete' || n.type === 'metadata_zh') stepsSet.add('metadata')
-      else if (n.type === 'media_refresh') {
+      if (n.type === 'file_sync') {
+        stepsSet.add('backup')
+        nextBackup = { ...nextBackup, ...(n.config || {}) }
+      } else if (n.type === 'strm_gen') {
+        stepsSet.add('strm')
+        nextStrm = { ...nextStrm, ...(n.config || {}) }
+      } else if (n.type === 'metadata_scrape' || n.type === 'metadata_complete' || n.type === 'metadata_zh') {
+        stepsSet.add('metadata')
+        if (n.type === 'metadata_scrape') {
+          nextMetadata = { ...nextMetadata, ...(n.config || {}) }
+        }
+      } else if (n.type === 'media_refresh') {
         stepsSet.add('refresh')
         nextRefresh = { ...nextRefresh, mode: n.config.mode || 'targeted', servers: Array.isArray(n.config.servers) ? n.config.servers : [] }
       }
@@ -1738,6 +1838,9 @@ export function projectTaskFromWorkflow(base: TaskItem, wf: WorkflowSpec): TaskI
     midPath: midOut?.path || '',
     dstStorage: lastOut?.storageId || firstIn?.storageId || base.dstStorage,
     dstPath: lastOut?.path ?? firstIn?.path ?? base.dstPath,
+    backup: nextBackup,
+    strm: nextStrm,
+    metadata: nextMetadata,
     refresh: nextRefresh,
     mediaServer: stepsSet.has('refresh') ? (nextRefresh.servers[0] || '') : '',
   }

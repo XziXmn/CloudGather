@@ -34,9 +34,6 @@ export function LogsView() {
     setLogTab,
     tasks,
     setTasks,
-    setStorages,
-    setStorageCapabilities,
-    setSubscriptions,
     runs,
     setRuns,
     liveLogs,
@@ -48,6 +45,7 @@ export function LogsView() {
     addAudit,
     undoAudit,
     backendOnline,
+    refreshBootstrap,
   } = useApp()
 
   const [runTaskFilter, setRunTaskFilter] = useState('all')
@@ -67,13 +65,6 @@ export function LogsView() {
   const [tabError, setTabError] = useState('')
   const logBoxRef = React.useRef<HTMLDivElement | null>(null)
   const tabReqRef = React.useRef(0)
-
-  const latestLogKey = liveLogs[0] ? `${liveLogs[0].id ?? ''}-${liveLogs[0].t}-${liveLogs.length}` : '0'
-  React.useEffect(() => {
-    if (autoScroll && logTab === 'live' && logBoxRef.current) {
-      logBoxRef.current.scrollTop = 0
-    }
-  }, [latestLogKey, autoScroll, logTab])
 
   const [clearLogsConfirm, setClearLogsConfirm] = useState(false)
 
@@ -123,8 +114,9 @@ export function LogsView() {
     return true
   }), [runs, foldEmpty, runTaskFilter, runStatusFilter])
 
+  const deferredLiveSearch = React.useDeferredValue(liveSearch)
   const visibleLogs = useMemo(() => {
-    const q = liveSearch.trim().toLowerCase()
+    const q = deferredLiveSearch.trim().toLowerCase()
     return liveLogs.filter(l => {
       if (liveLevel !== 'all' && l.lvl !== liveLevel) return false
       if (liveFilter !== 'all') {
@@ -137,7 +129,16 @@ export function LogsView() {
       if (q && !l.msg.toLowerCase().includes(q) && !l.task.toLowerCase().includes(q)) return false
       return true
     })
-  }, [liveLogs, liveLevel, liveFilter, liveSearch, tasks])
+  }, [liveLogs, liveLevel, liveFilter, deferredLiveSearch, tasks])
+
+  const latestLogKey = visibleLogs[0]
+    ? `${visibleLogs[0].id ?? visibleLogs[0]._seq ?? ''}-${visibleLogs[0].t}-${visibleLogs.length}`
+    : '0'
+  React.useEffect(() => {
+    if (autoScroll && logTab === 'live' && logBoxRef.current) {
+      logBoxRef.current.scrollTop = 0
+    }
+  }, [latestLogKey, autoScroll, logTab])
 
   return (
     <div className="space-y-5">
@@ -146,7 +147,7 @@ export function LogsView() {
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">日志</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground">运行记录、实时日志、延迟清理复核与操作记录</p>
         </div>
-        <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+        <div className="flex max-w-full min-w-0 items-center gap-2 overflow-x-auto pb-0.5">
           <KTabs
             value={logTab}
             onValueChange={setLogTab}
@@ -341,13 +342,21 @@ export function LogsView() {
             </div>
           </div>
           <div className="soft-card p-4">
-            <div ref={logBoxRef} className="max-h-[420px] space-y-1 overflow-y-auto font-mono text-[12px] leading-relaxed">
+            <div
+              ref={logBoxRef}
+              onScroll={e => {
+                const st = e.currentTarget.scrollTop
+                if (st > 24 && autoScroll) setAutoScroll(false)
+                else if (st <= 8 && !autoScroll) setAutoScroll(true)
+              }}
+              className="max-h-[420px] space-y-1 overflow-y-auto font-mono text-[12px] leading-relaxed"
+            >
               {visibleLogs.length === 0 ? (
                 <div className="py-10 text-center font-sans text-[13px] text-muted-foreground">
                   {liveLogs.length === 0 ? '暂无实时日志显示' : '暂无匹配的实时日志'}
                 </div>
-              ) : visibleLogs.map((l, i) => (
-                <div key={l.id ? `log-${l.id}` : `${l.t}-${l.task}-${i}`} className="flex flex-col gap-0.5 rounded px-1.5 py-1 hover:bg-subtle sm:flex-row sm:gap-3 sm:py-0.5">
+              ) : visibleLogs.map(l => (
+                <div key={l.id ? `log-${l.id}` : `seq-${l._seq ?? `${l.t}-${l.task}-${l.msg.slice(0, 16)}`}`} className="flex flex-col gap-0.5 rounded px-1.5 py-1 hover:bg-subtle sm:flex-row sm:gap-3 sm:py-0.5">
                   <div className="flex shrink-0 items-center gap-2 sm:gap-3">
                     <span className="shrink-0 text-muted-foreground num">{l.t}</span>
                     <span
@@ -499,18 +508,8 @@ export function LogsView() {
                         try {
                           if (backendOnline) {
                             await api.undoAudit(au.id)
-                            undoAudit(au.id)
-                            // Re-sync affected business collections after undo
-                            const boot = await api.bootstrap().catch(() => null)
-                            if (boot) {
-                              if (Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
-                              if (Array.isArray(boot.storages)) setStorages(boot.storages)
-                              if (boot.storageCapabilities && typeof boot.storageCapabilities === 'object') {
-                                setStorageCapabilities(boot.storageCapabilities)
-                              }
-                              if (Array.isArray(boot.subscriptions)) setSubscriptions(boot.subscriptions)
-                              if (Array.isArray(boot.audit)) setAuditLog(boot.audit)
-                            }
+                            await refreshBootstrap()
+                            toast.success(`已撤销：${au.action}`)
                             return
                           }
                           undoAudit(au.id)

@@ -222,7 +222,7 @@ export function ConfirmModal({
   confirmText?: string
   danger?: boolean
   onCancel: () => void
-  onConfirm: () => void | Promise<void>
+  onConfirm: () => void | boolean | Promise<void | boolean>
 }) {
   const [busy, setBusy] = React.useState(false)
   React.useEffect(() => {
