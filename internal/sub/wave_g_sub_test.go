@@ -41,7 +41,7 @@ func TestWaveGSubEngineHardening(t *testing.T) {
 		t.Fatalf("unexpected Reserve slots: (%v,%v,%q) (%v,%v,%q)", ok1, wait1, cd1, ok2, wait2, cd2)
 	}
 
-	// 4. ReleaseSubLock does not split an actively held mutex.
+	// 4. ReleaseSubLock does not split an actively held mutex and refcount cleans up on release.
 	db, err := store.Open(filepath.Join(t.TempDir(), "sub_wave_g.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -49,20 +49,23 @@ func TestWaveGSubEngineHardening(t *testing.T) {
 	defer db.Close()
 	eng := NewEngine(db, nil, nil)
 	defer eng.Stop()
-	lk1 := eng.subLock("s1")
-	lk1.Lock()
+	unlock1 := eng.acquireSubLock("s1")
+	eng.lockMu.Lock()
+	ent1 := eng.subLocks["s1"]
+	eng.lockMu.Unlock()
 	eng.ReleaseSubLock("s1")
-	lk2 := eng.subLock("s1")
-	lk1.Unlock()
-	if lk1 != lk2 {
+	eng.lockMu.Lock()
+	ent2 := eng.subLocks["s1"]
+	eng.lockMu.Unlock()
+	if ent1 == nil || ent1 != ent2 {
 		t.Fatal("ReleaseSubLock split a held mutex")
 	}
-	eng.ReleaseSubLock("s1")
+	unlock1()
 	eng.lockMu.Lock()
 	_, stillPresent := eng.subLocks["s1"]
 	eng.lockMu.Unlock()
 	if stillPresent {
-		t.Fatal("expected uncontended ReleaseSubLock to delete mutex entry")
+		t.Fatal("expected refcount reaching 0 to delete mutex entry")
 	}
 
 	// 5. EnqueueUpgradeDeletionItem resets blocked -> ready on duplicate enqueue.

@@ -376,6 +376,10 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clearSessions()
+	storage.InvalidateSharedDriver("")
+	if s.MediaWarp != nil {
+		s.MediaWarp.InvalidateStorage("")
+	}
 	if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
 		s.MediaWarp.ConfigureCaches(mw)
 	}
@@ -1100,6 +1104,10 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			s.clearSessions()
+			storage.InvalidateSharedDriver("")
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage("")
+			}
 			if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
 				s.MediaWarp.ConfigureCaches(mw)
 			}

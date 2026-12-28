@@ -68,6 +68,47 @@ func (b *ProviderBudget) Reserve(id string, minInterval time.Duration, now time.
 	b.lastCall[id] = now
 	return true, 0, ""
 }
+
+// Acquire waits until provider id's rate-limit slot opens without reserving future slots ahead of time.
+// Canceled or deadline-exceeded callers never starve subsequent requests, and cooldown is re-checked on wake.
+func (b *ProviderBudget) Acquire(ctx context.Context, id string, minInterval time.Duration) (bool, string) {
+	for {
+		if ctx.Err() != nil {
+			return false, ""
+		}
+		now := time.Now().UTC()
+		b.mu.Lock()
+		if until, ok := b.cooldown[id]; ok && now.Before(until) {
+			b.mu.Unlock()
+			return false, until.UTC().Format(time.RFC3339)
+		}
+		var wait time.Duration
+		if minInterval > 0 {
+			if last, ok := b.lastCall[id]; ok {
+				nextSlot := last.Add(minInterval)
+				if now.Before(nextSlot) {
+					wait = nextSlot.Sub(now)
+				}
+			}
+		}
+		if wait <= 0 {
+			b.lastCall[id] = now
+			b.mu.Unlock()
+			return true, ""
+		}
+		b.mu.Unlock()
+		if dl, ok := ctx.Deadline(); ok && now.Add(wait).After(dl) {
+			return false, ""
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false, ""
+		case <-t.C:
+		}
+	}
+}
 // Allow reports whether provider id may be queried right now and records lastCall when allowed.
 func (b *ProviderBudget) Allow(id string, minInterval time.Duration, now time.Time) (bool, string) {
 	b.mu.Lock()
@@ -201,7 +242,7 @@ func (r *ProviderRegistry) Allow(id string, now time.Time) (bool, string) {
 	return r.budget.Allow(pid, minInterval, now)
 }
 
-// Acquire reserves a rate-limit slot for provider id and waits until the slot opens (respecting ctx).
+// Acquire waits until provider id's rate-limit slot opens (respecting ctx and cooldown).
 func (r *ProviderRegistry) Acquire(ctx context.Context, id string) (bool, string) {
 	if r == nil || r.budget == nil {
 		return true, ""
@@ -214,20 +255,7 @@ func (r *ProviderRegistry) Acquire(ctx context.Context, id string) (bool, string
 	if ok && ent.desc.MinIntervalS > 0 {
 		minInterval = time.Duration(ent.desc.MinIntervalS) * time.Second
 	}
-	allowed, wait, until := r.budget.Reserve(pid, minInterval, time.Now().UTC())
-	if !allowed {
-		return false, until
-	}
-	if wait > 0 {
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return false, ""
-		case <-t.C:
-		}
-	}
-	return true, ""
+	return r.budget.Acquire(ctx, pid, minInterval)
 }
 
 // AllowProvider checks whether provider id should run for this subscription's sourceSites whitelist.

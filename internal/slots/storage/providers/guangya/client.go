@@ -51,11 +51,18 @@ type Driver struct {
 	onPersist    storage.TokenPersistFunc
 
 	refreshMu sync.Mutex
+	owMu      sync.Mutex
+	owLocks   map[string]*owLockEntry
 	mu        sync.RWMutex
 	token     string
 	refresh   string
 	tokenExp  time.Time
 	idCache   map[string]cachedDirID
+}
+
+type owLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type cachedDirID struct {
@@ -157,7 +164,33 @@ func New(cfg storage.DriverConfig) *Driver {
 		token:        strings.TrimSpace(cfg.Token),
 		refresh:      storage.ExtraStr(cfg.Extra, "refresh_token", ""),
 		tokenExp:     tokExp,
+		owLocks:      make(map[string]*owLockEntry),
 		idCache:      map[string]cachedDirID{"/": {id: ""}, "": {id: ""}},
+	}
+}
+
+func (g *Driver) acquireOverwriteLock(key string) func() {
+	g.owMu.Lock()
+	if g.owLocks == nil {
+		g.owLocks = make(map[string]*owLockEntry)
+	}
+	ent, ok := g.owLocks[key]
+	if !ok {
+		ent = &owLockEntry{}
+		g.owLocks[key] = ent
+	}
+	ent.refs++
+	g.owMu.Unlock()
+
+	ent.mu.Lock()
+	return func() {
+		ent.mu.Unlock()
+		g.owMu.Lock()
+		ent.refs--
+		if ent.refs <= 0 && g.owLocks[key] == ent {
+			delete(g.owLocks, key)
+		}
+		g.owMu.Unlock()
 	}
 }
 
@@ -212,6 +245,15 @@ func (g *Driver) invalidateCachePrefix(fullPath string) {
 		clean = "/"
 	}
 	g.mu.Lock()
+	if clean == "/" {
+		for k := range g.idCache {
+			if k != "/" && k != "" {
+				delete(g.idCache, k)
+			}
+		}
+		g.mu.Unlock()
+		return
+	}
 	delete(g.idCache, clean)
 	for k := range g.idCache {
 		if k != "/" && k != "" && strings.HasPrefix(k, clean+"/") {

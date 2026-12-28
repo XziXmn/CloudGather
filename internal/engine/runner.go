@@ -2674,6 +2674,7 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	}
 	db.ResetMcpUsage()
 	db.InvalidateSystemSettingsCache()
+	storage.InvalidateSharedDriver("")
 	return preSnap, nil
 }
 

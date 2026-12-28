@@ -621,11 +621,7 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 			}
 			extraCopy["allow_upload"] = true
 			clone.Config.Extra = extraCopy
-			if ovDrv, oerr := storage.OpenDriverWithDB(s.DB, clone, func(sid string) {
-				if s.MediaWarp != nil {
-					s.MediaWarp.InvalidateStorage(sid)
-				}
-			}); oerr == nil {
+			if ovDrv, oerr := storage.OpenDriverWithPersist(clone, s.makeTokenPersistFunc(req.StorageID)); oerr == nil {
 				dstDrv = ovDrv
 			}
 		}

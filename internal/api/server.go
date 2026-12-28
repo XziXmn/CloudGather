@@ -116,11 +116,7 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
 	s.SubEngine = sub.NewEngine(db, s.Runner, func(st store.Storage) (storage.Driver, error) {
-		return storage.OpenDriverWithDB(db, st, func(sid string) {
-			if s.MediaWarp != nil {
-				s.MediaWarp.InvalidateStorage(sid)
-			}
-		})
+		return storage.OpenDriverWithDB(db, st, s.invalidateMediaWarpOnPersist)
 	})
 	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
 		CheckDue:      s.SubEngine.RunDueChecks,
@@ -1078,6 +1074,12 @@ func (s *Server) refreshStorageQuota(ctx context.Context, storageID string) (int
 	return pct, label, true
 }
 
+func (s *Server) invalidateMediaWarpOnPersist(storageID string) {
+	if s.MediaWarp != nil {
+		s.MediaWarp.InvalidateStorage(storageID)
+	}
+}
+
 func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
 	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
 		if err := s.DB.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch); err == nil {
@@ -1097,7 +1099,7 @@ func (s *Server) openDriverByID(id string) (storage.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return storage.OpenDriverWithPersist(st, s.makeTokenPersistFunc(id))
+	return storage.OpenDriverWithDB(s.DB, st, s.invalidateMediaWarpOnPersist)
 }
 
 func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {

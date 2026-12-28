@@ -398,6 +398,14 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 	fileName := path.Base(cleanRel)
 	parentDir := path.Dir(cleanRel)
+	parentFull := storage.JoinRemote(g.root, parentDir)
+	parentID, err := g.EnsureDir(ctx, parentDir)
+	if err != nil {
+		return storage.Entry{}, err
+	}
+	unlock := g.acquireOverwriteLock(parentID + "\x00" + fileName)
+	defer unlock()
+
 	var oldFileID string
 	uploadName := fileName
 	if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
@@ -405,12 +413,9 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			return existing, nil
 		}
 		// Never delete the old file before the replacement succeeds.
+		// Use a fixed short temp name so long media filenames never exceed 255 bytes.
 		oldFileID = existing.FileID
-		uploadName = ".cirro_tmp_" + strconv.FormatInt(time.Now().UnixNano(), 36) + "_" + fileName
-	}
-	parentID, err := g.EnsureDir(ctx, parentDir)
-	if err != nil {
-		return storage.Entry{}, err
+		uploadName = ".cirro_tmp_" + randomHex(5)
 	}
 
 	var file *os.File
@@ -453,7 +458,18 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 
 	finalizeEntry := func(fid string) (storage.Entry, error) {
-		if oldFileID != "" && fid != "" && fid != oldFileID {
+		fid = strings.TrimSpace(fid)
+		if fid == "" {
+			return storage.Entry{}, errors.New("光鸭上传完成但未返回有效 fileId")
+		}
+		if oldFileID != "" && fid != oldFileID {
+			cleanupTempFile := func() {
+				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = g.postAPI(cctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+					"fileIds": []string{fid},
+				}, nil)
+			}
 			var delOut struct {
 				Data struct {
 					TaskID string `json:"taskId"`
@@ -462,18 +478,40 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
 				"fileIds": []string{oldFileID},
 			}, &delOut); err != nil {
+				cleanupTempFile()
 				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败：%w", uploadName, err)
 			}
 			if err := g.waitTaskDone(ctx, delOut.Data.TaskID); err != nil {
+				cleanupTempFile()
 				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但等待旧文件删除完成失败：%w", uploadName, err)
 			}
-			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
-				"fileId":  fid,
-				"newName": fileName,
-			}, nil); err != nil {
-				return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, err)
+			// Once the old file has been removed, always invalidate parent cache regardless of rename outcome.
+			defer g.invalidateCachePrefix(parentFull)
+			var renErr error
+			renBackoffs := []time.Duration{300 * time.Millisecond, 800 * time.Millisecond}
+			for attempt := 0; attempt <= len(renBackoffs); attempt++ {
+				renErr = g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
+					"fileId":  fid,
+					"newName": fileName,
+				}, nil)
+				if renErr == nil {
+					break
+				}
+				if attempt < len(renBackoffs) {
+					t := time.NewTimer(renBackoffs[attempt])
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, ctx.Err())
+					case <-t.C:
+					}
+				}
 			}
-			g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanRel))
+			if renErr != nil {
+				return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, renErr)
+			}
+		} else {
+			g.invalidateCachePrefix(parentFull)
 		}
 		return storage.Entry{
 			ID:       "gy_" + fid,
@@ -552,8 +590,11 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		return storage.Entry{}, err
 	}
 	fid, werr := g.waitUploadFileID(ctx, taskID)
-	if werr != nil {
+	if werr != nil || strings.TrimSpace(fid) == "" {
 		cleanupZombie()
+		if werr == nil {
+			werr = errors.New("光鸭 OSS 上传完成但未返回有效 fileId")
+		}
 		return storage.Entry{}, werr
 	}
 	return finalizeEntry(fid)

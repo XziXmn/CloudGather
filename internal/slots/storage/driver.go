@@ -11,12 +11,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
+	"golang.org/x/sync/singleflight"
 )
 
 // ErrMountOffline indicates a mount-guarded local directory lost its marker file.
@@ -119,17 +120,81 @@ type sharedDriverKey struct {
 	storageID string
 }
 
+type sharedAfterHooks struct {
+	mu   sync.RWMutex
+	ptrs map[uintptr]struct{}
+	fns  []func(storageID string)
+}
+
+func (h *sharedAfterHooks) add(fns ...func(storageID string)) {
+	if len(fns) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ptrs == nil {
+		h.ptrs = make(map[uintptr]struct{})
+	}
+	for _, fn := range fns {
+		if fn == nil {
+			continue
+		}
+		pc := reflect.ValueOf(fn).Pointer()
+		if _, exists := h.ptrs[pc]; exists {
+			continue
+		}
+		if len(h.fns) >= 16 {
+			continue
+		}
+		h.ptrs[pc] = struct{}{}
+		h.fns = append(h.fns, fn)
+	}
+}
+
+func (h *sharedAfterHooks) fire(storageID string) {
+	h.mu.RLock()
+	list := make([]func(storageID string), len(h.fns))
+	copy(list, h.fns)
+	h.mu.RUnlock()
+	for _, fn := range list {
+		fn(storageID)
+	}
+}
+
 type sharedDriverEntry struct {
-	drv        Driver
-	fp         string
-	afterFnPtr *atomic.Pointer[func(storageID string)]
+	drv   Driver
+	fp    string
+	hooks *sharedAfterHooks
 }
 
 var (
 	sharedDriverMu    sync.Mutex
 	sharedDrivers     = make(map[sharedDriverKey]sharedDriverEntry)
 	sharedDriverOrder []sharedDriverKey
+	sharedDriverSF    singleflight.Group
 )
+
+func init() {
+	store.RegisterDBCloseHook(InvalidateSharedDriversForDB)
+}
+
+// InvalidateSharedDriversForDB drops all cached shared Driver instances bound to db.
+func InvalidateSharedDriversForDB(db *store.DB) {
+	if db == nil {
+		return
+	}
+	sharedDriverMu.Lock()
+	defer sharedDriverMu.Unlock()
+	kept := sharedDriverOrder[:0]
+	for _, k := range sharedDriverOrder {
+		if k.db == db {
+			delete(sharedDrivers, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	sharedDriverOrder = kept
+}
 
 // stableConfigFingerprint hashes non-volatile storage configuration fields so automatic
 // token refresh reuses the shared Driver while explicit config changes trigger recreation.
@@ -193,26 +258,6 @@ func InvalidateSharedDriver(storageID string) {
 	sharedDriverOrder = kept
 }
 
-func firstNonNilAfterPersist(fns []func(storageID string)) func(storageID string) {
-	var valid []func(storageID string)
-	for _, fn := range fns {
-		if fn != nil {
-			valid = append(valid, fn)
-		}
-	}
-	if len(valid) == 0 {
-		return nil
-	}
-	if len(valid) == 1 {
-		return valid[0]
-	}
-	return func(storageID string) {
-		for _, fn := range valid {
-			fn(storageID)
-		}
-	}
-}
-
 // OpenDriverWithDB returns a bounded shared driver backed by atomic PatchStorageTokens persistence.
 func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storageID string)) (Driver, error) {
 	if db == nil || s.ID == "" {
@@ -221,56 +266,64 @@ func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storag
 	sid := s.ID
 	key := sharedDriverKey{db: db, storageID: sid}
 	fp := stableConfigFingerprint(s)
-	cb := firstNonNilAfterPersist(afterPersist)
 
 	sharedDriverMu.Lock()
 	if ent, ok := sharedDrivers[key]; ok && ent.fp == fp {
-		if cb != nil {
-			ent.afterFnPtr.Store(&cb)
-		}
+		ent.hooks.add(afterPersist...)
 		drv := ent.drv
 		sharedDriverMu.Unlock()
 		return drv, nil
 	}
 	sharedDriverMu.Unlock()
 
-	afterPtr := &atomic.Pointer[func(storageID string)]{}
-	if cb != nil {
-		afterPtr.Store(&cb)
-	}
-	drv, err := OpenDriverWithPersist(s, func(accessToken, refreshToken string, extraPatch map[string]any) error {
-		if err := db.PatchStorageTokens(sid, "", "", accessToken, refreshToken, extraPatch); err != nil {
-			return err
+	sfKey := fmt.Sprintf("%p|%s|%s", db, sid, fp)
+	val, err, _ := sharedDriverSF.Do(sfKey, func() (any, error) {
+		sharedDriverMu.Lock()
+		if ent, ok := sharedDrivers[key]; ok && ent.fp == fp {
+			ent.hooks.add(afterPersist...)
+			sharedDriverMu.Unlock()
+			return ent, nil
 		}
-		if p := afterPtr.Load(); p != nil && *p != nil {
-			(*p)(sid)
+		sharedDriverMu.Unlock()
+
+		hooks := &sharedAfterHooks{}
+		hooks.add(afterPersist...)
+		drv, oerr := OpenDriverWithPersist(s, func(accessToken, refreshToken string, extraPatch map[string]any) error {
+			if perr := db.PatchStorageTokens(sid, "", "", accessToken, refreshToken, extraPatch); perr != nil {
+				return perr
+			}
+			hooks.fire(sid)
+			return nil
+		})
+		if oerr != nil {
+			return nil, oerr
 		}
-		return nil
+
+		ent := sharedDriverEntry{drv: drv, fp: fp, hooks: hooks}
+		sharedDriverMu.Lock()
+		if existing, ok := sharedDrivers[key]; ok && existing.fp == fp {
+			existing.hooks.add(afterPersist...)
+			sharedDriverMu.Unlock()
+			return existing, nil
+		}
+		if _, existed := sharedDrivers[key]; !existed {
+			for len(sharedDriverOrder) >= maxSharedDrivers {
+				oldest := sharedDriverOrder[0]
+				sharedDriverOrder = sharedDriverOrder[1:]
+				delete(sharedDrivers, oldest)
+			}
+			sharedDriverOrder = append(sharedDriverOrder, key)
+		}
+		sharedDrivers[key] = ent
+		sharedDriverMu.Unlock()
+		return ent, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	sharedDriverMu.Lock()
-	if ent, ok := sharedDrivers[key]; ok && ent.fp == fp {
-		if cb != nil {
-			ent.afterFnPtr.Store(&cb)
-		}
-		existing := ent.drv
-		sharedDriverMu.Unlock()
-		return existing, nil
-	}
-	if _, existed := sharedDrivers[key]; !existed {
-		for len(sharedDriverOrder) >= maxSharedDrivers {
-			oldest := sharedDriverOrder[0]
-			sharedDriverOrder = sharedDriverOrder[1:]
-			delete(sharedDrivers, oldest)
-		}
-		sharedDriverOrder = append(sharedDriverOrder, key)
-	}
-	sharedDrivers[key] = sharedDriverEntry{drv: drv, fp: fp, afterFnPtr: afterPtr}
-	sharedDriverMu.Unlock()
-	return drv, nil
+	ent := val.(sharedDriverEntry)
+	ent.hooks.add(afterPersist...)
+	return ent.drv, nil
 }
 
 // ValidateSafeFilename rejects empty names, dot segments, slashes, Windows illegal chars, and control characters.

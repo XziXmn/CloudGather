@@ -658,9 +658,16 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		pathSigned = true
 	}
 
-	if !pathSigned && !s.verifySignature(r, mw, path.Clean(effPath)) {
-		http.Error(w, "invalid or expired play signature", http.StatusForbidden)
-		return
+	if !pathSigned {
+		if strings.Contains(effPath, "\\") || hasDotDotSegment(effPath) {
+			http.Error(w, "invalid play path", http.StatusBadRequest)
+			return
+		}
+		effPath = path.Clean(effPath)
+		if !s.verifySignature(r, mw, effPath) {
+			http.Error(w, "invalid or expired play signature", http.StatusForbidden)
+			return
+		}
 	}
 
 	var storageID, relPath, fileID string
@@ -769,7 +776,20 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 }
 
 // InvalidateStorage clears cached direct links and final redirect cache belonging to a storage ID.
+// When storageID is empty, all direct links, final redirects, and upstream credential caches are cleared.
 func (s *Service) InvalidateStorage(storageID string) {
+	if storageID == "" {
+		s.cacheMu.Lock()
+		s.cache = make(map[string]cacheItem)
+		s.cacheMu.Unlock()
+		s.redirMu.Lock()
+		s.redirCache = make(map[string]cacheItem)
+		s.redirMu.Unlock()
+		s.credMu.Lock()
+		s.credCache = make(map[string]credCacheItem)
+		s.credMu.Unlock()
+		return
+	}
 	prefix := storageID + "\x00"
 	s.cacheMu.Lock()
 	for k := range s.cache {
@@ -781,13 +801,6 @@ func (s *Service) InvalidateStorage(storageID string) {
 	s.redirMu.Lock()
 	s.redirCache = make(map[string]cacheItem)
 	s.redirMu.Unlock()
-}
-
-// makeTokenPersistFunc persists refreshed cloud tokens back to SQLite during 302 playback.
-func (s *Service) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
-	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
-		return s.db.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch)
-	}
 }
 
 func directLinkCacheKey(storageID, relPath, fileID string) string {
@@ -823,7 +836,7 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 		if !st.Enabled {
 			return "", fmt.Errorf("storage is disabled")
 		}
-		drv, err := storage.OpenDriverWithPersist(st, s.makeTokenPersistFunc(storageID))
+		drv, err := storage.OpenDriverWithDB(s.db, st, s.InvalidateStorage)
 		if err != nil {
 			return "", err
 		}
@@ -1398,8 +1411,32 @@ func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig 
 	return s.verifyUpstreamCredFor(ctx, target, orig, orig.URL.Path, orig.URL.RawQuery)
 }
 
+func stripCredQueryParams(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return rawQuery
+	}
+	for k := range q {
+		lk := strings.ToLower(k)
+		if lk == strings.ToLower(mwSrcExtQuery) {
+			q.Del(k)
+			continue
+		}
+		for _, ck := range credQueryNames {
+			if lk == ck {
+				q.Del(k)
+				break
+			}
+		}
+	}
+	return q.Encode()
+}
+
 func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, orig *http.Request, probePath, probeQuery string) bool {
-	// Hash normalized credentials + resource path per namespace so one item's 404/deny never poisons or grants another item.
+	// Hash normalized credentials + resource path + non-cred query per namespace so one item's 404/deny never poisons or grants another item.
 	credParts := extractMediaServerCredParts(orig)
 	// Fail-closed: never cache or accept empty credential sets (prevents cross-request key collision).
 	if len(credParts) == 0 {
@@ -1410,8 +1447,9 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 	}
 	ns := mediaWarpNamespace(target)
 	resKey := mediaWarpCredResourceKey(stripTargetPath(probePath, target.Path))
+	normQuery := stripCredQueryParams(probeQuery)
 	sum := sha256.Sum256([]byte(strings.Join(credParts, "\n")))
-	cacheKey := ns + "|" + resKey + "|" + base64.RawURLEncoding.EncodeToString(sum[:16])
+	cacheKey := ns + "|" + resKey + "|" + normQuery + "|" + base64.RawURLEncoding.EncodeToString(sum[:16])
 	now := time.Now()
 	s.credMu.RLock()
 	if item, ok := s.credCache[cacheKey]; ok && now.Before(item.expiresAt) {
@@ -1441,9 +1479,31 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 	if err != nil {
 		return false
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	// Fail-closed: only accept explicit 2xx/3xx responses (never treat 400/404/405 as valid).
-	valid := resp.StatusCode >= 200 && resp.StatusCode < 400
+	statusCode := resp.StatusCode
+	// Fallback to ranged GET when upstream does not support HEAD for media/subtitle endpoints.
+	if statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusNotImplemented {
+		getReq, gerr := http.NewRequestWithContext(ctx, http.MethodGet, probeURL.String(), nil)
+		if gerr != nil {
+			return false
+		}
+		for _, h := range credHeaderNames {
+			for _, v := range orig.Header.Values(h) {
+				getReq.Header.Add(h, v)
+			}
+		}
+		getReq.Header.Set("Range", "bytes=0-0")
+		resp2, err2 := c.Do(getReq)
+		if err2 != nil {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 4096))
+		_ = resp2.Body.Close()
+		statusCode = resp2.StatusCode
+	}
+	// Fail-closed: only accept explicit 2xx/3xx responses (never treat 400/401/403/404 as valid).
+	valid := statusCode >= 200 && statusCode < 400
 	ttl := credRejectTTL
 	if valid {
 		ttl = credValidTTL
@@ -1813,7 +1873,7 @@ func (s *Service) rewriteUpstreamSubtitleTarget(r *http.Request, ns string) (upP
 }
 
 func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
-	origPath, origQuery := r.URL.Path, r.URL.RawQuery
+	origPath := r.URL.Path
 	ns := mediaWarpNamespace(target)
 	upPath, upQuery := s.rewriteUpstreamSubtitleTarget(r, ns)
 	normURL := *r.URL
@@ -1827,9 +1887,9 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			trustedLAN, _ := r.Context().Value(directLANCtxKey{}).(bool)
 			lanOK := mw.LanBypass && trustedLAN
 			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCredFor(r.Context(), target, r, upPath, upQuery)) {
-				// Do not leak cached private subtitles to unauthenticated callers; restore original request and defer to upstream auth.
-				r.URL.Path = origPath
-				r.URL.RawQuery = origQuery
+				// Do not leak cached private subtitles to unauthenticated callers; forward real upstream subtitle path for auth.
+				r.URL.Path = upPath
+				r.URL.RawQuery = upQuery
 				r.Host = target.Host
 				rp.ServeHTTP(w, r)
 				return

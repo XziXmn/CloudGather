@@ -375,6 +375,23 @@ func (d *DB) RecoverStaleRuns() error {
 	return err2
 }
 
+// DB close hooks allow higher-level packages (e.g. storage driver cache) to clean up
+// without introducing a reverse import from store.
+var (
+	dbCloseHooksMu sync.RWMutex
+	dbCloseHooks   []func(*DB)
+)
+
+// RegisterDBCloseHook registers a cleanup callback invoked when a root DB is closed.
+func RegisterDBCloseHook(fn func(*DB)) {
+	if fn == nil {
+		return
+	}
+	dbCloseHooksMu.Lock()
+	dbCloseHooks = append(dbCloseHooks, fn)
+	dbCloseHooksMu.Unlock()
+}
+
 // Close closes the underlying SQLite connection.
 func (d *DB) Close() error {
 	if d == nil || d.sql == nil {
@@ -383,6 +400,13 @@ func (d *DB) Close() error {
 	if d.tx == nil {
 		d.FlushMcpUsage()
 		_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+		dbCloseHooksMu.RLock()
+		hooks := make([]func(*DB), len(dbCloseHooks))
+		copy(hooks, dbCloseHooks)
+		dbCloseHooksMu.RUnlock()
+		for _, fn := range hooks {
+			fn(d)
+		}
 	}
 	return d.sql.Close()
 }
