@@ -6,8 +6,18 @@ import { api } from '@/lib/api'
 import { KButton, KDialog, KInput, KTabs, SwitchRow } from '@/components/kit/KitPrimitives'
 import { cn } from '@/lib/utils'
 
+function autoCloudStorageName(base: string, existing: Array<{ name: string }>): string {
+  const names = new Set(existing.map(s => (s.name || '').trim()))
+  if (!names.has(base)) return base
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${base} ${i}`
+    if (!names.has(candidate)) return candidate
+  }
+  return `${base} ${Date.now().toString().slice(-4)}`
+}
+
 export function StorageModal() {
-  const { storageModal, closeStorageModal, setStorages, setStorageCapabilities, backendOnline } = useApp()
+  const { storageModal, closeStorageModal, storages, setStorages, setStorageCapabilities, backendOnline } = useApp()
   const [step, setStep] = useState<'pick' | 'config'>('pick')
   const [driver, setDriver] = useState('openlist')
   const [name, setName] = useState('')
@@ -67,11 +77,13 @@ export function StorageModal() {
 
   const drv = STORAGE_DRIVERS.find(d => d.id === driver) || STORAGE_DRIVERS[0]
   const isPan123 = driver === 'pan123' || driver === 'pan123_oauth'
+  const isCloudAuto = isPan123 || driver === 'guangya'
   const isEditing = Boolean(storageModal.editing)
-  const isSimpleCloudNew = !isEditing && step === 'config' && (
+  const isSimpleCloudView = step === 'config' && (
     (isPan123 && p123Tab !== 'openapi') ||
     (driver === 'guangya' && gyTab !== 'manual')
   )
+  const isSimpleCloudNew = !isEditing && isSimpleCloudView
 
   const stopQRPoll = () => {
     pollGenRef.current += 1
@@ -144,7 +156,7 @@ export function StorageModal() {
 
     // Guangya defaults
     setGyAuthMode(extra.auth_mode === 'openapi_readonly' ? 'openapi_readonly' : 'api_full')
-    setGyTab(ed?.type === 'guangya' ? 'manual' : 'qr')
+    setGyTab(ed?.type === 'guangya' ? (extra.auth_mode === 'openapi_readonly' ? 'manual' : 'sms') : 'qr')
     setGyApiBase(extra.api_base || 'https://api.guangyapan.com')
     setGyAccountBase(extra.account_base || 'https://account.guangyapan.com')
     setGyRefreshToken('')
@@ -166,8 +178,13 @@ export function StorageModal() {
     password?: string
   }) => {
     if (savingRef.current) return
-    const finalName = name.trim() || (driver === 'guangya' ? '光鸭云盘' : isPan123 ? '123 云盘' : drv.name)
-    const safeRoot = rootPath.trim() || '/'
+    const defaultCloudBase = driver === 'guangya' ? '光鸭云盘' : '123 云盘'
+    const finalName = isCloudAuto
+      ? (isEditing && storageModal.editing?.name?.trim()
+          ? storageModal.editing.name.trim()
+          : autoCloudStorageName(defaultCloudBase, storages))
+      : (name.trim() || drv.name)
+    const safeRoot = isCloudAuto ? '/' : (rootPath.trim() || '/')
     const effectiveToken = overrides?.token ?? token
     const effectiveWebTok = overrides?.webAuthToken ?? p123WebToken
     const effectiveRef = overrides?.refreshToken ?? gyRefreshToken
@@ -305,7 +322,11 @@ export function StorageModal() {
         if (gyClientId.trim()) extra.client_id = gyClientId.trim()
         if (gyDeviceId.trim()) extra.device_id = gyDeviceId.trim()
       }
-      const sess = await api.startStorageQR(targetDriver, name.trim() || drv.name, extra)
+      const autoBase = targetDriver === 'guangya' ? '光鸭云盘' : '123 云盘'
+      const qrDisplayName = isEditing && storageModal.editing?.name?.trim()
+        ? storageModal.editing.name.trim()
+        : autoCloudStorageName(autoBase, storages)
+      const sess = await api.startStorageQR(targetDriver, qrDisplayName, extra)
       setQrSessionId(sess.id)
       setQrImage(sess.qrImage || '')
       setQrStatus(sess.status)
@@ -587,7 +608,7 @@ export function StorageModal() {
         }
       }}
       title={dialogTitle}
-      className={cn(isSimpleCloudNew ? '!w-[min(440px,calc(100vw-24px))]' : 'modal-storage-frame')}
+      className={cn(isSimpleCloudView ? '!w-[min(440px,calc(100vw-24px))]' : 'modal-storage-frame')}
       footer={
         <>
           <span className="text-[12px] text-muted-foreground">
@@ -666,24 +687,6 @@ export function StorageModal() {
                   <IconArrowLeft className="h-3.5 w-3.5" /> 切换网盘
                 </KButton>
                 <span className="rounded-full bg-primary-soft px-2.5 py-0.5 text-[11.5px] font-medium primary-text">123 云盘</span>
-              </div>
-            )}
-
-            {isEditing && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">连接名称</label>
-                  <KInput value={name} onChange={e => setName(e.target.value)} placeholder="123 云盘" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">根目录路径（默认 /）</label>
-                  <div className="flex gap-1.5">
-                    <KInput className="font-mono text-[12px]" value={rootPath} onChange={e => setRootPath(e.target.value)} placeholder="/" />
-                    {rootPath.trim() !== '/' && (
-                      <KButton variant="outline" size="sm" onClick={() => setRootPath('/')}>重置为 /</KButton>
-                    )}
-                  </div>
-                </div>
               </div>
             )}
 
@@ -804,18 +807,6 @@ export function StorageModal() {
               </button>
               {advOpen && (
                 <div className="mt-2.5 space-y-3 rounded-xl border border-border bg-subtle/40 p-3">
-                  {!isEditing && (
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      <div className="space-y-1">
-                        <label className="text-[11.5px] text-muted-foreground">连接名称（选填）</label>
-                        <KInput value={name} onChange={e => setName(e.target.value)} placeholder="默认：123 云盘" />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-[11.5px] text-muted-foreground">根目录路径（默认 /）</label>
-                        <KInput className="font-mono text-[12px]" value={rootPath} onChange={e => setRootPath(e.target.value)} placeholder="/" />
-                      </div>
-                    </div>
-                  )}
                   <SwitchRow
                     title="未命中秒传时允许实际上传"
                     desc="关闭时仅做零流量秒传探测"
@@ -840,24 +831,6 @@ export function StorageModal() {
                   <IconArrowLeft className="h-3.5 w-3.5" /> 切换网盘
                 </KButton>
                 <span className="rounded-full bg-primary-soft px-2.5 py-0.5 text-[11.5px] font-medium primary-text">光鸭云盘</span>
-              </div>
-            )}
-
-            {isEditing && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">连接名称</label>
-                  <KInput value={name} onChange={e => setName(e.target.value)} placeholder="光鸭云盘" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-muted-foreground">根目录路径（默认 /）</label>
-                  <div className="flex gap-1.5">
-                    <KInput className="font-mono text-[12px]" value={rootPath} onChange={e => setRootPath(e.target.value)} placeholder="/" />
-                    {rootPath.trim() !== '/' && (
-                      <KButton variant="outline" size="sm" onClick={() => setRootPath('/')}>重置为 /</KButton>
-                    )}
-                  </div>
-                </div>
               </div>
             )}
 
@@ -993,18 +966,6 @@ export function StorageModal() {
               </button>
               {advOpen && (
                 <div className="mt-2.5 space-y-3 rounded-xl border border-border bg-subtle/40 p-3">
-                  {!isEditing && (
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      <div className="space-y-1">
-                        <label className="text-[11.5px] text-muted-foreground">连接名称（选填）</label>
-                        <KInput value={name} onChange={e => setName(e.target.value)} placeholder="默认：光鸭云盘" />
-                      </div>
-                      <div className="space-y-1">
-                        <label className="text-[11.5px] text-muted-foreground">根目录路径（默认 /）</label>
-                        <KInput className="font-mono text-[12px]" value={rootPath} onChange={e => setRootPath(e.target.value)} placeholder="/" />
-                      </div>
-                    </div>
-                  )}
                   <SwitchRow
                     title="未命中秒传时允许实传（消耗月度额度）"
                     desc="默认关闭保护光鸭 1TB/月上传额度"
