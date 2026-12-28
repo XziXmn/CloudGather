@@ -1514,7 +1514,7 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		_ = db.UpdateCleanupStatus(id, "blocked", "缺少源文件哈希校验（fail-closed），已拦截删除")
 		return false, true
 	}
-	h, err := fileSHA256(item.File)
+	h, err := fileSHA256Ctx(ctx, item.File)
 	if err != nil || h != item.ExpectedHash {
 		_ = db.UpdateCleanupStatus(id, "blocked", "本地文件校验失败或哈希不符，已拦截删除")
 		return false, true
@@ -1610,10 +1610,16 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 	return true, false
 }
 
+var cleanupInFlight sync.Map
+
 func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int) {
 	now := time.Now()
 	for _, id := range ids {
+		if _, loaded := cleanupInFlight.LoadOrStore(id, struct{}{}); loaded {
+			continue
+		}
 		d, b := verifyOneCleanupItem(db, id, now)
+		cleanupInFlight.Delete(id)
 		if d {
 			deleted++
 		}
@@ -2235,6 +2241,7 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	tables := []string{
 		"kv_config", "storages", "pipelines", "plugins", "media_assets", "deletion_queue", "file_states",
 		"subscriptions", "subscription_sources", "subscription_episodes", "subscription_candidates", "subscription_offline_jobs", "tg_source_channels",
+		"filter_rule_groups", "subscription_history",
 	}
 	for _, tbl := range tables {
 		// Copy intersection of columns so older backups remain restorable across schema additions.

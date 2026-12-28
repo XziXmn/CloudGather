@@ -319,44 +319,59 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 		return err
 	}
 	addTree(dir)
-	go func() {
-		defer w.Close()
-		var timer *time.Timer
-		for {
-			select {
-			case <-ctx.Done():
-				if timer != nil {
-					timer.Stop()
-				}
-				return
-			case ev, ok := <-w.Events:
-				if !ok {
-					return
-				}
-				if shouldIgnoreWatchEvent(ev) {
-					continue
-				}
-				if ev.Has(fsnotify.Create) {
-					if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() && !shouldIgnoreWatchDir(info.Name()) {
-						addTree(ev.Name)
-					}
-				}
-				if timer != nil {
-					timer.Stop()
-				}
-				timer = time.AfterFunc(5*time.Second, func() {
-					if ctx.Err() != nil {
-						return
-					}
-					onChange()
-				})
-			case werr, ok := <-w.Errors:
-				if !ok {
-					return
-				}
-				log.Printf("fsnotify watch error (%s): %v", dir, werr)
-			}
+	defer w.Close()
+	var (
+		timerMu sync.Mutex
+		timer   *time.Timer
+		cbWG    sync.WaitGroup
+	)
+	stopTimerAndWait := func() {
+		timerMu.Lock()
+		if timer != nil {
+			timer.Stop()
+			timer = nil
 		}
-	}()
-	return nil
+		timerMu.Unlock()
+		cbWG.Wait()
+	}
+	defer stopTimerAndWait()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case ev, ok := <-w.Events:
+			if !ok {
+				return nil
+			}
+			if shouldIgnoreWatchEvent(ev) {
+				continue
+			}
+			if ev.Has(fsnotify.Create) {
+				if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() && !shouldIgnoreWatchDir(info.Name()) {
+					addTree(ev.Name)
+				}
+			}
+			timerMu.Lock()
+			if timer != nil {
+				timer.Stop()
+			}
+			timer = time.AfterFunc(5*time.Second, func() {
+				if ctx.Err() != nil {
+					return
+				}
+				cbWG.Add(1)
+				defer cbWG.Done()
+				if ctx.Err() != nil {
+					return
+				}
+				onChange()
+			})
+			timerMu.Unlock()
+		case werr, ok := <-w.Errors:
+			if !ok {
+				return nil
+			}
+			log.Printf("fsnotify watch error (%s): %v", dir, werr)
+		}
+	}
 }

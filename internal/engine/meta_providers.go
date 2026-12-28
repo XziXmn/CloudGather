@@ -1795,7 +1795,7 @@ func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, la
 			} `json:"episodes"`
 		} `json:"groups"`
 	}
-	path := fmt.Sprintf("/tv/episode_group/%s", groupID)
+	path := fmt.Sprintf("/tv/episode_group/%s", url.PathEscape(strings.TrimSpace(groupID)))
 	if err := tmdbFetchCachedJSON(ctx, db, apiKey, proxyURL, path, map[string]string{"language": lang}, &grp, 6*time.Hour); err != nil {
 		return ShowScheduleInfo{}, err
 	}
@@ -1815,22 +1815,53 @@ func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, la
 		if g.Order != seasonOrder && len(grp.Groups) > 1 {
 			continue
 		}
+		type indexedEp struct {
+			idx           int
+			order         int
+			episodeNumber int
+			name          string
+			airDate       string
+		}
+		sorted := make([]indexedEp, len(g.Episodes))
 		for i, ep := range g.Episodes {
-			epNum := ep.Order + 1
-			if epNum <= 0 {
-				epNum = ep.EpisodeNumber
+			sorted[i] = indexedEp{
+				idx:           i,
+				order:         ep.Order,
+				episodeNumber: ep.EpisodeNumber,
+				name:          ep.Name,
+				airDate:       ep.AirDate,
 			}
+		}
+		sort.SliceStable(sorted, func(i, j int) bool {
+			if sorted[i].order != sorted[j].order {
+				return sorted[i].order < sorted[j].order
+			}
+			if sorted[i].episodeNumber != sorted[j].episodeNumber {
+				return sorted[i].episodeNumber < sorted[j].episodeNumber
+			}
+			return sorted[i].idx < sorted[j].idx
+		})
+		seen := make(map[int]bool, len(sorted))
+		for i, ep := range sorted {
+			epNum := ep.order + 1
 			if epNum <= 0 {
+				epNum = ep.episodeNumber
+			}
+			if epNum <= 0 || seen[epNum] {
 				epNum = i + 1
+				for seen[epNum] {
+					epNum++
+				}
 			}
+			seen[epNum] = true
 			info.Episodes = append(info.Episodes, ScheduleEpisodeItem{
 				Season:  seasonOrder,
 				Episode: epNum,
-				Title:   ep.Name,
-				AirDate: ep.AirDate,
+				Title:   ep.name,
+				AirDate: ep.airDate,
 			})
-			if info.NextAirDate == "" && ep.AirDate != "" && ep.AirDate >= today {
-				info.NextAirDate = ep.AirDate
+			if info.NextAirDate == "" && ep.airDate != "" && ep.airDate >= today {
+				info.NextAirDate = ep.airDate
 				info.NextSeason = seasonOrder
 				info.NextEpisode = epNum
 			}

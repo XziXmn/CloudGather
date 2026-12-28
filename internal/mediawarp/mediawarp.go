@@ -20,6 +20,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,26 +344,47 @@ func (s *Service) rememberMediaSource(sourceID, mediaPath string) {
 		return
 	}
 	now := time.Now()
-	s.msMu.Lock()
-	if _, exists := s.msPaths[sourceID]; !exists {
-		s.msOrder = append(s.msOrder, sourceID)
+	put := func(key string) {
+		_, exists := s.msPaths[key]
+		s.msPaths[key] = msPathEntry{path: mediaPath, expiresAt: now.Add(msPathTTL)}
+		if exists {
+			return
+		}
+		s.msOrder = append(s.msOrder, key)
 		if len(s.msOrder) > maxTrackedEntries {
-			drop := maxTrackedEntries / 4
-			for _, old := range s.msOrder[:drop] {
-				delete(s.msPaths, old)
+			// First prune expired entries across the queue before dropping live oldest ones.
+			kept := s.msOrder[:0]
+			for _, k := range s.msOrder {
+				ent, ok := s.msPaths[k]
+				if !ok || now.After(ent.expiresAt) {
+					delete(s.msPaths, k)
+					continue
+				}
+				kept = append(kept, k)
 			}
-			s.msOrder = append([]string(nil), s.msOrder[drop:]...)
+			s.msOrder = append([]string(nil), kept...)
+			if len(s.msOrder) > maxTrackedEntries {
+				drop := len(s.msOrder) - (maxTrackedEntries * 3 / 4)
+				if drop < 1 {
+					drop = maxTrackedEntries / 4
+				}
+				for _, old := range s.msOrder[:drop] {
+					delete(s.msPaths, old)
+				}
+				s.msOrder = append([]string(nil), s.msOrder[drop:]...)
+			}
 		}
 	}
-	s.msPaths[sourceID] = msPathEntry{path: mediaPath, expiresAt: now.Add(msPathTTL)}
-	// Index normalized Emby 4.9 mediasource_ stripped alias automatically when present.
+	s.msMu.Lock()
+	put(sourceID)
+	// Index normalized Emby 4.9 mediasource_ stripped alias under the same bounded queue.
 	if parts := strings.Split(sourceID, "|"); len(parts) >= 2 {
 		last := parts[len(parts)-1]
 		if strings.HasPrefix(strings.ToLower(last), "mediasource_") {
 			parts[len(parts)-1] = last[len("mediasource_"):]
 			aliasKey := strings.Join(parts, "|")
 			if aliasKey != sourceID {
-				s.msPaths[aliasKey] = msPathEntry{path: mediaPath, expiresAt: now.Add(msPathTTL)}
+				put(aliasKey)
 			}
 		}
 	}
@@ -1308,23 +1330,54 @@ func collectClientHeaderText(r *http.Request) string {
 	return strings.Join(parts, " ")
 }
 
-func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig *http.Request) bool {
-	// Hash normalized credentials per namespace to cache upstream HEAD verification (60s allow / 10s deny).
-	ns := mediaWarpNamespace(target)
-	q := orig.URL.Query()
-	var credParts []string
-	for _, k := range []string{"api_key", "X-Emby-Token", "X-Plex-Token"} {
-		if v := strings.TrimSpace(q.Get(k)); v != "" {
-			credParts = append(credParts, "q:"+k+"="+v)
-		}
+var (
+	credQueryNames  = []string{"api_key", "x-emby-token", "x-plex-token", "token"}
+	credHeaderNames = []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie", "token", "authx"}
+)
+
+func extractMediaServerCredParts(r *http.Request) []string {
+	if r == nil || r.URL == nil {
+		return nil
 	}
-	for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie"} {
-		for _, v := range orig.Header.Values(h) {
+	var parts []string
+	q := r.URL.Query()
+	for k, vals := range q {
+		lk := strings.ToLower(k)
+		matched := false
+		for _, ck := range credQueryNames {
+			if lk == ck {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, v := range vals {
 			if tv := strings.TrimSpace(v); tv != "" {
-				credParts = append(credParts, "h:"+h+"="+tv)
+				parts = append(parts, "q:"+lk+"="+tv)
 			}
 		}
 	}
+	for _, h := range credHeaderNames {
+		for _, v := range r.Header.Values(h) {
+			if tv := strings.TrimSpace(v); tv != "" {
+				parts = append(parts, "h:"+strings.ToLower(h)+"="+tv)
+			}
+		}
+	}
+	sort.Strings(parts)
+	return parts
+}
+
+func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig *http.Request) bool {
+	// Hash normalized credentials per namespace to cache upstream HEAD verification (60s allow / 10s deny).
+	credParts := extractMediaServerCredParts(orig)
+	// Fail-closed: never cache or accept empty credential sets (prevents cross-request key collision).
+	if len(credParts) == 0 {
+		return false
+	}
+	ns := mediaWarpNamespace(target)
 	sum := sha256.Sum256([]byte(strings.Join(credParts, "\n")))
 	cacheKey := ns + "|" + base64.RawURLEncoding.EncodeToString(sum[:16])
 	now := time.Now()
@@ -1342,7 +1395,7 @@ func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig 
 	if err != nil {
 		return false
 	}
-	for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie"} {
+	for _, h := range credHeaderNames {
 		for _, v := range orig.Header.Values(h) {
 			req.Header.Add(h, v)
 		}
@@ -1733,6 +1786,14 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 
 	if mw.SubtitleCacheEnabled {
 		if hit, status := s.subtitleCache.Get(cacheKey); hit != nil {
+			trustedLAN, _ := r.Context().Value(directLANCtxKey{}).(bool)
+			lanOK := mw.LanBypass && trustedLAN
+			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCred(r.Context(), target, r)) {
+				// Do not leak cached private subtitles to unauthenticated callers; defer to upstream auth.
+				r.Host = target.Host
+				rp.ServeHTTP(w, r)
+				return
+			}
 			writeCachedHTTPResponse(w, r, hit, status)
 			return
 		}

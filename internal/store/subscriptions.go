@@ -1093,8 +1093,14 @@ func (d *DB) SaveFilterRuleGroup(g FilterRuleGroup) (FilterRuleGroup, error) {
 }
 
 func (d *DB) DeleteFilterRuleGroup(id string) error {
-	_, err := d.sql.Exec(`DELETE FROM filter_rule_groups WHERE id=?`, id)
-	return err
+	res, err := d.sql.Exec(`DELETE FROM filter_rule_groups WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 /* ---------------- Subscription History ---------------- */
@@ -1147,8 +1153,9 @@ func (d *DB) ListSubscriptionHistory(mediaType, q string, limit, offset int) ([]
 		args = append(args, mt)
 	}
 	if kw := strings.TrimSpace(q); kw != "" {
-		conds = append(conds, `LOWER(title) LIKE ?`)
-		args = append(args, "%"+strings.ToLower(kw)+"%")
+		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(kw))
+		conds = append(conds, `LOWER(title) LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+esc+"%")
 	}
 	query := `SELECT ` + subHistSelectCols + ` FROM subscription_history`
 	if len(conds) > 0 {
@@ -1213,8 +1220,14 @@ func (d *DB) SaveSubscriptionHistory(h SubscriptionHistory) (SubscriptionHistory
 }
 
 func (d *DB) DeleteSubscriptionHistory(id string) error {
-	_, err := d.sql.Exec(`DELETE FROM subscription_history WHERE id=?`, id)
-	return err
+	res, err := d.sql.Exec(`DELETE FROM subscription_history WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // BuildHistoryFromSubscription snapshots a subscription's full state & filter contract.

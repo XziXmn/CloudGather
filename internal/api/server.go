@@ -63,9 +63,22 @@ type Server struct {
 	loginMu    sync.Mutex
 	loginFails map[string]loginFailState
 
-	mwMu       sync.Mutex
-	settingsMu sync.Mutex
-	msMu       sync.Mutex
+	mwMu           sync.Mutex
+	settingsMu     sync.Mutex
+	msMu           sync.Mutex
+	posterClientMu sync.Mutex
+	posterProxyURL string
+	posterClient   *http.Client
+	posterCacheMu  sync.Mutex
+	posterCache    map[string]posterCacheEntry
+	posterCacheOrd []string
+	posterCacheSz  int
+}
+
+type posterCacheEntry struct {
+	data        []byte
+	contentType string
+	expiresAt   time.Time
 }
 
 // BeginShutdown closes shutdownCh so active SSE streams disconnect immediately on shutdown.

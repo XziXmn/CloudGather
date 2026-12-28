@@ -27,8 +27,8 @@ var BuiltinRuleSpecs = []BuiltinRuleSpec{
 	{Name: "720P", Label: "720P", Category: "resolution", Description: "720P / 720i / x720", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:720[pi]|x720)(?:$|[^A-Za-z0-9])`)},
 	{
 		Name: "BLU", Label: "蓝光原盘", Category: "source", Description: "BluRay 原盘 / BDMV / BD25-100（排除 REMUX/WEB/ENCODE）",
-		include: regexp.MustCompile(`(?i)(\bBlu-?Ray\b.*\b(?:VC-?1|AVC|MPEG-?2)\b|\b(?:UHD|4K|2160p)\b(?:.*Blu-?Ray)?.*\b(?:HEVC|H\.?265)\b|\bBlu-?Ray\b.*\b(?:UHD|4K|2160p)\b.*\b(?:HEVC|H\.?265)\b|\b(?:COMPLETE|FULL)\b.*\b(?:(?:UHD|4K|2160p)\b.*)?Blu-?Ray\b|\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b)`),
-		exclude: regexp.MustCompile(`(?i)(?:\b[XH]\.?264\b|\b[XH]\.?265\b|\bWEB-?DL\b|\bWEB-?RIP\b|\bHDTV(?:RIP)?\b|\bREMUX\b|\bBDRip\b|\bBRRip\b|\bHDRip\b|\bENCODE\b)`),
+		include: regexp.MustCompile(`(?i)(\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b|\bBlu-?Ray\b.*\b(?:VC-?1|AVC|MPEG-?2)\b|\b(?:UHD|4K|2160p)\b.*\bBlu-?Ray\b.*\b(?:HEVC|H\.?265)\b|\bBlu-?Ray\b.*\b(?:UHD|4K|2160p)\b.*\b(?:HEVC|H\.?265)\b|\b(?:COMPLETE|FULL)\b.*\b(?:(?:UHD|4K|2160p)\b.*)?Blu-?Ray\b)`),
+		exclude: regexp.MustCompile(`(?i)(?:\bWEB-?DL\b|\bWEB-?RIP\b|\bHDTV(?:RIP)?\b|\bREMUX\b|\bBDRip\b|\bBRRip\b|\bHDRip\b|\bENCODE\b)`),
 	},
 	{Name: "REMUX", Label: "REMUX", Category: "source", Description: "无损封装 REMUX", include: regexp.MustCompile(`(?i)\bREMUX\b`)},
 	{Name: "BLURAY", Label: "BluRay", Category: "source", Description: "BluRay / Blu-Ray 压制或原盘", include: regexp.MustCompile(`(?i)Blu-?Ray`)},
@@ -57,6 +57,11 @@ var builtinRuleMap = func() map[string]BuiltinRuleSpec {
 	return m
 }()
 
+var (
+	reStrongBLU  = regexp.MustCompile(`(?i)\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b`)
+	reBLUNonDisc = regexp.MustCompile(`(?i)(?:\b[XH]\.?264\b|\b[XH]\.?265\b)`)
+)
+
 func matchBuiltin(spec BuiltinRuleSpec, title, origLang string) bool {
 	if spec.checkZhLang {
 		if DetectChineseSub(title) {
@@ -64,6 +69,18 @@ func matchBuiltin(spec BuiltinRuleSpec, title, origLang string) bool {
 		}
 		ol := strings.ToLower(strings.TrimSpace(origLang))
 		return ol == "zh" || ol == "cn" || strings.HasPrefix(ol, "zh-")
+	}
+	if spec.Name == "BLU" {
+		if reStrongBLU.MatchString(title) {
+			return spec.exclude == nil || !spec.exclude.MatchString(title)
+		}
+		if spec.include != nil && !spec.include.MatchString(title) {
+			return false
+		}
+		if spec.exclude != nil && spec.exclude.MatchString(title) {
+			return false
+		}
+		return !reBLUNonDisc.MatchString(title)
 	}
 	if spec.include != nil && !spec.include.MatchString(title) {
 		return false
@@ -139,6 +156,73 @@ type ruleToken struct {
 	val  string
 }
 
+const (
+	maxRuleStringLen   = 4096
+	maxRuleLayers      = 32
+	maxRuleParseDepth  = 32
+	maxRuleRegexLen    = 512
+)
+
+// splitRuleLayers splits a priority rule expression by top-level '>' while ignoring '>'
+// inside custom "re:..." atoms (including backslash escapes, character classes, and groups).
+func splitRuleLayers(src string) []string {
+	var parts []string
+	start := 0
+	i := 0
+	inRegex := false
+	inCharClass := false
+	groupDepth := 0
+	for i < len(src) {
+		if inRegex {
+			c := src[i]
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if inCharClass {
+				if c == ']' {
+					inCharClass = false
+				}
+				i++
+				continue
+			}
+			if c == '[' {
+				inCharClass = true
+			} else if c == '(' {
+				groupDepth++
+			} else if c == ')' {
+				if groupDepth > 0 {
+					groupDepth--
+				} else {
+					inRegex = false
+				}
+			} else if groupDepth == 0 && (c == '&' || c == '|') {
+				inRegex = false
+			} else if groupDepth == 0 && c == '>' {
+				parts = append(parts, src[start:i])
+				start = i + 1
+				inRegex = false
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(src[i:]), "re:") {
+			inRegex = true
+			inCharClass = false
+			groupDepth = 0
+			i += 3
+			continue
+		}
+		if src[i] == '>' {
+			parts = append(parts, src[start:i])
+			start = i + 1
+		}
+		i++
+	}
+	parts = append(parts, src[start:])
+	return parts
+}
+
 func tokenizeRuleLayer(src string) ([]ruleToken, error) {
 	var toks []ruleToken
 	i := 0
@@ -169,9 +253,27 @@ func tokenizeRuleLayer(src string) ([]ruleToken, error) {
 			if strings.HasPrefix(strings.ToLower(src[i:]), "re:") {
 				i += 3
 				depth := 0
+				inClass := false
 				for i < len(src) {
 					c := src[i]
-					if c == '(' {
+					if c == '\\' {
+						if i+1 < len(src) {
+							i += 2
+						} else {
+							i++
+						}
+						continue
+					}
+					if inClass {
+						if c == ']' {
+							inClass = false
+						}
+						i++
+						continue
+					}
+					if c == '[' {
+						inClass = true
+					} else if c == '(' {
 						depth++
 					} else if c == ')' {
 						if depth == 0 {
@@ -187,6 +289,9 @@ func tokenizeRuleLayer(src string) ([]ruleToken, error) {
 				if len(raw) <= 3 {
 					return nil, fmt.Errorf("自定义正则原子不能为空")
 				}
+				if len(raw)-3 > maxRuleRegexLen {
+					return nil, fmt.Errorf("自定义正则长度超过上限 %d 字节", maxRuleRegexLen)
+				}
 				toks = append(toks, ruleToken{kind: "ATOM", val: raw})
 				continue
 			}
@@ -201,8 +306,9 @@ func tokenizeRuleLayer(src string) ([]ruleToken, error) {
 }
 
 type ruleParser struct {
-	toks []ruleToken
-	pos  int
+	toks  []ruleToken
+	pos   int
+	depth int
 }
 
 func (p *ruleParser) peek() ruleToken { return p.toks[p.pos] }
@@ -242,6 +348,11 @@ func (p *ruleParser) parseAnd() (ruleExpr, error) {
 
 func (p *ruleParser) parseNot() (ruleExpr, error) {
 	if p.peek().kind == "NOT" {
+		if p.depth >= maxRuleParseDepth {
+			return nil, fmt.Errorf("规则嵌套深度超过上限 %d", maxRuleParseDepth)
+		}
+		p.depth++
+		defer func() { p.depth-- }()
 		p.next()
 		inner, err := p.parseNot()
 		if err != nil {
@@ -255,6 +366,11 @@ func (p *ruleParser) parseNot() (ruleExpr, error) {
 func (p *ruleParser) parsePrimary() (ruleExpr, error) {
 	t := p.peek()
 	if t.kind == "LP" {
+		if p.depth >= maxRuleParseDepth {
+			return nil, fmt.Errorf("规则嵌套深度超过上限 %d", maxRuleParseDepth)
+		}
+		p.depth++
+		defer func() { p.depth-- }()
 		p.next()
 		inner, err := p.parseOr()
 		if err != nil {
@@ -316,7 +432,13 @@ func ValidateRuleString(ruleStr string) error {
 	if trimmed == "" {
 		return fmt.Errorf("规则串不能为空")
 	}
-	parts := strings.Split(trimmed, ">")
+	if len(trimmed) > maxRuleStringLen {
+		return fmt.Errorf("规则串长度超过上限 %d 字节", maxRuleStringLen)
+	}
+	parts := splitRuleLayers(trimmed)
+	if len(parts) > maxRuleLayers {
+		return fmt.Errorf("规则层级数超过上限 %d", maxRuleLayers)
+	}
 	for idx, raw := range parts {
 		if _, err := compileLayer(raw); err != nil {
 			return fmt.Errorf("第 %d 层（%s）：%w", idx+1, strings.TrimSpace(raw), err)
@@ -331,7 +453,13 @@ func CompileRuleString(ruleStr string) (*CompiledRuleSet, error) {
 	if trimmed == "" {
 		return nil, nil
 	}
-	parts := strings.Split(trimmed, ">")
+	if len(trimmed) > maxRuleStringLen {
+		return nil, fmt.Errorf("规则串长度超过上限 %d 字节", maxRuleStringLen)
+	}
+	parts := splitRuleLayers(trimmed)
+	if len(parts) > maxRuleLayers {
+		return nil, fmt.Errorf("规则层级数超过上限 %d", maxRuleLayers)
+	}
 	cs := &CompiledRuleSet{}
 	for idx, raw := range parts {
 		r := strings.TrimSpace(raw)
@@ -353,8 +481,14 @@ func CompileRuleLayers(groups []store.FilterRuleGroup) (*CompiledRuleSet, error)
 		if trimmed == "" {
 			continue
 		}
-		parts := strings.Split(trimmed, ">")
+		if len(trimmed) > maxRuleStringLen {
+			return nil, fmt.Errorf("规则组「%s」长度超过上限 %d 字节", g.Name, maxRuleStringLen)
+		}
+		parts := splitRuleLayers(trimmed)
 		for idx, raw := range parts {
+			if len(cs.layers) >= maxRuleLayers {
+				return nil, fmt.Errorf("合并规则层级数超过上限 %d", maxRuleLayers)
+			}
 			r := strings.TrimSpace(raw)
 			expr, err := compileLayer(r)
 			if err != nil {
@@ -443,6 +577,26 @@ func ApplyCustomWords(rawTitle, customWords string) (cleanedTitle string, epOffs
 		out = strings.ReplaceAll(out, ln, " ")
 	}
 	return strings.TrimSpace(out), epOffset
+}
+
+// ValidateHardFilters validates include/exclude regex patterns before persisting subscriptions or defaults.
+func ValidateHardFilters(includeRegex, excludeRegex string) error {
+	for _, pair := range []struct{ label, pat string }{
+		{"包含正则", includeRegex},
+		{"排除正则", excludeRegex},
+	} {
+		p := strings.TrimSpace(pair.pat)
+		if p == "" {
+			continue
+		}
+		if len(p) > maxRuleRegexLen {
+			return fmt.Errorf("%s长度超过上限 %d 字节", pair.label, maxRuleRegexLen)
+		}
+		if _, err := regexp.Compile("(?i)" + p); err != nil {
+			return fmt.Errorf("%s语法无效: %w", pair.label, err)
+		}
+	}
+	return nil
 }
 
 func safeRegexMatch(pattern, text string) bool {

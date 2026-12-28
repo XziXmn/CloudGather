@@ -1035,17 +1035,20 @@ func (d *DB) ListMediaServers() ([]MediaServer, error) {
 
 func (d *DB) SaveMediaServers(list []MediaServer) error {
 	prev, _ := d.ListMediaServers()
-	prevKeys := make(map[string]string, len(prev))
+	normHost := func(h string) string {
+		return strings.TrimRight(strings.TrimSpace(strings.ToLower(h)), "/")
+	}
+	prevByID := make(map[string]MediaServer, len(prev))
 	for _, s := range prev {
-		if s.ID != "" && s.APIKey != "" {
-			prevKeys[s.ID] = s.APIKey
+		if s.ID != "" {
+			prevByID[s.ID] = s
 		}
 	}
 	cleaned := make([]MediaServer, len(list))
 	for i, s := range list {
 		if s.APIKey == "" {
-			if oldKey, ok := prevKeys[s.ID]; ok {
-				s.APIKey = oldKey
+			if old, ok := prevByID[s.ID]; ok && old.APIKey != "" && normHost(old.Host) == normHost(s.Host) {
+				s.APIKey = old.APIKey
 			}
 		}
 		s.HasAPIKey = false

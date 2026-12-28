@@ -2,12 +2,17 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +47,12 @@ func (s *Server) applyDefaultSubscribeConfig(target *store.Subscription, raw jso
 				present[strings.ToLower(k)] = true
 			}
 		}
+	}
+	if !present["primarystorageid"] && target.PrimaryStorageID == "" {
+		target.PrimaryStorageID = def.PrimaryStorageID
+	}
+	if !present["primarydstpath"] && target.PrimaryDstPath == "" {
+		target.PrimaryDstPath = def.PrimaryDstPath
 	}
 	if !present["secondarystorageid"] && target.SecondaryStorageID == "" {
 		target.SecondaryStorageID = def.SecondaryStorageID
@@ -116,7 +127,7 @@ func (s *Server) registerSubscriptionMPBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.complete", Domain: "subscription", Summary: "手动完成或归档订阅到历史快照表", Perm: bus.PermRun,
+		ID: "sub.complete", Domain: "subscription", Summary: "手动完成或归档订阅到历史快照表（archiveRemove=true 需 config 权限）", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"archiveRemove":{"type":"boolean"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -125,6 +136,9 @@ func (s *Server) registerSubscriptionMPBusOps() {
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if in.ArchiveRemove && !p.HasPerm(bus.PermConfig) {
+				return nil, errors.New("permission denied: archiveRemove requires config permission")
 			}
 			return s.completeSubscription(in.ID, in.ArchiveRemove, p.Name, p.Kind)
 		},
@@ -196,13 +210,13 @@ func (s *Server) registerSubscriptionMPBusOps() {
 
 	s.Bus.Register(bus.Operation{
 		ID: "sub.defaults.save", Domain: "subscription", Summary: "保存按媒体类型分类的默认订阅规则模板", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object"}`),
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":{"type":"object","properties":{"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var cfgs map[string]store.DefaultSubscribeConfig
 			if err := json.Unmarshal(raw, &cfgs); err != nil {
 				return nil, err
 			}
-			if err := s.DB.SaveDefaultSubscribeConfigs(cfgs); err != nil {
+			if err := s.saveDefaultSubscribeConfigs(cfgs, p.Name, p.Kind); err != nil {
 				return nil, err
 			}
 			return cfgs, nil
@@ -241,18 +255,27 @@ func (s *Server) registerSubscriptionMPBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.rules.delete", Domain: "subscription", Summary: "删除指定优先级过滤规则组", Perm: bus.PermConfig,
+		ID: "sub.rules.delete", Domain: "subscription", Summary: "删除指定优先级过滤规则组（支持一键撤销）", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if err := s.DB.DeleteFilterRuleGroup(in.ID); err != nil {
+			aid, err := s.deleteFilterRuleGroupWithUndo(in.ID, p.Name, p.Kind)
+			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"deleted": in.ID}, nil
+			return map[string]any{"deleted": in.ID, "auditId": aid}, nil
 		},
+	})
+	s.Bus.RegisterRollback("sub.rules.delete", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		var prev store.FilterRuleGroup
+		if err := json.Unmarshal([]byte(entry.PayloadJSON), &prev); err != nil {
+			return err
+		}
+		_, err := s.DB.SaveFilterRuleGroup(prev)
+		return err
 	})
 
 	s.Bus.Register(bus.Operation{
@@ -320,9 +343,83 @@ func (s *Server) completeSubscription(id string, removeActive bool, actor, actor
 	return map[string]any{"history": hist, "removed": removeActive}, nil
 }
 
+func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscribeConfig, actor, actorKind string) error {
+	for mt, def := range cfgs {
+		if hasDotDotSegment(def.PrimaryDstPath) || hasDotDotSegment(def.SecondaryDstPath) {
+			return fmt.Errorf("默认模板「%s」目标目录包含非法路径穿越段（..）", mt)
+		}
+		if def.SearchIntervalHours < 0 || def.SearchIntervalHours > 8760 {
+			return fmt.Errorf("默认模板「%s」检查周期须为 0 或 1–8760 小时", mt)
+		}
+		for _, rx := range []struct{ label, pat string }{
+			{"质量正则", def.Quality},
+			{"分辨率正则", def.Resolution},
+			{"特效正则", def.Effect},
+		} {
+			if p := strings.TrimSpace(rx.pat); p != "" {
+				if _, err := regexp.Compile("(?i)" + p); err != nil {
+					return fmt.Errorf("默认模板「%s」%s语法无效：%v", mt, rx.label, err)
+				}
+			}
+		}
+		if err := sub.ValidateHardFilters(def.IncludeRegex, def.ExcludeRegex); err != nil {
+			return fmt.Errorf("默认模板「%s」%w", mt, err)
+		}
+		if sid := strings.TrimSpace(def.PrimaryStorageID); sid != "" {
+			if _, err := s.DB.GetStorage(sid, false); err != nil {
+				return fmt.Errorf("默认模板「%s」主目标存储不存在：%s", mt, sid)
+			}
+		}
+		if sid := strings.TrimSpace(def.SecondaryStorageID); sid != "" {
+			if _, err := s.DB.GetStorage(sid, false); err != nil {
+				return fmt.Errorf("默认模板「%s」备用目标存储不存在：%s", mt, sid)
+			}
+		}
+	}
+	s.settingsMu.Lock()
+	err := s.DB.SaveDefaultSubscribeConfigs(cfgs)
+	s.settingsMu.Unlock()
+	if err != nil {
+		return err
+	}
+	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "订阅默认模板", "更新了按媒体类型分类的默认订阅规则模板", "sub.defaults.save", nil)
+	return nil
+}
+
+func (s *Server) deleteFilterRuleGroupWithUndo(id, actor, actorKind string) (string, error) {
+	all, err := s.DB.ListFilterRuleGroups()
+	if err != nil {
+		return "", err
+	}
+	var prev *store.FilterRuleGroup
+	for _, g := range all {
+		if g.ID == id {
+			cp := g
+			prev = &cp
+			break
+		}
+	}
+	if err := s.DB.DeleteFilterRuleGroup(id); err != nil {
+		return "", err
+	}
+	var payload any
+	if prev != nil {
+		payload = *prev
+	}
+	name := id
+	if prev != nil {
+		name = prev.Name
+	}
+	aid, _ := s.DB.RecordAuditAndUndo(actor, actorKind, "订阅规则组", "删除了规则组「"+name+"」", "sub.rules.delete", payload)
+	return aid, nil
+}
+
 func (s *Server) batchSubscriptions(ctx context.Context, actor, actorKind string, ids []string, action string) (map[string]any, error) {
 	if len(ids) == 0 {
 		return nil, errors.New("未选中任何订阅")
+	}
+	if len(ids) > 50 {
+		return nil, fmt.Errorf("单次批量操作最多支持 50 条订阅（当前 %d 条）", len(ids))
 	}
 	okCount := 0
 	var errs []string
@@ -345,7 +442,7 @@ func (s *Server) batchSubscriptions(ctx context.Context, actor, actorKind string
 			return nil, fmt.Errorf("不支持的批量操作：%s", action)
 		}
 		if err != nil {
-			errs = append(errs, id+": "+err.Error())
+			errs = append(errs, id+": "+engine.SanitizeErrForLog(err))
 		} else {
 			okCount++
 		}
@@ -498,6 +595,131 @@ var allowedPosterHosts = map[string]bool{
 	"assets.fanart.tv": true,
 }
 
+var allowedPosterMIME = map[string]bool{
+	"image/jpeg": true,
+	"image/png":  true,
+	"image/webp": true,
+	"image/gif":  true,
+	"image/avif": true,
+}
+
+const (
+	maxPosterBytes      = 2 << 20
+	maxPosterCacheItems = 128
+	maxPosterCacheBytes = 32 << 20
+	posterCacheTTL      = 15 * time.Minute
+)
+
+func isAllowedPosterURL(u *url.URL) bool {
+	if u == nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	if p := u.Port(); p != "" && p != "443" {
+		return false
+	}
+	return allowedPosterHosts[strings.ToLower(u.Hostname())]
+}
+
+func isPublicPosterIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !addr.IsLinkLocalMulticast() && !addr.IsMulticast() && !addr.IsUnspecified()
+}
+
+func (s *Server) getPosterHTTPClient(proxyURL string) *http.Client {
+	px := strings.TrimSpace(proxyURL)
+	s.posterClientMu.Lock()
+	defer s.posterClientMu.Unlock()
+	if s.posterClient != nil && s.posterProxyURL == px {
+		return s.posterClient
+	}
+	if s.posterClient != nil {
+		if tr, ok := s.posterClient.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if px != "" {
+		if pu, perr := url.Parse(px); perr == nil {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	} else {
+		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			var targetIP netip.Addr
+			for _, ip := range ips {
+				if !isPublicPosterIP(ip) {
+					return nil, fmt.Errorf("blocked non-public poster host IP: %s", ip)
+				}
+				if !targetIP.IsValid() {
+					targetIP = ip
+				}
+			}
+			if !targetIP.IsValid() {
+				return nil, fmt.Errorf("no valid public IP for poster host")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(targetIP.String(), port))
+		}
+	}
+	s.posterProxyURL = px
+	s.posterClient = &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 || !isAllowedPosterURL(req.URL) {
+				return errors.New("blocked redirect")
+			}
+			return nil
+		},
+	}
+	return s.posterClient
+}
+
+func (s *Server) getCachedPoster(key string) (posterCacheEntry, bool) {
+	now := time.Now()
+	s.posterCacheMu.Lock()
+	defer s.posterCacheMu.Unlock()
+	ent, ok := s.posterCache[key]
+	if !ok || now.After(ent.expiresAt) {
+		if ok {
+			s.posterCacheSz -= len(ent.data)
+			delete(s.posterCache, key)
+		}
+		return posterCacheEntry{}, false
+	}
+	return ent, true
+}
+
+func (s *Server) putCachedPoster(key string, ent posterCacheEntry) {
+	s.posterCacheMu.Lock()
+	defer s.posterCacheMu.Unlock()
+	if s.posterCache == nil {
+		s.posterCache = make(map[string]posterCacheEntry)
+	}
+	if old, ok := s.posterCache[key]; ok {
+		s.posterCacheSz -= len(old.data)
+		delete(s.posterCache, key)
+	}
+	for (len(s.posterCache) >= maxPosterCacheItems || s.posterCacheSz+len(ent.data) > maxPosterCacheBytes) && len(s.posterCacheOrd) > 0 {
+		evictKey := s.posterCacheOrd[0]
+		s.posterCacheOrd = s.posterCacheOrd[1:]
+		if old, ok := s.posterCache[evictKey]; ok {
+			s.posterCacheSz -= len(old.data)
+			delete(s.posterCache, evictKey)
+		}
+	}
+	s.posterCache[key] = ent
+	s.posterCacheOrd = append(s.posterCacheOrd, key)
+	s.posterCacheSz += len(ent.data)
+}
+
 func (s *Server) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -505,28 +727,22 @@ func (s *Server) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := strings.TrimSpace(r.URL.Query().Get("url"))
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || !allowedPosterHosts[strings.ToLower(u.Hostname())] {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅允许代理白名单 HTTPS 海报域名"})
+	if err != nil || !isAllowedPosterURL(u) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅允许代理白名单 HTTPS 443 端口海报域名"})
+		return
+	}
+	normURL := u.String()
+	if ent, ok := s.getCachedPoster(normURL); ok {
+		w.Header().Set("Content-Type", ent.contentType)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		_, _ = w.Write(ent.data)
 		return
 	}
 	sys, _ := s.DB.GetSystemSettings()
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if px := strings.TrimSpace(sys.ProxyURL); px != "" {
-		if pu, perr := url.Parse(px); perr == nil {
-			tr.Proxy = http.ProxyURL(pu)
-		}
-	}
-	client := &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 || req.URL.Scheme != "https" || !allowedPosterHosts[strings.ToLower(req.URL.Hostname())] {
-				return errors.New("blocked redirect")
-			}
-			return nil
-		},
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	client := s.getPosterHTTPClient(sys.ProxyURL)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, normURL, nil)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -541,15 +757,26 @@ func (s *Server) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	ct := resp.Header.Get("Content-Type")
-	if !strings.HasPrefix(strings.ToLower(ct), "image/") {
+	mediaType, _, mErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mErr != nil || !allowedPosterMIME[strings.ToLower(mediaType)] {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Content-Type", ct)
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxPosterBytes+1))
+	if rerr != nil || len(data) == 0 || len(data) > maxPosterBytes {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	s.putCachedPoster(normURL, posterCacheEntry{
+		data:        data,
+		contentType: mediaType,
+		expiresAt:   time.Now().Add(posterCacheTTL),
+	})
+	w.Header().Set("Content-Type", mediaType)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	_, _ = w.Write(data)
 }
 
 // handleSubscriptionMPRoute handles new MoviePilot-style sub routes; returns true if handled.
@@ -582,6 +809,13 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 		}
 		if len(parts) == 2 && r.Method == http.MethodDelete {
 			err := s.DB.DeleteSubscriptionHistory(parts[1])
+			if errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该订阅历史记录"})
+				return true
+			}
+			if err == nil {
+				_, _ = s.DB.RecordAuditAndUndo("我", "human", "订阅历史", "删除了历史快照「"+parts[1]+"」", "sub.history.delete", nil)
+			}
 			writeResult(w, map[string]any{"deleted": parts[1]}, err)
 			return true
 		}
@@ -606,7 +840,7 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 				writeResult(w, nil, err)
 				return true
 			}
-			err := s.DB.SaveDefaultSubscribeConfigs(cfgs)
+			err := s.saveDefaultSubscribeConfigs(cfgs, "我", "human")
 			writeResult(w, cfgs, err)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -634,6 +868,9 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 					return true
 				}
 				saved, err := s.DB.SaveFilterRuleGroup(in)
+				if err == nil {
+					_, _ = s.DB.RecordAuditAndUndo("我", "human", "订阅规则组", "保存了规则组「"+saved.Name+"」", "sub.rules.save", nil)
+				}
 				writeResult(w, saved, err)
 			default:
 				w.WriteHeader(http.StatusMethodNotAllowed)
@@ -656,8 +893,12 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			return true
 		}
 		if len(parts) == 2 && r.Method == http.MethodDelete {
-			err := s.DB.DeleteFilterRuleGroup(parts[1])
-			writeResult(w, map[string]any{"deleted": parts[1]}, err)
+			aid, err := s.deleteFilterRuleGroupWithUndo(parts[1], "我", "human")
+			if errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该规则组"})
+				return true
+			}
+			writeResult(w, map[string]any{"deleted": parts[1], "auditId": aid}, err)
 			return true
 		}
 		return false

@@ -1953,9 +1953,12 @@ type MediaIdentifyResult struct {
 	BackdropURL   string `json:"backdropUrl,omitempty"`
 }
 
+const maxMetaClients = 4
+
 var (
 	metaClientMu    sync.Mutex
 	metaClientCache = make(map[string]*http.Client)
+	metaClientOrder []string
 )
 
 func metadataHTTPClient(proxyURL string) *http.Client {
@@ -1965,6 +1968,16 @@ func metadataHTTPClient(proxyURL string) *http.Client {
 	if c, ok := metaClientCache[key]; ok {
 		return c
 	}
+	if len(metaClientCache) >= maxMetaClients && len(metaClientOrder) > 0 {
+		oldest := metaClientOrder[0]
+		metaClientOrder = metaClientOrder[1:]
+		if oldClient, ok := metaClientCache[oldest]; ok {
+			if oldTr, ok := oldClient.Transport.(*http.Transport); ok {
+				oldTr.CloseIdleConnections()
+			}
+			delete(metaClientCache, oldest)
+		}
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if key != "" {
 		if pu, err := url.Parse(key); err == nil {
@@ -1973,6 +1986,7 @@ func metadataHTTPClient(proxyURL string) *http.Client {
 	}
 	c := &http.Client{Transport: tr, Timeout: 12 * time.Second}
 	metaClientCache[key] = c
+	metaClientOrder = append(metaClientOrder, key)
 	return c
 }
 

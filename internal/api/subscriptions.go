@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -32,6 +33,8 @@ var reservedSubIDs = map[string]bool{
 	"poster-proxy": true,
 }
 
+var reValidEpisodeGroup = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
 func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 	if in.ID != "" {
 		tid := strings.TrimSpace(in.ID)
@@ -52,18 +55,25 @@ func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 	if in.SearchIntervalHours < 0 || in.SearchIntervalHours > 8760 {
 		return fmt.Errorf("自定义检查周期须为 0（动态日历）或 1–8760 小时")
 	}
+	if eg := strings.TrimSpace(in.EpisodeGroup); eg != "" {
+		if !reValidEpisodeGroup.MatchString(eg) {
+			return fmt.Errorf("剧集组 ID 格式无效，仅允许字母、数字、下划线或连字符（最长 64 字符）")
+		}
+		in.EpisodeGroup = eg
+	}
 	for _, rx := range []struct{ label, pat string }{
 		{"质量正则", in.Quality},
 		{"分辨率正则", in.Resolution},
 		{"特效正则", in.Effect},
-		{"包含正则", in.IncludeRegex},
-		{"排除正则", in.ExcludeRegex},
 	} {
 		if p := strings.TrimSpace(rx.pat); p != "" {
 			if _, err := regexp.Compile("(?i)" + p); err != nil {
 				return fmt.Errorf("%s语法无效：%v", rx.label, err)
 			}
 		}
+	}
+	if err := sub.ValidateHardFilters(in.IncludeRegex, in.ExcludeRegex); err != nil {
+		return err
 	}
 	if hasDotDotSegment(in.PrimaryDstPath) || hasDotDotSegment(in.SecondaryDstPath) {
 		return fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
@@ -104,8 +114,8 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.create", Domain: "subscription", Summary: "创建一条 AI 连载订阅（支持一键撤销）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"imdbId":{"type":"string"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
+		ID: "sub.create", Domain: "subscription", Summary: "创建一条 AI 连载订阅（支持一键撤销，仅云盘转存/离线/秒传）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
 				store.Subscription
@@ -114,10 +124,10 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			s.applyDefaultSubscribeConfig(&in.Subscription, raw)
 			if err := s.validateSubscriptionInput(&in.Subscription); err != nil {
 				return nil, err
 			}
-			s.applyDefaultSubscribeConfig(&in.Subscription, raw)
 			var prevPtr *store.Subscription
 			if in.ID != "" {
 				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
@@ -165,8 +175,8 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.update", Domain: "subscription", Summary: "局部更新连载订阅配置（支持一键撤销）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"imdbId":{"type":"string"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string"},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"status":{"type":"string","enum":["airing","completed","paused"]}}}`),
+		ID: "sub.update", Domain: "subscription", Summary: "局部更新连载订阅配置（支持一键撤销，暂停/恢复请用 sub.pause/sub.resume）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string"},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			saved, aid, err := s.updateSubscriptionPatch(p.Name, p.Kind, raw)
 			if err != nil {
@@ -1092,14 +1102,21 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 		list, err := s.DB.ListSubscriptions()
 		writeResult(w, list, err)
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
 		var in struct {
 			store.Subscription
 			SyncSchedule bool `json:"syncSchedule"`
 		}
-		if err := readJSON(r, &in); err != nil {
+		if err := json.Unmarshal(rawBody, &in); err != nil {
 			writeResult(w, nil, err)
 			return
 		}
+		s.applyDefaultSubscribeConfig(&in.Subscription, rawBody)
 		if err := s.validateSubscriptionInput(&in.Subscription); err != nil {
 			writeResult(w, nil, err)
 			return

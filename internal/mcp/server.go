@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
@@ -146,7 +147,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		if err != nil {
 			return map[string]any{
 				"isError": true,
-				"content": []map[string]string{{"type": "text", "text": err.Error()}},
+				"content": []map[string]string{{"type": "text", "text": engine.SanitizeErrForLog(err)}},
 			}, nil
 		}
 		txt, _ := json.MarshalIndent(data, "", "  ")
@@ -164,6 +165,8 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				{"uri": "cirro://pipelines/issues", "name": "异常任务", "description": "离线与失败任务摘要"},
 				{"uri": "cirro://library/audit", "name": "媒体库巡检", "description": "缺集、重片与失效 STRM 链接摘要"},
 				{"uri": "cirro://mediawarp/stats", "name": "MediaWarp 状态", "description": "302 缓存命中率、图片/字幕缓存与反代运行态"},
+				{"uri": "cirro://subscriptions/active", "name": "活跃订阅摘要", "description": "当前追更中、缺集告警与洗版升级订阅摘要（仅云盘三通道）"},
+				{"uri": "cirro://subscriptions/candidates", "name": "待裁决订阅候选", "description": "needs_ai_review / pending_approval 的待人工或 AI 裁决候选列表"},
 			},
 		}, nil
 	case "resources/read":
@@ -193,6 +196,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				{"name": "diagnose_failed_runs", "description": "分析失败或离线任务并给出修复建议"},
 				{"name": "organize_messy_directory", "description": "识别乱名影视目录并预览批量重命名方案"},
 				{"name": "audit_media_library", "description": "巡检本地媒体库缺集、重片与死链 STRM"},
+				{"name": "review_subscription_candidates", "description": "依据规则组与云盘三通道（转存/离线/秒传）裁决待确认订阅候选"},
 			},
 		}, nil
 	case "prompts/get":
@@ -213,6 +217,8 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			msg = "请先调用 fs_list 浏览目标目录，再调用 fs_identify 识别影片信息，最后调用 fs_rename_preview 展示前后对比，经确认后调用 fs_rename_apply。"
 		case "audit_media_library":
 			msg = "请调用 library_audit 扫描本地媒体库并汇总缺集、重片、失效 STRM 链接与未识别项的整理建议。"
+		case "review_subscription_candidates":
+			msg = "请先读取 cirro://subscriptions/active 与 cirro://subscriptions/candidates，并调用 sub_rules_list 核对生效规则组；严格限定云盘三通道（分享转存/磁力离线/秒传，秒传未命中绝不实传），对比画质/字幕/洗版优先级后给出批准或忽略建议。"
 		default:
 			return nil, fmt.Errorf("unknown prompt: %s", params.Name)
 		}
@@ -285,6 +291,72 @@ func (s *Server) readResource(uri string) (any, error) {
 			return map[string]any{"stats": s.statsProvider(), "settings": mw}, nil
 		}
 		return mw, nil
+	case "cirro://subscriptions/active":
+		subs, err := s.db.ListSubscriptions()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0, len(subs))
+		for _, sub := range subs {
+			if sub.Status == "completed" {
+				continue
+			}
+			out = append(out, map[string]any{
+				"id":                  sub.ID,
+				"title":               sub.Title,
+				"mediaType":           sub.MediaType,
+				"seasonNum":           sub.SeasonNum,
+				"status":              sub.Status,
+				"windowState":         sub.WindowState,
+				"autoMode":            sub.AutoMode,
+				"routingPolicy":       sub.RoutingPolicy,
+				"startEpisode":        sub.StartEpisode,
+				"totalEpisode":        sub.TotalEpisode,
+				"lackEpisode":         sub.LackEpisode,
+				"allowUpgrade":        sub.AllowUpgrade,
+				"bestVersionFull":     sub.BestVersionFull,
+				"currentPriority":     sub.CurrentPriority,
+				"filterGroupIds":      sub.FilterGroupIDs,
+				"sourceSites":         sub.SourceSites,
+				"searchIntervalHours": sub.SearchIntervalHours,
+				"nextCheckAt":         sub.NextCheckAt,
+				"lastError":           sub.LastError,
+			})
+		}
+		return out, nil
+	case "cirro://subscriptions/candidates":
+		subs, err := s.db.ListSubscriptions()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0)
+		for _, sub := range subs {
+			cands, cerr := s.db.ListSubscriptionCandidates(sub.ID, "")
+			if cerr != nil {
+				continue
+			}
+			for _, c := range cands {
+				if c.Status != "needs_ai_review" && c.Status != "pending_approval" {
+					continue
+				}
+				out = append(out, map[string]any{
+					"id":             c.ID,
+					"subscriptionId": c.SubscriptionID,
+					"subTitle":       sub.Title,
+					"origin":         c.Origin,
+					"kind":           c.Kind,
+					"title":          c.Title,
+					"url":            store.SanitizeURLSecrets(c.URL),
+					"episodes":       c.Episodes,
+					"qualityRank":    c.QualityRank,
+					"hasZhSub":       c.HasZhSub,
+					"confidence":     c.Confidence,
+					"status":         c.Status,
+					"decisionNote":   c.DecisionNote,
+				})
+			}
+		}
+		return out, nil
 	default:
 		return nil, fmt.Errorf("unknown resource: %s", uri)
 	}

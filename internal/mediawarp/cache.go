@@ -237,9 +237,10 @@ type TieredCache struct {
 	memHits      atomic.Int64
 	diskHits     atomic.Int64
 	misses       atomic.Int64
-	epoch        atomic.Uint64
-	evicting     atomic.Bool
-	needReEvict  atomic.Bool
+	epoch         atomic.Uint64
+	evicting      atomic.Bool
+	needReEvict   atomic.Bool
+	lastEvictNano atomic.Int64
 }
 
 func NewTieredCache(name string, maxMemMB int, diskEnabled bool, diskDir string, maxDiskMB int) *TieredCache {
@@ -594,13 +595,19 @@ func readDiskCacheMetaOnly(p string) (diskCacheMeta, bool) {
 }
 
 func (c *TieredCache) evictDiskIfNeeded() {
+	now := time.Now()
+	if prev := c.lastEvictNano.Load(); prev > 0 && now.Sub(time.Unix(0, prev)) < 5*time.Second {
+		c.needReEvict.Store(true)
+		return
+	}
 	if !c.evicting.CompareAndSwap(false, true) {
 		c.needReEvict.Store(true)
 		return
 	}
+	c.lastEvictNano.Store(now.UnixNano())
 	defer func() {
 		c.evicting.Store(false)
-		if c.needReEvict.Swap(false) {
+		if c.needReEvict.Swap(false) && time.Since(time.Unix(0, c.lastEvictNano.Load())) >= 5*time.Second {
 			go c.evictDiskIfNeeded()
 		}
 	}()
@@ -616,7 +623,6 @@ func (c *TieredCache) evictDiskIfNeeded() {
 	}
 
 	target := maxDiskBytes * cacheEvictTargetRatio / 100
-	now := time.Now()
 	type fileMeta struct {
 		path    string
 		size    int64
@@ -688,7 +694,7 @@ func (c *TieredCache) evictDiskIfNeeded() {
 	}
 	removeIfUnchanged := func(f fileMeta) bool {
 		info, err := os.Stat(f.path)
-		if err != nil || !info.ModTime().Equal(f.modTime) || info.Size() != f.size {
+		if err != nil || info.Size() != f.size {
 			return false
 		}
 		return os.Remove(f.path) == nil

@@ -440,12 +440,13 @@ func (s *Server) registerExtendedBusOps() {
 				}
 			})
 			if err != nil {
-				return map[string]any{"status": "offline", "error": err.Error()}, nil
+				return map[string]any{"status": "offline", "error": engine.SanitizeErrForLog(err)}, nil
 			}
 			ms, err := drv.Ping(ctx)
 			if err != nil {
-				_ = s.DB.UpdateStorageHealth(in.ID, "offline", 0, err.Error())
-				return map[string]any{"status": "offline", "error": err.Error()}, nil
+				safeErr := engine.SanitizeErrForLog(err)
+				_ = s.DB.UpdateStorageHealth(in.ID, "offline", 0, safeErr)
+				return map[string]any{"status": "offline", "error": safeErr}, nil
 			}
 			_ = s.DB.UpdateStorageHealth(in.ID, "online", ms, "")
 			return map[string]any{"status": "online", "latencyMs": ms}, nil
@@ -842,6 +843,25 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if p.Kind != "human" && len(in.Config) > 0 {
+				sysCur, _ := s.DB.GetSystemSettings()
+				for k, v := range in.Config {
+					lk := strings.ToLower(strings.TrimSpace(k))
+					if lk == "proxyurl" || lk == "aibaseurl" {
+						nextVal := strings.TrimSpace(fmt.Sprintf("%v", v))
+						curVal := strings.TrimSpace(sysCur.ProxyURL)
+						if lk == "aibaseurl" {
+							curVal = strings.TrimSpace(sysCur.MetaAIBaseURL)
+						}
+						if v == nil {
+							nextVal = ""
+						}
+						if nextVal != curVal {
+							return nil, fmt.Errorf("AI 客户端不可修改出站代理或 AI 翻译端点（%s）", k)
+						}
+					}
+				}
+			}
 			if err := s.DB.SavePlugin(in.ID, in.Enabled, in.Config); err != nil {
 				return nil, err
 			}
@@ -1088,6 +1108,9 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if p.Kind != "human" {
+				return nil, fmt.Errorf("AI 客户端不可修改媒体服务器地址或凭据配置，请由操作者在界面设置")
 			}
 			s.msMu.Lock()
 			if err := s.DB.SaveMediaServers(in.Servers); err != nil {

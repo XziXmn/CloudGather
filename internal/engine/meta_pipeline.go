@@ -1246,6 +1246,22 @@ func RunMetadataZhWithDB(
 	cfg map[string]any,
 	lookupFn func(ctx context.Context, mediaType string, tmdbID int, query, year string) (MediaIdentifyResult, bool),
 ) (updated, skipped, failed int) {
+	return RunMetadataZhWithDBFiltered(ctx, db, dstDrv, targetRoot, sys, cfg, store.FilterOptions{}, ResolvedPlugin{}, lookupFn)
+}
+
+// RunMetadataZhWithDBFiltered runs Chinese metadata localization while honoring task filters/ext_skip
+// and caching ancestor show TMDB/Bangumi IDs to avoid N+1 remote directory reads.
+func RunMetadataZhWithDBFiltered(
+	ctx context.Context,
+	db *store.DB,
+	dstDrv storage.Driver,
+	targetRoot string,
+	sys store.SystemSettings,
+	cfg map[string]any,
+	filter store.FilterOptions,
+	skipPlug ResolvedPlugin,
+	lookupFn func(ctx context.Context, mediaType string, tmdbID int, query, year string) (MediaIdentifyResult, bool),
+) (updated, skipped, failed int) {
 	if lookupFn != nil {
 		return RunMetadataZh(ctx, dstDrv, targetRoot, sys, cfg, lookupFn)
 	}
@@ -1275,6 +1291,27 @@ func RunMetadataZhWithDB(
 	files, err := walkStorage(ctx, dstDrv, targetRoot)
 	if err != nil {
 		return 0, 0, 1
+	}
+	files = filterEntries(files, filter, skipPlug)
+	ancTMDBCache := make(map[string]int)
+	ancBGMCache := make(map[string]int)
+	getAncTMDB := func(filePath string) int {
+		dir := filepath.Dir(filePath)
+		if v, ok := ancTMDBCache[dir]; ok {
+			return v
+		}
+		v := readShowTMDBIDFromAncestors(ctx, dstDrv, filePath)
+		ancTMDBCache[dir] = v
+		return v
+	}
+	getAncBGM := func(filePath string) int {
+		dir := filepath.Dir(filePath)
+		if v, ok := ancBGMCache[dir]; ok {
+			return v
+		}
+		v := readShowBangumiIDFromAncestors(ctx, dstDrv, filePath)
+		ancBGMCache[dir] = v
+		return v
 	}
 	aiConsecFails := 0
 	aiTripped := false
@@ -1341,7 +1378,7 @@ func RunMetadataZhWithDB(
 		// 1. TMDB multi-region fallback (zero extra request for movie/tvshow via translations!)
 		if (needTitle || needPlot || needTagline) && sys.TmdbAPIKey != "" {
 			if parsed.RootTag == "episodedetails" && parsed.Episode > 0 && parsed.HasSeason {
-				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
+				showID := getAncTMDB(f.Path)
 				if showID > 0 {
 					if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
 						if em, ok := sm.Episodes[parsed.Episode]; ok {
@@ -1359,7 +1396,7 @@ func RunMetadataZhWithDB(
 					}
 				}
 			} else if parsed.RootTag == "season" && parsed.HasSeason {
-				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
+				showID := getAncTMDB(f.Path)
 				if showID > 0 {
 					if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
 						if needTitle && sm.Title != "" && (!wantHan || !NeedsChineseLocalization(sm.Title)) {
@@ -1431,7 +1468,7 @@ func RunMetadataZhWithDB(
 			bgmID := 0
 			if parsed.RootTag == "episodedetails" {
 				// Episode NFO's own uniqueid[bangumi] is BangumiEpID, NOT the show SubjectID.
-				bgmID = readShowBangumiIDFromAncestors(ctx, dstDrv, f.Path)
+				bgmID = getAncBGM(f.Path)
 			} else {
 				bgmID = parsed.BangumiID
 				if bgmID == 0 && query != "" {

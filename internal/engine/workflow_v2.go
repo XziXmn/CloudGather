@@ -792,7 +792,7 @@ func (r *Runner) executeWorkflowV2(
 			for k, v := range node.Config {
 				mergedCfg[k] = v
 			}
-			updated, skipped, failed := RunMetadataZhWithDB(ctx, r.db, dstDrv, inPath, sys, mergedCfg, nil)
+			updated, skipped, failed := RunMetadataZhWithDBFiltered(ctx, r.db, dstDrv, inPath, sys, mergedCfg, p.Filter, nodePlugins["ext_skip"], nil)
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed
