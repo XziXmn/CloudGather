@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -425,15 +426,20 @@ func (s *Server) registerBusOps() {
 				return nil, fmt.Errorf("未找到本地默认存储")
 			}
 			dir := localSt.Config.RootPath
-			if strings.TrimSpace(in.Dir) != "" {
+			isSubDir := strings.TrimSpace(in.Dir) != ""
+			if isSubDir {
 				safe, serr := storage.SafeJoin(localSt.Config.RootPath, in.Dir)
 				if serr != nil {
 					return nil, fmt.Errorf("巡检目录必须在本地存储根路径之内")
 				}
 				dir = safe
 			}
-			assets, stats, err := engine.AuditLocalLibrary(s.DB, dir)
-			return map[string]any{"stats": stats, "assets": assets}, err
+			assets, stats, err := engine.AuditLocalLibraryScoped(ctx, s.DB, dir, isSubDir)
+			if err != nil {
+				return nil, err
+			}
+			capped := capAuditAssets(assets, 200)
+			return map[string]any{"stats": stats, "assets": capped, "truncated": len(assets) > len(capped)}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -1762,6 +1768,40 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 	writeJSON(w, 404, map[string]string{"error": "未找到对应的已保存媒体服务器"})
 }
 
+func auditStateRank(state string) int {
+	switch state {
+	case "DEAD_LINK":
+		return 1
+	case "MISSING":
+		return 2
+	case "DUPLICATE":
+		return 3
+	case "UNMATCHED":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func capAuditAssets(assets []store.MediaAsset, limit int) []store.MediaAsset {
+	if limit <= 0 || len(assets) == 0 {
+		return []store.MediaAsset{}
+	}
+	cp := make([]store.MediaAsset, len(assets))
+	copy(cp, assets)
+	sort.SliceStable(cp, func(i, j int) bool {
+		ri, rj := auditStateRank(cp[i].State), auditStateRank(cp[j].State)
+		if ri != rj {
+			return ri < rj
+		}
+		return strings.ToLower(cp[i].Title) < strings.ToLower(cp[j].Title)
+	})
+	if len(cp) > limit {
+		return cp[:limit]
+	}
+	return cp
+}
+
 func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1790,7 +1830,8 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetDir := localSt.Config.RootPath
-	if dir != "" {
+	isSubDir := dir != ""
+	if isSubDir {
 		resolved, serr := storage.SafeJoin(localSt.Config.RootPath, dir)
 		if serr != nil {
 			writeJSON(w, 403, map[string]string{"error": "巡检目录必须在本地存储根路径之内"})
@@ -1798,12 +1839,13 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		targetDir = resolved
 	}
-	assets, stats, err := engine.AuditLocalLibrary(s.DB, targetDir)
+	assets, stats, err := engine.AuditLocalLibraryScoped(r.Context(), s.DB, targetDir, isSubDir)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"dir": dir, "stats": stats, "assets": assets})
+	capped := capAuditAssets(assets, 200)
+	writeJSON(w, 200, map[string]any{"dir": dir, "stats": stats, "assets": capped, "truncated": len(assets) > len(capped)})
 }
 
 func (s *Server) handleMcpClients(w http.ResponseWriter, r *http.Request) {

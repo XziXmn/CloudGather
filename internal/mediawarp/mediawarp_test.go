@@ -483,7 +483,7 @@ func TestSubtitleSRTAndVTT2ASSAndEncodings(t *testing.T) {
 	if !strings.Contains(ass, "Style: Default,楷体,20") {
 		t.Fatalf("expected default MediaWarp style in ASS, got:\n%s", ass)
 	}
-	if !strings.Contains(ass, `Dialogue: 0,0:00:00.00,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H332211&}第二行{\c}{\i0}`) {
+	if !strings.Contains(ass, `Dialogue: 0,0:00:00.00,0:00:03.25,Default,,0,0,0,,{\b1}第一行{\b0}\N{\i1}{\c&H2211FF&}{\alpha&HCC&}第二行{\c}{\i0}`) {
 		t.Fatalf("unexpected converted SRT->ASS dialogue:\n%s", ass)
 	}
 	if !strings.Contains(ass, "PlayResX: 1920") || !strings.Contains(ass, "ScaledBorderAndShadow: yes") {

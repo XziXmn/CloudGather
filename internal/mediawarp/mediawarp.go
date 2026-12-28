@@ -1843,6 +1843,11 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	credTag := credCacheTag(r)
 	sfKey := "sub|" + credTag + "|" + cacheKey
 	wantASS := strings.HasSuffix(strings.ToLower(r.URL.Path), ".ass")
+	srcExt := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(mwSrcExtQuery)))
+	if srcExt == "" {
+		srcExt = strings.TrimPrefix(strings.ToLower(path.Ext(upPath)), ".")
+	}
+	rewrittenForASS := wantASS && !strings.EqualFold(upPath, origPath)
 
 	load := func() (*CachedResponse, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1858,13 +1863,15 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		noCache := strings.Contains(cc, "no-store") || strings.Contains(cc, "private")
 		isPlain := enc == "" || enc == "identity"
 		transcodeSkipped := false
+		transcodeChanged := false
 		if isPlain && upResp.StatusCode == http.StatusOK && mw.SubtitleTranscodeEnabled {
 			t := time.NewTimer(2 * time.Second)
 			select {
 			case s.subTransSem <- struct{}{}:
 				t.Stop()
-				if transcoded, kind, changed := TranscodeSubtitleToASS(body, mw); changed {
+				if transcoded, kind, changed := TranscodeSubtitleToASSWithHint(body, mw, srcExt); changed {
 					body = transcoded
+					transcodeChanged = true
 					hdr.Set("Content-Type", "text/x-ssa; charset=utf-8")
 					hdr.Del("Content-Encoding")
 					hdr.Del("ETag")
@@ -1885,6 +1892,10 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		}
 		if transcodeSkipped && wantASS {
 			return nil, errSubtitleTranscodeBusy
+		}
+		wantTranscode := (srcExt == "srt" && mw.SubtitleSRT2ASS) || (srcExt == "vtt" && mw.SubtitleVTT2ASS)
+		if rewrittenForASS && isPlain && upResp.StatusCode == http.StatusOK && len(body) > 0 && wantTranscode && !transcodeChanged && !IsASS(body) {
+			return nil, errSubtitleTranscodeFailed
 		}
 		item := &CachedResponse{
 			StatusCode: upResp.StatusCode,
@@ -1920,6 +1931,11 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			http.Error(w, "subtitle transcoder busy, retry shortly", http.StatusServiceUnavailable)
 			return
 		}
+		if err == errSubtitleTranscodeFailed {
+			w.Header().Set("X-Cirro-Cache", "BYPASS")
+			http.Error(w, "subtitle could not be transcoded to ASS", http.StatusUnsupportedMediaType)
+			return
+		}
 		if err == errUpstreamTooLarge {
 			r.URL.Path = upPath
 			r.URL.RawQuery = upQuery
@@ -1939,7 +1955,10 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	writeCachedHTTPResponse(w, r, item, hdrState)
 }
 
-var errSubtitleTranscodeBusy = errors.New("subtitle transcode busy")
+var (
+	errSubtitleTranscodeBusy   = errors.New("subtitle transcode busy")
+	errSubtitleTranscodeFailed = errors.New("subtitle transcode failed")
+)
 
 func credCacheTag(r *http.Request) string {
 	parts := extractMediaServerCredParts(r)

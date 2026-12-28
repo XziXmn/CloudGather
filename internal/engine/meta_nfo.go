@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"html"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -217,6 +218,7 @@ type xmlTVShowNFO struct {
 	TMDBID        int              `xml:"tmdbid,omitempty"`
 	IMDBID        string           `xml:"imdbid,omitempty"`
 	TVDBID        string           `xml:"tvdbid,omitempty"`
+	EpisodeGuide  string           `xml:"episodeguide,omitempty"`
 	UniqueIDs     []xmlUniqueID    `xml:"uniqueid,omitempty"`
 	NamedSeasons  []xmlNamedSeason `xml:"namedseason,omitempty"`
 	Genres        []string         `xml:"genre,omitempty"`
@@ -437,6 +439,10 @@ func MarshalTVShowNFO(m RichMediaMeta) ([]byte, error) {
 	if premiered == "" {
 		premiered = m.Aired
 	}
+	var epGuide string
+	if m.TMDBID > 0 {
+		epGuide = fmt.Sprintf(`{"tmdb": "%d"}`, m.TMDBID)
+	}
 	n := xmlTVShowNFO{
 		Title:         m.Title,
 		OriginalTitle: m.OriginalTitle,
@@ -458,6 +464,7 @@ func MarshalTVShowNFO(m RichMediaMeta) ([]byte, error) {
 		TMDBID:        m.TMDBID,
 		IMDBID:        m.IMDBID,
 		TVDBID:        m.TVDBID,
+		EpisodeGuide:  epGuide,
 		UniqueIDs:     buildUniqueIDs(m.TMDBID, m.IMDBID, m.TVDBID, m.BangumiID),
 		NamedSeasons:  named,
 		Genres:        dedupStrings(m.Genres),
@@ -503,8 +510,9 @@ func toXMLEpisodeNFO(e RichEpisodeMeta) xmlEpisodeNFO {
 		thumbs = append(thumbs, xmlThumb{Aspect: "thumb", Preview: e.StillURL, URL: e.StillURL})
 	}
 	dispSeason := e.AirsBeforeSeason
-	if dispSeason == 0 {
-		dispSeason = e.AirsAfterSeason
+	dispEpisode := 0
+	if e.AirsBeforeSeason > 0 {
+		dispEpisode = e.AirsBeforeEpisode
 	}
 	prov := "tmdb"
 	if e.EpisodeTMDBID == 0 && e.BangumiEpID > 0 {
@@ -522,7 +530,7 @@ func toXMLEpisodeNFO(e RichEpisodeMeta) xmlEpisodeNFO {
 		AirsAfterSeason:   e.AirsAfterSeason,
 		AirsBeforeEpisode: e.AirsBeforeEpisode,
 		DisplaySeason:     dispSeason,
-		DisplayEpisode:    e.AirsBeforeEpisode,
+		DisplayEpisode:    dispEpisode,
 		Aired:             e.Aired,
 		Premiered:         e.Aired,
 		Year:              e.Year,
@@ -848,6 +856,21 @@ func TranslateEnglishGenre(g string) (string, bool) {
 	return zh, ok
 }
 
+func isStrictXMLValid(b []byte) bool {
+	src := bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	dec := xml.NewDecoder(bytes.NewReader(src))
+	dec.Strict = true
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
 // PatchNFOFields safely updates/inserts direct-child text tags and optionally translates English <genre> tags
 // without regex backreference hazards, preserving comments, BOM, actors, and custom tags.
 // Refuses structural field patching on multi-episode NFOs (>1 <episodedetails> block) to avoid corrupting sibling blocks.
@@ -879,6 +902,9 @@ func PatchNFOFields(raw []byte, patches map[string]string, translateGenres bool)
 			out = next
 			changed = true
 		}
+	}
+	if !isMultiEp && changed && isStrictXMLValid(raw) && !isStrictXMLValid(out) {
+		return raw, false
 	}
 	return out, changed
 }
@@ -918,18 +944,33 @@ func insertDirectXMLTag(raw []byte, tag, val string) ([]byte, bool) {
 	dec.Strict = false
 	depth := 0
 	insertAt := int64(-1)
+	var rootQName string
 	for {
 		before := dec.InputOffset()
 		tok, err := dec.Token()
+		after := dec.InputOffset()
 		if err != nil {
 			break
 		}
-		switch tok.(type) {
+		switch t := tok.(type) {
 		case xml.StartElement:
 			depth++
+			if depth == 1 && rootQName == "" {
+				qname := extractOpenQName(src, before, after)
+				if qname == "" {
+					qname = t.Name.Local
+				}
+				rootQName = qname
+			}
 		case xml.EndElement:
 			if depth == 1 {
-				insertAt = before
+				isRealClose := after > before && before >= 0 && int(before)+2 <= len(src) && bytes.HasPrefix(src[before:after], []byte("</"))
+				if isRealClose {
+					insertAt = before
+				} else {
+					// Synthetic close produced by Strict=false after consuming the real root closing tag.
+					insertAt = findLastClosingTagStart(src, 0, before, rootQName)
+				}
 			}
 			if depth > 0 {
 				depth--
@@ -999,7 +1040,7 @@ func localizeGenresInXML(raw []byte) ([]byte, bool) {
 	if hasBOM {
 		src = raw[3:]
 	}
-	reGenre := regexp.MustCompile(`(?is)^(<genre(?:\s[^>]*)?>)([^<]+)(</genre>)`)
+	reGenre := regexp.MustCompile(`(?is)^(<genre(?:\s[^>]*)?>)(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))(</genre>)`)
 	var out bytes.Buffer
 	out.Grow(len(src))
 	changed := false
@@ -1028,13 +1069,17 @@ func localizeGenresInXML(raw []byte) ([]byte, bool) {
 			continue
 		}
 		if src[i] == '<' && len(src)-i >= 7 && strings.EqualFold(string(src[i:i+6]), "<genre") {
-			if sub := reGenre.FindSubmatch(src[i:]); len(sub) == 4 {
-				orig := strings.TrimSpace(html.UnescapeString(string(sub[2])))
+			if sub := reGenre.FindSubmatch(src[i:]); len(sub) == 5 {
+				rawInner := sub[2]
+				if len(rawInner) == 0 {
+					rawInner = sub[3]
+				}
+				orig := strings.TrimSpace(html.UnescapeString(string(rawInner)))
 				if zh, ok := TranslateEnglishGenre(orig); ok && zh != orig {
 					changed = true
 					out.Write(sub[1])
 					out.WriteString(escapeXMLText(zh))
-					out.Write(sub[3])
+					out.Write(sub[4])
 				} else {
 					out.Write(sub[0])
 				}

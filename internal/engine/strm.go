@@ -2396,12 +2396,13 @@ func FormatStandardNFO(meta MediaIdentifyResult, season, episode int) string {
 	}
 	if meta.MediaType == "tv" && episode > 0 {
 		ep := RichEpisodeMeta{
-			EpisodeTMDBID: tmdbID,
-			BangumiEpID:   bgmID,
+			EpisodeTMDBID: 0,
+			BangumiEpID:   0,
 			Season:        season,
 			Episode:       episode,
 			Title:         meta.Title,
 			OriginalTitle: meta.OriginalTitle,
+			ShowTitle:     meta.Title,
 			Plot:          meta.Overview,
 			Year:          meta.Year,
 			Rating:        meta.Rating,

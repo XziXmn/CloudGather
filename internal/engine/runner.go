@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -1115,7 +1116,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			if !ok {
 				continue
 			}
-			updated, skipped, failed := RunMetadataZhWithDB(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaZhMod.Config, nil)
+			updated, skipped, failed := RunMetadataZhWithDBFiltered(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaZhMod.Config, p.Filter, effPlugins["ext_skip"], nil)
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed
@@ -1857,7 +1858,86 @@ func fileSHA256(p string) (string, error) {
 
 /* ---------------- Local Media Library Auditor (MediaAssetGraph) ---------------- */
 
-var reNFOYearTag = regexp.MustCompile(`(?i)<year>\s*(\d{4})\s*</year>`)
+var (
+	reNFOYearTag    = regexp.MustCompile(`(?i)<year>\s*(\d{4})\s*</year>`)
+	reEditionTag    = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(director'?s\s*cut|extended(?:\s*edition|\s*cut)?|imax|theatrical(?:\s*cut)?|unrated|remastered|open\s*matte|3d|导剪版|导演剪辑版|加长版|重制版)(?:$|[\s._\-\)\]])`)
+	reAllDigitsName = regexp.MustCompile(`^\d+$`)
+	auditRunning    atomic.Bool
+)
+
+var auditGenericCategoryDirs = map[string]bool{
+	"movies": true, "movie": true, "tv": true, "tvshows": true, "series": true,
+	"anime": true, "media": true, "strm": true, "downloads": true, "video": true, "videos": true,
+	"电影": true, "剧集": true, "电视剧": true, "动漫": true, "番剧": true, "新片": true,
+	"合集": true, "下载": true, "综艺": true, "纪录片": true, "媒体库": true,
+}
+
+func sameCleanDir(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func isGenericAuditDir(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return true
+	}
+	if auditGenericCategoryDirs[low] {
+		return true
+	}
+	for _, kw := range []string{"新片", "合集", "电影", "剧集", "动漫", "番剧", "下载"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractEditionTag(name string) string {
+	m := reEditionTag.FindStringSubmatch(name)
+	if len(m) < 2 {
+		return ""
+	}
+	norm := strings.ToLower(strings.Join(strings.Fields(m[1]), ""))
+	norm = strings.ReplaceAll(norm, "'", "")
+	switch norm {
+	case "directorscut", "导剪版", "导演剪辑版":
+		return "dc"
+	case "extended", "extendededition", "extendedcut", "加长版":
+		return "ext"
+	case "theatrical", "theatricalcut":
+		return "theatrical"
+	case "remastered", "重制版":
+		return "remastered"
+	default:
+		return norm
+	}
+}
+
+func isAllowedRemoteStrmScheme(target string) bool {
+	low := strings.ToLower(strings.TrimSpace(target))
+	for _, p := range []string{"http://", "https://", "smb://", "nfs://", "dav://", "davs://", "webdav://", "rtsp://", "ftp://"} {
+		if strings.HasPrefix(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractFirstStrmTarget(raw []byte) string {
+	cleaned := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	for _, ln := range strings.Split(strings.ReplaceAll(string(cleaned), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(strings.TrimPrefix(ln, "\uFEFF"))
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		return t
+	}
+	return ""
+}
 
 func readYearFromAdjacentNFO(mediaPath string) int {
 	dir := filepath.Dir(mediaPath)
@@ -1866,6 +1946,9 @@ func readYearFromAdjacentNFO(mediaPath string) int {
 		filepath.Join(dir, stem+".nfo"),
 		filepath.Join(dir, "movie.nfo"),
 		filepath.Join(dir, "tvshow.nfo"),
+	}
+	if _, ok := ParseSeasonDirName(filepath.Base(dir)); ok {
+		candidates = append(candidates, filepath.Join(filepath.Dir(dir), "tvshow.nfo"))
 	}
 	for _, cand := range candidates {
 		raw, err := readFileLimited(cand, 64<<10)
@@ -1887,21 +1970,31 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 }
 
 func resolveLocalStrmTargetPath(target string) (string, bool) {
-	t := strings.TrimSpace(target)
+	t := strings.TrimSpace(strings.TrimPrefix(target, "\uFEFF"))
+	if strings.HasPrefix(t, `\\`) && len(t) > 2 {
+		return t, true
+	}
 	if strings.HasPrefix(strings.ToLower(t), "file://") {
 		u, err := url.Parse(t)
 		if err == nil {
 			p := u.Path
-			if unesc, uerr := url.PathUnescape(p); uerr == nil {
-				p = unesc
+			if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+				if runtime.GOOS == "windows" {
+					return `\\` + u.Host + filepath.FromSlash(p), true
+				}
+				return "/" + u.Host + p, true
 			}
-			// Windows file:///C:/... -> C:\...
+			// Windows file:///C:/... -> C:\... (u.Path is already decoded once by url.Parse).
 			if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 				p = p[1:]
 			}
 			return filepath.FromSlash(p), true
 		}
-		return filepath.FromSlash(strings.TrimPrefix(t, "file://")), true
+		fallback := strings.TrimPrefix(t[len("file://"):], "")
+		if unesc, uerr := url.PathUnescape(fallback); uerr == nil {
+			fallback = unesc
+		}
+		return filepath.FromSlash(fallback), true
 	}
 	if strings.HasPrefix(t, "/") || (len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')) {
 		return filepath.FromSlash(t), true
@@ -1909,16 +2002,30 @@ func resolveLocalStrmTargetPath(target string) (string, bool) {
 	return "", false
 }
 
-// AuditLocalLibraryContext scans a local media library with cancellation, partial-error tolerance,
-// directory context parsing, URL-decoded file:// / absolute path checks, and bounded gap detection.
+// AuditLocalLibraryContext scans a local media library and replaces all media_assets rows.
 func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string) ([]store.MediaAsset, map[string]int, error) {
+	return AuditLocalLibraryScoped(ctx, db, rootDir, false)
+}
+
+// AuditLocalLibraryScoped scans a local media library with cancellation, concurrency protection,
+// BDMV/VIDEO_TS collapsing, season directory inheritance, STRM BOM/UNC/single-decode checks,
+// and optional prefix-scoped DB replacement (so auditing a subdir never wipes sibling dirs).
+func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, replaceScopedOnly bool) ([]store.MediaAsset, map[string]int, error) {
 	stats := map[string]int{"total": 0, "ok": 0, "duplicate": 0, "deadLink": 0, "unmatched": 0, "missing": 0}
 	if rootDir == "" {
 		return []store.MediaAsset{}, stats, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
 	if _, err := os.Stat(rootDir); err != nil {
 		return nil, stats, fmt.Errorf("媒体库目录不可访问: %w", err)
 	}
+	if !auditRunning.CompareAndSwap(false, true) {
+		return nil, stats, fmt.Errorf("媒体库巡检正在进行中，请稍候再试")
+	}
+	defer auditRunning.Store(false)
+
 	allowedExts := map[string]bool{".strm": true, ".mkv": true, ".mp4": true, ".iso": true}
 	if sys, serr := db.GetSystemSettings(); serr == nil && len(sys.MediaExts) > 0 {
 		for _, ext := range sys.MediaExts {
@@ -1932,12 +2039,23 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 			allowedExts[ne] = true
 		}
 	}
+	type auditEpGroup struct {
+		title  string
+		year   int
+		season int
+		dir    string
+		eps    []int
+	}
 	assets := make([]store.MediaAsset, 0)
 	byTitleKey := make(map[string][]int)
-	epTracker := make(map[string][]int)
+	epTracker := make(map[string]*auditEpGroup)
+	seenDiscDirs := make(map[string]bool)
 	skipDirs := map[string]bool{
 		"@eadir": true, "#recycle": true, ".git": true,
 		"$recycle.bin": true, "system volume information": true,
+		"extras": true, "trailers": true, "featurettes": true, "samples": true,
+		".trickplay": true, "certificate": true, "clipinf": true, "playlist": true,
+		"auxdata": true, "jar": true, "meta": true, "backup": true, "stream": true,
 	}
 
 	walkErr := filepath.WalkDir(rootDir, func(p string, d os.DirEntry, err error) error {
@@ -1945,14 +2063,50 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 			return ctx.Err()
 		}
 		if err != nil {
-			// Skip transient/unreadable subtrees instead of aborting the whole library audit.
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if d.IsDir() {
-			if skipDirs[strings.ToLower(d.Name())] {
+			lowName := strings.ToLower(d.Name())
+			if lowName == "bdmv" || lowName == "video_ts" {
+				discRoot := filepath.Dir(p)
+				discKey := strings.ToLower(filepath.Clean(discRoot))
+				if !seenDiscDirs[discKey] && !sameCleanDir(discRoot, rootDir) {
+					seenDiscDirs[discKey] = true
+					dName := filepath.Base(discRoot)
+					dInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(dName + ".mkv"))
+					dTitle := strings.TrimSpace(dInfo.Title)
+					if dTitle == "" {
+						dTitle = dName
+					}
+					dYear, _ := strconv.Atoi(dInfo.Year)
+					if dYear == 0 {
+						dYear = readYearFromAdjacentNFO(filepath.Join(discRoot, dName+".mkv"))
+					}
+					dState, dDetail := "OK", "蓝光/DVD 原盘目录"
+					if dYear == 0 {
+						dState = "UNMATCHED"
+						dDetail = "缺少发行年份，建议规范原盘目录命名"
+					}
+					idx := len(assets)
+					assets = append(assets, store.MediaAsset{
+						MediaType: "movie",
+						Title:     dTitle,
+						Year:      dYear,
+						Quality:   dInfo.Quality,
+						LocalPath: discRoot,
+						State:     dState,
+						Detail:    dDetail,
+					})
+					ed := extractEditionTag(dName)
+					key := fmt.Sprintf("|%s|%d|0|0|%s|%s", strings.ToLower(dTitle), dYear, strings.ToLower(dInfo.PartTag), ed)
+					byTitleKey[key] = append(byTitleKey[key], idx)
+				}
+				return filepath.SkipDir
+			}
+			if skipDirs[lowName] || IsExcludedMetaDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -1963,23 +2117,21 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 		}
 		normName := normalizeMediaFilenameForParse(d.Name())
 		info := ParseMediaInfoFull(normName)
-		// Enrich title/year/season from parent/grandparent directory context when filename alone is minimal (e.g. "S01E01.strm").
 		relFromRoot, _ := filepath.Rel(rootDir, p)
-		parentDirName := filepath.Base(filepath.Dir(p))
-		isMinimalTitle := strings.TrimSpace(info.Title) == "" ||
-			pureEpTitleRe.MatchString(strings.TrimSpace(info.Title)) ||
-			strings.EqualFold(info.Title, normName) ||
-			strings.EqualFold(info.Title, strings.TrimSuffix(d.Name(), ext))
-		if parentDirName != "." && parentDirName != "" && filepath.Clean(filepath.Dir(p)) != filepath.Clean(rootDir) {
-			if seasonDirRe.MatchString(parentDirName) {
-				if !info.HasExplicitSeason && info.Season == 0 {
-					if sm := ParseMediaInfoFull(parentDirName + " E01.mkv"); sm.Season > 0 {
-						info.Season = sm.Season
-					}
+		parentDir := filepath.Dir(p)
+		parentDirName := filepath.Base(parentDir)
+		trimTitle := strings.TrimSpace(info.Title)
+		isMinimalTitle := trimTitle == "" ||
+			pureEpTitleRe.MatchString(trimTitle) ||
+			reAllDigitsName.MatchString(trimTitle)
+		if parentDirName != "." && parentDirName != "" && !sameCleanDir(parentDir, rootDir) {
+			if sNum, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
+				if !info.HasExplicitSeason {
+					info.Season = sNum
 				}
-				gpPath := filepath.Dir(filepath.Dir(p))
+				gpPath := filepath.Dir(parentDir)
 				gpDir := filepath.Base(gpPath)
-				if gpDir != "." && gpDir != "" && filepath.Clean(gpPath) != filepath.Clean(rootDir) {
+				if gpDir != "." && gpDir != "" && !sameCleanDir(gpPath, rootDir) {
 					gpInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(gpDir + ".mkv"))
 					if isMinimalTitle && gpInfo.Title != "" {
 						info.Title = gpInfo.Title
@@ -1990,10 +2142,10 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 				}
 			} else {
 				parentInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(parentDirName + ".mkv"))
-				if isMinimalTitle && parentInfo.Title != "" {
+				if isMinimalTitle && parentInfo.Title != "" && !isGenericAuditDir(parentDirName) {
 					info.Title = parentInfo.Title
 				}
-				if info.Year == "" && parentInfo.Year != "" {
+				if info.Year == "" && parentInfo.Year != "" && !isGenericAuditDir(parentDirName) {
 					info.Year = parentInfo.Year
 				}
 			}
@@ -2014,18 +2166,28 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 			mtype = "episode"
 			if season > 0 {
 				tk := fmt.Sprintf("%s|%d|S%02d", strings.ToLower(title), year, season)
+				grp := epTracker[tk]
+				if grp == nil {
+					grp = &auditEpGroup{
+						title:  title,
+						year:   year,
+						season: season,
+						dir:    parentDir,
+					}
+					epTracker[tk] = grp
+				}
 				endEp := ep
 				if info.EpisodeEnd > ep && info.EpisodeEnd <= 2000 {
 					endEp = info.EpisodeEnd
 				}
 				for e := ep; e <= endEp; e++ {
-					epTracker[tk] = append(epTracker[tk], e)
+					grp.eps = append(grp.eps, e)
 				}
 			}
 		}
 		if ext == ".strm" {
 			raw, rerr := readFileLimited(p, 64<<10)
-			target = strings.TrimSpace(string(raw))
+			target = extractFirstStrmTarget(raw)
 			if localTarget, isLocal := resolveLocalStrmTargetPath(target); isLocal {
 				if rerr != nil {
 					state = "DEAD_LINK"
@@ -2034,7 +2196,7 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 					state = "DEAD_LINK"
 					detail = "本地目标文件已不存在"
 				}
-			} else if rerr != nil || target == "" || (!strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://")) {
+			} else if rerr != nil || target == "" || !isAllowedRemoteStrmScheme(target) {
 				state = "DEAD_LINK"
 				detail = "STRM 目标地址为空或格式无效"
 			}
@@ -2061,12 +2223,16 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 		if year > 0 {
 			dirCtx = ""
 		}
-		key := fmt.Sprintf("%s|%s|%d|%d|%d|%s", dirCtx, strings.ToLower(title), year, season, ep, strings.ToLower(info.PartTag))
+		ed := extractEditionTag(d.Name())
+		key := fmt.Sprintf("%s|%s|%d|%d|%d|%s|%s", dirCtx, strings.ToLower(title), year, season, ep, strings.ToLower(info.PartTag), ed)
 		byTitleKey[key] = append(byTitleKey[key], idx)
 		return nil
 	})
 	if walkErr != nil {
 		return nil, stats, fmt.Errorf("扫描媒体库失败，未覆盖原有巡检记录: %w", walkErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
 	}
 
 	// Detect duplicate versions (e.g. 1080p & 2160p)
@@ -2082,28 +2248,31 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 	}
 
 	// Detect missing episodes (bounded span to avoid false-positive storms from misparsed years)
-	for tk, eps := range epTracker {
+	for _, grp := range epTracker {
+		eps := grp.eps
 		sort.Ints(eps)
 		if len(eps) < 2 || eps[len(eps)-1]-eps[0] > 200 {
 			continue
 		}
-		seen := make(map[int]bool)
+		seen := make(map[int]bool, len(eps))
 		for _, e := range eps {
 			seen[e] = true
 		}
-		for e := eps[0]; e <= eps[len(eps)-1]; e++ {
+		startEp := eps[0]
+		if startEp > 1 && startEp <= 5 {
+			startEp = 1
+		}
+		for e := startEp; e <= eps[len(eps)-1]; e++ {
 			if !seen[e] {
-				parts := strings.Split(tk, "|")
-				seasonLabel := "S01"
-				if len(parts) >= 3 && parts[2] != "" {
-					seasonLabel = parts[2]
-				}
 				assets = append(assets, store.MediaAsset{
-					MediaType: "episode",
-					Title:     parts[0],
-					State:     "MISSING",
-					Detail:    fmt.Sprintf("疑似缺失 %sE%02d", seasonLabel, e),
-					LocalPath: rootDir,
+					MediaType:  "episode",
+					Title:      grp.title,
+					Year:       grp.year,
+					SeasonNum:  grp.season,
+					EpisodeNum: e,
+					State:      "MISSING",
+					Detail:     fmt.Sprintf("疑似缺失 S%02dE%02d", grp.season, e),
+					LocalPath:  grp.dir,
 				})
 			}
 		}
@@ -2125,8 +2294,14 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 		}
 	}
 
-	if err := db.ReplaceMediaAssets(assets); err != nil {
-		return nil, stats, err
+	if replaceScopedOnly {
+		if err := db.ReplaceMediaAssetsUnderPrefix(rootDir, assets); err != nil {
+			return nil, stats, err
+		}
+	} else {
+		if err := db.ReplaceMediaAssets(assets); err != nil {
+			return nil, stats, err
+		}
 	}
 	return assets, stats, nil
 }

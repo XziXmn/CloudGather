@@ -318,8 +318,39 @@ func parseNFODirectFields(raw []byte) parsedNFO {
 	return out
 }
 
+func extractOpenQName(src []byte, startPos, endPos int64) string {
+	if startPos < 0 || endPos <= startPos+1 || int(endPos) > len(src) || src[startPos] != '<' {
+		return ""
+	}
+	i := int(startPos) + 1
+	for i < int(endPos) {
+		ch := src[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '/' || ch == '>' {
+			break
+		}
+		i++
+	}
+	if i <= int(startPos)+1 {
+		return ""
+	}
+	return string(src[int(startPos)+1 : i])
+}
+
+func findLastClosingTagStart(src []byte, from, to int64, qname string) int64 {
+	if qname == "" || from < 0 || to > int64(len(src)) || to <= from {
+		return -1
+	}
+	pat := regexp.MustCompile(`(?i)</` + regexp.QuoteMeta(qname) + `\s*>`)
+	locs := pat.FindAllIndex(src[from:to], -1)
+	if len(locs) == 0 {
+		return -1
+	}
+	return from + int64(locs[len(locs)-1][0])
+}
+
 // replaceDirectXMLTag replaces the inner text of direct child element <tag> (depth == 2)
 // without regex $ backreference expansion and without touching comments or nested tags.
+// Guards against encoding/xml Strict=false synthetic EndElements caused by unclosed HTML tags (e.g. <br>).
 func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 	hasBOM := bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	src := raw
@@ -330,6 +361,7 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 	dec.Strict = false
 	depth := 0
 	var matchOpenEnd, matchCloseStart int64 = -1, -1
+	var targetQName string
 	inTarget := false
 	for {
 		before := dec.InputOffset()
@@ -342,7 +374,6 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 		case xml.StartElement:
 			depth++
 			if depth == 2 && strings.EqualFold(t.Name.Local, targetTag) && matchOpenEnd < 0 {
-				// Find closing '>' of start tag while respecting quoted attribute values.
 				inQuote := byte(0)
 				openEnd := -1
 				for i := int(before); i < len(src); i++ {
@@ -364,11 +395,14 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 				}
 				if openEnd >= 0 {
 					endPos := before + int64(openEnd) + 1
+					qname := extractOpenQName(src, before, endPos)
+					if qname == "" {
+						qname = t.Name.Local
+					}
 					if endPos >= 2 && src[endPos-2] == '/' {
-						// Expand self-closing tag like <Plot/> preserving original tag casing.
+						// Expand self-closing tag like <ns:plot/> preserving original prefix and casing.
 						escVal := escapeXMLText(newVal)
-						closeTag := t.Name.Local
-						out := make([]byte, 0, len(raw)+len(escVal)+len(closeTag)+4)
+						out := make([]byte, 0, len(raw)+len(escVal)+len(qname)+4)
 						if hasBOM {
 							out = append(out, raw[:3]...)
 						}
@@ -376,18 +410,25 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 						out = append(out, '>')
 						out = append(out, escVal...)
 						out = append(out, "</"...)
-						out = append(out, closeTag...)
+						out = append(out, qname...)
 						out = append(out, '>')
 						out = append(out, src[endPos:]...)
 						return out, true
 					}
 					matchOpenEnd = endPos
+					targetQName = qname
 					inTarget = true
 				}
 			}
 		case xml.EndElement:
 			if inTarget && depth == 2 && strings.EqualFold(t.Name.Local, targetTag) {
-				matchCloseStart = before
+				isRealClose := after > before && before >= 0 && int(before)+2 <= len(src) && bytes.HasPrefix(src[before:after], []byte("</"))
+				if isRealClose {
+					matchCloseStart = before
+				} else {
+					// Synthetic close produced by Strict=false after consuming the real closing tag.
+					matchCloseStart = findLastClosingTagStart(src, matchOpenEnd, before, targetQName)
+				}
 				inTarget = false
 				break
 			}
@@ -398,7 +439,6 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 		if matchOpenEnd >= 0 && matchCloseStart >= matchOpenEnd {
 			break
 		}
-		_ = after
 	}
 	if matchOpenEnd < 0 || matchCloseStart < matchOpenEnd {
 		return raw, false
@@ -738,13 +778,17 @@ func RunMetadataZh(
 			failed++
 			continue
 		}
-		parsed := parseNFODirectFields(raw)
-		if parsed.RootTag == "season" {
+		parsed := ParseNFOExtended(raw)
+		if parsed.UnsafeXML || parsed.Locked || parsed.RootTag == "season" {
 			skipped++
 			continue
 		}
-		needTitle := translateTitle && (!onlyNonChinese || parsed.Title == "" || !containsHan(parsed.Title))
-		needPlot := translatePlot && (!onlyNonChinese || parsed.Plot == "" || !containsHan(parsed.Plot))
+		if bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1 {
+			skipped++
+			continue
+		}
+		needTitle := translateTitle && !isFieldLocked(parsed.LockedFields, "title") && (!onlyNonChinese || parsed.Title == "" || !containsHan(parsed.Title))
+		needPlot := translatePlot && !isFieldLocked(parsed.LockedFields, "plot") && (!onlyNonChinese || parsed.Plot == "" || !containsHan(parsed.Plot))
 		if !needTitle && !needPlot {
 			skipped++
 			continue

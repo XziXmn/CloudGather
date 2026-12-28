@@ -1212,14 +1212,36 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 
 /* ---------------- MediaAssetGraph + FTS5 ---------------- */
 
+func escapeLikePrefix(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
+	return d.ReplaceMediaAssetsUnderPrefix("", assets)
+}
+
+func (d *DB) ReplaceMediaAssetsUnderPrefix(scopePrefix string, assets []MediaAsset) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
-		return err
+	cleanScope := strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(strings.TrimSpace(scopePrefix)), `\`, `/`)), "/")
+	if strings.TrimSpace(scopePrefix) == "" || cleanScope == "" || cleanScope == "." {
+		if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
+			return err
+		}
+	} else {
+		likePat := escapeLikePrefix(cleanScope) + "/%"
+		if _, err := tx.Exec(
+			`DELETE FROM media_assets WHERE LOWER(REPLACE(local_path, '\', '/')) = ? OR LOWER(REPLACE(local_path, '\', '/')) LIKE ? ESCAPE '\'`,
+			cleanScope, likePat,
+		); err != nil {
+			return err
+		}
 	}
 	stmt, err := tx.Prepare(
 		`INSERT INTO media_assets(id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at)
@@ -1294,7 +1316,13 @@ func (d *DB) ListMediaAssets(stateFilter, query string) ([]MediaAsset, error) {
 			rows, err = d.sql.Query(
 				`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
 				 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
-				 WHERE media_assets_fts MATCH ? ORDER BY m.state DESC, m.title ASC LIMIT 200`,
+				 WHERE media_assets_fts MATCH ? ORDER BY CASE m.state
+				   WHEN 'DEAD_LINK' THEN 1
+				   WHEN 'MISSING' THEN 2
+				   WHEN 'DUPLICATE' THEN 3
+				   WHEN 'UNMATCHED' THEN 4
+				   ELSE 5
+				 END, m.title ASC LIMIT 200`,
 				safeQ,
 			)
 		}
@@ -1307,7 +1335,13 @@ func (d *DB) ListMediaAssets(stateFilter, query string) ([]MediaAsset, error) {
 	} else {
 		rows, err = d.sql.Query(
 			`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
-			 FROM media_assets ORDER BY state DESC, title ASC LIMIT 200`,
+			 FROM media_assets ORDER BY CASE state
+			   WHEN 'DEAD_LINK' THEN 1
+			   WHEN 'MISSING' THEN 2
+			   WHEN 'DUPLICATE' THEN 3
+			   WHEN 'UNMATCHED' THEN 4
+			   ELSE 5
+			 END, title ASC LIMIT 200`,
 		)
 	}
 	if err != nil {

@@ -657,7 +657,7 @@ func RunMetadataScrape(
 							nfoExists = true
 						}
 					}
-					if existing.Locked && keepExisting {
+					if existing.Locked {
 						atomic.AddInt64(&mSkipA, 1)
 						continue
 					}
@@ -784,7 +784,7 @@ func RunMetadataScrape(
 			}
 		}
 		// When tvshow.nfo is locked, preserve tvshow.nfo & show-level artwork while still scraping new seasons/episodes.
-		skipShowWrite := existingShow.Locked && keepExisting
+		skipShowWrite := existingShow.Locked
 		showMeta, serr := resolveFullTVMeta(ctx, db, source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality, maxActors, repCtx, existingShow)
 		if serr != nil {
 			failCnt += len(eps)
@@ -889,7 +889,8 @@ func RunMetadataScrape(
 				if sDirRel != "" && writeNfo {
 					sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
 					sNFOPath := cleanSlashPath(path.Join(sOutDir, "season.nfo"))
-					if !keepExisting || !fileExistsByStat(ctx, dstDrv, sNFOPath) {
+					existingSeason, hasSeasonNFO := readExistingNFO(ctx, dstDrv, sNFOPath)
+					if !(hasSeasonNFO && existingSeason.Locked) && (!keepExisting || !hasSeasonNFO) {
 						if raw, xerr := MarshalSeasonNFO(sm); xerr == nil {
 							_, _ = dstDrv.WriteStream(ctx, sNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting)
 							markDirListing(dirCache, &dirMu, sNFOPath)
@@ -968,7 +969,17 @@ func RunMetadataScrape(
 					stemBase, _ := StripMediaCompoundExt(path.Base(ep.rel))
 					epNFO := cleanSlashPath(path.Join(epOutDir, stemBase+".nfo"))
 					thumbStem := stemBase + "-thumb"
-					needNfo := writeNfo && (!keepExisting || !fileExistsByStat(ctx, dstDrv, epNFO))
+					var existingEp ParsedNFOEx
+					hasEpNFO := false
+					needNfo := false
+					if writeNfo {
+						existingEp, hasEpNFO = readExistingNFO(ctx, dstDrv, epNFO)
+						if hasEpNFO && existingEp.Locked {
+							needNfo = false
+						} else {
+							needNfo = !keepExisting || !hasEpNFO
+						}
+					}
 					needThumb := dlEpThumb && (!keepExisting || !artworkAliasExists(ctx, dstDrv, epOutDir, []string{thumbStem}, dirCache, &dirMu))
 					if !needNfo && !needThumb {
 						atomic.AddInt64(&skipA, 1)
@@ -1023,6 +1034,23 @@ func RunMetadataScrape(
 							raw, xerr = MarshalEpisodeNFO(em)
 						}
 						if xerr == nil {
+							if !keepExisting && hasEpNFO && !existingEp.Locked && existingEp.LockedFields != "" && bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) <= 1 {
+								if isFieldLocked(existingEp.LockedFields, "title") && existingEp.Title != "" {
+									if next, c := replaceDirectXMLTag(raw, "title", existingEp.Title); c {
+										raw = next
+									}
+								}
+								if isFieldLocked(existingEp.LockedFields, "plot") && existingEp.Plot != "" {
+									if next, c := replaceDirectXMLTag(raw, "plot", existingEp.Plot); c {
+										raw = next
+									}
+								}
+								if isFieldLocked(existingEp.LockedFields, "outline") && existingEp.Outline != "" {
+									if next, c := replaceDirectXMLTag(raw, "outline", existingEp.Outline); c {
+										raw = next
+									}
+								}
+							}
 							if _, werr := dstDrv.WriteStream(ctx, epNFO, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
 								markDirListing(dirCache, &dirMu, epNFO)
 								didOK = true
@@ -1391,7 +1419,7 @@ func RunMetadataZhWithDBFiltered(
 			}
 			return 0
 		}
-		policyFP := fmt.Sprintf("t%d_p%d_l%d_g%d_b%d_a%d", b2i(translateTitle), b2i(translatePlot), b2i(translateTagline), b2i(translateGenre), b2i(fallbackBangumi), b2i(aiFallback))
+		policyFP := fmt.Sprintf("t%d_p%d_l%d_g%d_b%d_a%d_o%d_m%s", b2i(translateTitle), b2i(translatePlot), b2i(translateTagline), b2i(translateGenre), b2i(fallbackBangumi), b2i(aiFallback), b2i(onlyNonChinese), aiModel)
 		zhSkipKey := ""
 		if parsed.TMDBID > 0 {
 			zhSkipKey = fmt.Sprintf("neg:zh:%s:tmdb:%d:s%d:e%d:%s:%s", parsed.RootTag, parsed.TMDBID, parsed.Season, parsed.Episode, lang, policyFP)
@@ -1403,14 +1431,15 @@ func RunMetadataZhWithDBFiltered(
 			continue
 		}
 		hadProviderErr := false
+		isMultiEp := bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1
 		lockTitle := isFieldLocked(parsed.LockedFields, "title")
 		lockPlot := isFieldLocked(parsed.LockedFields, "plot")
 		lockTagline := isFieldLocked(parsed.LockedFields, "tagline")
 		lockGenre := isFieldLocked(parsed.LockedFields, "genre")
 		doGenre := translateGenre && !lockGenre
-		needTitle := translateTitle && !lockTitle && (!onlyNonChinese || parsed.Title == "" || NeedsChineseLocalization(parsed.Title))
-		needPlot := translatePlot && !lockPlot && (!onlyNonChinese || parsed.Plot == "" || NeedsChineseLocalization(parsed.Plot))
-		needTagline := translateTagline && !lockTagline && parsed.Tagline != "" && (!onlyNonChinese || NeedsChineseLocalization(parsed.Tagline))
+		needTitle := !isMultiEp && translateTitle && !lockTitle && (!onlyNonChinese || parsed.Title == "" || NeedsChineseLocalization(parsed.Title))
+		needPlot := !isMultiEp && translatePlot && !lockPlot && (!onlyNonChinese || parsed.Plot == "" || NeedsChineseLocalization(parsed.Plot))
+		needTagline := !isMultiEp && translateTagline && !lockTagline && parsed.Tagline != "" && (!onlyNonChinese || NeedsChineseLocalization(parsed.Tagline))
 		needGenre := doGenre && len(parsed.Genres) > 0
 		if !needTitle && !needPlot && !needTagline && !needGenre {
 			skipped++
@@ -1610,7 +1639,6 @@ func RunMetadataZhWithDBFiltered(
 				patches["outline"] = p
 			}
 		}
-		isMultiEp := bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1
 		outBytes, changed := PatchNFOFields(raw, patches, doGenre)
 		if !changed {
 			if zhSkipKey != "" && !isMultiEp && !hadProviderErr && !aiTripped && ctx.Err() == nil && (needTitle || needPlot || needTagline) {
