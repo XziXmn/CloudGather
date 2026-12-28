@@ -196,6 +196,7 @@ export function TaskModal() {
   const [newDirName, setNewDirName] = useState('')
   const [creatingDir, setCreatingDir] = useState(false)
   const [saving, setSaving] = useState(false)
+  const savingRef = React.useRef(false)
   const [jsonOpen, setJsonOpen] = useState(false)
   const [jsonText, setJsonText] = useState('')
   const [customRenameSample, setCustomRenameSample] = useState('')
@@ -554,6 +555,7 @@ export function TaskModal() {
   }
 
   const save = async () => {
+    if (savingRef.current) return
     if (storages.length === 0) {
       failWith('尚未配置任何存储连接，请先在「设置 → 存储管理」添加')
       return
@@ -602,6 +604,10 @@ export function TaskModal() {
         }
         if (n.output?.mode === 'explicit' && (!n.output.storageId || !(n.output.path || '').trim())) {
           failWith(`节点 ${i + 1}「${defOf(n.type).name}」请选择输出存储与目录`, { kind: 'node', nodeId: n.id })
+          return
+        }
+        if (n.type === 'metadata_scrape' && n.output?.mode === 'prev' && !hasPrevOutput) {
+          failWith(`节点 ${i + 1}「自动刮削」的输出不能设为承接上一步，上游暂无可用输出目录`, { kind: 'node', nodeId: n.id })
           return
         }
       }
@@ -662,6 +668,7 @@ export function TaskModal() {
 
     const nextStatus = !draft.enabled ? 'paused' : (draft.status === 'paused' ? 'idle' : (draft.status || 'idle'))
     const projected = projectTaskFromWorkflow({ ...draft, name: finalName, status: nextStatus }, wf)
+    savingRef.current = true
     setSaving(true)
     try {
       if (backendOnline) {
@@ -681,6 +688,7 @@ export function TaskModal() {
     } catch (e: any) {
       toast.error(`保存失败：${e.message}`)
     } finally {
+      savingRef.current = false
       setSaving(false)
     }
   }
@@ -1480,6 +1488,8 @@ export function TaskModal() {
               <SwitchRow title="URL 编码" checked={activeNodeObj.config.urlEncode !== false} onCheckedChange={v => updateCfg({ urlEncode: v })} />
               <SwitchRow title="BDMV 原盘合并" checked={activeNodeObj.config.bdmvMerge !== false} onCheckedChange={v => updateCfg({ bdmvMerge: v })} />
               <SwitchRow title="保留本地刮削资产" checked={activeNodeObj.config.keepLocalAsset !== false} onCheckedChange={v => updateCfg({ keepLocalAsset: v })} />
+              <SwitchRow title="内容对比自愈" desc="域名或路径变动时自动更新已有 STRM" checked={Boolean(activeNodeObj.config.compareContent)} onCheckedChange={v => updateCfg({ compareContent: v })} />
+              <SwitchRow title="保留源视频修改时间" desc="保持媒体库「最近添加」排序准确" checked={Boolean(activeNodeObj.config.preserveMtime)} onCheckedChange={v => updateCfg({ preserveMtime: v })} />
               <SwitchRow title="覆盖已有 STRM" checked={Boolean(activeNodeObj.config.overwrite)} onCheckedChange={v => updateCfg({ overwrite: v })} />
             </div>
           </div>
@@ -1608,6 +1618,14 @@ export function TaskModal() {
                 { value: 'library', label: '刷新全库' },
               ]}
             />
+            <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+              <SwitchRow
+                title="仅在有变更时刷新"
+                desc="本轮无新增、修改或删除时跳过空刷媒体库"
+                checked={activeNodeObj.config.onlyOnChange !== false}
+                onCheckedChange={v => updateCfg({ onlyOnChange: v })}
+              />
+            </div>
           </div>
         )}
       </div>
@@ -2035,14 +2053,28 @@ export function TaskModal() {
                       if (!rawWf || typeof rawWf !== 'object' || Array.isArray(rawWf)) throw new Error('workflow 字段必须是对象')
                       if (rawWf.version !== undefined && rawWf.version !== 2) throw new Error(`不支持的 workflow.version: ${rawWf.version}（仅支持 2）`)
                       if (!Array.isArray(rawWf.nodes)) throw new Error('workflow.nodes 必须是数组')
+                      const seenNodeIds = new Set<string>()
                       for (let i = 0; i < rawWf.nodes.length; i++) {
                         const n = rawWf.nodes[i]
                         if (!n || typeof n !== 'object' || Array.isArray(n)) throw new Error(`节点 #${i + 1} 必须是对象`)
                         if (!ACTION_NODE_TYPES.includes(n.type)) throw new Error(`节点 #${i + 1} 类型非法：${String(n.type)}`)
+                        if (typeof n.id === 'string' && n.id.trim()) {
+                          if (seenNodeIds.has(n.id)) throw new Error(`节点 #${i + 1} 存在重复 id：${n.id}`)
+                          seenNodeIds.add(n.id)
+                        }
                         for (const key of ['input', 'output'] as const) {
                           if (n[key] !== undefined && n[key] !== null) {
+                            if (typeof n[key] !== 'object' || Array.isArray(n[key])) {
+                              throw new Error(`节点 #${i + 1} 的 ${key} 必须是对象`)
+                            }
                             const m = n[key].mode
-                            if (m !== undefined && m !== 'explicit' && m !== 'prev') {
+                            if (m === undefined) {
+                              if (n[key].storageId || n[key].path) {
+                                n[key].mode = 'explicit'
+                              } else {
+                                throw new Error(`节点 #${i + 1} 的 ${key} 缺少 mode 或路径`)
+                              }
+                            } else if (m !== 'explicit' && m !== 'prev') {
                               throw new Error(`节点 #${i + 1} 的 ${key}.mode 非法：${String(m)}`)
                             }
                           }
@@ -2050,10 +2082,15 @@ export function TaskModal() {
                         if (n.modifiers !== undefined) {
                           if (!Array.isArray(n.modifiers)) throw new Error(`节点 #${i + 1} 的 modifiers 必须是数组`)
                           const allowed = MODIFIERS_BY_NODE[n.type as TaskModuleType] || []
+                          const seenModTypes = new Set<string>()
                           for (const mod of n.modifiers) {
                             if (!mod || typeof mod !== 'object' || !allowed.includes(mod.type)) {
                               throw new Error(`节点 #${i + 1}（${n.type}）不支持挂件：${String(mod?.type)}`)
                             }
+                            if (seenModTypes.has(mod.type)) {
+                              throw new Error(`节点 #${i + 1}（${n.type}）存在重复挂件类型：${String(mod.type)}`)
+                            }
+                            seenModTypes.add(mod.type)
                           }
                         }
                       }

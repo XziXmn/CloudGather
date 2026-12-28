@@ -35,6 +35,8 @@ export function LogsView() {
     tasks,
     setTasks,
     setStorages,
+    setStorageCapabilities,
+    setSubscriptions,
     runs,
     setRuns,
     liveLogs,
@@ -64,6 +66,7 @@ export function LogsView() {
   const [tabLoading, setTabLoading] = useState(false)
   const [tabError, setTabError] = useState('')
   const logBoxRef = React.useRef<HTMLDivElement | null>(null)
+  const tabReqRef = React.useRef(0)
 
   const latestLogKey = liveLogs[0] ? `${liveLogs[0].id ?? ''}-${liveLogs[0].t}-${liveLogs.length}` : '0'
   React.useEffect(() => {
@@ -89,19 +92,20 @@ export function LogsView() {
 
   const reloadActiveTab = React.useCallback(() => {
     if (!backendOnline) return
+    const reqId = ++tabReqRef.current
     setTabLoading(true)
     setTabError('')
     const task =
       logTab === 'runs'
-        ? api.listRuns().then(r => Array.isArray(r) && setRuns(r))
+        ? api.listRuns().then(r => { if (tabReqRef.current === reqId && Array.isArray(r)) setRuns(r) })
         : logTab === 'live'
-          ? api.listLogs().then(l => Array.isArray(l) && setLiveLogs(l))
+          ? api.listLogs().then(l => { if (tabReqRef.current === reqId && Array.isArray(l)) setLiveLogs(l) })
           : logTab === 'cleanup'
-            ? api.listCleanup().then(c => Array.isArray(c) && syncCleanupQueue(c))
-            : api.listAudit().then(a => Array.isArray(a) && setAuditLog(a))
+            ? api.listCleanup().then(c => { if (tabReqRef.current === reqId && Array.isArray(c)) syncCleanupQueue(c) })
+            : api.listAudit().then(a => { if (tabReqRef.current === reqId && Array.isArray(a)) setAuditLog(a) })
     task
-      .catch((e: any) => setTabError(e?.message || '加载失败，请重试'))
-      .finally(() => setTabLoading(false))
+      .catch((e: any) => { if (tabReqRef.current === reqId) setTabError(e?.message || '加载失败，请重试') })
+      .finally(() => { if (tabReqRef.current === reqId) setTabLoading(false) })
   }, [logTab, backendOnline, syncCleanupQueue, setAuditLog, setRuns, setLiveLogs])
 
   React.useEffect(() => {
@@ -501,6 +505,10 @@ export function LogsView() {
                             if (boot) {
                               if (Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
                               if (Array.isArray(boot.storages)) setStorages(boot.storages)
+                              if (boot.storageCapabilities && typeof boot.storageCapabilities === 'object') {
+                                setStorageCapabilities(boot.storageCapabilities)
+                              }
+                              if (Array.isArray(boot.subscriptions)) setSubscriptions(boot.subscriptions)
                               if (Array.isArray(boot.audit)) setAuditLog(boot.audit)
                             }
                             return

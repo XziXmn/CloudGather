@@ -480,6 +480,8 @@ export const api = {
     reqJSON<{ ok: boolean; candidateId: string }>(`/api/v2/subscriptions/${encodeURIComponent(subId)}/candidates/${encodeURIComponent(candId)}/reject`, { method: 'POST', body: JSON.stringify({ note }) }),
   searchSubscriptionSources: (id: string, keyword = '', limit = 15) =>
     reqJSON<{ candidates: SubscriptionCandidateItem[]; rawCount: number; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/search`, { method: 'POST', body: JSON.stringify({ keyword, limit }) }),
+  listAllSubscriptionOfflineJobs: () =>
+    reqJSON<SubscriptionOfflineJobItem[]>('/api/v2/subscriptions/offline-jobs'),
   listSubscriptionOfflineJobs: (id: string) =>
     reqJSON<SubscriptionOfflineJobItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/offline-jobs`),
   retryOfflineJob: (jobId: string) =>

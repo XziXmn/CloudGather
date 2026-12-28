@@ -112,6 +112,10 @@ export function StorageModal() {
     if (!storageModal.open) {
       stopQRPoll()
       stopSmsTimer()
+      setStep('pick')
+      setDriver('openlist')
+      setP123Tab('password')
+      setGyTab('qr')
       return
     }
     resetAuthUI()
@@ -303,6 +307,7 @@ export function StorageModal() {
       return
     }
     stopQRPoll()
+    const gen = pollGenRef.current
     setQrBusy(true)
     setQrStatus('pending')
     setQrMessage('正在生成二维码...')
@@ -318,11 +323,11 @@ export function StorageModal() {
         ? storageModal.editing.name.trim()
         : autoCloudStorageName(autoBase, storages)
       const sess = await api.startStorageQR(targetDriver, qrDisplayName, extra)
+      if (pollGenRef.current !== gen) return
       setQrImage(sess.qrImage || '')
       setQrStatus(sess.status)
       setQrMessage(sess.message || '请使用手机扫一扫')
 
-      const gen = pollGenRef.current
       let netRetries = 0
       const scheduleNext = (delayMs: number) => {
         if (pollGenRef.current !== gen) return
@@ -393,11 +398,14 @@ export function StorageModal() {
       }
       scheduleNext(1500)
     } catch (e: any) {
+      if (pollGenRef.current !== gen) return
       setQrStatus('failed')
       setQrMessage(e.message || '生成二维码失败')
       toast.error(e.message || '生成二维码失败')
     } finally {
-      setQrBusy(false)
+      if (pollGenRef.current === gen) {
+        setQrBusy(false)
+      }
     }
   }
 
@@ -514,9 +522,11 @@ export function StorageModal() {
         },
       })
       const devId = res.extra?.device_id ? String(res.extra.device_id) : gyDeviceId
+      const cid = res.extra?.client_id ? String(res.extra.client_id) : gyClientId
       setToken(res.token)
       if (res.refreshToken) setGyRefreshToken(res.refreshToken)
       setGyDeviceId(devId)
+      setGyClientId(cid)
       setGyAuthMode('api_full')
       setGyLoggedIn(true)
       if (!isEditing) {
@@ -524,6 +534,7 @@ export function StorageModal() {
           token: res.token,
           refreshToken: res.refreshToken || '',
           deviceId: devId,
+          clientId: cid,
           authMode: 'api_full',
         })
       } else {

@@ -84,7 +84,7 @@ export interface ModuleDef {
 
 export const MODULE_CATALOG: ModuleDef[] = [
   { type: 'file_sync', name: '文件同步', short: '文件同步', category: 'core', categoryLabel: '核心同步', desc: '将源文件同步到目标存储，支持复制、硬链接与软链接', defaultConfig: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2 } },
-  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心同步', desc: '扫描视频生成 .strm 播放文件，支持目录时间检查与 BDMV 合并', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+  { type: 'strm_gen', name: 'STRM 生成', short: 'STRM', category: 'core', categoryLabel: '核心同步', desc: '扫描视频生成 .strm 播放文件，支持目录时间检查与 BDMV 合并', defaultConfig: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true, compareContent: false, preserveMtime: false } },
   { type: 'sidecar_sync', name: '元数据下载', short: '元数据下载', category: 'media', categoryLabel: '元数据', desc: '同步同目录的字幕、海报与 NFO 文件', defaultConfig: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
   { type: 'metadata_scrape', name: '自动刮削', short: '自动刮削', category: 'media', categoryLabel: '元数据', desc: '完整四层 NFO（movie/tvshow/season/episode）与高清海报、背景、ClearLogo、季海报、单集剧照刮削', defaultConfig: { source: 'tmdb', lang: 'zh-CN', imageQuality: 'original', writeNfo: true, downloadPoster: true, downloadFanart: true, downloadClearlogo: true, downloadSeasonPoster: true, downloadEpisodeThumb: true, keepExisting: true, maxActors: '15', concurrency: '4' } },
   { type: 'metadata_complete', name: '刮削补全', short: '刮削补全', category: 'media', categoryLabel: '元数据', desc: '复用已有 NFO ID 精准补缺三层 NFO、海报、Logo、剧照与占位标题/空简介', defaultConfig: { source: 'tmdb', lang: 'zh-CN', fillNfo: true, fillPoster: true, fillFanart: false, fillClearlogo: true, fillSeasonPoster: true, fillEpisodeThumb: true, fillMissingFields: true, concurrency: '4' } },
@@ -96,7 +96,7 @@ export const MODULE_CATALOG: ModuleDef[] = [
   { type: 'filename_fix', name: '文件名修正', short: '文件名修正', category: 'rules', categoryLabel: '命名与规则', desc: '清理非法字符并支持 230 字节超长截断', defaultConfig: { replace: '_', trim: true, compatTruncate: true } },
   { type: 'keyword_filter', name: '关键词过滤', short: '关键词过滤', category: 'rules', categoryLabel: '命名与规则', desc: '按关键词或正则排除或仅保留匹配的文件和目录', defaultConfig: { mode: 'exclude', words: '预告片, 花絮, Sample, 广告', useRegex: false } },
   { type: 'rate_limit', name: '请求限速', short: '请求限速', category: 'rules', categoryLabel: '命名与规则', desc: '扫描与下载间加入随机延时，降低网盘风控', defaultConfig: { minMs: '180', maxMs: '420' } },
-  { type: 'media_refresh', name: '自动刷新', short: '自动刷新', category: 'notify', categoryLabel: '后置与清理', desc: '完成后通知飞牛影视 / Emby / Jellyfin / Plex 刷新', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'] } },
+  { type: 'media_refresh', name: '自动刷新', short: '自动刷新', category: 'notify', categoryLabel: '后置与清理', desc: '完成后通知飞牛影视 / Emby / Jellyfin / Plex 刷新', defaultConfig: { mode: 'targeted', servers: ['飞牛影视'], onlyOnChange: true } },
   { type: 'source_cleanup', name: '延迟清理', short: '延迟清理', category: 'notify', categoryLabel: '后置与清理', desc: '同步确认后将源文件加入待清理队列，到期双重校验删除', defaultConfig: { cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false } },
 ]
 
@@ -117,9 +117,32 @@ export function previewStrmRename(
   const ext = dot >= 0 ? sampleFile.slice(dot + 1).toLowerCase() : ''
   const rawStem = dot >= 0 ? sampleFile.slice(0, dot) : sampleFile
   const noisePrefix = /^(?:\[[^\]]*\]|【[^】]*】)\s*/
-  const epRe = /(?:S(\d{1,4})E(\d{1,3})(?:[-_]?[Ee](\d{1,3})|-(\d{2,3})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))/i
+  const dateYMDRe = /(?:19|20)\d{2}-\d{2}-\d{2}/g
+  const spEpRe = /(?:^|[\s._\-\(\[【])(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])/i
+  const cnEpRe = /第\s*([零一二三四五六七八九十百]+)\s*[集话話]/
+  const seasonTagRe = /(?:^|[\s._\-\(\[【])(?:S(\d{1,2})|Season[\s._-]*(\d{1,2})|第\s*(\d{1,2})\s*季)(?:$|[\s._\-\)\]】])/i
+  const protectedLatinTailRe = /^(?:I|II|III|IV|V|VI|VII|VIII|IX|X|Zero|OVA|OAD|SP|Final|Plus|EX|DX|GT|Z|S|Part\s*\d+|Season\s*\d+|Vol\.?\s*\d+)$/i
+  const pureLatinAliasRe = /^[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$/
+  const parseCnNum = (raw: string): number => {
+    const map: Record<string, number> = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
+    let total = 0
+    let cur = 0
+    for (const ch of raw) {
+      if (ch === '百') {
+        total += (cur || 1) * 100
+        cur = 0
+      } else if (ch === '十') {
+        total += (cur || 1) * 10
+        cur = 0
+      } else if (ch in map) {
+        cur = map[ch]
+      }
+    }
+    return total + cur
+  }
+  const epRe = /(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】])|-\s*(\d{2,4})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))/i
   const qualityRe = /(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])/i
-  const techNoise = /(?:^|[\s._\-\(\[【])(?:S\d{1,4}E\d{1,3}(?:[-_]?[Ee]\d{1,3})?|\d{1,2}x\d{2,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR10P|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])/i
+  const techNoise = /(?:^|[\s._\-\(\[【])(?:S\d{1,4}E\d{1,4}(?:[-_]?[Ee]\d{1,4})?|\d{1,2}x\d{2,4}|第\s*\d{1,4}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR10P|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])/i
   const editionNoise = /(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])/i
   const isDelim = (ch: string) => ch.charCodeAt(0) >= 0x80 || ' \t._-()[]/'.includes(ch)
   const trimLeftBracket = (str: string, pos: number) => {
@@ -136,7 +159,9 @@ export function previewStrmRename(
   while (noisePrefix.test(s)) s = s.replace(noisePrefix, '')
   const qm = s.match(qualityRe)
   const quality = qm ? (qm[1].toLowerCase() === '4k' ? '2160p' : qm[1].toLowerCase()) : ''
-  const em = epRe.exec(s)
+  // Mask YYYY-MM-DD dates so "-05-" inside a date never false-matches as an episode number.
+  const sForEp = s.replace(dateYMDRe, m => ' '.repeat(m.length))
+  const em = epRe.exec(sForEp)
   let seasonNum = 0
   let episodeNum = 0
   let episodeEnd = 0
@@ -170,6 +195,37 @@ export function previewStrmRename(
     } else if (em[10]) {
       seasonNum = 1
       episodeNum = Number(em[10])
+    } else if (em[11]) {
+      seasonNum = 1
+      episodeNum = Number(em[11])
+    }
+  } else {
+    const spm = spEpRe.exec(sForEp)
+    if (spm) {
+      preNoiseEnd = Math.min(preNoiseEnd, spm.index)
+      seasonNum = 0
+      episodeNum = Number(spm[1])
+      hasExplicitSeason = true
+    } else {
+      const cnm = cnEpRe.exec(sForEp)
+      if (cnm) {
+        const parsed = parseCnNum(cnm[1])
+        if (parsed > 0 && parsed <= 999) {
+          preNoiseEnd = Math.min(preNoiseEnd, cnm.index)
+          seasonNum = 1
+          episodeNum = parsed
+        }
+      }
+    }
+  }
+  if (!hasExplicitSeason && episodeNum > 0) {
+    const sm = seasonTagRe.exec(sForEp)
+    if (sm) {
+      const sVal = Number(sm[1] || sm[2] || sm[3])
+      if (sVal >= 0 && sVal <= 99) {
+        seasonNum = sVal
+        hasExplicitSeason = true
+      }
     }
   }
   const tm = techNoise.exec(s)
@@ -211,8 +267,25 @@ export function previewStrmRename(
   const hasHan = (str: string) => /[\u4e00-\u9fa5]/.test(str)
   const stripEn = cfg.stripEnglishAlias !== false
   if (stripEn && hasHan(title)) {
-    const cm = title.match(/^([\u4e00-\u9fa5][\u4e00-\u9fa50-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$/)
-    if (cm && cm[1].trim()) title = cm[1].trim()
+    const chars = Array.from(title)
+    let lastHan = -1
+    for (let i = chars.length - 1; i >= 0; i--) {
+      if (/[\u4e00-\u9fa5]/.test(chars[i])) {
+        lastHan = i
+        break
+      }
+    }
+    if (lastHan >= 0 && lastHan + 1 < chars.length) {
+      const after = chars.slice(lastHan + 1).join('')
+      const spIdx = after.search(/[ \t]/)
+      if (spIdx >= 0) {
+        const prefix = (chars.slice(0, lastHan + 1).join('') + after.slice(0, spIdx)).trim().replace(/^[\s.\-_·:：—]+|[\s.\-_·:：—]+$/g, '')
+        const tail = after.slice(spIdx).trim()
+        if (prefix && tail && pureLatinAliasRe.test(tail) && !protectedLatinTailRe.test(tail)) {
+          title = prefix
+        }
+      }
+    }
   }
   title = title.replace(/^[\s.\-_·:：]+|[\s.\-_·:：&]+$/g, '')
   const maxLenRaw = String(cfg.maxTitleLen ?? '').trim()
@@ -371,6 +444,8 @@ export interface TaskItem {
     urlEncode: boolean
     bdmvMerge: boolean
     overwrite: boolean
+    compareContent?: boolean
+    preserveMtime?: boolean
     sub: boolean
     img: boolean
     nfo: boolean
@@ -678,7 +753,7 @@ const initialTasks: TaskItem[] = [
     mountCheck: true,
     mountFile: '.disk_id',
     backup: { writeMode: 'hardlink', ifMissing: true, ifSizeDiff: true, ifNewer: false, forceOverwrite: false, slowMode: true, threads: 1, cleanEnabled: false, cleanDays: 14, cleanBase: 'created', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, compareContent: false, preserveMtime: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: false, downloadPoster: false, keepExisting: true },
     refresh: { servers: [], mode: 'targeted' },
     filter: { minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'exclude', exts: ['part', 'tmp'], ignoreRegex: '', skipKeywords: [], scanConc: 2, subConc: 1, delayMs: 600, jitter: true },
@@ -1168,67 +1243,73 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true
     let es: EventSource | null = null
+    let onUnauth: (() => void) | null = null
+
+    const applyBootstrapSnapshot = (data: Record<string, any>) => {
+      if (data.version) setAppVersion(String(data.version))
+      if (data.configPath) setConfigPath(String(data.configPath))
+      if (typeof data.capabilities === 'number') setCapabilitiesCount(data.capabilities)
+      if (Array.isArray(data.modules) && data.modules.length > 0) setModuleCatalog(data.modules)
+      if (data.sampleUrl) setSampleUrl(String(data.sampleUrl))
+      if (Array.isArray(data.storages)) setStorages(data.storages)
+      if (data.storageCapabilities && typeof data.storageCapabilities === 'object') {
+        setStorageCapabilities(data.storageCapabilities as Record<string, StorageCapabilities>)
+      }
+      if (Array.isArray(data.subscriptions)) setSubscriptions(data.subscriptions)
+      if (Array.isArray(data.pipelines)) setTasks(data.pipelines.map(normalizePipeline))
+      if (Array.isArray(data.plugins)) setExtensions(data.plugins)
+      if (Array.isArray(data.runs)) setRuns(data.runs)
+      if (Array.isArray(data.logs)) setLiveLogs(data.logs)
+      if (Array.isArray(data.cleanup)) setCleanupQueue(data.cleanup)
+      if (Array.isArray(data.audit)) setAuditLog(data.audit)
+      if (Array.isArray(data.mcpClients)) setMcpClients(data.mcpClients)
+      if (Array.isArray(data.backups)) setBackups(data.backups)
+      if (Array.isArray(data.mediaServers)) setMediaServers(data.mediaServers)
+      if (data.settings) {
+        setSystemSettings(data.settings)
+        if (typeof data.settings.schedulerRunning === 'boolean') setSchedulerRunning(data.settings.schedulerRunning)
+        if (typeof data.settings.mcpEnabled === 'boolean') setMcpEnabled(data.settings.mcpEnabled)
+        if (data.settings.webhookToken) setWebhookToken(data.settings.webhookToken)
+      }
+      if (data.mediawarp) setMediaWarp(data.mediawarp)
+      if (data.mediawarpStats) setMediaWarpStats(data.mediawarpStats)
+      if (typeof data.hasAdminPass === 'boolean') setHasAdminPass(data.hasAdminPass)
+      if (typeof data.hasTmdbKey === 'boolean') setHasTmdbKey(data.hasTmdbKey)
+      if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
+      if (typeof data.hasFanartKey === 'boolean') setHasFanartKey(data.hasFanartKey)
+      if (typeof data.hasMetaAiKey === 'boolean') setHasMetaAiKey(data.hasMetaAiKey)
+      if (typeof data.hasTgBridgeToken === 'boolean') setHasTgBridgeToken(data.hasTgBridgeToken)
+      if (typeof data.hasTgIngestSecret === 'boolean') setHasTgIngestSecret(data.hasTgIngestSecret)
+      if (typeof data.hasNotifyTgToken === 'boolean') setHasNotifyTgToken(data.hasNotifyTgToken)
+      if (typeof data.metadataCacheCount === 'number') setMetadataCacheCount(data.metadataCacheCount)
+      if (Array.isArray(data.assets)) {
+        setMediaAssets(data.assets)
+      }
+      if (data.auditStats && typeof data.auditStats === 'object') {
+        setAuditStats(data.auditStats as LibraryAuditStats)
+      } else if (Array.isArray(data.assets)) {
+        const st: LibraryAuditStats = { total: data.assets.length, ok: 0, duplicate: 0, deadLink: 0, unmatched: 0, missing: 0 }
+        for (const a of data.assets as MediaAssetRow[]) {
+          if (a.state === 'OK') st.ok++
+          else if (a.state === 'DUPLICATE') st.duplicate++
+          else if (a.state === 'DEAD_LINK') st.deadLink++
+          else if (a.state === 'UNMATCHED') st.unmatched++
+          else if (a.state === 'MISSING') st.missing++
+        }
+        setAuditStats(st)
+      }
+    }
+
     api
       .bootstrap()
       .then(data => {
         if (!active) return
         setBackendOnline(true)
-        if (data.version) setAppVersion(String(data.version))
-        if (data.configPath) setConfigPath(String(data.configPath))
-        if (typeof data.capabilities === 'number') setCapabilitiesCount(data.capabilities)
-        if (Array.isArray(data.modules) && data.modules.length > 0) setModuleCatalog(data.modules)
-        if (data.sampleUrl) setSampleUrl(String(data.sampleUrl))
-        if (Array.isArray(data.storages)) setStorages(data.storages)
-        if (data.storageCapabilities && typeof data.storageCapabilities === 'object') {
-          setStorageCapabilities(data.storageCapabilities as Record<string, StorageCapabilities>)
-        }
-        if (Array.isArray(data.subscriptions)) setSubscriptions(data.subscriptions)
-        if (Array.isArray(data.pipelines)) setTasks(data.pipelines.map(normalizePipeline))
-        if (Array.isArray(data.plugins)) setExtensions(data.plugins)
-        if (Array.isArray(data.runs)) setRuns(data.runs)
-        if (Array.isArray(data.logs)) setLiveLogs(data.logs)
-        if (Array.isArray(data.cleanup)) setCleanupQueue(data.cleanup)
-        if (Array.isArray(data.audit)) setAuditLog(data.audit)
-        if (Array.isArray(data.mcpClients)) setMcpClients(data.mcpClients)
-        if (Array.isArray(data.backups)) setBackups(data.backups)
-        if (Array.isArray(data.mediaServers)) setMediaServers(data.mediaServers)
-        if (data.settings) {
-          setSystemSettings(data.settings)
-          if (typeof data.settings.schedulerRunning === 'boolean') setSchedulerRunning(data.settings.schedulerRunning)
-          if (typeof data.settings.mcpEnabled === 'boolean') setMcpEnabled(data.settings.mcpEnabled)
-          if (data.settings.webhookToken) setWebhookToken(data.settings.webhookToken)
-        }
-        if (data.mediawarp) setMediaWarp(data.mediawarp)
-        if (data.mediawarpStats) setMediaWarpStats(data.mediawarpStats)
-        if (typeof data.hasAdminPass === 'boolean') setHasAdminPass(data.hasAdminPass)
-        if (typeof data.hasTmdbKey === 'boolean') setHasTmdbKey(data.hasTmdbKey)
-        if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
-        if (typeof data.hasFanartKey === 'boolean') setHasFanartKey(data.hasFanartKey)
-        if (typeof data.hasMetaAiKey === 'boolean') setHasMetaAiKey(data.hasMetaAiKey)
-        if (typeof data.hasTgBridgeToken === 'boolean') setHasTgBridgeToken(data.hasTgBridgeToken)
-        if (typeof data.hasTgIngestSecret === 'boolean') setHasTgIngestSecret(data.hasTgIngestSecret)
-        if (typeof data.hasNotifyTgToken === 'boolean') setHasNotifyTgToken(data.hasNotifyTgToken)
-        if (typeof data.metadataCacheCount === 'number') setMetadataCacheCount(data.metadataCacheCount)
-        if (Array.isArray(data.assets)) {
-          setMediaAssets(data.assets)
-        }
-        if (data.auditStats && typeof data.auditStats === 'object') {
-          setAuditStats(data.auditStats as LibraryAuditStats)
-        } else if (Array.isArray(data.assets)) {
-          const st: LibraryAuditStats = { total: data.assets.length, ok: 0, duplicate: 0, deadLink: 0, unmatched: 0, missing: 0 }
-          for (const a of data.assets as MediaAssetRow[]) {
-            if (a.state === 'OK') st.ok++
-            else if (a.state === 'DUPLICATE') st.duplicate++
-            else if (a.state === 'DEAD_LINK') st.deadLink++
-            else if (a.state === 'UNMATCHED') st.unmatched++
-            else if (a.state === 'MISSING') st.missing++
-          }
-          setAuditStats(st)
-        }
+        applyBootstrapSnapshot(data)
         let sawReadyOnce = false
         try {
           es = new EventSource('/api/v2/events')
-          const onUnauth = () => {
+          onUnauth = () => {
             es?.close()
             es = null
           }
@@ -1238,18 +1319,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               // Full state resync after SSE reconnect so no card or badge stays stale.
               api.bootstrap()
                 .then(fresh => {
-                  if (Array.isArray(fresh.pipelines)) setTasks(fresh.pipelines.map(normalizePipeline))
-                  if (Array.isArray(fresh.runs)) setRuns(fresh.runs)
-                  if (Array.isArray(fresh.subscriptions)) setSubscriptions(fresh.subscriptions)
-                  if (Array.isArray(fresh.storages)) setStorages(fresh.storages)
-                  if (Array.isArray(fresh.cleanup)) setCleanupQueue(fresh.cleanup)
-                  if (Array.isArray(fresh.audit)) setAuditLog(fresh.audit)
-                  if (fresh.storageCapabilities && typeof fresh.storageCapabilities === 'object') {
-                    setStorageCapabilities(fresh.storageCapabilities as Record<string, StorageCapabilities>)
-                  }
+                  if (!active) return
+                  applyBootstrapSnapshot(fresh)
                 })
                 .catch(() => {})
-              void api.getMediaWarp().then(res => { if (res?.stats) setMediaWarpStats(res.stats) }).catch(() => {})
+              void api.getMediaWarp().then(res => { if (active && res?.stats) setMediaWarpStats(res.stats) }).catch(() => {})
             }
             sawReadyOnce = true
           })
@@ -1286,6 +1360,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const parsed = JSON.parse((evt as MessageEvent).data)
               const p = parsed?.data
               if (p?.id) {
+                if (p.deleted) {
+                  setTasks(prev => prev.filter(t => t.id !== p.id))
+                  return
+                }
                 setTasks(prev => {
                   const exists = prev.some(t => t.id === p.id)
                   if (!exists) {
@@ -1355,6 +1433,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
     return () => {
       active = false
+      if (onUnauth) window.removeEventListener('cirro:unauthorized', onUnauth)
       es?.close()
     }
   }, [])
@@ -1513,6 +1592,8 @@ export function synthesizeModulesFromLegacy(steps: TaskStep[], backup: any, strm
       bdmvMerge: strm.bdmvMerge !== false,
       overwrite: Boolean(strm.overwrite),
       keepLocalAsset: Boolean(strm.keepLocalAsset ?? strm.keepLocal ?? true),
+      compareContent: Boolean(strm.compareContent),
+      preserveMtime: Boolean(strm.preserveMtime),
     })
     if (strm.sub || strm.img || strm.nfo || strm.other) {
       push('sidecar_sync', { sub: Boolean(strm.sub), img: Boolean(strm.img), nfo: Boolean(strm.nfo), other: Boolean(strm.other), overwrite: Boolean(strm.overwrite) })
@@ -1726,9 +1807,9 @@ export function makeDefaultTask(preset?: { name: string; srcStorage: string; src
     name: preset?.name || '',
     steps: ['strm', 'refresh'],
     modules: [
-      { id: 'mod_strm_gen_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true } },
+      { id: 'mod_strm_gen_1', type: 'strm_gen', enabled: true, order: 0, config: { format: 'fileid', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, keepLocalAsset: true, compareContent: false, preserveMtime: false } },
       { id: 'mod_sidecar_sync_2', type: 'sidecar_sync', enabled: true, order: 1, config: { sub: true, img: true, nfo: true, other: false, overwrite: false } },
-      { id: 'mod_media_refresh_3', type: 'media_refresh', enabled: true, order: 2, config: { mode: 'targeted', servers: ['飞牛影视'] } },
+      { id: 'mod_media_refresh_3', type: 'media_refresh', enabled: true, order: 2, config: { mode: 'targeted', servers: ['飞牛影视'], onlyOnChange: true } },
     ],
     pluginOverrides: {},
     enabled: true,
@@ -1756,7 +1837,7 @@ export function makeDefaultTask(preset?: { name: string; srcStorage: string; src
     mountCheck: true,
     mountFile: '.mount_ok',
     backup: { writeMode: 'copy', ifMissing: true, ifSizeDiff: true, ifNewer: true, forceOverwrite: false, slowMode: false, threads: 2, cleanEnabled: false, cleanDays: 7, cleanBase: 'synced', removeEmptyParent: true, maxParentDepth: 2, forceRemoveNonEmpty: false },
-    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
+    strm: { overrideServer: '', format: 'fileid', customBase: '', structure: 'tree', updateMode: 'incremental', dirTimeCheck: true, urlEncode: true, bdmvMerge: true, overwrite: false, compareContent: false, preserveMtime: false, sub: true, img: true, nfo: true, other: false, keepLocal: true, keepLocalAsset: true, syncDeleteCloud: false, syncDeleteLocal: false },
     metadata: { source: 'tmdb', lang: 'zh-CN', writeNfo: true, downloadPoster: true, keepExisting: true },
     refresh: { servers: ['飞牛影视'], mode: 'targeted' },
     filter: { override: false, minSize: '', minUnit: 'MB', maxSize: '', maxUnit: 'GB', extMode: 'all', exts: [], ignoreRegex: '', skipKeywords: [], scanConc: 0, subConc: 0, delayMs: 0, jitter: true },

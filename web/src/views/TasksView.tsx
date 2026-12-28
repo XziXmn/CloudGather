@@ -331,6 +331,7 @@ export function TasksView() {
     storages,
     setStorages,
     setAuditLog,
+    systemSettings,
     storageName,
     flowText,
     liveLogs,
@@ -346,6 +347,8 @@ export function TasksView() {
   const [search, setSearch] = useState('')
   const [rechecking, setRechecking] = useState(false)
   const [stoppingIds, setStoppingIds] = useState<string[]>([])
+  const [togglingIds, setTogglingIds] = useState<string[]>([])
+  const [startingIds, setStartingIds] = useState<string[]>([])
   const [maintBusy, setMaintBusy] = useState<'' | 'reconstruct' | 'subdir' | 'replace'>('')
 
   // Centered detail dialog (replaces right-side drawer)
@@ -419,8 +422,10 @@ export function TasksView() {
   }
 
   const toggleTask = async (id: string) => {
+    if (togglingIds.includes(id)) return
     const target = tasks.find(t => t.id === id)
     if (backendOnline) {
+      setTogglingIds(prev => [...prev, id])
       try {
         if (target && (target.status === 'running' || target.status === 'queued') && target.enabled) {
           await api.stopPipeline(id).catch(() => {})
@@ -429,6 +434,7 @@ export function TasksView() {
         setTasks(prev => prev.map(t => (t.id === id ? saved : t)))
         toast.success(saved.enabled ? `已启用「${saved.name}」` : `已暂停「${saved.name}」`)
       } catch (e: any) { toast.error(`切换失败：${e.message}`) }
+      finally { setTogglingIds(prev => prev.filter(x => x !== id)) }
       return
     }
     setTasks(prev =>
@@ -456,25 +462,31 @@ export function TasksView() {
             setStoppingIds(prev => prev.filter(x => x !== id))
           }
         } else {
-          const rec = await api.runPipeline(id)
-          const isQueued = rec?.status === 'queued'
-          setTasks(prev =>
-            prev.map(t =>
-              t.id === id
-                ? {
-                    ...t,
-                    status: isQueued ? 'queued' : 'running',
-                    activeStep: isQueued ? undefined : t.steps[0],
-                    progress: 0,
-                    done: 0,
-                    total: 0,
-                    speed: '',
-                    currentFile: isQueued ? '正在排队等待运行槽位...' : '正在初始化扫描...',
-                  }
-                : t,
-            ),
-          )
-          toast.success(isQueued ? `已加入运行队列「${target.name}」（等待并发槽位）` : `已开始运行「${target.name}」`)
+          if (startingIds.includes(id)) return
+          setStartingIds(prev => [...prev, id])
+          try {
+            const rec = await api.runPipeline(id)
+            const isQueued = rec?.status === 'queued'
+            setTasks(prev =>
+              prev.map(t =>
+                t.id === id
+                  ? {
+                      ...t,
+                      status: isQueued ? 'queued' : 'running',
+                      activeStep: isQueued ? undefined : t.steps[0],
+                      progress: 0,
+                      done: 0,
+                      total: 0,
+                      speed: '',
+                      currentFile: isQueued ? '正在排队等待运行槽位...' : '正在初始化扫描...',
+                    }
+                  : t,
+              ),
+            )
+            toast.success(isQueued ? `已加入运行队列「${target.name}」（等待并发槽位）` : `已开始运行「${target.name}」`)
+          } finally {
+            setStartingIds(prev => prev.filter(x => x !== id))
+          }
         }
       } catch (e: any) { toast.error(`操作失败：${e.message}`) }
       return
@@ -764,7 +776,7 @@ export function TasksView() {
                           </KButton>
                           <KSwitch
                             checked={t.enabled}
-                            disabled={t.status === 'running' || t.status === 'queued'}
+                            disabled={t.status === 'running' || t.status === 'queued' || togglingIds.includes(t.id)}
                             onCheckedChange={() => toggleTask(t.id)}
                             aria-label={`启用或暂停 ${t.name}`}
                           />
@@ -780,7 +792,7 @@ export function TasksView() {
                           <div className="shrink-0 pt-0.5" onClick={e => e.stopPropagation()}>
                             <KSwitch
                               checked={t.enabled}
-                              disabled={t.status === 'running' || t.status === 'queued'}
+                              disabled={t.status === 'running' || t.status === 'queued' || togglingIds.includes(t.id)}
                               onCheckedChange={() => toggleTask(t.id)}
                               aria-label={`启用或暂停 ${t.name}`}
                             />
@@ -849,12 +861,16 @@ export function TasksView() {
                           <KButton
                             variant="ghost"
                             size="sm"
-                            disabled={stoppingIds.includes(t.id)}
+                            disabled={stoppingIds.includes(t.id) || startingIds.includes(t.id)}
                             onClick={() => toggleRun(t.id)}
                           >
                             {t.status === 'queued' ? (
                               <>
                                 <IconStop className="h-3.5 w-3.5" /> 取消排队
+                              </>
+                            ) : startingIds.includes(t.id) ? (
+                              <>
+                                <IconPlay className="h-3.5 w-3.5" /> 启动中...
                               </>
                             ) : (
                               <>
@@ -999,7 +1015,10 @@ export function TasksView() {
                     <div className="rounded-xl border border-border bg-subtle p-3.5">
                       <div className="text-[12px] text-muted-foreground">防掉盘与防误删</div>
                       <div className="mt-0.5 font-medium num">
-                        {detailTask.mountCheck ? '防掉盘已开' : '防掉盘未开'} · 最大删比例 {detailTask.safety.maxDeletePct}%
+                        {detailTask.mountCheck ? '防掉盘已开' : '防掉盘未开'} · 最大删比例{' '}
+                        {detailTask.safety.override
+                          ? `${detailTask.safety.maxDeletePct}%`
+                          : `${systemSettings.defaultMaxDeletePct ?? 30}%（全局）`}
                       </div>
                     </div>
                   </div>
@@ -1034,7 +1053,11 @@ export function TasksView() {
                         danger: true,
                         action: async () => {
                           if (backendOnline) {
-                            try { await api.runPipeline(detailTask.id, { forceOverwrite: true }) } catch (e: any) { toast.error(e.message); return }
+                            try {
+                              const rec = await api.runPipeline(detailTask.id, { forceOverwrite: true })
+                              const isQueued = rec?.status === 'queued'
+                              setTasks(prev => prev.map(t => (t.id === detailTask.id ? { ...t, status: isQueued ? 'queued' : 'running', progress: 0, done: 0, total: 0, speed: '', currentFile: isQueued ? '正在排队等待运行槽位...' : '正在强制覆盖扫描...' } : t)))
+                            } catch (e: any) { toast.error(e.message); return }
                           }
                           toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
                         },
@@ -1157,7 +1180,9 @@ export function TasksView() {
                         setMaintBusy('subdir')
                         try {
                           if (backendOnline) {
-                            await api.runPipeline(detailTask.id, { subpath: sub })
+                            const rec = await api.runPipeline(detailTask.id, { subpath: sub })
+                            const isQueued = rec?.status === 'queued'
+                            setTasks(prev => prev.map(t => (t.id === detailTask.id ? { ...t, status: isQueued ? 'queued' : 'running', progress: 0, done: 0, total: 0, speed: '', currentFile: isQueued ? '正在排队等待运行槽位...' : `正在扫描子目录 ${sub}...` } : t)))
                           }
                           toast.success(`已针对子目录「${sub}」启动增量运行`)
                           setInlineTool(null)

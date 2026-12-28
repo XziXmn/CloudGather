@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconBolt,
   IconCalendar,
@@ -208,6 +208,10 @@ export function SubscriptionsView() {
   // Offline jobs aggregated across subscriptions
   const [allOfflineJobs, setAllOfflineJobs] = useState<Array<SubscriptionOfflineJobItem & { subTitle: string }>>([])
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
+  const [submittingCandKey, setSubmittingCandKey] = useState<string | null>(null)
+  const [unbindingSrcId, setUnbindingSrcId] = useState<string | null>(null)
+  const detailReqRef = useRef(0)
+  const subTitleMap = useMemo(() => new Map(subscriptions.map(s => [s.id, s.title])), [subscriptions])
 
   // Create/Edit modal
   const [formOpen, setFormOpen] = useState(false)
@@ -280,21 +284,12 @@ export function SubscriptionsView() {
       return
     }
     try {
-      const merged: Array<SubscriptionOfflineJobItem & { subTitle: string }> = []
-      await Promise.all(
-        subscriptions.map(async s => {
-          try {
-            const jobs = await api.listSubscriptionOfflineJobs(s.id)
-            for (const j of jobs || []) {
-              merged.push({ ...j, subTitle: s.title })
-            }
-          } catch { /* ignore per-sub error */ }
-        }),
-      )
+      const jobs = await api.listAllSubscriptionOfflineJobs()
+      const merged = (jobs || []).map(j => ({ ...j, subTitle: j.subscriptionId }))
       merged.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
       setAllOfflineJobs(merged)
     } catch { /* ignore */ }
-  }, [backendOnline, subscriptions])
+  }, [backendOnline])
 
   const loadTGChannels = useCallback(async () => {
     if (!backendOnline) return
@@ -307,21 +302,30 @@ export function SubscriptionsView() {
 
   useEffect(() => {
     void checkChannelsHealth()
-    void loadOfflineOverview()
     void loadTGChannels()
-  }, [checkChannelsHealth, loadOfflineOverview, loadTGChannels])
+  }, [checkChannelsHealth, loadTGChannels])
+
+  useEffect(() => {
+    if (subTab === 'offline' || allOfflineJobs.length === 0) {
+      void loadOfflineOverview()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, backendOnline, loadOfflineOverview])
 
   const refreshDetail = useCallback(async (subId: string) => {
     if (!backendOnline) return
+    const reqId = ++detailReqRef.current
     setDetailLoading(true)
     try {
       const res = await api.getSubscription(subId)
+      if (detailReqRef.current !== reqId) return
       setDetailData(res)
       setLiveCandidates([])
     } catch (e: any) {
+      if (detailReqRef.current !== reqId) return
       toast.error(`加载订阅详情失败：${e.message}`)
     } finally {
-      setDetailLoading(false)
+      if (detailReqRef.current === reqId) setDetailLoading(false)
     }
   }, [backendOnline])
 
@@ -880,7 +884,7 @@ export function SubscriptionsView() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="font-medium text-[14px] text-foreground">{j.subTitle}</span>
+                        <span className="font-medium text-[14px] text-foreground">{subTitleMap.get(j.subscriptionId) || j.subTitle}</span>
                         <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{PROVIDER_LABEL[j.provider] || j.provider}</span>
                         {j.episodes && j.episodes.length > 0 && (
                           <span className="text-[12px] text-muted-foreground num">EP {j.episodes.join(',')}</span>
@@ -1337,7 +1341,12 @@ export function SubscriptionsView() {
       {/* Detail & Candidates Modal */}
       <KDialog
         open={detailOpen}
-        onOpenChange={v => !v && setDetailOpen(false)}
+        onOpenChange={v => {
+          if (!v) {
+            detailReqRef.current += 1
+            setDetailOpen(false)
+          }
+        }}
         title={detailData ? `订阅详情 · ${detailData.subscription.title}` : '订阅详情'}
         className="!w-[min(780px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-48px))]"
         footer={
@@ -1365,7 +1374,7 @@ export function SubscriptionsView() {
                   <IconRefresh className={cn('h-3.5 w-3.5', checkingSubId === detailData.subscription.id && 'animate-spin')} />
                   {checkingSubId === detailData.subscription.id ? '检查中' : '立即检查'}
                 </KButton>
-                <KButton variant="primary" onClick={() => setDetailOpen(false)}>关闭</KButton>
+                <KButton variant="primary" onClick={() => { detailReqRef.current += 1; setDetailOpen(false) }}>关闭</KButton>
               </div>
             </>
           ) : undefined
@@ -1641,9 +1650,12 @@ export function SubscriptionsView() {
                                   <KButton
                                     variant="primary"
                                     size="sm"
-                                    disabled={!detailData.subscription.primaryStorageId}
+                                    disabled={!detailData.subscription.primaryStorageId || submittingCandKey === (c.id || c.url)}
                                     onClick={async () => {
                                       if (!backendOnline) { toast.info('离线演示模式下跳过投递'); return }
+                                      const key = c.id || c.url
+                                      if (submittingCandKey === key) return
+                                      setSubmittingCandKey(key)
                                       try {
                                         await api.addStorageOffline(detailData.subscription.primaryStorageId, {
                                           url: c.url,
@@ -1654,10 +1666,12 @@ export function SubscriptionsView() {
                                         await refreshDetail(detailData.subscription.id)
                                       } catch (e: any) {
                                         toast.error(`投递失败：${e.message}`)
+                                      } finally {
+                                        setSubmittingCandKey(null)
                                       }
                                     }}
                                   >
-                                    <IconCloudDownload className="h-3.5 w-3.5" /> 投递离线
+                                    <IconCloudDownload className="h-3.5 w-3.5" /> {submittingCandKey === (c.id || c.url) ? '投递中...' : '投递离线'}
                                   </KButton>
                                 )}
                               </div>
@@ -1746,17 +1760,22 @@ export function SubscriptionsView() {
                           variant="ghost"
                           size="sm"
                           className="destructive-text"
+                          disabled={unbindingSrcId === src.id}
                           onClick={async () => {
+                            if (unbindingSrcId === src.id) return
+                            setUnbindingSrcId(src.id)
                             try {
                               await api.unbindSubscriptionSource(detailData.subscription.id, src.id)
                               toast.success('已解绑老源')
                               await refreshDetail(detailData.subscription.id)
                             } catch (e: any) {
                               toast.error(e.message)
+                            } finally {
+                              setUnbindingSrcId(null)
                             }
                           }}
                         >
-                          解绑
+                          {unbindingSrcId === src.id ? '解绑中...' : '解绑'}
                         </KButton>
                       </div>
                     ))}
@@ -1777,7 +1796,9 @@ export function SubscriptionsView() {
                         <div className="flex items-center gap-2">
                           <span className="num font-medium">{j.progress}%</span>
                           {j.status === 'failed' && (
-                            <KButton variant="outline" size="sm" onClick={() => void handleRetryJob(j.id)}>重试</KButton>
+                            <KButton variant="outline" size="sm" disabled={retryingJobId === j.id} onClick={() => void handleRetryJob(j.id)}>
+                              {retryingJobId === j.id ? '重试中...' : '重试'}
+                            </KButton>
                           )}
                         </div>
                       </div>
@@ -1801,7 +1822,6 @@ export function SubscriptionsView() {
         onCancel={() => setConfirmState(null)}
         onConfirm={async () => {
           const fn = confirmState?.action
-          setConfirmState(null)
           if (fn) {
             try {
               await fn()
@@ -1809,6 +1829,7 @@ export function SubscriptionsView() {
               toast.error(e.message)
             }
           }
+          setConfirmState(null)
         }}
       />
     </div>

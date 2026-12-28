@@ -139,26 +139,43 @@ export function FilesView() {
 
   const isVideoName = (name: string) => /\.(mkv|mp4|mov|avi|ts|m2ts|iso|flv|wmv|webm|rmvb)$/i.test(name)
 
+  const storageSeqRef = React.useRef(0)
+  const offlineLenRef = React.useRef(0)
+  offlineLenRef.current = offlineTasks.length
+
   const refreshOfflineTasks = React.useCallback(async (page = 1, append = false, silent = false) => {
     if (!backendOnline || !canOfflineCur) return
+    const seq = storageSeqRef.current
+    const reqStorageId = storageId
     if (!silent) setOfflineBusy(true)
     try {
-      const pageSize = append ? 50 : Math.max(50, offlineTasks.length || 50)
-      const res = await api.listStorageOfflineTasks(storageId, page, pageSize)
+      const loadedCount = offlineLenRef.current
+      const pageSize = append ? 50 : Math.min(100, Math.max(50, loadedCount || 50))
+      const res = await api.listStorageOfflineTasks(reqStorageId, page, pageSize)
+      if (storageSeqRef.current !== seq) return
       const incoming = res.tasks || []
       setOfflineTasks(prev => {
-        if (!append) return incoming
+        if (!append && loadedCount <= 100) return incoming
+        if (!append) {
+          // Loaded > 100 tasks: merge refreshed page 1 by taskId instead of truncating tail pages.
+          const map = new Map(incoming.map(x => [x.taskId, x]))
+          const merged = prev.map(x => map.get(x.taskId) || x)
+          const seen = new Set(merged.map(x => x.taskId))
+          return [...incoming.filter(x => !seen.has(x.taskId)), ...merged]
+        }
         const seen = new Set(prev.map(x => x.taskId))
         return [...prev, ...incoming.filter(x => !seen.has(x.taskId))]
       })
-      setOfflinePage(res.page || page)
-      setOfflineHasMore(Boolean(res.hasMore))
+      if (append || loadedCount <= 100) {
+        setOfflinePage(res.page || page)
+        setOfflineHasMore(Boolean(res.hasMore))
+      }
     } catch (e: any) {
-      if (!silent) toast.error(`读取离线任务失败：${e.message}`)
+      if (storageSeqRef.current === seq && !silent) toast.error(`读取离线任务失败：${e.message}`)
     } finally {
-      if (!silent) setOfflineBusy(false)
+      if (storageSeqRef.current === seq && !silent) setOfflineBusy(false)
     }
-  }, [backendOnline, canOfflineCur, storageId, offlineTasks.length])
+  }, [backendOnline, canOfflineCur, storageId])
 
   const loadShareDir = async (parentId = '', nextStack?: Array<{ id: string; name: string }>) => {
     const trimmedUrl = shareUrl.trim()
@@ -166,6 +183,7 @@ export function FilesView() {
       toast.warning('请先填写分享链接')
       return
     }
+    const seq = storageSeqRef.current
     setShareBusy(true)
     try {
       const res = await api.listStorageShare(storageId, {
@@ -175,14 +193,15 @@ export function FilesView() {
         maxDepth: 1,
         maxItems: 200,
       })
+      if (storageSeqRef.current !== seq) return
       setShareEntries(res.entries || [])
       setShareTruncated(Boolean(res.truncated))
       setShareSelected(new Set())
       if (nextStack !== undefined) setSharePathStack(nextStack)
     } catch (e: any) {
-      toast.error(`解析分享失败：${e.message}`)
+      if (storageSeqRef.current === seq) toast.error(`解析分享失败：${e.message}`)
     } finally {
-      setShareBusy(false)
+      if (storageSeqRef.current === seq) setShareBusy(false)
     }
   }
   const listReqRef = React.useRef(0)
@@ -207,6 +226,7 @@ export function FilesView() {
   }, [storages, storageId])
 
   React.useEffect(() => {
+    storageSeqRef.current += 1
     setMoveTargetStorage(storageId)
     // Clear stale cloud modal state whenever switching storage.
     setOfflineUrl('')
@@ -236,16 +256,21 @@ export function FilesView() {
     }
   }, [localStorages, rapidSrcStorageId])
 
+  const hasActiveOffline = React.useMemo(
+    () => offlineTasks.some(tk => tk.status === 'pending' || tk.status === 'running'),
+    [offlineTasks],
+  )
+  const refreshOfflineRef = React.useRef(refreshOfflineTasks)
+  refreshOfflineRef.current = refreshOfflineTasks
+
   // Auto-poll active offline download jobs every 5s while viewing the list tab.
   React.useEffect(() => {
-    if (!offlineOpen || offlineTab !== 'list' || !backendOnline || !canOfflineCur) return
-    const hasActive = offlineTasks.some(tk => tk.status === 'pending' || tk.status === 'running')
-    if (!hasActive) return
+    if (!offlineOpen || offlineTab !== 'list' || !backendOnline || !canOfflineCur || !hasActiveOffline) return
     const timer = window.setInterval(() => {
-      void refreshOfflineTasks(1, false, true)
+      void refreshOfflineRef.current(1, false, true)
     }, 5000)
     return () => window.clearInterval(timer)
-  }, [offlineOpen, offlineTab, backendOnline, canOfflineCur, offlineTasks, refreshOfflineTasks])
+  }, [offlineOpen, offlineTab, backendOnline, canOfflineCur, hasActiveOffline])
 
   const enterDir = React.useCallback((nextSegs: string[]) => {
     setPathSegs(nextSegs)
@@ -700,6 +725,26 @@ export function FilesView() {
             )}
             {rnMode === 'template' && (
               <>
+                {pickedMeta ? (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-subtle/60 px-2.5 py-1.5 text-[12px]">
+                    <span className="truncate text-foreground">
+                      已匹配：<span className="font-medium">{pickedMeta.title}</span>
+                      {pickedMeta.year ? ` (${pickedMeta.year})` : ''}
+                      {pickedMeta.tmdbId ? ` · TMDB ${pickedMeta.tmdbId}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPickedMeta(null)}
+                      className="shrink-0 text-[11.5px] text-muted-foreground hover:text-foreground"
+                    >
+                      清除
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[11.5px] text-muted-foreground">
+                    提示：如需自动填入单集标题 <code className="rounded bg-subtle px-1 font-mono text-[11px]">{'{episode_name}'}</code>，请先在「影片匹配」选定 TMDB 条目。
+                  </p>
+                )}
                 <div className="space-y-1">
                   <label className="text-[12.5px] font-medium text-muted-foreground">命名模板</label>
                   <textarea
@@ -713,8 +758,10 @@ export function FilesView() {
                     ['片名', '{title}'],
                     ['原名', '{title_original}'],
                     ['年份', '{year}'],
+                    ['季集', '{se}'],
                     ['季号', '{season:2}'],
                     ['集号', '{episode:2}'],
+                    ['单集名', '{ - ,episode_name}'],
                     ['画质', '{quality}'],
                     ['TMDB ID', '{tmdbid}'],
                   ].map(([lbl, tok]) => (
@@ -1510,6 +1557,7 @@ export function FilesView() {
                 variant="primary"
                 disabled={shareBusy || shareSelected.size === 0 || !shareUrl.trim()}
                 onClick={async () => {
+                  const seq = storageSeqRef.current
                   setShareBusy(true)
                   try {
                     const res = await api.saveStorageShare(storageId, {
@@ -1518,14 +1566,15 @@ export function FilesView() {
                       fileIds: [...shareSelected],
                       dstDirRel: '/' + pathSegs.join('/'),
                     })
+                    if (storageSeqRef.current !== seq) return
                     toast.success(`已转存 ${res.savedCount ?? shareSelected.size} 项至当前目录`)
                     setShareSelected(new Set())
                     setShareOpen(false)
                     reloadLiveDir()
                   } catch (e: any) {
-                    toast.error(`转存失败：${e.message}`)
+                    if (storageSeqRef.current === seq) toast.error(`转存失败：${e.message}`)
                   } finally {
-                    setShareBusy(false)
+                    if (storageSeqRef.current === seq) setShareBusy(false)
                   }
                 }}
               >
@@ -1980,19 +2029,21 @@ export function FilesView() {
                   size="sm"
                   disabled={rapidBusy || !rapidManifest.trim() || !curCaps?.canRapidUpload}
                   onClick={async () => {
+                    const seq = storageSeqRef.current
                     setRapidBusy(true)
                     try {
                       const res = await api.importRapidFiles(storageId, {
                         dstDirRel: '/' + pathSegs.join('/'),
                         manifest: rapidManifest.trim(),
                       })
+                      if (storageSeqRef.current !== seq) return
                       setRapidResults(res.results || [])
                       toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
                       if (res.matched > 0) reloadLiveDir()
                     } catch (e: any) {
-                      toast.error(`导入失败：${e.message}`)
+                      if (storageSeqRef.current === seq) toast.error(`导入失败：${e.message}`)
                     } finally {
-                      setRapidBusy(false)
+                      if (storageSeqRef.current === seq) setRapidBusy(false)
                     }
                   }}
                 >
@@ -2023,6 +2074,7 @@ export function FilesView() {
                   size="sm"
                   disabled={rapidBusy}
                   onClick={async () => {
+                    const seq = storageSeqRef.current
                     setRapidBusy(true)
                     try {
                       const chosenPaths = items.filter(f => selected.has(f.id) && !f.isDir).map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
@@ -2031,13 +2083,14 @@ export function FilesView() {
                         paths: chosenPaths.length > 0 ? chosenPaths : undefined,
                         recursive: true,
                       })
+                      if (storageSeqRef.current !== seq) return
                       setRapidExportCas(res.casJson || '')
                       setRapidExportLines(res.lines || '')
                       toast.success(`已导出 ${res.count} 条秒传哈希`)
                     } catch (e: any) {
-                      toast.error(`导出失败：${e.message}`)
+                      if (storageSeqRef.current === seq) toast.error(`导出失败：${e.message}`)
                     } finally {
-                      setRapidBusy(false)
+                      if (storageSeqRef.current === seq) setRapidBusy(false)
                     }
                   }}
                 >
@@ -2120,6 +2173,7 @@ export function FilesView() {
                       size="sm"
                       disabled={rapidBusy || !rapidSrcPath.trim() || !curCaps?.canRapidUpload}
                       onClick={async () => {
+                        const seq = storageSeqRef.current
                         setRapidBusy(true)
                         setRapidUploadResult(null)
                         try {
@@ -2129,6 +2183,7 @@ export function FilesView() {
                             dstDirRel: '/' + pathSegs.join('/'),
                             allowRealUpload: rapidAllowRealUpload,
                           })
+                          if (storageSeqRef.current !== seq) return
                           setRapidUploadResult(res)
                           if (res.rapidHit) {
                             toast.success('秒传命中，已完成零流量入盘')
@@ -2140,9 +2195,9 @@ export function FilesView() {
                             toast.info(res.message || '秒传未命中（未开启允许实传）')
                           }
                         } catch (e: any) {
-                          toast.error(`上传失败：${e.message}`)
+                          if (storageSeqRef.current === seq) toast.error(`上传失败：${e.message}`)
                         } finally {
-                          setRapidBusy(false)
+                          if (storageSeqRef.current === seq) setRapidBusy(false)
                         }
                       }}
                     >
