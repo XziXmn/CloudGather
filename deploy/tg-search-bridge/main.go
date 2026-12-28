@@ -8,12 +8,14 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -57,6 +59,9 @@ func withAuth(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
+		} else if os.Getenv("ALLOW_INSECURE_NO_AUTH") != "1" {
+			http.Error(w, "bridge token not configured", http.StatusServiceUnavailable)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		next(w, r)
@@ -70,6 +75,10 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trimmed := bytes.TrimSpace(raw)
+	if !json.Valid(trimmed) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "detail": "tgcli returned non-JSON output", "rawText": string(trimmed)})
+		return
+	}
 	okVal := true
 	var obj map[string]any
 	if json.Unmarshal(trimmed, &obj) == nil {
@@ -210,30 +219,59 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"chats is required"}`, http.StatusBadRequest)
 		return
 	}
-	var merged []map[string]any
-	seen := make(map[string]bool)
+	var (
+		mu       sync.Mutex
+		merged   []map[string]any
+		seen     = make(map[string]bool)
+		failCnt  int
+		failList []string
+		wg       sync.WaitGroup
+	)
 	for _, chat := range chats {
-		args := []string{"messages", "search", "--query=" + query, "--chat=" + chat, "--source=both", "--limit=" + limit, "--json"}
-		if after != "" {
-			args = append(args, "--after="+after)
-		}
-		raw, err := runTGCLI(r.Context(), args...)
-		if err != nil {
-			continue
-		}
-		var rows []map[string]any
-		if json.Unmarshal(bytes.TrimSpace(raw), &rows) != nil {
-			continue
-		}
-		for _, row := range rows {
-			norm := normalizeBridgeMessage(row, chat)
-			key := chat + "|" + strings.TrimSpace(toStr(norm["msgId"])) + "|" + strings.TrimSpace(toStr(norm["text"]))
-			if seen[key] {
-				continue
+		wg.Add(1)
+		go func(ch string) {
+			defer wg.Done()
+			args := []string{"messages", "search", "--query=" + query, "--chat=" + ch, "--source=both", "--limit=" + limit, "--json"}
+			if after != "" {
+				args = append(args, "--after="+after)
 			}
-			seen[key] = true
-			merged = append(merged, norm)
-		}
+			raw, err := runTGCLI(r.Context(), args...)
+			if err != nil {
+				mu.Lock()
+				failCnt++
+				failList = append(failList, ch)
+				mu.Unlock()
+				return
+			}
+			var rows []map[string]any
+			if json.Unmarshal(bytes.TrimSpace(raw), &rows) != nil {
+				mu.Lock()
+				failCnt++
+				failList = append(failList, ch)
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			for _, row := range rows {
+				norm := normalizeBridgeMessage(row, ch)
+				key := ch + "|" + strings.TrimSpace(toStr(norm["msgId"])) + "|" + strings.TrimSpace(toStr(norm["text"]))
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				merged = append(merged, norm)
+			}
+			mu.Unlock()
+		}(chat)
+	}
+	wg.Wait()
+	if failCnt == len(chats) && len(chats) > 0 {
+		w.Header().Set("X-Bridge-Failed-Chats", strings.Join(failList, ","))
+		http.Error(w, `{"error":"all channel searches failed"}`, http.StatusBadGateway)
+		return
+	}
+	if len(failList) > 0 {
+		w.Header().Set("X-Bridge-Failed-Chats", strings.Join(failList, ","))
 	}
 	if merged == nil {
 		merged = []map[string]any{}
@@ -242,16 +280,32 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func toStr(v any) string {
-	if v == nil {
+	switch tv := v.(type) {
+	case nil:
 		return ""
+	case string:
+		return tv
+	case json.Number:
+		return tv.String()
+	case float64:
+		return strconv.FormatFloat(tv, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(tv)
+	case int64:
+		return strconv.FormatInt(tv, 10)
+	case bool:
+		return strconv.FormatBool(tv)
+	default:
+		return fmt.Sprint(tv)
 	}
-	b, _ := json.Marshal(v)
-	return strings.Trim(string(b), `"`)
 }
 
 func main() {
 	listen := envOr("BRIDGE_LISTEN", "127.0.0.1:18790")
 	bridgeToken = strings.TrimSpace(os.Getenv("BRIDGE_TOKEN"))
+	if bridgeToken == "" && os.Getenv("ALLOW_INSECURE_NO_AUTH") != "1" {
+		log.Fatal("BRIDGE_TOKEN is required (set ALLOW_INSECURE_NO_AUTH=1 only for local debugging)")
+	}
 	tgcliBin = envOr("TGCLI_BIN", "tgcli")
 
 	mux := http.NewServeMux()

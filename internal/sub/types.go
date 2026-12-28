@@ -67,17 +67,20 @@ type SearchProvider interface {
 
 var (
 	reZhCNKeywords  = regexp.MustCompile(`(?:中字|简中|繁中|双字|双语|简体|繁体|特效字幕|内嵌中字|内封中字|国语|粤语|国粤|官中|汉化)`)
-	reZhENBoundary  = regexp.MustCompile(`(?i)\b(?:chs|cht|chi|sc|tc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb)\b`)
-	reQuality4K     = regexp.MustCompile(`(?i)(?:2160p|4k|uhd)`)
+	// Exclude file-size tokens like "2.4GB" / "10GB" from matching "GB" (Chinese subtitle encoding).
+	reZhENBoundary  = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/+])(?:chs|cht|chi|sc|tc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb)(?:$|[\s._\-\)\]】/+])`)
+	reQuality4K     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:2160p|4k|uhd)(?:$|[^A-Za-z0-9])`)
 	reQuality1080P  = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
 	reQuality720P   = regexp.MustCompile(`(?i)(?:720p)`)
 	reJunkName      = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
 	reEpRange       = regexp.MustCompile(`(?i)(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*0*(\d{1,4})\s*(?:[集话話期])?`)
 	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~E]\s*0*(\d{1,4}))?`)
 	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
-	reEpUpdateTo    = regexp.MustCompile(`(?:更新?至|更至|全)\s*0*(\d{1,4})\s*(?:[集话話期])?`)
+	reEpUpdateTo    = regexp.MustCompile(`(?:更新?至|更至|全)\s*0*(\d{1,4})(?:[KkPp]\b|\s*[集话話期]?)`)
 	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]]))`)
 	reSeasonHint    = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
+	reFileSizeGB    = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*gb\b`)
+	reAudioChannels = regexp.MustCompile(`(?i)(?:dts|ac3|eac3|ddp|truehd|atmos|aac|flac)[.\s_-]*[57]\.[01]`)
 	reVideoFileExts = map[string]bool{
 		".mkv": true, ".mp4": true, ".mov": true, ".avi": true, ".ts": true,
 		".m2ts": true, ".iso": true, ".flv": true, ".wmv": true, ".webm": true, ".rmvb": true,
@@ -100,9 +103,13 @@ func IsJunkMediaName(name string) bool {
 	return reJunkName.MatchString(t)
 }
 
-// DetectChineseSub checks Chinese subtitle/audio markers with word boundaries so English words never false-match.
+// DetectChineseSub checks Chinese subtitle/audio markers while ignoring file-size tokens like "2.4GB".
 func DetectChineseSub(text string) bool {
-	return reZhCNKeywords.MatchString(text) || reZhENBoundary.MatchString(text)
+	if reZhCNKeywords.MatchString(text) {
+		return true
+	}
+	cleaned := reFileSizeGB.ReplaceAllString(text, " ")
+	return reZhENBoundary.MatchString(cleaned)
 }
 
 // DetectQualityRank maps resolution/source labels to 0=4K, 1=1080P/BluRay/HQ, 2=720P, 3=other.
@@ -206,6 +213,8 @@ func ExtractSeasonHint(text string) int {
 
 // ExtractEpisodes extracts deduplicated ascending episode numbers from filenames or TG post text.
 func ExtractEpisodes(text string) []int {
+	// Strip audio channel tags (e.g. DTS5.1 / DDP5.1) before parsing episode tokens.
+	text = reAudioChannels.ReplaceAllString(text, " ")
 	seen := make(map[int]bool)
 	add := func(n int) {
 		if n > 0 && n <= 2000 {
@@ -244,6 +253,11 @@ func ExtractEpisodes(text string) []int {
 		addRange(a, b)
 	}
 	for _, m := range reEpUpdateTo.FindAllStringSubmatch(text, -1) {
+		// Ignore resolution tokens like "全4K" / "全1080P".
+		lowM := strings.ToLower(m[0])
+		if strings.HasSuffix(lowM, "k") || strings.HasSuffix(lowM, "p") {
+			continue
+		}
 		if n, err := strconv.Atoi(m[1]); err == nil {
 			if strings.Contains(m[0], "全") || strings.Contains(m[0], "更") {
 				addRange(1, n)
@@ -300,7 +314,12 @@ func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) fl
 	}
 	if !titleHit {
 		for _, al := range sub.Aliases {
-			if strings.TrimSpace(al) != "" && strings.Contains(hay, normalizeMatchText(al)) {
+			t := normalizeMatchText(al)
+			// Skip overly short single-char aliases that would false-match unrelated titles.
+			if len([]rune(t)) < 2 {
+				continue
+			}
+			if strings.Contains(hay, t) {
 				titleHit = true
 				break
 			}

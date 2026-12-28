@@ -18,6 +18,7 @@ type ScheduleOverride struct {
 	TZ         string `json:"tz"`   // "Asia/Shanghai"
 	DelayMin   int    `json:"delay_min"`
 	MaxEpisode int    `json:"max_episode"`
+	ShowEnded  bool   `json:"show_ended,omitempty"`
 }
 
 func ParseScheduleOverride(raw string) (ScheduleOverride, bool) {
@@ -29,7 +30,7 @@ func ParseScheduleOverride(raw string) (ScheduleOverride, bool) {
 	if err := json.Unmarshal([]byte(s), &ov); err != nil {
 		return ScheduleOverride{}, false
 	}
-	if len(ov.Days) == 0 && ov.Time == "" && ov.DelayMin == 0 && ov.MaxEpisode == 0 {
+	if len(ov.Days) == 0 && ov.Time == "" && ov.DelayMin == 0 && ov.MaxEpisode == 0 && !ov.ShowEnded {
 		return ScheduleOverride{}, false
 	}
 	return ov, true
@@ -110,6 +111,12 @@ func parseEpisodeAirTime(raw string, ov ScheduleOverride) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// IsShowEndedStatus reports whether an upstream metadata status indicates a show has finished airing.
+func IsShowEndedStatus(status string) bool {
+	st := strings.ToLower(strings.TrimSpace(status))
+	return st == "ended" || st == "canceled" || st == "cancelled" || st == "completed"
+}
+
 // SyncSubscriptionSchedule pulls episode release dates from TMDB/Bangumi (or applies manual override).
 func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscription) (engine.ShowScheduleInfo, error) {
 	sys, _ := db.GetSystemSettings()
@@ -120,16 +127,35 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 	} else if s.BangumiID > 0 {
 		info, err = engine.FetchBangumiShowSchedule(ctx, db, sys.BangumiToken, sys.ProxyURL, s.BangumiID)
 	}
+	seasonNum := s.SeasonNum
+	if seasonNum <= 0 {
+		seasonNum = 1
+	}
 	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
+	delay := time.Duration(ov.DelayMin) * time.Minute
+	if delay < 0 {
+		delay = 0
+	}
+	now := time.Now().UTC()
 	if len(info.Episodes) > 0 {
+		seenEp := make(map[string]bool)
 		for _, ep := range info.Episodes {
+			epSeason := ep.Season
+			if epSeason <= 0 || (s.BangumiID > 0 && s.TMDBID == 0) {
+				epSeason = seasonNum
+			}
+			dk := fmt.Sprintf("%d:%d", epSeason, ep.Episode)
+			if seenEp[dk] {
+				continue
+			}
+			seenEp[dk] = true
 			st := "upcoming"
-			if t, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !time.Now().Before(t) {
+			if t, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !now.Before(t.Add(delay)) {
 				st = "missing"
 			}
 			_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{
 				SubscriptionID: s.ID,
-				SeasonNum:      ep.Season,
+				SeasonNum:      epSeason,
 				EpisodeNum:     ep.Episode,
 				Title:          ep.Title,
 				AirDate:        ep.AirDate,
@@ -139,20 +165,45 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 	} else if hasOv && ov.MaxEpisode > 0 {
 		// Seed episodes purely from manual schedule override when TMDB/Bangumi unavailable.
 		existing, _ := db.ListSubscriptionEpisodes(s.ID)
-		have := make(map[int]bool, len(existing))
+		have := make(map[int]store.SubscriptionEpisode, len(existing))
 		for _, e := range existing {
-			have[e.EpisodeNum] = true
+			have[e.EpisodeNum] = e
 		}
 		for ep := 1; ep <= ov.MaxEpisode; ep++ {
-			if have[ep] {
+			if _, ok := have[ep]; ok {
 				continue
 			}
 			_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{
 				SubscriptionID: s.ID,
-				SeasonNum:      s.SeasonNum,
+				SeasonNum:      seasonNum,
 				EpisodeNum:     ep,
 				Status:         "upcoming",
 			})
+		}
+		// Mark at least the next episode missing once an override air slot has passed since creation/last check.
+		if len(ov.Days) > 0 || ov.Time != "" {
+			baseT := now.Add(-24 * time.Hour)
+			if t, err := time.Parse(time.RFC3339, s.LastCheckAt); err == nil {
+				baseT = t
+			} else if t, err := time.Parse(time.RFC3339, s.CreatedAt); err == nil {
+				baseT = t
+			}
+			if !now.Before(nextOverrideAirTime(ov, baseT).Add(delay)) {
+				for ep := 1; ep <= ov.MaxEpisode; ep++ {
+					cur, ok := have[ep]
+					if !ok || cur.Status == "upcoming" {
+						_ = db.SetEpisodeStatus(s.ID, seasonNum, ep, "missing")
+						break
+					}
+				}
+			}
+		}
+	}
+	if IsShowEndedStatus(info.Status) && !ov.ShowEnded {
+		ov.ShowEnded = true
+		if raw, merr := json.Marshal(ov); merr == nil {
+			s.ScheduleOverrideJSON = string(raw)
+			_, _ = db.SaveSubscription(s)
 		}
 	}
 	return info, err

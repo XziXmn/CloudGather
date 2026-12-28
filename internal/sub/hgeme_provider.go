@@ -44,7 +44,8 @@ type HgemeProvider struct {
 	minGap    time.Duration
 	nowFn     func() time.Time
 
-	mu          sync.Mutex
+	execMu      sync.Mutex
+	stateMu     sync.Mutex
 	lastRunAt   time.Time
 	tripCount   int
 	openUntil   time.Time
@@ -72,8 +73,8 @@ func (h *HgemeProvider) Health(_ context.Context) ProviderHealth {
 	if _, err := os.Stat(script); err != nil {
 		return ProviderHealth{Name: h.Name(), Healthy: false, Detail: "脚本文件不存在"}
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
 	if h.nowFn().Before(h.openUntil) {
 		return ProviderHealth{Name: h.Name(), Healthy: false, Detail: "反爬熔断冷却中：" + h.lastTripMsg}
 	}
@@ -81,6 +82,7 @@ func (h *HgemeProvider) Health(_ context.Context) ProviderHealth {
 }
 
 func (h *HgemeProvider) tripCircuit(reason string) {
+	h.stateMu.Lock()
 	h.tripCount++
 	cool := 30 * time.Minute
 	if h.tripCount >= 2 {
@@ -88,8 +90,10 @@ func (h *HgemeProvider) tripCircuit(reason string) {
 	}
 	h.openUntil = h.nowFn().Add(cool)
 	h.lastTripMsg = reason
-	if h.onTrip != nil {
-		h.onTrip(reason, cool)
+	cb := h.onTrip
+	h.stateMu.Unlock()
+	if cb != nil {
+		cb(reason, cool)
 	}
 }
 
@@ -158,15 +162,20 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 		return nil, fmt.Errorf("hgeme 搜索关键词不能以 - 开头或包含非法空字符")
 	}
 
-	// Strictly serialize all hgeme calls (concurrency = 1) with circuit breaker and >=3s interval.
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	// Strictly serialize all hgeme calls via execMu while keeping stateMu short-lived so Health() never blocks.
+	h.execMu.Lock()
+	defer h.execMu.Unlock()
+	h.stateMu.Lock()
 	now := h.nowFn()
-	if now.Before(h.openUntil) {
-		return nil, fmt.Errorf("hgeme 熔断冷却中（剩余 %s）：%s", h.openUntil.Sub(now).Round(time.Second), h.lastTripMsg)
+	openUntil := h.openUntil
+	lastTripMsg := h.lastTripMsg
+	lastRun := h.lastRunAt
+	h.stateMu.Unlock()
+	if now.Before(openUntil) {
+		return nil, fmt.Errorf("hgeme 熔断冷却中（剩余 %s）：%s", openUntil.Sub(now).Round(time.Second), lastTripMsg)
 	}
-	if !h.lastRunAt.IsZero() && h.minGap > 0 {
-		wait := h.minGap - now.Sub(h.lastRunAt)
+	if !lastRun.IsZero() && h.minGap > 0 {
+		wait := h.minGap - now.Sub(lastRun)
 		if wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
@@ -177,7 +186,9 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 			}
 		}
 	}
+	h.stateMu.Lock()
 	h.lastRunAt = h.nowFn()
+	h.stateMu.Unlock()
 
 	limit := q.Limit
 	if limit <= 0 || limit > 10 {

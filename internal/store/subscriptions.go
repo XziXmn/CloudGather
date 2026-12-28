@@ -569,10 +569,22 @@ func scanOfflineJob(sc interface{ Scan(dest ...any) error }) (SubscriptionOfflin
 const offlineSelectCols = `id,subscription_id,candidate_id,storage_id,provider,remote_task_id,magnet_url,target_dir,episodes_json,status,progress,last_error,created_at,updated_at`
 
 func (d *DB) ListOfflineJobs(limit int) ([]SubscriptionOfflineJob, error) {
+	return d.ListOfflineJobsBySubscription("", limit)
+}
+
+func (d *DB) ListOfflineJobsBySubscription(subID string, limit int) ([]SubscriptionOfflineJob, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := d.sql.Query(`SELECT `+offlineSelectCols+` FROM subscription_offline_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(subID) != "" {
+		rows, err = d.sql.Query(`SELECT `+offlineSelectCols+` FROM subscription_offline_jobs WHERE subscription_id=? ORDER BY updated_at DESC LIMIT ?`, subID, limit)
+	} else {
+		rows, err = d.sql.Query(`SELECT `+offlineSelectCols+` FROM subscription_offline_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

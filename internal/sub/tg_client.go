@@ -146,7 +146,10 @@ func (p *TGSearchProvider) Search(ctx context.Context, q SearchQuery) ([]Candida
 	}
 	after := q.AfterISO
 	if after == "" {
-		after = time.Now().AddDate(0, 0, -14).Format(time.RFC3339)
+		after = time.Now().UTC().AddDate(0, 0, -14).Format(time.RFC3339)
+	} else if t, perr := time.Parse(time.RFC3339, after); perr == nil {
+		// Rewind 10 minutes to tolerate minor clock skew between Cirro and tg-search-bridge.
+		after = t.UTC().Add(-10 * time.Minute).Format(time.RFC3339)
 	}
 	kws := []string{strings.TrimSpace(q.Keyword)}
 	for _, al := range q.Aliases {

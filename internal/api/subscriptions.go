@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
 	"github.com/XziXmn/CloudGather/v2/internal/engine"
@@ -15,6 +16,40 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 	"github.com/XziXmn/CloudGather/v2/internal/sub"
 )
+
+var reservedSubIDs = map[string]bool{
+	"candidates":   true,
+	"offline-jobs": true,
+	"search":       true,
+	"ingest":       true,
+}
+
+func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
+	if in.ID != "" {
+		tid := strings.TrimSpace(in.ID)
+		if reservedSubIDs[strings.ToLower(tid)] || strings.ContainsAny(tid, "/\\?# ") {
+			return fmt.Errorf("订阅 ID 非法或与保留路由冲突：%s", tid)
+		}
+		in.ID = tid
+	}
+	if in.SeasonNum <= 0 {
+		in.SeasonNum = 1
+	}
+	if hasDotDotSegment(in.PrimaryDstPath) || hasDotDotSegment(in.SecondaryDstPath) {
+		return fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
+	}
+	if in.PrimaryStorageID != "" {
+		if _, gerr := s.DB.GetStorage(in.PrimaryStorageID, false); gerr != nil {
+			return fmt.Errorf("主目标存储不存在：%s", in.PrimaryStorageID)
+		}
+	}
+	if strings.TrimSpace(in.SecondaryStorageID) != "" {
+		if _, gerr := s.DB.GetStorage(in.SecondaryStorageID, false); gerr != nil {
+			return fmt.Errorf("备用目标存储不存在：%s", in.SecondaryStorageID)
+		}
+	}
+	return nil
+}
 
 func (s *Server) registerSubscriptionBusOps() {
 	/* ---------------- Subscriptions (19 ops) ---------------- */
@@ -49,19 +84,14 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if err := s.validateSubscriptionInput(&in.Subscription); err != nil {
+				return nil, err
+			}
 			var prevPtr *store.Subscription
 			if in.ID != "" {
 				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
 					cp := prev
 					prevPtr = &cp
-				}
-			}
-			if hasDotDotSegment(in.PrimaryDstPath) || hasDotDotSegment(in.SecondaryDstPath) {
-				return nil, fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
-			}
-			if in.PrimaryStorageID != "" {
-				if _, gerr := s.DB.GetStorage(in.PrimaryStorageID, false); gerr != nil {
-					return nil, fmt.Errorf("主目标存储不存在：%s", in.PrimaryStorageID)
 				}
 			}
 			saved, err := s.DB.SaveSubscription(in.Subscription)
@@ -88,7 +118,10 @@ func (s *Server) registerSubscriptionBusOps() {
 			return err
 		}
 		if payload.Prev != nil {
-			_, err := s.DB.SaveSubscription(*payload.Prev)
+			saved, err := s.DB.SaveSubscription(*payload.Prev)
+			if err == nil {
+				s.Broadcast("subscription", saved)
+			}
 			return err
 		}
 		if payload.ID != "" {
@@ -553,14 +586,30 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 	if err != nil {
 		return store.Subscription{}, "", err
 	}
+	allowedPatchFields := map[string]bool{
+		"title": true, "aliases": true, "mediaType": true, "year": true, "seasonNum": true,
+		"tmdbId": true, "bgmId": true, "imdbId": true,
+		"primaryStorageId": true, "primaryDstPath": true,
+		"secondaryStorageId": true, "secondaryDstPath": true,
+		"routingPolicy": true, "linkedPipelineId": true,
+		"autoMode": true, "zhOnly": true, "minQuality": true, "minSeeds": true,
+		"allowUpgrade": true, "scheduleOverrideJson": true,
+	}
 	baseRaw, _ := json.Marshal(prev)
 	var merged map[string]json.RawMessage
 	_ = json.Unmarshal(baseRaw, &merged)
 	for k, v := range patch {
-		if strings.EqualFold(k, "id") || strings.EqualFold(k, "createdAt") {
+		canonical := ""
+		for ak := range allowedPatchFields {
+			if strings.EqualFold(ak, k) {
+				canonical = ak
+				break
+			}
+		}
+		if canonical == "" {
 			continue
 		}
-		merged[k] = v
+		merged[canonical] = v
 	}
 	mergedRaw, _ := json.Marshal(merged)
 	var next store.Subscription
@@ -569,13 +618,14 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 	}
 	next.ID = prev.ID
 	next.CreatedAt = prev.CreatedAt
-	if hasDotDotSegment(next.PrimaryDstPath) || hasDotDotSegment(next.SecondaryDstPath) {
-		return store.Subscription{}, "", fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
-	}
-	if next.PrimaryStorageID != "" {
-		if _, gerr := s.DB.GetStorage(next.PrimaryStorageID, false); gerr != nil {
-			return store.Subscription{}, "", fmt.Errorf("主目标存储不存在：%s", next.PrimaryStorageID)
-		}
+	next.Status = prev.Status
+	next.WindowState = prev.WindowState
+	next.WindowRetryCount = prev.WindowRetryCount
+	next.LastCheckAt = prev.LastCheckAt
+	next.NextCheckAt = prev.NextCheckAt
+	next.LastError = prev.LastError
+	if err := s.validateSubscriptionInput(&next); err != nil {
+		return store.Subscription{}, "", err
 	}
 	saved, err := s.DB.SaveSubscription(next)
 	if err != nil {
@@ -633,11 +683,25 @@ func (s *Server) refreshSubscriptionSchedule(ctx context.Context, id string) (ma
 	}
 	info, serr := sub.SyncSubscriptionSchedule(ctx, s.DB, item)
 	eps, _ := s.DB.ListSubscriptionEpisodes(id)
+	ov, _ := sub.ParseScheduleOverride(item.ScheduleOverrideJSON)
+	now := time.Now().UTC()
+	ws, nr, nt, _ := sub.ComputeNextCheck(item, eps, now, sub.IsShowEndedStatus(info.Status) || ov.ShowEnded)
+	nextCheckStr := ""
+	if !nt.IsZero() {
+		nextCheckStr = nt.UTC().Format(time.RFC3339)
+	}
+	nextStatus := ""
+	if ws == "COMPLETED" {
+		nextStatus = "completed"
+	}
+	_ = s.DB.UpdateSubscriptionRuntime(id, nextStatus, ws, nr, "", nextCheckStr, "")
 	res := map[string]any{
 		"subscriptionId": id,
 		"episodeCount":   len(eps),
 		"episodes":       eps,
 		"schedule":       info,
+		"windowState":    ws,
+		"nextCheckAt":    nextCheckStr,
 	}
 	if serr != nil {
 		res["warning"] = engine.SanitizeErrForLog(serr)
@@ -715,7 +779,11 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 		Year:           item.Year,
 		Limit:          limit,
 	})
-	ranked := sub.ScoreAndRankCandidates(item, nil, all)
+	rankSub := item
+	if strings.TrimSpace(keyword) != "" && !strings.EqualFold(kw, item.Title) {
+		rankSub.Aliases = append(append([]string(nil), item.Aliases...), kw)
+	}
+	ranked := sub.ScoreAndRankCandidates(rankSub, nil, all)
 	return map[string]any{
 		"candidates": ranked,
 		"rawCount":   len(all),
@@ -724,20 +792,7 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 }
 
 func (s *Server) listOfflineJobsFiltered(subID string, limit int) ([]store.SubscriptionOfflineJob, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	all, err := s.DB.ListOfflineJobs(limit)
-	if err != nil || subID == "" {
-		return all, err
-	}
-	out := make([]store.SubscriptionOfflineJob, 0)
-	for _, j := range all {
-		if j.SubscriptionID == subID {
-			out = append(out, j)
-		}
-	}
-	return out, nil
+	return s.DB.ListOfflineJobsBySubscription(subID, limit)
 }
 
 func (s *Server) retryOfflineJob(ctx context.Context, actor, actorKind, jobID string) (store.SubscriptionOfflineJob, error) {
@@ -990,6 +1045,10 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 			SyncSchedule bool `json:"syncSchedule"`
 		}
 		if err := readJSON(r, &in); err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		if err := s.validateSubscriptionInput(&in.Subscription); err != nil {
 			writeResult(w, nil, err)
 			return
 		}
@@ -1255,6 +1314,13 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 
 	if len(parts) == 4 && parts[1] == "candidates" && r.Method == http.MethodPost {
 		candID := parts[2]
+		if cand, cerr := s.DB.GetSubscriptionCandidate(candID); cerr != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "候选记录不存在"})
+			return
+		} else if cand.SubscriptionID != id {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "候选记录不属于当前订阅"})
+			return
+		}
 		var in struct{ Note string `json:"note"` }
 		_ = readJSONOptional(r, &in)
 		switch parts[3] {
