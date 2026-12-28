@@ -336,11 +336,10 @@ export interface SubscriptionDetailResponse {
   offlineJobs: SubscriptionOfflineJobItem[]
 }
 
-async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
+async function reqRaw(url: string, init?: RequestInit): Promise<Response> {
   let resp: Response
   try {
     resp = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
       ...init,
     })
   } catch {
@@ -368,10 +367,30 @@ async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg)
   }
+  return resp
+}
+
+async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await reqRaw(url, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+  })
   return resp.json() as Promise<T>
 }
 
+export async function fetchBlob(url: string, init?: RequestInit): Promise<Blob> {
+  const resp = await reqRaw(url, init)
+  return resp.blob()
+}
+
+export async function fetchText(url: string, init?: RequestInit): Promise<string> {
+  const resp = await reqRaw(url, init)
+  return resp.text()
+}
+
 export const api = {
+  fetchBlob,
+  fetchText,
   bootstrap: () => reqJSON<Record<string, any>>('/api/v2/bootstrap'),
   savePipeline: (p: any) => reqJSON<any>('/api/v2/pipelines', { method: 'POST', body: JSON.stringify(p) }),
   deletePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}`, { method: 'DELETE' }),

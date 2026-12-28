@@ -114,6 +114,7 @@ export function PluginsView() {
   const [activeExtDraft, setActiveExtDraft] = useState<typeof extensions[0] | null>(null)
   const [savingPluginId, setSavingPluginId] = useState<string | null>(null)
   const [clearingMetaCache, setClearingMetaCache] = useState(false)
+  const [userscriptBusy, setUserscriptBusy] = useState(false)
 
   // Health Audit workbench state
   const auditDefaultDir = String(extensions.find(e => e.id === 'ext_audit')?.fields.find(f => f.k === 'auditDir')?.val || '')
@@ -362,7 +363,12 @@ export function PluginsView() {
           <div>
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="truncate text-[14.5px] font-semibold text-foreground">{ext.name}</span>
-              {isScrape && (hasTmdbKey || hasBangumiToken) && (
+              {isScrape && (hasTmdbKey || hasBangumiToken || hasFanartKey) && (
+                <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
+                  已配密钥
+                </span>
+              )}
+              {ext.id === 'ext_zh' && hasMetaAiKey && (
                 <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
                   已配密钥
                 </span>
@@ -782,15 +788,16 @@ body = '''
                       <KButton
                         variant="primary"
                         size="sm"
+                        disabled={userscriptBusy}
                         onClick={async () => {
                           if (!backendOnline) {
                             toast.info('请先连接后端服务以生成含真实密钥的油猴脚本')
                             return
                           }
+                          if (userscriptBusy) return
+                          setUserscriptBusy(true)
                           try {
-                            const resp = await fetch('/api/v2/webhook/userscript.user.js', { credentials: 'include' })
-                            if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-                            const blob = await resp.blob()
+                            const blob = await api.fetchBlob('/api/v2/webhook/userscript.user.js', { credentials: 'include' })
                             const url = URL.createObjectURL(blob)
                             const a = document.createElement('a')
                             a.href = url
@@ -802,25 +809,31 @@ body = '''
                             toast.success('已下载油猴脚本')
                           } catch (e: any) {
                             toast.error(`下载失败：${e.message}`)
+                          } finally {
+                            setUserscriptBusy(false)
                           }
                         }}
                       >
-                        <IconDownload className="h-3.5 w-3.5" /> 下载油猴脚本
+                        <IconDownload className="h-3.5 w-3.5" /> {userscriptBusy ? '处理中...' : '下载油猴脚本'}
                       </KButton>
                       <KButton
                         variant="outline"
                         size="sm"
+                        disabled={userscriptBusy}
                         onClick={async () => {
                           if (!backendOnline) {
                             toast.info('离线演示模式无法读取实时脚本')
                             return
                           }
+                          if (userscriptBusy) return
+                          setUserscriptBusy(true)
                           try {
-                            const resp = await fetch('/api/v2/webhook/userscript.user.js', { credentials: 'include' })
-                            if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-                            setCodeModal({ title: '油猴脚本预览', code: await resp.text() })
+                            const text = await api.fetchText('/api/v2/webhook/userscript.user.js', { credentials: 'include' })
+                            setCodeModal({ title: '油猴脚本预览', code: text })
                           } catch (e: any) {
                             toast.error(e.message)
+                          } finally {
+                            setUserscriptBusy(false)
                           }
                         }}
                       >
@@ -967,7 +980,7 @@ body = '''
                     if (backendOnline) {
                       await api.savePlugin(activeExtDraft.id, activeExtDraft.enabled, cfg)
                     }
-                    // Keep scrape credentials/flags in sync with global UI state
+                    // Always redact sensitive secrets/tokens (including ext_fnos token) from in-memory state after save
                     if (activeExtDraft.id === 'ext_scrape') {
                       const tKey = String(cfg.tmdbApiKey || '').trim()
                       const bTok = String(cfg.bangumiToken || '').trim()
@@ -980,22 +993,15 @@ body = '''
                         ...(cfg.lang ? { tmdbLang: String(cfg.lang) } : {}),
                         proxyUrl: String(cfg.proxyUrl || '').trim(),
                       }))
-                      const cleaned = {
-                        ...activeExtDraft,
-                        fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
-                      }
-                      setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? cleaned : x)))
                     } else if (activeExtDraft.id === 'ext_zh') {
                       const aKey = String(cfg.aiApiKey || '').trim()
                       if (aKey) setHasMetaAiKey(true)
-                      const cleaned = {
-                        ...activeExtDraft,
-                        fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
-                      }
-                      setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? cleaned : x)))
-                    } else {
-                      setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? activeExtDraft : x)))
                     }
+                    const cleaned = {
+                      ...activeExtDraft,
+                      fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
+                    }
+                    setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? cleaned : x)))
                     setActiveExtDraft(null)
                     toast.success('插件配置已保存')
                   } catch (e: any) {

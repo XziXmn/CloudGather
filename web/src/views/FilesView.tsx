@@ -1229,7 +1229,7 @@ export function FilesView() {
           </div>
         ) : viewMode === 'list' ? (
           <div className="divide-y divide-border/75">
-            <div className="grid grid-cols-[24px_32px_minmax(0,1fr)_88px] items-center gap-3 bg-subtle/70 px-4 py-2 text-[11.5px] font-medium text-muted-foreground sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px]">
+            <div className="grid grid-cols-[24px_32px_minmax(0,1fr)_104px] items-center gap-2 bg-subtle/70 px-3 py-2 text-[11.5px] font-medium text-muted-foreground sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px] sm:gap-3 sm:px-4">
               <KCheckbox
                 checked={allVisibleSelected}
                 aria-label="全选或取消全选当前列表"
@@ -1256,7 +1256,7 @@ export function FilesView() {
                 <div
                   key={f.id}
                   className={cn(
-                    'grid grid-cols-[24px_32px_minmax(0,1fr)_88px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px]',
+                    'grid grid-cols-[24px_32px_minmax(0,1fr)_104px] items-center gap-2 px-3 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px] sm:gap-3 sm:px-4',
                     checked && 'bg-primary-soft/45',
                   )}
                 >
@@ -1312,8 +1312,10 @@ export function FilesView() {
                             try {
                               const res = await api.getStrmUrl(storageId, fullPath, f.fileId, mediaWarp.linkMode || 'fileid')
                               void copyText(res.url, '已复制 STRM 地址')
-                              return
-                            } catch { /* fallback */ }
+                            } catch (e: any) {
+                              toast.error(`生成 STRM 地址失败：${e?.message || '请检查存储或签名配置'}`)
+                            }
+                            return
                           }
                           const encPath = fullPath.split('/').map(s => encodeURIComponent(s)).join('/')
                           void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}${encPath}`, '已复制 STRM 地址')

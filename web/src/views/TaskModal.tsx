@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
   IconArrowDown,
   IconArrowLeft,
@@ -1633,8 +1634,21 @@ export function TaskModal() {
   }
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/30 p-2 backdrop-blur-[2px] sm:p-5 dark:bg-black/60">
-      <div className="flex h-full w-full max-w-[1320px] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
+    <DialogPrimitive.Root open={taskModal.open} onOpenChange={v => { if (!v) closeTaskModal() }}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-[90] bg-slate-950/30 backdrop-blur-[2px] dark:bg-black/60" />
+        <DialogPrimitive.Content
+          aria-describedby={undefined}
+          onPointerDownOutside={e => e.preventDefault()}
+          onEscapeKeyDown={e => {
+            if (insertAt !== null || attachModNodeId !== null || jsonOpen) {
+              e.preventDefault()
+            }
+          }}
+          className="fixed inset-0 z-[91] flex items-center justify-center p-2 focus:outline-none sm:p-5"
+        >
+          <DialogPrimitive.Title className="sr-only">工作流任务编辑器</DialogPrimitive.Title>
+          <div className="flex h-full w-full max-w-[1320px] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
         {/* Top Bar */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-3.5 sm:px-5">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -2148,6 +2162,8 @@ export function TaskModal() {
           />
         </div>
       </KDialog>
-    </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   )
 }

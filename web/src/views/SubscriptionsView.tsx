@@ -240,6 +240,7 @@ export function SubscriptionsView() {
   // TG channel pool
   const [tgChannels, setTgChannels] = useState<TGSourceChannelItem[]>([])
   const [tgChatRef, setTgChatRef] = useState('')
+  const [tgEditingId, setTgEditingId] = useState<string | null>(null)
   const [tgTitle, setTgTitle] = useState('')
   const [tgPriority, setTgPriority] = useState('100')
   const [tgTags, setTgTags] = useState<Set<string>>(new Set(['guangya', '123', 'magnet']))
@@ -677,17 +678,19 @@ export function SubscriptionsView() {
 
       {/* Sub-navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <KTabs
-          value={subTab}
-          onValueChange={v => setSubTab(v as 'list' | 'calendar' | 'offline' | 'tg')}
-          layoutId="sub-main-tabs"
-          items={[
-            { value: 'list', label: '追更列表', count: subscriptions.length },
-            { value: 'calendar', label: '播出日历', count: calendarItems.length },
-            { value: 'offline', label: '离线任务', count: allOfflineJobs.length },
-            { value: 'tg', label: 'TG 频道池', count: tgChannels.length },
-          ]}
-        />
+        <div className="max-w-full overflow-x-auto pb-0.5">
+          <KTabs
+            value={subTab}
+            onValueChange={v => setSubTab(v as 'list' | 'calendar' | 'offline' | 'tg')}
+            layoutId="sub-main-tabs"
+            items={[
+              { value: 'list', label: '追更列表', count: subscriptions.length },
+              { value: 'calendar', label: '播出日历', count: calendarItems.length },
+              { value: 'offline', label: '离线任务', count: allOfflineJobs.length },
+              { value: 'tg', label: 'TG 频道池', count: tgChannels.length },
+            ]}
+          />
+        </div>
         {subTab === 'list' && (
           <div className="flex flex-wrap items-center gap-2">
             <div className="w-32">
@@ -846,8 +849,16 @@ export function SubscriptionsView() {
             calendarItems.map(s => (
               <div
                 key={s.id}
+                role="button"
+                tabIndex={0}
                 onClick={() => openDetail(s, 'episodes')}
-                className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-subtle/60"
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    openDetail(s, 'episodes')
+                  }
+                }}
+                className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
@@ -961,41 +972,67 @@ export function SubscriptionsView() {
                   <span>启用</span>
                 </label>
               </div>
-              <KButton
-                variant="primary"
-                size="sm"
-                disabled={savingTg}
-                onClick={async () => {
-                  if (!tgChatRef.trim()) {
-                    toast.error('请填写频道用户名或 ID')
-                    return
-                  }
-                  if (!backendOnline) {
-                    toast.info('离线演示模式下跳过保存')
-                    return
-                  }
-                  setSavingTg(true)
-                  try {
-                    await api.upsertTGChannel({
-                      chatRef: tgChatRef.trim(),
-                      title: tgTitle.trim(),
-                      driveTags: Array.from(tgTags),
-                      priority: Number(tgPriority) || 100,
-                      enabled: tgEnabled,
-                    })
-                    setTgChatRef('')
-                    setTgTitle('')
-                    await loadTGChannels()
-                    toast.success('TG 频道已保存')
-                  } catch (e: any) {
-                    toast.error(e.message)
-                  } finally {
-                    setSavingTg(false)
-                  }
-                }}
-              >
-                <IconPlus className="h-3.5 w-3.5" /> {savingTg ? '保存中...' : '加入频道池'}
-              </KButton>
+              <div className="flex items-center gap-2">
+                {tgEditingId && (
+                  <KButton
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setTgEditingId(null)
+                      setTgChatRef('')
+                      setTgTitle('')
+                      setTgPriority('100')
+                      setTgTags(new Set(['guangya', '123', 'magnet']))
+                      setTgEnabled(true)
+                    }}
+                  >
+                    取消编辑
+                  </KButton>
+                )}
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  disabled={savingTg}
+                  onClick={async () => {
+                    if (!tgChatRef.trim()) {
+                      toast.error('请填写频道用户名或 ID')
+                      return
+                    }
+                    if (!backendOnline) {
+                      toast.info('离线演示模式下跳过保存')
+                      return
+                    }
+                    const prioVal = tgPriority.trim() === '' ? 100 : Math.max(0, Number(tgPriority))
+                    if (!Number.isFinite(prioVal)) {
+                      toast.error('优先级需为非负数字')
+                      return
+                    }
+                    setSavingTg(true)
+                    try {
+                      await api.upsertTGChannel({
+                        ...(tgEditingId ? { id: tgEditingId } : {}),
+                        chatRef: tgChatRef.trim(),
+                        title: tgTitle.trim(),
+                        driveTags: Array.from(tgTags),
+                        priority: prioVal,
+                        enabled: tgEnabled,
+                      })
+                      setTgEditingId(null)
+                      setTgChatRef('')
+                      setTgTitle('')
+                      setTgPriority('100')
+                      await loadTGChannels()
+                      toast.success('TG 频道已保存')
+                    } catch (e: any) {
+                      toast.error(e.message)
+                    } finally {
+                      setSavingTg(false)
+                    }
+                  }}
+                >
+                  <IconPlus className="h-3.5 w-3.5" /> {savingTg ? '保存中...' : tgEditingId ? '保存修改' : '加入频道池'}
+                </KButton>
+              </div>
             </div>
           </div>
 
@@ -1023,6 +1060,7 @@ export function SubscriptionsView() {
                       title="编辑频道"
                       aria-label={`编辑频道 ${ch.chatRef}`}
                       onClick={() => {
+                        setTgEditingId(ch.id)
                         setTgChatRef(ch.chatRef)
                         setTgTitle(ch.title || '')
                         setTgPriority(String(ch.priority ?? 100))

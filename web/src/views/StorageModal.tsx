@@ -699,7 +699,13 @@ export function StorageModal() {
             />
 
             {p123Tab === 'password' ? (
-              <div className="space-y-3">
+              <form
+                onSubmit={e => {
+                  e.preventDefault()
+                  void handlePan123PasswordLogin()
+                }}
+                className="space-y-3"
+              >
                 <KInput
                   value={user}
                   onChange={e => setUser(e.target.value)}
@@ -719,17 +725,17 @@ export function StorageModal() {
                   </div>
                 )}
                 <KButton
+                  type="submit"
                   variant="primary"
                   className="w-full"
                   disabled={p123LoginBusy || saving}
-                  onClick={() => void handlePan123PasswordLogin()}
                 >
                   {p123LoginBusy || saving ? '登录中...' : isEditing ? '验证重新登录' : '登录并添加'}
                 </KButton>
-              </div>
+              </form>
             ) : (
               <div className="flex flex-col items-center gap-3 py-2 text-center">
-                <div className="relative grid h-48 w-48 place-items-center rounded-xl border border-border bg-white p-2 shadow-sm">
+                <div className={cn('relative grid h-48 w-48 place-items-center rounded-xl border border-border p-2 shadow-sm', qrImage ? 'bg-white' : 'bg-subtle')}>
                   {qrImage ? (
                     <img src={qrImage} alt="123 云盘登录二维码" className="h-full w-full rounded-md object-contain" />
                   ) : (
@@ -751,7 +757,7 @@ export function StorageModal() {
                   {qrStatus === 'authorized' && <IconCheck className="h-4 w-4" />}
                   <span>{qrMessage || '请使用 123 云盘 App 或微信扫一扫'}</span>
                 </div>
-                <KButton variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('pan123')}>
+                <KButton type="button" variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('pan123')}>
                   <IconRefresh className={cn('h-3.5 w-3.5', qrBusy && 'animate-spin')} />
                   刷新二维码
                 </KButton>
@@ -808,7 +814,7 @@ export function StorageModal() {
 
                 {gyTab === 'qr' ? (
                   <div className="flex flex-col items-center gap-3 py-2 text-center">
-                    <div className="relative grid h-48 w-48 place-items-center rounded-xl border border-border bg-white p-2 shadow-sm">
+                    <div className={cn('relative grid h-48 w-48 place-items-center rounded-xl border border-border p-2 shadow-sm', qrImage ? 'bg-white' : 'bg-subtle')}>
                       {qrImage ? (
                         <img src={qrImage} alt="光鸭云盘登录二维码" className="h-full w-full rounded-md object-contain" />
                       ) : (
@@ -828,13 +834,20 @@ export function StorageModal() {
                       {qrStatus === 'authorized' && <IconCheck className="h-4 w-4" />}
                       <span>{qrMessage || '请使用光鸭云盘 App 扫一扫'}</span>
                     </div>
-                    <KButton variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('guangya')}>
+                    <KButton type="button" variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('guangya')}>
                       <IconRefresh className={cn('h-3.5 w-3.5', qrBusy && 'animate-spin')} />
                       刷新二维码
                     </KButton>
                   </div>
                 ) : (
-                  <div className="space-y-3">
+                  <form
+                    onSubmit={e => {
+                      e.preventDefault()
+                      if (!gyVerificationID) return
+                      void handleGuangyaVerifySMS()
+                    }}
+                    className="space-y-3"
+                  >
                     <div className="flex gap-2">
                       <KInput
                         className="min-w-0 flex-1"
@@ -843,6 +856,7 @@ export function StorageModal() {
                         placeholder="请输入手机号（自动补 +86）"
                       />
                       <KButton
+                        type="button"
                         variant="outline"
                         disabled={gySmsBusy || gySmsCooldown > 0}
                         onClick={() => void handleGuangyaSendSMS()}
@@ -868,14 +882,14 @@ export function StorageModal() {
                       </div>
                     )}
                     <KButton
+                      type="submit"
                       variant="primary"
                       className="w-full"
                       disabled={gySmsBusy || saving || !gyVerificationID}
-                      onClick={() => void handleGuangyaVerifySMS()}
                     >
                       {gySmsBusy || saving ? '登录中...' : isEditing ? '验证重新登录' : '登录并添加'}
                     </KButton>
-                  </div>
+                  </form>
                 )}
               </>
             ) : (

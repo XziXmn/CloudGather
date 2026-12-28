@@ -251,11 +251,12 @@ export function SettingsView() {
     action: () => void | Promise<void>
   }>(null)
 
-  const [globalCleanup, setGlobalCleanup] = useState(true)
+  const [globalCleanup, setGlobalCleanup] = useState(Boolean(systemSettings.globalCleanup ?? true))
   const [authEnabled, setAuthEnabled] = useState(Boolean(systemSettings.authEnabled))
   const [pingingId, setPingingId] = useState<string | null>(null)
   const [savingMw, setSavingMw] = useState(false)
   const [savingSection, setSavingSection] = useState<string | null>(null)
+  const [exportingDiag, setExportingDiag] = useState(false)
   const [refreshingStats, setRefreshingStats] = useState(false)
   const [clearingScope, setClearingScope] = useState<'image' | 'subtitle' | null>(null)
   const [testingMsId, setTestingMsId] = useState<string | null>(null)
@@ -590,9 +591,18 @@ export function SettingsView() {
                 {storages.map(s => (
                   <div
                     key={s.id}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => openEditStorage(s)}
+                    onKeyDown={e => {
+                      if (e.target !== e.currentTarget) return
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        openEditStorage(s)
+                      }
+                    }}
                     className={cn(
-                      'task-card flex cursor-pointer flex-col gap-3 p-4',
+                      'task-card flex cursor-pointer flex-col gap-3 p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
                       s.status === 'offline' && 'border-[hsl(var(--warning)/0.45)]',
                     )}
                   >
@@ -1765,7 +1775,27 @@ export function SettingsView() {
                       }
                     }}
                   />
-                  <SwitchRow title="可复核自动清源总开关" desc="控制延迟清理队列是否自动执行到期删除" checked={globalCleanup} onCheckedChange={setGlobalCleanup} />
+                  <SwitchRow
+                    title="可复核自动清源总开关"
+                    desc="控制延迟清理队列是否自动执行到期删除"
+                    checked={globalCleanup}
+                    onCheckedChange={async v => {
+                      const prev = globalCleanup
+                      setGlobalCleanup(v)
+                      if (backendOnline) {
+                        try {
+                          setSystemSettings(await api.saveSettings({ globalCleanup: v }))
+                          toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
+                        } catch (e: any) {
+                          setGlobalCleanup(prev)
+                          toast.error(e.message)
+                        }
+                      } else {
+                        setSystemSettings({ ...systemSettings, globalCleanup: v })
+                        toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
+                      }
+                    }}
+                  />
                 </div>
                 <div className="h-px bg-border" />
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -1897,6 +1927,17 @@ export function SettingsView() {
                     size="sm"
                     disabled={savingSection === 'sub_notify'}
                     onClick={async () => {
+                      const checkUrls: Array<[string, string]> = [
+                        ['TG 检索桥接地址', tgBridgeUrl.trim()],
+                        ['通用 Webhook 通知地址', notifyWebhookUrl.trim()],
+                        ['Muse 通知服务地址', notifyMuseUrl.trim()],
+                      ]
+                      for (const [label, val] of checkUrls) {
+                        if (val && !/^https?:\/\/\S+$/i.test(val)) {
+                          toast.error(`${label} 格式无效，请填写以 http:// 或 https:// 开头的完整地址`)
+                          return
+                        }
+                      }
                       const patch: Record<string, any> = {
                         tgBridgeUrl: tgBridgeUrl.trim(),
                         hgemeScriptPath: hgemeScriptPath.trim(),
@@ -2174,13 +2215,14 @@ export function SettingsView() {
                 <div className="flex justify-end">
                   <KButton
                     variant="outline"
+                    disabled={exportingDiag}
                     onClick={() => {
+                      if (exportingDiag) return
                       if (backendOnline) {
+                        setExportingDiag(true)
                         void (async () => {
                           try {
-                            const resp = await fetch('/api/v2/diagnostics')
-                            if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-                            const blob = await resp.blob()
+                            const blob = await api.fetchBlob('/api/v2/diagnostics')
                             const url = URL.createObjectURL(blob)
                             const a = document.createElement('a')
                             a.href = url
@@ -2192,6 +2234,8 @@ export function SettingsView() {
                             toast.success('已导出脱敏诊断包')
                           } catch (e: any) {
                             toast.error(`导出失败：${e?.message || '请稍后重试'}`)
+                          } finally {
+                            setExportingDiag(false)
                           }
                         })()
                       } else {
@@ -2199,7 +2243,7 @@ export function SettingsView() {
                       }
                     }}
                   >
-                    <IconDownload className="h-4 w-4" /> 导出脱敏诊断包
+                    <IconDownload className="h-4 w-4" /> {exportingDiag ? '导出中...' : '导出脱敏诊断包'}
                   </KButton>
                 </div>
               </div>
