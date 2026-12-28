@@ -501,7 +501,11 @@ func RunMetadataScrape(
 	if !hasProxyOverride || rawProxyOverride == nil {
 		proxyOverride = ""
 	}
-	proxyChanged := proxyOverride != "" && proxyOverride != strings.TrimSpace(sys.ProxyURL)
+	normProxy := func(u string) string {
+		return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	}
+	// Only isolate system scraper keys when an existing system proxy is replaced by a different proxy URL.
+	proxyChanged := strings.TrimSpace(sys.ProxyURL) != "" && proxyOverride != "" && normProxy(proxyOverride) != normProxy(sys.ProxyURL)
 	proxyURL := sys.ProxyURL
 	if proxyOverride != "" {
 		proxyURL = proxyOverride

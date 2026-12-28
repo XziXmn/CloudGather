@@ -94,6 +94,16 @@ func (s *Server) registerCloudOpsBusOps() {
 
 /* ---------------- Interactive Cloud Auth REST Handlers ---------------- */
 
+func rejectAuthBaseOverride(extra map[string]string) error {
+	for k := range extra {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "login_api_base", "account_base", "api_base", "web_api_base", "external_share_url":
+			return fmt.Errorf("安全保护：禁止通过登录接口覆盖认证基址（%s）", k)
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -107,6 +117,10 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
+		return
+	}
+	if err := rejectAuthBaseOverride(in.Extra); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	prov, ok := storage.GetAuthProvider("pan123")
@@ -149,6 +163,10 @@ func (s *Server) handleAuthGuangyaSMSSend(w http.ResponseWriter, r *http.Request
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeResult(w, nil, err)
+		return
+	}
+	if err := rejectAuthBaseOverride(in.Extra); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	prov, ok := storage.GetAuthProvider("guangya")
@@ -195,6 +213,10 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 	}
 	if in.DeviceID != "" {
 		extra["device_id"] = in.DeviceID
+	}
+	if err := rejectAuthBaseOverride(extra); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	res, err := prov.VerifySMSLogin(r.Context(), in.Phone, in.Code, extra)
 	if err != nil {

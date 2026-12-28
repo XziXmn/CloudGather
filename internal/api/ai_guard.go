@@ -58,6 +58,8 @@ func isProtectedOutboundKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
 		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url",
+		"webhookurl", "webhook_url", "webhookurls", "notifywebhookurl", "notify_webhook_url",
+		"notifymuseurl", "notify_muse_url", "tgbridgeurl", "tg_bridge_url",
 		"host", "endpoint", "baseurl", "base_url", "url", "upstream":
 		return true
 	}
@@ -106,6 +108,23 @@ func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 			}
 			continue
 		}
+		if arr, ok := v.([]any); ok {
+			var prevArr []any
+			if prev != nil {
+				for pk, pv := range prev {
+					if strings.EqualFold(pk, k) {
+						if pa, ok2 := pv.([]any); ok2 {
+							prevArr = pa
+						}
+						break
+					}
+				}
+			}
+			if err := validateSafeSliceForAI(arr, prevArr, label, k); err != nil {
+				return err
+			}
+			continue
+		}
 		if !isProtectedOutboundKey(k) {
 			continue
 		}
@@ -113,15 +132,55 @@ func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 		if v != nil {
 			nextVal = strings.TrimSpace(fmt.Sprint(v))
 		}
-		lowNext := strings.ToLower(nextVal)
-		if nextVal == "" || strings.Contains(lowNext, "<redacted>") || strings.HasPrefix(lowNext, "[redacted") {
+		if nextVal == "" {
 			continue
 		}
 		prevVal, _ := findPrevKeyCI(prev, k)
-		if prevVal != "" && (nextVal == prevVal || nextVal == store.SanitizeURLSecrets(prevVal)) {
+		if prevVal != "" && (nextVal == prevVal || nextVal == store.SanitizeURLSecrets(prevVal) || nextVal == store.SanitizeEndpointURL(prevVal)) {
 			continue
 		}
 		return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入%s（%s）", label, k)
+	}
+	return nil
+}
+
+func validateSafeSliceForAI(cur, prev []any, label, key string) error {
+	for i, elem := range cur {
+		if sub, ok := elem.(map[string]any); ok {
+			var prevSub map[string]any
+			if i < len(prev) {
+				if pm, ok2 := prev[i].(map[string]any); ok2 {
+					prevSub = pm
+				}
+			}
+			if err := validateSafeMapForAI(sub, prevSub, label); err != nil {
+				return err
+			}
+		} else if nested, ok := elem.([]any); ok {
+			var prevNested []any
+			if i < len(prev) {
+				if pa, ok2 := prev[i].([]any); ok2 {
+					prevNested = pa
+				}
+			}
+			if err := validateSafeSliceForAI(nested, prevNested, label, key); err != nil {
+				return err
+			}
+		} else if isProtectedOutboundKey(key) && elem != nil {
+			s := strings.TrimSpace(fmt.Sprint(elem))
+			if s != "" {
+				matched := false
+				if i < len(prev) && prev[i] != nil {
+					ps := strings.TrimSpace(fmt.Sprint(prev[i]))
+					if ps != "" && (s == ps || s == store.SanitizeURLSecrets(ps) || s == store.SanitizeEndpointURL(ps)) {
+						matched = true
+					}
+				}
+				if !matched {
+					return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入%s（%s）", label, key)
+				}
+			}
+		}
 	}
 	return nil
 }

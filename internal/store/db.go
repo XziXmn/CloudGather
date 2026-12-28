@@ -51,6 +51,7 @@ type DB struct {
 	sysCacheMu    sync.RWMutex
 	sysCache      SystemSettings
 	sysCacheValid bool
+	sysCacheGen   uint64
 	root          *DB
 	sysDirty      bool
 }
@@ -381,6 +382,7 @@ func (d *DB) Close() error {
 	}
 	if d.tx == nil {
 		d.FlushMcpUsage()
+		_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
 	}
 	return d.sql.Close()
 }
@@ -558,7 +560,7 @@ func MaskExtra(extra map[string]any) map[string]any {
 			continue
 		}
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "notifywebhookurl" || lk == "notify_webhook_url" || lk == "notifymuseurl" || lk == "notify_muse_url" {
+		if lk == "notifywebhookurl" || lk == "notify_webhook_url" || lk == "notifymuseurl" || lk == "notify_muse_url" || lk == "external_share_url" {
 			if s, ok := v.(string); ok && s != "" {
 				out[k] = SanitizeEndpointURL(s)
 				continue
@@ -567,7 +569,8 @@ func MaskExtra(extra map[string]any) map[string]any {
 		if strings.Contains(lk, "proxyurl") || lk == "proxy_url" ||
 			lk == "aibaseurl" || lk == "ai_base_url" ||
 			lk == "host" || lk == "endpoint" || lk == "baseurl" || lk == "base_url" ||
-			lk == "upstream" || lk == "tgbridgeurl" || lk == "tg_bridge_url" {
+			lk == "upstream" || lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
+			lk == "api_base" || lk == "account_base" || lk == "web_api_base" || lk == "login_api_base" {
 			if s, ok := v.(string); ok && s != "" {
 				out[k] = SanitizeURLSecrets(s)
 				continue
@@ -615,6 +618,12 @@ func MaskPipelineSecrets(p Pipeline) Pipeline {
 			wfCopy.Nodes = nodes
 		}
 		p.Workflow = &wfCopy
+	}
+	if p.Strm.CustomBase != "" {
+		p.Strm.CustomBase = SanitizeURLSecrets(p.Strm.CustomBase)
+	}
+	if p.Strm.OverrideServer != "" {
+		p.Strm.OverrideServer = SanitizeURLSecrets(p.Strm.OverrideServer)
 	}
 	return p
 }
@@ -675,7 +684,9 @@ func isURLSecretKey(k string) bool {
 		lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
 		lk == "notifywebhookurl" || lk == "notify_webhook_url" ||
 		lk == "notifymuseurl" || lk == "notify_muse_url" ||
-		lk == "endpoint" || lk == "baseurl" || lk == "base_url"
+		lk == "endpoint" || lk == "baseurl" || lk == "base_url" ||
+		lk == "api_base" || lk == "account_base" || lk == "web_api_base" ||
+		lk == "login_api_base" || lk == "external_share_url"
 }
 
 func shouldPreserveURL(prevVal, curVal string) bool {
@@ -729,6 +740,44 @@ func MergeExtraSecretsRecursive(prev, cur map[string]any) map[string]any {
 		if !exists || cv == nil || isRedactedPlaceholder(fmt.Sprint(cv)) {
 			out[k] = pv
 		}
+	}
+	// Never persist dangling "<redacted>" URL placeholders when no previous URL existed.
+	for k, v := range out {
+		if isURLSecretKey(k) {
+			if sv, ok := v.(string); ok && (strings.Contains(strings.ToLower(sv), "<redacted>") || strings.Contains(strings.ToLower(sv), "[redacted")) {
+				if prev == nil {
+					out[k] = ""
+				} else if _, hadPrev := prev[k]; !hadPrev {
+					out[k] = ""
+				}
+			}
+		}
+	}
+	return out
+}
+
+// stripRedactedExtraValues removes redacted placeholders from a fresh extra map while keeping newly entered plaintext credentials.
+func stripRedactedExtraValues(cur map[string]any) map[string]any {
+	if cur == nil {
+		return nil
+	}
+	out := make(map[string]any, len(cur))
+	for k, v := range cur {
+		if sub, ok := v.(map[string]any); ok {
+			out[k] = stripRedactedExtraValues(sub)
+			continue
+		}
+		if sv, ok := v.(string); ok {
+			low := strings.ToLower(strings.TrimSpace(sv))
+			if isSensitiveKey(k) && isRedactedPlaceholder(sv) {
+				continue
+			}
+			if isURLSecretKey(k) && (strings.Contains(low, "<redacted>") || strings.Contains(low, "[redacted")) {
+				out[k] = ""
+				continue
+			}
+		}
+		out[k] = v
 	}
 	return out
 }
@@ -909,10 +958,12 @@ func (d *DB) InvalidateSystemSettingsCache() {
 	}
 	d.sysCacheMu.Lock()
 	d.sysCacheValid = false
+	d.sysCacheGen++
 	d.sysCacheMu.Unlock()
 }
 
 func (d *DB) GetSystemSettings() (SystemSettings, error) {
+	var startGen uint64
 	if d.tx == nil {
 		d.sysCacheMu.RLock()
 		if d.sysCacheValid {
@@ -920,6 +971,7 @@ func (d *DB) GetSystemSettings() (SystemSettings, error) {
 			d.sysCacheMu.RUnlock()
 			return cloneSystemSettings(cached), nil
 		}
+		startGen = d.sysCacheGen
 		d.sysCacheMu.RUnlock()
 	}
 	out := DefaultSystemSettings()
@@ -950,23 +1002,50 @@ func (d *DB) GetSystemSettings() (SystemSettings, error) {
 	}
 	if d.tx == nil {
 		d.sysCacheMu.Lock()
-		d.sysCache = cloneSystemSettings(out)
-		d.sysCacheValid = true
+		if d.sysCacheGen == startGen {
+			d.sysCache = cloneSystemSettings(out)
+			d.sysCacheValid = true
+		}
 		d.sysCacheMu.Unlock()
 	}
-	return out, nil
+	return cloneSystemSettings(out), nil
+}
+
+func cloneStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	cp := make([]string, len(in))
+	copy(cp, in)
+	return cp
+}
+
+func clonePathMappings(in []PathMapping) []PathMapping {
+	if in == nil {
+		return nil
+	}
+	cp := make([]PathMapping, len(in))
+	copy(cp, in)
+	return cp
 }
 
 func cloneSystemSettings(s SystemSettings) SystemSettings {
-	if s.MediaExts != nil {
-		cp := make([]string, len(s.MediaExts))
-		copy(cp, s.MediaExts)
-		s.MediaExts = cp
-	}
-	if s.CopyExts != nil {
-		cp := make([]string, len(s.CopyExts))
-		copy(cp, s.CopyExts)
-		s.CopyExts = cp
+	s.MediaExts = cloneStringSlice(s.MediaExts)
+	s.CopyExts = cloneStringSlice(s.CopyExts)
+	s.SubExts = cloneStringSlice(s.SubExts)
+	s.ImgExts = cloneStringSlice(s.ImgExts)
+	s.NfoExts = cloneStringSlice(s.NfoExts)
+	s.OtherExts = cloneStringSlice(s.OtherExts)
+	s.Cd2Mappings = clonePathMappings(s.Cd2Mappings)
+	s.MpMappings = clonePathMappings(s.MpMappings)
+	if s.DefaultSubscribeConfigs != nil {
+		cpMap := make(map[string]DefaultSubscribeConfig, len(s.DefaultSubscribeConfigs))
+		for k, v := range s.DefaultSubscribeConfigs {
+			v.FilterGroupIDs = cloneStringSlice(v.FilterGroupIDs)
+			v.SourceSites = cloneStringSlice(v.SourceSites)
+			cpMap[k] = v
+		}
+		s.DefaultSubscribeConfigs = cpMap
 	}
 	return s
 }

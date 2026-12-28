@@ -710,6 +710,7 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 					}
 					_ = tmpF.Sync()
 					_ = tmpF.Close()
+					_ = os.Chmod(tmpPath, 0o644)
 					if rerr := os.Rename(tmpPath, coverPath); rerr != nil {
 						_ = os.Remove(tmpPath)
 					}
@@ -782,6 +783,7 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if rerr != nil || len(data) == 0 || detectArtworkExt(data, "", tmpPath) == "" {
 		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
 	}
+	_ = os.Chmod(tmpPath, 0o644)
 	if err := os.Rename(tmpPath, coverPath); err != nil {
 		return "", false, err
 	}

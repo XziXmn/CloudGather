@@ -31,11 +31,13 @@ type SubscriptionHooks struct {
 type Scheduler struct {
 	db          *store.DB
 	runner      *Runner
+	reloadMu    sync.Mutex
 	mu          sync.Mutex
+	started     bool
 	stopped     bool
 	cron        *cron.Cron
 	watchCancel context.CancelFunc
-	watchWG     sync.WaitGroup
+	watchWG     *sync.WaitGroup
 	ctx         context.Context
 	cancel      context.CancelFunc
 	subHooks    *SubscriptionHooks
@@ -55,19 +57,35 @@ func NewScheduler(db *store.DB, runner *Runner) *Scheduler {
 
 // Start launches the scheduler using current DB pipelines and system toggle.
 func (s *Scheduler) Start(parent context.Context) error {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.watchCancel != nil {
-		s.watchCancel()
-		s.watchCancel = nil
-	}
+	oldCancel := s.watchCancel
+	oldWG := s.watchWG
+	s.watchCancel = nil
+	s.watchWG = nil
 	if s.cancel != nil {
 		s.cancel()
 	}
-	if s.cron != nil {
-		s.cron.Stop()
+	oldCron := s.cron
+	s.cron = nil
+	s.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
 	}
+	if oldCron != nil {
+		<-oldCron.Stop().Done()
+	}
+	if oldWG != nil {
+		oldWG.Wait()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.stopped = false
+	s.started = true
 	s.ctx, s.cancel = context.WithCancel(parent)
 	s.cron = cron.New()
 	if err := s.reloadLocked(); err != nil {
@@ -77,24 +95,33 @@ func (s *Scheduler) Start(parent context.Context) error {
 	return nil
 }
 
-// Reload refreshes all active Cron jobs and watchers.
+// Reload refreshes all active Cron jobs and watchers (no-op before Start or after Stop).
 func (s *Scheduler) Reload() error {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.mu.Lock()
-	if s.stopped {
+	if !s.started || s.stopped {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.watchCancel != nil {
-		s.watchCancel()
-		s.watchCancel = nil
-	}
+	oldCancel := s.watchCancel
+	oldWG := s.watchWG
+	s.watchCancel = nil
+	s.watchWG = nil
 	s.mu.Unlock()
-	// Wait for old watchers outside s.mu to avoid deadlocking watcher callbacks that call Scheduler/DB.
-	s.watchWG.Wait()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	// Wait for the previous watcher generation outside s.mu using its own WaitGroup (no reuse race).
+	if oldWG != nil {
+		oldWG.Wait()
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
+	if !s.started || s.stopped {
 		return nil
 	}
 	if s.ctx == nil {
@@ -125,7 +152,9 @@ func (s *Scheduler) reloadLocked() error {
 	}
 	wCtx, wCancel := context.WithCancel(s.ctx)
 	runCtx := s.ctx
+	wg := &sync.WaitGroup{}
 	s.watchCancel = wCancel
+	s.watchWG = wg
 	for _, p := range pipelines {
 		if !p.Enabled {
 			continue
@@ -144,9 +173,9 @@ func (s *Scheduler) reloadLocked() error {
 				if dir, serr := storage.SafeJoin(st.Config.RootPath, p.SrcPath); serr == nil {
 					pid := p.ID
 					pName := p.Name
-					s.watchWG.Add(1)
+					wg.Add(1)
 					go func() {
-						defer s.watchWG.Done()
+						defer wg.Done()
 						warned := false
 						for {
 							if wCtx.Err() != nil {
@@ -248,12 +277,16 @@ func (s *Scheduler) reloadLocked() error {
 
 // Stop halts cron jobs and watchers cleanly and waits for in-flight cron callbacks.
 func (s *Scheduler) Stop() {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.mu.Lock()
 	s.stopped = true
-	if s.watchCancel != nil {
-		s.watchCancel()
-		s.watchCancel = nil
-	}
+	s.started = false
+	oldCancel := s.watchCancel
+	oldWG := s.watchWG
+	s.watchCancel = nil
+	s.watchWG = nil
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
@@ -261,6 +294,9 @@ func (s *Scheduler) Stop() {
 	c := s.cron
 	s.cron = nil
 	s.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 	if c != nil {
 		done := c.Stop()
 		select {
@@ -268,14 +304,16 @@ func (s *Scheduler) Stop() {
 		case <-time.After(3 * time.Second):
 		}
 	}
-	wgDone := make(chan struct{})
-	go func() {
-		s.watchWG.Wait()
-		close(wgDone)
-	}()
-	select {
-	case <-wgDone:
-	case <-time.After(3 * time.Second):
+	if oldWG != nil {
+		wgDone := make(chan struct{})
+		go func() {
+			oldWG.Wait()
+			close(wgDone)
+		}()
+		select {
+		case <-wgDone:
+		case <-time.After(3 * time.Second):
+		}
 	}
 }
 

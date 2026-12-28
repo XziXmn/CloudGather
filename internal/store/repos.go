@@ -142,8 +142,7 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 					return strings.TrimRight(strings.TrimSpace(strings.ToLower(u)), "/")
 				}
 				hostChanged := normOrigin(prev.Config.Host) != normOrigin(s.Config.Host) ||
-					(normOrigin(prev.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != normOrigin(prev.Config.PublicURL)) ||
-					(normOrigin(prev.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) == "")
+					(normOrigin(prev.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != normOrigin(prev.Config.PublicURL))
 				if !hostChanged {
 					if isRedactedPlaceholder(s.Config.Password) {
 						s.Config.Password = prev.Config.Password
@@ -153,7 +152,8 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 					}
 					s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
 				} else {
-					// Security: when target host/publicURL changes, never carry over old credentials.
+					// Security: when target host/publicURL changes, never carry over old credentials,
+					// but preserve newly entered plaintext credentials submitted alongside the new host.
 					if isRedactedPlaceholder(s.Config.Password) {
 						s.Config.Password = ""
 					}
@@ -161,7 +161,7 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 						s.Config.Token = ""
 					}
 					if s.Config.Extra != nil {
-						s.Config.Extra = MaskExtra(s.Config.Extra)
+						s.Config.Extra = stripRedactedExtraValues(s.Config.Extra)
 					}
 				}
 			}

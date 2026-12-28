@@ -174,8 +174,13 @@ func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) (err e
 		return fmt.Errorf("该操作已撤销，无需重复操作")
 	}
 	requiredPerm := PermClean
-	if op, ok := r.Get(entry.OperationID); ok && op.Perm != "" {
-		requiredPerm = op.Perm
+	if op, ok := r.Get(entry.OperationID); ok {
+		if op.HumanOnly && p.Kind != "human" && p.Kind != "system" {
+			return fmt.Errorf("安全保护：禁止 AI 客户端撤销仅限人类管理的操作「%s」", entry.OperationID)
+		}
+		if op.Perm != "" {
+			requiredPerm = op.Perm
+		}
 	} else if entry.OperationID == "pipeline.delete" || entry.OperationID == "storage.delete" {
 		requiredPerm = PermConfig
 	}

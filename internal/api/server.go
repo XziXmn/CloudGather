@@ -36,6 +36,7 @@ const AppVersion = "v2.0.0-beta.5"
 
 type loginFailState struct {
 	count       int
+	inflight    int
 	lockedUntil time.Time
 	lastFailAt  time.Time
 }
@@ -53,16 +54,18 @@ type Server struct {
 	AuthSess    *storage.AuthSessionManager
 	DataDir     string
 	WebFS       fs.FS
+	Headless    bool
 
 	sseMu        sync.Mutex
 	sseSubs      map[chan string]struct{}
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 
-	sessMu     sync.Mutex
-	sessions   map[string]time.Time
-	loginMu    sync.Mutex
-	loginFails map[string]loginFailState
+	sessMu         sync.Mutex
+	sessions       map[string]time.Time
+	loginMu        sync.Mutex
+	loginFails     map[string]loginFailState
+	loginVerifySem chan struct{}
 
 	mwMu           sync.Mutex
 	settingsMu     sync.Mutex
@@ -82,6 +85,9 @@ type posterCacheEntry struct {
 	expiresAt   time.Time
 }
 
+// SetHeadless disables listening socket side effects (for cli/mcp companion processes).
+func (s *Server) SetHeadless(v bool) { s.Headless = v }
+
 // BeginShutdown closes shutdownCh so active SSE streams disconnect immediately on shutdown.
 func (s *Server) BeginShutdown() {
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
@@ -98,8 +104,9 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 		WebFS:      webFS,
 		sseSubs:    make(map[chan string]struct{}),
 		shutdownCh: make(chan struct{}),
-		sessions:   make(map[string]time.Time),
-		loginFails: make(map[string]loginFailState),
+		sessions:       make(map[string]time.Time),
+		loginFails:     make(map[string]loginFailState),
+		loginVerifySem: make(chan struct{}, 4),
 	}
 	s.MediaWarp.SetCacheDir(filepath.Join(dataDir, "mediawarp-cache"))
 	if mw, err := db.GetMediaWarpSettings(); err == nil {
@@ -108,7 +115,11 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
 	s.SubEngine = sub.NewEngine(db, s.Runner, func(st store.Storage) (storage.Driver, error) {
-		return storage.OpenDriverWithPersist(st, s.makeTokenPersistFunc(st.ID))
+		return storage.OpenDriverWithDB(db, st, func(sid string) {
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(sid)
+			}
+		})
 	})
 	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
 		CheckDue:      s.SubEngine.RunDueChecks,
@@ -278,11 +289,20 @@ func (s *Server) registerBusOps() {
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &prev); err != nil {
 			return err
 		}
+		if p.Kind != "human" && p.Kind != "system" {
+			sys, _ := s.DB.GetSystemSettings()
+			if err := s.validatePipelineOutboundForAI(prev, nil, sys); err != nil {
+				return fmt.Errorf("安全保护：禁止 AI 客户端撤销复活包含受保护出站配置的任务：%w", err)
+			}
+		}
 		_, err := s.DB.SavePipeline(prev)
 		_ = s.Scheduler.Reload()
 		return err
 	})
 	s.Bus.RegisterRollback("storage.delete", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		if p.Kind != "human" && p.Kind != "system" {
+			return fmt.Errorf("安全保护：禁止 AI 客户端撤销恢复已删除的存储连接")
+		}
 		var prev store.Storage
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &prev); err != nil {
 			return err
@@ -627,10 +647,14 @@ func (s *Server) Handler() http.Handler {
 	return withCORS(withBodyLimit(s.withAuth(mux)))
 }
 
-func sameOriginHost(origin, reqHost string) bool {
+func sameOriginHost(origin, reqHost string, reqIsHTTPS bool) bool {
 	u, err := url.Parse(strings.TrimSpace(origin))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
+	}
+	reqScheme := "http"
+	if reqIsHTTPS {
+		reqScheme = "https"
 	}
 	norm := func(h, scheme string) string {
 		host, port, err := net.SplitHostPort(h)
@@ -644,10 +668,10 @@ func sameOriginHost(origin, reqHost string) bool {
 		}
 		return strings.ToLower(strings.Trim(host, "[]")) + ":" + port
 	}
-	return norm(u.Host, u.Scheme) == norm(reqHost, u.Scheme)
+	return u.Scheme == reqScheme && norm(u.Host, u.Scheme) == norm(reqHost, reqScheme)
 }
 
-func isAllowedOrigin(origin, reqHost string) bool {
+func isAllowedOrigin(origin, reqHost string, reqIsHTTPS bool) bool {
 	if extra := strings.TrimSpace(os.Getenv("CIRRO_CORS_ORIGINS")); extra != "" {
 		normO := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
 		for _, item := range strings.Split(extra, ",") {
@@ -656,23 +680,25 @@ func isAllowedOrigin(origin, reqHost string) bool {
 			}
 		}
 	}
-	return sameOriginHost(origin, reqHost)
+	return sameOriginHost(origin, reqHost, reqIsHTTPS)
 }
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/v2/")
+		isMCP := strings.HasPrefix(r.URL.Path, "/mcp")
 		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
-		if origin != "" && !strings.HasPrefix(r.URL.Path, "/mcp") && !strings.HasPrefix(r.URL.Path, "/webhook/") {
+		reqHTTPS := r.TLS != nil
+		if origin != "" && !strings.HasPrefix(r.URL.Path, "/webhook/") {
 			w.Header().Add("Vary", "Origin")
-			allowed := isAllowedOrigin(origin, r.Host)
+			allowed := isAllowedOrigin(origin, r.Host, reqHTTPS)
 			if allowed {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			} else if isAPI && isMutating {
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			} else if isAPI && isMutating && !isMCP {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "禁止跨站请求"})
 				return
 			}
@@ -754,6 +780,10 @@ func readJSONOptional(r *http.Request, dst any) error {
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	fl, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -829,23 +859,15 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	hasTgIngestSecret := sys.TgIngestSecret != ""
 	hasNotifyTgToken := sys.NotifyTGBotToken != ""
 	hasAdminPass := sys.AdminPassword != ""
-	sys.AdminPassword = ""
-	sys.TmdbAPIKey = ""
-	sys.BangumiToken = ""
-	sys.FanartAPIKey = ""
-	sys.MetaAIAPIKey = ""
-	sys.TgBridgeToken = ""
-	sys.TgIngestSecret = ""
-	sys.NotifyTGBotToken = ""
-	sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
+	sys = store.SanitizeSystemSettings(sys, "")
 	mw, _ := s.DB.GetMediaWarpSettings()
-	mwPublic := mw
-	mwPublic.SignSecret = ""
+	mwPublic := sanitizeMediaWarpPublic(mw)
 	assets, _ := s.DB.ListMediaAssets("", "")
 	auditStats, _ := s.DB.GetMediaAssetStats()
 	for i := range servers {
 		servers[i].HasAPIKey = servers[i].APIKey != ""
 		servers[i].APIKey = ""
+		servers[i].Host = store.SanitizeURLSecrets(servers[i].Host)
 	}
 	for i := range plugins {
 		maskPluginItem(&plugins[i])
@@ -1557,12 +1579,24 @@ func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
+func sanitizeMediaWarpPublic(mw store.MediaWarpSettings) store.MediaWarpSettings {
+	mw.SignSecret = ""
+	mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
+	if len(mw.ProxyInstances) > 0 {
+		inst := make([]store.ProxyInstance, len(mw.ProxyInstances))
+		copy(inst, mw.ProxyInstances)
+		for i := range inst {
+			inst[i].Upstream = store.SanitizeURLSecrets(inst[i].Upstream)
+		}
+		mw.ProxyInstances = inst
+	}
+	return mw
+}
+
 func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		mw, _ := s.DB.GetMediaWarpSettings()
-		mwPublic := mw
-		mwPublic.SignSecret = ""
-		writeJSON(w, 200, map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)})
+		writeJSON(w, 200, map[string]any{"settings": sanitizeMediaWarpPublic(mw), "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)})
 		return
 	}
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
@@ -1593,10 +1627,11 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 	}
 	mw, _ := s.DB.GetMediaWarpSettings()
 	s.MediaWarp.ConfigureCaches(mw)
-	proxyErr := s.MediaWarp.SyncProxy()
-	mwPublic := mw
-	mwPublic.SignSecret = ""
-	res := map[string]any{"settings": mwPublic, "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}
+	var proxyErr error
+	if !s.Headless {
+		proxyErr = s.MediaWarp.SyncProxy()
+	}
+	res := map[string]any{"settings": sanitizeMediaWarpPublic(mw), "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}
 	if proxyErr != nil {
 		res["warning"] = proxyErr.Error()
 	}
@@ -1829,15 +1864,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取系统配置失败"})
 			return
 		}
-		sys.AdminPassword = ""
-		sys.TmdbAPIKey = ""
-		sys.BangumiToken = ""
-		sys.FanartAPIKey = ""
-		sys.MetaAIAPIKey = ""
-		sys.TgBridgeToken = ""
-		sys.TgIngestSecret = ""
-		sys.NotifyTGBotToken = ""
-		sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
+		sys = store.SanitizeSystemSettings(sys, "")
 		writeJSON(w, 200, sys)
 		return
 	}
@@ -1874,10 +1901,31 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 					delete(merged, mk)
 				}
 			}
-		} else if strings.EqualFold(k, "proxyUrl") {
+		} else if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") {
 			var strVal string
-			if err := json.Unmarshal(v, &strVal); err == nil && prev.ProxyURL != "" &&
-				(strVal == store.SanitizeURLSecrets(prev.ProxyURL) || strings.Contains(strVal, "<redacted>")) {
+			prevVal := prev.ProxyURL
+			if strings.EqualFold(k, "tgBridgeUrl") {
+				prevVal = prev.TgBridgeURL
+			} else if strings.EqualFold(k, "metaAiBaseUrl") {
+				prevVal = prev.MetaAIBaseURL
+			}
+			if err := json.Unmarshal(v, &strVal); err == nil && prevVal != "" &&
+				(strVal == store.SanitizeURLSecrets(prevVal) || strings.Contains(strVal, "<redacted>")) {
+				continue
+			}
+			for mk := range merged {
+				if strings.EqualFold(mk, k) && mk != k {
+					delete(merged, mk)
+				}
+			}
+		} else if strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") {
+			var strVal string
+			prevVal := prev.NotifyWebhookURL
+			if strings.EqualFold(k, "notifyMuseUrl") {
+				prevVal = prev.NotifyMuseURL
+			}
+			if err := json.Unmarshal(v, &strVal); err == nil && prevVal != "" &&
+				(strVal == store.SanitizeEndpointURL(prevVal) || strings.Contains(strVal, "<redacted>")) {
 				continue
 			}
 			for mk := range merged {
@@ -1981,6 +2029,10 @@ func (s *Server) handleAuthQRStart(w http.ResponseWriter, r *http.Request) {
 		Extra      map[string]string `json:"extra"`
 	}
 	_ = readJSONOptional(r, &in)
+	if err := rejectAuthBaseOverride(in.Extra); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	sess, err := s.AuthSess.StartContext(r.Context(), in.DriverType, in.Name, in.Extra)
 	if err != nil {
 		writeResult(w, nil, err)
@@ -2191,6 +2243,10 @@ func (s *Server) handleMigrateApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	raw, err := engine.ExportDiagnostics(s.DB, AppVersion, s.DataDir)
 	if err != nil {
 		writeResult(w, nil, err)

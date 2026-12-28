@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -82,18 +83,33 @@ func effectiveAllowLoopback(cfg Config) bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
+var (
+	notifyPrefixZeroNet    = netip.MustParsePrefix("0.0.0.0/8")
+	notifyPrefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	notifyPrefixLinkLocal4 = netip.MustParsePrefix("169.254.0.0/16")
+	notifyPrefixLinkLocal6 = netip.MustParsePrefix("fe80::/10")
+	notifyPrefixNAT64      = netip.MustParsePrefix("64:ff9b::/96")
+	notifyAWSMetaV6        = netip.MustParseAddr("fd00:ec2::254")
+)
+
 func isDisallowedNotifyIP(ip net.IP, allowLoopback bool) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	// AWS/GCP/Alibaba cloud metadata IPv6 address (fd00:ec2::254)
-	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 		return true
 	}
-	if !allowLoopback && ip.IsLoopback() {
+	if notifyPrefixZeroNet.Contains(addr) || notifyPrefixCGNAT.Contains(addr) ||
+		notifyPrefixLinkLocal4.Contains(addr) || notifyPrefixLinkLocal6.Contains(addr) ||
+		notifyPrefixNAT64.Contains(addr) || addr == notifyAWSMetaV6 {
+		return true
+	}
+	if !allowLoopback && addr.IsLoopback() {
 		return true
 	}
 	return false
@@ -104,15 +120,45 @@ func validateHTTPURL(raw string, allowLoopback bool) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("仅支持 http/https 协议的通知地址：%s", redactURL(raw))
 	}
-	host := strings.TrimSpace(u.Hostname())
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if host == "" {
 		return fmt.Errorf("通知地址缺少主机名：%s", redactURL(raw))
 	}
-	if !allowLoopback && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("出于安全限制禁止通知元数据地址：%s", redactURL(raw))
+	}
+	if !allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
 		return fmt.Errorf("出于安全限制禁止通知回环地址：%s", redactURL(raw))
 	}
 	if ip := net.ParseIP(host); ip != nil && isDisallowedNotifyIP(ip, allowLoopback) {
 		return fmt.Errorf("出于安全限制禁止通知目标地址：%s", redactURL(raw))
+	}
+	return nil
+}
+
+func validateTargetDNSForProxy(ctx context.Context, raw string, allowLoopback bool) error {
+	if err := validateHTTPURL(raw, allowLoopback); err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if net.ParseIP(host) != nil {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, lerr := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if lerr != nil || len(ips) == 0 {
+		// Allow unresolvable public hostnames through explicit proxy (e.g. api.telegram.org behind local proxy).
+		return nil
+	}
+	for _, ia := range ips {
+		if isDisallowedNotifyIP(ia.IP, allowLoopback) {
+			return fmt.Errorf("出于安全限制禁止经代理通知内网/元数据目标：%s", redactURL(raw))
+		}
 	}
 	return nil
 }
@@ -162,11 +208,28 @@ func getNotifyClient(proxyURL string, allowLoopback bool) (*http.Client, error) 
 
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var proxyAddr string
 	if pu != "" {
 		parsed, _ := url.Parse(pu)
 		tr.Proxy = http.ProxyURL(parsed)
+		pPort := parsed.Port()
+		if pPort == "" {
+			switch strings.ToLower(parsed.Scheme) {
+			case "https":
+				pPort = "443"
+			case "socks5", "socks5h":
+				pPort = "1080"
+			default:
+				pPort = "80"
+			}
+		}
+		proxyAddr = net.JoinHostPort(parsed.Hostname(), pPort)
 	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// Permit dialing the explicitly configured proxy server itself (e.g. local http://127.0.0.1:7890).
+		if proxyAddr != "" && strings.EqualFold(addr, proxyAddr) {
+			return dialer.DialContext(ctx, network, addr)
+		}
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
@@ -257,6 +320,9 @@ func doJSONPostWithRetry(ctx context.Context, client *http.Client, endpoint stri
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return fmt.Errorf("%s返回重定向（HTTP %d，已安全禁止跟随）", label, resp.StatusCode)
+		}
 		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt == 0 && ctx.Err() == nil {
 			continue
 		}
@@ -294,6 +360,11 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 			if err := validateHTTPURL(wh, allowLoopback); err != nil {
 				return err
 			}
+			if strings.TrimSpace(cfg.ProxyURL) != "" {
+				if err := validateTargetDNSForProxy(c, wh, allowLoopback); err != nil {
+					return err
+				}
+			}
 			body, _ := json.Marshal(map[string]any{
 				"type":  ev.Type,
 				"title": ev.Title,
@@ -308,6 +379,11 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 		tasks = append(tasks, task{name: "muse", fn: func(c context.Context) error {
 			if err := validateHTTPURL(mu, allowLoopback); err != nil {
 				return err
+			}
+			if strings.TrimSpace(cfg.ProxyURL) != "" {
+				if err := validateTargetDNSForProxy(c, mu, allowLoopback); err != nil {
+					return err
+				}
 			}
 			payload := map[string]any{
 				"type":    ev.Type,

@@ -274,11 +274,22 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	r.mu.Unlock()
 	_ = r.db.CreateRun(rec)
 
+	cancelQueuedLocked := func(pid, reason string) []queuedRun {
+		rem := r.queues[pid]
+		delete(r.queues, pid)
+		delete(r.running, pid)
+		return rem
+	}
 	drainNext := func() {
 		r.mu.Lock()
-		if r.stopping {
-			delete(r.running, pipelineID)
+		if r.stopping || r.restoring {
+			rem := cancelQueuedLocked(pipelineID, "服务停止或维护中")
 			r.mu.Unlock()
+			for _, rq := range rem {
+				rq.rec.Status = "cancelled"
+				rq.rec.Detail = "服务停止或维护中，排队任务已取消"
+				_ = r.db.FinishRun(rq.rec)
+			}
 			return
 		}
 		q := r.queues[pipelineID]
@@ -299,9 +310,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 			next.rec.Detail = "任务已不存在，排队项中止"
 			_ = r.db.FinishRun(next.rec)
 			r.mu.Lock()
-			rem := r.queues[pipelineID]
-			delete(r.queues, pipelineID)
-			delete(r.running, pipelineID)
+			rem := cancelQueuedLocked(pipelineID, "任务已不存在")
 			r.mu.Unlock()
 			for _, rq := range rem {
 				rq.rec.Status = "cancelled"
@@ -321,17 +330,21 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	}
 
 	if syncMode {
+		defer func() {
+			cancel()
+			drainNext()
+			r.wg.Done()
+		}()
 		res := r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
-		cancel()
-		drainNext()
-		r.wg.Done()
 		return res, nil
 	}
 	go func() {
-		defer r.wg.Done()
+		defer func() {
+			cancel()
+			drainNext()
+			r.wg.Done()
+		}()
 		_ = r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
-		cancel()
-		drainNext()
 	}()
 	return rec, nil
 }
@@ -341,14 +354,14 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 		_ = r.execute(ctx, p, rec, subpath, forceOverwrite, overrides)
 		cancel()
 		r.mu.Lock()
-		if r.stopping {
+		if r.stopping || r.restoring {
 			rem := r.queues[p.ID]
 			delete(r.queues, p.ID)
 			delete(r.running, p.ID)
 			r.mu.Unlock()
 			for _, rq := range rem {
 				rq.rec.Status = "cancelled"
-				rq.rec.Detail = "服务停止，排队任务已取消"
+				rq.rec.Detail = "服务停止或维护中，排队任务已取消"
 				_ = r.db.FinishRun(rq.rec)
 			}
 			return
@@ -1471,33 +1484,76 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			return false, true
 		}
 		newInfo, nerr := newDrv.Stat(ctx, newPath)
-		if (nerr != nil || newInfo.IsDir) {
-			// Fallback: locate a currently verified episode landed path different from oldPath.
-			if eps, eerr := db.ListSubscriptionEpisodes(item.TaskID); eerr == nil {
-				for _, ep := range eps {
-					if ep.Status != "verified" || strings.TrimSpace(ep.LandedPath) == "" || strings.TrimSpace(ep.TargetStorageID) == "" {
-						continue
+		if nerr != nil || newInfo.IsDir {
+			// Strict fallback: match ONLY the exact same single episode (never another episode of the same show).
+			if subObj, serr := db.GetSubscription(item.TaskID); serr == nil {
+				oldParsed := ParseMediaInfoFull(path.Base(oldPath))
+				if !oldParsed.HasExplicitSeason {
+					if ps, ok := ParseSeasonDirName(path.Base(path.Dir(oldPath))); ok {
+						oldParsed.Season = ps
 					}
-					candSID := strings.TrimSpace(ep.TargetStorageID)
-					candPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep.LandedPath), "\\", "/"), "/"))
-					if candPath == "/" || strings.Contains(candPath, "..") || (candSID == oldSID && candPath == oldPath) {
-						continue
+				}
+				targetSeason := oldParsed.Season
+				if targetSeason <= 0 && subObj.SeasonNum > 0 {
+					targetSeason = subObj.SeasonNum
+				}
+				if targetSeason <= 0 {
+					targetSeason = 1
+				}
+				isMovie := subObj.MediaType == "movie"
+				isSingleEp := !isMovie && oldParsed.Episode > 0 && (oldParsed.EpisodeEnd == 0 || oldParsed.EpisodeEnd == oldParsed.Episode)
+				if isMovie || isSingleEp {
+					targetEp := 1
+					if isSingleEp {
+						targetEp = oldParsed.Episode
 					}
-					if !allowedRoot(candSID, candPath) {
-						continue
-					}
-					cSt, cerr := db.GetStorage(candSID, true)
-					if cerr != nil {
-						continue
-					}
-					cDrv, cerr := storage.OpenDriverWithDB(db, cSt)
-					if cerr != nil {
-						continue
-					}
-					if ci, cerr := cDrv.Stat(ctx, candPath); cerr == nil && !ci.IsDir {
-						if item.ExpectedSize <= 0 || ci.SizeByte >= item.ExpectedSize {
-							newSID, newPath, newInfo, nerr = candSID, candPath, ci, nil
-							break
+					if eps, eerr := db.ListSubscriptionEpisodes(item.TaskID); eerr == nil {
+						for _, ep := range eps {
+							if ep.Status != "verified" || strings.TrimSpace(ep.LandedPath) == "" || strings.TrimSpace(ep.TargetStorageID) == "" {
+								continue
+							}
+							if !isMovie && (ep.SeasonNum != targetSeason || ep.EpisodeNum != targetEp) {
+								continue
+							}
+							if isMovie && ep.EpisodeNum != 1 {
+								continue
+							}
+							candSID := strings.TrimSpace(ep.TargetStorageID)
+							candPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep.LandedPath), "\\", "/"), "/"))
+							if candPath == "/" || strings.Contains(candPath, "..") || (candSID == oldSID && candPath == oldPath) {
+								continue
+							}
+							if !allowedRoot(candSID, candPath) {
+								continue
+							}
+							if !isMovie {
+								candParsed := ParseMediaInfoFull(path.Base(candPath))
+								if !candParsed.HasExplicitSeason {
+									if ps, ok := ParseSeasonDirName(path.Base(path.Dir(candPath))); ok {
+										candParsed.Season = ps
+									}
+								}
+								if candParsed.Episode != targetEp || (candParsed.EpisodeEnd > 0 && candParsed.EpisodeEnd != targetEp) {
+									continue
+								}
+								if candParsed.HasExplicitSeason && candParsed.Season != targetSeason {
+									continue
+								}
+							}
+							cSt, cerr := db.GetStorage(candSID, true)
+							if cerr != nil {
+								continue
+							}
+							cDrv, cerr := storage.OpenDriverWithDB(db, cSt)
+							if cerr != nil {
+								continue
+							}
+							if ci, cerr := cDrv.Stat(ctx, candPath); cerr == nil && !ci.IsDir {
+								if item.ExpectedSize <= 0 || ci.SizeByte >= item.ExpectedSize {
+									newSID, newPath, newInfo, nerr = candSID, candPath, ci, nil
+									break
+								}
+							}
 						}
 					}
 				}
@@ -2459,6 +2515,10 @@ func readFileLimited(p string, maxBytes int64) ([]byte, error) {
 }
 
 func writeFileAtomic(p string, data []byte) error {
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(p); err == nil {
+		perm = info.Mode().Perm()
+	}
 	dir := filepath.Dir(p)
 	tmpF, err := os.CreateTemp(dir, ".cirro-rw-*")
 	if err != nil {
@@ -2475,6 +2535,7 @@ func writeFileAtomic(p string, data []byte) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	_ = os.Chmod(tmpPath, perm)
 	if err := os.Rename(tmpPath, p); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -2523,6 +2584,11 @@ func RewriteStrmContents(dirPath, findText, replaceText string) (int, map[string
 // ExportDiagnostics produces a sanitized diagnostic snapshot without any secrets.
 func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	storages, _ := db.ListStorages(false)
+	for i := range storages {
+		if strings.TrimSpace(storages[i].Config.Username) != "" {
+			storages[i].Config.Username = "[REDACTED]"
+		}
+	}
 	pipelines, _ := db.ListPipelines()
 	for i := range pipelines {
 		pipelines[i] = store.MaskPipelineSecrets(pipelines[i])
@@ -2531,6 +2597,12 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	plugins, _ := db.ListPlugins()
 	sys, _ := db.GetSystemSettings()
 	sys = store.SanitizeSystemSettings(sys, "[REDACTED]")
+	if strings.TrimSpace(sys.NotifyTGChatID) != "" {
+		sys.NotifyTGChatID = "[REDACTED]"
+	}
+	if strings.TrimSpace(sys.NotifyMuseChatID) != "" {
+		sys.NotifyMuseChatID = "[REDACTED]"
+	}
 	for i := range plugins {
 		if plugins[i].Config != nil {
 			plugins[i].Config = store.MaskExtra(plugins[i].Config)
@@ -2560,6 +2632,7 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	}
 	mw, _ := db.GetMediaWarpSettings()
 	mw.SignSecret = "[REDACTED]"
+	mw.BaseURL = store.SanitizeURLSecrets(mw.BaseURL)
 	mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
 	for i := range mw.ProxyInstances {
 		mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)

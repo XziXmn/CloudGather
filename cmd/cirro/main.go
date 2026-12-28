@@ -99,7 +99,11 @@ func buildDoctorReport(dataDir string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer srv.DB.Close()
+	srv.SetHeadless(true)
+	defer func() {
+		stopServerQuietly(srv)
+		_ = srv.DB.Close()
+	}()
 
 	quickCheck := ""
 	if err := srv.DB.SQL().QueryRow(`PRAGMA quick_check`).Scan(&quickCheck); err != nil {
@@ -205,10 +209,21 @@ func openServer(dataDir string) (*api.Server, error) {
 }
 
 func runServe(args []string) {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", envOrDefault("CIRRO_ADDR", "127.0.0.1:8086"), "HTTP listen address")
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory for SQLite WAL & backups")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
+	// Bind listen socket before touching DB run state or starting background workers,
+	// so a duplicate process failing with "address already in use" won't abort live runs.
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("listen failed (%s): %v", *addr, err)
+	}
+	defer ln.Close()
 
 	srv, err := openServer(*dataDir)
 	if err != nil {
@@ -237,8 +252,8 @@ func runServe(args []string) {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("Cirro %s listening on http://%s (data: %s)", api.AppVersion, *addr, *dataDir)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("Cirro %s listening on http://%s (data: %s)", api.AppVersion, ln.Addr().String(), *dataDir)
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
@@ -255,6 +270,11 @@ func runServe(args []string) {
 	srv.BeginShutdown()
 	srv.WebhookDisp.Stop()
 	srv.Scheduler.Stop()
+	subStopCtx, subCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer subCancel()
+	if srv.SubEngine != nil {
+		srv.SubEngine.StopWithContext(subStopCtx)
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
@@ -271,10 +291,37 @@ func runServe(args []string) {
 	}
 }
 
+func stopServerQuietly(srv *api.Server) {
+	if srv == nil {
+		return
+	}
+	srv.BeginShutdown()
+	if srv.WebhookDisp != nil {
+		srv.WebhookDisp.Stop()
+	}
+	if srv.Scheduler != nil {
+		srv.Scheduler.Stop()
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if srv.SubEngine != nil {
+		srv.SubEngine.StopWithContext(stopCtx)
+	}
+	if srv.MediaWarp != nil {
+		srv.MediaWarp.StopProxy()
+	}
+	if srv.Runner != nil {
+		srv.Runner.Shutdown(stopCtx)
+	}
+}
+
 func runMCP(args []string) {
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -282,23 +329,37 @@ func runMCP(args []string) {
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}
-	defer srv.DB.Close()
+	srv.SetHeadless(true)
+	defer func() {
+		stopServerQuietly(srv)
+		_ = srv.DB.Close()
+	}()
 	if err := srv.MCP.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
-		log.Fatalf("mcp stdio error: %v", err)
+		log.Printf("mcp stdio error: %v", err)
+		stopServerQuietly(srv)
+		_ = srv.DB.Close()
+		os.Exit(1)
 	}
 }
 
 func runCLI(args []string) {
-	fs := flag.NewFlagSet("cli", flag.ExitOnError)
+	fs := flag.NewFlagSet("cli", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	pos := fs.Args()
 
 	srv, err := openServer(*dataDir)
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}
-	defer srv.DB.Close()
+	srv.SetHeadless(true)
+	defer func() {
+		stopServerQuietly(srv)
+		_ = srv.DB.Close()
+	}()
 
 	if len(pos) == 0 || pos[0] == "list" {
 		ops := srv.Bus.List()
@@ -322,7 +383,10 @@ func runCLI(args []string) {
 	}
 	out, err := srv.Bus.Call(context.Background(), bus.AdminPrincipal(), opID, rawArgs)
 	if err != nil {
-		log.Fatalf("error: %v", err)
+		log.Printf("error: %v", err)
+		stopServerQuietly(srv)
+		_ = srv.DB.Close()
+		os.Exit(1)
 	}
 	raw, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(raw))

@@ -51,10 +51,16 @@ type Engine struct {
 	cascadeMu       sync.Mutex
 	cascadeTimers   map[string]*time.Timer
 	cascadeDebounce time.Duration
+	stopMu          sync.RWMutex
+	stopped         bool
+	baseCtx         context.Context
+	baseCancel      context.CancelFunc
+	wg              sync.WaitGroup
 }
 
 // NewEngine wires up a subscription Engine with default TG + hgeme providers and quiet notifier.
 func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.Storage) (storage.Driver, error)) *Engine {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		db:              db,
 		runner:          runner,
@@ -63,6 +69,8 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 		ingestSem:       make(chan struct{}, 2),
 		cascadeTimers:   make(map[string]*time.Timer),
 		cascadeDebounce: 3 * time.Second,
+		baseCtx:         baseCtx,
+		baseCancel:      baseCancel,
 	}
 	if e.driverOpener == nil {
 		e.driverOpener = func(st store.Storage) (storage.Driver, error) {
@@ -139,13 +147,34 @@ func (e *Engine) ReleaseSubLock(subID string) {
 	}
 }
 
-// Stop cancels all pending debounced cascade timers cleanly.
+// Stop cancels all pending debounced cascade timers and in-flight TG ingest goroutines.
 func (e *Engine) Stop() {
+	e.StopWithContext(context.Background())
+}
+
+// StopWithContext halts new background subscription work and waits for active goroutines up to ctx.
+func (e *Engine) StopWithContext(ctx context.Context) {
+	e.stopMu.Lock()
+	e.stopped = true
+	cancel := e.baseCancel
+	e.stopMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	e.cascadeMu.Lock()
-	defer e.cascadeMu.Unlock()
 	for k, t := range e.cascadeTimers {
 		t.Stop()
 		delete(e.cascadeTimers, k)
+	}
+	e.cascadeMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -153,8 +182,18 @@ func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	if pipelineID == "" || e.runner == nil {
 		return
 	}
+	e.stopMu.RLock()
+	if e.stopped {
+		e.stopMu.RUnlock()
+		return
+	}
+	bCtx := e.baseCtx
+	e.stopMu.RUnlock()
+	if bCtx == nil {
+		bCtx = context.Background()
+	}
 	if e.cascadeDebounce <= 0 {
-		if _, err := e.runner.Run(context.Background(), pipelineID, "subscription", subpath, false, false); err != nil {
+		if _, err := e.runner.Run(bCtx, pipelineID, "subscription", subpath, false, false); err != nil {
 			log.Printf("subscription cascade run warning (%s): %v", pipelineID, err)
 		}
 		return
@@ -169,12 +208,24 @@ func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	}
 	var self *time.Timer
 	self = time.AfterFunc(e.cascadeDebounce, func() {
+		e.stopMu.RLock()
+		if e.stopped {
+			e.stopMu.RUnlock()
+			return
+		}
+		e.wg.Add(1)
+		cbCtx := e.baseCtx
+		e.stopMu.RUnlock()
+		defer e.wg.Done()
 		e.cascadeMu.Lock()
 		if e.cascadeTimers[key] == self {
 			delete(e.cascadeTimers, key)
 		}
 		e.cascadeMu.Unlock()
-		if _, err := e.runner.Run(context.Background(), pipelineID, "subscription", subpath, false, false); err != nil {
+		if cbCtx == nil {
+			cbCtx = context.Background()
+		}
+		if _, err := e.runner.Run(cbCtx, pipelineID, "subscription", subpath, false, false); err != nil {
 			log.Printf("subscription cascade run warning (%s): %v", pipelineID, err)
 		}
 	})
@@ -1786,15 +1837,33 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 		}
 		sid := s.ID
 		seeds := seedCands
+		e.stopMu.RLock()
+		if e.stopped {
+			e.stopMu.RUnlock()
+			continue
+		}
 		if _, busy := e.ingestPending.LoadOrStore(sid, struct{}{}); !busy {
+			e.wg.Add(1)
+			bCtx := e.baseCtx
+			e.stopMu.RUnlock()
 			go func() {
+				defer e.wg.Done()
 				defer e.ingestPending.Delete(sid)
-				e.ingestSem <- struct{}{}
+				if bCtx == nil {
+					bCtx = context.Background()
+				}
+				select {
+				case e.ingestSem <- struct{}{}:
+				case <-bCtx.Done():
+					return
+				}
 				defer func() { <-e.ingestSem }()
-				bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				bgCtx, cancel := context.WithTimeout(bCtx, 60*time.Second)
 				defer cancel()
 				_, _ = e.checkOneWithSeeds(bgCtx, sid, "tg_push", seeds)
 			}()
+		} else {
+			e.stopMu.RUnlock()
 		}
 	}
 	return matched, nil

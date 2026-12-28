@@ -104,6 +104,46 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 	})
 }
 
+func resolveLoginClientIP(r *http.Request) string {
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
+		remoteHost = host
+	}
+	trustedRaw := strings.TrimSpace(os.Getenv("CIRRO_TRUSTED_PROXIES"))
+	if trustedRaw == "" {
+		return remoteHost
+	}
+	remoteIP := net.ParseIP(strings.Trim(remoteHost, "[]"))
+	if remoteIP == nil {
+		return remoteHost
+	}
+	trusted := false
+	for _, tok := range strings.Split(trustedRaw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet.Contains(remoteIP) {
+			trusted = true
+			break
+		}
+		if ip := net.ParseIP(tok); ip != nil && ip.Equal(remoteIP) {
+			trusted = true
+			break
+		}
+	}
+	if !trusted {
+		return remoteHost
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		if cand := strings.TrimSpace(first); net.ParseIP(strings.Trim(cand, "[]")) != nil {
+			return cand
+		}
+	}
+	return remoteHost
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -132,10 +172,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "密码长度超出限制"})
 		return
 	}
-	clientIP := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(clientIP); err == nil && host != "" {
-		clientIP = host
-	}
+	clientIP := resolveLoginClientIP(r)
 	now := time.Now()
 	s.loginMu.Lock()
 	if st, ok := s.loginFails[clientIP]; ok {
@@ -144,11 +181,65 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试次数过多，请 5 分钟后再试"})
 			return
 		}
-		if !st.lastFailAt.IsZero() && now.Sub(st.lastFailAt) > 15*time.Minute {
+		if st.inflight == 0 && !st.lastFailAt.IsZero() && now.Sub(st.lastFailAt) > 15*time.Minute {
 			delete(s.loginFails, clientIP)
 		}
 	}
+	if len(s.loginFails) >= 4096 {
+		var oldestIP string
+		var oldestAt time.Time
+		for ip, fst := range s.loginFails {
+			if fst.inflight > 0 || now.Before(fst.lockedUntil) {
+				continue
+			}
+			if !fst.lastFailAt.IsZero() && now.Sub(fst.lastFailAt) > 15*time.Minute {
+				delete(s.loginFails, ip)
+				continue
+			}
+			if oldestIP == "" || fst.lastFailAt.Before(oldestAt) {
+				oldestIP = ip
+				oldestAt = fst.lastFailAt
+			}
+		}
+		if len(s.loginFails) >= 4096 && oldestIP != "" {
+			delete(s.loginFails, oldestIP)
+		}
+	}
+	st := s.loginFails[clientIP]
+	if st.inflight == 0 && !st.lastFailAt.IsZero() && now.Sub(st.lastFailAt) > 15*time.Minute {
+		st.count = 0
+	}
+	// Pre-reserve an attempt slot inside loginMu so concurrent requests cannot bypass the 5-try cap (TOCTOU).
+	if st.count+st.inflight >= 5 {
+		s.loginMu.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试次数过多，请 5 分钟后再试"})
+		return
+	}
+	st.inflight++
+	s.loginFails[clientIP] = st
 	s.loginMu.Unlock()
+
+	if s.loginVerifySem != nil {
+		select {
+		case s.loginVerifySem <- struct{}{}:
+			defer func() { <-s.loginVerifySem }()
+		case <-r.Context().Done():
+			s.loginMu.Lock()
+			if cur, ok := s.loginFails[clientIP]; ok {
+				if cur.inflight > 0 {
+					cur.inflight--
+				}
+				if cur.inflight <= 0 && cur.count == 0 && cur.lockedUntil.IsZero() {
+					delete(s.loginFails, clientIP)
+				} else {
+					s.loginFails[clientIP] = cur
+				}
+			}
+			s.loginMu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录请求繁忙，请稍后再试"})
+			return
+		}
+	}
 
 	if store.VerifyPassword(in.Password, sys.AdminPassword) {
 		s.loginMu.Lock()
@@ -168,35 +259,21 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginMu.Lock()
-	// Prune expired entries and bound map size to prevent memory exhaustion DoS.
-	if len(s.loginFails) >= 4096 {
-		var oldestIP string
-		var oldestAt time.Time
-		for ip, fst := range s.loginFails {
-			if (fst.lockedUntil.IsZero() || now.After(fst.lockedUntil)) && (fst.lastFailAt.IsZero() || now.Sub(fst.lastFailAt) > 15*time.Minute) {
-				delete(s.loginFails, ip)
-				continue
-			}
-			if oldestIP == "" || fst.lastFailAt.Before(oldestAt) {
-				oldestIP = ip
-				oldestAt = fst.lastFailAt
-			}
-		}
-		if len(s.loginFails) >= 4096 && oldestIP != "" {
-			delete(s.loginFails, oldestIP)
-		}
+	cur := s.loginFails[clientIP]
+	if cur.inflight > 0 {
+		cur.inflight--
 	}
-	st := s.loginFails[clientIP]
-	if !st.lastFailAt.IsZero() && now.Sub(st.lastFailAt) > 15*time.Minute {
-		st.count = 0
+	nowFail := time.Now()
+	if !cur.lastFailAt.IsZero() && nowFail.Sub(cur.lastFailAt) > 15*time.Minute && cur.inflight == 0 {
+		cur.count = 0
 	}
-	st.count++
-	st.lastFailAt = now
-	if st.count >= 5 {
-		st.lockedUntil = now.Add(5 * time.Minute)
-		st.count = 0
+	cur.count++
+	cur.lastFailAt = nowFail
+	if cur.count >= 5 {
+		cur.lockedUntil = nowFail.Add(5 * time.Minute)
+		cur.count = 0
 	}
-	s.loginFails[clientIP] = st
+	s.loginFails[clientIP] = cur
 	s.loginMu.Unlock()
 	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "密码不正确"})
 }
@@ -377,10 +454,21 @@ func (s *Server) registerExtendedBusOps() {
 				}
 				if !strings.EqualFold(in.DriverType, "local") {
 					if prev != nil {
-						if strings.TrimSpace(in.Config.Host) != "" && !strings.Contains(strings.ToLower(in.Config.Host), "<redacted>") && normOrigin(in.Config.Host) != normOrigin(prev.Config.Host) {
+						isAllowedSameURL := func(prevVal, nextVal string) bool {
+							nv := strings.TrimSpace(nextVal)
+							if nv == "" {
+								return true
+							}
+							pv := strings.TrimSpace(prevVal)
+							if pv == "" {
+								return false
+							}
+							return normOrigin(nv) == normOrigin(pv) || nv == store.SanitizeURLSecrets(pv) || nv == store.SanitizeEndpointURL(pv)
+						}
+						if !isAllowedSameURL(prev.Config.Host, in.Config.Host) {
 							return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储地址（host）")
 						}
-						if strings.TrimSpace(in.Config.PublicURL) != "" && !strings.Contains(strings.ToLower(in.Config.PublicURL), "<redacted>") && normOrigin(in.Config.PublicURL) != normOrigin(prev.Config.PublicURL) {
+						if !isAllowedSameURL(prev.Config.PublicURL, in.Config.PublicURL) {
 							return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储外链地址（public_url）")
 						}
 					} else {
@@ -914,7 +1002,10 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			mw, _ := s.DB.GetMediaWarpSettings()
 			s.MediaWarp.ConfigureCaches(mw)
-			warn := s.MediaWarp.SyncProxy()
+			var warn error
+			if !s.Headless {
+				warn = s.MediaWarp.SyncProxy()
+			}
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 与反代", "更新了 STRM 代理与播放反代配置", "mediawarp.update", nil)
 			res := map[string]any{"ok": true, "stats": s.MediaWarp.Stats()}
 			if warn != nil {
