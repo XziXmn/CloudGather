@@ -2006,6 +2006,33 @@ func SearchBangumiMultiStep(ctx context.Context, token, proxyURL, chsTitle, engT
 	return MediaIdentifyResult{}, false
 }
 
+// IdentifyBangumiSmart queries Bangumi with raw query first, then splits mixed Chinese/English
+// queries via SplitChsEngTitles when the raw query returns empty results without error.
+func IdentifyBangumiSmart(ctx context.Context, token, proxyURL, query string) ([]MediaIdentifyResult, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+	res, err := IdentifyBangumi(ctx, token, proxyURL, q)
+	if err != nil || len(res) > 0 {
+		return res, err
+	}
+	chs, eng := SplitChsEngTitles(q)
+	seen := map[string]bool{strings.ToLower(q): true}
+	for _, cand := range []string{chs, eng} {
+		t := strings.TrimSpace(cand)
+		if t == "" || seen[strings.ToLower(t)] {
+			continue
+		}
+		seen[strings.ToLower(t)] = true
+		subRes, serr := IdentifyBangumi(ctx, token, proxyURL, t)
+		if serr == nil && len(subRes) > 0 {
+			return subRes, nil
+		}
+	}
+	return res, nil
+}
+
 // FormatStandardNFO produces Emby/Jellyfin/Kodi/Infuse-compatible XML metadata without CDATA.
 // Fixes legacy bug where Bangumi IDs were mislabeled as TMDB IDs.
 func FormatStandardNFO(meta MediaIdentifyResult, season, episode int) string {

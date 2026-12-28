@@ -525,3 +525,82 @@ func TestNight3WebhookAndMCPContracts(t *testing.T) {
 		t.Fatalf("expected ReconstructStrmCache to index 1 workflow v2 strm, got %d err=%v", rebuilt, err)
 	}
 }
+
+func TestNASRound6IdentifySmartStrmURLGuardAndWebhookDebounce(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "r6.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := NewServer(db, dir, nil)
+	h := srv.Handler()
+
+	// 1. /api/v2/fs/strm-url rejects non-GET (405) and traversal / empty params (400)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v2/fs/strm-url", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /api/v2/fs/strm-url, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/fs/strm-url?storageId=local-default&path=/../etc/passwd", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on traversal strm-url, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/fs/strm-url?storageId=&path=", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty strm-url params, got %d", rec.Code)
+	}
+
+	// 2. MCP fs.strm_url, fs.mkdir, fs.rename reject traversal ..
+	for _, tc := range []struct {
+		op   string
+		body string
+	}{
+		{"fs.strm_url", `{"storageId":"local-default","path":"/../secret.mkv"}`},
+		{"fs.mkdir", `{"storageId":"local-default","path":"/../escape"}`},
+		{"fs.rename", `{"storageId":"local-default","path":"/../a.mkv","newName":"b.mkv"}`},
+	} {
+		if _, err := srv.Bus.Call(context.Background(), bus.AdminPrincipal(), tc.op, json.RawMessage(tc.body)); err == nil {
+			t.Fatalf("expected %s to reject traversal path", tc.op)
+		}
+	}
+
+	// 3. 5 rapid identical-subpath Webhook schedules coalesce into 1 timer and Stop() cleans up
+	d := NewWebhookDispatcher(srv.Runner)
+	for i := 0; i < 5; i++ {
+		d.Schedule("p_demo", "webhook", "番剧/测试目录", 0, 60, nil)
+	}
+	d.mu.Lock()
+	timerCount := len(d.timers)
+	d.mu.Unlock()
+	if timerCount != 1 {
+		t.Fatalf("expected 5 rapid identical-subpath webhooks to coalesce to 1 timer, got %d", timerCount)
+	}
+	d.Stop()
+	d.mu.Lock()
+	afterStop := len(d.timers)
+	d.mu.Unlock()
+	if afterStop != 0 {
+		t.Fatalf("expected 0 timers after Stop(), got %d", afterStop)
+	}
+
+	// 4. Rename template with {ext} or .{ext} must not duplicate extension
+	var r1Req engine.RenameRequest
+	r1Req.Mode = "template"
+	r1Req.Template = "{title} S{season:02}E{episode:02}{ext}"
+	_ = json.Unmarshal([]byte(`[{"id":"1","name":"Tom and Jerry (1940) - S1960E45 - Shutter-Bugged Cat (1080p).mkv","path":"/1.mkv"}]`), &r1Req.Files)
+	rows := engine.ComputeRenamePreview(r1Req)
+	if len(rows) != 1 || rows[0].NewName != "Tom and Jerry S1960E45.mkv" {
+		t.Fatalf("expected no duplicate ext with {ext}, got %+v", rows)
+	}
+	var r2Req engine.RenameRequest
+	r2Req.Mode = "template"
+	r2Req.Template = "{title} S{season:02}E{episode:02}.{ext}"
+	_ = json.Unmarshal([]byte(`[{"id":"1","name":"Big.Mouth.S01E14.2022.1080p.mkv","path":"/2.mkv"}]`), &r2Req.Files)
+	rows2 := engine.ComputeRenamePreview(r2Req)
+	if len(rows2) != 1 || rows2[0].NewName != "Big Mouth S01E14.mkv" {
+		t.Fatalf("expected no duplicate ext with .{ext}, got %+v", rows2)
+	}
+}

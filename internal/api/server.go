@@ -1613,10 +1613,22 @@ func (s *Server) handleAuthQRPoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSStrmURL(w http.ResponseWriter, r *http.Request) {
-	sid := r.URL.Query().Get("storageId")
-	filePath := r.URL.Query().Get("path")
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	sid := strings.TrimSpace(r.URL.Query().Get("storageId"))
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
 	fileID := r.URL.Query().Get("fileId")
 	format := r.URL.Query().Get("format")
+	if sid == "" || filePath == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "storageId 和 path 不能为空"})
+		return
+	}
+	if hasDotDotSegment(filePath) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "路径不能包含非法穿越段（..）"})
+		return
+	}
 	if format == "" {
 		format = "fileid"
 	}
@@ -1671,7 +1683,7 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 		lang = sys.TmdbLang
 	}
 	if in.Source == "bangumi" {
-		res, err := engine.IdentifyBangumi(r.Context(), sys.BangumiToken, sys.ProxyURL, in.Query)
+		res, err := engine.IdentifyBangumiSmart(r.Context(), sys.BangumiToken, sys.ProxyURL, in.Query)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 			return

@@ -377,6 +377,12 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if strings.TrimSpace(in.StorageID) == "" || strings.TrimSpace(in.Path) == "" {
+				return nil, fmt.Errorf("storageId 和 path 不能为空")
+			}
+			if hasDotDotSegment(in.Path) {
+				return nil, fmt.Errorf("路径不能包含非法穿越段（..）")
+			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
 				return nil, err
@@ -391,6 +397,12 @@ func (s *Server) registerExtendedBusOps() {
 			var in struct{ StorageID, Path, NewName string }
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if strings.TrimSpace(in.StorageID) == "" || strings.TrimSpace(in.Path) == "" {
+				return nil, fmt.Errorf("storageId 和 path 不能为空")
+			}
+			if hasDotDotSegment(in.Path) {
+				return nil, fmt.Errorf("路径不能包含非法穿越段（..）")
 			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
@@ -480,7 +492,7 @@ func (s *Server) registerExtendedBusOps() {
 				lang = sys.TmdbLang
 			}
 			if in.Source == "bangumi" {
-				return engine.IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, in.Query)
+				return engine.IdentifyBangumiSmart(ctx, sys.BangumiToken, sys.ProxyURL, in.Query)
 			}
 			return engine.IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
 		},
@@ -524,6 +536,12 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if strings.TrimSpace(in.StorageID) == "" || strings.TrimSpace(in.Path) == "" {
+				return nil, fmt.Errorf("storageId 和 path 不能为空")
+			}
+			if hasDotDotSegment(in.Path) {
+				return nil, fmt.Errorf("路径不能包含非法穿越段（..）")
 			}
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {

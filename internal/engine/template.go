@@ -453,6 +453,16 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 			if rendered == "" {
 				rendered = stem
 			}
+			// Avoid duplicating extension when user template includes {ext} or .{ext}.
+			if ext != "" && strings.Contains(strings.ToLower(tpl), "{ext}") {
+				rawExt := strings.TrimPrefix(ext, ".")
+				lowR := strings.ToLower(rendered)
+				if strings.HasSuffix(lowR, strings.ToLower(ext)) {
+					rendered = rendered[:len(rendered)-len(ext)]
+				} else if rawExt != "" && strings.HasSuffix(lowR, strings.ToLower(rawExt)) {
+					rendered = strings.TrimRight(rendered[:len(rendered)-len(rawExt)], ".")
+				}
+			}
 			next = rendered + ext
 		case "regex":
 			if compiled != nil {

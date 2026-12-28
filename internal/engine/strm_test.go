@@ -644,6 +644,7 @@ func TestWorkflowV2NodeIOAndPerNodeModifiers(t *testing.T) {
 					Enabled: true,
 					Input:   &store.WorkflowEndpoint{Mode: "prev"},
 					Output:  &store.WorkflowEndpoint{Mode: "prev"},
+					Config:  map[string]any{"fallbackBangumi": false, "translateGenre": false},
 				},
 			},
 		},
