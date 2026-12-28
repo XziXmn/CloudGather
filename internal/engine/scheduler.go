@@ -80,6 +80,19 @@ func (s *Scheduler) Start(parent context.Context) error {
 // Reload refreshes all active Cron jobs and watchers.
 func (s *Scheduler) Reload() error {
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.watchCancel != nil {
+		s.watchCancel()
+		s.watchCancel = nil
+	}
+	s.mu.Unlock()
+	// Wait for old watchers outside s.mu to avoid deadlocking watcher callbacks that call Scheduler/DB.
+	s.watchWG.Wait()
+
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
 		return nil
@@ -140,7 +153,7 @@ func (s *Scheduler) reloadLocked() error {
 								return
 							}
 							if err := StartWatchPath(wCtx, dir, func() {
-								_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
+								_, _ = s.runner.Run(wCtx, pid, "watch", "", false, false)
 							}); err != nil {
 								if !warned {
 									warned = true
@@ -286,7 +299,9 @@ func shouldIgnoreWatchEvent(ev fsnotify.Event) bool {
 		return true
 	}
 	base := strings.ToLower(filepath.Base(ev.Name))
-	if strings.HasPrefix(base, ".cirro-") || strings.HasSuffix(base, ".tmp") ||
+	if strings.HasPrefix(base, ".cirro-") || strings.HasPrefix(base, ".cirro_protect_") ||
+		base == "strm_protection_state.json" ||
+		strings.HasSuffix(base, ".tmp") ||
 		strings.HasSuffix(base, ".part") || strings.HasSuffix(base, ".db-wal") ||
 		strings.HasSuffix(base, ".db-shm") || strings.HasSuffix(base, ".strm_state") {
 		return true
@@ -301,6 +316,7 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 		return err
 	}
 	addTree := func(root string) {
+		warned := 0
 		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return nil
@@ -309,7 +325,10 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 				if shouldIgnoreWatchDir(d.Name()) {
 					return filepath.SkipDir
 				}
-				_ = w.Add(p)
+				if werr := w.Add(p); werr != nil && warned < 3 {
+					warned++
+					log.Printf("fsnotify add watch failed (%s): %v", p, werr)
+				}
 			}
 			return nil
 		})
@@ -323,10 +342,12 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 	var (
 		timerMu sync.Mutex
 		timer   *time.Timer
+		closed  bool
 		cbWG    sync.WaitGroup
 	)
 	stopTimerAndWait := func() {
 		timerMu.Lock()
+		closed = true
 		if timer != nil {
 			timer.Stop()
 			timer = nil
@@ -352,18 +373,22 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 				}
 			}
 			timerMu.Lock()
+			if closed {
+				timerMu.Unlock()
+				return nil
+			}
 			if timer != nil {
 				timer.Stop()
 			}
 			timer = time.AfterFunc(5*time.Second, func() {
-				if ctx.Err() != nil {
+				timerMu.Lock()
+				if closed || ctx.Err() != nil {
+					timerMu.Unlock()
 					return
 				}
 				cbWG.Add(1)
+				timerMu.Unlock()
 				defer cbWG.Done()
-				if ctx.Err() != nil {
-					return
-				}
 				onChange()
 			})
 			timerMu.Unlock()

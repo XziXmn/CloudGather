@@ -306,7 +306,7 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	if err != nil {
 		return RichMediaMeta{}, err
 	}
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -511,7 +511,7 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if err != nil {
 		return RichMediaMeta{}, err
 	}
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -783,7 +783,7 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 	if err != nil {
 		return RichSeasonMeta{}, err
 	}
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return RichSeasonMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -943,7 +943,7 @@ func FindTMDBByExternalID(ctx context.Context, db *store.DB, apiKey, lang, proxy
 	if err != nil {
 		return "", 0, err
 	}
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return "", 0, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -1127,7 +1127,7 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 		if err != nil {
 			return
 		}
-		resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+		resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 		if err != nil {
 			return
 		}
@@ -1455,6 +1455,11 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 		if err != nil {
 			return normal, special, err
 		}
+		if resp.StatusCode >= 400 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return normal, special, fmt.Errorf("bangumi episodes HTTP %d", resp.StatusCode)
+		}
 		var page struct {
 			Total int `json:"total"`
 			Data  []struct {
@@ -1470,7 +1475,10 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 		}
 		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&page)
 		_ = resp.Body.Close()
-		if derr != nil || len(page.Data) == 0 {
+		if derr != nil {
+			return normal, special, fmt.Errorf("bangumi episodes decode error: %w", derr)
+		}
+		if len(page.Data) == 0 {
 			break
 		}
 		for _, ep := range page.Data {
@@ -1563,7 +1571,7 @@ func TranslateViaOpenAI(ctx context.Context, baseURL, apiKey, model, proxyURL, t
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
-	resp, err := metadataHTTPClient(proxyURL).Do(req)
+	resp, err := metadataLongHTTPClient(proxyURL).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -1604,7 +1612,7 @@ func DownloadArtworkChecked(ctx context.Context, imageURL, proxyURL string) ([]b
 	}
 	req.Header.Set("User-Agent", metaUserAgent)
 	req.Header.Set("Accept", "image/*,*/*;q=0.8")
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
@@ -1708,7 +1716,7 @@ func tmdbFetchCachedJSON(ctx context.Context, db *store.DB, apiKey, proxyURL, ap
 	if err != nil {
 		return err
 	}
-	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return fmt.Errorf("%s", SanitizeErrForLog(err))
 	}

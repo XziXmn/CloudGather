@@ -436,6 +436,7 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						var lastErr error
+						skippedExisting := false
 						if !done {
 							for attempt := 0; attempt <= maxRetries; attempt++ {
 								if ctx.Err() != nil {
@@ -449,7 +450,17 @@ func (r *Runner) executeWorkflowV2(
 									if fileSize <= 0 {
 										fileSize = f.SizeByte
 									}
-									_, werr := dstDrv.WriteStream(ctx, dstRel, fileSize, rc, forceOv || ifSizeDiff || ifNewer)
+									shouldOv := forceOv || ifSizeDiff || ifNewer
+									if !shouldOv {
+										if _, serr := dstDrv.Stat(ctx, dstRel); serr == nil {
+											_ = rc.Close()
+											skippedExisting = true
+											done = true
+											lastErr = nil
+											break
+										}
+									}
+									_, werr := dstDrv.WriteStream(ctx, dstRel, fileSize, rc, shouldOv)
 									_ = rc.Close()
 									if werr == nil {
 										sz = fileSize
@@ -469,6 +480,12 @@ func (r *Runner) executeWorkflowV2(
 									}
 								}
 							}
+						}
+						if skippedExisting {
+							resMu.Lock()
+							skipCnt++
+							resMu.Unlock()
+							continue
 						}
 						ApplyDelay(ctx, nodePlugins["ext_delay"], nodeP.Filter.DelayMs, nodeP.Filter.Jitter)
 						if !done {
@@ -687,7 +704,7 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已提取封面 %d 张", ss.CoversExtracted))
 			}
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
-			prevFailed = ctx.Err() != nil
+			prevFailed = ctx.Err() != nil || (ss.Failed > 0 && ss.Created == 0 && ss.Skipped == 0)
 
 		case "metadata_scrape":
 			updateStep("metadata")
@@ -809,9 +826,46 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("[节点 %d · 自动刷新] 本轮无新增或变更文件，已跳过媒体库刷新", idx+1))
 				continue
 			}
-			_, refreshPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
+			refreshStorageID, refreshPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
 			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
 				refreshPath = joinSubpath(refreshPath, subpath)
+			}
+			// Convert storage-relative path to media-server-visible path (PathMappings reverse lookup or local RootPath).
+			if strings.TrimSpace(refreshPath) != "" && refreshStorageID != "" {
+				mapped := false
+				if mw, merr := r.db.GetMediaWarpSettings(); merr == nil {
+					normRel := cleanSlashPath(refreshPath)
+					bestLen := -1
+					bestTarget := ""
+					for _, pm := range mw.PathMappings {
+						if pm.StorageID != refreshStorageID || strings.TrimSpace(pm.ServerPrefix) == "" {
+							continue
+						}
+						pfx := strings.TrimSuffix(cleanSlashPath(pm.StoragePrefix), "/")
+						if pfx == "" || pfx == "/" {
+							if 0 > bestLen {
+								bestLen = 0
+								bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + normRel
+							}
+						} else if normRel == pfx || strings.HasPrefix(normRel, pfx+"/") {
+							if len(pfx) > bestLen {
+								bestLen = len(pfx)
+								bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + strings.TrimPrefix(normRel, pfx)
+							}
+						}
+					}
+					if bestTarget != "" {
+						refreshPath = bestTarget
+						mapped = true
+					}
+				}
+				if !mapped {
+					if st, serr := r.db.GetStorage(refreshStorageID, false); serr == nil && st.DriverType == "local" && strings.TrimSpace(st.Config.RootPath) != "" {
+						if joined, jerr := storage.SafeJoin(st.Config.RootPath, refreshPath); jerr == nil {
+							refreshPath = joined
+						}
+					}
+				}
 			}
 			servers, _ := r.db.ListMediaServers()
 			targetServers := p.Refresh.Servers

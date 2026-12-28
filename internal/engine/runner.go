@@ -269,10 +269,8 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.running[pipelineID] = cancel
-	if !syncMode {
-		// Increment wg under r.mu BEFORE releasing lock so Shutdown's wg.Wait() never races Add.
-		r.wg.Add(1)
-	}
+	// Increment wg under r.mu BEFORE releasing lock so Shutdown's wg.Wait() never races Add (both sync and async).
+	r.wg.Add(1)
 	r.mu.Unlock()
 	_ = r.db.CreateRun(rec)
 
@@ -326,6 +324,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		res := r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
 		cancel()
 		drainNext()
+		r.wg.Done()
 		return res, nil
 	}
 	go func() {
@@ -342,6 +341,18 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 		_ = r.execute(ctx, p, rec, subpath, forceOverwrite, overrides)
 		cancel()
 		r.mu.Lock()
+		if r.stopping {
+			rem := r.queues[p.ID]
+			delete(r.queues, p.ID)
+			delete(r.running, p.ID)
+			r.mu.Unlock()
+			for _, rq := range rem {
+				rq.rec.Status = "cancelled"
+				rq.rec.Detail = "服务停止，排队任务已取消"
+				_ = r.db.FinishRun(rq.rec)
+			}
+			return
+		}
 		q := r.queues[p.ID]
 		if len(q) == 0 {
 			delete(r.running, p.ID)
@@ -847,6 +858,9 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 									if err != nil {
 										lastErr = err
 									} else {
+										if readSz <= 0 {
+											readSz = f.SizeByte
+										}
 										sz = readSz
 										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, forceOverwrite || p.Backup.ForceOverwrite || p.Backup.IfSizeDiff || p.Backup.IfNewer)
 										_ = rc.Close()
@@ -1240,6 +1254,44 @@ func filterEntries(files []storage.Entry, f store.FilterOptions, skipPlugin Reso
 	return out
 }
 
+func filterMetaEntries(files []storage.Entry, f store.FilterOptions, skipPlugin ResolvedPlugin) []storage.Entry {
+	var ignoreRe *regexp.Regexp
+	if f.IgnoreRegex != "" {
+		ignoreRe, _ = regexp.Compile(f.IgnoreRegex)
+	}
+	minB := parseSizeBytes(f.MinSize, f.MinUnit)
+	maxB := parseSizeBytes(f.MaxSize, f.MaxUnit)
+	out := make([]storage.Entry, 0, len(files))
+	for _, it := range files {
+		if it.IsDir || isDownloaderTemp(it.Name) {
+			continue
+		}
+		if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
+			continue
+		}
+		if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, f.SkipKeywords) {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(it.Name))
+		if ext == ".strm" || ext == ".nfo" {
+			// Metadata nodes must never drop .strm/.nfo files due to video size/ext filters.
+			out = append(out, it)
+			continue
+		}
+		if !matchExtFilter(it.Name, f.ExtMode, f.Exts) {
+			continue
+		}
+		if minB > 0 && it.SizeByte > 0 && it.SizeByte < minB {
+			continue
+		}
+		if maxB > 0 && it.SizeByte > maxB {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 func relUnderRoot(fullPath, scanRoot, fallbackName string) string {
 	return relUnderRootStrm(fullPath, scanRoot, fallbackName)
 }
@@ -1463,22 +1515,38 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		_ = db.UpdateCleanupStatus(id, "blocked", "所属任务不存在或已删除，已拦截删除")
 		return false, true
 	}
-	candidateSrcIDs := make([]string, 0, 4)
-	if pl.SrcStorage != "" {
-		candidateSrcIDs = append(candidateSrcIDs, pl.SrcStorage)
+	type srcCandidate struct {
+		storageID string
+		path      string
 	}
+	candidates := make([]srcCandidate, 0, 4)
+	addCand := func(sid, sp string) {
+		if sid == "" {
+			return
+		}
+		candidates = append(candidates, srcCandidate{storageID: sid, path: sp})
+	}
+	addCand(pl.SrcStorage, pl.SrcPath)
 	if pl.Workflow != nil {
+		var prevOut *store.WorkflowEndpoint
 		for _, n := range pl.Workflow.Nodes {
-			if n.Type == "file_sync" && n.Input != nil && n.Input.StorageID != "" {
-				if !slices.Contains(candidateSrcIDs, n.Input.StorageID) {
-					candidateSrcIDs = append(candidateSrcIDs, n.Input.StorageID)
-				}
+			if !n.Enabled {
+				continue
+			}
+			inID, inPath := resolveNodeEndpoint(n.Input, prevOut, pl.SrcStorage, pl.SrcPath)
+			outID, outPath := resolveNodeEndpoint(n.Output, prevOut, pl.DstStorage, pl.DstPath)
+			if n.Type == "file_sync" {
+				addCand(inID, inPath)
+			}
+			if n.Type != "media_refresh" {
+				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
 			}
 		}
 	}
 	srcBound := ""
 	matchedSrcStorage := false
-	for _, sid := range candidateSrcIDs {
+	for _, cand := range candidates {
+		sid := cand.storageID
 		srcSt, serr := db.GetStorage(sid, false)
 		if serr != nil || srcSt.DriverType != "local" || srcSt.Config.RootPath == "" {
 			continue
@@ -1513,7 +1581,7 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		if rerr == nil && relCheck != "." && relCheck != ".." && !strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			matchedSrcStorage = true
 			srcBound = absRoot
-			if joined, jerr := storage.SafeJoin(srcSt.Config.RootPath, pl.SrcPath); jerr == nil && sid == pl.SrcStorage {
+			if joined, jerr := storage.SafeJoin(srcSt.Config.RootPath, cand.path); jerr == nil {
 				srcBound, _ = filepath.Abs(joined)
 			}
 			break
@@ -1620,15 +1688,17 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 					if !forceNonEmpty {
 						break
 					}
-					// Safety guardrail: only force-remove directories containing strictly non-video sidecars.
-					hasVideoOrDir := false
+					// Safety guardrail: allowlist strictly disposable scraped sidecars only.
+					// Never delete directories holding subdirs, downloader temps, hidden markers, or user files.
+					unsafeEntry := false
 					for _, e := range entries {
-						if e.IsDir() || storage.DetectKind(e.Name(), false) == "video" {
-							hasVideoOrDir = true
+						name := e.Name()
+						if e.IsDir() || strings.HasPrefix(name, ".") || isDownloaderTemp(name) || !IsLocalScrapedAsset(name) {
+							unsafeEntry = true
 							break
 						}
 					}
-					if hasVideoOrDir {
+					if unsafeEntry {
 						break
 					}
 					if err := os.RemoveAll(cur); err != nil {
@@ -1814,7 +1884,7 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 			strings.EqualFold(info.Title, strings.TrimSuffix(d.Name(), ext))
 		if parentDirName != "." && parentDirName != "" && filepath.Clean(filepath.Dir(p)) != filepath.Clean(rootDir) {
 			if seasonDirRe.MatchString(parentDirName) {
-				if info.Season == 0 {
+				if !info.HasExplicitSeason && info.Season == 0 {
 					if sm := ParseMediaInfoFull(parentDirName + " E01.mkv"); sm.Season > 0 {
 						info.Season = sm.Season
 					}
@@ -2005,7 +2075,7 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 				break
 			}
 		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/library/sections/all/refresh", nil)
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+"/library/sections/all/refresh", nil)
 	case "fnos":
 		body, _ := json.Marshal(map[string]any{"path": targetPath})
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/library/refresh", bytes.NewReader(body))
@@ -2099,7 +2169,11 @@ func TestMediaServer(ctx context.Context, srv store.MediaServer) (int64, error) 
 	if (srv.Type == "emby" || srv.Type == "jellyfin") && strings.TrimSpace(srv.APIKey) != "" {
 		endpoint = base + "/System/Info"
 	} else if srv.Type == "plex" {
-		endpoint = base + "/identity"
+		if strings.TrimSpace(srv.APIKey) != "" {
+			endpoint = base + "/library/sections"
+		} else {
+			endpoint = base + "/identity"
+		}
 	} else if srv.Type == "fnos" {
 		endpoint = base + "/"
 	}
@@ -2352,6 +2426,30 @@ func readFileLimited(p string, maxBytes int64) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
+func writeFileAtomic(p string, data []byte) error {
+	dir := filepath.Dir(p)
+	tmpF, err := os.CreateTemp(dir, ".cirro-rw-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpF.Name()
+	if _, err := tmpF.Write(data); err != nil {
+		_ = tmpF.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = tmpF.Sync()
+	if err := tmpF.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
 func RewriteStrmContents(dirPath, findText, replaceText string) (int, map[string]string, error) {
 	if findText == "" {
 		return 0, nil, fmt.Errorf("查找内容不能为空")
@@ -2374,13 +2472,19 @@ func RewriteStrmContents(dirPath, findText, replaceText string) (int, map[string
 			return nil
 		}
 		newText := strings.ReplaceAll(oldText, findText, replaceText)
-		if err := os.WriteFile(p, []byte(newText), 0o644); err != nil {
+		if err := writeFileAtomic(p, []byte(newText)); err != nil {
 			return err
 		}
 		undoMap[p] = oldText
 		changed++
 		return nil
 	})
+	if err != nil && len(undoMap) > 0 {
+		for p, orig := range undoMap {
+			_ = writeFileAtomic(p, []byte(orig))
+		}
+		return 0, nil, err
+	}
 	return changed, undoMap, err
 }
 

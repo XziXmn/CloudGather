@@ -539,7 +539,7 @@ func walkWithDirMtimeCheck(
 				res.errors = append(res.errors, fmt.Sprintf("%s: %s", cur, SanitizeErrForLog(err)))
 				return
 			}
-			res.dirEntries[cur] = items
+			res.dirEntries[cleanSlashPath(cur)] = items
 			for _, it := range items {
 				if ctx.Err() != nil {
 					res.complete = false
@@ -554,15 +554,18 @@ func walkWithDirMtimeCheck(
 					}
 				}
 				if it.IsDir {
-					res.dirMtimes[it.Path] = it.MtimeNs
+					res.dirMtimes[cleanSlashPath(it.Path)] = it.MtimeNs
 					if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
 						rel := relUnderRoot(it.Path, scanRoot, it.Name)
-						localDir := filepath.Join(localDstRoot, filepath.FromSlash(rel))
-						if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
-							if it.MtimeNs <= info.ModTime().UnixNano() {
-								res.prunedDirs++
-								res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
-								continue
+						if rel != "" {
+							if localDir, jerr := storage.SafeJoin(localDstRoot, rel); jerr == nil {
+								if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
+									if it.MtimeNs <= info.ModTime().UnixNano() {
+										res.prunedDirs++
+										res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
+										continue
+									}
+								}
 							}
 						}
 					}
@@ -632,15 +635,18 @@ func walkWithDirMtimeCheck(
 							}
 						}
 						if it.IsDir {
-							localMtimes[it.Path] = it.MtimeNs
+							localMtimes[cleanSlashPath(it.Path)] = it.MtimeNs
 							if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
 								rel := relUnderRoot(it.Path, scanRoot, it.Name)
-								localDir := filepath.Join(localDstRoot, filepath.FromSlash(rel))
-								if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
-									if it.MtimeNs <= info.ModTime().UnixNano() {
-										prunedCnt++
-										localPruned = append(localPruned, localDir)
-										continue
+								if rel != "" {
+									if localDir, jerr := storage.SafeJoin(localDstRoot, rel); jerr == nil {
+										if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
+											if it.MtimeNs <= info.ModTime().UnixNano() {
+												prunedCnt++
+												localPruned = append(localPruned, localDir)
+												continue
+											}
+										}
 									}
 								}
 							}
@@ -658,7 +664,7 @@ func walkWithDirMtimeCheck(
 					res.complete = false
 					res.errors = append(res.errors, fmt.Sprintf("%s: %s", job.dir, SanitizeErrForLog(err)))
 				} else {
-					res.dirEntries[job.dir] = items
+					res.dirEntries[cleanSlashPath(job.dir)] = items
 					res.files = append(res.files, localFiles...)
 					for k, v := range localMtimes {
 						res.dirMtimes[k] = v
@@ -687,11 +693,27 @@ func walkWithDirMtimeCheck(
 var (
 	sidecarSubModTags = map[string]bool{
 		"forced": true, "default": true, "sdh": true, "hi": true, "cc": true,
-		"chs": true, "cht": true, "zh": true, "en": true, "eng": true,
-		"jpn": true, "kor": true, "sc": true, "tc": true,
+		"hans": true, "hant": true, "zh-hans": true, "zh-hant": true,
+		"zh-cn": true, "zh-tw": true, "zh-hk": true, "zh-sg": true,
+		"chs": true, "cht": true, "zh": true, "chi": true, "zho": true, "cn": true, "gb": true, "big5": true,
+		"en": true, "eng": true, "en-us": true, "en-gb": true,
+		"ja": true, "jp": true, "jpn": true, "ko": true, "kr": true, "kor": true,
+		"fr": true, "fre": true, "fra": true, "de": true, "ger": true, "deu": true,
+		"es": true, "spa": true, "ru": true, "rus": true, "pt": true, "por": true, "pt-br": true,
+		"it": true, "ita": true, "ar": true, "ara": true, "th": true, "tha": true, "vi": true, "vie": true,
+		"sc": true, "tc": true, "und": true, "mul": true, "bilingual": true, "dual": true,
+		"signs": true, "songs": true, "commentary": true, "dub": true, "ass": true, "ssa": true,
 	}
 	disambigEditionRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(REMUX|HDR10\+?|HDR10Plus|HDR10P|DoVi|DV|HDR|SDR|IMAX|EXTENDED|UNRATED|UNCUT|DIRECTOR'?S?[\s._-]*CUT|THEATRICAL)(?:$|[\s._\-\)\]】])`)
 )
+
+func isSubtitleExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup":
+		return true
+	}
+	return false
+}
 
 func isExactSidecarOfStem(name, stem string) bool {
 	if stem == "" || len(name) <= len(stem) {
@@ -701,39 +723,30 @@ func isExactSidecarOfStem(name, stem string) bool {
 		return false
 	}
 	rest := strings.ToLower(name[len(stem):])
-	// Exact .ext (e.g. .nfo, .ass, .srt, .jpg) or -poster/-fanart/-thumb/-clearlogo/-banner/-disc suffixes.
+	// Exact -poster/-fanart/-thumb/-clearlogo/-banner/-disc suffixes.
 	for _, pfx := range []string{"-poster.", "-fanart.", "-thumb.", "-clearlogo.", "-clearart.", "-banner.", "-disc.", "-landscape.", "-logo."} {
 		if strings.HasPrefix(rest, pfx) {
 			return true
 		}
 	}
 	if strings.HasPrefix(rest, ".") {
-		// Allow single ext (.nfo/.srt), up to 4-part subtitle modifier chains (.zh-hans.forced.sdh.ass),
-		// with each tag segment <= 16 chars; reject year-based sibling movies like .2024.nfo or .2024-poster.jpg.
 		parts := strings.Split(rest[1:], ".")
 		if len(parts) == 1 {
 			return true
 		}
-		startsWithYear := func(seg string) bool {
-			if len(seg) < 4 {
-				return false
-			}
-			if !isFourDigitYear(seg[:4]) {
-				return false
-			}
-			return len(seg) == 4 || seg[4] == '-' || seg[4] == '_'
+		finalExt := "." + parts[len(parts)-1]
+		// For NFO / artwork images, forbid arbitrary multi-segment extensions like .2160p.nfo or .Part2.jpg.
+		if !isSubtitleExt(finalExt) {
+			return false
 		}
-		if len(parts) >= 2 && len(parts) <= 4 && !startsWithYear(parts[0]) && len(parts[0]) <= 16 {
-			allValid := true
-			for _, mid := range parts[1 : len(parts)-1] {
+		// For subtitles, every segment before the final extension must be a known language or modifier tag.
+		if len(parts) >= 2 && len(parts) <= 4 {
+			for _, mid := range parts[:len(parts)-1] {
 				if len(mid) == 0 || len(mid) > 16 || !sidecarSubModTags[mid] {
-					allValid = false
-					break
+					return false
 				}
 			}
-			if allValid {
-				return true
-			}
+			return true
 		}
 	}
 	return false
@@ -1220,7 +1233,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 			oldName := f.Name
 			if fixed, changed, err := SanitizeRemoteFilename(ctx, srcDrv, f, cleanPlugin); err == nil && changed {
 				remoteRenamed[fixed.Path] = true
-				rp := path.Dir(f.Path)
+				rp := cleanSlashPath(path.Dir(f.Path))
 				oldStem := strings.TrimSuffix(oldName, filepath.Ext(oldName))
 				newStem := strings.TrimSuffix(fixed.Name, filepath.Ext(fixed.Name))
 				for j, e := range walkRes.dirEntries[rp] {
@@ -1273,26 +1286,36 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 			break
 		}
 		f := pl.entry
-		rel := pl.rel
+		realRel := relUnderRootStrm(f.Path, scanRoot, f.Name)
 		outName := pl.outName
 		outRel := pl.outRel
+		if outRel == "" || strings.HasPrefix(outRel, "../") || strings.Contains(outRel, "/../") || outRel == ".." {
+			stats.Failed++
+			r.log(rec.ID, p.ID, p.Name, "err", "拒绝非法输出相对路径："+outName)
+			continue
+		}
 		strmRel := filepath.ToSlash(filepath.Join(targetRoot, outRel))
-		generatedRelSet[strmRel] = true
-
 		localStrmPath := ""
 		if localTargetDir != "" {
-			localStrmPath = filepath.Join(localTargetDir, filepath.FromSlash(outRel))
+			var jerr error
+			localStrmPath, jerr = storage.SafeJoin(localTargetDir, outRel)
+			if jerr != nil {
+				stats.Failed++
+				r.log(rec.ID, p.ID, p.Name, "err", "拦截越界输出路径："+outName)
+				continue
+			}
 			generatedLocalSet[normLocalKey(localStrmPath)] = true
 			if strings.HasPrefix(f.ID, "bdmv_root:") {
 				bdmvLocalDirs[filepath.Dir(localStrmPath)] = true
 			}
 		}
+		generatedRelSet[strmRel] = true
 
 		// Sync directory sidecars & extract cover BEFORE skipping existing .strm,
 		// so newly added subtitles/NFOs still sync in incremental mode.
-		remoteParent := path.Dir(f.Path)
+		remoteParent := cleanSlashPath(path.Dir(f.Path))
 		if strings.HasPrefix(f.ID, "bdmv_root:") {
-			remoteParent = strings.TrimPrefix(f.ID, "bdmv_root:")
+			remoteParent = cleanSlashPath(strings.TrimPrefix(f.ID, "bdmv_root:"))
 		}
 		sidecarOverwrite := forceOverwrite || p.Strm.Overwrite || cfgBool(sidecarCfg, "overwrite", false)
 		if len(copyExts) > 0 && !syncedSidecarDirs[remoteParent] {
@@ -1335,7 +1358,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 					prebuiltContent = BuildStrmContentContext(
 						ctx,
 						p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
-						srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
+						srcStorageID, f, realRel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
 					)
 					hasPrebuilt = true
 					if existingRaw, rerr := os.ReadFile(localStrmPath); rerr == nil &&
@@ -1358,7 +1381,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 			content = BuildStrmContentContext(
 				ctx,
 				p.Strm.Format, p.Strm.OverrideServer, p.Strm.CustomBase,
-				srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
+				srcStorageID, f, realRel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
 			)
 		}
 		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), shouldOverwrite)
@@ -1506,6 +1529,15 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 							if !keepLocalAsset {
 								delStem, _ := StripMediaCompoundExt(filepath.Base(delPath))
 								if sibs, err := os.ReadDir(delDir); err == nil {
+									var survivingStems []string
+									for _, sib := range sibs {
+										if !sib.IsDir() && strings.EqualFold(filepath.Ext(sib.Name()), ".strm") {
+											st, _ := StripMediaCompoundExt(sib.Name())
+											if st != "" {
+												survivingStems = append(survivingStems, st)
+											}
+										}
+									}
 									for _, sib := range sibs {
 										if sib.IsDir() {
 											continue
@@ -1513,7 +1545,17 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 										sn := sib.Name()
 										snExt := strings.ToLower(filepath.Ext(sn))
 										isDirectCover := strings.EqualFold(strings.TrimSuffix(sn, snExt), delStem) && (snExt == ".jpg" || snExt == ".jpeg" || snExt == ".png" || snExt == ".webp")
-										if isExactSidecarOfStem(sn, delStem) && (IsLocalScrapedAsset(sn) || isDirectCover) {
+										if !isExactSidecarOfStem(sn, delStem) || (!IsLocalScrapedAsset(sn) && !isDirectCover) {
+											continue
+										}
+										ownedBySurvivor := false
+										for _, sStem := range survivingStems {
+											if isExactSidecarOfStem(sn, sStem) {
+												ownedBySurvivor = true
+												break
+											}
+										}
+										if !ownedBySurvivor {
 											_ = os.Remove(filepath.Join(delDir, sn))
 										}
 									}
@@ -1878,15 +1920,25 @@ func collectExistingStrms(rootDir string) []string {
 }
 
 func relUnderRootStrm(fullPath, scanRoot, fallbackName string) string {
-	cleanFull := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(fullPath, "\\", "/"), "/"))
-	cleanRoot := strings.TrimSuffix(path.Clean("/"+strings.TrimPrefix(strings.ReplaceAll(scanRoot, "\\", "/"), "/")), "/")
+	cleanFull := cleanSlashPath(fullPath)
+	cleanRoot := strings.TrimSuffix(cleanSlashPath(scanRoot), "/")
+	var res string
 	if cleanRoot != "" && cleanRoot != "/" && strings.HasPrefix(cleanFull, cleanRoot+"/") {
-		return strings.TrimPrefix(cleanFull, cleanRoot+"/")
+		res = strings.TrimPrefix(cleanFull, cleanRoot+"/")
+	} else if cleanRoot == "" || cleanRoot == "/" {
+		res = strings.TrimPrefix(cleanFull, "/")
+	} else {
+		base := path.Base(strings.ReplaceAll(strings.TrimSpace(fallbackName), "\\", "/"))
+		if base == "" || base == "." || base == ".." || base == "/" {
+			return ""
+		}
+		res = base
 	}
-	if cleanRoot == "" || cleanRoot == "/" {
-		return strings.TrimPrefix(cleanFull, "/")
+	res = strings.TrimPrefix(cleanSlashPath(res), "/")
+	if res == "" || res == "." || res == ".." || strings.HasPrefix(res, "../") || strings.Contains(res, "/../") {
+		return ""
 	}
-	return fallbackName
+	return res
 }
 
 // ReconstructStrmCache scans all existing local STRM output directories (adapting multiple Workflow v2 strm_gen nodes)
@@ -1956,26 +2008,28 @@ type MediaIdentifyResult struct {
 const maxMetaClients = 4
 
 var (
-	metaClientMu    sync.Mutex
-	metaClientCache = make(map[string]*http.Client)
-	metaClientOrder []string
+	metaClientMu        sync.Mutex
+	metaClientCache     = make(map[string]*http.Client)
+	metaClientOrder     []string
+	metaLongClientCache = make(map[string]*http.Client)
+	metaLongClientOrder []string
 )
 
-func metadataHTTPClient(proxyURL string) *http.Client {
+func metadataHTTPClientWithTimeout(proxyURL string, timeout time.Duration, cache map[string]*http.Client, order *[]string) *http.Client {
 	key := strings.TrimSpace(proxyURL)
 	metaClientMu.Lock()
 	defer metaClientMu.Unlock()
-	if c, ok := metaClientCache[key]; ok {
+	if c, ok := cache[key]; ok {
 		return c
 	}
-	if len(metaClientCache) >= maxMetaClients && len(metaClientOrder) > 0 {
-		oldest := metaClientOrder[0]
-		metaClientOrder = metaClientOrder[1:]
-		if oldClient, ok := metaClientCache[oldest]; ok {
+	if len(cache) >= maxMetaClients && len(*order) > 0 {
+		oldest := (*order)[0]
+		*order = (*order)[1:]
+		if oldClient, ok := cache[oldest]; ok {
 			if oldTr, ok := oldClient.Transport.(*http.Transport); ok {
 				oldTr.CloseIdleConnections()
 			}
-			delete(metaClientCache, oldest)
+			delete(cache, oldest)
 		}
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -1984,10 +2038,18 @@ func metadataHTTPClient(proxyURL string) *http.Client {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
-	c := &http.Client{Transport: tr, Timeout: 12 * time.Second}
-	metaClientCache[key] = c
-	metaClientOrder = append(metaClientOrder, key)
+	c := &http.Client{Transport: tr, Timeout: timeout}
+	cache[key] = c
+	*order = append(*order, key)
 	return c
+}
+
+func metadataHTTPClient(proxyURL string) *http.Client {
+	return metadataHTTPClientWithTimeout(proxyURL, 15*time.Second, metaClientCache, &metaClientOrder)
+}
+
+func metadataLongHTTPClient(proxyURL string) *http.Client {
+	return metadataHTTPClientWithTimeout(proxyURL, 60*time.Second, metaLongClientCache, &metaLongClientOrder)
 }
 
 // DownloadPosterImage downloads a poster or fanart image safely via the shared proxy HTTP client.

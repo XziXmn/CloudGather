@@ -138,23 +138,35 @@ func clampMetaConc(cfg map[string]any) int {
 // artworkAliasExists checks whether any alias/extension for an artwork stem already exists in dir.
 func artworkAliasExists(ctx context.Context, drv storage.Driver, dir string, aliases []string, cache map[string]map[string]bool, mu *sync.Mutex) bool {
 	mu.Lock()
-	listing, ok := cache[dir]
+	_, ok := cache[dir]
 	mu.Unlock()
 	if !ok {
 		entries, err := drv.List(ctx, dir)
-		listing = make(map[string]bool)
+		fetched := make(map[string]bool)
 		if err == nil {
 			for _, e := range entries {
 				if !e.IsDir {
-					listing[strings.ToLower(e.Name)] = true
+					fetched[strings.ToLower(e.Name)] = true
 				}
 			}
 		}
 		mu.Lock()
-		cache[dir] = listing
+		existing, exists := cache[dir]
+		if !exists {
+			cache[dir] = fetched
+		} else {
+			for k, v := range fetched {
+				if v {
+					existing[k] = true
+				}
+			}
+		}
 		mu.Unlock()
 	}
 	exts := []string{".jpg", ".jpeg", ".png", ".webp"}
+	mu.Lock()
+	defer mu.Unlock()
+	listing := cache[dir]
 	for _, stem := range aliases {
 		ls := strings.ToLower(stem)
 		for _, ext := range exts {
@@ -533,7 +545,7 @@ func RunMetadataScrape(
 		}
 		return 0, 0, 1
 	}
-	filtered := filterEntries(files, filter, skipPlug)
+	filtered := filterMetaEntries(files, filter, skipPlug)
 
 	type scrapeItem struct {
 		entry storage.Entry
@@ -1110,7 +1122,7 @@ func RunMetadataCompleteWithFilter(
 	if fillMissingFields && (sys.TmdbAPIKey != "" || source == "bangumi" || source == "hybrid") {
 		files, err := walkStorage(ctx, dstDrv, targetRoot)
 		if err == nil {
-			filtered := filterEntries(files, filter, skipPlug)
+			filtered := filterMetaEntries(files, filter, skipPlug)
 			var nfos []storage.Entry
 			for _, f := range filtered {
 				if !f.IsDir && strings.EqualFold(filepath.Ext(f.Name), ".nfo") {
@@ -1176,9 +1188,12 @@ func RunMetadataCompleteWithFilter(
 						if parsed.UnsafeXML || parsed.Locked || parsed.RootTag != "episodedetails" || parsed.Episode <= 0 {
 							continue
 						}
+						lockTitle := isFieldLocked(parsed.LockedFields, "title")
+						lockPlot := isFieldLocked(parsed.LockedFields, "plot")
+						lockAired := isFieldLocked(parsed.LockedFields, "aired")
 						stem, _ := StripMediaCompoundExt(f.Name)
-						needTitle := IsGenericEpisodeTitle(parsed.Title, stem)
-						needPlot := !IsUsefulPlot(parsed.Plot)
+						needTitle := !lockTitle && IsGenericEpisodeTitle(parsed.Title, stem)
+						needPlot := !lockPlot && !IsUsefulPlot(parsed.Plot)
 						if !needTitle && !needPlot {
 							continue
 						}
@@ -1228,7 +1243,7 @@ func RunMetadataCompleteWithFilter(
 							patches["plot"] = em.Plot
 							patches["outline"] = em.Plot
 						}
-						if parsed.Aired == "" && em.Aired != "" {
+						if parsed.Aired == "" && !lockAired && em.Aired != "" {
 							patches["aired"] = em.Aired
 						}
 						if len(patches) == 0 {
@@ -1320,7 +1335,7 @@ func RunMetadataZhWithDBFiltered(
 	if err != nil {
 		return 0, 0, 1
 	}
-	files = filterEntries(files, filter, skipPlug)
+	files = filterMetaEntries(files, filter, skipPlug)
 	ancTMDBCache := make(map[string]int)
 	ancBGMCache := make(map[string]int)
 	getAncTMDB := func(filePath string) int {
@@ -1384,10 +1399,15 @@ func RunMetadataZhWithDBFiltered(
 			continue
 		}
 		hadProviderErr := false
-		needTitle := translateTitle && (!onlyNonChinese || parsed.Title == "" || NeedsChineseLocalization(parsed.Title))
-		needPlot := translatePlot && (!onlyNonChinese || parsed.Plot == "" || NeedsChineseLocalization(parsed.Plot))
-		needTagline := translateTagline && parsed.Tagline != "" && (!onlyNonChinese || NeedsChineseLocalization(parsed.Tagline))
-		needGenre := translateGenre && len(parsed.Genres) > 0
+		lockTitle := isFieldLocked(parsed.LockedFields, "title")
+		lockPlot := isFieldLocked(parsed.LockedFields, "plot")
+		lockTagline := isFieldLocked(parsed.LockedFields, "tagline")
+		lockGenre := isFieldLocked(parsed.LockedFields, "genre")
+		doGenre := translateGenre && !lockGenre
+		needTitle := translateTitle && !lockTitle && (!onlyNonChinese || parsed.Title == "" || NeedsChineseLocalization(parsed.Title))
+		needPlot := translatePlot && !lockPlot && (!onlyNonChinese || parsed.Plot == "" || NeedsChineseLocalization(parsed.Plot))
+		needTagline := translateTagline && !lockTagline && parsed.Tagline != "" && (!onlyNonChinese || NeedsChineseLocalization(parsed.Tagline))
+		needGenre := doGenre && len(parsed.Genres) > 0
 		if !needTitle && !needPlot && !needTagline && !needGenre {
 			skipped++
 			continue
@@ -1500,7 +1520,9 @@ func RunMetadataZhWithDBFiltered(
 			} else {
 				bgmID = parsed.BangumiID
 				if bgmID == 0 && query != "" {
-					if res, berr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, query); berr == nil && len(res) > 0 {
+					if res, berr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, query); berr != nil {
+						hadProviderErr = true
+					} else if len(res) > 0 {
 						chs, eng := SplitChsEngTitles(query)
 						if best, ok := SelectBestCandidate(res, chs, eng, parsed.Year); ok {
 							bgmID = best.BangumiID
@@ -1510,7 +1532,9 @@ func RunMetadataZhWithDBFiltered(
 			}
 			if bgmID > 0 {
 				if parsed.RootTag == "episodedetails" && parsed.Episode > 0 {
-					if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr == nil {
+					if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr != nil {
+						hadProviderErr = true
+					} else {
 						mp := norm
 						if parsed.Season == 0 {
 							mp = spec
@@ -1526,7 +1550,9 @@ func RunMetadataZhWithDBFiltered(
 							}
 						}
 					}
-				} else if bm, berr := FetchBangumiSubjectFull(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); berr == nil {
+				} else if bm, berr := FetchBangumiSubjectFull(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); berr != nil {
+					hadProviderErr = true
+				} else {
 					if needTitle && containsHan(bm.Title) && !NeedsChineseLocalization(bm.Title) {
 						patches["title"] = bm.Title
 						needTitle = false
@@ -1576,11 +1602,14 @@ func RunMetadataZhWithDBFiltered(
 		}
 
 		if p, ok := patches["plot"]; ok && strings.TrimSpace(p) != "" {
-			patches["outline"] = p
+			if strings.TrimSpace(parsed.Outline) == "" || NeedsChineseLocalization(parsed.Outline) {
+				patches["outline"] = p
+			}
 		}
-		outBytes, changed := PatchNFOFields(raw, patches, translateGenre)
+		isMultiEp := bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1
+		outBytes, changed := PatchNFOFields(raw, patches, doGenre)
 		if !changed {
-			if zhSkipKey != "" && !hadProviderErr && !aiTripped && ctx.Err() == nil && (needTitle || needPlot || needTagline) {
+			if zhSkipKey != "" && !isMultiEp && !hadProviderErr && !aiTripped && ctx.Err() == nil && (needTitle || needPlot || needTagline) {
 				setNegCache(db, zhSkipKey, "zh", 24*time.Hour)
 			}
 			skipped++

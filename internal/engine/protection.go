@@ -183,10 +183,9 @@ func (m *StrmProtectionManager) ProcessScoped(toDelete, present []string, totalE
 	if baseTotal > 0 {
 		ratio = float64(len(toDelete)) / float64(baseTotal)
 	}
-	// If MinFileCount is explicitly configured, skip ratio protection for tiny libraries below that floor,
-	// EXCEPT when deleting 100% of files (len(toDelete) >= baseTotal), which MUST still honor GraceScans
-	// to prevent accidental empty-listing wipes.
-	if m.MinFileCount > 0 && baseTotal < m.MinFileCount && len(toDelete) < baseTotal {
+	// If MinFileCount is explicitly configured, skip ratio protection for tiny FULL-library scans,
+	// EXCEPT when running a partial subpath scope, deleting 100% of files, or wiping >50% (>=3 files) at once.
+	if scope == "" && m.MinFileCount > 0 && baseTotal < m.MinFileCount && len(toDelete) < baseTotal && !(ratio > 0.5 && len(toDelete) >= 3) {
 		released := false
 		for _, p := range toDelete {
 			rel := m.toRel(p)

@@ -365,9 +365,10 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 				if openEnd >= 0 {
 					endPos := before + int64(openEnd) + 1
 					if endPos >= 2 && src[endPos-2] == '/' {
-						// Expand self-closing tag like <plot/> into <plot>escaped</plot>.
+						// Expand self-closing tag like <Plot/> preserving original tag casing.
 						escVal := escapeXMLText(newVal)
-						out := make([]byte, 0, len(raw)+len(escVal)+len(targetTag)+4)
+						closeTag := t.Name.Local
+						out := make([]byte, 0, len(raw)+len(escVal)+len(closeTag)+4)
 						if hasBOM {
 							out = append(out, raw[:3]...)
 						}
@@ -375,7 +376,7 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 						out = append(out, '>')
 						out = append(out, escVal...)
 						out = append(out, "</"...)
-						out = append(out, targetTag...)
+						out = append(out, closeTag...)
 						out = append(out, '>')
 						out = append(out, src[endPos:]...)
 						return out, true

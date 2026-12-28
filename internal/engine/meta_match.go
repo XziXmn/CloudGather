@@ -27,11 +27,11 @@ var (
 	reSeasonDirNum     = regexp.MustCompile(`(?i)^(?:season|s|第)\s*0*(\d{1,2})\s*(?:季|部)?$`)
 	reSeasonDirChinese = regexp.MustCompile(`^第\s*([零一二三四五六七八九十]+)\s*[季部]$`)
 	reSeasonDirSpecial = regexp.MustCompile(`(?i)^(?:specials?|sps?|ova|oad|特典|特别篇|特別篇|番外)$`)
-	reHasExplicitSE    = regexp.MustCompile(`(?i)(?:S\d{1,4}E\d{1,3}|(?:^|[\s._\-\(\[])\d{1,2}x\d{2,3})`)
+	reHasExplicitSE    = regexp.MustCompile(`(?i)(?:S\d{1,4}E\d{1,4}|(?:^|[\s._\-\(\[])\d{1,2}x\d{2,4})`)
 	reSeasonDirRoman   = regexp.MustCompile(`(?i)^(?:part\s*)?(iv|iii|ii|i|4th|3rd|2nd|1st)$`)
 	reExcludedMetaDir  = regexp.MustCompile(`(?i)^(?:\.trickplay|@eadir|extras?|featurettes?|bonus|menu|pv|cm|ncop|nced|trailers?|samples?|花絮|预告片?)$`)
 	reGenericEpTitle   = regexp.MustCompile(`(?i)^(?:第\s*\d+\s*[集话話期]|(?:episode|ep|e|s\d+e)?\s*\d+|#\d+)$`)
-	rePureSEFileTitle  = regexp.MustCompile(`(?i)^(?:s\d{1,4}\s*e\d{1,3}(?:[-_]?e?\d{1,3})?|\d{1,2}x\d{2,3}|e[p]?\s*\d{1,3}|第\s*\d+\s*[集话話期])$`)
+	rePureSEFileTitle  = regexp.MustCompile(`(?i)^(?:s\d{1,4}\s*e\d{1,4}(?:[-_]?e?\d{1,4})?|\d{1,2}x\d{2,4}|e[p]?\s*\d{1,4}|第\s*\d+\s*[集话話期])$`)
 	reJunkPlot         = regexp.MustCompile(`暂无.{0,10}简介|尚无简介|帮助我们完善|暂无剧情|暂无介绍`)
 	reChsTitleSplit    = regexp.MustCompile(`[\p{Han}]`)
 	reEngTitleSeg      = regexp.MustCompile(`[A-Za-z]`)
@@ -266,7 +266,7 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 	_, isPureDigits := parseIntSafe(fTitleClean)
 
 	// Prefer parent folder title when file name is just "01", "S01E01", "EP01", or empty.
-	if ctx.IsEpisode && (fTitleClean == "" || isPureDigits || rePureSEFileTitle.MatchString(fTitleClean) || strings.HasPrefix(strings.ToUpper(fTitleClean), "EP")) && pTitle != "" {
+	if ctx.IsEpisode && (fTitleClean == "" || isPureDigits || rePureSEFileTitle.MatchString(fTitleClean)) && pTitle != "" {
 		ctx.Title = pTitle
 	} else if !ctx.IsEpisode && (fTitleClean == "" || isPureDigits) && pTitle != "" {
 		ctx.Title = pTitle

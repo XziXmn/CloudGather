@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"html"
 	"regexp"
 	"sort"
 	"strconv"
@@ -84,6 +85,7 @@ type RichMediaMeta struct {
 	SortTitle     string
 	Tagline       string
 	Plot          string
+	Outline       string
 	Year          string
 	Premiered     string
 	Aired         string
@@ -601,6 +603,7 @@ type ParsedNFOEx struct {
 	OriginalTitle string
 	Tagline       string
 	Plot          string
+	Outline       string
 	Year          string
 	Premiered     string
 	Aired         string
@@ -693,6 +696,10 @@ func ParseNFOExtended(raw []byte) ParsedNFOEx {
 				case "plot":
 					if out.Plot == "" {
 						out.Plot = val
+					}
+				case "outline":
+					if out.Outline == "" {
+						out.Outline = val
 					}
 				case "year":
 					if out.Year == "" && len(val) >= 4 {
@@ -946,6 +953,46 @@ func insertDirectXMLTag(raw []byte, tag, val string) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
+func isFieldLocked(lockedFields string, field string) bool {
+	if strings.TrimSpace(lockedFields) == "" {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(field))
+	fields := strings.FieldsFunc(lockedFields, func(r rune) bool {
+		return r == '|' || r == ',' || r == ';'
+	})
+	for _, lf := range fields {
+		tok := strings.ToLower(strings.TrimSpace(lf))
+		switch tok {
+		case "name", "title", "originaltitle":
+			if target == "title" {
+				return true
+			}
+		case "overview", "plot", "outline":
+			if target == "plot" || target == "outline" {
+				return true
+			}
+		case "genres", "genre":
+			if target == "genre" || target == "genres" {
+				return true
+			}
+		case "tagline":
+			if target == "tagline" {
+				return true
+			}
+		case "aired", "premiered":
+			if target == "aired" || target == "premiered" {
+				return true
+			}
+		default:
+			if tok == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func localizeGenresInXML(raw []byte) ([]byte, bool) {
 	hasBOM := bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	src := raw
@@ -982,7 +1029,7 @@ func localizeGenresInXML(raw []byte) ([]byte, bool) {
 		}
 		if src[i] == '<' && len(src)-i >= 7 && strings.EqualFold(string(src[i:i+6]), "<genre") {
 			if sub := reGenre.FindSubmatch(src[i:]); len(sub) == 4 {
-				orig := strings.TrimSpace(string(sub[2]))
+				orig := strings.TrimSpace(html.UnescapeString(string(sub[2])))
 				if zh, ok := TranslateEnglishGenre(orig); ok && zh != orig {
 					changed = true
 					out.Write(sub[1])

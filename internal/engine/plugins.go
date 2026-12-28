@@ -321,13 +321,27 @@ func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywo
 }
 
 // SanitizeFilenameText removes illegal characters (replace="" removes them cleanly) and applies SmartStrm's 230-byte
-// compatibility truncation (preserving compound .iso.strm and -poster/-thumb/-fanart/.zh-CN/.forced suffixes).
+// compatibility truncation (preserving compound .iso.strm and chained -poster/-thumb/-fanart/.zh-CN/.forced suffixes).
 func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) string {
 	illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
-	clean := illegal.ReplaceAllString(name, replace)
+	safeRep := illegal.ReplaceAllString(replace, "")
+	clean := illegal.ReplaceAllString(name, safeRep)
 	if trim {
 		clean = strings.TrimSpace(clean)
 	}
+	stem, ext := StripMediaCompoundExt(clean)
+	if trim {
+		stem = strings.TrimRight(stem, ". ")
+	}
+	// Guard Windows reserved device names (e.g. CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+	upperStem := strings.ToUpper(strings.TrimSpace(stem))
+	switch upperStem {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		stem += "_"
+	}
+	clean = stem + ext
 	limit := 255
 	if compatTruncate {
 		limit = 230
@@ -336,18 +350,24 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 		return clean
 	}
 
-	stem, ext := StripMediaCompoundExt(clean)
 	preservedSuffix := ""
 	if compatTruncate {
 		knownSuffixes := []string{
 			"-landscape", "-clearlogo", "-clearart", "-backdrop", "-poster", "-fanart", "-banner", "-thumb", "-disc",
-			".zh-hans", ".zh-hant", ".zh-cn", ".zh-tw", ".forced", ".default", ".sdh", ".chs", ".cht", ".eng", ".jpn",
+			".zh-hans", ".zh-hant", ".zh-cn", ".zh-tw", ".forced", ".default", ".sdh", ".chs", ".cht", ".eng", ".jpn", ".zh", ".en", ".cc", ".hi",
 		}
-		lowStem := strings.ToLower(stem)
-		for _, sfx := range knownSuffixes {
-			if strings.HasSuffix(lowStem, sfx) {
-				preservedSuffix = stem[len(stem)-len(sfx):]
-				stem = stem[:len(stem)-len(sfx)]
+		for {
+			lowStem := strings.ToLower(stem)
+			matched := false
+			for _, sfx := range knownSuffixes {
+				if strings.HasSuffix(lowStem, sfx) {
+					preservedSuffix = stem[len(stem)-len(sfx):] + preservedSuffix
+					stem = stem[:len(stem)-len(sfx)]
+					matched = true
+					break
+				}
+			}
+			if !matched {
 				break
 			}
 		}
@@ -363,7 +383,7 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 	}
 	stem = truncateUTF8Bytes(stem, allowed)
 	if trim {
-		stem = strings.TrimSpace(stem)
+		stem = strings.TrimRight(strings.TrimSpace(stem), ". ")
 	}
 	if stem == "" {
 		stem = truncateUTF8Bytes("unnamed", allowed)
@@ -419,7 +439,7 @@ type StrmNameContext struct {
 }
 
 var seasonDirRe = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季|specials?)$`)
-var pureEpTitleRe = regexp.MustCompile(`(?i)^(?:s\d{1,2}e\d{1,3}|e[p]?\d{1,3}|\d{1,3}|第\s*\d{1,3}\s*[集话話])$`)
+var pureEpTitleRe = regexp.MustCompile(`(?i)^(?:s\d{1,4}e\d{1,4}|e[p]?\d{1,4}|\d{1,4}|第\s*\d{1,4}\s*[集话話])$`)
 
 func resolveCloudLabel(ctx StrmNameContext, custom string) string {
 	clean := func(s string) string {
@@ -656,7 +676,7 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	}
 	ua := strings.TrimSpace(cfgStr(thumbPlugin.Config, "userAgent", ""))
 
-	// 1. Prefer cloud preview thumbnail URL when available.
+	// 1. Prefer cloud preview thumbnail URL when available (atomic temp + magic-byte validation).
 	if cfgBool(thumbPlugin.Config, "preferCloudThumb", true) && (strings.HasPrefix(entry.ThumbURL, "http://") || strings.HasPrefix(entry.ThumbURL, "https://")) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.ThumbURL, nil)
 		if err == nil {
@@ -665,20 +685,43 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 			}
 			c := &http.Client{Timeout: 15 * time.Second}
 			if resp, err := c.Do(req); err == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode < 400 {
-					data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-					if err == nil && len(data) > 0 {
-						if err := os.WriteFile(coverPath, data, 0o644); err == nil {
-							return coverPath, true, nil
-						}
+				func() {
+					defer resp.Body.Close()
+					if resp.StatusCode >= 400 {
+						return
 					}
+					data, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+					if rerr != nil || len(data) == 0 {
+						return
+					}
+					if detectArtworkExt(data, resp.Header.Get("Content-Type"), entry.ThumbURL) == "" {
+						return
+					}
+					ext := filepath.Ext(coverPath)
+					tmpF, terr := os.CreateTemp(dstDir, ".cirro-cover-*"+ext)
+					if terr != nil {
+						return
+					}
+					tmpPath := tmpF.Name()
+					if _, werr := tmpF.Write(data); werr != nil {
+						_ = tmpF.Close()
+						_ = os.Remove(tmpPath)
+						return
+					}
+					_ = tmpF.Sync()
+					_ = tmpF.Close()
+					if rerr := os.Rename(tmpPath, coverPath); rerr != nil {
+						_ = os.Remove(tmpPath)
+					}
+				}()
+				if _, serr := os.Stat(coverPath); serr == nil {
+					return coverPath, true, nil
 				}
 			}
 		}
 	}
 
-	// 2. Fallback to system ffmpeg frame extraction with User-Agent header.
+	// 2. Fallback to system ffmpeg frame extraction with User-Agent header (atomic temp file).
 	if !cfgBool(thumbPlugin.Config, "ffmpegFallback", true) {
 		return "", false, nil
 	}
@@ -708,11 +751,26 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if widthInt < 64 || widthInt > 3840 {
 		widthInt = 640
 	}
+	ext := filepath.Ext(coverPath)
+	if ext == "" {
+		ext = ".jpg"
+	}
+	tmpF, terr := os.CreateTemp(dstDir, ".cirro-cover-*"+ext)
+	if terr != nil {
+		return "", false, terr
+	}
+	tmpPath := tmpF.Name()
+	_ = tmpF.Close()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	args := []string{"-y", "-protocol_whitelist", protoWhitelist, "-ss", strconv.Itoa(secInt)}
 	if ua != "" && (strings.HasPrefix(srcURL, "http://") || strings.HasPrefix(srcURL, "https://")) {
 		args = append(args, "-user_agent", ua)
 	}
-	args = append(args, "-i", srcURL, "-vframes", "1", "-vf", fmt.Sprintf("scale=%d:-1", widthInt), coverPath)
+	args = append(args, "-i", srcURL, "-vframes", "1", "-vf", fmt.Sprintf("scale=%d:-1", widthInt), tmpPath)
 	ffCtx, ffCancel := context.WithTimeout(ctx, 25*time.Second)
 	defer ffCancel()
 	cmd := exec.CommandContext(ffCtx, ffmpegBin, args...)
@@ -720,6 +778,14 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if err := cmd.Run(); err != nil {
 		return "", false, fmt.Errorf("ffmpeg 提取封面失败: %w", err)
 	}
+	data, rerr := os.ReadFile(tmpPath)
+	if rerr != nil || len(data) == 0 || detectArtworkExt(data, "", tmpPath) == "" {
+		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
+	}
+	if err := os.Rename(tmpPath, coverPath); err != nil {
+		return "", false, err
+	}
+	tmpPath = ""
 	return coverPath, true, nil
 }
 

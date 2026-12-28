@@ -175,11 +175,18 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 	epPos := -1
 	if loc := epRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
 		m := epRe.FindStringSubmatch(stem)
-		// Guard against YYYY-MM-DD dates misclassified as S01E<month> by the anime "- 05 -" branch.
+		// Guard against YYYY-MM-DD dates and 4-digit years/resolutions misclassified as anime "- 05 -" episodes.
 		isDateHit := false
-		if m[11] != "" && loc[0] >= 4 {
-			if dloc := dateYMDRe.FindStringIndex(stem); dloc != nil && loc[0] >= dloc[0] && loc[0] < dloc[1] {
-				isDateHit = true
+		if m[11] != "" {
+			if epNum, perr := strconv.Atoi(m[11]); perr == nil {
+				if (epNum >= 1900 && epNum <= 2099) || epNum == 480 || epNum == 576 || epNum == 720 || epNum == 1080 || epNum == 2160 || epNum == 4320 {
+					isDateHit = true
+				}
+			}
+			if !isDateHit && loc[0] >= 4 {
+				if dloc := dateYMDRe.FindStringIndex(stem); dloc != nil && loc[0] >= dloc[0] && loc[0] < dloc[1] {
+					isDateHit = true
+				}
 			}
 		}
 		if !isDateHit {
@@ -281,7 +288,7 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 	if yearCutPos >= 0 && yearCutPos < cutPos {
 		cutPos = yearCutPos
 	}
-	if cutPos > 0 {
+	if cutPos > 0 && year == "" {
 		if loc := editionNoiseRe.FindStringIndex(stem[:cutPos]); len(loc) > 0 {
 			prefix := strings.Trim(stem[:loc[0]], " \t._-([{【")
 			if prefix != "" {
@@ -511,7 +518,7 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 			tpl := req.Template
 			if tpl == "" {
 				if hasEpisode {
-					tpl = "{title}{ (,year,)} - S{season:2}E{episode:2}"
+					tpl = "{title}{ (,year,)} - {se}"
 				} else {
 					tpl = "{title}{ (,year,)}"
 				}
