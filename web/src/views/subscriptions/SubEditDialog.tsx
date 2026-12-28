@@ -75,7 +75,10 @@ export function SubEditDialog({
     }
     setTab('basic')
     setIdentifyResults([])
-    if (mode === 'default') {
+  }, [open])
+
+  useEffect(() => {
+    if (open && mode === 'default') {
       setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType))
     }
   }, [open, mode, defType, defaultConfigs, defaultStorageId, setForm])
@@ -119,6 +122,16 @@ export function SubEditDialog({
         year: form.year.trim(),
       })
       if (identifyReqRef.current !== reqId) return
+      if (res?.missingKey) {
+        toast.warning('尚未配置 TMDB API 密钥，请先在「插件 → 媒体刮削」配置')
+        setIdentifyResults([])
+        return
+      }
+      if (res?.error && (res.results || []).length === 0) {
+        toast.warning(String(res.error))
+        setIdentifyResults([])
+        return
+      }
       setIdentifyResults(res.results || [])
       if ((res.results || []).length === 0) toast.info('未找到匹配条目，可手动填写 TMDB / Bangumi ID')
     } catch (e: any) {
@@ -174,6 +187,8 @@ export function SubEditDialog({
         bestVersionFull: form.bestVersionFull,
       })
       onOpenChange(false)
+    } catch {
+      /* toasted in parent */
     } finally {
       setSavingDef(false)
     }

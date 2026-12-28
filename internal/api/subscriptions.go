@@ -141,6 +141,9 @@ func (s *Server) registerSubscriptionBusOps() {
 			}
 			if in.SyncSchedule {
 				_, _ = sub.SyncSubscriptionSchedule(ctx, s.DB, saved)
+				if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
+					saved = refreshed
+				}
 			}
 			s.Broadcast("subscription", saved)
 			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "连载订阅", "创建了订阅「"+saved.Title+"」", "sub.create", map[string]any{
@@ -1139,6 +1142,9 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.SyncSchedule {
 			_, _ = sub.SyncSubscriptionSchedule(r.Context(), s.DB, saved)
+			if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
+				saved = refreshed
+			}
 		}
 		s.Broadcast("subscription", saved)
 		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "连载订阅", "创建了订阅「"+saved.Title+"」", "sub.create", map[string]any{

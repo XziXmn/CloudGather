@@ -51,7 +51,7 @@ export function KButton({
 }
 
 export function KInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <ShInput {...props} />
+  return <ShInput {...(props.autoFocus ? { 'data-autofocus': 'true' } : {})} {...props} />
 }
 
 export function KSwitch(props: {

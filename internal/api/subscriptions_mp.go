@@ -539,6 +539,9 @@ func (s *Server) resubscribeFromHistory(ctx context.Context, actor, actorKind, h
 		return store.Subscription{}, err
 	}
 	_, _ = sub.SyncSubscriptionSchedule(ctx, s.DB, saved)
+	if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
+		saved = refreshed
+	}
 	s.Broadcast("subscription", saved)
 	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "连载订阅", "从历史重新订阅「"+saved.Title+"」", "sub.history.resubscribe", nil)
 	return saved, nil

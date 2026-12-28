@@ -431,15 +431,21 @@ export function SettingsView() {
 
   const mwDirtyRef = React.useRef({ gateway: false, proxy: false, cache: false })
   mwDirtyRef.current = { gateway: gatewayDirty, proxy: proxyDirty, cache: cacheDirty }
+  const forceSyncSegRef = React.useRef<'gateway' | 'proxy' | 'cache' | null>(null)
 
   const prevMediaWarpRef = React.useRef(mediaWarp)
   React.useEffect(() => {
     if (prevMediaWarpRef.current === mediaWarp) return
     prevMediaWarpRef.current = mediaWarp
     const dirty = mwDirtyRef.current
+    const forceSeg = forceSyncSegRef.current
+    forceSyncSegRef.current = null
+    const syncGateway = !dirty.gateway || forceSeg === 'gateway'
+    const syncProxy = !dirty.proxy || forceSeg === 'proxy'
+    const syncCache = !dirty.cache || forceSeg === 'cache'
     setMwDraft(prev => ({
       ...prev,
-      ...(!dirty.gateway
+      ...(syncGateway
         ? {
             enabled: mediaWarp.enabled,
             signEnabled: mediaWarp.signEnabled,
@@ -450,7 +456,7 @@ export function SettingsView() {
             ttl: mediaWarp.ttl,
           }
         : {}),
-      ...(!dirty.proxy
+      ...(syncProxy
         ? {
             proxyEnabled: mediaWarp.proxyEnabled,
             proxyBind: mediaWarp.proxyBind,
@@ -466,7 +472,7 @@ export function SettingsView() {
             clientFilterList: mediaWarp.clientFilterList,
           }
         : {}),
-      ...(!dirty.cache
+      ...(syncCache
         ? {
             cacheDir: mediaWarp.cacheDir,
             imageCacheEnabled: mediaWarp.imageCacheEnabled,
@@ -488,10 +494,10 @@ export function SettingsView() {
           }
         : {}),
     }))
-    if (!dirty.proxy) {
+    if (syncProxy) {
       setClientFilterText((mediaWarp.clientFilterList || []).join(', '))
     }
-    if (!dirty.cache) {
+    if (syncCache) {
       setImgMemDraft(String(mediaWarp.imageMemMaxMb ?? 64))
       setImgDiskDraft(String(mediaWarp.imageDiskMaxMb ?? 512))
       setSubMemDraft(String(mediaWarp.subtitleMemMaxMb ?? 16))
@@ -637,6 +643,7 @@ export function SettingsView() {
       }
     }
     if (!backendOnline) {
+      forceSyncSegRef.current = segment
       setMediaWarp(prev => ({ ...prev, ...patch }))
       toast.success('STRM 与反代设置已更新（离线演示模式）')
       return
@@ -644,8 +651,8 @@ export function SettingsView() {
     setSavingMw(true)
     try {
       const res = await api.saveMediaWarp(patch)
-      // Mark the just-saved segment clean before updating mediaWarp so the other two tabs keep unsaved edits.
-      mwDirtyRef.current = { ...mwDirtyRef.current, [segment]: false }
+      // Force-sync the just-saved segment inside useEffect([mediaWarp]) so server-normalized values clear dirty state.
+      forceSyncSegRef.current = segment
       if (segment === 'proxy' && Array.isArray(res.settings?.clientFilterList)) {
         setClientFilterText(res.settings.clientFilterList.join(', '))
       }
@@ -765,7 +772,7 @@ export function SettingsView() {
                       <KProgress value={s.usedPct} tone={s.status === 'offline' || s.usedPct > 70 ? 'warning' : 'primary'} />
                     </div>
                     {s.status === 'offline' && s.lastError && (
-                      <div className="truncate rounded-md border border-[hsl(var(--destructive)/0.25)] bg-[hsl(var(--destructive-soft))] px-2 py-1 text-[11.5px] destructive-text" title={s.lastError}>
+                      <div className="line-clamp-2 rounded-md border border-[hsl(var(--destructive)/0.25)] bg-[hsl(var(--destructive-soft))] px-2 py-1 text-[11.5px] destructive-text" title={s.lastError}>
                         {s.lastError}
                       </div>
                     )}
@@ -796,10 +803,11 @@ export function SettingsView() {
                         </div>
                       )
                     })()}
-                    <div className="relative z-10 flex items-center justify-end gap-1.5 pt-0.5">
+                    <div className="pointer-events-none relative z-10 flex items-center justify-end gap-1.5 pt-0.5">
                       <KButton
                         variant="outline"
                         size="sm"
+                        className="pointer-events-auto"
                         disabled={pingingId === s.id}
                         onClick={async () => {
                           setPingingId(s.id)
@@ -834,7 +842,7 @@ export function SettingsView() {
                       <KButton
                         variant="ghost"
                         size="sm"
-                        className="destructive-text"
+                        className="pointer-events-auto destructive-text"
                         onClick={() => {
                           const refs = tasks.filter(t => t.srcStorage === s.id || t.dstStorage === s.id || t.midStorage === s.id).length
                           setConfirmState({
@@ -1128,27 +1136,6 @@ export function SettingsView() {
               {playbackSub === 'proxy' && (() => {
                 const instances = mwDraft.proxyInstances || []
                 const anyProxyEnabled = instances.some(pi => pi.enabled)
-                const savedInstances = normalizeProxyInstances(mediaWarp)
-                const draftClientList = clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
-                const proxyDirty = JSON.stringify({
-                  proxyInstances: instances,
-                  disableTranscode: mwDraft.disableTranscode,
-                  forceDirectPlay: mwDraft.forceDirectPlay,
-                  prewarm: mwDraft.prewarm,
-                  infuseIsoFix: mwDraft.infuseIsoFix,
-                  pathMappings: mwDraft.pathMappings || [],
-                  clientFilterMode: mwDraft.clientFilterMode,
-                  clientFilterList: draftClientList,
-                }) !== JSON.stringify({
-                  proxyInstances: savedInstances,
-                  disableTranscode: mediaWarp.disableTranscode,
-                  forceDirectPlay: mediaWarp.forceDirectPlay,
-                  prewarm: mediaWarp.prewarm,
-                  infuseIsoFix: mediaWarp.infuseIsoFix,
-                  pathMappings: mediaWarp.pathMappings || [],
-                  clientFilterMode: mediaWarp.clientFilterMode,
-                  clientFilterList: (mediaWarp.clientFilterList || []).map(s => s.trim()).filter(Boolean),
-                })
                 const pickNextPort = () => {
                   const used = new Set(instances.map(pi => Number(pi.port)))
                   let port = 8097

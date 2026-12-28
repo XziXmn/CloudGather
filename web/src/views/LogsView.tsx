@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import { IconClose, IconRefresh, IconSearch, IconUndo } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { normalizePipeline, useApp } from '@/data/store'
@@ -57,6 +57,7 @@ export function LogsView() {
   const [liveLevel, setLiveLevel] = useState('all')
   const [liveSearch, setLiveSearch] = useState('')
   const [autoScroll, setAutoScroll] = useState(true)
+  const manualPausedRef = useRef(false)
   const [cleanSel, setCleanSel] = useState<Set<number>>(new Set())
   const [cleanConfirm, setCleanConfirm] = useState(false)
   const [dismissingIds, setDismissingIds] = useState<Set<number>>(new Set())
@@ -333,7 +334,14 @@ export function LogsView() {
             <div className="flex items-center gap-2">
               <span className="text-[12px] text-muted-foreground num">共 {visibleLogs.length} 条</span>
               <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
-                <KCheckbox checked={autoScroll} aria-label="自动滚动实时日志" onCheckedChange={setAutoScroll} />
+                <KCheckbox
+                  checked={autoScroll}
+                  aria-label="自动滚动实时日志"
+                  onCheckedChange={v => {
+                    manualPausedRef.current = !v
+                    setAutoScroll(v)
+                  }}
+                />
                 <span>自动滚动</span>
               </label>
               <KButton variant="ghost" size="sm" onClick={() => setClearLogsConfirm(true)}>
@@ -347,7 +355,7 @@ export function LogsView() {
               onScroll={e => {
                 const st = e.currentTarget.scrollTop
                 if (st > 24 && autoScroll) setAutoScroll(false)
-                else if (st <= 8 && !autoScroll) setAutoScroll(true)
+                else if (!manualPausedRef.current && st <= 8 && !autoScroll) setAutoScroll(true)
               }}
               className="max-h-[420px] space-y-1 overflow-y-auto font-mono text-[12px] leading-relaxed"
             >

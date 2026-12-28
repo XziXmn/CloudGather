@@ -109,13 +109,13 @@ export function SubCalendarView({
         <div className="flex items-center gap-2">
           {mode === 'month' && (
             <div className="flex items-center gap-1">
-              <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="上个月" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1))}>
+              <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="上个月" onClick={() => { setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1)); setSelectedMobileDay('') }}>
                 <IconArrowLeft className="h-3.5 w-3.5" />
               </KButton>
               <span className="min-w-[88px] text-center text-[13px] font-medium num sm:min-w-[96px]">
                 {cursor.getFullYear()} 年 {cursor.getMonth() + 1} 月
               </span>
-              <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="下个月" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))}>
+              <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="下个月" onClick={() => { setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1)); setSelectedMobileDay('') }}>
                 <IconArrowRight className="h-3.5 w-3.5" />
               </KButton>
               <KButton

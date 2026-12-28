@@ -316,8 +316,10 @@ export function ShDialog({
           aria-describedby={undefined}
           tabIndex={-1}
           onOpenAutoFocus={e => {
+            const el = e.currentTarget as HTMLElement | null
+            const target = el?.querySelector<HTMLElement>('[autofocus], [data-autofocus]')
             e.preventDefault()
-            ;(e.currentTarget as HTMLElement)?.focus()
+            ;(target || el)?.focus()
           }}
           className={cn(
             'anim-dialog fixed left-1/2 top-1/2 z-[101] flex max-h-[calc(100dvh-28px)] w-[min(460px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl focus:outline-none',

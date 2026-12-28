@@ -2002,7 +2002,7 @@ export function TaskModal() {
 
                         {/* Inline Modifiers (no more separate left group!) */}
                         {allowedMods.length > 0 && (
-                          <div className="relative z-10 mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+                          <div className="pointer-events-none relative z-10 mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
                             {(node.modifiers || []).map(m => {
                               const mDef = defOf(m.type)
                               const isModSel = sel.kind === 'mod' && sel.modId === m.id
@@ -2012,7 +2012,7 @@ export function TaskModal() {
                                   type="button"
                                   onClick={() => { setPicker(null); setSel({ kind: 'mod', nodeId: node.id, modId: m.id }); setMobileInspectorOpen(true) }}
                                   className={cn(
-                                    'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] font-medium transition-colors',
+                                    'pointer-events-auto inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11.5px] font-medium transition-colors',
                                     isModSel
                                       ? 'border-primary bg-primary-soft primary-text'
                                       : m.enabled
@@ -2028,7 +2028,7 @@ export function TaskModal() {
                             <button
                               type="button"
                               onClick={() => setAttachModNodeId(node.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2 py-0.5 text-[11.5px] font-medium text-muted-foreground hover:border-primary/50 hover:text-foreground"
+                              className="pointer-events-auto inline-flex items-center gap-1 rounded-md border border-dashed border-border px-2 py-0.5 text-[11.5px] font-medium text-muted-foreground hover:border-primary/50 hover:text-foreground"
                             >
                               <IconPlus className="h-3 w-3" /> 挂载规则
                             </button>
@@ -2219,6 +2219,9 @@ export function TaskModal() {
                             }
                           }
                         }
+                        if (n.config !== undefined && !isPlainObject(n.config)) {
+                          throw new Error(`节点 #${i + 1}（${n.type}）的 config 必须是对象`)
+                        }
                         if (n.modifiers !== undefined) {
                           if (!Array.isArray(n.modifiers)) throw new Error(`节点 #${i + 1} 的 modifiers 必须是数组`)
                           const allowed = MODIFIERS_BY_NODE[n.type as TaskModuleType] || []
@@ -2226,6 +2229,9 @@ export function TaskModal() {
                           for (const mod of n.modifiers) {
                             if (!mod || typeof mod !== 'object' || !allowed.includes(mod.type)) {
                               throw new Error(`节点 #${i + 1}（${n.type}）不支持挂件：${String(mod?.type)}`)
+                            }
+                            if (mod.config !== undefined && !isPlainObject(mod.config)) {
+                              throw new Error(`节点 #${i + 1}（${n.type}）的挂件 ${mod.type} config 必须是对象`)
                             }
                             if (seenModTypes.has(mod.type)) {
                               throw new Error(`节点 #${i + 1}（${n.type}）存在重复挂件类型：${String(mod.type)}`)
@@ -2245,9 +2251,12 @@ export function TaskModal() {
                     const nextCron = nextMode === 'watch' || nextMode === 'webhook'
                       ? ''
                       : (typeof obj.cronExpr === 'string' ? obj.cronExpr : draft.cronExpr)
-                    const nextSchedText = typeof obj.scheduleText === 'string' && obj.scheduleText.trim()
-                      ? obj.scheduleText
-                      : deriveScheduleText(nextMode, nextCron)
+                    const schedChanged = nextMode !== draft.scheduleMode || nextCron !== draft.cronExpr
+                    const rawSchedText = typeof obj.scheduleText === 'string' ? obj.scheduleText.trim() : ''
+                    const nextSchedText =
+                      nextMode === 'watch' || nextMode === 'webhook' || (schedChanged && (!rawSchedText || rawSchedText === draft.scheduleText))
+                        ? deriveScheduleText(nextMode, nextCron)
+                        : (rawSchedText || deriveScheduleText(nextMode, nextCron))
                     const safeFilter = isPlainObject(obj.filter)
                       ? {
                           ...obj.filter,

@@ -1320,6 +1320,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    let unauthStopped = false
     const doRefreshBootstrap = async (): Promise<boolean> => {
       const seq = ++syncSeqRef.current
       try {
@@ -1328,7 +1329,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setBackendOnline(true)
         applyBootstrapSnapshot(fresh)
         return true
-      } catch {
+      } catch (err: any) {
+        if (err?.status === 401) {
+          unauthStopped = true
+        }
         return false
       }
     }
@@ -1349,6 +1353,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         es = new EventSource('/api/v2/events')
         onUnauth = () => {
+          unauthStopped = true
+          if (retryTimer != null) {
+            window.clearTimeout(retryTimer)
+            retryTimer = null
+          }
           es?.close()
           es = null
         }
@@ -1476,6 +1485,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ensureSSE()
           return
         }
+        if (unauthStopped) return
         if (retryAttempt < RETRY_DELAYS_MS.length) {
           const delay = RETRY_DELAYS_MS[retryAttempt++]
           retryTimer = window.setTimeout(initialLoad, delay)

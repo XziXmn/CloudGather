@@ -95,9 +95,35 @@ func (s *Server) registerCloudOpsBusOps() {
 /* ---------------- Interactive Cloud Auth REST Handlers ---------------- */
 
 func rejectAuthBaseOverride(extra map[string]string) error {
-	for k := range extra {
-		switch strings.ToLower(strings.TrimSpace(k)) {
+	allowedOfficial := map[string]map[string]bool{
+		"account_base": {
+			"https://account.guangyapan.com": true,
+		},
+		"api_base": {
+			"https://api.guangyapan.com": true,
+		},
+		"login_api_base": {
+			"https://login.123pan.com":    true,
+			"https://www.123pan.com":      true,
+			"https://open-api.123pan.com": true,
+		},
+		"web_api_base": {
+			"https://www.123pan.com": true,
+			"https://www.123684.com": true,
+			"https://www.123865.com": true,
+		},
+	}
+	for k, v := range extra {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimRight(strings.ToLower(strings.TrimSpace(v)), "/")
+		switch lk {
 		case "login_api_base", "account_base", "api_base", "web_api_base", "external_share_url":
+			if val == "" {
+				continue
+			}
+			if allowed := allowedOfficial[lk]; allowed != nil && allowed[val] {
+				continue
+			}
 			return fmt.Errorf("安全保护：禁止通过登录接口覆盖认证基址（%s）", k)
 		}
 	}

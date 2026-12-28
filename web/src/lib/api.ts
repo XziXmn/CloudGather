@@ -487,7 +487,7 @@ async function reqRaw(url: string, init?: RequestInit): Promise<Response> {
     } catch {
       /* ignore */
     }
-    throw new Error(msg)
+    throw Object.assign(new Error(msg), { status: resp.status })
   }
   return resp
 }
@@ -515,22 +515,22 @@ export const api = {
   fetchText,
   bootstrap: () => reqJSON<Record<string, any>>('/api/v2/bootstrap'),
   savePipeline: (p: any) => reqJSON<any>('/api/v2/pipelines', { method: 'POST', body: JSON.stringify(p) }),
-  deletePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}`, { method: 'DELETE' }),
+  deletePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   runPipeline: (id: string, body?: { subpath?: string; forceOverwrite?: boolean }) =>
-    reqJSON<any>(`/api/v2/pipelines/${id}/run`, { method: 'POST', body: JSON.stringify(body || {}) }),
-  stopPipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/stop`, { method: 'POST' }),
-  togglePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/toggle`, { method: 'POST' }),
+    reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/run`, { method: 'POST', body: JSON.stringify(body || {}) }),
+  stopPipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
+  togglePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/toggle`, { method: 'POST' }),
   replaceStrm: (id: string, find: string, replace: string) =>
-    reqJSON<any>(`/api/v2/pipelines/${id}/replace-strm`, { method: 'POST', body: JSON.stringify({ find, replace }) }),
+    reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/replace-strm`, { method: 'POST', body: JSON.stringify({ find, replace }) }),
   reconstructCache: (id: string) =>
-    reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${id}/reconstruct-cache`, { method: 'POST' }),
-  clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${id}/clear-output`, { method: 'POST' }),
+    reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${encodeURIComponent(id)}/reconstruct-cache`, { method: 'POST' }),
+  clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/clear-output`, { method: 'POST' }),
   listModules: () => reqJSON<TaskModuleDescriptor[]>('/api/v2/modules'),
   getWorkflowSchema: () => reqJSON<any>('/api/v2/workflow/schema'),
 
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
-  deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}`, { method: 'DELETE' }),
-  testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}/test`, { method: 'POST' }),
+  deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/test`, { method: 'POST' }),
   getStorageCapabilities: (id: string) => reqJSON<StorageCapabilities>(`/api/v2/storages/${encodeURIComponent(id)}/capabilities`),
   listStorageShare: (id: string, body: { url: string; passCode?: string; parentId?: string; maxDepth?: number; maxItems?: number }) =>
     reqJSON<StorageShareListResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', body: JSON.stringify(body) }),
@@ -685,7 +685,7 @@ export const api = {
     reqJSON<any>('/api/v2/fs/remove', { method: 'POST', body: JSON.stringify({ storageId, paths }) }),
 
   savePlugin: (id: string, enabled: boolean, config: Record<string, any>) =>
-    reqJSON<any>(`/api/v2/plugins/${id}`, { method: 'PUT', body: JSON.stringify({ enabled, config }) }),
+    reqJSON<any>(`/api/v2/plugins/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ enabled, config }) }),
 
   getMediaWarp: () =>
     reqJSON<{ settings: MediaWarpConfig; stats: MediaWarpStats; sampleUrl: string }>('/api/v2/mediawarp'),
@@ -711,7 +711,7 @@ export const api = {
 
   createMcpClient: (name: string, perms: string[]) =>
     reqJSON<{ client: any; rawKey: string }>('/api/v2/mcp/clients', { method: 'POST', body: JSON.stringify({ name, perms }) }),
-  revokeMcpClient: (id: string) => reqJSON<any>(`/api/v2/mcp/clients/${id}`, { method: 'DELETE' }),
+  revokeMcpClient: (id: string) => reqJSON<any>(`/api/v2/mcp/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   undoAudit: (id: string) => reqJSON<any>('/api/v2/audit/undo', { method: 'POST', body: JSON.stringify({ id }) }),
   executeCleanup: (ids: number[]) => reqJSON<any>('/api/v2/cleanup/execute', { method: 'POST', body: JSON.stringify({ ids }) }),

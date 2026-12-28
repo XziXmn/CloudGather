@@ -488,17 +488,42 @@ export function FilesView() {
       } else if (rnMode === 'template') {
         const rawExt = ext.replace(/^\./, '')
         const tplUsesExt = /\{ext\}/i.test(rnTemplate)
+        const epPadded = String(ep).padStart(2, '0')
+        const seToken = ep > 0 ? `S${seasonPadded}E${epPadded}` : ''
+        const vars: Record<string, string> = {
+          title,
+          title_original: origTitle,
+          orig: stem,
+          ext: rawExt,
+          year,
+          tmdbid,
+          se: seToken,
+          season: seasonPadded,
+          episode: epPadded,
+          quality,
+          ep_title: epTitle,
+          episode_name: epTitle,
+        }
         let rendered = rnTemplate
-          .replace(/\{title\}/g, title)
-          .replace(/\{title_original\}/g, origTitle)
-          .replace(/\{orig\}/g, stem)
-          .replace(/\{ext\}/gi, rawExt)
-          .replace(/\{year\}/g, year)
-          .replace(/\{tmdbid\}/g, tmdbid)
-          .replace(/\{season:(\d+)\}/g, (_, n) => String(seasonNum).padStart(Number(n), '0'))
-          .replace(/\{episode:(\d+)\}/g, (_, n) => String(ep).padStart(Number(n), '0'))
-          .replace(/\{quality\}/g, quality)
-          .replace(/\{([^},]*),\s*(?:ep_title|episode_name)\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
+          .replace(/\{([^}]*)\}/g, (_, inner: string) => {
+            const parts = inner.split(',')
+            if (parts.length >= 2) {
+              const pre = parts[0] || ''
+              const expr = (parts[1] || '').trim()
+              const suf = parts.slice(2).join(',')
+              const [rawKey, padStr] = expr.split(':')
+              const key = (rawKey || '').trim().toLowerCase()
+              let val = vars[key] ?? ''
+              if (padStr && val && /^\d+$/.test(val)) val = val.padStart(Number(padStr) || 0, '0')
+              return val ? `${pre}${val}${suf}` : ''
+            }
+            const [rawKey, padStr] = inner.trim().split(':')
+            const key = (rawKey || '').trim().toLowerCase()
+            if (!(key in vars)) return ''
+            let val = vars[key]
+            if (padStr && val && /^\d+$/.test(val)) val = val.padStart(Number(padStr) || 0, '0')
+            return val
+          })
           .trim()
         if (ext && tplUsesExt) {
           const lowR = rendered.toLowerCase()
@@ -873,7 +898,7 @@ export function FilesView() {
                   当前范围暂无可重命名的视频文件
                 </div>
               ) : preview.map(p => {
-                const checked = !rnSkipped.has(p.id) && !p.conflict
+                const checked = !rnSkipped.has(p.id)
                 return (
                   <div
                     key={p.id}

@@ -8,6 +8,7 @@
 
 :root,
 [data-palette='sky'] {
+  color-scheme: light;
   --radius: 0.75rem;
 
   --background: 210 38% 98.5%;      /* #F9FCFF 清澈雾白 */
@@ -140,6 +141,7 @@
 
 /* Dark — 深空墨砚 */
 [data-palette='dark'] {
+  color-scheme: dark;
   --background: 218 28% 7%;
   --foreground: 210 25% 94%;
   --card: 218 25% 11%;
