@@ -117,23 +117,28 @@ func IsShowEndedStatus(status string) bool {
 	return st == "ended" || st == "canceled" || st == "cancelled" || st == "completed"
 }
 
+// effectiveSeasonNum normalizes SeasonNum <= 0 to 1 so schedule, disk scan, and DB rows never split.
+func effectiveSeasonNum(s store.Subscription) int {
+	if s.SeasonNum <= 0 {
+		return 1
+	}
+	return s.SeasonNum
+}
+
 // SyncSubscriptionSchedule pulls episode release dates from TMDB/Bangumi (or applies manual override).
 func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscription) (engine.ShowScheduleInfo, error) {
 	sys, _ := db.GetSystemSettings()
+	seasonNum := effectiveSeasonNum(s)
 	var info engine.ShowScheduleInfo
 	var err error
 	if s.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
 		if strings.TrimSpace(s.EpisodeGroup) != "" {
-			info, err = engine.FetchTMDBEpisodeGroupSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, strings.TrimSpace(s.EpisodeGroup), s.SeasonNum)
+			info, err = engine.FetchTMDBEpisodeGroupSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, strings.TrimSpace(s.EpisodeGroup), seasonNum)
 		} else {
-			info, err = engine.FetchTMDBShowSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, s.SeasonNum)
+			info, err = engine.FetchTMDBShowSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, seasonNum)
 		}
 	} else if s.BangumiID > 0 {
 		info, err = engine.FetchBangumiShowSchedule(ctx, db, sys.BangumiToken, sys.ProxyURL, s.BangumiID)
-	}
-	seasonNum := s.SeasonNum
-	if seasonNum <= 0 {
-		seasonNum = 1
 	}
 	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
 	delay := time.Duration(ov.DelayMin) * time.Minute
@@ -210,11 +215,15 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 			s.TotalEpisode = info.TotalEpisodes
 		}
 	}
+	if info.OriginalLang != "" {
+		_ = db.UpdateSubscriptionOriginalLang(s.ID, info.OriginalLang)
+		s.OriginalLang = info.OriginalLang
+	}
 	if IsShowEndedStatus(info.Status) && !ov.ShowEnded {
 		ov.ShowEnded = true
 		if raw, merr := json.Marshal(ov); merr == nil {
 			s.ScheduleOverrideJSON = string(raw)
-			_, _ = db.SaveSubscription(s)
+			_ = db.UpdateSubscriptionScheduleOverride(s.ID, string(raw))
 		}
 	}
 	return info, err
@@ -241,6 +250,22 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 		if s.AllowUpgrade && s.CurrentPriority >= 100 {
 			return "COMPLETED", 0, time.Time{}, false
 		}
+		if !s.AllowUpgrade && showEnded {
+			allDone := false
+			for _, e := range eps {
+				if !inSubTargetRange(s, e.EpisodeNum) {
+					continue
+				}
+				if e.Status != "verified" {
+					allDone = false
+					break
+				}
+				allDone = true
+			}
+			if allDone {
+				return "COMPLETED", 0, time.Time{}, false
+			}
+		}
 		return "WINDOW_ACTIVE", 0, now.Add(time.Duration(hrs) * time.Hour), false
 	}
 	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
@@ -251,16 +276,23 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 
 	hasMissing := false
 	hasUpcoming := false
-	allVerified := len(eps) > 0
+	hasInFlight := false
+	targetCount := 0
+	allVerified := true
 	var earliestUpcoming time.Time
 
 	for _, e := range eps {
+		if !inSubTargetRange(s, e.EpisodeNum) {
+			continue
+		}
+		targetCount++
 		if e.Status == "verified" {
 			continue
 		}
 		allVerified = false
 		if e.Status == "offline_pending" || e.Status == "saved" {
-			// Actively tracked by offline poller; check gently every 30m.
+			// Actively tracked by offline poller or async share copy; check gently every 30m.
+			hasInFlight = true
 			continue
 		}
 		airT, hasAir := parseEpisodeAirTime(e.AirDate, ov)
@@ -280,6 +312,9 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 			hasUpcoming = true
 		}
 	}
+	if targetCount == 0 {
+		allVerified = false
+	}
 
 	if hasMissing {
 		idx := s.WindowRetryCount
@@ -294,7 +329,14 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 		return "WINDOW_ACTIVE", idx + 1, now.Add(windowBackoffs[idx]), false
 	}
 
-	if allVerified && (showEnded || (hasOv && ov.MaxEpisode > 0 && len(eps) >= ov.MaxEpisode)) {
+	if hasInFlight {
+		return "WINDOW_ACTIVE", 0, now.Add(30 * time.Minute), false
+	}
+
+	if allVerified && (showEnded || (hasOv && ov.MaxEpisode > 0 && targetCount >= ov.MaxEpisode)) {
+		if s.AllowUpgrade && s.CurrentPriority < 100 {
+			return "CAUGHT_UP", 0, now.Add(6 * time.Hour), false
+		}
 		return "COMPLETED", 0, time.Time{}, false
 	}
 	if !earliestUpcoming.IsZero() {

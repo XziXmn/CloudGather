@@ -1770,7 +1770,7 @@ func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, la
 	if strings.TrimSpace(apiKey) == "" || strings.TrimSpace(groupID) == "" {
 		return ShowScheduleInfo{}, fmt.Errorf("missing TMDB key or episode group id")
 	}
-	var tvStatus, posterURL, backdropURL, overview string
+	var tvStatus, posterURL, backdropURL, overview, origLang string
 	var voteAvg float64
 	if tmdbID > 0 {
 		if tv, err := FetchTMDBTVFull(ctx, db, apiKey, lang, proxyURL, "balanced", tmdbID, 0); err == nil {
@@ -1778,6 +1778,7 @@ func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, la
 			posterURL = tv.PosterURL
 			backdropURL = tv.FanartURL
 			overview = tv.Plot
+			origLang = tv.OriginalLang
 			if tv.Rating != "" {
 				_, _ = fmt.Sscanf(tv.Rating, "%f", &voteAvg)
 			}
@@ -1803,12 +1804,13 @@ func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, la
 		seasonOrder = 1
 	}
 	info := ShowScheduleInfo{
-		Status:      tvStatus,
-		PosterURL:   posterURL,
-		BackdropURL: backdropURL,
-		VoteAverage: voteAvg,
-		Overview:    overview,
-		Episodes:    make([]ScheduleEpisodeItem, 0),
+		Status:       tvStatus,
+		PosterURL:    posterURL,
+		BackdropURL:  backdropURL,
+		VoteAverage:  voteAvg,
+		Overview:     overview,
+		OriginalLang: origLang,
+		Episodes:     make([]ScheduleEpisodeItem, 0),
 	}
 	today := time.Now().Format("2006-01-02")
 	for _, g := range grp.Groups {
@@ -1902,6 +1904,7 @@ func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, prox
 		BackdropURL:   tv.FanartURL,
 		VoteAverage:   voteAvg,
 		Overview:      tv.Plot,
+		OriginalLang:  tv.OriginalLang,
 		Episodes:      make([]ScheduleEpisodeItem, 0, len(sm.Episodes)),
 	}
 	epNums := make([]int, 0, len(sm.Episodes))

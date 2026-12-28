@@ -699,6 +699,9 @@ func (s *Server) deleteSubscriptionWithUndo(actor, actorKind, id string) (map[st
 	if err := s.DB.DeleteSubscription(id); err != nil {
 		return nil, err
 	}
+	if s.SubEngine != nil {
+		s.SubEngine.ReleaseSubLock(id)
+	}
 	s.Broadcast("subscription", map[string]any{"id": id, "deleted": true})
 	aid, _ := s.DB.RecordAuditAndUndo(actor, actorKind, "连载订阅", "删除了订阅「"+prev.Title+"」", "sub.delete", map[string]any{
 		"subscription": prev,
@@ -845,7 +848,7 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 		picked := sub.ResolveEffectiveRuleGroups(groups, rankSub)
 		ruleSet, _ = sub.CompileRuleLayers(picked)
 	}
-	ranked := sub.ScoreAndRankCandidatesWithRules(rankSub, nil, all, ruleSet, "")
+	ranked := sub.ScoreAndRankCandidatesWithRules(rankSub, nil, all, ruleSet, item.OriginalLang)
 	return map[string]any{
 		"candidates": ranked,
 		"rawCount":   len(all),
@@ -891,6 +894,7 @@ func (s *Server) retryOfflineJob(ctx context.Context, actor, actorKind, jobID st
 		Progress:       tk.Progress,
 	})
 	if err == nil {
+		_ = s.DB.UpdateOfflineJob(job.ID, "archived", job.Progress, "已重新投递为 "+created.ID)
 		_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "云盘离线", "重试了离线任务「"+jobID+"」", "sub.retry_offline", nil)
 	}
 	return created, err

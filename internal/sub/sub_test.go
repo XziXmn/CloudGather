@@ -303,6 +303,9 @@ func TestSevenStepEngineReconcileOldShareDiffSelfShareUpgradeAndOffline(t *testi
 	// Safe upgrade via new TG candidate puts old EP01 file into deletion_queue (never hard deletes)
 	_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{SubscriptionID: subObj.ID, SeasonNum: 1, EpisodeNum: 5, AirDate: "2026-12-24", Status: "missing"})
 	gyMock.shareErr = nil
+	gyMock.shareItems = []storage.ShareEntry{
+		{FileID: "fid_ep5", Name: "测试剧 S01E05 1080p 中字.mkv", SizeByte: 1500},
+	}
 	eng.SetProviders(&staticSearchProvider{
 		name: "tg",
 		cands: []Candidate{{

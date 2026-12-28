@@ -246,6 +246,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   search_interval_hours  INTEGER NOT NULL DEFAULT 0,
   best_version_full      INTEGER NOT NULL DEFAULT 0,
   current_priority       INTEGER NOT NULL DEFAULT 0,
+  original_lang          TEXT NOT NULL DEFAULT '',
   status                 TEXT NOT NULL DEFAULT 'airing',         -- airing|completed|paused
   window_state           TEXT NOT NULL DEFAULT 'UPCOMING',       -- UPCOMING|WINDOW_ACTIVE|CAUGHT_UP|MISSING_ALERT|COMPLETED
   window_retry_count     INTEGER NOT NULL DEFAULT 0,

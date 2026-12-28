@@ -163,6 +163,22 @@ func (r *ProviderRegistry) Statuses(ctx context.Context) []ProviderStatus {
 	return out
 }
 
+// Allow checks provider rate limiting and failure cooldown using its registered MinIntervalS.
+func (r *ProviderRegistry) Allow(id string, now time.Time) (bool, string) {
+	if r == nil || r.budget == nil {
+		return true, ""
+	}
+	pid := strings.ToLower(strings.TrimSpace(id))
+	r.mu.RLock()
+	ent, ok := r.entries[pid]
+	r.mu.RUnlock()
+	var minInterval time.Duration
+	if ok && ent.desc.MinIntervalS > 0 {
+		minInterval = time.Duration(ent.desc.MinIntervalS) * time.Second
+	}
+	return r.budget.Allow(pid, minInterval, now)
+}
+
 // AllowProvider checks whether provider id should run for this subscription's sourceSites whitelist.
 func AllowProvider(sourceSites []string, providerID string) bool {
 	if len(sourceSites) == 0 {

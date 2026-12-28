@@ -335,6 +335,9 @@ func (s *Server) completeSubscription(id string, removeActive bool, actor, actor
 		return nil, err
 	}
 	if removeActive {
+		if s.SubEngine != nil {
+			s.SubEngine.ReleaseSubLock(id)
+		}
 		s.Broadcast("subscription", map[string]any{"id": id, "deleted": true})
 	} else if cur, gerr := s.DB.GetSubscription(id); gerr == nil {
 		s.Broadcast("subscription", cur)

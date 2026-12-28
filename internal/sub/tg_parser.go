@@ -13,8 +13,9 @@ var (
 	reTG123URL     = regexp.MustCompile(`https?://(?:[a-z0-9-]+\.)?(?:123pan\.(?:com|cn)|123684\.com|123865\.com|123912\.com)/s/[A-Za-z0-9_-]+(?:\?[^\s"'<>]*)?`)
 	reTGMagnetURL  = regexp.MustCompile(`magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s"'<>]*`)
 	reTGRapidURL   = regexp.MustCompile(`(?i)(?:123fastlink://[^\s"'<>]+|(?:123|pan123)://[^\s"'<>]+\|\d+\|[0-9a-f]{32}(?:\?[^\s"'<>]*)?)`)
-	reTGRapidLine  = regexp.MustCompile(`(?m)^([0-9a-fA-F]{32}#\d+#[^\r\n]+)$`)
+	reTGRapidLine  = regexp.MustCompile(`(?m)^([0-9a-fA-F]{32,40}#\d+#[^\r\n]+)$`)
 	reTGPassCode   = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
+	reTGNextLink   = regexp.MustCompile(`(?i)(?:https?://|magnet:|123fastlink://|(?:123|pan123)://|[0-9a-f]{32,40}#\d+#)`)
 )
 
 func extractPassCodeNear(rawURL, text string, startIdx, endIdx int) string {
@@ -27,7 +28,7 @@ func extractPassCodeNear(rawURL, text string, startIdx, endIdx int) string {
 			return p
 		}
 	}
-	// Search same line and immediately following line.
+	// Search same line and immediately following line, stopping before the next link.
 	windowEnd := endIdx
 	newlines := 0
 	for windowEnd < len(text) && windowEnd-endIdx < 160 {
@@ -38,6 +39,11 @@ func extractPassCodeNear(rawURL, text string, startIdx, endIdx int) string {
 			}
 		}
 		windowEnd++
+	}
+	if endIdx < windowEnd {
+		if loc := reTGNextLink.FindStringIndex(text[endIdx:windowEnd]); loc != nil {
+			windowEnd = endIdx + loc[0]
+		}
 	}
 	snippet := text[startIdx:windowEnd]
 	if m := reTGPassCode.FindStringSubmatch(snippet); len(m) == 2 {

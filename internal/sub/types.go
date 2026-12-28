@@ -75,11 +75,11 @@ var (
 	reQuality1080P  = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
 	reQuality720P   = regexp.MustCompile(`(?i)(?:720p)`)
 	reJunkName      = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
-	reEpRange       = regexp.MustCompile(`(?i)(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*0*(\d{1,4})\s*(?:[集话話期])?`)
+	reEpRange       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（])(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*0*(\d{1,4})\s*(?:[集话話期])?`)
 	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~E]\s*0*(\d{1,4}))?`)
 	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
-	reEpUpdateTo    = regexp.MustCompile(`(?:更新?至|更至|全)\s*0*(\d{1,4})(?:[KkPp]\b|\s*[集话話期]?)`)
-	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]]))`)
+	reEpUpdateTo    = regexp.MustCompile(`(?i)(?:更新?至|更至|全)\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|k|p|d)\b|([集话話期]?))`)
+	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[【（])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]】）]))`)
 	reSeasonHint    = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
 	reFileSizeGB    = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*gb\b`)
 	reAudioChannels = regexp.MustCompile(`(?i)(?:dts|ac3|eac3|ddp|truehd|atmos|aac|flac)[.\s_-]*[57]\.[01]`)
@@ -255,9 +255,8 @@ func ExtractEpisodes(text string) []int {
 		addRange(a, b)
 	}
 	for _, m := range reEpUpdateTo.FindAllStringSubmatch(text, -1) {
-		// Ignore resolution tokens like "全4K" / "全1080P".
-		lowM := strings.ToLower(m[0])
-		if strings.HasSuffix(lowM, "k") || strings.HasSuffix(lowM, "p") {
+		// Ignore technical labels like "全4K", "全1080P", "全3D", "全60fps", "全10bit".
+		if m[2] != "" {
 			continue
 		}
 		if n, err := strconv.Atoi(m[1]); err == nil {
@@ -431,8 +430,10 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 		matchTitle := c.Title
 		if strings.TrimSpace(sub.CustomWords) != "" {
 			cleaned, epOff := ApplyCustomWords(c.Title, sub.CustomWords)
-			if cleaned != "" {
+			if cleaned != "" && cleaned != c.Title {
 				matchTitle = cleaned
+				c.QualityRank = DetectQualityRank(matchTitle)
+				c.HasChineseSub = DetectChineseSub(matchTitle)
 				if sh := ExtractSeasonHint(cleaned); sh > 0 {
 					c.SeasonHint = sh
 				}

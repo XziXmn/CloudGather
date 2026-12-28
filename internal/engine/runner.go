@@ -1333,9 +1333,20 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 	}
 	// Cloud subscription upgrade cleanup branch (fail-closed verification via storage drivers).
 	if item.Origin == "sub_upgrade" {
-		subObj, serr := db.GetSubscription(item.TaskID)
-		if serr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "所属订阅不存在或已删除，已拦截删除")
+		allowedPairs := make([][2]string, 0, 2)
+		if subObj, serr := db.GetSubscription(item.TaskID); serr == nil {
+			allowedPairs = append(allowedPairs,
+				[2]string{subObj.PrimaryStorageID, subObj.PrimaryDstPath},
+				[2]string{subObj.SecondaryStorageID, subObj.SecondaryDstPath},
+			)
+		} else if hist, herr := db.GetLatestSubscriptionHistoryByOriginalID(item.TaskID); herr == nil {
+			// Fall back to archived history snapshot so deferred cleanup still verifies allowed roots after archive-remove.
+			allowedPairs = append(allowedPairs,
+				[2]string{hist.PrimaryStorageID, hist.PrimaryDstPath},
+				[2]string{hist.SecondaryStorageID, hist.SecondaryDstPath},
+			)
+		} else {
+			_ = db.UpdateCleanupStatus(id, "blocked", "所属订阅及历史快照均不存在，已拦截删除")
 			return false, true
 		}
 		if item.DueAtISO != "" {
@@ -1357,7 +1368,7 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			return false, true
 		}
 		allowedRoot := func(sid, p string) bool {
-			for _, pair := range [][2]string{{subObj.PrimaryStorageID, subObj.PrimaryDstPath}, {subObj.SecondaryStorageID, subObj.SecondaryDstPath}} {
+			for _, pair := range allowedPairs {
 				if pair[0] == sid && strings.TrimSpace(pair[1]) != "" {
 					root := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(pair[1]), "\\", "/"), "/"))
 					if root == "/" || p == root || strings.HasPrefix(p, root+"/") {

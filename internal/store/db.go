@@ -209,6 +209,7 @@ func (d *DB) runIncrementalMigrations() error {
 		{"search_interval_hours", "INTEGER NOT NULL DEFAULT 0"},
 		{"best_version_full", "INTEGER NOT NULL DEFAULT 0"},
 		{"current_priority", "INTEGER NOT NULL DEFAULT 0"},
+		{"original_lang", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range subNewCols {
 		if err := d.ensureColumn("subscriptions", col[0], col[1]); err != nil {
