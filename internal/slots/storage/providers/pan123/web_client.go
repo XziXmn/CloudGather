@@ -118,6 +118,8 @@ type webFileObj struct {
 	Trashed     flexBool `json:"Trashed"`
 }
 
+const fileMetaCacheTTL = 5 * time.Minute
+
 func (p *Driver) rememberFileMeta(f webFileObj) {
 	if f.FileID <= 0 {
 		return
@@ -125,17 +127,20 @@ func (p *Driver) rememberFileMeta(f webFileObj) {
 	fid := strconv.FormatInt(f.FileID, 10)
 	p.fileMetaMu.Lock()
 	if len(p.fileMeta) >= 8192 {
-		p.fileMeta = make(map[string]webFileObj)
+		p.fileMeta = make(map[string]cachedWebFileMeta)
 	}
-	p.fileMeta[fid] = f
+	p.fileMeta[fid] = cachedWebFileMeta{obj: f, fetchedAt: time.Now()}
 	p.fileMetaMu.Unlock()
 }
 
 func (p *Driver) getFileMeta(fid string) (webFileObj, bool) {
 	p.fileMetaMu.RLock()
-	f, ok := p.fileMeta[fid]
+	entry, ok := p.fileMeta[fid]
 	p.fileMetaMu.RUnlock()
-	return f, ok
+	if !ok || time.Since(entry.fetchedAt) > fileMetaCacheTTL {
+		return webFileObj{}, false
+	}
+	return entry.obj, true
 }
 
 func (p *Driver) activeWebToken(ctx context.Context) (string, error) {
@@ -300,6 +305,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 	out := make([]storage.Entry, 0)
 	nextCursor := "0"
 	seenNext := make(map[string]bool)
+	seenFileIDs := make(map[int64]bool)
 	for page := 1; page <= maxPages; page++ {
 		if err := p.waitWebRate(ctx); err != nil {
 			return nil, err
@@ -329,10 +335,18 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 		if err := p.webAPICall(ctx, http.MethodGet, p.webBase+"/b/api/file/list/new?"+q.Encode(), nil, &resp); err != nil {
 			return nil, err
 		}
+		added := 0
 		for _, f := range resp.Data.InfoList {
 			if bool(f.Trashed) {
 				continue
 			}
+			if f.FileID > 0 {
+				if seenFileIDs[f.FileID] {
+					continue
+				}
+				seenFileIDs[f.FileID] = true
+			}
+			added++
 			p.rememberFileMeta(f)
 			isDir := f.Type == 1
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + f.FileName)
@@ -359,6 +373,9 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 		}
 		nxt := strings.TrimSpace(string(resp.Data.Next))
 		if len(resp.Data.InfoList) == 0 || nxt == "-1" {
+			break
+		}
+		if (nxt == "" || nxt == "0") && added == 0 {
 			break
 		}
 		if page == maxPages {
@@ -476,7 +493,10 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
 	res, err := noRedirClient.Do(req)
 	if err != nil {
-		return target, 10 * time.Minute, nil
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+		return target, computeSignedURLTTL(target, 10*time.Minute), nil
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 400 {
@@ -484,7 +504,7 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 	}
 	if res.StatusCode == http.StatusFound || res.StatusCode == http.StatusMovedPermanently || res.StatusCode == http.StatusTemporaryRedirect {
 		if loc := strings.TrimSpace(res.Header.Get("Location")); loc != "" {
-			return loc, 20 * time.Minute, nil
+			return loc, computeSignedURLTTL(loc, 20*time.Minute), nil
 		}
 	} else if res.StatusCode < 300 {
 		var redirResp struct {
@@ -493,10 +513,61 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 			} `json:"data"`
 		}
 		if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&redirResp) == nil && redirResp.Data.RedirectURL != "" {
-			return redirResp.Data.RedirectURL, 20 * time.Minute, nil
+			return redirResp.Data.RedirectURL, computeSignedURLTTL(redirResp.Data.RedirectURL, 20*time.Minute), nil
 		}
 	}
-	return target, 15 * time.Minute, nil
+	return target, computeSignedURLTTL(target, 15*time.Minute), nil
+}
+
+// computeSignedURLTTL inspects common CDN expiration parameters (t/e/expires/X-Amz-Expires/auth_key)
+// and subtracts a 60s safety margin, bounded to [30s, 20m].
+func computeSignedURLTTL(rawURL string, fallback time.Duration) time.Duration {
+	const (
+		minTTL = 30 * time.Second
+		maxTTL = 20 * time.Minute
+	)
+	clamp := func(d time.Duration) time.Duration {
+		if d < minTTL {
+			return minTTL
+		}
+		if d > maxTTL {
+			return maxTTL
+		}
+		return d
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fallback
+	}
+	q := u.Query()
+	now := time.Now()
+	if authKey := strings.TrimSpace(q.Get("auth_key")); authKey != "" {
+		if idx := strings.IndexByte(authKey, '-'); idx > 0 {
+			if ts, err := strconv.ParseInt(authKey[:idx], 10, 64); err == nil && ts > 1_000_000_000 {
+				return clamp(time.Until(time.Unix(ts, 0)) - 60*time.Second)
+			}
+		}
+	}
+	for _, key := range []string{"t", "e", "expires", "Expires"} {
+		v := strings.TrimSpace(q.Get(key))
+		if v == "" {
+			continue
+		}
+		if ts, err := strconv.ParseInt(v, 10, 64); err == nil && ts > now.Unix()-3600 {
+			return clamp(time.Until(time.Unix(ts, 0)) - 60*time.Second)
+		}
+	}
+	if amzExp := strings.TrimSpace(q.Get("X-Amz-Expires")); amzExp != "" {
+		if secs, err := strconv.ParseInt(amzExp, 10, 64); err == nil && secs > 0 {
+			if dateStr := strings.TrimSpace(q.Get("X-Amz-Date")); dateStr != "" {
+				if t, err := time.Parse("20060102T150405Z", dateStr); err == nil {
+					return clamp(time.Until(t.Add(time.Duration(secs)*time.Second)) - 60*time.Second)
+				}
+			}
+			return clamp(time.Duration(secs)*time.Second - 60*time.Second)
+		}
+	}
+	return fallback
 }
 
 func (p *Driver) webMkdirByParent(ctx context.Context, parentID, dirName string) (string, error) {
@@ -600,7 +671,16 @@ func (p *Driver) webGetQuota(ctx context.Context) (storage.QuotaInfo, error) {
 
 /* ---------------- Web Offline Download (OpenList drivers/123) ---------------- */
 
+func normalizeOfflineInputURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if reInfoHash40.MatchString(trimmed) {
+		return "magnet:?xt=urn:btih:" + strings.ToLower(trimmed)
+	}
+	return trimmed
+}
+
 func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.OfflineResolveResult, error) {
+	rawURL = normalizeOfflineInputURL(rawURL)
 	var resp struct {
 		Data struct {
 			List []struct {
@@ -676,7 +756,7 @@ func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCr
 		} `json:"data"`
 	}
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/v2/offline_download/task/resolve", map[string]any{
-		"urls": strings.TrimSpace(req.URL),
+		"urls": normalizeOfflineInputURL(req.URL),
 	}, &resolveResp); err != nil {
 		return storage.OfflineTask{}, err
 	}

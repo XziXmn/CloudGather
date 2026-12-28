@@ -428,30 +428,90 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		}
 		fileList = append(fileList, item)
 	}
-	payload := map[string]any{
-		"share_key":     ref.ShareID,
-		"current_level": 1,
-		"event":         "transfer",
-		"file_list":     fileList,
-	}
-	if ref.PassCode != "" {
-		payload["share_pwd"] = ref.PassCode
-	}
-	var resp struct {
-		Data struct {
-			TaskID any `json:"task_id"`
-		} `json:"data"`
-	}
-	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/copy/async", payload, &resp); err != nil {
-		return storage.ShareSaveResult{}, err
-	}
-	taskID := ""
-	if resp.Data.TaskID != nil {
-		taskID = strings.TrimSpace(fmt.Sprint(resp.Data.TaskID))
+	const copyBatchSize = 100
+	var lastTaskID string
+	savedCount := 0
+	allCompleted := true
+	for start := 0; start < len(fileList); start += copyBatchSize {
+		end := start + copyBatchSize
+		if end > len(fileList) {
+			end = len(fileList)
+		}
+		payload := map[string]any{
+			"share_key":     ref.ShareID,
+			"current_level": 1,
+			"event":         "transfer",
+			"file_list":     fileList[start:end],
+		}
+		if ref.PassCode != "" {
+			payload["share_pwd"] = ref.PassCode
+		}
+		var resp struct {
+			Data struct {
+				TaskID any `json:"task_id"`
+			} `json:"data"`
+		}
+		if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/copy/async", payload, &resp); err != nil {
+			return storage.ShareSaveResult{TaskID: lastTaskID, SavedCount: savedCount, Completed: false}, err
+		}
+		savedCount += end - start
+		taskID := ""
+		if resp.Data.TaskID != nil {
+			taskID = strings.TrimSpace(fmt.Sprint(resp.Data.TaskID))
+		}
+		if taskID != "" {
+			lastTaskID = taskID
+			done, werr := p.waitCopyAsyncDone(ctx, taskID)
+			if werr != nil {
+				return storage.ShareSaveResult{TaskID: taskID, SavedCount: savedCount, Completed: false}, werr
+			}
+			if !done {
+				allCompleted = false
+			}
+		}
 	}
 	return storage.ShareSaveResult{
-		TaskID:     taskID,
-		SavedCount: len(fileIDs),
-		Completed:  true,
+		TaskID:     lastTaskID,
+		SavedCount: savedCount,
+		Completed:  allCompleted,
 	}, nil
+}
+
+// waitCopyAsyncDone polls 123pan's async share-copy result endpoint.
+// Returns (true, nil) when confirmed done, (false, nil) when still running/timed out/endpoint unavailable,
+// and (false, err) when the server reports an explicit copy failure.
+func (p *Driver) waitCopyAsyncDone(ctx context.Context, taskID string) (bool, error) {
+	const maxPolls = 12
+	for i := 0; i < maxPolls; i++ {
+		var resp struct {
+			Data struct {
+				Status  int    `json:"status"` // 0/1=pending/running, 2=done, 3/-1=failed
+				Message string `json:"message"`
+			} `json:"data"`
+		}
+		err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/copy/async/result", map[string]any{
+			"task_id": taskID,
+		}, &resp)
+		if err != nil {
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "http 404") || strings.Contains(msg, "http 405") {
+				return false, nil
+			}
+			return false, err
+		}
+		switch resp.Data.Status {
+		case 2:
+			return true, nil
+		case -1, 3:
+			m := strings.TrimSpace(resp.Data.Message)
+			if m == "" {
+				m = fmt.Sprintf("123 云盘异步转存失败（task_id=%s）", taskID)
+			}
+			return false, errors.New(m)
+		}
+		if werr := waitCtx(ctx, 500*time.Millisecond); werr != nil {
+			return false, nil
+		}
+	}
+	return false, nil
 }

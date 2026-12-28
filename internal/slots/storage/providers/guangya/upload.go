@@ -363,9 +363,21 @@ func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, e
 	return "", fmt.Errorf("等待光鸭上传任务完成超时（taskId=%s）", taskID)
 }
 
+type ctxReaderGY struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReaderGY) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 // fullWriteStream always attempts zero-traffic instant upload (MD5/GCID) first.
 // Only when g.allowUpload is explicitly enabled will it perform OSS multipart upload.
-func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64, r io.Reader, _ bool) (storage.Entry, error) {
+func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (storage.Entry, error) {
 	if g.authMode != modeFull {
 		return storage.Entry{}, storage.ErrNotSupported
 	}
@@ -375,32 +387,51 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 	fileName := path.Base(cleanRel)
 	parentDir := path.Dir(cleanRel)
+	if !overwrite {
+		if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+			return existing, nil
+		}
+	}
 	parentID, err := g.EnsureDir(ctx, parentDir)
 	if err != nil {
 		return storage.Entry{}, err
 	}
 
-	tmp, err := os.CreateTemp("", "cirro-gy-up-*")
-	if err != nil {
-		return storage.Entry{}, err
+	var file *os.File
+	var written int64
+	if f, ok := r.(*os.File); ok {
+		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+			if fi, ferr := f.Stat(); ferr == nil {
+				file = f
+				written = fi.Size()
+			}
+		}
 	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}()
+	if file == nil {
+		tmp, err := os.CreateTemp("", "cirro-gy-up-*")
+		if err != nil {
+			return storage.Entry{}, err
+		}
+		tmpPath := tmp.Name()
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}()
 
-	written, err := io.Copy(tmp, r)
-	if err != nil {
-		return storage.Entry{}, err
+		n, err := io.Copy(tmp, ctxReaderGY{ctx: ctx, r: r})
+		if err != nil {
+			return storage.Entry{}, err
+		}
+		written = n
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return storage.Entry{}, err
+		}
+		file = tmp
 	}
 	if size <= 0 {
 		size = written
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return storage.Entry{}, err
-	}
-	md5Hex, gcidHex, err := storage.CalculateFileHashes(tmp, written)
+	md5Hex, gcidHex, err := storage.CalculateFileHashes(file, written)
 	if err != nil {
 		return storage.Entry{}, err
 	}
@@ -421,8 +452,22 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		return storage.Entry{}, err
 	}
 	taskID := strings.TrimSpace(tokResp.Data.TaskID)
+	cleanupZombie := func() {
+		if taskID == "" {
+			return
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		g.deleteUploadTask(cctx, taskID)
+	}
 	if code == 156 || isRapidAlreadyDoneMsg(tokResp.Msg) {
-		fid, _ := g.waitUploadFileID(ctx, taskID)
+		fid, werr := g.waitUploadFileID(ctx, taskID)
+		if werr != nil || strings.TrimSpace(fid) == "" {
+			if werr == nil {
+				werr = errors.New("光鸭秒传完成但未返回有效 fileId")
+			}
+			return storage.Entry{}, werr
+		}
 		return storage.Entry{
 			ID:       "gy_" + fid,
 			FileID:   fid,
@@ -445,7 +490,14 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			"taskId": taskID,
 			"gcid":   gcidHex,
 		}, &flashResp); err == nil && flashResp.Data.CanFlashUpload {
-			fid, _ := g.waitUploadFileID(ctx, taskID)
+			fid, werr := g.waitUploadFileID(ctx, taskID)
+			if werr != nil || strings.TrimSpace(fid) == "" {
+				cleanupZombie()
+				if werr == nil {
+					werr = errors.New("光鸭 GCID 秒传完成但未返回有效 fileId")
+				}
+				return storage.Entry{}, werr
+			}
 			return storage.Entry{
 				ID:       "gy_" + fid,
 				FileID:   fid,
@@ -460,14 +512,16 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		}
 	}
 	if !g.allowUpload {
-		g.deleteUploadTask(ctx, taskID)
+		cleanupZombie()
 		return storage.Entry{}, errors.New("秒传未命中；为保护光鸭月度上传额度默认拒绝实传（可在存储设置开启允许实传）")
 	}
-	if err := g.multipartUploadOSS(ctx, tokResp.Data, tmp, written); err != nil {
+	if err := g.multipartUploadOSS(ctx, tokResp.Data, file, written); err != nil {
+		cleanupZombie()
 		return storage.Entry{}, err
 	}
 	fid, werr := g.waitUploadFileID(ctx, taskID)
 	if werr != nil {
+		cleanupZombie()
 		return storage.Entry{}, werr
 	}
 	return storage.Entry{

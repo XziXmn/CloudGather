@@ -112,7 +112,7 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	}
 	return storage.OfflineTask{
 		TaskID:    tid,
-		Name:      req.NewName,
+		Name:      newName,
 		URL:       targetURL,
 		Status:    "pending",
 		Progress:  0,
@@ -227,27 +227,38 @@ func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, delete
 	if len(taskIDs) == 0 {
 		return nil
 	}
-	if deleteFiles {
-		if items, _, err := g.queryOfflineTasks(ctx, taskIDs, 0, len(taskIDs)); err == nil {
-			var fids []string
-			for _, it := range items {
-				if strings.TrimSpace(it.FileID) != "" {
-					fids = append(fids, strings.TrimSpace(it.FileID))
+	const batchSize = 50
+	for start := 0; start < len(taskIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(taskIDs) {
+			end = len(taskIDs)
+		}
+		batch := taskIDs[start:end]
+		if deleteFiles {
+			if items, _, err := g.queryOfflineTasks(ctx, batch, 0, len(batch)); err == nil {
+				var fids []string
+				for _, it := range items {
+					if strings.TrimSpace(it.FileID) != "" {
+						fids = append(fids, strings.TrimSpace(it.FileID))
+					}
 				}
-			}
-			if len(fids) > 0 {
-				var delResp struct {
-					Data struct {
-						TaskID string `json:"taskId"`
-					} `json:"data"`
-				}
-				if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr == nil {
-					_ = g.waitTaskDone(ctx, delResp.Data.TaskID)
+				if len(fids) > 0 {
+					var delResp struct {
+						Data struct {
+							TaskID string `json:"taskId"`
+						} `json:"data"`
+					}
+					if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr == nil {
+						_ = g.waitTaskDone(ctx, delResp.Data.TaskID)
+					}
 				}
 			}
 		}
+		if err := g.postAPI(ctx, "/cloudcollection/v2/delete_task", map[string]any{
+			"taskIds": batch,
+		}, nil); err != nil {
+			return err
+		}
 	}
-	return g.postAPI(ctx, "/cloudcollection/v2/delete_task", map[string]any{
-		"taskIds": taskIDs,
-	}, nil)
+	return nil
 }

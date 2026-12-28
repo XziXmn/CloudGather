@@ -65,7 +65,12 @@ type Driver struct {
 	shareMeta   map[string]shareFileMeta // key: shareId|fileId
 
 	fileMetaMu sync.RWMutex
-	fileMeta   map[string]webFileObj // key: fileId
+	fileMeta   map[string]cachedWebFileMeta // key: fileId
+}
+
+type cachedWebFileMeta struct {
+	obj       webFileObj
+	fetchedAt time.Time
 }
 
 func resolveAuthMode(cfg storage.DriverConfig) string {
@@ -180,7 +185,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		onPersist:    cfg.OnTokenPersist,
 		idCache:      map[string]string{"/": "0", "": "0"},
 		shareMeta:    make(map[string]shareFileMeta),
-		fileMeta:     make(map[string]webFileObj),
+		fileMeta:     make(map[string]cachedWebFileMeta),
 	}
 }
 
@@ -543,9 +548,20 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 			if p.authMode == "web" {
 				fid, err := p.webMkdirByParent(ctx, curID, seg)
 				if err != nil {
-					return "", err
+					if retryItems, rerr := p.listByParentID(ctx, curID, curPath, curPath); rerr == nil {
+						for _, it := range retryItems {
+							if it.IsDir && it.Name == seg && strings.TrimSpace(it.FileID) != "" {
+								found = strings.TrimSpace(it.FileID)
+								break
+							}
+						}
+					}
+					if found == "" {
+						return "", err
+					}
+				} else {
+					found = fid
 				}
-				found = fid
 			} else {
 				pidInt, _ := strconv.ParseInt(curID, 10, 64)
 				var cr struct {
@@ -554,12 +570,22 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 					} `json:"data"`
 				}
 				if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": seg, "parentID": pidInt}, &cr); err != nil {
-					return "", err
-				}
-				if cr.Data.DirID <= 0 {
+					if retryItems, rerr := p.listByParentID(ctx, curID, curPath, curPath); rerr == nil {
+						for _, it := range retryItems {
+							if it.IsDir && it.Name == seg && strings.TrimSpace(it.FileID) != "" {
+								found = strings.TrimSpace(it.FileID)
+								break
+							}
+						}
+					}
+					if found == "" {
+						return "", err
+					}
+				} else if cr.Data.DirID <= 0 {
 					return "", errors.New("123 云盘创建目录未返回有效 dirID")
+				} else {
+					found = strconv.FormatInt(cr.Data.DirID, 10)
 				}
-				found = strconv.FormatInt(cr.Data.DirID, 10)
 			}
 		}
 		p.setCache(nextPath, found)

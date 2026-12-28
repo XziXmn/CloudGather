@@ -437,6 +437,8 @@ func (g *Driver) Rename(ctx context.Context, relPath, newName string) error {
 		return err
 	}
 	g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanRel))
+	newRel := path.Clean(path.Join(path.Dir(cleanRel), newName))
+	g.invalidateCachePrefix(storage.JoinRemote(g.root, newRel))
 	return nil
 }
 
@@ -478,6 +480,8 @@ func (g *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 		return err
 	}
 	g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanSrc))
+	newRel := path.Clean(path.Join(cleanDst, path.Base(cleanSrc)))
+	g.invalidateCachePrefix(storage.JoinRemote(g.root, newRel))
 	return nil
 }
 

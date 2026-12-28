@@ -357,29 +357,32 @@ func (a *authProvider) VerifySMSLogin(_ context.Context, _, _ string, _ map[stri
 }
 
 // webLoginPassword refreshes the driver's Web token using stored username/password and persists it.
-// Uses tokenMu singleflight double-check against failedTok to prevent concurrent relogin storms.
+// Uses tokenMu singleflight double-check against failedTok without holding p.mu across HTTP or onPersist.
 func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string, error) {
 	if p.username == "" || p.password == "" {
 		return "", errors.New("未配置 123 云盘账号或密码")
 	}
-	p.mu.Lock()
+	p.tokenMu.Lock()
+	defer p.tokenMu.Unlock()
+	p.mu.RLock()
 	cur := strings.TrimSpace(p.webAuthToken)
 	if cur == "" {
 		cur = strings.TrimSpace(p.token)
 	}
+	p.mu.RUnlock()
 	if cur != "" && cur != failedTok {
-		p.mu.Unlock()
 		return cur, nil
 	}
-	defer p.mu.Unlock()
 
 	res, err := loginPasswordHTTP(ctx, p.client, p.loginBase, p.username, p.password)
 	if err != nil {
 		return "", err
 	}
+	p.mu.Lock()
 	p.webAuthToken = res.Token
 	p.token = res.Token
 	p.tokExp = time.Now().Add(25 * 24 * time.Hour)
+	p.mu.Unlock()
 	if p.onPersist != nil {
 		_ = p.onPersist(res.Token, "", map[string]any{
 			"auth_mode":      "web",

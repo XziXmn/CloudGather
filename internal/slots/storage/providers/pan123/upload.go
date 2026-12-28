@@ -33,6 +33,18 @@ type webUploadResp struct {
 	} `json:"data"`
 }
 
+type ctxReader123 struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader123) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 func is123RapidHit(data *webUploadResp) bool {
 	return data.Data.Reuse || (data.Data.Key == "" && data.Data.FileID > 0)
 }
@@ -50,7 +62,7 @@ func (p *Driver) webCheckRapidUpload(ctx context.Context, probe storage.RapidUpl
 	var resp webUploadResp
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/upload_request", map[string]any{
 		"driveId":      0,
-		"duplicate":    2,
+		"duplicate":    1,
 		"etag":         etag,
 		"fileName":     probe.Name,
 		"parentFileId": parentID,
@@ -96,6 +108,11 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	}
 	fileName := path.Base(cleanRel)
 	parentDir := path.Dir(cleanRel)
+	if !overwrite {
+		if existing, serr := p.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+			return existing, nil
+		}
+	}
 	parentIDStr, err := p.EnsureDir(ctx, parentDir)
 	if err != nil {
 		return storage.Entry{}, err
@@ -107,7 +124,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	h := md5.New()
 	if f, ok := r.(*os.File); ok {
 		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
-			n, cerr := io.Copy(h, f)
+			n, cerr := io.Copy(h, ctxReader123{ctx: ctx, r: f})
 			if cerr != nil {
 				return storage.Entry{}, cerr
 			}
@@ -125,7 +142,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
 		}()
-		n, err := io.Copy(io.MultiWriter(tmp, h), r)
+		n, err := io.Copy(io.MultiWriter(tmp, h), ctxReader123{ctx: ctx, r: r})
 		if err != nil {
 			return storage.Entry{}, err
 		}
@@ -197,7 +214,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			curSize = written - offset
 		}
 		refreshedURL := false
-		for attempt := 0; attempt < 3; attempt++ {
+		for attempt := 0; attempt < 3; {
 			if uploadURL == "" {
 				return fmt.Errorf("123 云盘上传分片 %d 缺少预签名地址", partNum)
 			}
@@ -213,6 +230,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 					if werr := waitCtx(pctx, time.Duration(500*(1<<attempt))*time.Millisecond); werr != nil {
 						return werr
 					}
+					attempt++
 					continue
 				}
 				return storage.SanitizeNetErr(err)
@@ -227,6 +245,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 				urls, uerr := p.webGetPreSignedURLs(pctx, presignEndpoint, &upResp, partNum, partNum+1)
 				if uerr == nil && strings.TrimSpace(urls[strconv.Itoa(partNum)]) != "" {
 					uploadURL = strings.TrimSpace(urls[strconv.Itoa(partNum)])
+					// Do not burn a normal retry attempt on a presigned-URL refresh.
 					continue
 				}
 			}
@@ -234,6 +253,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 				if werr := waitCtx(pctx, time.Duration(500*(1<<attempt))*time.Millisecond); werr != nil {
 					return werr
 				}
+				attempt++
 				continue
 			}
 			return fmt.Errorf("123 云盘分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
@@ -292,7 +312,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 
 	var compResp struct {
 		Data struct {
-			Completed bool `json:"completed"`
+			Completed *bool `json:"completed"`
 			FileInfo  struct {
 				FileID int64 `json:"FileId"`
 			} `json:"file_info"`
@@ -308,6 +328,9 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		"uploadId":    upResp.Data.UploadID,
 	}, &compResp); err != nil {
 		return storage.Entry{}, err
+	}
+	if compResp.Data.Completed != nil && !*compResp.Data.Completed {
+		return storage.Entry{}, errors.New("123 云盘分片合并未完成（completed=false），请稍后重试")
 	}
 	finalFID := upResp.Data.FileID
 	if compResp.Data.FileInfo.FileID > 0 {

@@ -82,10 +82,14 @@ type AuthSession struct {
 type AuthSessionManager struct {
 	mu       sync.Mutex
 	sessions map[string]*AuthSession
+	inFlight map[string]bool
 }
 
 func NewAuthSessionManager() *AuthSessionManager {
-	return &AuthSessionManager{sessions: make(map[string]*AuthSession)}
+	return &AuthSessionManager{
+		sessions: make(map[string]*AuthSession),
+		inFlight: make(map[string]bool),
+	}
 }
 
 func encodeQRDataURL(content string) string {
@@ -224,6 +228,15 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 		m.mu.Unlock()
 		return cp, true
 	}
+	if m.inFlight == nil {
+		m.inFlight = make(map[string]bool)
+	}
+	if m.inFlight[id] {
+		cp := cloneAuthSession(s)
+		m.mu.Unlock()
+		return cp, true
+	}
+	m.inFlight[id] = true
 	dt := s.DriverType
 	stateCopy := make(map[string]string, len(s.state))
 	for k, v := range s.state {
@@ -233,14 +246,22 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 
 	prov, ok := GetAuthProvider(dt)
 	if !ok {
+		m.mu.Lock()
+		delete(m.inFlight, id)
+		m.mu.Unlock()
 		return m.Poll(id)
 	}
 	res, err := prov.PollQRLogin(ctx, stateCopy)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	delete(m.inFlight, id)
 	s, ok = m.sessions[id]
 	if !ok {
 		return nil, false
+	}
+	// Never overwrite a terminal state reached concurrently while PollQRLogin was in flight.
+	if s.Status == "authorized" || s.Status == "cancelled" || s.Status == "expired" {
+		return cloneAuthSession(s), true
 	}
 	if err != nil {
 		s.failCount++

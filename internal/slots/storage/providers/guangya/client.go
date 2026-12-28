@@ -95,6 +95,12 @@ func New(cfg storage.DriverConfig) *Driver {
 			allowUpload = low == "true" || low == "1" || low == "yes"
 		}
 	}
+	var tokExp time.Time
+	if rawExp := storage.ExtraStr(cfg.Extra, "token_expires_at", ""); rawExp != "" {
+		if ns := storage.ParseAnyTimeNs(rawExp); ns > 0 {
+			tokExp = time.Unix(0, ns)
+		}
+	}
 	return &Driver{
 		authMode:     mode,
 		openAPIBase:  openBase,
@@ -110,6 +116,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		onPersist:    cfg.OnTokenPersist,
 		token:        strings.TrimSpace(cfg.Token),
 		refresh:      storage.ExtraStr(cfg.Extra, "refresh_token", ""),
+		tokenExp:     tokExp,
 		idCache:      map[string]string{"/": "", "": ""},
 	}
 }
@@ -330,17 +337,20 @@ func (g *Driver) postOpenAPI(ctx context.Context, endpoint string, body any, out
 	if err != nil {
 		return err
 	}
+	if !json.Valid(rawResp) {
+		return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
+	}
 	var status struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Msg     string `json:"msg"`
 	}
-	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
+	if json.Unmarshal(rawResp, &status) == nil && status.Code != nil && *status.Code != 0 {
 		msg := status.Message
 		if msg == "" {
 			msg = status.Msg
 		}
-		return classifyCode(status.Code, msg)
+		return classifyCode(*status.Code, msg)
 	}
 	if out != nil {
 		return json.Unmarshal(rawResp, out)
@@ -362,11 +372,26 @@ func isTransientGuangya(httpCode int) bool {
 		httpCode == http.StatusGatewayTimeout
 }
 
+func isIdempotentGuangyaEndpoint(endpoint string) bool {
+	low := strings.ToLower(endpoint)
+	for _, mut := range []string{
+		"/create_task", "/create_dir", "/delete_file", "/delete_task",
+		"/delete_upload_task", "/move_file", "/copy_file", "/rename",
+		"/restore_share", "/get_res_center_token", "/save_file",
+	} {
+		if strings.Contains(low, mut) {
+			return false
+		}
+	}
+	return true
+}
+
 func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out any, outCode *int, allowCode156 bool) error {
 	raw, merr := json.Marshal(body)
 	if merr != nil {
 		return merr
 	}
+	idempotent := isIdempotentGuangyaEndpoint(endpoint)
 	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond}
 	refreshed := false
 	retries := 0
@@ -382,7 +407,7 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		g.applyAPIHeaders(req.Header, tok)
 		resp, err := g.client.Do(req)
 		if err != nil {
-			if ctx.Err() == nil && retries < len(backoffs) {
+			if idempotent && ctx.Err() == nil && retries < len(backoffs) {
 				wait := backoffs[retries]
 				retries++
 				t := time.NewTimer(wait)
@@ -402,16 +427,20 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 			return rerr
 		}
 		var status struct {
-			Code      int    `json:"code"`
+			Code      *int   `json:"code"`
 			Message   string `json:"message"`
 			Msg       string `json:"msg"`
 			ErrorDesc string `json:"error_description"`
 		}
-		parsed := json.Unmarshal(rawResp, &status) == nil
-		if outCode != nil && parsed {
-			*outCode = status.Code
+		parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+		bizCode := 0
+		if parsed {
+			bizCode = *status.Code
 		}
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (parsed && status.Code == 401)) && !refreshed {
+		if outCode != nil && parsed {
+			*outCode = bizCode
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (parsed && bizCode == 401)) && !refreshed {
 			g.mu.RLock()
 			hasRef := g.refresh != ""
 			g.mu.RUnlock()
@@ -423,7 +452,8 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 				continue
 			}
 		}
-		if isTransientGuangya(resp.StatusCode) && retries < len(backoffs) && ctx.Err() == nil {
+		canRetryStatus := resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransientGuangya(resp.StatusCode))
+		if canRetryStatus && retries < len(backoffs) && ctx.Err() == nil {
 			wait := backoffs[retries]
 			retries++
 			t := time.NewTimer(wait)
@@ -448,11 +478,14 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 			}
 			return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
 		}
-		if parsed && !(allowCode156 && status.Code == 156) && !isSuccessCodeMsg(status.Code, status.Msg) && status.Code != 0 {
-			return classifyCode(status.Code, errMsg)
+		if !parsed {
+			return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
 		}
-		if parsed && status.Code == 0 && status.Msg != "" && !isSuccessCodeMsg(status.Code, status.Msg) && !(allowCode156 && isRapidAlreadyDoneMsg(status.Msg)) {
-			return classifyCode(status.Code, errMsg)
+		if !(allowCode156 && bizCode == 156) && !isSuccessCodeMsg(bizCode, status.Msg) && bizCode != 0 {
+			return classifyCode(bizCode, errMsg)
+		}
+		if bizCode == 0 && status.Msg != "" && !isSuccessCodeMsg(bizCode, status.Msg) && !(allowCode156 && isRapidAlreadyDoneMsg(status.Msg)) {
+			return classifyCode(bizCode, errMsg)
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
@@ -482,16 +515,20 @@ func (g *Driver) postPublic(ctx context.Context, endpoint string, body any, out 
 		return err
 	}
 	var status struct {
-		Code    int    `json:"code"`
+		Code    *int   `json:"code"`
 		Message string `json:"message"`
 		Msg     string `json:"msg"`
 	}
-	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
+	parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+	if !parsed {
+		return errors.New("光鸭分享接口返回非 JSON 响应（可能被网关或风控拦截）")
+	}
+	if *status.Code != 0 {
 		msg := status.Msg
 		if msg == "" {
 			msg = status.Message
 		}
-		return classifyCode(status.Code, msg)
+		return classifyCode(*status.Code, msg)
 	}
 	if out != nil {
 		return json.Unmarshal(rawResp, out)

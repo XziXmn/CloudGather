@@ -99,6 +99,8 @@ func TestPan123OpenAPIAndOfflineRapidShare(t *testing.T) {
 				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"task_id": "tr_123"}})
+		case "/b/api/file/copy/async/result":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"status": 2}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -304,7 +306,7 @@ func TestPan123WebAuth302OfflineRapidAndUpload(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case "/b/api/file/upload_complete/v2":
 			completedCalls.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"completed": true}})
 		default:
 			http.NotFound(w, r)
 		}
