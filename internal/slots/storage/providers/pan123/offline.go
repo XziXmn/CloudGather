@@ -15,10 +15,13 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
-func (p *Driver) ResolveOffline(_ context.Context, rawURL string) (storage.OfflineResolveResult, error) {
+func (p *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.OfflineResolveResult, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return storage.OfflineResolveResult{}, errors.New("离线下载链接不能为空")
+	}
+	if p.authMode == "web" {
+		return p.webResolveOffline(ctx, u)
 	}
 	low := strings.ToLower(u)
 	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") && !strings.HasPrefix(low, "magnet:") {
@@ -38,6 +41,9 @@ func (p *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	u := strings.TrimSpace(req.URL)
 	if u == "" {
 		return storage.OfflineTask{}, errors.New("离线任务 URL 不能为空")
+	}
+	if p.authMode == "web" {
+		return p.webCreateOfflineTask(ctx, req)
 	}
 	body := map[string]any{"url": u}
 	if nm := strings.TrimSpace(req.NewName); nm != "" {
@@ -74,7 +80,10 @@ func (p *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	}, nil
 }
 
-func (p *Driver) ListOfflineTasks(_ context.Context, _, _ int) ([]storage.OfflineTask, bool, error) {
+func (p *Driver) ListOfflineTasks(ctx context.Context, page, pageSize int) ([]storage.OfflineTask, bool, error) {
+	if p.authMode == "web" {
+		return p.webListOfflineTasks(ctx, page, pageSize)
+	}
 	return nil, false, storage.ErrNotSupported
 }
 
@@ -82,6 +91,23 @@ func (p *Driver) GetOfflineTask(ctx context.Context, taskID string) (storage.Off
 	tid := strings.TrimSpace(taskID)
 	if tid == "" {
 		return storage.OfflineTask{}, errors.New("taskID 不能为空")
+	}
+	if p.authMode == "web" {
+		for page := 1; page <= 10; page++ {
+			items, hasMore, err := p.webListOfflineTasks(ctx, page, 100)
+			if err != nil {
+				return storage.OfflineTask{}, err
+			}
+			for _, it := range items {
+				if it.TaskID == tid {
+					return it, nil
+				}
+			}
+			if !hasMore {
+				break
+			}
+		}
+		return storage.OfflineTask{}, errors.New("未找到对应的 123 离线任务")
 	}
 	var resp struct {
 		Data struct {
@@ -116,6 +142,9 @@ func (p *Driver) GetOfflineTask(ctx context.Context, taskID string) (storage.Off
 	}, nil
 }
 
-func (p *Driver) DeleteOfflineTask(_ context.Context, _ []string, _ bool) error {
+func (p *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, _ bool) error {
+	if p.authMode == "web" {
+		return p.webDeleteOfflineTasks(ctx, taskIDs)
+	}
 	return storage.ErrNotSupported
 }

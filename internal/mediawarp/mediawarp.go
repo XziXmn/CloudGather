@@ -713,6 +713,32 @@ func (s *Service) InvalidateStorage(storageID string) {
 	s.cacheMu.Unlock()
 }
 
+// makeTokenPersistFunc persists refreshed cloud tokens back to SQLite during 302 playback.
+func (s *Service) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
+	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
+		cur, err := s.db.GetStorage(storageID, true)
+		if err != nil {
+			return err
+		}
+		if accessToken != "" {
+			cur.Config.Token = accessToken
+		}
+		if refreshToken != "" || len(extraPatch) > 0 {
+			if cur.Config.Extra == nil {
+				cur.Config.Extra = make(map[string]any)
+			}
+			if refreshToken != "" {
+				cur.Config.Extra["refresh_token"] = refreshToken
+			}
+			for k, v := range extraPatch {
+				cur.Config.Extra[k] = v
+			}
+		}
+		_, err = s.db.SaveStorage(cur)
+		return err
+	}
+}
+
 func (s *Service) resolveCachedURLWithMeta(ctx context.Context, storageID, relPath, fileID string) (string, string, string, error) {
 	st, err := s.db.GetStorage(storageID, false)
 	if err != nil {
@@ -742,7 +768,7 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 		if !st.Enabled {
 			return "", fmt.Errorf("storage is disabled")
 		}
-		drv, err := storage.OpenDriver(st)
+		drv, err := storage.OpenDriverWithPersist(st, s.makeTokenPersistFunc(storageID))
 		if err != nil {
 			return "", err
 		}

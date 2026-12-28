@@ -33,13 +33,19 @@ const (
 // and optional Web/external share transfer channels.
 type Driver struct {
 	driverType   string
+	authMode     string // openapi | web
 	base         string
 	webBase      string
+	loginBase    string
+	platform     string
+	username     string
+	password     string
 	clientID     string
 	clientSecret string
 	shareMode    string // web_token (default) | external_adapter | disabled
 	webAuthToken string
 	externalURL  string
+	allowUpload  bool
 	root         string
 	client       *http.Client
 	streamClient *http.Client
@@ -51,8 +57,54 @@ type Driver struct {
 	tokExp  time.Time
 	idCache map[string]string
 
+	rateMu      sync.Mutex
+	nextAPITime time.Time
+
 	shareMetaMu sync.RWMutex
 	shareMeta   map[string]shareFileMeta // key: shareId|fileId
+
+	fileMetaMu sync.RWMutex
+	fileMeta   map[string]webFileObj // key: fileId
+}
+
+func resolveAuthMode(cfg storage.DriverConfig) string {
+	if explicit := strings.ToLower(storage.ExtraStr(cfg.Extra, "auth_mode", "")); explicit == "web" || explicit == "openapi" {
+		return explicit
+	}
+	if strings.TrimSpace(cfg.Username) != "" && strings.TrimSpace(cfg.Password) != "" {
+		return "web"
+	}
+	if storage.ExtraStr(cfg.Extra, "client_id", "") == "" && strings.TrimSpace(cfg.Token) == "" && storage.ExtraStr(cfg.Extra, "web_auth_token", "") != "" {
+		return "web"
+	}
+	host := strings.ToLower(strings.TrimSpace(cfg.Host))
+	if strings.Contains(host, "yun.123pan.com") {
+		return "web"
+	}
+	return "openapi"
+}
+
+func extraBool(extra map[string]any, key string, def bool) bool {
+	if extra == nil {
+		return def
+	}
+	v, ok := extra[key]
+	if !ok || v == nil {
+		return def
+	}
+	switch tv := v.(type) {
+	case bool:
+		return tv
+	case string:
+		low := strings.ToLower(strings.TrimSpace(tv))
+		if low == "true" || low == "1" || low == "yes" {
+			return true
+		}
+		if low == "false" || low == "0" || low == "no" {
+			return false
+		}
+	}
+	return def
 }
 
 type shareFileMeta struct {
@@ -67,11 +119,21 @@ func New(cfg storage.DriverConfig) *Driver {
 	if dt == "" {
 		dt = "pan123"
 	}
+	authMode := resolveAuthMode(cfg)
 	base := strings.TrimRight(cfg.Host, "/")
 	if base == "" {
 		base = defaultOpenAPIBase
 	}
-	webBase := strings.TrimRight(storage.ExtraStr(cfg.Extra, "web_api_base", defaultWebAPIBase), "/")
+	webDefault := defaultWebAPIBase
+	if authMode == "web" {
+		webDefault = "https://yun.123pan.com"
+	}
+	webBase := strings.TrimRight(storage.ExtraStr(cfg.Extra, "web_api_base", webDefault), "/")
+	if authMode == "web" && storage.ExtraStr(cfg.Extra, "web_api_base", "") == "" && strings.TrimSpace(cfg.Host) != "" && !strings.Contains(cfg.Host, "open-api.123pan.com") {
+		webBase = strings.TrimRight(cfg.Host, "/")
+	}
+	loginBase := strings.TrimRight(storage.ExtraStr(cfg.Extra, "login_api_base", defaultLoginAPIBase), "/")
+	platform := storage.ExtraStr(cfg.Extra, "platform", "web")
 	shareMode := strings.ToLower(storage.ExtraStr(cfg.Extra, "share_mode", "web_token"))
 	if shareMode != "web_token" && shareMode != "external_adapter" && shareMode != "disabled" {
 		shareMode = "web_token"
@@ -84,15 +146,25 @@ func New(cfg storage.DriverConfig) *Driver {
 	if sc == nil {
 		sc = storage.NewStreamHTTPClient(cfg.TimeoutSec)
 	}
+	webTok := storage.ExtraStr(cfg.Extra, "web_auth_token", "")
+	if authMode == "web" && webTok == "" {
+		webTok = strings.TrimSpace(cfg.Token)
+	}
 	return &Driver{
 		driverType:   dt,
+		authMode:     authMode,
 		base:         base,
 		webBase:      webBase,
+		loginBase:    loginBase,
+		platform:     platform,
+		username:     strings.TrimSpace(cfg.Username),
+		password:     cfg.Password,
 		clientID:     storage.ExtraStr(cfg.Extra, "client_id", ""),
 		clientSecret: storage.ExtraStr(cfg.Extra, "client_secret", ""),
 		shareMode:    shareMode,
-		webAuthToken: storage.ExtraStr(cfg.Extra, "web_auth_token", ""),
+		webAuthToken: webTok,
 		externalURL:  strings.TrimRight(storage.ExtraStr(cfg.Extra, "external_share_url", ""), "/"),
+		allowUpload:  extraBool(cfg.Extra, "allow_upload", authMode == "web"),
 		token:        strings.TrimSpace(cfg.Token),
 		root:         cfg.RootPath,
 		client:       hc,
@@ -100,6 +172,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		onPersist:    cfg.OnTokenPersist,
 		idCache:      map[string]string{"/": "0", "": "0"},
 		shareMeta:    make(map[string]shareFileMeta),
+		fileMeta:     make(map[string]webFileObj),
 	}
 }
 
@@ -294,6 +367,9 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 }
 
 func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
+	if p.authMode == "web" {
+		return p.webListByParentID(ctx, parentID, fullPath, relPath)
+	}
 	var out []storage.Entry
 	lastFileID := int64(0)
 	seenCursors := make(map[int64]bool)
@@ -432,16 +508,24 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 			}
 		}
 		if found == "" {
-			pidInt, _ := strconv.ParseInt(curID, 10, 64)
-			var cr struct {
-				Data struct {
-					DirID int64 `json:"dirID"`
-				} `json:"data"`
+			if p.authMode == "web" {
+				fid, err := p.webMkdirByParent(ctx, curID, seg)
+				if err != nil {
+					return "", err
+				}
+				found = fid
+			} else {
+				pidInt, _ := strconv.ParseInt(curID, 10, 64)
+				var cr struct {
+					Data struct {
+						DirID int64 `json:"dirID"`
+					} `json:"data"`
+				}
+				if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": seg, "parentID": pidInt}, &cr); err != nil {
+					return "", err
+				}
+				found = strconv.FormatInt(cr.Data.DirID, 10)
 			}
-			if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": seg, "parentID": pidInt}, &cr); err != nil {
-				return "", err
-			}
-			found = strconv.FormatInt(cr.Data.DirID, 10)
 		}
 		p.setCache(nextPath, found)
 		curID = found
@@ -477,6 +561,13 @@ func (p *Driver) Mkdir(ctx context.Context, relPath string) error {
 	if err != nil {
 		return err
 	}
+	if p.authMode == "web" {
+		if _, err := p.webMkdirByParent(ctx, parentID, path.Base(cleanRel)); err != nil {
+			return err
+		}
+		p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanRel))
+		return nil
+	}
 	pidInt, _ := strconv.ParseInt(parentID, 10, 64)
 	if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": path.Base(cleanRel), "parentID": pidInt}, nil); err != nil {
 		return err
@@ -496,6 +587,13 @@ func (p *Driver) Rename(ctx context.Context, relPath, newName string) error {
 	st, err := p.Stat(ctx, cleanRel)
 	if err != nil || st.FileID == "" {
 		return fmt.Errorf("123 云盘未找到目标文件：%s", cleanRel)
+	}
+	if p.authMode == "web" {
+		if err := p.webRename(ctx, st.FileID, newName); err != nil {
+			return err
+		}
+		p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanRel))
+		return nil
 	}
 	if err := p.call(ctx, http.MethodPut, "/api/v1/file/rename", map[string]any{"renameList": []string{st.FileID + "|" + newName}}, nil); err != nil {
 		return err
@@ -524,6 +622,13 @@ func (p *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 	if err != nil {
 		return err
 	}
+	if p.authMode == "web" {
+		if err := p.webMove(ctx, st.FileID, dstID); err != nil {
+			return err
+		}
+		p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanSrc))
+		return nil
+	}
 	fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
 	dstIDInt, _ := strconv.ParseInt(dstID, 10, 64)
 	if err := p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []int64{fidInt}, "toParentFileID": dstIDInt}, nil); err != nil {
@@ -538,6 +643,7 @@ func (p *Driver) Remove(ctx context.Context, relPaths []string) error {
 		return err
 	}
 	ids := make([]int64, 0, len(relPaths))
+	idStrs := make([]string, 0, len(relPaths))
 	cleanPaths := make([]string, 0, len(relPaths))
 	for _, rp := range relPaths {
 		cleanRP, err := storage.ValidateRemotePath(rp, false)
@@ -550,7 +656,17 @@ func (p *Driver) Remove(ctx context.Context, relPaths []string) error {
 		}
 		fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
 		ids = append(ids, fidInt)
+		idStrs = append(idStrs, st.FileID)
 		cleanPaths = append(cleanPaths, cleanRP)
+	}
+	if p.authMode == "web" {
+		if err := p.webRemove(ctx, idStrs); err != nil {
+			return err
+		}
+		for _, cp := range cleanPaths {
+			p.invalidateCachePrefix(storage.JoinRemote(p.root, cp))
+		}
+		return nil
 	}
 	if err := p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": ids}, nil); err != nil {
 		return err
@@ -603,11 +719,17 @@ func (p *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 	return resp.Body, resp.ContentLength, nil
 }
 
-func (p *Driver) WriteStream(_ context.Context, _ string, _ int64, _ io.Reader, _ bool) (storage.Entry, error) {
-	return storage.Entry{}, fmt.Errorf("123 云盘开放接口暂不支持直接上传文件，请改用分享转存、秒传探测或离线下载")
+func (p *Driver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (storage.Entry, error) {
+	if p.authMode == "web" {
+		return p.webWriteStream(ctx, relPath, size, r, overwrite)
+	}
+	return storage.Entry{}, fmt.Errorf("123 云盘开放接口暂不支持直接上传文件，请改用账号密码/扫码 Web 模式、分享转存、秒传探测或离线下载")
 }
 
 func (p *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	if p.authMode == "web" {
+		return p.webResolveDirectURL(ctx, relPath, fileID)
+	}
 	if fileID == "" && relPath != "" {
 		st, err := p.Stat(ctx, relPath)
 		if err != nil {
@@ -633,8 +755,11 @@ func (p *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 	return resp.Data.DownloadURL, 10 * time.Minute, nil
 }
 
-// GetQuota queries storage space usage via GET /api/v1/user/info.
+// GetQuota queries storage space usage via Web /b/api/user/info or OpenAPI /api/v1/user/info.
 func (p *Driver) GetQuota(ctx context.Context) (storage.QuotaInfo, error) {
+	if p.authMode == "web" {
+		return p.webGetQuota(ctx)
+	}
 	var resp struct {
 		Data struct {
 			SpaceUsed      int64 `json:"spaceUsed"`

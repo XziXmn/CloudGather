@@ -21,10 +21,10 @@ func init() {
 	desc := storage.DriverDescriptor{
 		ID:       "guangya",
 		Name:     "光鸭云盘",
-		Sub:      "支持 openapi_readonly 只读与 api_full 全能模式（读写/分享/离线/秒传）",
-		Auth:     "oauth",
+		Sub:      "支持扫码/验证码登录，全能模式含分享/离线/秒传/OSS",
+		Auth:     "qr",
 		ReadOnly: false,
-		Schema:   json.RawMessage(`[{"k":"auth_mode","label":"认证模式（openapi_readonly / api_full）","type":"text"},{"k":"host","label":"OpenAPI 地址（只读模式）","type":"text"},{"k":"api_base","label":"API 地址（全能模式，默认 api.guangyapan.com）","type":"text"},{"k":"account_base","label":"账号服务地址（默认 account.guangyapan.com）","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"refresh_token","label":"RefreshToken（可选，自动续期）","type":"password"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"device_id","label":"设备 ID（可选）","type":"text"},{"k":"root_path","label":"根路径","type":"text"}]`),
+		Schema:   json.RawMessage(`[{"k":"auth_mode","label":"认证模式（openapi_readonly / api_full）","type":"text"},{"k":"host","label":"OpenAPI 地址（只读模式）","type":"text"},{"k":"api_base","label":"API 地址（全能模式，默认 api.guangyapan.com）","type":"text"},{"k":"account_base","label":"账号服务地址（默认 account.guangyapan.com）","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"refresh_token","label":"RefreshToken（可选，自动续期）","type":"password"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"device_id","label":"设备 ID（可选）","type":"text"},{"k":"allow_upload","label":"未命中秒传时允许实传（默认 false 护额）","type":"bool"},{"k":"root_path","label":"根路径","type":"text"}]`),
 	}
 	capsFn := func(cfg storage.DriverConfig) storage.Capabilities {
 		if strings.EqualFold(storage.ExtraStr(cfg.Extra, "auth_mode", modeReadOnly), modeFull) {
@@ -42,6 +42,7 @@ func init() {
 	storage.RegisterDriverFactory("guangya", 60, desc, func(cfg storage.DriverConfig) (storage.Driver, error) {
 		return New(cfg), nil
 	}, capsFn)
+	storage.RegisterAuthProvider("guangya", &authProvider{})
 }
 
 func (g *Driver) Type() string { return "guangya" }
@@ -523,8 +524,8 @@ func (g *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 	return resp.Body, resp.ContentLength, nil
 }
 
-func (g *Driver) WriteStream(_ context.Context, _ string, _ int64, _ io.Reader, _ bool) (storage.Entry, error) {
-	return storage.Entry{}, errors.New("安全策略：光鸭云盘禁止自动本地实传（保护月度高速上传额度），请改用分享转存、秒传探测或磁力离线")
+func (g *Driver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (storage.Entry, error) {
+	return g.fullWriteStream(ctx, relPath, size, r, overwrite)
 }
 
 func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
@@ -574,7 +575,7 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 	return "", 0, errors.New("光鸭云盘未返回有效下载或点播直链")
 }
 
-// GetQuota queries storage space usage in api_full mode.
+// GetQuota queries storage space usage in api_full mode (OpenList /nd.bizassets.s/v1/get_assets with legacy fallback).
 func (g *Driver) GetQuota(ctx context.Context) (storage.QuotaInfo, error) {
 	if g.authMode != modeFull {
 		return storage.QuotaInfo{}, storage.ErrNotSupported
@@ -585,8 +586,13 @@ func (g *Driver) GetQuota(ctx context.Context) (storage.QuotaInfo, error) {
 			UsedSpaceSize  int64 `json:"usedSpaceSize"`
 		} `json:"data"`
 	}
-	if err := g.postAPI(ctx, "/assets/v1/get_assets", map[string]any{}, &resp); err != nil {
-		return storage.QuotaInfo{}, err
+	if err := g.postAPI(ctx, "/nd.bizassets.s/v1/get_assets", map[string]any{}, &resp); err != nil || resp.Data.TotalSpaceSize <= 0 {
+		if err2 := g.postAPI(ctx, "/assets/v1/get_assets", map[string]any{}, &resp); err2 != nil {
+			if err != nil {
+				return storage.QuotaInfo{}, err
+			}
+			return storage.QuotaInfo{}, err2
+		}
 	}
 	free := resp.Data.TotalSpaceSize - resp.Data.UsedSpaceSize
 	if free < 0 {

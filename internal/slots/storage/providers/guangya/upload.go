@@ -1,0 +1,361 @@
+//go:build !no_guangya
+
+package guangya
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+)
+
+type uploadTokenInfo struct {
+	TaskID          string `json:"taskId"`
+	ObjectPath      string `json:"objectPath"`
+	BucketName      string `json:"bucketName"`
+	EndPoint        string `json:"endPoint"`
+	FullEndPoint    string `json:"fullEndPoint"`
+	AccessKeyID     string `json:"accessKeyID"`
+	SecretAccessKey string `json:"secretAccessKey"`
+	SessionToken    string `json:"sessionToken"`
+	Creds           struct {
+		AccessKeyID     string `json:"accessKeyID"`
+		SecretAccessKey string `json:"secretAccessKey"`
+		SessionToken    string `json:"sessionToken"`
+	} `json:"creds"`
+}
+
+func (u *uploadTokenInfo) normalize() {
+	if u.AccessKeyID == "" {
+		u.AccessKeyID = u.Creds.AccessKeyID
+	}
+	if u.SecretAccessKey == "" {
+		u.SecretAccessKey = u.Creds.SecretAccessKey
+	}
+	if u.SessionToken == "" {
+		u.SessionToken = u.Creds.SessionToken
+	}
+	if strings.TrimSpace(u.FullEndPoint) == "" && strings.TrimSpace(u.EndPoint) != "" {
+		ep := strings.TrimSpace(u.EndPoint)
+		if !strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
+			if u.BucketName != "" && !strings.HasPrefix(ep, u.BucketName+".") {
+				ep = "https://" + u.BucketName + "." + ep
+			} else {
+				ep = "https://" + ep
+			}
+		}
+		u.FullEndPoint = ep
+	}
+}
+
+// signOSSHeaders reproduces guangyaclient/client.py oss_sign_headers in pure stdlib.
+func signOSSHeaders(method, bucket, objectKey, ak, sk, secTok, contentType, contentMD5 string, subRes map[string]string) http.Header {
+	date := time.Now().UTC().Format(http.TimeFormat)
+	secTok = strings.TrimSpace(secTok)
+	resource := "/" + bucket + "/" + objectKey
+	if len(subRes) > 0 {
+		keys := make([]string, 0, len(subRes))
+		for k := range subRes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if subRes[k] == "" {
+				parts = append(parts, k)
+			} else {
+				parts = append(parts, k+"="+subRes[k])
+			}
+		}
+		resource += "?" + strings.Join(parts, "&")
+	}
+	canonical := strings.Join([]string{
+		strings.ToUpper(method),
+		contentMD5,
+		contentType,
+		date,
+		"x-oss-date:" + date,
+		"x-oss-security-token:" + secTok,
+		resource,
+	}, "\n")
+	mac := hmac.New(sha1.New, []byte(sk))
+	_, _ = mac.Write([]byte(canonical))
+	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	h := make(http.Header)
+	h.Set("Authorization", "OSS "+ak+":"+sig)
+	h.Set("X-Oss-Date", date)
+	h.Set("X-Oss-Security-Token", secTok)
+	if contentType != "" {
+		h.Set("Content-Type", contentType)
+	}
+	if contentMD5 != "" {
+		h.Set("Content-MD5", contentMD5)
+	}
+	return h
+}
+
+func (g *Driver) ossDo(ctx context.Context, method, baseURL string, tok uploadTokenInfo, body []byte, contentType, contentMD5 string, subRes map[string]string) (*http.Response, error) {
+	u := baseURL
+	if len(subRes) > 0 {
+		q := url.Values{}
+		for k, v := range subRes {
+			q.Set(k, v)
+		}
+		u += "?" + q.Encode()
+	}
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, r)
+	if err != nil {
+		return nil, storage.SanitizeNetErr(err)
+	}
+	req.Header = signOSSHeaders(method, tok.BucketName, tok.ObjectPath, tok.AccessKeyID, tok.SecretAccessKey, tok.SessionToken, contentType, contentMD5, subRes)
+	if body != nil {
+		req.ContentLength = int64(len(body))
+	}
+	return g.streamClient.Do(req)
+}
+
+func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, file *os.File, fileSize int64) error {
+	tok.normalize()
+	if tok.FullEndPoint == "" || tok.BucketName == "" || tok.ObjectPath == "" || tok.AccessKeyID == "" || tok.SecretAccessKey == "" {
+		return errors.New("光鸭上传 OSS 凭据不完整")
+	}
+	baseURL := strings.TrimRight(tok.FullEndPoint, "/") + "/" + strings.TrimLeft(tok.ObjectPath, "/")
+	initResp, err := g.ossDo(ctx, http.MethodPost, baseURL, tok, nil, "application/octet-stream", "", map[string]string{"uploads": ""})
+	if err != nil {
+		return err
+	}
+	initBody, _ := io.ReadAll(io.LimitReader(initResp.Body, 1<<20))
+	_ = initResp.Body.Close()
+	if initResp.StatusCode >= 300 {
+		return fmt.Errorf("光鸭初始化 OSS 分片上传失败（HTTP %d）", initResp.StatusCode)
+	}
+	var initXML struct {
+		UploadID string `xml:"UploadId"`
+	}
+	if err := xml.Unmarshal(initBody, &initXML); err != nil || strings.TrimSpace(initXML.UploadID) == "" {
+		return errors.New("光鸭初始化 OSS 分片上传未返回 UploadId")
+	}
+
+	const chunkSize int64 = 5 * 1024 * 1024
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	type partItem struct {
+		num  int
+		etag string
+	}
+	var parts []partItem
+	buf := make([]byte, chunkSize)
+	partNum := 1
+	for {
+		n, rerr := io.ReadFull(file, buf)
+		if n > 0 {
+			chunk := buf[:n]
+			sum := md5.Sum(chunk)
+			cMD5 := base64.StdEncoding.EncodeToString(sum[:])
+			resp, err := g.ossDo(ctx, http.MethodPut, baseURL, tok, chunk, "application/octet-stream", cMD5, map[string]string{
+				"partNumber": strconv.Itoa(partNum),
+				"uploadId":   initXML.UploadID,
+			})
+			if err != nil {
+				return err
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 300 {
+				return fmt.Errorf("光鸭 OSS 分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
+			}
+			etag := strings.Trim(resp.Header.Get("ETag"), `"`)
+			parts = append(parts, partItem{num: partNum, etag: etag})
+			partNum++
+		}
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+		if fileSize == 0 {
+			break
+		}
+	}
+
+	var xmlBuf strings.Builder
+	xmlBuf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>`)
+	for _, pt := range parts {
+		fmt.Fprintf(&xmlBuf, `<Part><PartNumber>%d</PartNumber><ETag>"%s"</ETag></Part>`, pt.num, pt.etag)
+	}
+	xmlBuf.WriteString(`</CompleteMultipartUpload>`)
+	compBytes := []byte(xmlBuf.String())
+	compSum := md5.Sum(compBytes)
+	compMD5 := base64.StdEncoding.EncodeToString(compSum[:])
+	compResp, err := g.ossDo(ctx, http.MethodPost, baseURL, tok, compBytes, "application/xml", compMD5, map[string]string{
+		"uploadId": initXML.UploadID,
+	})
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(compResp.Body, 1<<20))
+	_ = compResp.Body.Close()
+	if compResp.StatusCode >= 300 {
+		return fmt.Errorf("光鸭完成 OSS 分片上传失败（HTTP %d）", compResp.StatusCode)
+	}
+	return nil
+}
+
+func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, error) {
+	if taskID == "" {
+		return "", nil
+	}
+	for i := 0; i < 60; i++ {
+		fid, err := g.lookupFileIDByTask(ctx, taskID)
+		if err == nil && fid != "" {
+			return fid, nil
+		}
+		if i == 59 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return "", nil
+}
+
+// fullWriteStream always attempts zero-traffic instant upload (MD5/GCID) first.
+// Only when g.allowUpload is explicitly enabled will it perform OSS multipart upload.
+func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64, r io.Reader, _ bool) (storage.Entry, error) {
+	if g.authMode != modeFull {
+		return storage.Entry{}, storage.ErrNotSupported
+	}
+	cleanRel, err := storage.ValidateRemotePath(relPath, false)
+	if err != nil {
+		return storage.Entry{}, err
+	}
+	fileName := path.Base(cleanRel)
+	parentDir := path.Dir(cleanRel)
+	parentID, err := g.EnsureDir(ctx, parentDir)
+	if err != nil {
+		return storage.Entry{}, err
+	}
+
+	tmp, err := os.CreateTemp("", "cirro-gy-up-*")
+	if err != nil {
+		return storage.Entry{}, err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	written, err := io.Copy(tmp, r)
+	if err != nil {
+		return storage.Entry{}, err
+	}
+	if size <= 0 {
+		size = written
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return storage.Entry{}, err
+	}
+	md5Hex, gcidHex, err := storage.CalculateFileHashes(tmp, written)
+	if err != nil {
+		return storage.Entry{}, err
+	}
+
+	var tokResp struct {
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data uploadTokenInfo `json:"data"`
+	}
+	var code int
+	resBody := map[string]any{"fileSize": written, "md5": md5Hex}
+	if err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/get_res_center_token", map[string]any{
+		"capacity": 2,
+		"name":     fileName,
+		"res":      resBody,
+		"parentId": parentID,
+	}, &tokResp, &code, true); err != nil {
+		return storage.Entry{}, err
+	}
+	taskID := strings.TrimSpace(tokResp.Data.TaskID)
+	if code == 156 || isRapidAlreadyDoneMsg(tokResp.Msg) {
+		fid, _ := g.waitUploadFileID(ctx, taskID)
+		return storage.Entry{
+			ID:       "gy_" + fid,
+			FileID:   fid,
+			Name:     fileName,
+			Path:     cleanRel,
+			SizeByte: written,
+			Size:     storage.FormatBytes(written),
+			Hash:     md5Hex,
+			Kind:     storage.DetectKind(fileName, false),
+			Mtime:    time.Now().Format(time.RFC3339),
+		}, nil
+	}
+	if taskID != "" && gcidHex != "" {
+		var flashResp struct {
+			Data struct {
+				CanFlashUpload bool `json:"canFlashUpload"`
+			} `json:"data"`
+		}
+		if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/check_can_flash_upload", map[string]any{
+			"taskId": taskID,
+			"gcid":   gcidHex,
+		}, &flashResp); err == nil && flashResp.Data.CanFlashUpload {
+			fid, _ := g.waitUploadFileID(ctx, taskID)
+			return storage.Entry{
+				ID:       "gy_" + fid,
+				FileID:   fid,
+				Name:     fileName,
+				Path:     cleanRel,
+				SizeByte: written,
+				Size:     storage.FormatBytes(written),
+				Hash:     md5Hex,
+				Kind:     storage.DetectKind(fileName, false),
+				Mtime:    time.Now().Format(time.RFC3339),
+			}, nil
+		}
+	}
+	if !g.allowUpload {
+		return storage.Entry{}, errors.New("秒传未命中；为保护光鸭月度上传额度默认拒绝实传（可在存储设置开启允许实传）")
+	}
+	if err := g.multipartUploadOSS(ctx, tokResp.Data, tmp, written); err != nil {
+		return storage.Entry{}, err
+	}
+	fid, _ := g.waitUploadFileID(ctx, taskID)
+	return storage.Entry{
+		ID:       "gy_" + fid,
+		FileID:   fid,
+		Name:     fileName,
+		Path:     cleanRel,
+		SizeByte: written,
+		Size:     storage.FormatBytes(written),
+		Hash:     md5Hex,
+		Kind:     storage.DetectKind(fileName, false),
+		Mtime:    time.Now().Format(time.RFC3339),
+	}, nil
+}

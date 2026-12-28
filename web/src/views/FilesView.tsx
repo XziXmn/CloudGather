@@ -6,13 +6,17 @@ import {
   IconArrowUp,
   IconChevronRight,
   IconClose,
+  IconCloudDownload,
   IconCornerDownRight,
   IconFiles,
   IconLink,
   IconPlus,
+  IconRefresh,
   IconRename,
   IconSearch,
+  IconShare,
   IconSubtitle,
+  IconTrash,
   IconVideoFile,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
@@ -25,9 +29,11 @@ import {
   KCheckbox,
   KDialog,
   KInput,
+  KProgress,
   KSelect,
   KSwitch,
   KTabs,
+  StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
 import { cn } from '@/lib/utils'
@@ -35,6 +41,7 @@ import { cn } from '@/lib/utils'
 export function FilesView() {
   const {
     storages,
+    storageCapabilities,
     tasks,
     filesTree,
     setFilesTree,
@@ -73,6 +80,42 @@ export function FilesView() {
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
   const [fsBusy, setFsBusy] = useState<'' | 'mkdir' | 'rename' | 'move' | 'delete'>('')
+
+  // Cloud Offline Download Dialog
+  const [offlineOpen, setOfflineOpen] = useState(false)
+  const [offlineTab, setOfflineTab] = useState<'new' | 'list'>('new')
+  const [offlineUrl, setOfflineUrl] = useState('')
+  const [offlineName, setOfflineName] = useState('')
+  const [offlineResolved, setOfflineResolved] = useState<Array<{ index: number; name: string; sizeBytes: number }>>([])
+  const [offlineTasks, setOfflineTasks] = useState<Array<{ taskId: string; name: string; status: string; progress: number; errorMsg?: string }>>([])
+  const [offlineBusy, setOfflineBusy] = useState(false)
+
+  // Rapid Upload (.cas / Hash Link) Import & Export Dialog
+  const [rapidOpen, setRapidOpen] = useState(false)
+  const [rapidTab, setRapidTab] = useState<'import' | 'export'>('import')
+  const [rapidManifest, setRapidManifest] = useState('')
+  const [rapidResults, setRapidResults] = useState<Array<{ name: string; dstDir: string; matched: boolean; fileId?: string; error?: string }>>([])
+  const [rapidExportCas, setRapidExportCas] = useState('')
+  const [rapidExportLines, setRapidExportLines] = useState('')
+  const [rapidBusy, setRapidBusy] = useState(false)
+
+  const curStorageObj = storages.find(s => s.id === storageId)
+  const curCaps = storageCapabilities[storageId]
+  const canOfflineCur = Boolean(curCaps?.canOffline)
+  const canRapidCur = Boolean(curCaps?.canRapidUpload || curStorageObj?.type === 'local')
+
+  const refreshOfflineTasks = async () => {
+    if (!backendOnline || !canOfflineCur) return
+    setOfflineBusy(true)
+    try {
+      const res = await api.listStorageOfflineTasks(storageId, 1, 50)
+      setOfflineTasks(res.tasks || [])
+    } catch (e: any) {
+      toast.error(`读取离线任务失败：${e.message}`)
+    } finally {
+      setOfflineBusy(false)
+    }
+  }
   const listReqRef = React.useRef(0)
   const previewReqRef = React.useRef(0)
   const identifyReqRef = React.useRef(0)
@@ -874,6 +917,35 @@ export function FilesView() {
           <KButton variant="outline" size="sm" onClick={() => void copyText('/' + pathSegs.join('/'), '已复制当前路径')}>
             复制路径
           </KButton>
+          {canOfflineCur && (
+            <KButton
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setOfflineUrl('')
+                setOfflineName('')
+                setOfflineResolved([])
+                setOfflineTab('new')
+                setOfflineOpen(true)
+                void refreshOfflineTasks()
+              }}
+            >
+              <IconCloudDownload className="h-3.5 w-3.5" /> 离线下载
+            </KButton>
+          )}
+          {canRapidCur && (
+            <KButton
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setRapidResults([])
+                setRapidTab(curCaps?.canRapidUpload ? 'import' : 'export')
+                setRapidOpen(true)
+              }}
+            >
+              <IconShare className="h-3.5 w-3.5" /> 秒传
+            </KButton>
+          )}
           <KButton variant="outline" size="sm" onClick={() => { setMkdirName(''); setMkdirOpen(true) }}>
             <IconPlus className="h-3.5 w-3.5" /> 新建目录
           </KButton>
@@ -1251,6 +1323,314 @@ export function FilesView() {
           <div className="min-w-0 break-all font-mono text-[12px] text-muted-foreground">原名称：{singleRenameTarget?.name}</div>
           <KInput value={singleRenameVal} onChange={e => setSingleRenameVal(e.target.value)} placeholder="输入新名称（按回车确认）" autoFocus />
         </form>
+      </KDialog>
+
+      {/* Cloud Offline Download Modal */}
+      <KDialog
+        open={offlineOpen}
+        onOpenChange={v => !v && setOfflineOpen(false)}
+        title={`离线下载 · ${curStorageObj?.name || ''}`}
+        className="!w-[min(640px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span className="text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
+            <KButton variant="primary" onClick={() => setOfflineOpen(false)}>关闭</KButton>
+          </>
+        }
+      >
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+          <KTabs
+            value={offlineTab}
+            onValueChange={v => {
+              const nv = v as 'new' | 'list'
+              setOfflineTab(nv)
+              if (nv === 'list') void refreshOfflineTasks()
+            }}
+            items={[
+              { value: 'new', label: '新建离线' },
+              { value: 'list', label: '任务列表', count: offlineTasks.length },
+            ]}
+          />
+          {offlineTab === 'new' ? (
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">磁力 / HTTP / HTTPS 链接</label>
+                <KInput
+                  className="font-mono text-[12px]"
+                  value={offlineUrl}
+                  onChange={e => setOfflineUrl(e.target.value)}
+                  placeholder="magnet:?xt=urn:btih:... 或 https://..."
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">自定义名称（可选）</label>
+                <KInput value={offlineName} onChange={e => setOfflineName(e.target.value)} placeholder="留空自动识别" />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  disabled={offlineBusy || !offlineUrl.trim()}
+                  onClick={async () => {
+                    setOfflineBusy(true)
+                    try {
+                      const res = await api.resolveStorageOffline(storageId, offlineUrl.trim())
+                      setOfflineResolved(res.files || [])
+                      if (res.title && !offlineName) setOfflineName(res.title)
+                      toast.success(`解析完成：${res.files?.length || 0} 个文件`)
+                    } catch (e: any) {
+                      toast.error(`解析失败：${e.message}`)
+                    } finally {
+                      setOfflineBusy(false)
+                    }
+                  }}
+                >
+                  解析文件
+                </KButton>
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  disabled={offlineBusy || !offlineUrl.trim()}
+                  onClick={async () => {
+                    setOfflineBusy(true)
+                    try {
+                      await api.addStorageOffline(storageId, {
+                        url: offlineUrl.trim(),
+                        dstDirRel: '/' + pathSegs.join('/'),
+                        newName: offlineName.trim() || undefined,
+                      })
+                      toast.success('离线任务已提交')
+                      setOfflineUrl('')
+                      setOfflineName('')
+                      setOfflineResolved([])
+                      setOfflineTab('list')
+                      await refreshOfflineTasks()
+                    } catch (e: any) {
+                      toast.error(`投递失败：${e.message}`)
+                    } finally {
+                      setOfflineBusy(false)
+                    }
+                  }}
+                >
+                  <IconCloudDownload className="h-3.5 w-3.5" /> 投递至当前目录
+                </KButton>
+              </div>
+              {offlineResolved.length > 0 && (
+                <div className="max-h-48 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-subtle/40 text-[12px]">
+                  {offlineResolved.map(f => (
+                    <div key={f.index} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <span className="truncate text-foreground">{f.name}</span>
+                      <span className="shrink-0 text-muted-foreground num">{(f.sizeBytes / 1024 / 1024).toFixed(1)} MB</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex justify-end">
+                <KButton variant="outline" size="sm" disabled={offlineBusy} onClick={() => void refreshOfflineTasks()}>
+                  <IconRefresh className={cn('h-3.5 w-3.5', offlineBusy && 'animate-spin')} /> 刷新进度
+                </KButton>
+              </div>
+              {offlineTasks.length === 0 ? (
+                <div className="rounded-xl border border-border bg-subtle/40 py-8 text-center text-[13px] text-muted-foreground">
+                  暂无云端离线任务或当前模式不支持列任务。
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {offlineTasks.map(tk => (
+                    <div key={tk.taskId} className="space-y-1.5 rounded-xl border border-border bg-card p-3">
+                      <div className="flex items-center justify-between gap-2 text-[13px]">
+                        <span className="truncate font-medium text-foreground">{tk.name || tk.taskId}</span>
+                        <div className="flex items-center gap-2">
+                          <StatusText tone={tk.status === 'completed' ? 'success' : tk.status === 'failed' ? 'danger' : 'primary'}>
+                            {tk.status === 'completed' ? '已完成' : tk.status === 'failed' ? '失败' : `${tk.progress}%`}
+                          </StatusText>
+                          <KButton
+                            variant="ghost"
+                            size="icon"
+                            className="destructive-text"
+                            aria-label="删除离线任务"
+                            onClick={async () => {
+                              try {
+                                await api.deleteStorageOfflineTasks(storageId, [tk.taskId], false)
+                                toast.success('已删除离线任务')
+                                await refreshOfflineTasks()
+                              } catch (e: any) {
+                                toast.error(e.message)
+                              }
+                            }}
+                          >
+                            <IconTrash className="h-3.5 w-3.5" />
+                          </KButton>
+                        </div>
+                      </div>
+                      <KProgress value={tk.progress} tone={tk.status === 'failed' ? 'danger' : tk.status === 'completed' ? 'success' : 'primary'} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </KDialog>
+
+      {/* Rapid Upload (.cas / Hash Link) Import & Export Modal */}
+      <KDialog
+        open={rapidOpen}
+        onOpenChange={v => !v && setRapidOpen(false)}
+        title={`秒传文件工具 · ${curStorageObj?.name || ''}`}
+        className="!w-[min(660px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span className="text-[12px] text-muted-foreground">零流量哈希秒传，支持 .cas JSON 与 md5/gcid 文本清单</span>
+            <KButton variant="primary" onClick={() => setRapidOpen(false)}>关闭</KButton>
+          </>
+        }
+      >
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+          <KTabs
+            value={rapidTab}
+            onValueChange={v => setRapidTab(v as 'import' | 'export')}
+            items={[
+              { value: 'import', label: '导入秒传 / .cas' },
+              { value: 'export', label: '导出秒传清单' },
+            ]}
+          />
+          {rapidTab === 'import' ? (
+            <div className="space-y-3">
+              {!curCaps?.canRapidUpload && (
+                <div className="rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3 py-2 text-[12px] warning-text">
+                  当前存储不支持秒传导入；请切换到已登录的 123 云盘或光鸭全能模式存储。
+                </div>
+              )}
+              <textarea
+                className="min-h-[140px] w-full rounded-lg border border-border bg-card p-3 font-mono text-[12px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                placeholder={'粘贴 .cas JSON、123FastLink 或哈希行，例如：\n5d41402abc4b2a76b9719d911017c592#4096#Demo.mkv'}
+                value={rapidManifest}
+                onChange={e => setRapidManifest(e.target.value)}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="cursor-pointer rounded-lg border border-border bg-card px-3 py-1.5 text-[12.5px] font-medium text-foreground hover:bg-subtle">
+                  选择本地 .cas 文件
+                  <input
+                    type="file"
+                    accept=".cas,.json,.txt"
+                    className="hidden"
+                    onChange={async e => {
+                      const file = e.target.files?.[0]
+                      if (!file) return
+                      const text = await file.text()
+                      setRapidManifest(text)
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  disabled={rapidBusy || !rapidManifest.trim() || !curCaps?.canRapidUpload}
+                  onClick={async () => {
+                    setRapidBusy(true)
+                    try {
+                      const res = await api.importRapidFiles(storageId, {
+                        dstDirRel: '/' + pathSegs.join('/'),
+                        manifest: rapidManifest.trim(),
+                      })
+                      setRapidResults(res.results || [])
+                      toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
+                      if (res.matched > 0) reloadLiveDir()
+                    } catch (e: any) {
+                      toast.error(`导入失败：${e.message}`)
+                    } finally {
+                      setRapidBusy(false)
+                    }
+                  }}
+                >
+                  {rapidBusy ? '秒传中...' : '开始秒传导入'}
+                </KButton>
+              </div>
+              {rapidResults.length > 0 && (
+                <div className="max-h-48 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-subtle/40 text-[12px]">
+                  {rapidResults.map((r, i) => (
+                    <div key={r.name + i} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <span className="truncate text-foreground">{r.name}</span>
+                      <span className={cn('shrink-0 font-medium', r.matched ? 'success-text' : 'warning-text')}>
+                        {r.matched ? '秒传成功' : r.error || '未命中'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12.5px] text-muted-foreground">
+                  {selected.size > 0 ? `将导出已选中的 ${selected.size} 项` : `将扫描当前目录（/${pathSegs.join('/')}）`}
+                </span>
+                <KButton
+                  variant="primary"
+                  size="sm"
+                  disabled={rapidBusy}
+                  onClick={async () => {
+                    setRapidBusy(true)
+                    try {
+                      const chosenPaths = items.filter(f => selected.has(f.id) && !f.isDir).map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
+                      const res = await api.exportRapidFiles(storageId, {
+                        dirPath: '/' + pathSegs.join('/'),
+                        paths: chosenPaths.length > 0 ? chosenPaths : undefined,
+                        recursive: true,
+                      })
+                      setRapidExportCas(res.casJson || '')
+                      setRapidExportLines(res.lines || '')
+                      toast.success(`已导出 ${res.count} 条秒传哈希`)
+                    } catch (e: any) {
+                      toast.error(`导出失败：${e.message}`)
+                    } finally {
+                      setRapidBusy(false)
+                    }
+                  }}
+                >
+                  {rapidBusy ? '计算哈希中...' : '生成秒传清单'}
+                </KButton>
+              </div>
+              {rapidExportCas && (
+                <div className="space-y-2.5">
+                  <textarea
+                    readOnly
+                    className="min-h-[120px] w-full rounded-lg border border-border bg-subtle/50 p-3 font-mono text-[11.5px] text-foreground"
+                    value={rapidExportCas}
+                  />
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <KButton variant="outline" size="sm" onClick={() => void copyText(rapidExportLines, '已复制哈希文本清单')}>
+                      复制文本行
+                    </KButton>
+                    <KButton variant="outline" size="sm" onClick={() => void copyText(rapidExportCas, '已复制 .cas JSON')}>
+                      复制 .cas
+                    </KButton>
+                    <KButton
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        const blob = new Blob([rapidExportCas], { type: 'application/json;charset=utf-8' })
+                        const url = URL.createObjectURL(blob)
+                        const a = document.createElement('a')
+                        a.href = url
+                        a.download = `${pathSegs[pathSegs.length - 1] || 'cirro'}.cas`
+                        a.click()
+                        URL.revokeObjectURL(url)
+                      }}
+                    >
+                      下载 .cas 文件
+                    </KButton>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </KDialog>
 
       <ConfirmModal

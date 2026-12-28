@@ -1,12 +1,16 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
@@ -59,13 +63,19 @@ func newTraceparent() string {
 /* ---------------- QR / OAuth Session Manager ---------------- */
 
 type AuthSession struct {
-	ID         string    `json:"id"`
-	DriverType string    `json:"driverType"`
-	Name       string    `json:"name"`
-	Status     string    `json:"status"` // pending | scanned | authorized | expired | failed
-	Message    string    `json:"message"`
-	QRContent  string    `json:"qrContent"`
-	ExpiresAt  time.Time `json:"expiresAt"`
+	ID           string            `json:"id"`
+	DriverType   string            `json:"driverType"`
+	Name         string            `json:"name"`
+	Status       string            `json:"status"` // pending | scanned | authorized | cancelled | expired | failed
+	Message      string            `json:"message"`
+	QRContent    string            `json:"qrContent"`
+	QRImage      string            `json:"qrImage,omitempty"`
+	Token        string            `json:"token,omitempty"`
+	RefreshToken string            `json:"refreshToken,omitempty"`
+	Extra        map[string]any    `json:"extra,omitempty"`
+	ExpiresAt    time.Time         `json:"expiresAt"`
+	state        map[string]string
+	useProvider  bool
 }
 
 type AuthSessionManager struct {
@@ -77,19 +87,18 @@ func NewAuthSessionManager() *AuthSessionManager {
 	return &AuthSessionManager{sessions: make(map[string]*AuthSession)}
 }
 
-func (m *AuthSessionManager) Start(driverType, storageName string) *AuthSession {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	id := "qr_" + hex.EncodeToString(b)
-	sess := &AuthSession{
-		ID:         id,
-		DriverType: driverType,
-		Name:       storageName,
-		Status:     "pending",
-		Message:    "等待开放平台授权（也可直接填入 AccessToken / ClientID）",
-		QRContent:  fmt.Sprintf("cirro-auth://%s/%s", driverType, id),
-		ExpiresAt:  time.Now().Add(3 * time.Minute),
+func encodeQRDataURL(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return ""
 	}
+	png, err := qrcode.Encode(content, qrcode.Medium, 256)
+	if err != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+}
+
+func (m *AuthSessionManager) storeSession(sess *AuthSession) {
 	m.mu.Lock()
 	now := time.Now()
 	for k, v := range m.sessions {
@@ -105,9 +114,79 @@ func (m *AuthSessionManager) Start(driverType, storageName string) *AuthSession 
 			}
 		}
 	}
-	m.sessions[id] = sess
+	m.sessions[sess.ID] = sess
 	m.mu.Unlock()
-	return sess
+}
+
+func cloneAuthSession(s *AuthSession) *AuthSession {
+	cp := *s
+	if s.Extra != nil {
+		cp.Extra = make(map[string]any, len(s.Extra))
+		for k, v := range s.Extra {
+			cp.Extra[k] = v
+		}
+	}
+	return &cp
+}
+
+func (m *AuthSessionManager) Start(driverType, storageName string) *AuthSession {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	id := "qr_" + hex.EncodeToString(b)
+	qrContent := fmt.Sprintf("cirro-auth://%s/%s", driverType, id)
+	sess := &AuthSession{
+		ID:         id,
+		DriverType: driverType,
+		Name:       storageName,
+		Status:     "pending",
+		Message:    "等待开放平台授权（也可直接填入 AccessToken / ClientID）",
+		QRContent:  qrContent,
+		QRImage:    encodeQRDataURL(qrContent),
+		ExpiresAt:  time.Now().Add(3 * time.Minute),
+	}
+	m.storeSession(sess)
+	return cloneAuthSession(sess)
+}
+
+// StartContext initiates a real upstream QR login session when the driver registers a CloudAuthProvider.
+func (m *AuthSessionManager) StartContext(ctx context.Context, driverType, storageName string, cfg map[string]string) (*AuthSession, error) {
+	prov, ok := GetAuthProvider(driverType)
+	if !ok {
+		return m.Start(driverType, storageName), nil
+	}
+	res, err := prov.StartQRLogin(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	id := "qr_" + hex.EncodeToString(b)
+	expSec := res.ExpiresInSec
+	if expSec <= 0 {
+		expSec = 180
+	}
+	msg := res.Message
+	if msg == "" {
+		msg = "请使用对应云盘 App 扫描二维码"
+	}
+	stateCopy := make(map[string]string, len(res.SessionData))
+	for k, v := range res.SessionData {
+		stateCopy[k] = v
+	}
+	sess := &AuthSession{
+		ID:          id,
+		DriverType:  driverType,
+		Name:        storageName,
+		Status:      "pending",
+		Message:     msg,
+		QRContent:   res.QRContent,
+		QRImage:     encodeQRDataURL(res.QRContent),
+		ExpiresAt:   time.Now().Add(time.Duration(expSec) * time.Second),
+		state:       stateCopy,
+		useProvider: true,
+	}
+	m.storeSession(sess)
+	return cloneAuthSession(sess), nil
 }
 
 func (m *AuthSessionManager) Poll(id string) (*AuthSession, bool) {
@@ -117,10 +196,77 @@ func (m *AuthSessionManager) Poll(id string) (*AuthSession, bool) {
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(s.ExpiresAt) && s.Status == "pending" {
+	if time.Now().After(s.ExpiresAt) && (s.Status == "pending" || s.Status == "scanned") {
 		s.Status = "expired"
 		s.Message = "授权会话已过期，请重新生成"
 	}
-	cp := *s
-	return &cp, true
+	return cloneAuthSession(s), true
+}
+
+// PollContext polls the upstream CloudAuthProvider when the session uses real QR auth.
+func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthSession, bool) {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	if !ok {
+		m.mu.Unlock()
+		return nil, false
+	}
+	if time.Now().After(s.ExpiresAt) && (s.Status == "pending" || s.Status == "scanned") {
+		s.Status = "expired"
+		s.Message = "二维码已过期，请重新生成"
+		cp := cloneAuthSession(s)
+		m.mu.Unlock()
+		return cp, true
+	}
+	if !s.useProvider || s.Status == "authorized" || s.Status == "cancelled" || s.Status == "expired" || s.Status == "failed" {
+		cp := cloneAuthSession(s)
+		m.mu.Unlock()
+		return cp, true
+	}
+	dt := s.DriverType
+	stateCopy := make(map[string]string, len(s.state))
+	for k, v := range s.state {
+		stateCopy[k] = v
+	}
+	m.mu.Unlock()
+
+	prov, ok := GetAuthProvider(dt)
+	if !ok {
+		return m.Poll(id)
+	}
+	res, err := prov.PollQRLogin(ctx, stateCopy)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok = m.sessions[id]
+	if !ok {
+		return nil, false
+	}
+	if err != nil {
+		s.Status = "failed"
+		s.Message = err.Error()
+		return cloneAuthSession(s), true
+	}
+	if res != nil {
+		if res.Status != "" {
+			s.Status = res.Status
+		}
+		if res.Message != "" {
+			s.Message = res.Message
+		}
+		if res.Token != "" {
+			s.Token = res.Token
+		}
+		if res.RefreshToken != "" {
+			s.RefreshToken = res.RefreshToken
+		}
+		if len(res.Extra) > 0 {
+			if s.Extra == nil {
+				s.Extra = make(map[string]any, len(res.Extra))
+			}
+			for k, v := range res.Extra {
+				s.Extra[k] = v
+			}
+		}
+	}
+	return cloneAuthSession(s), true
 }

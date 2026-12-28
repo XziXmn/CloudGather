@@ -4,6 +4,9 @@ package pan123
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -187,5 +190,206 @@ func TestPan123OpenAPIAndOfflineRapidShare(t *testing.T) {
 	}
 	if _, err := dNoShare.SaveShare(context.Background(), ref, []string{"555"}, "/"); !errors.Is(err, storage.ErrShareChannelNotConfigured) {
 		t.Fatalf("expected ErrShareChannelNotConfigured, got %v", err)
+	}
+}
+
+func TestPan123WebAuth302OfflineRapidAndUpload(t *testing.T) {
+	var qrPolls atomic.Int32
+	var listCalls atomic.Int32
+	var signInCalls atomic.Int32
+	var s3PutCalls atomic.Int32
+	var completedCalls atomic.Int32
+	var persistedTok string
+	var srvURL string
+
+	hitData := []byte("rapid-hit-content-123")
+	hitSum := md5.Sum(hitData)
+	hitMD5 := hex.EncodeToString(hitSum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if r.Body != nil && r.Method == http.MethodPost {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		switch r.URL.Path {
+		case "/api/user/sign_in":
+			signInCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"token": "web_tok_new"}})
+		case "/api/user/qr-code/generate":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"uniID": "u123", "url": srvURL + "/qr"}})
+		case "/api/user/qr-code/result":
+			n := qrPolls.Add(1)
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"loginStatus": 1}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"loginStatus": 3, "token": "qr_tok_123"}})
+		case "/b/api/file/list/new":
+			if listCalls.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "expired"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"Next": "-1",
+					"InfoList": []map[string]any{
+						{"FileId": 888, "FileName": "Movie.mkv", "Size": 4096, "Type": 0, "Etag": "etag888", "S3KeyFlag": "1-0"},
+					},
+				},
+			})
+		case "/b/api/file/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"infoList": []map[string]any{
+						{"FileId": 888, "FileName": "Movie.mkv", "Size": 4096, "Type": 0, "Etag": "etag888", "S3KeyFlag": "1-0"},
+					},
+				},
+			})
+		case "/b/api/file/download_info":
+			inner := srvURL + "/dl-redirect"
+			b64 := base64.StdEncoding.EncodeToString([]byte(inner))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"DownloadUrl": srvURL + "/wrap?params=" + b64},
+			})
+		case "/dl-redirect":
+			w.Header().Set("Location", "https://cdn.123pan.example/final.mkv")
+			w.WriteHeader(http.StatusFound)
+		case "/b/api/user/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"SpaceUsed": 500, "SpacePermanent": 5000, "SpaceTemp": 1000},
+			})
+		case "/b/api/v2/offline_download/task/resolve":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"list": []map[string]any{{
+						"result": 0, "id": 11,
+						"files": []map[string]any{{"id": 22, "name": "ep1.mkv", "size": 1024}},
+					}},
+				},
+			})
+		case "/b/api/v2/offline_download/task/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"task_list": []map[string]any{{"task_id": 9001, "result": 0}}},
+			})
+		case "/b/api/offline_download/task/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"total": 1,
+					"list":  []map[string]any{{"task_id": 9001, "name": "ep1.mkv", "status": 2, "progress": 100}},
+				},
+			})
+		case "/b/api/offline_download/task/delete":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		case "/b/api/file/upload_request":
+			if body["etag"] == hitMD5 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"FileId": 3001, "Reuse": true}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"FileId": 3002, "Reuse": false, "Bucket": "bkt", "Key": "k/file", "UploadId": "up1", "StorageNode": "n1"},
+			})
+		case "/b/api/file/s3_upload_object/auth":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"presignedUrls": map[string]string{"1": srvURL + "/s3-put-1"}}})
+		case "/s3-put-1":
+			s3PutCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/b/api/file/upload_complete/v2":
+			completedCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	// 1. Password & QR auth provider flows
+	ap, ok := storage.GetAuthProvider("pan123")
+	if !ok {
+		t.Fatalf("pan123 auth provider not registered")
+	}
+	loginRes, err := ap.LoginPassword(context.Background(), "user@example.com", "pw", map[string]string{"login_api_base": srv.URL})
+	if err != nil || loginRes.Token != "web_tok_new" {
+		t.Fatalf("LoginPassword failed: %+v err=%v", loginRes, err)
+	}
+	qrStart, err := ap.StartQRLogin(context.Background(), map[string]string{"login_api_base": srv.URL})
+	if err != nil || !strings.Contains(qrStart.QRContent, "uniID=u123") {
+		t.Fatalf("StartQRLogin failed: %+v err=%v", qrStart, err)
+	}
+	p1, err := ap.PollQRLogin(context.Background(), qrStart.SessionData)
+	if err != nil || p1.Status != "scanned" {
+		t.Fatalf("expected scanned, got %+v err=%v", p1, err)
+	}
+	p2, err := ap.PollQRLogin(context.Background(), qrStart.SessionData)
+	if err != nil || p2.Status != "authorized" || p2.Token != "qr_tok_123" {
+		t.Fatalf("expected authorized, got %+v err=%v", p2, err)
+	}
+
+	// 2. Web driver: auto-relogin on 401 + list hash + 302 unwrap via file/info
+	d := New(storage.DriverConfig{
+		DriverType: "pan123",
+		Host:       srv.URL,
+		Username:   "13800138000",
+		Password:   "pw123",
+		Token:      "stale_tok",
+		Extra:      map[string]any{"auth_mode": "web", "login_api_base": srv.URL, "web_api_base": srv.URL},
+		OnTokenPersist: func(acc, _ string, _ map[string]any) error {
+			persistedTok = acc
+			return nil
+		},
+	})
+	if !d.Capabilities().CanShare || d.Capabilities().Mode != "web_full" {
+		t.Fatalf("unexpected web caps: %+v", d.Capabilities())
+	}
+	items, err := d.List(context.Background(), "/")
+	if err != nil || len(items) != 1 || items[0].Hash != "etag888" || items[0].S3KeyFlag != "1-0" || persistedTok != "web_tok_new" {
+		t.Fatalf("web list/relogin failed: items=%+v tok=%s err=%v", items, persistedTok, err)
+	}
+	direct, _, err := d.ResolveDirectURL(context.Background(), "", "888")
+	if err != nil || direct != "https://cdn.123pan.example/final.mkv" {
+		t.Fatalf("expected unwrapped 302 CDN URL, got %q err=%v", direct, err)
+	}
+
+	// 3. Web quota & offline full lifecycle
+	q, err := d.GetQuota(context.Background())
+	if err != nil || q.TotalBytes != 6000 || q.FreeBytes != 5500 {
+		t.Fatalf("web quota failed: %+v err=%v", q, err)
+	}
+	resv, err := d.ResolveOffline(context.Background(), "magnet:?xt=urn:btih:abc")
+	if err != nil || len(resv.Files) != 1 {
+		t.Fatalf("web ResolveOffline failed: %+v err=%v", resv, err)
+	}
+	tk, err := d.CreateOfflineTask(context.Background(), storage.OfflineCreateRequest{URL: "magnet:?xt=urn:btih:abc", DstDirRel: "/"})
+	if err != nil || tk.TaskID != "9001" {
+		t.Fatalf("web CreateOfflineTask failed: %+v err=%v", tk, err)
+	}
+	listTks, _, err := d.ListOfflineTasks(context.Background(), 1, 20)
+	if err != nil || len(listTks) != 1 || listTks[0].Status != "completed" {
+		t.Fatalf("web ListOfflineTasks failed: %+v err=%v", listTks, err)
+	}
+	if err := d.DeleteOfflineTask(context.Background(), []string{"9001"}, false); err != nil {
+		t.Fatalf("web DeleteOfflineTask failed: %v", err)
+	}
+
+	// 4. Web rapid hit skips S3 PUT; miss executes pure-Go S3 presigned upload + complete
+	eHit, err := d.WriteStream(context.Background(), "/hit.mkv", int64(len(hitData)), strings.NewReader(string(hitData)), true)
+	if err != nil || eHit.FileID != "3001" || s3PutCalls.Load() != 0 {
+		t.Fatalf("rapid hit failed: entry=%+v s3=%d err=%v", eHit, s3PutCalls.Load(), err)
+	}
+	missData := "real-upload-content-xyz"
+	eMiss, err := d.WriteStream(context.Background(), "/miss.mkv", int64(len(missData)), strings.NewReader(missData), true)
+	if err != nil || eMiss.FileID != "3002" || s3PutCalls.Load() != 1 || completedCalls.Load() != 1 {
+		t.Fatalf("web upload failed: entry=%+v s3=%d complete=%d err=%v", eMiss, s3PutCalls.Load(), completedCalls.Load(), err)
+	}
+	if signInCalls.Load() < 2 {
+		t.Fatalf("expected LoginPassword + auto-relogin >= 2 calls, got %d", signInCalls.Load())
 	}
 }

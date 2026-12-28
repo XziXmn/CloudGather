@@ -257,3 +257,140 @@ func TestGuangyaFullAndReadOnlyCompatibility(t *testing.T) {
 		t.Fatalf("SanitizeSensitiveName unexpected: %q", sn)
 	}
 }
+
+func TestGuangyaSMSQRAndOSSUpload(t *testing.T) {
+	var qrPolls atomic.Int32
+	var ossPutCalls atomic.Int32
+	var ossCompleteCalls atomic.Int32
+	var srvURL string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/shield/captcha/init":
+			_ = json.NewEncoder(w).Encode(map[string]any{"captcha_token": "cap_ok"})
+		case "/v1/auth/verification":
+			_ = json.NewEncoder(w).Encode(map[string]any{"verification_id": "ver_1"})
+		case "/v1/auth/verification/verify":
+			_ = json.NewEncoder(w).Encode(map[string]any{"verification_token": "vtok_1"})
+		case "/v1/auth/signin":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "sms_acc", "refresh_token": "sms_ref"})
+		case "/v1/auth/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{"device_code": "dev_1", "verification_uri_complete": srvURL + "/scan", "expires_in": 180})
+		case "/v1/auth/token":
+			if qrPolls.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "authorization_pending"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "qr_acc", "refresh_token": "qr_ref"})
+		case "/nd.bizassets.s/v1/get_assets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"totalSpaceSize": 20000, "usedSpaceSize": 4000}})
+		case "/userres/v1/file/get_file_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"total": 0, "list": []any{}}})
+		case "/nd.bizuserres.s/v1/get_res_center_token":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			name, _ := body["name"].(string)
+			if name == "rapid.mkv" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 156, "msg": "秒传成功", "data": map[string]any{"taskId": "tk_hit"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"taskId":       "tk_up",
+					"objectPath":   "obj/miss.mkv",
+					"bucketName":   "gy-bkt",
+					"fullEndPoint": srvURL + "/oss",
+					"creds": map[string]any{
+						"accessKeyID":     "ak",
+						"secretAccessKey": "sk",
+						"sessionToken":    "st",
+					},
+				},
+			})
+		case "/nd.bizuserres.s/v1/check_can_flash_upload":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"canFlashUpload": false}})
+		case "/nd.bizuserres.s/v1/file/get_info_by_task_id":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"fileId": "gy_file_99"}})
+		case "/oss/obj/miss.mkv":
+			switch r.Method {
+			case http.MethodPost:
+				if r.URL.Query().Has("uploads") {
+					_, _ = fmt.Fprint(w, `<InitiateMultipartUploadResult><UploadId>oss_up_1</UploadId></InitiateMultipartUploadResult>`)
+					return
+				}
+				ossCompleteCalls.Add(1)
+				_, _ = fmt.Fprint(w, `<CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>`)
+			case http.MethodPut:
+				ossPutCalls.Add(1)
+				w.Header().Set("ETag", `"part1"`)
+				w.WriteHeader(http.StatusOK)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	// 1. SMS 2-step & Device QR login
+	ap, ok := storage.GetAuthProvider("guangya")
+	if !ok {
+		t.Fatalf("guangya auth provider not registered")
+	}
+	smsSent, err := ap.SendSMSCode(context.Background(), "13800138000", map[string]string{"account_base": srv.URL})
+	if err != nil || smsSent.VerificationID != "ver_1" {
+		t.Fatalf("SendSMSCode failed: %+v err=%v", smsSent, err)
+	}
+	smsRes, err := ap.VerifySMSLogin(context.Background(), "13800138000", "123456", map[string]string{
+		"account_base":    srv.URL,
+		"verification_id": smsSent.VerificationID,
+		"captcha_token":   smsSent.CaptchaToken,
+		"device_id":       smsSent.DeviceID,
+	})
+	if err != nil || smsRes.Token != "sms_acc" || smsRes.RefreshToken != "sms_ref" {
+		t.Fatalf("VerifySMSLogin failed: %+v err=%v", smsRes, err)
+	}
+	qrStart, err := ap.StartQRLogin(context.Background(), map[string]string{"account_base": srv.URL})
+	if err != nil || !strings.Contains(qrStart.QRContent, "/scan") {
+		t.Fatalf("StartQRLogin failed: %+v err=%v", qrStart, err)
+	}
+	p1, err := ap.PollQRLogin(context.Background(), qrStart.SessionData)
+	if err != nil || p1.Status != "pending" {
+		t.Fatalf("expected pending, got %+v err=%v", p1, err)
+	}
+	p2, err := ap.PollQRLogin(context.Background(), qrStart.SessionData)
+	if err != nil || p2.Status != "authorized" || p2.Token != "qr_acc" {
+		t.Fatalf("expected authorized, got %+v err=%v", p2, err)
+	}
+
+	// 2. Quota new OpenList path + rapid hit zero upload + allow_upload=false guard + allow_upload=true OSS multipart
+	dGuard := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Host:       srv.URL,
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "account_base": srv.URL},
+	})
+	q, err := dGuard.GetQuota(context.Background())
+	if err != nil || q.TotalBytes != 20000 || q.FreeBytes != 16000 {
+		t.Fatalf("GetQuota failed: %+v err=%v", q, err)
+	}
+	hit, err := dGuard.WriteStream(context.Background(), "/rapid.mkv", 5, strings.NewReader("hello"), true)
+	if err != nil || hit.FileID != "gy_file_99" || ossPutCalls.Load() != 0 {
+		t.Fatalf("rapid hit failed: %+v oss=%d err=%v", hit, ossPutCalls.Load(), err)
+	}
+	if _, err := dGuard.WriteStream(context.Background(), "/miss.mkv", 5, strings.NewReader("hello"), true); err == nil {
+		t.Fatalf("expected allow_upload=false to reject real OSS upload")
+	}
+
+	dAllow := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Host:       srv.URL,
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "account_base": srv.URL, "allow_upload": true},
+	})
+	up, err := dAllow.WriteStream(context.Background(), "/miss.mkv", 5, strings.NewReader("hello"), true)
+	if err != nil || up.FileID != "gy_file_99" || ossPutCalls.Load() != 1 || ossCompleteCalls.Load() != 1 {
+		t.Fatalf("OSS multipart upload failed: entry=%+v put=%d comp=%d err=%v", up, ossPutCalls.Load(), ossCompleteCalls.Load(), err)
+	}
+}

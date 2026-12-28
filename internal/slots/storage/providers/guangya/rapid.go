@@ -10,6 +10,14 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
+func isRapidAlreadyDoneMsg(msg string) bool {
+	m := strings.TrimSpace(msg)
+	return strings.EqualFold(m, "上传已完成") ||
+		strings.EqualFold(m, "upload completed") ||
+		strings.EqualFold(m, "already uploaded") ||
+		strings.EqualFold(m, "秒传成功")
+}
+
 // CheckRapidUpload performs a zero-traffic instant-upload check ONLY.
 // On miss it returns Matched=false without ever triggering OSS multipart upload.
 func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUploadProbe) (storage.RapidUploadResult, error) {
@@ -31,7 +39,8 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		resBody["md5"] = strings.TrimSpace(probe.MD5)
 	}
 	var tokResp struct {
-		Code int `json:"code"`
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
 		Data struct {
 			TaskID string `json:"taskId"`
 		} `json:"data"`
@@ -46,8 +55,8 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		return storage.RapidUploadResult{}, err
 	}
 	taskID := strings.TrimSpace(tokResp.Data.TaskID)
-	// code == 156 indicates instant upload succeeded server-side.
-	if code == 156 {
+	// code == 156 or instant-upload message indicates server-side completion.
+	if code == 156 || isRapidAlreadyDoneMsg(tokResp.Msg) {
 		fid, _ := g.lookupFileIDByTask(ctx, taskID)
 		return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 	}

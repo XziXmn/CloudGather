@@ -409,6 +409,7 @@ func (s *Server) registerBusOps() {
 	})
 	s.registerExtendedBusOps()
 	s.registerSubscriptionBusOps()
+	s.registerCloudOpsBusOps()
 }
 
 // Handler builds the complete HTTP router for Cirro V2.
@@ -444,6 +445,9 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/api/v2/storages/auth/qr", s.handleAuthQRStart)
 	mux.HandleFunc("/api/v2/storages/auth/qr/", s.handleAuthQRPoll)
+	mux.HandleFunc("/api/v2/storages/auth/pan123/password", s.handleAuthPan123Password)
+	mux.HandleFunc("/api/v2/storages/auth/guangya/sms/send", s.handleAuthGuangyaSMSSend)
+	mux.HandleFunc("/api/v2/storages/auth/guangya/sms/verify", s.handleAuthGuangyaSMSVerify)
 	mux.HandleFunc("/api/v2/storages", s.handleStorages)
 	mux.HandleFunc("/api/v2/storages/", s.handleStorageByID)
 
@@ -826,7 +830,27 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "tasks" {
+		if r.Method == http.MethodDelete {
+			s.handleStorageOfflineDelete(w, r, id)
+			return
+		}
 		s.handleStorageOfflineTasks(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "resolve" {
+		s.handleStorageOfflineResolve(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "rapid" && parts[2] == "import" {
+		s.handleStorageRapidImport(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "rapid" && parts[2] == "export" {
+		s.handleStorageRapidExport(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "rapid" && parts[2] == "upload-local" {
+		s.handleStorageRapidUploadLocal(w, r, id)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
@@ -1688,17 +1712,22 @@ func (s *Server) handleAuthQRStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		DriverType string `json:"driverType"`
-		Name       string `json:"name"`
+		DriverType string            `json:"driverType"`
+		Name       string            `json:"name"`
+		Extra      map[string]string `json:"extra"`
 	}
-	_ = readJSON(r, &in)
-	sess := s.AuthSess.Start(in.DriverType, in.Name)
+	_ = readJSONOptional(r, &in)
+	sess, err := s.AuthSess.StartContext(r.Context(), in.DriverType, in.Name, in.Extra)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
 	writeJSON(w, 200, sess)
 }
 
 func (s *Server) handleAuthQRPoll(w http.ResponseWriter, r *http.Request) {
 	sid := strings.TrimPrefix(r.URL.Path, "/api/v2/storages/auth/qr/")
-	sess, ok := s.AuthSess.Poll(sid)
+	sess, ok := s.AuthSess.PollContext(r.Context(), sid)
 	if !ok {
 		writeJSON(w, 404, map[string]string{"error": "会话不存在或已过期"})
 		return

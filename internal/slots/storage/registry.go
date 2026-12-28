@@ -20,9 +20,28 @@ type registeredDriver struct {
 }
 
 var (
-	regMu     sync.RWMutex
-	regByID   = make(map[string]registeredDriver)
+	regMu      sync.RWMutex
+	regByID    = make(map[string]registeredDriver)
+	authByType = make(map[string]CloudAuthProvider)
 )
+
+// RegisterAuthProvider registers an interactive cloud auth provider for a driver type.
+func RegisterAuthProvider(driverType string, p CloudAuthProvider) {
+	if driverType == "" || p == nil {
+		return
+	}
+	regMu.Lock()
+	authByType[driverType] = p
+	regMu.Unlock()
+}
+
+// GetAuthProvider retrieves a registered interactive cloud auth provider.
+func GetAuthProvider(driverType string) (CloudAuthProvider, bool) {
+	regMu.RLock()
+	p, ok := authByType[driverType]
+	regMu.RUnlock()
+	return p, ok
+}
 
 // RegisterDriverFactory registers a pluggable storage driver backend.
 // Decoupled provider packages call this from init() so they can be detached via Go build tags.

@@ -354,6 +354,48 @@ export const api = {
     reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', body: JSON.stringify(body) }),
   listStorageOfflineTasks: (id: string, page = 1, pageSize = 50) =>
     reqJSON<{ tasks: any[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
+  resolveStorageOffline: (id: string, url: string) =>
+    reqJSON<{ resolvedUrl: string; resType?: string; title?: string; files?: Array<{ index: number; name: string; sizeBytes: number }>; recommendIndexes?: number[] }>(
+      `/api/v2/storages/${encodeURIComponent(id)}/offline/resolve`,
+      { method: 'POST', body: JSON.stringify({ url }) },
+    ),
+  deleteStorageOfflineTasks: (id: string, taskIds: string[], deleteFiles = false) =>
+    reqJSON<{ ok: boolean; deleted: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks`, {
+      method: 'DELETE',
+      body: JSON.stringify({ taskIds, deleteFiles }),
+    }),
+  importRapidFiles: (id: string, body: { dstDirRel: string; manifest: string }) =>
+    reqJSON<{ total: number; matched: number; missed: number; results: Array<{ name: string; dstDir: string; matched: boolean; fileId?: string; error?: string }> }>(
+      `/api/v2/storages/${encodeURIComponent(id)}/rapid/import`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  exportRapidFiles: (id: string, body: { dirPath: string; paths?: string[]; recursive?: boolean }) =>
+    reqJSON<{ count: number; entries: any[]; casJson: string; lines: string }>(
+      `/api/v2/storages/${encodeURIComponent(id)}/rapid/export`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  startStorageQR: (driverType: string, name: string, extra?: Record<string, string>) =>
+    reqJSON<{ id: string; status: string; message: string; qrContent: string; qrImage?: string; expiresAt: string }>('/api/v2/storages/auth/qr', {
+      method: 'POST',
+      body: JSON.stringify({ driverType, name, extra }),
+    }),
+  pollStorageQR: (sessionId: string) =>
+    reqJSON<{ id: string; status: string; message: string; token?: string; refreshToken?: string; extra?: Record<string, any> }>(`/api/v2/storages/auth/qr/${encodeURIComponent(sessionId)}`),
+  loginPan123Password: (username: string, password: string, storageId = '', extra?: Record<string, string>) =>
+    reqJSON<{ token: string; message: string; extra?: Record<string, any> }>('/api/v2/storages/auth/pan123/password', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, storageId, extra }),
+    }),
+  sendGuangyaSMS: (phone: string, extra?: Record<string, string>) =>
+    reqJSON<{ verificationId?: string; captchaToken?: string; deviceId?: string; captchaUrl?: string; message?: string }>('/api/v2/storages/auth/guangya/sms/send', {
+      method: 'POST',
+      body: JSON.stringify({ phone, extra }),
+    }),
+  verifyGuangyaSMS: (payload: { phone: string; code: string; verificationId: string; captchaToken?: string; deviceId?: string; storageId?: string; extra?: Record<string, string> }) =>
+    reqJSON<{ token: string; refreshToken?: string; message?: string; extra?: Record<string, any> }>('/api/v2/storages/auth/guangya/sms/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // AI-native subscriptions & TG discovery pool
   listSubscriptions: () => reqJSON<SubscriptionItem[]>('/api/v2/subscriptions'),

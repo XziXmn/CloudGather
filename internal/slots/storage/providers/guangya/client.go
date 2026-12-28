@@ -42,6 +42,7 @@ type Driver struct {
 	accountBase  string
 	clientID     string
 	deviceID     string
+	allowUpload  bool
 	root         string
 	client       *http.Client
 	streamClient *http.Client
@@ -83,6 +84,16 @@ func New(cfg storage.DriverConfig) *Driver {
 	if sc == nil {
 		sc = storage.NewStreamHTTPClient(cfg.TimeoutSec)
 	}
+	allowUpload := false
+	if cfg.Extra != nil {
+		switch tv := cfg.Extra["allow_upload"].(type) {
+		case bool:
+			allowUpload = tv
+		case string:
+			low := strings.ToLower(strings.TrimSpace(tv))
+			allowUpload = low == "true" || low == "1" || low == "yes"
+		}
+	}
 	return &Driver{
 		authMode:     mode,
 		openAPIBase:  openBase,
@@ -90,6 +101,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		accountBase:  accBase,
 		clientID:     storage.ExtraStr(cfg.Extra, "client_id", defaultClientID),
 		deviceID:     devID,
+		allowUpload:  allowUpload,
 		root:         cfg.RootPath,
 		client:       hc,
 		streamClient: sc,

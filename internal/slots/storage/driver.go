@@ -29,8 +29,10 @@ type Entry struct {
 	Size     string `json:"size"`
 	Mtime    string `json:"mtime"`
 	MtimeNs  int64  `json:"mtimeNs"`
-	ThumbURL string `json:"thumbUrl,omitempty"`
-	Kind     string `json:"kind"` // folder|video|sub|other
+	ThumbURL  string `json:"thumbUrl,omitempty"`
+	Hash      string `json:"hash,omitempty"`
+	S3KeyFlag string `json:"s3KeyFlag,omitempty"`
+	Kind      string `json:"kind"` // folder|video|sub|other
 }
 
 // DriverDescriptor drives the frontend storage picker & dynamic form schema.

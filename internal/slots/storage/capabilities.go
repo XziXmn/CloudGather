@@ -201,6 +201,51 @@ type RapidUploadDriver interface {
 	CheckRapidUpload(ctx context.Context, probe RapidUploadProbe) (RapidUploadResult, error)
 }
 
+/* ---------------- Pluggable Cloud Authentication Contracts ---------------- */
+
+// QRStartResult carries the upstream QR session state and encoded URL content.
+type QRStartResult struct {
+	SessionData  map[string]string `json:"sessionData,omitempty"`
+	QRContent    string            `json:"qrContent"`
+	ExpiresInSec int               `json:"expiresInSec,omitempty"`
+	Message      string            `json:"message,omitempty"`
+}
+
+// QRPollResult reports live scan status and issued credentials upon authorization.
+type QRPollResult struct {
+	Status       string         `json:"status"` // pending|scanned|authorized|cancelled|expired|failed
+	Message      string         `json:"message,omitempty"`
+	Token        string         `json:"token,omitempty"`
+	RefreshToken string         `json:"refreshToken,omitempty"`
+	Extra        map[string]any `json:"extra,omitempty"`
+}
+
+// SMSSendResult holds captcha/verification session tokens returned after requesting an SMS code.
+type SMSSendResult struct {
+	VerificationID string `json:"verificationId,omitempty"`
+	CaptchaToken   string `json:"captchaToken,omitempty"`
+	DeviceID       string `json:"deviceId,omitempty"`
+	CaptchaURL     string `json:"captchaUrl,omitempty"`
+	Message        string `json:"message,omitempty"`
+}
+
+// LoginResult holds tokens issued by password or SMS verification login.
+type LoginResult struct {
+	Token        string         `json:"token"`
+	RefreshToken string         `json:"refreshToken,omitempty"`
+	Extra        map[string]any `json:"extra,omitempty"`
+	Message      string         `json:"message,omitempty"`
+}
+
+// CloudAuthProvider abstracts interactive login flows implemented by provider subpackages.
+type CloudAuthProvider interface {
+	StartQRLogin(ctx context.Context, cfg map[string]string) (*QRStartResult, error)
+	PollQRLogin(ctx context.Context, state map[string]string) (*QRPollResult, error)
+	LoginPassword(ctx context.Context, username, password string, extra map[string]string) (*LoginResult, error)
+	SendSMSCode(ctx context.Context, phone string, extra map[string]string) (*SMSSendResult, error)
+	VerifySMSLogin(ctx context.Context, phone, code string, extra map[string]string) (*LoginResult, error)
+}
+
 /* ---------------- Exported helpers for decoupled provider subpackages ---------------- */
 
 // ExtraStr reads a trimmed string key from a DriverConfig.Extra map.
