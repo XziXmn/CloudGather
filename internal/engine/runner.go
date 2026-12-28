@@ -2121,26 +2121,22 @@ func resolveLocalStrmTargetPath(target string) (string, bool) {
 		return t, true
 	}
 	if strings.HasPrefix(strings.ToLower(t), "file://") {
+		if lp, ok := storage.ParseLocalFileURL(t); ok {
+			return lp, true
+		}
 		u, err := url.Parse(t)
-		if err == nil {
-			p := u.Path
-			if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-				if runtime.GOOS == "windows" {
-					return `\\` + u.Host + filepath.FromSlash(p), true
-				}
-				return "/" + u.Host + p, true
+		if err == nil && u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			isWinDrive := runtime.GOOS == "windows" && len(u.Host) == 2 && u.Host[1] == ':' &&
+				((u.Host[0] >= 'a' && u.Host[0] <= 'z') || (u.Host[0] >= 'A' && u.Host[0] <= 'Z'))
+			if isWinDrive {
+				return filepath.FromSlash(u.Host + u.Path), true
 			}
-			// Windows file:///C:/... -> C:\... (u.Path is already decoded once by url.Parse).
-			if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
-				p = p[1:]
+			if runtime.GOOS == "windows" {
+				return `\\` + u.Host + filepath.FromSlash(u.Path), true
 			}
-			return filepath.FromSlash(p), true
+			return "/" + u.Host + u.Path, true
 		}
-		fallback := strings.TrimPrefix(t[len("file://"):], "")
-		if unesc, uerr := url.PathUnescape(fallback); uerr == nil {
-			fallback = unesc
-		}
-		return filepath.FromSlash(fallback), true
+		return "", false
 	}
 	if strings.HasPrefix(t, "/") || (len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')) {
 		return filepath.FromSlash(t), true
@@ -2218,7 +2214,7 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 			if lowName == "bdmv" || lowName == "video_ts" {
 				discRoot := filepath.Dir(p)
 				discKey := strings.ToLower(filepath.Clean(discRoot))
-				if !seenDiscDirs[discKey] && !sameCleanDir(discRoot, rootDir) {
+				if !seenDiscDirs[discKey] && (replaceScopedOnly || !sameCleanDir(discRoot, rootDir)) {
 					seenDiscDirs[discKey] = true
 					dName := filepath.Base(discRoot)
 					dInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(dName + ".mkv"))
@@ -2269,14 +2265,14 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		isMinimalTitle := trimTitle == "" ||
 			pureEpTitleRe.MatchString(trimTitle) ||
 			reAllDigitsName.MatchString(trimTitle)
-		if parentDirName != "." && parentDirName != "" && !sameCleanDir(parentDir, rootDir) {
+		if parentDirName != "." && parentDirName != "" && (replaceScopedOnly || !sameCleanDir(parentDir, rootDir)) {
 			if sNum, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
 				if !info.HasExplicitSeason {
 					info.Season = sNum
 				}
 				gpPath := filepath.Dir(parentDir)
 				gpDir := filepath.Base(gpPath)
-				if gpDir != "." && gpDir != "" && !sameCleanDir(gpPath, rootDir) {
+				if gpDir != "." && gpDir != "" && (replaceScopedOnly || !sameCleanDir(gpPath, rootDir)) {
 					gpInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(gpDir + ".mkv"))
 					if isMinimalTitle && gpInfo.Title != "" {
 						info.Title = gpInfo.Title
@@ -2310,7 +2306,15 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		if ep > 0 && ep <= 2000 {
 			mtype = "episode"
 			if season > 0 {
-				tk := fmt.Sprintf("%s|%d|S%02d", strings.ToLower(title), year, season)
+				epDirCtx := ""
+				if year == 0 {
+					seriesDir := parentDir
+					if _, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
+						seriesDir = filepath.Dir(parentDir)
+					}
+					epDirCtx = strings.ToLower(filepath.ToSlash(filepath.Clean(seriesDir)))
+				}
+				tk := fmt.Sprintf("%s|%s|%d|S%02d", epDirCtx, strings.ToLower(title), year, season)
 				grp := epTracker[tk]
 				if grp == nil {
 					grp = &auditEpGroup{

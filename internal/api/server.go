@@ -365,9 +365,10 @@ func (s *Server) registerBusOps() {
 		return err
 	})
 	s.Bus.RegisterRollback("fs.rename_batch", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
+		type renameChange struct{ Dir, OldName, NewName string }
 		var payload struct {
-			StorageID string            `json:"storageId"`
-			Changes   []struct{ Dir, OldName, NewName string } `json:"changes"`
+			StorageID string         `json:"storageId"`
+			Changes   []renameChange `json:"changes"`
 		}
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &payload); err != nil {
 			return err
@@ -380,16 +381,25 @@ func (s *Server) registerBusOps() {
 		if err != nil {
 			return err
 		}
-		var errs []string
+		undone := make([]renameChange, 0, len(payload.Changes))
 		for i := len(payload.Changes) - 1; i >= 0; i-- {
 			ch := payload.Changes[i]
 			rel := path.Clean(path.Join("/", ch.Dir, ch.NewName))
 			if rerr := drv.Rename(ctx, rel, ch.OldName); rerr != nil {
-				errs = append(errs, fmt.Sprintf("%s→%s (%s)", ch.NewName, ch.OldName, engine.SanitizeErrForLog(rerr)))
+				var rbErrs []string
+				for j := len(undone) - 1; j >= 0; j-- {
+					u := undone[j]
+					origRel := path.Clean(path.Join("/", u.Dir, u.OldName))
+					if berr := drv.Rename(ctx, origRel, u.NewName); berr != nil {
+						rbErrs = append(rbErrs, fmt.Sprintf("%s→%s (%s)", u.OldName, u.NewName, engine.SanitizeErrForLog(berr)))
+					}
+				}
+				if len(rbErrs) > 0 {
+					return fmt.Errorf("撤销重命名失败于 %s→%s (%s)，且回滚前 %d 步时部分失败：%s", ch.NewName, ch.OldName, engine.SanitizeErrForLog(rerr), len(undone), strings.Join(rbErrs, "；"))
+				}
+				return fmt.Errorf("撤销重命名失败于 %s→%s (%s)，已尝试回滚前 %d 步", ch.NewName, ch.OldName, engine.SanitizeErrForLog(rerr), len(undone))
 			}
-		}
-		if len(errs) > 0 {
-			return fmt.Errorf("部分文件撤销失败（%d 项）：%s", len(errs), strings.Join(errs, "；"))
+			undone = append(undone, ch)
 		}
 		return nil
 	})
@@ -1369,7 +1379,9 @@ func (s *Server) handleRenamePreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.enrichRenameEpisodeTitles(r.Context(), &req)
-	writeJSON(w, 200, engine.ComputeRenamePreview(req))
+	rows := engine.ComputeRenamePreview(req)
+	s.flagExternalRenameCollisions(r.Context(), req.StorageID, nil, rows, req.SkipIDs)
+	writeJSON(w, 200, rows)
 }
 
 func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.RenameRequest) {

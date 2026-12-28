@@ -322,6 +322,24 @@ func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywo
 
 // SanitizeFilenameText removes illegal characters (replace="" removes them cleanly) and applies SmartStrm's 230-byte
 // compatibility truncation (preserving compound .iso.strm and chained -poster/-thumb/-fanart/.zh-CN/.forced suffixes).
+func guardWindowsReservedName(stem string) string {
+	trimmed := strings.TrimSpace(stem)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "unnamed"
+	}
+	head, rest, hasDot := strings.Cut(stem, ".")
+	switch strings.ToUpper(strings.TrimSpace(head)) {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		if hasDot {
+			return head + "_." + rest
+		}
+		return head + "_"
+	}
+	return stem
+}
+
 func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) string {
 	illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
 	safeRep := illegal.ReplaceAllString(replace, "")
@@ -329,18 +347,14 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 	if trim {
 		clean = strings.TrimSpace(clean)
 	}
+	if clean == "" || clean == "." || clean == ".." {
+		return "unnamed"
+	}
 	stem, ext := StripMediaCompoundExt(clean)
 	if trim {
 		stem = strings.TrimRight(stem, ". ")
 	}
-	// Guard Windows reserved device names (e.g. CON, PRN, AUX, NUL, COM1-9, LPT1-9).
-	upperStem := strings.ToUpper(strings.TrimSpace(stem))
-	switch upperStem {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		stem += "_"
-	}
+	stem = guardWindowsReservedName(stem)
 	clean = stem + ext
 	limit := 255
 	if compatTruncate {
@@ -385,8 +399,16 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 	if trim {
 		stem = strings.TrimRight(strings.TrimSpace(stem), ". ")
 	}
-	if stem == "" {
-		stem = truncateUTF8Bytes("unnamed", allowed)
+	stem = guardWindowsReservedName(stem)
+	if len(stem) > allowed {
+		stem = truncateUTF8Bytes(stem, allowed)
+		if trim {
+			stem = strings.TrimRight(strings.TrimSpace(stem), ". ")
+		}
+		if guarded := guardWindowsReservedName(stem); guarded != stem && allowed > 1 {
+			base := truncateUTF8Bytes(stem, allowed-1)
+			stem = guardWindowsReservedName(base)
+		}
 	}
 	out := stem + preservedSuffix + ext
 	if len(out) > limit {
@@ -517,13 +539,15 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 	isISO := extNoDot == "iso"
 
 	sanitizeOut := func(raw string) string {
-		illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
-		s := illegal.ReplaceAllString(raw, "_")
-		s = strings.TrimSpace(s)
+		s := SanitizeFilenameText(strings.TrimSpace(raw), "_", true, false)
 		if s == "" || s == "." || s == ".." {
-			return illegal.ReplaceAllString(stem, "_") + ".strm"
+			s = SanitizeFilenameText(stem, "_", true, false) + ".strm"
 		}
-		return filepath.Base(s)
+		s = filepath.Base(s)
+		if s == "" || s == "." || s == ".." {
+			return "unnamed.strm"
+		}
+		return SanitizeFilenameText(s, "_", true, false)
 	}
 
 	isoSuffix := ".iso.strm"
@@ -584,7 +608,7 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 					}
 				}
 			}
-			shortTitle := ShortenMediaTitle(rawTitle, stripEn, maxLen)
+			shortTitle := ShortenParsedMediaTitle(rawTitle, stripEn, maxLen)
 			se, seasonStr, epStr := FormatSeasonEpisode(info)
 			if shortTitle == "" && se == "" {
 				shortTitle = stem
@@ -628,7 +652,7 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 				}
 				out = sanitizeOut(out + isoSuffix)
 			} else if !strings.HasSuffix(strings.ToLower(out), ".strm") {
-				out += ".strm"
+				out = sanitizeOut(out + ".strm")
 			}
 			return out
 		}

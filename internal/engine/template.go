@@ -26,7 +26,7 @@ var (
 	magicVarRe           = regexp.MustCompile(`\{([^}]*)\}`)
 	strongEpRe           = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】]))`)
 	weakDashEpRe         = regexp.MustCompile(`(?i)-\s*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN|完结|最终话|最終話))?(?:$|[\s._\-\(\[【])`)
-	multiContEpRe        = regexp.MustCompile(`(?i)^(?:[\s._-]*S0*\d{1,4})?[\s._-]*[Ee](\d{1,4})`)
+	multiContEpRe        = regexp.MustCompile(`(?i)^(?:[\s._-]*S0*(\d{1,4}))?[\s._-]*[Ee](\d{1,4})`)
 	bracketEpRe          = regexp.MustCompile(`(?i)(?:\[|【)\s*(\d{2,4})(?:v\d)?(?:\s*(?:END|FIN|完结|完))?\s*(?:\]|】)`)
 	spEpRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])`)
 	cnEpRe               = regexp.MustCompile(`第\s*([零一二三四五六七八九十百]+)\s*[集话話]`)
@@ -251,7 +251,13 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 				if cl == nil {
 					break
 				}
-				nextNum, nerr := strconv.Atoi(tail[cl[2]:cl[3]])
+				if cl[2] >= 0 && cl[3] > cl[2] {
+					nextSeason, serr := strconv.Atoi(tail[cl[2]:cl[3]])
+					if serr != nil || nextSeason != info.Season {
+						break
+					}
+				}
+				nextNum, nerr := strconv.Atoi(tail[cl[4]:cl[5]])
 				if nerr != nil || nextNum <= maxEp || nextNum-info.Episode > 12 {
 					break
 				}
@@ -272,11 +278,19 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 			info.Season = 1
 			info.Episode, _ = strconv.Atoi(m[8])
 		case m[9] != "":
-			info.Season = 1
-			info.Episode, _ = strconv.Atoi(m[9])
+			if n, err := strconv.Atoi(m[9]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
+				info.Season = 1
+				info.Episode = n
+			} else {
+				epPos = -1
+			}
 		case m[10] != "":
-			info.Season = 1
-			info.Episode, _ = strconv.Atoi(m[10])
+			if n, err := strconv.Atoi(m[10]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
+				info.Season = 1
+				info.Episode = n
+			} else {
+				epPos = -1
+			}
 		}
 	}
 	// Tier 2: Explicit specials (SP/OVA/OAD) and Chinese numeral episodes.
@@ -471,7 +485,13 @@ func ParseMediaInfo(filename string) (title, year string, season, episode int, q
 // ShortenMediaTitle trims release noise, optional trailing English subtitle after a Chinese main title
 // (while preserving Roman numerals / OVA / SP / Part suffixes), and enforces a safe rune-level max length.
 func ShortenMediaTitle(rawTitle string, stripEnglishAlias bool, maxRunes int) string {
-	s := extractCleanTitleAndYear(rawTitle).Title
+	return ShortenParsedMediaTitle(extractCleanTitleAndYear(rawTitle).Title, stripEnglishAlias, maxRunes)
+}
+
+// ShortenParsedMediaTitle applies optional English-alias stripping and max-rune truncation to an already-parsed title
+// without re-running extractCleanTitleAndYear (preventing sequel digits like "Wonder Woman 1984" or "Spider-Man - 2" from being stripped).
+func ShortenParsedMediaTitle(parsedTitle string, stripEnglishAlias bool, maxRunes int) string {
+	s := parsedTitle
 	if stripEnglishAlias && hasHanRune(s) {
 		rs := []rune(s)
 		lastHan := -1

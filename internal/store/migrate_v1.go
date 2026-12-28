@@ -70,9 +70,19 @@ func uniqueStorageName(d *DB, base string) (string, error) {
 	return fmt.Sprintf("%s-%s", base, randomHex(3)), nil
 }
 
+// PreviewV1ConfigWithoutDB parses and validates V1 config files in dry-run mode without
+// opening or creating a SQLite database file.
+func PreviewV1ConfigWithoutDB(fromDir string) (MigrationReport, error) {
+	return migrateV1Internal(nil, fromDir, true)
+}
+
 // MigrateV1Config imports V1 JSON files idempotently (supporting both wrapped object & legacy array shapes)
 // without modifying any original file.
 func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, error) {
+	return migrateV1Internal(d, fromDir, dryRun)
+}
+
+func migrateV1Internal(d *DB, fromDir string, dryRun bool) (MigrationReport, error) {
 	fromDir = strings.TrimSpace(fromDir)
 	if fromDir == "" {
 		return MigrationReport{}, fmt.Errorf("V1 配置目录不能为空")
@@ -87,27 +97,47 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 	runMigrate := func(txd *DB) (MigrationReport, error) {
 		rep := MigrationReport{FromDir: fromDir}
 		seenFrozen := make(map[string]bool)
+		plannedStorages := make(map[string]bool)
 
-		importStorage := func(filename, id, name, driverType string) error {
+		readV1File := func(filename string) ([]byte, bool) {
 			p := filepath.Join(fromDir, filename)
 			raw, err := os.ReadFile(p)
 			if err != nil {
+				if !os.IsNotExist(err) {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("读取 %s 失败：%v", filename, err))
+				}
+				return nil, false
+			}
+			if !json.Valid(raw) {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s 内容不是有效 JSON，已跳过", filename))
+				return nil, false
+			}
+			return raw, true
+		}
+
+		importStorage := func(filename, id, name, driverType string) error {
+			raw, ok := readV1File(filename)
+			if !ok {
 				return nil
 			}
 			m := unwrapConfigObj(raw)
 			if m == nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s JSON 结构无效（期望对象），已跳过", filename))
 				return nil
 			}
 			host := firstStr(m, "url", "base_url", "host")
 			if host == "" {
 				return nil
 			}
-			if _, err := txd.GetStorage(id, false); err == nil {
-				rep.SkippedExisting++
-				return nil
+			if txd != nil {
+				if _, err := txd.GetStorage(id, false); err == nil {
+					rep.SkippedExisting++
+					return nil
+				}
 			}
+			plannedStorages[id] = true
 			rep.ImportedStorages++
-			if dryRun {
+			if dryRun || txd == nil {
 				return nil
 			}
 			safeName, err := uniqueStorageName(txd, name)
@@ -142,20 +172,27 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 		}
 
 		// Import system.json & extensions.json only on first migration (idempotent protection for V2 settings).
-		var sysMigratedMarker string
-		sysAlreadyMigrated := txd.conn().QueryRow(`SELECT value_json FROM kv_config WHERE namespace='migration' AND key='v1_system_migrated'`).Scan(&sysMigratedMarker) == nil
-		sysRaw, sysErr := os.ReadFile(filepath.Join(fromDir, "system.json"))
-		extRaw, extErr := os.ReadFile(filepath.Join(fromDir, "extensions.json"))
-		if sysErr == nil || extErr == nil {
+		sysAlreadyMigrated := false
+		if txd != nil {
+			var sysMigratedMarker string
+			sysAlreadyMigrated = txd.conn().QueryRow(`SELECT value_json FROM kv_config WHERE namespace='migration' AND key='v1_system_migrated'`).Scan(&sysMigratedMarker) == nil
+		}
+		sysRaw, hasSys := readV1File("system.json")
+		extRaw, hasExt := readV1File("extensions.json")
+		if hasSys || hasExt {
 			if sysAlreadyMigrated {
 				rep.SkippedExisting++
 			} else {
-				sys, err := txd.GetSystemSettings()
-				if err != nil {
-					return rep, err
+				var sys SystemSettings
+				if txd != nil {
+					var err error
+					sys, err = txd.GetSystemSettings()
+					if err != nil {
+						return rep, err
+					}
 				}
 				sysDirty := false
-				if sysErr == nil {
+				if hasSys {
 					if m := unwrapConfigObj(sysRaw); m != nil {
 						if v, ok := m["sync_retry_count"].(float64); ok {
 							sys.MaxRetries = int(v)
@@ -169,11 +206,13 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 							sys.GlobalCleanup = v
 							sysDirty = true
 						}
+					} else {
+						rep.Warnings = append(rep.Warnings, "system.json JSON 结构无效（期望对象），已跳过")
 					}
 				}
-				if extErr == nil {
+				if hasExt {
 					var obj map[string]any
-					if json.Unmarshal(extRaw, &obj) == nil {
+					if json.Unmarshal(extRaw, &obj) == nil && obj != nil {
 						extMap := obj
 						if inner, ok := obj["extensions"].(map[string]any); ok {
 							extMap = inner
@@ -188,27 +227,37 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 							}
 							return out
 						}
-						if s, ok := extMap["subtitle"].(string); ok && s != "" {
-							sys.SubExts = splitExts(s)
-							sysDirty = true
+						if s, ok := extMap["subtitle"].(string); ok {
+							if vals := splitExts(s); len(vals) > 0 {
+								sys.SubExts = vals
+								sysDirty = true
+							}
 						}
-						if s, ok := extMap["image"].(string); ok && s != "" {
-							sys.ImgExts = splitExts(s)
-							sysDirty = true
+						if s, ok := extMap["image"].(string); ok {
+							if vals := splitExts(s); len(vals) > 0 {
+								sys.ImgExts = vals
+								sysDirty = true
+							}
 						}
-						if s, ok := extMap["nfo"].(string); ok && s != "" {
-							sys.NfoExts = splitExts(s)
-							sysDirty = true
+						if s, ok := extMap["nfo"].(string); ok {
+							if vals := splitExts(s); len(vals) > 0 {
+								sys.NfoExts = vals
+								sysDirty = true
+							}
 						}
-						if s, ok := extMap["other"].(string); ok && s != "" {
-							sys.OtherExts = splitExts(s)
-							sysDirty = true
+						if s, ok := extMap["other"].(string); ok {
+							if vals := splitExts(s); len(vals) > 0 {
+								sys.OtherExts = vals
+								sysDirty = true
+							}
 						}
+					} else {
+						rep.Warnings = append(rep.Warnings, "extensions.json JSON 结构无效（期望对象），已跳过")
 					}
 				}
 				if sysDirty {
 					rep.SystemSettingsMigrated = true
-					if !dryRun {
+					if !dryRun && txd != nil {
 						if err := txd.SaveSystemSettings(sys); err != nil {
 							return rep, err
 						}
@@ -224,19 +273,21 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 		}
 
 		// Import sync tasks.json (supports both { "tasks": [...], "delete_queue": [...] } and top-level array).
-		if raw, err := os.ReadFile(filepath.Join(fromDir, "tasks.json")); err == nil {
+		if raw, ok := readV1File("tasks.json"); ok {
 			items := unwrapList(raw, "tasks")
 			for i, it := range items {
 				id := "v1_sync_" + firstStr(it, "id")
 				if id == "v1_sync_" {
 					id = fmt.Sprintf("v1_sync_%d", i+1)
 				}
-				if _, err := txd.GetPipeline(id); err == nil {
-					rep.SkippedExisting++
-					continue
+				if txd != nil {
+					if _, err := txd.GetPipeline(id); err == nil {
+						rep.SkippedExisting++
+						continue
+					}
 				}
 				rep.ImportedTasks++
-				if dryRun {
+				if dryRun || txd == nil {
 					continue
 				}
 
@@ -265,6 +316,8 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 							mins := int(sec / 60)
 							cronExpr = fmt.Sprintf("*/%d * * * *", mins)
 						}
+					} else if cronExpr == "" {
+						schedMode = "cron"
 					}
 				} else {
 					schedMode = "cron"
@@ -401,16 +454,18 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 					continue
 				}
 				seenFrozen[src] = true
-				var exists int
-				if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
-					return rep, err
-				}
-				if exists > 0 {
-					rep.SkippedExisting++
-					continue
+				if txd != nil {
+					var exists int
+					if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
+						return rep, err
+					}
+					if exists > 0 {
+						rep.SkippedExisting++
+						continue
+					}
 				}
 				rep.FrozenCleanups++
-				if !dryRun {
+				if !dryRun && txd != nil {
 					if _, err := txd.EnqueueCleanup(CleanupItem{
 						TaskID: "v1_legacy",
 						Task:   "V1 历史待删（已冻结）",
@@ -427,18 +482,40 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 		}
 
 		// Import strm_tasks.json (supports both { "tasks": [...] } and array).
-		if raw, err := os.ReadFile(filepath.Join(fromDir, "strm_tasks.json")); err == nil {
+		if raw, ok := readV1File("strm_tasks.json"); ok {
 			for i, it := range unwrapList(raw, "tasks") {
 				id := "v1_strm_" + firstStr(it, "id")
 				if id == "v1_strm_" {
 					id = fmt.Sprintf("v1_strm_%d", i+1)
 				}
-				if _, err := txd.GetPipeline(id); err == nil {
-					rep.SkippedExisting++
-					continue
+				if txd != nil {
+					if _, err := txd.GetPipeline(id); err == nil {
+						rep.SkippedExisting++
+						continue
+					}
+				}
+				taskName := strDefault(it["name"], fmt.Sprintf("V1 STRM 任务 %d", i+1))
+				srcStorage := strDefault(it["src_storage"], "openlist-default")
+				hasStorage := func(sid string) bool {
+					if plannedStorages[sid] {
+						return true
+					}
+					if txd == nil {
+						return false
+					}
+					_, err := txd.GetStorage(sid, false)
+					return err == nil
+				}
+				if !hasStorage(srcStorage) {
+					if srcStorage == "openlist-default" && hasStorage("webdav-default") {
+						srcStorage = "webdav-default"
+					}
+					if !hasStorage(srcStorage) {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("STRM 任务「%s」绑定的源存储 %s 尚未配置，请在存储设置中补全", taskName, srcStorage))
+					}
 				}
 				rep.ImportedTasks++
-				if dryRun {
+				if dryRun || txd == nil {
 					continue
 				}
 				structure := "tree"
@@ -454,18 +531,6 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 					cronExpr = "12 4 * * *"
 				}
 				schedText := strDefault(it["schedule"], strDefault(it["cron_expression"], "每天 04:12"))
-				taskName := strDefault(it["name"], fmt.Sprintf("V1 STRM 任务 %d", i+1))
-				srcStorage := strDefault(it["src_storage"], "openlist-default")
-				if _, oerr := txd.GetStorage(srcStorage, false); oerr != nil {
-					if srcStorage == "openlist-default" {
-						if _, werr := txd.GetStorage("webdav-default", false); werr == nil {
-							srcStorage = "webdav-default"
-						}
-					}
-					if _, serr := txd.GetStorage(srcStorage, false); serr != nil {
-						rep.Warnings = append(rep.Warnings, fmt.Sprintf("STRM 任务「%s」绑定的源存储 %s 尚未配置，请在存储设置中补全", taskName, srcStorage))
-					}
-				}
 				strmOpts := StrmOptions{
 					Format:          "fileid",
 					Structure:       structure,
@@ -538,7 +603,7 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 		}
 
 		// Standalone delete_queue.json fallback.
-		if raw, err := os.ReadFile(filepath.Join(fromDir, "delete_queue.json")); err == nil {
+		if raw, ok := readV1File("delete_queue.json"); ok {
 			for _, it := range unwrapList(raw, "delete_queue") {
 				src := firstStr(it, "path", "source_path")
 				if src == "" {
@@ -549,16 +614,18 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 					continue
 				}
 				seenFrozen[src] = true
-				var exists int
-				if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
-					return rep, err
-				}
-				if exists > 0 {
-					rep.SkippedExisting++
-					continue
+				if txd != nil {
+					var exists int
+					if err := txd.conn().QueryRow(`SELECT COUNT(*) FROM deletion_queue WHERE origin='v1_legacy_frozen' AND source_path=?`, src).Scan(&exists); err != nil {
+						return rep, err
+					}
+					if exists > 0 {
+						rep.SkippedExisting++
+						continue
+					}
 				}
 				rep.FrozenCleanups++
-				if !dryRun {
+				if !dryRun && txd != nil {
 					if _, err := txd.EnqueueCleanup(CleanupItem{
 						TaskID: "v1_legacy",
 						Task:   "V1 历史待删（已冻结）",
@@ -576,7 +643,7 @@ func (d *DB) MigrateV1Config(fromDir string, dryRun bool) (MigrationReport, erro
 		return rep, nil
 	}
 
-	if dryRun {
+	if dryRun || d == nil {
 		return runMigrate(d)
 	}
 	var rep MigrationReport

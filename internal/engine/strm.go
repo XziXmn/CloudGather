@@ -878,14 +878,10 @@ func disambiguateStrmOutputs(
 			cfgBool(cleanPlugin.Config, "compatTruncate", true),
 		)
 	}
-	maxBytes := 0
+	maxBytes := 255
 	trimName := cfgBool(cleanPlugin.Config, "trim", true)
-	if cleanPlugin.Enabled {
-		if cfgBool(cleanPlugin.Config, "compatTruncate", true) {
-			maxBytes = 230
-		} else {
-			maxBytes = 255
-		}
+	if cleanPlugin.Enabled && cfgBool(cleanPlugin.Config, "compatTruncate", true) {
+		maxBytes = 230
 	}
 
 	for i, f := range videos {
@@ -1639,14 +1635,10 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 					stats.DeletionSkipReason = gateReason
 					r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
 				} else if len(toDelete) > 0 {
-					// Anchor protection state file to pipeline/node root output directory (independent of subpath).
+					// Anchor protection state file strictly to current node/pipeline root output directory.
 					stateRootDir := localTargetDir
 					if strings.TrimSpace(stateBaseDir) != "" {
 						stateRootDir = stateBaseDir
-					} else if dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {
-						if j, jerr := storage.SafeJoin(dstSt.Config.RootPath, p.DstPath); jerr == nil {
-							stateRootDir = j
-						}
 					}
 					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, effectiveScopeKey, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
 					mgr.SetMinFileCount(p.Safety.MinFileCount)

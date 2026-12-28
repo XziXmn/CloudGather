@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -1362,13 +1363,21 @@ func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
 	return d.ReplaceMediaAssetsUnderPrefix("", assets)
 }
 
+func normPathForOS(p string) string {
+	s := strings.TrimRight(strings.ReplaceAll(filepath.Clean(strings.TrimSpace(p)), `\`, `/`), "/")
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		s = strings.ToLower(s)
+	}
+	return s
+}
+
 func (d *DB) ReplaceMediaAssetsUnderPrefix(scopePrefix string, assets []MediaAsset) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	cleanScope := strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(strings.TrimSpace(scopePrefix)), `\`, `/`)), "/")
+	cleanScope := normPathForOS(scopePrefix)
 	if strings.TrimSpace(scopePrefix) == "" || cleanScope == "" || cleanScope == "." {
 		if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
 			return err
@@ -1385,7 +1394,7 @@ func (d *DB) ReplaceMediaAssetsUnderPrefix(scopePrefix string, assets []MediaAss
 				_ = rows.Close()
 				return serr
 			}
-			norm := strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(strings.TrimSpace(lp)), `\`, `/`)), "/")
+			norm := normPathForOS(lp)
 			if norm == cleanScope || strings.HasPrefix(norm, cleanScope+"/") {
 				delIDs = append(delIDs, id)
 			}

@@ -3,16 +3,19 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,27 +34,46 @@ func envOrDefault(key, def string) string {
 	return def
 }
 
-func healthcheckURL(addr string) string {
+func parseHealthcheckURL(addr string) (string, error) {
 	a := strings.TrimSpace(addr)
 	if a == "" {
 		a = envOrDefault("CIRRO_ADDR", "127.0.0.1:8086")
 	}
-	if strings.HasPrefix(a, "http://") || strings.HasPrefix(a, "https://") {
-		return strings.TrimRight(a, "/") + "/api/v2/health"
+	if strings.Contains(a, "://") {
+		u, err := url.Parse(a)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", fmt.Errorf("invalid healthcheck URL: %q", addr)
+		}
+		return strings.TrimRight(a, "/") + "/api/v2/health", nil
 	}
 	host, port, err := net.SplitHostPort(a)
 	if err != nil {
-		return "http://127.0.0.1:8086/api/v2/health"
+		return "", fmt.Errorf("invalid healthcheck address %q: %w", addr, err)
+	}
+	pnum, perr := strconv.Atoi(port)
+	if perr != nil || pnum < 1 || pnum > 65535 {
+		return "", fmt.Errorf("invalid healthcheck port in %q", addr)
 	}
 	switch strings.Trim(host, "[]") {
 	case "", "0.0.0.0", "::":
 		host = "127.0.0.1"
 	}
-	return fmt.Sprintf("http://%s/api/v2/health", net.JoinHostPort(host, port))
+	return fmt.Sprintf("http://%s/api/v2/health", net.JoinHostPort(host, port)), nil
+}
+
+func healthcheckURL(addr string) string {
+	target, err := parseHealthcheckURL(addr)
+	if err != nil {
+		return strings.TrimSpace(addr)
+	}
+	return target
 }
 
 func runHealthcheck(addr string) error {
-	target := healthcheckURL(addr)
+	target, err := parseHealthcheckURL(addr)
+	if err != nil {
+		return err
+	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get(target)
 	if err != nil {
@@ -64,7 +86,7 @@ func runHealthcheck(addr string) error {
 	var payload struct {
 		OK bool `json:"ok"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return fmt.Errorf("healthcheck invalid JSON (%s): %w", target, err)
 	}
 	if !payload.OK {
@@ -389,6 +411,9 @@ func runMCP(args []string) {
 	}()
 	log.Printf("cirro mcp stdio ready (kind=%s perms=%v)", principal.Kind, principal.Perms)
 	if err := srv.MCP.ServeStdioWithPrincipal(ctx, principal, os.Stdin, os.Stdout); err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return
+		}
 		log.Printf("mcp stdio error: %v", err)
 		stopServerQuietly(srv)
 		_ = srv.DB.Close()
@@ -469,7 +494,19 @@ func runMigrate(args []string) {
 	dry := fs.Bool("dry-run", false, "Preview only without writing")
 	_ = fs.Parse(args)
 
-	db, err := store.Open(filepath.Join(*dataDir, "cirro.db"))
+	dbPath := filepath.Join(*dataDir, "cirro.db")
+	if *dry {
+		if _, statErr := os.Stat(dbPath); os.IsNotExist(statErr) {
+			rep, err := store.PreviewV1ConfigWithoutDB(*from)
+			if err != nil {
+				log.Fatalf("migrate failed: %v", err)
+			}
+			raw, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(raw))
+			return
+		}
+	}
+	db, err := store.Open(dbPath)
 	if err != nil {
 		log.Fatalf("open db: %v", err)
 	}

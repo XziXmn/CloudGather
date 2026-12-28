@@ -902,7 +902,9 @@ func (s *Server) registerExtendedBusOps() {
 				}
 			}
 			s.enrichRenameEpisodeTitles(ctx, &req)
-			return engine.ComputeRenamePreview(req), nil
+			rows := engine.ComputeRenamePreview(req)
+			s.flagExternalRenameCollisions(ctx, req.StorageID, nil, rows, req.SkipIDs)
+			return rows, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -1515,6 +1517,64 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
+func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID string, drv storage.Driver, rows []engine.RenamePreviewRow, skipIDs []string) {
+	if len(rows) == 0 {
+		return
+	}
+	if drv == nil {
+		if strings.TrimSpace(storageID) == "" {
+			return
+		}
+		d, err := s.openDriverByID(storageID)
+		if err != nil {
+			return
+		}
+		drv = d
+	}
+	skip := make(map[string]bool, len(skipIDs))
+	for _, id := range skipIDs {
+		skip[id] = true
+	}
+	type dirInfo struct {
+		participating map[string]bool
+		rowIdxs       []int
+	}
+	byDir := make(map[string]*dirInfo)
+	for i, row := range rows {
+		d := path.Dir(path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(row.Path, "\\", "/"), "/")))
+		info := byDir[d]
+		if info == nil {
+			info = &dirInfo{participating: make(map[string]bool)}
+			byDir[d] = info
+		}
+		info.rowIdxs = append(info.rowIdxs, i)
+		if !row.Conflict && !skip[row.ID] && row.OldName != row.NewName {
+			info.participating[strings.ToLower(row.OldName)] = true
+		}
+	}
+	for d, info := range byDir {
+		entries, err := drv.List(ctx, d)
+		if err != nil {
+			continue
+		}
+		existing := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			low := strings.ToLower(e.Name)
+			if !info.participating[low] {
+				existing[low] = true
+			}
+		}
+		for _, idx := range info.rowIdxs {
+			if skip[rows[idx].ID] || rows[idx].OldName == rows[idx].NewName {
+				continue
+			}
+			if existing[strings.ToLower(rows[idx].NewName)] {
+				rows[idx].Conflict = true
+			}
+		}
+	}
+}
+
 func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, req engine.RenameRequest) (map[string]any, error) {
 	if strings.TrimSpace(req.DirPath) == "" || hasDotDotSegment(req.DirPath) {
 		return nil, fmt.Errorf("目录路径不能为空或包含非法穿越段（..）")
@@ -1541,6 +1601,7 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	if err != nil {
 		return nil, err
 	}
+	s.flagExternalRenameCollisions(ctx, req.StorageID, drv, preview, req.SkipIDs)
 	skip := make(map[string]bool)
 	for _, id := range req.SkipIDs {
 		skip[id] = true
@@ -1628,13 +1689,17 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	if len(applied) == 0 {
 		return map[string]any{"applied": 0}, nil
 	}
-	aid, _ := s.DB.RecordAuditAndUndo(
+	aid, aerr := s.DB.RecordAuditAndUndo(
 		actor, actorKind, "批量重命名",
 		fmt.Sprintf("批量重命名 %d 个文件", fileCount),
 		"fs.rename_batch",
 		map[string]any{"storageId": req.StorageID, "changes": applied},
 	)
-	return map[string]any{"applied": fileCount, "auditId": aid}, nil
+	out := map[string]any{"applied": fileCount, "auditId": aid}
+	if aerr != nil {
+		out["auditWarning"] = "文件已重命名，但写入撤销审计记录失败：" + engine.SanitizeErrForLog(aerr)
+	}
+	return out, nil
 }
 
 func isSafeMediaWarpKeyForAI(k string) bool {

@@ -188,6 +188,9 @@ func (r *Runner) executeWorkflowV2(
 	var prevOut *store.WorkflowEndpoint
 	prevFailed := false
 	anyUpstreamExecuted := false
+	anyUpstreamFailed := false
+	anyIncomplete := false
+	anySyncOrStrmChanged := 0
 	totalExtraChanged := 0
 	strmNodeCount := 0
 	for _, n := range wf.Nodes {
@@ -541,9 +544,11 @@ func (r *Runner) executeWorkflowV2(
 			rec.Fail += failCnt
 			rec.BytesTotal += bytesSum
 			anyUpstreamExecuted = true
+			anySyncOrStrmChanged += okCnt
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
 			if ctx.Err() != nil || (len(filtered) > 0 && okCnt == 0 && skipCnt == 0 && failCnt > 0) {
 				prevFailed = true
+				anyUpstreamFailed = true
 			} else {
 				prevFailed = false
 			}
@@ -685,7 +690,12 @@ func (r *Runner) executeWorkflowV2(
 			rec.Skip += ss.Skipped
 			rec.Fail += ss.Failed
 			anyUpstreamExecuted = true
+			strmChanged := ss.Created + ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
+			anySyncOrStrmChanged += strmChanged
 			totalExtraChanged += ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
+			if ss.ScanIncomplete {
+				anyIncomplete = true
+			}
 			if ss.ExtraSynced > 0 {
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已同步附属文件 %d 个", ss.ExtraSynced))
 			}
@@ -696,7 +706,10 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已提取封面 %d 张", ss.CoversExtracted))
 			}
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
-			prevFailed = ctx.Err() != nil || (ss.Failed > 0 && ss.Created == 0 && ss.Skipped == 0)
+			prevFailed = ctx.Err() != nil || ss.ScanIncomplete || (ss.Failed > 0 && ss.Created == 0 && ss.Skipped == 0)
+			if prevFailed {
+				anyUpstreamFailed = true
+			}
 
 		case "metadata_scrape":
 			updateStep("metadata")
@@ -744,8 +757,12 @@ func (r *Runner) executeWorkflowV2(
 			rec.Skip += skipCnt
 			rec.Fail += failCnt
 			anyUpstreamExecuted = true
+			anySyncOrStrmChanged += okCnt
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: outID, Path: outPath}
 			prevFailed = ctx.Err() != nil || (failCnt > 0 && okCnt == 0 && skipCnt == 0)
+			if prevFailed {
+				anyUpstreamFailed = true
+			}
 
 		case "metadata_complete":
 			updateStep("metadata")
@@ -776,9 +793,13 @@ func (r *Runner) executeWorkflowV2(
 			rec.Skip += skipped
 			rec.Fail += failed
 			anyUpstreamExecuted = true
+			anySyncOrStrmChanged += filled
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 刮削补全] %s：补齐 %d · 跳过 %d · 失败 %d", idx+1, inPath, filled, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
 			prevFailed = ctx.Err() != nil || (failed > 0 && filled == 0 && skipped == 0)
+			if prevFailed {
+				anyUpstreamFailed = true
+			}
 
 		case "metadata_zh":
 			updateStep("metadata")
@@ -806,15 +827,23 @@ func (r *Runner) executeWorkflowV2(
 			rec.Skip += skipped
 			rec.Fail += failed
 			anyUpstreamExecuted = true
+			anySyncOrStrmChanged += updated
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 元数据汉化] %s：更新 %d · 跳过 %d · 失败 %d", idx+1, inPath, updated, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
 			prevFailed = ctx.Err() != nil || (failed > 0 && updated == 0 && skipped == 0)
+			if prevFailed {
+				anyUpstreamFailed = true
+			}
 
 		case "media_refresh":
 			updateStep("refresh")
 			executedLabels = append(executedLabels, "自动刷新")
+			if prevFailed || anyIncomplete {
+				r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("[节点 %d · 自动刷新] 因上游节点失败或远端扫描不完整，已跳过媒体库刷新", idx+1))
+				continue
+			}
 			onlyOnChange := cfgBool(node.Config, "onlyOnChange", true)
-			if onlyOnChange && anyUpstreamExecuted && (rec.OK+totalExtraChanged) == 0 {
+			if onlyOnChange && anyUpstreamExecuted && anySyncOrStrmChanged == 0 {
 				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("[节点 %d · 自动刷新] 本轮无新增或变更文件，已跳过媒体库刷新", idx+1))
 				continue
 			}
@@ -888,7 +917,7 @@ func (r *Runner) executeWorkflowV2(
 	if ctx.Err() != nil {
 		rec.Status = "cancelled"
 	} else if rec.Status == "running" {
-		if rec.Fail > 0 {
+		if rec.Fail > 0 || anyIncomplete || anyUpstreamFailed {
 			rec.Status = "error"
 		} else {
 			rec.Status = "ok"
