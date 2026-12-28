@@ -1008,23 +1008,6 @@ body = '''
                     if (backendOnline) {
                       await api.savePlugin(activeExtDraft.id, activeExtDraft.enabled, cfg)
                     }
-                    // Always redact sensitive secrets/tokens (including ext_fnos token) from in-memory state after save
-                    if (activeExtDraft.id === 'ext_scrape') {
-                      const tKey = String(cfg.tmdbApiKey || '').trim()
-                      const bTok = String(cfg.bangumiToken || '').trim()
-                      const fKey = String(cfg.fanartApiKey || '').trim()
-                      if (tKey) setHasTmdbKey(true)
-                      if (bTok) setHasBangumiToken(true)
-                      if (fKey) setHasFanartKey(true)
-                      setSystemSettings(prev => ({
-                        ...prev,
-                        ...(cfg.lang ? { tmdbLang: String(cfg.lang) } : {}),
-                        proxyUrl: String(cfg.proxyUrl || '').trim().replace(/(\/\/)[^/@\s]+@/, '$1<redacted>@'),
-                      }))
-                    } else if (activeExtDraft.id === 'ext_zh') {
-                      const aKey = String(cfg.aiApiKey || '').trim()
-                      if (aKey) setHasMetaAiKey(true)
-                    }
                     const redactUrlCreds = (raw: string): string => {
                       const s = raw.trim()
                       if (!s) return ''
@@ -1042,6 +1025,23 @@ body = '''
                           .replace(/\?[^#\s]*/, '?<redacted>')
                           .replace(/#[^\s]*/, '#<redacted>')
                       }
+                    }
+                    // Always redact sensitive secrets/tokens (including ext_fnos token) from in-memory state after save
+                    if (activeExtDraft.id === 'ext_scrape') {
+                      const tKey = String(cfg.tmdbApiKey || '').trim()
+                      const bTok = String(cfg.bangumiToken || '').trim()
+                      const fKey = String(cfg.fanartApiKey || '').trim()
+                      if (tKey) setHasTmdbKey(true)
+                      if (bTok) setHasBangumiToken(true)
+                      if (fKey) setHasFanartKey(true)
+                      setSystemSettings(prev => ({
+                        ...prev,
+                        ...(cfg.lang ? { tmdbLang: String(cfg.lang) } : {}),
+                        proxyUrl: redactUrlCreds(String(cfg.proxyUrl || '')),
+                      }))
+                    } else if (activeExtDraft.id === 'ext_zh') {
+                      const aKey = String(cfg.aiApiKey || '').trim()
+                      if (aKey) setHasMetaAiKey(true)
                     }
                     const cleaned = {
                       ...activeExtDraft,

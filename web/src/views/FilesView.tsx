@@ -1135,11 +1135,11 @@ export function FilesView() {
     try {
       if (backendOnline) {
         const paths = chosen.map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
-        await api.moveFiles(storageId, paths, moveTargetPath || '/')
+        await api.moveFiles(storageId, paths, normDst)
         reloadLiveDir()
         setSelected(new Set())
         setMoveOpen(false)
-        toast.success(`已移动 ${paths.length} 项至 ${moveTargetPath}`)
+        toast.success(`已移动 ${paths.length} 项至 ${normDst}`)
         return
       }
       const snap = [...rawItems]
@@ -2062,12 +2062,18 @@ export function FilesView() {
                                 const seq = storageSeqRef.current
                                 const openGen = offlineOpenGenRef.current
                                 const reqId = ++offlineActionReqRef.current
+                                const rawRetryName = (tk.name || '').trim()
+                                const safeRetryName =
+                                  rawRetryName && rawRetryName !== '.' && rawRetryName !== '..' && rawRetryName.length <= 200 && !/[<>:"/\\|?*\x00-\x1f]/.test(rawRetryName)
+                                    ? rawRetryName
+                                    : undefined
                                 setOfflineBusy(true)
+                                setOfflineWriting(true)
                                 try {
                                   await api.addStorageOffline(storageId, {
                                     url: tk.url!,
                                     dstDirRel: '/' + pathSegs.join('/'),
-                                    newName: tk.name || undefined,
+                                    newName: safeRetryName,
                                   })
                                   if (storageSeqRef.current !== seq || offlineOpenGenRef.current !== openGen || offlineActionReqRef.current !== reqId) return
                                   toast.success('已重新提交离线任务')
@@ -2075,7 +2081,10 @@ export function FilesView() {
                                 } catch (e: any) {
                                   if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) toast.error(`重试失败：${e.message}`)
                                 } finally {
-                                  if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) setOfflineBusy(false)
+                                  if (offlineActionReqRef.current === reqId) {
+                                    setOfflineBusy(false)
+                                    setOfflineWriting(false)
+                                  }
                                 }
                               }}
                             >
@@ -2299,7 +2308,11 @@ export function FilesView() {
                       if (storageSeqRef.current !== seq || rapidReqRef.current !== reqId) return
                       setRapidExportCas(res.casJson || '')
                       setRapidExportLines(res.lines || '')
-                      toast.success(`已导出 ${res.count} 条秒传哈希`)
+                      if (res.hashBudgetExceeded) {
+                        toast.warning(`已导出 ${res.count} 条秒传哈希，部分大文件因超出 8 GB 哈希预算已跳过`)
+                      } else {
+                        toast.success(`已导出 ${res.count} 条秒传哈希`)
+                      }
                     } catch (e: any) {
                       if (storageSeqRef.current === seq && rapidReqRef.current === reqId) toast.error(`导出失败：${e.message}`)
                     } finally {

@@ -1244,6 +1244,9 @@ export function TasksView() {
                           try {
                             const res = await api.replaceStrm(detailTask.id, findAddr, repAddr)
                             const auditId = res?.auditId || ''
+                            setFindAddr('')
+                            setRepAddr('')
+                            setInlineTool(null)
                             toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接内容`, {
                               action: auditId
                                 ? {
@@ -1264,6 +1267,9 @@ export function TasksView() {
                           } catch (e: any) { toast.error(e.message) }
                           finally { setMaintBusy('') }
                         } else {
+                          setFindAddr('')
+                          setRepAddr('')
+                          setInlineTool(null)
                           toast.success('已替换 36 个 STRM 链接内容')
                         }
                       }}

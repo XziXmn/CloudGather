@@ -458,14 +458,45 @@ export interface SubscriptionDetailResponse {
   offlineJobs: SubscriptionOfflineJobItem[]
 }
 
-async function reqRaw(url: string, init?: RequestInit): Promise<Response> {
+type ApiRequestInit = RequestInit & { timeoutMs?: number }
+
+async function reqRaw(url: string, init?: ApiRequestInit): Promise<Response> {
+  const { timeoutMs = 30000, signal: extSignal, ...fetchInit } = init || {}
+  const controller = new AbortController()
+  let timedOut = false
+  let onExtAbort: (() => void) | null = null
+  if (extSignal) {
+    if (extSignal.aborted) {
+      controller.abort()
+    } else {
+      onExtAbort = () => controller.abort()
+      extSignal.addEventListener('abort', onExtAbort, { once: true })
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+      : null
   let resp: Response
   try {
     resp = await fetch(url, {
-      ...init,
+      ...fetchInit,
+      signal: controller.signal,
     })
-  } catch {
+  } catch (e: any) {
+    if (timedOut) {
+      throw new Error('请求超时，请检查网络连接或稍后重试')
+    }
+    if (extSignal?.aborted) {
+      throw e
+    }
     throw new Error('无法连接到 Cirro 后台服务，请确认程序是否正在运行')
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort)
   }
   if (resp.status === 401 && !url.includes('/api/v2/auth/')) {
     if (typeof window !== 'undefined') {
@@ -482,8 +513,18 @@ async function reqRaw(url: string, init?: RequestInit): Promise<Response> {
             ? `服务处理异常（HTTP ${resp.status}），请查看日志或稍后重试`
             : `请求失败（HTTP ${resp.status}）`
     try {
-      const err = await resp.json()
-      if (err?.error) msg = err.error
+      const rawText = await resp.text()
+      if (rawText.trim()) {
+        try {
+          const err = JSON.parse(rawText)
+          if (err?.error) msg = String(err.error)
+        } catch {
+          const low = rawText.trim().toLowerCase()
+          if (!low.startsWith('<!doctype') && !low.startsWith('<html')) {
+            msg = rawText.trim().slice(0, 200)
+          }
+        }
+      }
     } catch {
       /* ignore */
     }
@@ -492,7 +533,7 @@ async function reqRaw(url: string, init?: RequestInit): Promise<Response> {
   return resp
 }
 
-async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
+async function reqJSON<T>(url: string, init?: ApiRequestInit): Promise<T> {
   const resp = await reqRaw(url, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
@@ -500,12 +541,12 @@ async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   return resp.json() as Promise<T>
 }
 
-export async function fetchBlob(url: string, init?: RequestInit): Promise<Blob> {
+export async function fetchBlob(url: string, init?: ApiRequestInit): Promise<Blob> {
   const resp = await reqRaw(url, init)
   return resp.blob()
 }
 
-export async function fetchText(url: string, init?: RequestInit): Promise<string> {
+export async function fetchText(url: string, init?: ApiRequestInit): Promise<string> {
   const resp = await reqRaw(url, init)
   return resp.text()
 }
@@ -521,29 +562,29 @@ export const api = {
   stopPipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   togglePipeline: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/toggle`, { method: 'POST' }),
   replaceStrm: (id: string, find: string, replace: string) =>
-    reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/replace-strm`, { method: 'POST', body: JSON.stringify({ find, replace }) }),
+    reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/replace-strm`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ find, replace }) }),
   reconstructCache: (id: string) =>
-    reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${encodeURIComponent(id)}/reconstruct-cache`, { method: 'POST' }),
-  clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/clear-output`, { method: 'POST' }),
+    reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${encodeURIComponent(id)}/reconstruct-cache`, { method: 'POST', timeoutMs: 120000 }),
+  clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/clear-output`, { method: 'POST', timeoutMs: 120000 }),
   listModules: () => reqJSON<TaskModuleDescriptor[]>('/api/v2/modules'),
   getWorkflowSchema: () => reqJSON<any>('/api/v2/workflow/schema'),
 
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
   deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/test`, { method: 'POST', timeoutMs: 120000 }),
   getStorageCapabilities: (id: string) => reqJSON<StorageCapabilities>(`/api/v2/storages/${encodeURIComponent(id)}/capabilities`),
   listStorageShare: (id: string, body: { url: string; passCode?: string; parentId?: string; maxDepth?: number; maxItems?: number }) =>
-    reqJSON<StorageShareListResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', body: JSON.stringify(body) }),
+    reqJSON<StorageShareListResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
   saveStorageShare: (id: string, body: { url: string; passCode?: string; fileIds: string[]; dstDirRel: string }) =>
-    reqJSON<StorageShareSaveResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', body: JSON.stringify(body) }),
+    reqJSON<StorageShareSaveResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
   addStorageOffline: (id: string, body: { url: string; dstDirRel: string; newName?: string; fileIndexes?: number[] }) =>
-    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', body: JSON.stringify(body) }),
+    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
   listStorageOfflineTasks: (id: string, page = 1, pageSize = 50) =>
     reqJSON<{ tasks: StorageOfflineTask[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
   resolveStorageOffline: (id: string, url: string) =>
     reqJSON<{ resolvedUrl: string; resType?: string; title?: string; files?: Array<{ index: number; name: string; sizeBytes: number }>; recommendIndexes?: number[] }>(
       `/api/v2/storages/${encodeURIComponent(id)}/offline/resolve`,
-      { method: 'POST', body: JSON.stringify({ url }) },
+      { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ url }) },
     ),
   deleteStorageOfflineTasks: (id: string, taskIds: string[], deleteFiles = false) =>
     reqJSON<{ ok: boolean; deleted: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks`, {
@@ -553,17 +594,17 @@ export const api = {
   importRapidFiles: (id: string, body: { dstDirRel: string; manifest: string }) =>
     reqJSON<{ total: number; matched: number; missed: number; results: Array<{ name: string; dstDir: string; matched: boolean; fileId?: string; error?: string }> }>(
       `/api/v2/storages/${encodeURIComponent(id)}/rapid/import`,
-      { method: 'POST', body: JSON.stringify(body) },
+      { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),
   exportRapidFiles: (id: string, body: { dirPath: string; paths?: string[]; recursive?: boolean }) =>
-    reqJSON<{ count: number; entries: any[]; casJson: string; lines: string }>(
+    reqJSON<{ count: number; entries: any[]; casJson: string; lines: string; hashBudgetExceeded?: boolean }>(
       `/api/v2/storages/${encodeURIComponent(id)}/rapid/export`,
-      { method: 'POST', body: JSON.stringify(body) },
+      { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),
   rapidUploadLocal: (id: string, body: { srcStorageId: string; srcPath: string; dstDirRel: string; allowRealUpload?: boolean }) =>
     reqJSON<RapidUploadLocalResult>(
       `/api/v2/storages/${encodeURIComponent(id)}/rapid/upload-local`,
-      { method: 'POST', body: JSON.stringify(body) },
+      { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),
   startStorageQR: (driverType: string, name: string, extra?: Record<string, string>) =>
     reqJSON<{ id: string; status: string; message: string; qrContent: string; qrImage?: string; expiresAt: string }>('/api/v2/storages/auth/qr', {
@@ -612,7 +653,7 @@ export const api = {
   unbindSubscriptionSource: (id: string, sourceId: string) =>
     reqJSON<{ deleted: string; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
   checkSubscriptionNow: (id: string) =>
-    reqJSON<{ subscriptionId: string; reconciled: number; missingEps?: number[]; oldShareHits: number; newCandidates: number; autoExecuted: number; queuedReview: number; queuedApproval: number; windowState: string; nextCheckAt?: string; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/check`, { method: 'POST' }),
+    reqJSON<{ subscriptionId: string; reconciled: number; missingEps?: number[]; oldShareHits: number; newCandidates: number; autoExecuted: number; queuedReview: number; queuedApproval: number; windowState: string; nextCheckAt?: string; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/check`, { method: 'POST', timeoutMs: 120000 }),
   listSubscriptionCandidates: (id: string, status?: string) =>
     reqJSON<SubscriptionCandidateItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/candidates${status ? `?status=${encodeURIComponent(status)}` : ''}`),
   approveSubscriptionCandidate: (subId: string, candId: string, note = '') =>
@@ -620,7 +661,7 @@ export const api = {
   rejectSubscriptionCandidate: (subId: string, candId: string, note = '') =>
     reqJSON<{ ok: boolean; candidateId: string }>(`/api/v2/subscriptions/${encodeURIComponent(subId)}/candidates/${encodeURIComponent(candId)}/reject`, { method: 'POST', body: JSON.stringify({ note }) }),
   searchSubscriptionSources: (id: string, keyword = '', limit = 15) =>
-    reqJSON<{ candidates: SubscriptionCandidateItem[]; rawCount: number; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/search`, { method: 'POST', body: JSON.stringify({ keyword, limit }) }),
+    reqJSON<{ candidates: SubscriptionCandidateItem[]; rawCount: number; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/search`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ keyword, limit }) }),
   listAllSubscriptionOfflineJobs: () =>
     reqJSON<SubscriptionOfflineJobItem[]>('/api/v2/subscriptions/offline-jobs'),
   listSubscriptionOfflineJobs: (id: string) =>
@@ -632,7 +673,7 @@ export const api = {
   completeSubscription: (id: string, archiveRemove = true) =>
     reqJSON<{ history: SubscriptionHistoryItem; removed: boolean }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/complete`, { method: 'POST', body: JSON.stringify({ archiveRemove }) }),
   batchSubscriptions: (ids: string[], action: 'pause' | 'resume' | 'delete' | 'check') =>
-    reqJSON<{ ok: number; failed: number; errors?: string[] }>('/api/v2/subscriptions/batch', { method: 'POST', body: JSON.stringify({ ids, action }) }),
+    reqJSON<{ ok: number; failed: number; errors?: string[] }>('/api/v2/subscriptions/batch', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ ids, action }) }),
   listSubscriptionHistory: (mediaType = 'all', q = '', limit = 50, offset = 0) =>
     reqJSON<SubscriptionHistoryItem[]>(`/api/v2/subscriptions/history?mediaType=${encodeURIComponent(mediaType)}&q=${encodeURIComponent(q)}&limit=${limit}&offset=${offset}`),
   deleteSubscriptionHistory: (id: string) =>
@@ -680,9 +721,9 @@ export const api = {
   mkdir: (storageId: string, path: string) =>
     reqJSON<any>('/api/v2/fs/mkdir', { method: 'POST', body: JSON.stringify({ storageId, path }) }),
   moveFiles: (storageId: string, paths: string[], dstDir: string) =>
-    reqJSON<any>('/api/v2/fs/move', { method: 'POST', body: JSON.stringify({ storageId, paths, dstDir }) }),
+    reqJSON<any>('/api/v2/fs/move', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ storageId, paths, dstDir }) }),
   removeFiles: (storageId: string, paths: string[]) =>
-    reqJSON<any>('/api/v2/fs/remove', { method: 'POST', body: JSON.stringify({ storageId, paths }) }),
+    reqJSON<any>('/api/v2/fs/remove', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ storageId, paths }) }),
 
   savePlugin: (id: string, enabled: boolean, config: Record<string, any>) =>
     reqJSON<any>(`/api/v2/plugins/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ enabled, config }) }),
@@ -706,24 +747,24 @@ export const api = {
   runLibraryAudit: (dir?: string) =>
     reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[]; truncated?: boolean }>(
       `/api/v2/library/audit${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,
-      { method: 'POST' },
+      { method: 'POST', timeoutMs: 120000 },
     ),
 
   createMcpClient: (name: string, perms: string[]) =>
     reqJSON<{ client: any; rawKey: string }>('/api/v2/mcp/clients', { method: 'POST', body: JSON.stringify({ name, perms }) }),
   revokeMcpClient: (id: string) => reqJSON<any>(`/api/v2/mcp/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  undoAudit: (id: string) => reqJSON<any>('/api/v2/audit/undo', { method: 'POST', body: JSON.stringify({ id }) }),
-  executeCleanup: (ids: number[]) => reqJSON<any>('/api/v2/cleanup/execute', { method: 'POST', body: JSON.stringify({ ids }) }),
+  undoAudit: (id: string) => reqJSON<any>('/api/v2/audit/undo', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ id }) }),
+  executeCleanup: (ids: number[]) => reqJSON<any>('/api/v2/cleanup/execute', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ ids }) }),
   dismissCleanup: (id: number) => reqJSON<any>('/api/v2/cleanup/dismiss', { method: 'POST', body: JSON.stringify({ id }) }),
   clearLogs: () => reqJSON<any>('/api/v2/logs', { method: 'DELETE' }),
 
-  createBackup: (note: string) => reqJSON<any>('/api/v2/backups', { method: 'POST', body: JSON.stringify({ note }) }),
-  verifyBackup: (id: string) => reqJSON<{ ok: boolean; sha256: string }>(`/api/v2/backups/verify?id=${encodeURIComponent(id)}`),
-  restoreBackup: (id: string) => reqJSON<{ ok: boolean; preBackup: any }>('/api/v2/backups/restore', { method: 'POST', body: JSON.stringify({ id }) }),
+  createBackup: (note: string) => reqJSON<any>('/api/v2/backups', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ note }) }),
+  verifyBackup: (id: string) => reqJSON<{ ok: boolean; sha256: string }>(`/api/v2/backups/verify?id=${encodeURIComponent(id)}`, { timeoutMs: 120000 }),
+  restoreBackup: (id: string) => reqJSON<{ ok: boolean; preBackup: any }>('/api/v2/backups/restore', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ id }) }),
   listMcpCapabilities: () => reqJSON<Array<{ id: string; domain: string; summary: string; perm: string }>>('/api/v2/mcp/capabilities'),
   previewMigrate: (from = 'config') => reqJSON<any>(`/api/v2/migrate/preview?from=${encodeURIComponent(from)}`),
-  applyMigrate: (from = 'config') => reqJSON<any>('/api/v2/migrate/apply', { method: 'POST', body: JSON.stringify({ from }) }),
+  applyMigrate: (from = 'config') => reqJSON<any>('/api/v2/migrate/apply', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ from }) }),
   resetWebhook: () => reqJSON<{ webhookToken: string }>('/api/v2/webhook/reset', { method: 'POST' }),
   testWebhook: (payload: any) => reqJSON<any>('/api/v2/webhook/test', { method: 'POST', body: JSON.stringify(payload) }),
   saveSettings: (s: any) => reqJSON<any>('/api/v2/settings', { method: 'PUT', body: JSON.stringify(s) }),
@@ -739,5 +780,5 @@ export const api = {
   listCleanup: () => reqJSON<any[]>('/api/v2/cleanup'),
   listAudit: () => reqJSON<any[]>('/api/v2/audit'),
   renamePreview: (req: any) => reqJSON<any[]>('/api/v2/fs/rename-preview', { method: 'POST', body: JSON.stringify(req) }),
-  renameApply: (req: any) => reqJSON<any>('/api/v2/fs/rename-apply', { method: 'POST', body: JSON.stringify(req) }),
+  renameApply: (req: any) => reqJSON<any>('/api/v2/fs/rename-apply', { method: 'POST', timeoutMs: 120000, body: JSON.stringify(req) }),
 }

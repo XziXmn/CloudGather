@@ -596,10 +596,13 @@ export function LogsView() {
               const fresh = await api.listCleanup().catch(() => null)
               if (Array.isArray(fresh)) {
                 syncCleanupQueue(fresh)
-              } else {
+              } else if ((res.blocked ?? 0) === 0) {
                 const doneSet = new Set(ids)
                 setCleanupQueue(p => p.filter(x => !doneSet.has(x.id)))
                 setCleanSel(new Set())
+              } else {
+                setCleanSel(new Set())
+                toast.info('队列刷新失败，请手动刷新页面查看被拦截项状态')
               }
               api.listAudit().then(a => Array.isArray(a) && setAuditLog(a)).catch(() => {})
               setCleanConfirm(false)

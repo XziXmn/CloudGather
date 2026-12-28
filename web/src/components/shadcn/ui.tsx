@@ -317,7 +317,9 @@ export function ShDialog({
           tabIndex={-1}
           onOpenAutoFocus={e => {
             const el = e.currentTarget as HTMLElement | null
-            const target = el?.querySelector<HTMLElement>('[autofocus], [data-autofocus]')
+            const target = el?.querySelector<HTMLElement>(
+              '[autofocus]:not([disabled]):not([aria-disabled="true"]), [data-autofocus]:not([disabled]):not([aria-disabled="true"])',
+            )
             e.preventDefault()
             ;(target || el)?.focus()
           }}

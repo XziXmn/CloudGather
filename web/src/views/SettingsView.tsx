@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import {
   IconArchive,
   IconCopy,
@@ -299,8 +299,9 @@ export function SettingsView() {
   const [subMemDraft, setSubMemDraft] = useState(String(mediaWarp.subtitleMemMaxMb ?? 16))
   const [subDiskDraft, setSubDiskDraft] = useState(String(mediaWarp.subtitleDiskMaxMb ?? 128))
   const [assStyleText, setAssStyleText] = useState((mediaWarp.subtitleAssStyle?.length ? mediaWarp.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
-  const [migratePreview, setMigratePreview] = useState<null | { importedStorages: number; importedTasks: number; frozenCleanups: number }>(null)
+  const [migratePreview, setMigratePreview] = useState<null | { importedStorages: number; importedTasks: number; frozenCleanups: number; skippedExisting?: number; warnings?: string[] }>(null)
   const [migrateErr, setMigrateErr] = useState('')
+  const migrateReqRef = useRef(0)
   const [mcpCaps, setMcpCaps] = useState<Array<{ id: string; domain: string; summary: string; perm: string }>>([])
   const [capsLoading, setCapsLoading] = useState(false)
   const [capsError, setCapsError] = useState('')
@@ -758,10 +759,10 @@ export function SettingsView() {
         clientFilterList: cleanedFilterList,
       }
     } else {
-      const imgMem = Math.max(0, Math.min(4096, Number(imgMemDraft) || 0))
-      const imgDisk = Math.max(0, Math.min(65536, Number(imgDiskDraft) || 0))
+      const imgMem = Math.max(0, Math.min(1024, Number(imgMemDraft) || 0))
+      const imgDisk = Math.max(0, Math.min(20480, Number(imgDiskDraft) || 0))
       const subMem = Math.max(0, Math.min(1024, Number(subMemDraft) || 0))
-      const subDisk = Math.max(0, Math.min(16384, Number(subDiskDraft) || 0))
+      const subDisk = Math.max(0, Math.min(20480, Number(subDiskDraft) || 0))
       const styleLines = assStyleText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
       if (mwDraft.subtitleTranscodeEnabled) {
         const hasFormat = styleLines.some(l => /^Format:/i.test(l))
@@ -1454,7 +1455,15 @@ export function SettingsView() {
                                       <KInput
                                         className="min-w-0 flex-1 bg-card font-mono text-[12px]"
                                         value={inst.upstream}
-                                        onChange={e => updateInst(inst.id, { upstream: e.target.value })}
+                                        onChange={e => {
+                                          const nextUrl = e.target.value
+                                          const boundMs = inst.mediaServerId ? mediaServers.find(ms => ms.id === inst.mediaServerId) : undefined
+                                          if (boundMs && normalizeBaseUrl(nextUrl) !== normalizeBaseUrl(boundMs.host)) {
+                                            updateInst(inst.id, { upstream: nextUrl, mediaServerId: '', serverType: 'custom' })
+                                          } else {
+                                            updateInst(inst.id, { upstream: nextUrl })
+                                          }
+                                        }}
                                         placeholder="http://127.0.0.1:8096"
                                       />
                                       <KButton
@@ -1608,11 +1617,11 @@ export function SettingsView() {
                         </div>
                         <div className="space-y-1">
                           <label className="text-[12px] font-medium text-muted-foreground">内存上限 (MB)</label>
-                          <KInput type="number" min={0} max={4096} disabled={!mwDraft.imageCacheEnabled} className="num" value={imgMemDraft} onChange={e => setImgMemDraft(e.target.value)} />
+                          <KInput type="number" min={0} max={1024} disabled={!mwDraft.imageCacheEnabled} className="num" value={imgMemDraft} onChange={e => setImgMemDraft(e.target.value)} />
                         </div>
                         <div className="space-y-1">
                           <label className="text-[12px] font-medium text-muted-foreground">硬盘上限 (MB)</label>
-                          <KInput type="number" min={0} max={65536} disabled={!mwDraft.imageCacheEnabled || !mwDraft.imageDiskEnabled} className="num" value={imgDiskDraft} onChange={e => setImgDiskDraft(e.target.value)} />
+                          <KInput type="number" min={0} max={20480} disabled={!mwDraft.imageCacheEnabled || !mwDraft.imageDiskEnabled} className="num" value={imgDiskDraft} onChange={e => setImgDiskDraft(e.target.value)} />
                         </div>
                       </div>
                       <SwitchRow disabled={!mwDraft.imageCacheEnabled} title="将图片缓存保存到硬盘" checked={mwDraft.imageDiskEnabled} onCheckedChange={v => setMwDraft(p => ({ ...p, imageDiskEnabled: v }))} />
@@ -1666,7 +1675,7 @@ export function SettingsView() {
                         </div>
                         <div className="space-y-1">
                           <label className="text-[12px] font-medium text-muted-foreground">硬盘上限 (MB)</label>
-                          <KInput type="number" min={0} max={16384} disabled={!mwDraft.subtitleCacheEnabled || !mwDraft.subtitleDiskEnabled} className="num" value={subDiskDraft} onChange={e => setSubDiskDraft(e.target.value)} />
+                          <KInput type="number" min={0} max={20480} disabled={!mwDraft.subtitleCacheEnabled || !mwDraft.subtitleDiskEnabled} className="num" value={subDiskDraft} onChange={e => setSubDiskDraft(e.target.value)} />
                         </div>
                       </div>
                       <SwitchRow disabled={!mwDraft.subtitleCacheEnabled} title="将字幕缓存保存到硬盘" checked={mwDraft.subtitleDiskEnabled} onCheckedChange={v => setMwDraft(p => ({ ...p, subtitleDiskEnabled: v }))} />
@@ -2279,13 +2288,17 @@ export function SettingsView() {
                       variant="outline"
                       size="sm"
                       onClick={async () => {
+                        const reqId = ++migrateReqRef.current
                         setMigrateErr('')
                         setMigratePreview(null)
                         setMigrateOpen(true)
                         if (backendOnline) {
                           try {
-                            setMigratePreview(await api.previewMigrate())
+                            const preview = await api.previewMigrate()
+                            if (migrateReqRef.current !== reqId) return
+                            setMigratePreview(preview)
                           } catch (e: any) {
+                            if (migrateReqRef.current !== reqId) return
                             setMigrateErr(e.message || '未检测到可用的旧版配置目录')
                           }
                         }
@@ -2771,14 +2784,18 @@ export function SettingsView() {
 
       <KDialog
         open={migrateOpen}
-        onOpenChange={setMigrateOpen}
+        onOpenChange={v => {
+          if (!v && migratingLegacy) return
+          if (!v) migrateReqRef.current += 1
+          setMigrateOpen(v)
+        }}
         title="旧版配置无损迁移预览"
         className="!w-[min(460px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => setMigrateOpen(false)}>取消</KButton>
+              <KButton variant="outline" disabled={migratingLegacy} onClick={() => setMigrateOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
                 disabled={migratingLegacy || (backendOnline && (Boolean(migrateErr) || !migratePreview))}
@@ -2819,7 +2836,18 @@ export function SettingsView() {
                 <div className="px-3.5 py-2.5">存储连接：将导入 {migratePreview?.importedStorages ?? 0} 个</div>
                 <div className="px-3.5 py-2.5">任务配置：将导入 {migratePreview?.importedTasks ?? 0} 条</div>
                 <div className="px-3.5 py-2.5 warning-text">待清理项：{migratePreview?.frozenCleanups ?? 0} 条旧版待删项将自动标为冻结复核</div>
+                {(migratePreview?.skippedExisting ?? 0) > 0 && (
+                  <div className="px-3.5 py-2.5 text-muted-foreground">跳过已存在项：{migratePreview?.skippedExisting} 项（幂等保护）</div>
+                )}
               </div>
+              {Array.isArray(migratePreview?.warnings) && migratePreview.warnings.length > 0 && (
+                <div className="space-y-1 rounded-xl border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3.5 py-2.5 text-[12px] warning-text">
+                  <div className="font-medium">迁移告警（{migratePreview.warnings.length}）</div>
+                  {migratePreview.warnings.map((w, i) => (
+                    <div key={i} className="leading-relaxed">• {w}</div>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>

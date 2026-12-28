@@ -167,6 +167,13 @@ export function RuleGroupDialog({
 
   const busy = saving || deleting
   const userInteractedRef = React.useRef(false)
+  const listReqGenRef = React.useRef(0)
+  const openRef = React.useRef(open)
+  const groupsRef = React.useRef(groups)
+  const activeIdRef = React.useRef(activeId)
+  openRef.current = open
+  groupsRef.current = groups
+  activeIdRef.current = activeId
 
   const markInteracted = () => { userInteractedRef.current = true }
 
@@ -198,15 +205,16 @@ export function RuleGroupDialog({
 
   useEffect(() => {
     if (!open) {
+      listReqGenRef.current += 1
       setDeleteConfirmOpen(false)
       return
     }
     userInteractedRef.current = false
     if (!backendOnline) return
-    let cancelled = false
+    const gen = ++listReqGenRef.current
     api.listFilterRuleGroups()
       .then(res => {
-        if (cancelled) return
+        if (!openRef.current || listReqGenRef.current !== gen) return
         const list = res.groups || []
         setGroups(list)
         if (res.builtins && res.builtins.length > 0) setBuiltins(res.builtins)
@@ -217,16 +225,12 @@ export function RuleGroupDialog({
         }
       })
       .catch((e: any) => {
-        if (!cancelled) {
-          toast.error(`读取规则组失败：${e.message}`)
-          if (!userInteractedRef.current && !groups.some(g => g.id === activeId)) {
-            startNew()
-          }
+        if (!openRef.current || listReqGenRef.current !== gen) return
+        toast.error(`读取规则组失败：${e.message}`)
+        if (!userInteractedRef.current && !groupsRef.current.some(g => g.id === activeIdRef.current)) {
+          startNew()
         }
       })
-    return () => {
-      cancelled = true
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, backendOnline])
 
@@ -264,8 +268,10 @@ export function RuleGroupDialog({
       onChanged(optimistic)
       selectGroup(saved)
       toast.success(`已保存规则组「${saved.name}」`)
+      const refreshGen = ++listReqGenRef.current
       void api.listFilterRuleGroups()
         .then(refreshed => {
+          if (!openRef.current || listReqGenRef.current !== refreshGen) return
           const list = refreshed.groups || []
           setGroups(list)
           onChanged(list)
@@ -291,8 +297,10 @@ export function RuleGroupDialog({
       else startNew()
       setDeleteConfirmOpen(false)
       toast.success('已删除规则组')
+      const refreshGen = ++listReqGenRef.current
       void api.listFilterRuleGroups()
         .then(refreshed => {
+          if (!openRef.current || listReqGenRef.current !== refreshGen) return
           const list = refreshed.groups || []
           setGroups(list)
           onChanged(list)
