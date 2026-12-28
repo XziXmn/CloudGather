@@ -1,0 +1,472 @@
+//go:build !no_guangya
+
+// Package guangya implements a decoupled, detachable Guangya Cloud driver ported 1:1 from:
+//   - OpenListTeam/OpenList (drivers/guangyapan, AGPL-3.0)
+//   - DDSRem-Dev/guangyaclient (MIT)
+//   - ChenyangGao/guangyapan (Python C-API reference)
+package guangya
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+)
+
+const (
+	defaultOpenAPIBase = "https://openapi.guangyapan.com"
+	defaultAPIBase     = "https://api.guangyapan.com"
+	defaultAccountBase = "https://account.guangyapan.com"
+	defaultClientID    = "aMe-8VSlkrbQXpUR"
+	defaultUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+	modeReadOnly       = "openapi_readonly"
+	modeFull           = "api_full"
+)
+
+// Driver supports both legacy openapi_readonly and full api_full modes.
+type Driver struct {
+	authMode     string
+	openAPIBase  string
+	apiBase      string
+	accountBase  string
+	clientID     string
+	deviceID     string
+	root         string
+	client       *http.Client
+	streamClient *http.Client
+	onPersist    storage.TokenPersistFunc
+
+	refreshMu sync.Mutex
+	mu        sync.RWMutex
+	token     string
+	refresh   string
+	tokenExp  time.Time
+	idCache   map[string]string
+}
+
+// New constructs a Guangya Driver from a store-agnostic DriverConfig.
+func New(cfg storage.DriverConfig) *Driver {
+	mode := strings.ToLower(storage.ExtraStr(cfg.Extra, "auth_mode", modeReadOnly))
+	if mode != modeFull {
+		mode = modeReadOnly
+	}
+	openBase := strings.TrimRight(cfg.Host, "/")
+	if openBase == "" {
+		openBase = defaultOpenAPIBase
+	}
+	apiBase := strings.TrimRight(storage.ExtraStr(cfg.Extra, "api_base", defaultAPIBase), "/")
+	accBase := strings.TrimRight(storage.ExtraStr(cfg.Extra, "account_base", defaultAccountBase), "/")
+	// Allow Host override in tests when auth_mode=api_full and api_base is omitted.
+	if mode == modeFull && storage.ExtraStr(cfg.Extra, "api_base", "") == "" && strings.TrimSpace(cfg.Host) != "" && !strings.Contains(cfg.Host, "openapi.guangyapan.com") {
+		apiBase = strings.TrimRight(cfg.Host, "/")
+	}
+	devID := storage.ExtraStr(cfg.Extra, "device_id", "")
+	if devID == "" {
+		devID = randomHex(16)
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = storage.NewHTTPClient(cfg.TimeoutSec)
+	}
+	sc := cfg.StreamClient
+	if sc == nil {
+		sc = storage.NewStreamHTTPClient(cfg.TimeoutSec)
+	}
+	return &Driver{
+		authMode:     mode,
+		openAPIBase:  openBase,
+		apiBase:      apiBase,
+		accountBase:  accBase,
+		clientID:     storage.ExtraStr(cfg.Extra, "client_id", defaultClientID),
+		deviceID:     devID,
+		root:         cfg.RootPath,
+		client:       hc,
+		streamClient: sc,
+		onPersist:    cfg.OnTokenPersist,
+		token:        strings.TrimSpace(cfg.Token),
+		refresh:      storage.ExtraStr(cfg.Extra, "refresh_token", ""),
+		idCache:      map[string]string{"/": "", "": ""},
+	}
+}
+
+func randomHex(bytesLen int) string {
+	b := make([]byte, bytesLen)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (g *Driver) getCache(key string) (string, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	v, ok := g.idCache[key]
+	return v, ok
+}
+
+func (g *Driver) setCache(key, val string) {
+	g.mu.Lock()
+	if len(g.idCache) >= 4096 {
+		g.idCache = map[string]string{"/": "", "": ""}
+	}
+	g.idCache[key] = val
+	g.mu.Unlock()
+}
+
+func (g *Driver) invalidateCachePrefix(fullPath string) {
+	clean := strings.TrimRight(storage.JoinRemote("/", fullPath), "/")
+	if clean == "" {
+		clean = "/"
+	}
+	g.mu.Lock()
+	delete(g.idCache, clean)
+	for k := range g.idCache {
+		if k != "/" && k != "" && strings.HasPrefix(k, clean+"/") {
+			delete(g.idCache, k)
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *Driver) accountHeaders() http.Header {
+	h := make(http.Header)
+	h.Set("Accept", "*/*")
+	h.Set("Content-Type", "application/json")
+	h.Set("Origin", "https://www.guangyapan.com")
+	h.Set("Referer", "https://www.guangyapan.com/")
+	h.Set("User-Agent", defaultUserAgent)
+	h.Set("X-Client-Id", g.clientID)
+	h.Set("X-Client-Version", "0.0.1")
+	h.Set("X-Device-Id", g.deviceID)
+	h.Set("X-Device-Model", "chrome%2F147.0.0.0")
+	h.Set("X-Device-Name", "PC-Chrome")
+	h.Set("X-Device-Sign", "wdi10."+g.deviceID+randomHex(8))
+	h.Set("X-Net-Work-Type", "NONE")
+	h.Set("X-OS-Version", "MacIntel")
+	h.Set("X-Platform-Version", "1")
+	h.Set("X-Protocol-Version", "301")
+	h.Set("X-Provider-Name", "NONE")
+	h.Set("X-SDK-Version", "9.0.2")
+	return h
+}
+
+func (g *Driver) applyAPIHeaders(h http.Header, tok string) {
+	h.Set("Accept", "application/json, text/plain, */*")
+	h.Set("Content-Type", "application/json")
+	h.Set("Did", g.deviceID)
+	h.Set("Dt", "4")
+	h.Set("Origin", "https://www.guangyapan.com")
+	h.Set("Referer", "https://www.guangyapan.com/")
+	h.Set("User-Agent", defaultUserAgent)
+	h.Set("traceparent", storage.NewTraceparent())
+	if tok != "" {
+		h.Set("Authorization", "Bearer "+tok)
+	}
+}
+
+func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (string, error) {
+	g.refreshMu.Lock()
+	defer g.refreshMu.Unlock()
+	g.mu.RLock()
+	curTok, curRef, exp := g.token, g.refresh, g.tokenExp
+	g.mu.RUnlock()
+	if curTok != "" && curTok != failedTok && (exp.IsZero() || time.Now().Before(exp)) {
+		return curTok, nil
+	}
+	if curRef == "" {
+		return "", errors.New("光鸭云盘缺少 refresh_token，无法自动续期")
+	}
+	body, _ := json.Marshal(map[string]string{
+		"client_id":     g.clientID,
+		"grant_type":    "refresh_token",
+		"refresh_token": curRef,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.accountBase+"/v1/auth/token", bytes.NewReader(body))
+	if err != nil {
+		return "", storage.SanitizeNetErr(err)
+	}
+	req.Header = g.accountHeaders()
+	req.Header.Set("X-Action", "401")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return "", storage.SanitizeNetErr(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("光鸭云盘令牌续期失败（HTTP %d）", resp.StatusCode)
+	}
+	var out struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
+		return "", errors.New("光鸭云盘令牌续期响应无效")
+	}
+	newRef := out.RefreshToken
+	if newRef == "" {
+		newRef = curRef
+	}
+	var newExp time.Time
+	if out.ExpiresIn > 0 {
+		newExp = time.Now().Add(time.Duration(out.ExpiresIn)*time.Second - 2*time.Minute)
+	}
+	g.mu.Lock()
+	g.token = out.AccessToken
+	g.refresh = newRef
+	g.tokenExp = newExp
+	g.mu.Unlock()
+	if g.onPersist != nil {
+		_ = g.onPersist(out.AccessToken, newRef, nil)
+	}
+	return out.AccessToken, nil
+}
+
+func (g *Driver) ensureToken(ctx context.Context) (string, error) {
+	g.mu.RLock()
+	tok, ref, exp := g.token, g.refresh, g.tokenExp
+	g.mu.RUnlock()
+	if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+		return tok, nil
+	}
+	if ref != "" {
+		return g.refreshAccessToken(ctx, tok)
+	}
+	return tok, nil
+}
+
+// classifyCode maps documented Guangya business error codes to standard storage sentinels.
+func classifyCode(code int, msg string) error {
+	switch code {
+	case 204:
+		return fmt.Errorf("%w: %s", storage.ErrSelfShare, msg)
+	case 166:
+		return fmt.Errorf("%w: %s", storage.ErrSensitiveFilename, msg)
+	default:
+		return fmt.Errorf("光鸭云盘接口错误（错误码 %d）：%s", code, msg)
+	}
+}
+
+func isSuccessCodeMsg(code int, msg string) bool {
+	if code != 0 {
+		return false
+	}
+	m := strings.TrimSpace(msg)
+	return m == "" || strings.EqualFold(m, "success")
+}
+
+// postOpenAPI handles legacy openapi_readonly requests.
+func (g *Driver) postOpenAPI(ctx context.Context, endpoint string, body any, out any) error {
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.openAPIBase+endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return storage.SanitizeNetErr(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("traceparent", storage.NewTraceparent())
+	g.mu.RLock()
+	tok := g.token
+	g.mu.RUnlock()
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return storage.SanitizeNetErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	var status struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+	}
+	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
+		msg := status.Message
+		if msg == "" {
+			msg = status.Msg
+		}
+		return classifyCode(status.Code, msg)
+	}
+	if out != nil {
+		return json.Unmarshal(rawResp, out)
+	}
+	return nil
+}
+
+// postAPI handles api_full authenticated requests with concurrent-safe 401 refresh.
+func (g *Driver) postAPI(ctx context.Context, endpoint string, body any, out any) error {
+	var code int
+	err := g.postAPIRaw(ctx, endpoint, body, out, &code, false)
+	return err
+}
+
+func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out any, outCode *int, allowCode156 bool) error {
+	raw, _ := json.Marshal(body)
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := g.ensureToken(ctx)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.apiBase+endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return storage.SanitizeNetErr(err)
+		}
+		g.applyAPIHeaders(req.Header, tok)
+		resp, err := g.client.Do(req)
+		if err != nil {
+			return storage.SanitizeNetErr(err)
+		}
+		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		var status struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Msg     string `json:"msg"`
+		}
+		parsed := json.Unmarshal(rawResp, &status) == nil
+		if outCode != nil && parsed {
+			*outCode = status.Code
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || (parsed && status.Code == 401)) && attempt == 0 {
+			g.mu.RLock()
+			hasRef := g.refresh != ""
+			g.mu.RUnlock()
+			if hasRef {
+				if _, rerr := g.refreshAccessToken(ctx, tok); rerr != nil {
+					return rerr
+				}
+				continue
+			}
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
+		}
+		if parsed && status.Code != 0 && !(allowCode156 && status.Code == 156) {
+			msg := status.Msg
+			if msg == "" {
+				msg = status.Message
+			}
+			return classifyCode(status.Code, msg)
+		}
+		if out != nil {
+			return json.Unmarshal(rawResp, out)
+		}
+		return nil
+	}
+	return errors.New("光鸭云盘鉴权失败，请检查令牌配置")
+}
+
+// postPublic posts unauthenticated requests for public share discovery.
+func (g *Driver) postPublic(ctx context.Context, endpoint string, body any, out any) error {
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.apiBase+endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return storage.SanitizeNetErr(err)
+	}
+	g.applyAPIHeaders(req.Header, "")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return storage.SanitizeNetErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("光鸭分享接口请求失败（HTTP %d）", resp.StatusCode)
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	var status struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+	}
+	if json.Unmarshal(rawResp, &status) == nil && status.Code != 0 {
+		msg := status.Msg
+		if msg == "" {
+			msg = status.Message
+		}
+		return classifyCode(status.Code, msg)
+	}
+	if out != nil {
+		return json.Unmarshal(rawResp, out)
+	}
+	return nil
+}
+
+// waitTaskDone polls /nd.bizuserres.s/v1/get_task_status for async move/copy/delete ops.
+func (g *Driver) waitTaskDone(ctx context.Context, taskID string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	for i := 0; i < 30; i++ {
+		var resp struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				Status int `json:"status"`
+			} `json:"data"`
+		}
+		if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/get_task_status", map[string]any{"taskId": taskID}, &resp); err != nil {
+			return err
+		}
+		// Observed status enum in OpenList: 2=done, 3=failed, 0/1=pending/running.
+		switch resp.Data.Status {
+		case 2:
+			return nil
+		case 3:
+			return fmt.Errorf("光鸭异步任务失败（taskId=%s）", taskID)
+		}
+		t := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	return fmt.Errorf("光鸭异步任务等待超时（taskId=%s）", taskID)
+}
+
+var reIllegalNameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
+
+// SanitizeSensitiveName gently renames filenames rejected by Guangya code=166
+// while keeping the title human-readable for media scraping.
+func SanitizeSensitiveName(name string) string {
+	cleaned := reIllegalNameChars.ReplaceAllString(strings.TrimSpace(name), "_")
+	ext := ""
+	if idx := strings.LastIndex(cleaned, "."); idx > 0 {
+		ext = cleaned[idx:]
+		cleaned = cleaned[:idx]
+	}
+	rs := []rune(cleaned)
+	if len(rs) >= 2 {
+		// Insert subtle separator between first two characters to avoid keyword block.
+		return string(rs[0]) + "_" + string(rs[1:]) + ext
+	}
+	return cleaned + "_safe" + ext
+}

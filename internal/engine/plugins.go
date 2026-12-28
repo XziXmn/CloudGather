@@ -325,7 +325,7 @@ func SanitizeRemoteFilename(ctx context.Context, drv storage.Driver, entry stora
 	if !cleanPlugin.Enabled || entry.IsDir {
 		return entry, false, nil
 	}
-	if storage.IsReadOnlyDriver(drv.Type()) {
+	if !storage.CapabilitiesOf(drv).CanWrite {
 		return entry, false, nil
 	}
 	fixed := SanitizeFilenameText(

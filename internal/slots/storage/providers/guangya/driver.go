@@ -1,0 +1,611 @@
+//go:build !no_guangya
+
+package guangya
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+)
+
+func init() {
+	desc := storage.DriverDescriptor{
+		ID:       "guangya",
+		Name:     "光鸭云盘",
+		Sub:      "支持 openapi_readonly 只读与 api_full 全能模式（读写/分享/离线/秒传）",
+		Auth:     "oauth",
+		ReadOnly: false,
+		Schema:   json.RawMessage(`[{"k":"auth_mode","label":"认证模式（openapi_readonly / api_full）","type":"text"},{"k":"host","label":"OpenAPI 地址（只读模式）","type":"text"},{"k":"api_base","label":"API 地址（全能模式，默认 api.guangyapan.com）","type":"text"},{"k":"account_base","label":"账号服务地址（默认 account.guangyapan.com）","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"refresh_token","label":"RefreshToken（可选，自动续期）","type":"password"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"device_id","label":"设备 ID（可选）","type":"text"},{"k":"root_path","label":"根路径","type":"text"}]`),
+	}
+	capsFn := func(cfg storage.DriverConfig) storage.Capabilities {
+		if strings.EqualFold(storage.ExtraStr(cfg.Extra, "auth_mode", modeReadOnly), modeFull) {
+			return storage.Capabilities{
+				CanWrite:       true,
+				CanShare:       true,
+				CanOffline:     true,
+				CanQuota:       true,
+				CanRapidUpload: true,
+				Mode:           modeFull,
+			}
+		}
+		return storage.Capabilities{Mode: modeReadOnly}
+	}
+	storage.RegisterDriverFactory("guangya", 60, desc, func(cfg storage.DriverConfig) (storage.Driver, error) {
+		return New(cfg), nil
+	}, capsFn)
+}
+
+func (g *Driver) Type() string { return "guangya" }
+
+func (g *Driver) Capabilities() storage.Capabilities {
+	if g.authMode == modeFull {
+		return storage.Capabilities{
+			CanWrite:       true,
+			CanShare:       true,
+			CanOffline:     true,
+			CanQuota:       true,
+			CanRapidUpload: true,
+			Mode:           modeFull,
+		}
+	}
+	return storage.Capabilities{Mode: modeReadOnly}
+}
+
+func (g *Driver) Ping(ctx context.Context) (int64, error) {
+	start := time.Now()
+	_, err := g.List(ctx, "/")
+	return storage.MaxInt64(1, time.Since(start).Milliseconds()), err
+}
+
+func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
+	const pageSize = 200
+	out := make([]storage.Entry, 0)
+	seenIDs := make(map[string]bool)
+	seenCursors := make(map[string]bool)
+	cursor := ""
+	for page := 1; page <= 50; page++ {
+		var resp struct {
+			Data struct {
+				Items []struct {
+					FileID     string `json:"file_id"`
+					Name       string `json:"name"`
+					Size       int64  `json:"size"`
+					IsDir      bool   `json:"is_dir"`
+					UpdatedAt  string `json:"updated_at"`
+					ModifyTime string `json:"modify_time"`
+					Thumb      string `json:"thumb_url"`
+				} `json:"items"`
+				NextCursor string `json:"next_cursor"`
+				Marker     string `json:"marker"`
+				HasMore    bool   `json:"has_more"`
+				Total      int    `json:"total"`
+			} `json:"data"`
+		}
+		payload := map[string]any{"parent_id": parentID, "page": page, "page_size": pageSize}
+		if cursor != "" {
+			payload["cursor"] = cursor
+			payload["marker"] = cursor
+		}
+		if err := g.postOpenAPI(ctx, "/openapi/v1/file/get_file_list", payload, &resp); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, it := range resp.Data.Items {
+			key := it.FileID + "|" + it.Name
+			if seenIDs[key] {
+				continue
+			}
+			seenIDs[key] = true
+			added++
+			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
+			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + it.Name)
+			if it.IsDir {
+				g.setCache(cacheKey, it.FileID)
+			}
+			mt := it.ModifyTime
+			if mt == "" {
+				mt = it.UpdatedAt
+			}
+			out = append(out, storage.Entry{
+				ID:       "gy_" + it.FileID,
+				FileID:   it.FileID,
+				Name:     it.Name,
+				Path:     childPath,
+				IsDir:    it.IsDir,
+				SizeByte: it.Size,
+				Size:     storage.FormatBytes(it.Size),
+				Mtime:    mt,
+				MtimeNs:  storage.ParseAnyTimeNs(mt),
+				ThumbURL: it.Thumb,
+				Kind:     storage.DetectKind(it.Name, it.IsDir),
+			})
+		}
+		nextCur := strings.TrimSpace(resp.Data.NextCursor)
+		if nextCur == "" {
+			nextCur = strings.TrimSpace(resp.Data.Marker)
+		}
+		if nextCur != "" {
+			if seenCursors[nextCur] {
+				return nil, errors.New("光鸭云盘分页游标重复，为防漏项已中止扫描")
+			}
+			seenCursors[nextCur] = true
+			cursor = nextCur
+			continue
+		}
+		if !resp.Data.HasMore && (resp.Data.Total <= 0 || len(out) >= resp.Data.Total) {
+			break
+		}
+		if len(resp.Data.Items) == 0 || (page > 1 && added == 0) {
+			break
+		}
+		if page == 50 {
+			return nil, errors.New("光鸭云盘目录条目过多（超过 50 页），为防漏项已中止扫描")
+		}
+	}
+	return out, nil
+}
+
+func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
+	const pageSize = 100
+	out := make([]storage.Entry, 0)
+	seen := make(map[string]bool)
+	for page := 0; page < 100; page++ {
+		var resp struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				Total int `json:"total"`
+				List  []struct {
+					FileID   string `json:"fileId"`
+					ParentID string `json:"parentId"`
+					FileName string `json:"fileName"`
+					FileSize int64  `json:"fileSize"`
+					ResType  int    `json:"resType"` // 2 = dir
+					CTime    int64  `json:"ctime"`
+					UTime    int64  `json:"utime"`
+				} `json:"list"`
+			} `json:"data"`
+		}
+		body := map[string]any{
+			"parentId": parentID,
+			"page":     page,
+			"pageSize": pageSize,
+			"orderBy":  0,
+			"sortType": 0,
+		}
+		if err := g.postAPI(ctx, "/userres/v1/file/get_file_list", body, &resp); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, it := range resp.Data.List {
+			key := it.FileID + "|" + it.FileName
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			added++
+			isDir := it.ResType == 2
+			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.FileName)
+			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + it.FileName)
+			if isDir {
+				g.setCache(cacheKey, it.FileID)
+			}
+			var mt string
+			var mtNs int64
+			if it.UTime > 0 {
+				t := time.Unix(it.UTime, 0)
+				mt = t.Format(time.RFC3339)
+				mtNs = t.UnixNano()
+			}
+			out = append(out, storage.Entry{
+				ID:       "gy_" + it.FileID,
+				FileID:   it.FileID,
+				Name:     it.FileName,
+				Path:     childPath,
+				IsDir:    isDir,
+				SizeByte: it.FileSize,
+				Size:     storage.FormatBytes(it.FileSize),
+				Mtime:    mt,
+				MtimeNs:  mtNs,
+				Kind:     storage.DetectKind(it.FileName, isDir),
+			})
+		}
+		if len(resp.Data.List) < pageSize || added == 0 {
+			break
+		}
+		if resp.Data.Total > 0 && len(out) >= resp.Data.Total {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (g *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
+	if g.authMode == modeFull {
+		return g.listByParentFullAPI(ctx, parentID, fullPath, relPath)
+	}
+	return g.listByParentOpenAPI(ctx, parentID, fullPath, relPath)
+}
+
+func (g *Driver) resolveDirID(ctx context.Context, relPath string) (string, error) {
+	full := storage.JoinRemote(g.root, relPath)
+	if full == "/" || full == "" {
+		return "", nil
+	}
+	if id, ok := g.getCache(full); ok {
+		return id, nil
+	}
+	curID := ""
+	curPath := "/"
+	for _, seg := range strings.Split(strings.Trim(full, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
+		if cached, ok := g.getCache(nextPath); ok {
+			curID = cached
+			curPath = nextPath
+			continue
+		}
+		items, err := g.listByParentID(ctx, curID, curPath, curPath)
+		if err != nil {
+			return "", err
+		}
+		found := ""
+		for _, it := range items {
+			if it.IsDir && it.Name == seg {
+				found = it.FileID
+				break
+			}
+		}
+		if found == "" {
+			return "", fmt.Errorf("光鸭云盘目录不存在：%s", nextPath)
+		}
+		g.setCache(nextPath, found)
+		curID = found
+		curPath = nextPath
+	}
+	return curID, nil
+}
+
+// EnsureDir creates missing nested directories in api_full mode and returns the final directory ID.
+func (g *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) {
+	if g.authMode != modeFull {
+		return "", errors.New("光鸭云盘 openapi_readonly 模式不支持创建目录")
+	}
+	full := storage.JoinRemote(g.root, relPath)
+	if full == "/" || full == "" {
+		return "", nil
+	}
+	if id, ok := g.getCache(full); ok {
+		return id, nil
+	}
+	curID := ""
+	curPath := "/"
+	for _, seg := range strings.Split(strings.Trim(full, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
+		if cached, ok := g.getCache(nextPath); ok {
+			curID = cached
+			curPath = nextPath
+			continue
+		}
+		items, err := g.listByParentFullAPI(ctx, curID, curPath, curPath)
+		if err != nil {
+			return "", err
+		}
+		found := ""
+		for _, it := range items {
+			if it.IsDir && it.Name == seg {
+				found = it.FileID
+				break
+			}
+		}
+		if found == "" {
+			var cr struct {
+				Data struct {
+					FileID string `json:"fileId"`
+				} `json:"data"`
+			}
+			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/create_dir", map[string]any{
+				"parentId": curID,
+				"dirName":  seg,
+			}, &cr); err != nil {
+				return "", err
+			}
+			found = cr.Data.FileID
+		}
+		g.setCache(nextPath, found)
+		curID = found
+		curPath = nextPath
+	}
+	return curID, nil
+}
+
+func (g *Driver) List(ctx context.Context, relPath string) ([]storage.Entry, error) {
+	cleanRel, err := storage.ValidateRemotePath(relPath, true)
+	if err != nil {
+		return nil, err
+	}
+	parentID, err := g.resolveDirID(ctx, cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	return g.listByParentID(ctx, parentID, storage.JoinRemote(g.root, cleanRel), cleanRel)
+}
+
+func (g *Driver) Mkdir(ctx context.Context, relPath string) error {
+	if g.authMode != modeFull {
+		return errors.New("光鸭云盘目前处于 openapi_readonly 模式，仅支持只读访问")
+	}
+	cleanRel, err := storage.ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	parentID, err := g.resolveDirID(ctx, path.Dir(cleanRel))
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Data struct {
+			FileID string `json:"fileId"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/create_dir", map[string]any{
+		"parentId": parentID,
+		"dirName":  path.Base(cleanRel),
+	}, &out); err != nil {
+		return err
+	}
+	if out.Data.FileID != "" {
+		g.setCache(storage.JoinRemote(g.root, cleanRel), out.Data.FileID)
+	}
+	return nil
+}
+
+func (g *Driver) Rename(ctx context.Context, relPath, newName string) error {
+	if g.authMode != modeFull {
+		return errors.New("光鸭云盘目前处于 openapi_readonly 模式，仅支持只读访问")
+	}
+	if err := storage.ValidateSafeFilename(newName); err != nil {
+		return err
+	}
+	cleanRel, err := storage.ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	st, err := g.Stat(ctx, cleanRel)
+	if err != nil || st.FileID == "" {
+		return fmt.Errorf("光鸭云盘未找到目标：%s", cleanRel)
+	}
+	if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
+		"fileId":  st.FileID,
+		"newName": newName,
+	}, nil); err != nil {
+		return err
+	}
+	g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanRel))
+	return nil
+}
+
+func (g *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
+	if g.authMode != modeFull {
+		return errors.New("光鸭云盘目前处于 openapi_readonly 模式，仅支持只读访问")
+	}
+	cleanSrc, err := storage.ValidateRemotePath(srcRel, false)
+	if err != nil {
+		return err
+	}
+	cleanDst, err := storage.ValidateRemotePath(dstDirRel, true)
+	if err != nil {
+		return err
+	}
+	if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
+		return errors.New("不能将目录移动到自身或其子目录内")
+	}
+	st, err := g.Stat(ctx, cleanSrc)
+	if err != nil || st.FileID == "" {
+		return fmt.Errorf("光鸭云盘未找到源文件：%s", cleanSrc)
+	}
+	dstID, err := g.resolveDirID(ctx, cleanDst)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Data struct {
+			TaskID string `json:"taskId"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/move_file", map[string]any{
+		"fileIds":  []string{st.FileID},
+		"parentId": dstID,
+	}, &out); err != nil {
+		return err
+	}
+	if err := g.waitTaskDone(ctx, out.Data.TaskID); err != nil {
+		return err
+	}
+	g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanSrc))
+	return nil
+}
+
+func (g *Driver) Remove(ctx context.Context, relPaths []string) error {
+	if g.authMode != modeFull {
+		return errors.New("光鸭云盘目前处于 openapi_readonly 模式，仅支持只读访问")
+	}
+	if err := storage.ValidateRemovePaths(relPaths); err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(relPaths))
+	cleanPaths := make([]string, 0, len(relPaths))
+	for _, rp := range relPaths {
+		cp, err := storage.ValidateRemotePath(rp, false)
+		if err != nil {
+			return err
+		}
+		st, err := g.Stat(ctx, cp)
+		if err != nil || st.FileID == "" {
+			return fmt.Errorf("光鸭云盘未找到待删除文件：%s", cp)
+		}
+		ids = append(ids, st.FileID)
+		cleanPaths = append(cleanPaths, cp)
+	}
+	// delete_file moves regular files/dirs to recycle bin (never permanently deletes).
+	var out struct {
+		Data struct {
+			TaskID string `json:"taskId"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+		"fileIds": ids,
+	}, &out); err != nil {
+		return err
+	}
+	if err := g.waitTaskDone(ctx, out.Data.TaskID); err != nil {
+		return err
+	}
+	for _, cp := range cleanPaths {
+		g.invalidateCachePrefix(storage.JoinRemote(g.root, cp))
+	}
+	return nil
+}
+
+func (g *Driver) Stat(ctx context.Context, relPath string) (storage.Entry, error) {
+	cleanRel, err := storage.ValidateRemotePath(relPath, true)
+	if err != nil {
+		return storage.Entry{}, err
+	}
+	if cleanRel == "/" {
+		return storage.Entry{FileID: "", Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
+	}
+	parentItems, err := g.List(ctx, path.Dir(cleanRel))
+	if err != nil {
+		return storage.Entry{}, err
+	}
+	base := path.Base(cleanRel)
+	for _, it := range parentItems {
+		if it.Name == base {
+			return it, nil
+		}
+	}
+	return storage.Entry{}, os.ErrNotExist
+}
+
+func (g *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
+	u, _, err := g.ResolveDirectURL(ctx, relPath, "")
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, storage.SanitizeNetErr(err)
+	}
+	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
+	resp, err := g.streamClient.Do(req)
+	if err != nil {
+		return nil, 0, storage.SanitizeNetErr(err)
+	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close()
+		return nil, 0, fmt.Errorf("光鸭云盘下载失败（HTTP %d）", resp.StatusCode)
+	}
+	return resp.Body, resp.ContentLength, nil
+}
+
+func (g *Driver) WriteStream(_ context.Context, _ string, _ int64, _ io.Reader, _ bool) (storage.Entry, error) {
+	return storage.Entry{}, errors.New("安全策略：光鸭云盘禁止自动本地实传（保护月度高速上传额度），请改用分享转存、秒传探测或磁力离线")
+}
+
+func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	if fileID == "" {
+		if st, err := g.Stat(ctx, relPath); err == nil && st.FileID != "" {
+			fileID = st.FileID
+		}
+	}
+	if fileID == "" {
+		return "", 0, fmt.Errorf("光鸭云盘未找到对应文件 ID：%s", relPath)
+	}
+	if g.authMode == modeFull {
+		var resp struct {
+			Data struct {
+				SignedURL   string `json:"signedURL"`
+				DownloadURL string `json:"downloadUrl"`
+			} `json:"data"`
+		}
+		if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/get_res_download_url", map[string]any{"fileId": fileID}, &resp); err != nil {
+			return "", 0, fmt.Errorf("光鸭云盘获取直链失败：%w", err)
+		}
+		u := strings.TrimSpace(resp.Data.SignedURL)
+		if u == "" {
+			u = strings.TrimSpace(resp.Data.DownloadURL)
+		}
+		if u == "" {
+			return "", 0, errors.New("光鸭云盘未返回有效直链")
+		}
+		return u, 10 * time.Minute, nil
+	}
+	var lastErr error
+	for _, ep := range []string{"/openapi/v1/file/get_res_download_url", "/openapi/v1/file/get_vod_download_url"} {
+		var resp struct {
+			Data struct {
+				URL string `json:"download_url"`
+			} `json:"data"`
+		}
+		if err := g.postOpenAPI(ctx, ep, map[string]any{"file_id": fileID}, &resp); err == nil && resp.Data.URL != "" {
+			return resp.Data.URL, 10 * time.Minute, nil
+		} else if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return "", 0, fmt.Errorf("光鸭云盘获取直链失败：%w", lastErr)
+	}
+	return "", 0, errors.New("光鸭云盘未返回有效下载或点播直链")
+}
+
+// GetQuota queries storage space usage in api_full mode.
+func (g *Driver) GetQuota(ctx context.Context) (storage.QuotaInfo, error) {
+	if g.authMode != modeFull {
+		return storage.QuotaInfo{}, storage.ErrNotSupported
+	}
+	var resp struct {
+		Data struct {
+			TotalSpaceSize int64 `json:"totalSpaceSize"`
+			UsedSpaceSize  int64 `json:"usedSpaceSize"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/assets/v1/get_assets", map[string]any{}, &resp); err != nil {
+		return storage.QuotaInfo{}, err
+	}
+	free := resp.Data.TotalSpaceSize - resp.Data.UsedSpaceSize
+	if free < 0 {
+		free = 0
+	}
+	return storage.QuotaInfo{
+		TotalBytes:      resp.Data.TotalSpaceSize,
+		UsedBytes:       resp.Data.UsedSpaceSize,
+		FreeBytes:       free,
+		UploadLimitNote: "光鸭高速上传额度约 1TB/月，订阅仅允许分享转存/秒传/离线",
+		CheckedAt:       time.Now(),
+	}, nil
+}
+
+var (
+	_ storage.Driver             = (*Driver)(nil)
+	_ storage.CapabilityReporter = (*Driver)(nil)
+	_ storage.ShareDriver        = (*Driver)(nil)
+	_ storage.OfflineDriver      = (*Driver)(nil)
+	_ storage.QuotaDriver        = (*Driver)(nil)
+	_ storage.RapidUploadDriver  = (*Driver)(nil)
+)

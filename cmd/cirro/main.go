@@ -19,6 +19,7 @@ import (
 
 	"github.com/XziXmn/CloudGather/v2/internal/api"
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	_ "github.com/XziXmn/CloudGather/v2/internal/slots/storage/providers/all"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 	"github.com/XziXmn/CloudGather/v2/web"
 )

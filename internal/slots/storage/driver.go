@@ -43,9 +43,37 @@ type DriverDescriptor struct {
 	Schema   json.RawMessage `json:"schema"`
 }
 
-// IsReadOnlyDriver reports whether a driver type does not support write/rename/delete operations.
+// IsReadOnlyDriver reports whether a driver type defaults to read-only when no instance config is available.
+// Prefer DriverCapabilities(s) or CapabilitiesOf(drv) for accurate runtime capability checks.
 func IsReadOnlyDriver(driverType string) bool {
-	return driverType == "guangya"
+	if !HasDriver(driverType) {
+		return driverType == "guangya"
+	}
+	return !CapabilitiesForConfig(DriverConfig{DriverType: driverType}).CanWrite
+}
+
+// ConfigFromStorage converts a store.Storage into a decoupled DriverConfig.
+func ConfigFromStorage(s store.Storage, onPersist TokenPersistFunc) DriverConfig {
+	return DriverConfig{
+		StorageID:      s.ID,
+		DriverType:     s.DriverType,
+		RootPath:       s.Config.RootPath,
+		Host:           s.Config.Host,
+		Username:       s.Config.Username,
+		Password:       s.Config.Password,
+		Token:          s.Config.Token,
+		MountFile:      s.Config.MountFile,
+		MountGuard:     s.MountGuard,
+		TimeoutSec:     s.Config.TimeoutSec,
+		PublicURL:      s.Config.PublicURL,
+		Extra:          s.Config.Extra,
+		OnTokenPersist: onPersist,
+	}
+}
+
+// DriverCapabilities returns the live capability matrix for a stored connection.
+func DriverCapabilities(s store.Storage) Capabilities {
+	return CapabilitiesForConfig(ConfigFromStorage(s, nil))
 }
 
 // Driver is the unified storage backend interface.
@@ -63,34 +91,19 @@ type Driver interface {
 	ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error)
 }
 
-// ListDrivers returns the 6 kept storage driver descriptors (base + 123pan + guangya).
+// ListDrivers returns all registered storage driver descriptors in deterministic order.
 func ListDrivers() []DriverDescriptor {
-	return []DriverDescriptor{
-		{ID: "local", Name: "本地存储", Sub: "支持实时监听与防掉盘保护", Auth: "form", Schema: json.RawMessage(`[{"k":"root_path","label":"根目录路径","type":"text"},{"k":"mount_file","label":"挂载标识文件（可选）","type":"text"}]`)},
-		{ID: "openlist", Name: "OpenList", Sub: "支持账密自动登录与令牌，转接各类网盘", Auth: "form", Schema: json.RawMessage(`[{"k":"host","label":"服务地址","type":"text"},{"k":"username","label":"用户名（与令牌二选一）","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"token","label":"访问令牌（可选）","type":"password"},{"k":"public_url","label":"外网直链地址（可选）","type":"text"},{"k":"root_path","label":"根路径","type":"text"}]`)},
-		{ID: "webdav", Name: "WebDAV", Sub: "支持代理解析 / 直链模式", Auth: "form", Schema: json.RawMessage(`[{"k":"host","label":"服务地址","type":"text"},{"k":"username","label":"用户名","type":"text"},{"k":"password","label":"密码","type":"password"},{"k":"root_path","label":"根路径","type":"text"},{"k":"strm_mode","label":"STRM 模式（proxy 代理解析 / direct 直链）","type":"text"}]`)},
-		{ID: "pan123_oauth", Name: "123 云盘第三方挂载", Sub: "官方 OAuth2 授权，免开发者包", Auth: "oauth", Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"token","label":"OAuth AccessToken","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
-		{ID: "pan123", Name: "123 云盘开发者", Sub: "填写开放平台密钥，自动刷新令牌", Auth: "oauth", Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"client_secret","label":"Client Secret（可选）","type":"password"},{"k":"token","label":"AccessToken（可选）","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
-		{ID: "guangya", Name: "光鸭云盘", Sub: "官方授权直链播放（只读）", Auth: "oauth", ReadOnly: true, Schema: json.RawMessage(`[{"k":"host","label":"接口地址","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"root_path","label":"根路径","type":"text"}]`)},
-	}
+	return RegisteredDescriptors()
 }
 
-// OpenDriver instantiates the right driver for a stored connection.
+// OpenDriver instantiates the registered driver for a stored connection.
 func OpenDriver(s store.Storage) (Driver, error) {
-	switch s.DriverType {
-	case "local":
-		return NewLocalDriver(s.Config.RootPath, s.MountGuard, s.Config.MountFile), nil
-	case "openlist":
-		return NewOpenListDriver(s.Config), nil
-	case "webdav":
-		return NewWebDAVDriver(s.Config), nil
-	case "pan123", "pan123_oauth":
-		return NewPan123Driver(s.Config), nil
-	case "guangya":
-		return NewGuangyaDriver(s.Config), nil
-	default:
-		return nil, fmt.Errorf("当前版本仅支持 本地/OpenList/WebDAV/123 云盘/光鸭云盘，不支持驱动：%s", s.DriverType)
-	}
+	return OpenDriverWithPersist(s, nil)
+}
+
+// OpenDriverWithPersist instantiates a registered driver with an optional token refresh callback.
+func OpenDriverWithPersist(s store.Storage, onPersist TokenPersistFunc) (Driver, error) {
+	return OpenDriverWithConfig(ConfigFromStorage(s, onPersist))
 }
 
 // ValidateSafeFilename rejects empty names, dot segments, slashes, Windows illegal chars, and control characters.

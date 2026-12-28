@@ -26,6 +26,7 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/mcp"
 	"github.com/XziXmn/CloudGather/v2/internal/mediawarp"
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	_ "github.com/XziXmn/CloudGather/v2/internal/slots/storage/providers/all"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
@@ -766,6 +767,15 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v2/storages/")
 	parts := strings.Split(rest, "/")
 	id := parts[0]
+	if len(parts) == 2 && parts[1] == "capabilities" && r.Method == http.MethodGet {
+		st, err := s.DB.GetStorage(id, true)
+		if err != nil {
+			writeResult(w, nil, err)
+			return
+		}
+		writeJSON(w, 200, storage.DriverCapabilities(st))
+		return
+	}
 	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
 		st, err := s.DB.GetStorage(id, true)
 		if err != nil {
@@ -809,12 +819,37 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(405)
 }
 
+func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
+	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
+		cur, err := s.DB.GetStorage(storageID, true)
+		if err != nil {
+			return err
+		}
+		if accessToken != "" {
+			cur.Config.Token = accessToken
+		}
+		if refreshToken != "" || len(extraPatch) > 0 {
+			if cur.Config.Extra == nil {
+				cur.Config.Extra = make(map[string]any)
+			}
+			if refreshToken != "" {
+				cur.Config.Extra["refresh_token"] = refreshToken
+			}
+			for k, v := range extraPatch {
+				cur.Config.Extra[k] = v
+			}
+		}
+		_, err = s.DB.SaveStorage(cur)
+		return err
+	}
+}
+
 func (s *Server) openDriverByID(id string) (storage.Driver, error) {
 	st, err := s.DB.GetStorage(id, true)
 	if err != nil {
 		return nil, err
 	}
-	return storage.OpenDriver(st)
+	return storage.OpenDriverWithPersist(st, s.makeTokenPersistFunc(id))
 }
 
 func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {

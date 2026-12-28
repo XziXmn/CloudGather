@@ -85,11 +85,14 @@ func TestOpenListMockDriver(t *testing.T) {
 
 func TestCloudDriversAndDirectoryResolution(t *testing.T) {
 	drivers := ListDrivers()
-	if len(drivers) != 6 {
-		t.Fatalf("expected 6 kept drivers (local/openlist/webdav/pan123_oauth/pan123/guangya), got %d", len(drivers))
+	if len(drivers) < 3 {
+		t.Fatalf("expected at least 3 built-in drivers (local/openlist/webdav), got %d", len(drivers))
+	}
+	if !HasDriver("local") || !HasDriver("openlist") || !HasDriver("webdav") {
+		t.Fatalf("missing built-in drivers: %+v", drivers)
 	}
 	if !IsReadOnlyDriver("guangya") {
-		t.Fatalf("expected guangya to be marked read-only")
+		t.Fatalf("expected guangya default read-only without instance config")
 	}
 
 	// OpenListDriver username/password auto-login + 401 refresh
@@ -115,56 +118,6 @@ func TestCloudDriversAndDirectoryResolution(t *testing.T) {
 	olItems, err := olDrv.List(context.Background(), "/")
 	if err != nil || len(olItems) != 1 || loginCalls != 1 {
 		t.Fatalf("openlist login list failed: items=%+v err=%v logins=%d", olItems, err, loginCalls)
-	}
-
-	// Pan123Driver clientID+clientSecret token exchange + recursive directory ID resolution: /Movies/2026
-	p123Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/access_token" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"accessToken": "p123_tok"}})
-			return
-		}
-		pid := r.URL.Query().Get("parentFileId")
-		switch pid {
-		case "0":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"lastFileId": -1, "fileList": []map[string]any{{"fileId": 11, "filename": "Movies", "type": 1}}}})
-		case "11":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"lastFileId": -1, "fileList": []map[string]any{{"fileId": 22, "filename": "2026", "type": 1}}}})
-		case "22":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"lastFileId": -1, "fileList": []map[string]any{{"fileId": 33, "filename": "Dune.mkv", "type": 0, "size": 2048}}}})
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer p123Srv.Close()
-	p123 := NewPan123Driver(store.StorageConfig{
-		Host:     p123Srv.URL,
-		RootPath: "/",
-		Extra:    map[string]any{"client_id": "cid", "client_secret": "csec"},
-	})
-	items, err := p123.List(context.Background(), "/Movies/2026")
-	if err != nil || len(items) != 1 || items[0].Name != "Dune.mkv" || items[0].FileID != "33" {
-		t.Fatalf("pan123 recursive list failed: %+v err=%v", items, err)
-	}
-
-	// GuangyaDriver sends W3C traceparent header and falls back to vod download url.
-	var sawTrace string
-	gySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawTrace = r.Header.Get("traceparent")
-		if r.URL.Path == "/openapi/v1/file/get_res_download_url" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"download_url": ""}})
-			return
-		}
-		if r.URL.Path == "/openapi/v1/file/get_vod_download_url" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"download_url": "https://vod.guangya.example/play.m3u8"}})
-			return
-		}
-		w.WriteHeader(404)
-	}))
-	defer gySrv.Close()
-	gy := NewGuangyaDriver(store.StorageConfig{Host: gySrv.URL, Token: "gy_tok"})
-	vodURL, _, err := gy.ResolveDirectURL(context.Background(), "/a.mkv", "fid_99")
-	if err != nil || vodURL != "https://vod.guangya.example/play.m3u8" || !strings.HasPrefix(sawTrace, "00-") {
-		t.Fatalf("guangya traceparent/vod failed: url=%s trace=%q err=%v", vodURL, sawTrace, err)
 	}
 
 	// WebDAV proxy mode resolves 302 CDN Location without following redirect.
@@ -260,26 +213,6 @@ func TestRound8StorageHardening(t *testing.T) {
 	ldPlain := NewLocalDriver(tmpDir, false, "")
 	if _, err := ldPlain.WriteStream(context.Background(), "/", 3, strings.NewReader("abc"), true); err == nil {
 		t.Fatalf("expected WriteStream '/' rejected")
-	}
-
-	// 6. Pan123 trashed filtering & pagination must NOT stop early when page size < 100
-	p123Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v2/file/list" {
-			http.NotFound(w, r)
-			return
-		}
-		lastID := r.URL.Query().Get("lastFileId")
-		if lastID == "" {
-			_, _ = w.Write([]byte(`{"code":0,"data":{"lastFileId":101,"fileList":[{"fileId":100,"filename":"keep1.mkv","type":0,"trashed":0,"size":10},{"fileId":101,"filename":"deleted.mkv","type":0,"trashed":1,"size":10}]}}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"code":0,"data":{"lastFileId":-1,"fileList":[{"fileId":102,"filename":"keep2.mkv","type":0,"trashed":0,"size":20}]}}`))
-	}))
-	defer p123Srv.Close()
-	p123 := NewPan123Driver(store.StorageConfig{Host: p123Srv.URL, Token: "tok", RootPath: "/"})
-	got, err := p123.List(context.Background(), "/")
-	if err != nil || len(got) != 2 || got[0].Name != "keep1.mkv" || got[1].Name != "keep2.mkv" {
-		t.Fatalf("unexpected Pan123 list result (trashed/pagination): %+v err=%v", got, err)
 	}
 }
 

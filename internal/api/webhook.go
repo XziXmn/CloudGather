@@ -647,7 +647,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			st, err := s.DB.GetStorage(best.SrcStorage, true)
 			if err != nil {
 				failedTargets = append(failedTargets, "存储不存在")
-			} else if storage.IsReadOnlyDriver(st.DriverType) {
+			} else if !storage.DriverCapabilities(st).CanWrite {
 				failedTargets = append(failedTargets, "源存储为只读驱动，跳过删除")
 			} else if drv, err := storage.OpenDriver(st); err != nil {
 				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))

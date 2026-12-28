@@ -1,0 +1,224 @@
+//go:build !no_guangya
+
+package guangya
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+)
+
+func (g *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.OfflineResolveResult, error) {
+	if g.authMode != modeFull {
+		return storage.OfflineResolveResult{}, storage.ErrNotSupported
+	}
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return storage.OfflineResolveResult{}, errors.New("离线链接不能为空")
+	}
+	var resp struct {
+		Data struct {
+			ResType   int    `json:"resType"`
+			URL       string `json:"url"`
+			BTResInfo *struct {
+				FileName string `json:"fileName"`
+				Subfiles []struct {
+					FileName  string `json:"fileName"`
+					FileIndex *int   `json:"fileIndex"`
+					FileSize  int64  `json:"fileSize"`
+				} `json:"subfiles"`
+			} `json:"btResInfo"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/cloudcollection/v1/resolve_res", map[string]any{"url": u}, &resp); err != nil {
+		return storage.OfflineResolveResult{}, err
+	}
+	res := storage.OfflineResolveResult{
+		ResolvedURL: strings.TrimSpace(resp.Data.URL),
+		ResType:     strconv.Itoa(resp.Data.ResType),
+	}
+	if res.ResolvedURL == "" {
+		res.ResolvedURL = u
+	}
+	if resp.Data.BTResInfo != nil {
+		res.Title = strings.TrimSpace(resp.Data.BTResInfo.FileName)
+		for i, sf := range resp.Data.BTResInfo.Subfiles {
+			idx := i
+			if sf.FileIndex != nil {
+				idx = *sf.FileIndex
+			}
+			res.Files = append(res.Files, storage.OfflineFileItem{
+				Index: idx,
+				Name:  sf.FileName,
+				Size:  sf.FileSize,
+			})
+			res.RecommendIndexes = append(res.RecommendIndexes, idx)
+		}
+	}
+	return res, nil
+}
+
+func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreateRequest) (storage.OfflineTask, error) {
+	if g.authMode != modeFull {
+		return storage.OfflineTask{}, storage.ErrNotSupported
+	}
+	targetURL := strings.TrimSpace(req.URL)
+	if targetURL == "" {
+		return storage.OfflineTask{}, errors.New("离线任务 URL 不能为空")
+	}
+	parentID, err := g.EnsureDir(ctx, req.DstDirRel)
+	if err != nil {
+		return storage.OfflineTask{}, err
+	}
+	body := map[string]any{
+		"url":      targetURL,
+		"parentId": parentID,
+	}
+	if nm := strings.TrimSpace(req.NewName); nm != "" {
+		body["newName"] = nm
+	}
+	if len(req.FileIndexes) > 0 {
+		body["fileIndexes"] = req.FileIndexes
+	}
+	if rt, err := strconv.Atoi(strings.TrimSpace(req.ResType)); err == nil && req.ResType != "" {
+		body["resType"] = rt
+	}
+	var resp struct {
+		Data struct {
+			TaskID string `json:"taskId"`
+			URL    string `json:"url"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/cloudcollection/v1/create_task", body, &resp); err != nil {
+		return storage.OfflineTask{}, err
+	}
+	tid := strings.TrimSpace(resp.Data.TaskID)
+	if tid == "" {
+		return storage.OfflineTask{}, errors.New("光鸭创建离线任务返回空 taskId")
+	}
+	return storage.OfflineTask{
+		TaskID:    tid,
+		Name:      req.NewName,
+		URL:       targetURL,
+		Status:    "pending",
+		Progress:  0,
+		ParentID:  parentID,
+		UpdatedAt: time.Now().Format(time.RFC3339),
+	}, nil
+}
+
+func mapOfflineStatus(s int) string {
+	switch s {
+	case 0:
+		return "pending"
+	case 1:
+		return "running"
+	case 2:
+		return "completed"
+	case 3:
+		return "failed"
+	case 4:
+		return "deleted"
+	default:
+		return "running"
+	}
+}
+
+func (g *Driver) queryOfflineTasks(ctx context.Context, taskIDs []string, page, pageSize int) ([]storage.OfflineTask, bool, error) {
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 50
+	}
+	body := map[string]any{
+		"page":     page,
+		"pageSize": pageSize,
+	}
+	if len(taskIDs) > 0 {
+		body["taskIds"] = taskIDs
+	} else {
+		body["status"] = []int{0, 1, 2, 3}
+	}
+	var resp struct {
+		Data struct {
+			Total  int    `json:"total"`
+			Cursor string `json:"cursor"`
+			List   []struct {
+				TaskID     string `json:"taskId"`
+				FileName   string `json:"fileName"`
+				Status     int    `json:"status"`
+				CreateTime int64  `json:"createTime"`
+				Res        string `json:"res"`
+				Progress   int    `json:"progress"`
+				FileID     string `json:"fileId"`
+			} `json:"list"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/cloudcollection/v1/list_task", body, &resp); err != nil {
+		return nil, false, err
+	}
+	out := make([]storage.OfflineTask, 0, len(resp.Data.List))
+	for _, it := range resp.Data.List {
+		ut := ""
+		if it.CreateTime > 0 {
+			ut = time.Unix(it.CreateTime, 0).Format(time.RFC3339)
+		}
+		out = append(out, storage.OfflineTask{
+			TaskID:    it.TaskID,
+			Name:      it.FileName,
+			URL:       it.Res,
+			Status:    mapOfflineStatus(it.Status),
+			Progress:  it.Progress,
+			FileID:    it.FileID,
+			UpdatedAt: ut,
+		})
+	}
+	hasMore := resp.Data.Cursor != "" || (resp.Data.Total > 0 && (page+1)*pageSize < resp.Data.Total)
+	return out, hasMore, nil
+}
+
+func (g *Driver) ListOfflineTasks(ctx context.Context, page, pageSize int) ([]storage.OfflineTask, bool, error) {
+	if g.authMode != modeFull {
+		return nil, false, storage.ErrNotSupported
+	}
+	if page < 0 {
+		page = 0
+	}
+	return g.queryOfflineTasks(ctx, nil, page, pageSize)
+}
+
+func (g *Driver) GetOfflineTask(ctx context.Context, taskID string) (storage.OfflineTask, error) {
+	if g.authMode != modeFull {
+		return storage.OfflineTask{}, storage.ErrNotSupported
+	}
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return storage.OfflineTask{}, errors.New("taskID 不能为空")
+	}
+	items, _, err := g.queryOfflineTasks(ctx, []string{tid}, 0, 10)
+	if err != nil {
+		return storage.OfflineTask{}, err
+	}
+	for _, it := range items {
+		if it.TaskID == tid {
+			return it, nil
+		}
+	}
+	return storage.OfflineTask{}, fmt.Errorf("未找到光鸭离线任务：%s", tid)
+}
+
+func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, deleteFiles bool) error {
+	if g.authMode != modeFull {
+		return storage.ErrNotSupported
+	}
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	return g.postAPI(ctx, "/cloudcollection/v2/delete_task", map[string]any{
+		"taskIds":    taskIDs,
+		"deleteFile": deleteFiles,
+	}, nil)
+}

@@ -1,0 +1,283 @@
+//go:build !no_guangya
+
+package guangya
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+)
+
+var reGuangyaShareURL = regexp.MustCompile(`(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)`)
+
+const shareSaveBatchSize = 100
+
+func (g *Driver) ParseShareURL(rawURL, passCode string) (storage.ShareRef, error) {
+	uStr := strings.TrimSpace(rawURL)
+	m := reGuangyaShareURL.FindStringSubmatch(uStr)
+	if len(m) != 2 {
+		return storage.ShareRef{}, fmt.Errorf("无效的光鸭分享链接：%s", uStr)
+	}
+	code := strings.TrimSpace(passCode)
+	if code == "" {
+		if pu, err := url.Parse(uStr); err == nil {
+			q := pu.Query()
+			if c := strings.TrimSpace(q.Get("code")); c != "" {
+				code = c
+			} else if p := strings.TrimSpace(q.Get("pwd")); p != "" {
+				code = p
+			}
+		}
+	}
+	return storage.ShareRef{
+		Provider:  "guangya",
+		RawURL:    uStr,
+		ShareID:   m[1],
+		PassCode:  code,
+		ShareCode: code,
+	}, nil
+}
+
+func (g *Driver) getShareAccessToken(ctx context.Context, ref storage.ShareRef) (string, error) {
+	var resp struct {
+		Data struct {
+			AccessToken string `json:"accessToken"`
+		} `json:"data"`
+	}
+	err := g.postPublic(ctx, "/userres/v1/get_share_access_token", map[string]any{
+		"shareId": ref.ShareID,
+		"code":    ref.PassCode,
+	}, &resp)
+	if err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(resp.Data.AccessToken)
+	if tok == "" {
+		return "", storage.ErrShareExpired
+	}
+	return tok, nil
+}
+
+type shareListPageResp struct {
+	Data struct {
+		Total int `json:"total"`
+		List  []struct {
+			FileID   string `json:"fileId"`
+			ParentID string `json:"parentId"`
+			FileName string `json:"fileName"`
+			FileSize int64  `json:"fileSize"`
+			ResType  int    `json:"resType"` // 2 = dir
+			UTime    int64  `json:"utime"`
+		} `json:"list"`
+	} `json:"data"`
+}
+
+func (g *Driver) listShareFolder(ctx context.Context, accessToken, parentID string, page, pageSize int) (shareListPageResp, error) {
+	var resp shareListPageResp
+	err := g.postPublic(ctx, "/userres/v1/get_share_page_files_list", map[string]any{
+		"accessToken": accessToken,
+		"parentId":    parentID,
+		"page":        page,
+		"pageSize":    pageSize,
+		"orderBy":     0,
+		"sortType":    0,
+	}, &resp)
+	return resp, err
+}
+
+func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts storage.ShareListOptions) (storage.ShareListResult, error) {
+	if g.authMode != modeFull {
+		return storage.ShareListResult{}, storage.ErrNotSupported
+	}
+	if ref.ShareID == "" {
+		return storage.ShareListResult{}, errors.New("缺少光鸭 shareId")
+	}
+	pageSize := opts.PageSize
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 100
+	}
+	maxItems := opts.MaxItems
+	if maxItems <= 0 {
+		maxItems = 2000
+	}
+	maxDepth := opts.MaxDepth
+	if maxDepth < 0 {
+		maxDepth = 0
+	}
+	accTok, err := g.getShareAccessToken(ctx, ref)
+	if err != nil {
+		return storage.ShareListResult{}, err
+	}
+
+	var out storage.ShareListResult
+	type node struct {
+		parentID string
+		prefix   string
+		depth    int
+	}
+	startPage := 0
+	if c := strings.TrimSpace(opts.Cursor); c != "" {
+		if n, perr := strconv.Atoi(c); perr == nil && n >= 0 {
+			startPage = n
+		}
+	}
+	queue := []node{{parentID: opts.ParentID, prefix: "", depth: 0}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		page := 0
+		if cur.depth == 0 {
+			page = startPage
+		}
+		for ; page < 100; page++ {
+			resp, err := g.listShareFolder(ctx, accTok, cur.parentID, page, pageSize)
+			if err != nil {
+				return out, err
+			}
+			for _, it := range resp.Data.List {
+				if len(out.Entries) >= maxItems {
+					out.Truncated = true
+					return out, nil
+				}
+				isDir := it.ResType == 2
+				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+it.FileName, "/"))
+				mt := ""
+				if it.UTime > 0 {
+					mt = time.Unix(it.UTime, 0).Format(time.RFC3339)
+				}
+				out.Entries = append(out.Entries, storage.ShareEntry{
+					FileID:   it.FileID,
+					ParentID: it.ParentID,
+					Name:     it.FileName,
+					RelPath:  rel,
+					IsDir:    isDir,
+					SizeByte: it.FileSize,
+					Mtime:    mt,
+				})
+				if isDir && maxDepth > 0 && cur.depth < maxDepth {
+					queue = append(queue, node{parentID: it.FileID, prefix: rel, depth: cur.depth + 1})
+				}
+			}
+			if len(resp.Data.List) < pageSize {
+				break
+			}
+			if maxDepth == 0 && resp.Data.Total > 0 && len(out.Entries) >= resp.Data.Total {
+				break
+			}
+			if maxDepth == 0 && page == 0 && opts.PageSize > 0 {
+				out.NextCursor = strconv.Itoa(page + 1)
+				return out, nil
+			}
+		}
+	}
+	return out, nil
+}
+
+func (g *Driver) SearchShare(ctx context.Context, ref storage.ShareRef, keyword string, page, pageSize int) ([]storage.ShareEntry, bool, error) {
+	if g.authMode != modeFull {
+		return nil, false, storage.ErrNotSupported
+	}
+	if ref.ShareID == "" {
+		return nil, false, errors.New("缺少光鸭 shareId")
+	}
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 50
+	}
+	if page < 0 {
+		page = 0
+	}
+	accTok, err := g.getShareAccessToken(ctx, ref)
+	if err != nil {
+		return nil, false, err
+	}
+	var resp shareListPageResp
+	if err := g.postPublic(ctx, "/userres/v1/share_page_search_files", map[string]any{
+		"accessToken": accTok,
+		"keyword":     strings.TrimSpace(keyword),
+		"page":        page,
+		"pageSize":    pageSize,
+	}, &resp); err != nil {
+		return nil, false, err
+	}
+	out := make([]storage.ShareEntry, 0, len(resp.Data.List))
+	for _, it := range resp.Data.List {
+		mt := ""
+		if it.UTime > 0 {
+			mt = time.Unix(it.UTime, 0).Format(time.RFC3339)
+		}
+		out = append(out, storage.ShareEntry{
+			FileID:   it.FileID,
+			ParentID: it.ParentID,
+			Name:     it.FileName,
+			RelPath:  "/" + it.FileName,
+			IsDir:    it.ResType == 2,
+			SizeByte: it.FileSize,
+			Mtime:    mt,
+		})
+	}
+	hasMore := len(resp.Data.List) >= pageSize && (resp.Data.Total <= 0 || (page+1)*pageSize < resp.Data.Total)
+	return out, hasMore, nil
+}
+
+func (g *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []string, dstDirRel string) (storage.ShareSaveResult, error) {
+	if g.authMode != modeFull {
+		return storage.ShareSaveResult{}, storage.ErrNotSupported
+	}
+	if ref.ShareID == "" {
+		return storage.ShareSaveResult{}, errors.New("缺少光鸭 shareId")
+	}
+	if len(fileIDs) == 0 {
+		return storage.ShareSaveResult{}, errors.New("待转存文件 ID 列表不能为空")
+	}
+	parentID, err := g.EnsureDir(ctx, dstDirRel)
+	if err != nil {
+		return storage.ShareSaveResult{}, err
+	}
+	accTok, err := g.getShareAccessToken(ctx, ref)
+	if err != nil {
+		return storage.ShareSaveResult{}, err
+	}
+
+	res := storage.ShareSaveResult{Completed: true}
+	for start := 0; start < len(fileIDs); start += shareSaveBatchSize {
+		end := start + shareSaveBatchSize
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		batch := fileIDs[start:end]
+		var resp struct {
+			Data struct {
+				TaskID string `json:"taskId"`
+			} `json:"data"`
+		}
+		payload := map[string]any{
+			"accessToken": accTok,
+			"fileIds":     batch,
+			"parentId":    parentID,
+		}
+		if ref.PassCode != "" {
+			payload["shareCode"] = ref.PassCode
+		}
+		if err := g.postAPI(ctx, "/userres/v1/restore_share", payload, &resp); err != nil {
+			res.Completed = false
+			return res, err
+		}
+		if resp.Data.TaskID != "" {
+			res.TaskID = resp.Data.TaskID
+			if err := g.waitTaskDone(ctx, resp.Data.TaskID); err != nil {
+				res.Completed = false
+				return res, err
+			}
+		}
+		res.SavedCount += len(batch)
+	}
+	return res, nil
+}

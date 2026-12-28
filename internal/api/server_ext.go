@@ -275,6 +275,21 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) registerExtendedBusOps() {
 	s.Bus.Register(bus.Operation{
+		ID: "storage.capabilities", Domain: "storage", Summary: "查询存储驱动的实时能力矩阵（读写/分享/离线/配额/秒传）", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			st, err := s.DB.GetStorage(in.ID, true)
+			if err != nil {
+				return nil, err
+			}
+			return storage.DriverCapabilities(st), nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
 		ID: "storage.save", Domain: "storage", Summary: "创建或更新存储连接", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string"},"config":{"type":"object"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {

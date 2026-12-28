@@ -1,0 +1,259 @@
+//go:build !no_guangya
+
+package guangya
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+)
+
+func TestGuangyaFullAndReadOnlyCompatibility(t *testing.T) {
+	var persistedTok, persistedRef string
+	var listCalls atomic.Int32
+	var restoreBatches atomic.Int32
+	var refreshCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		// Legacy openapi_readonly endpoints
+		case "/openapi/v1/file/get_file_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"items": []map[string]any{{"file_id": "ro1", "name": "demo.mkv", "size": 100, "is_dir": false}},
+				},
+			})
+		// Token refresh
+		case "/v1/auth/token":
+			refreshCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "new_gy_tok",
+				"refresh_token": "new_gy_ref",
+				"expires_in":    7200,
+			})
+		// Full API file ops
+		case "/userres/v1/file/get_file_list":
+			if listCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			pid, _ := body["parentId"].(string)
+			if pid == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "msg": "success",
+					"data": map[string]any{
+						"total": 2,
+						"list": []map[string]any{
+							{"fileId": "d_nas", "fileName": "nas", "resType": 2, "utime": 1700000000},
+							{"fileId": "f1", "fileName": "Movie.mkv", "resType": 1, "fileSize": 4096, "utime": 1700000000},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"total": 0, "list": []any{}}})
+		case "/nd.bizuserres.s/v1/file/create_dir":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"fileId": "d_new"}})
+		case "/nd.bizuserres.s/v1/file/rename":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success"})
+		case "/nd.bizuserres.s/v1/file/move_file", "/nd.bizuserres.s/v1/file/delete_file":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"taskId": "tk1"}})
+		case "/nd.bizuserres.s/v1/get_task_status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"status": 2}})
+		case "/nd.bizuserres.s/v1/get_res_download_url":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"signedURL": "https://cdn.guangya.example/m.mkv"}})
+		case "/assets/v1/get_assets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"totalSpaceSize": 10000, "usedSpaceSize": 2500}})
+		// Share endpoints
+		case "/userres/v1/get_share_access_token":
+			sid, _ := body["shareId"].(string)
+			if sid == "self" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 204, "msg": "cannot restore own share"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"accessToken": "sh_tok_" + sid}})
+		case "/userres/v1/get_share_page_files_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"total": 1,
+					"list":  []map[string]any{{"fileId": "sf1", "fileName": "EP01.mkv", "resType": 1, "fileSize": 1024}},
+				},
+			})
+		case "/userres/v1/share_page_search_files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"total": 1,
+					"list":  []map[string]any{{"fileId": "sf2", "fileName": "EP02.mkv", "resType": 1, "fileSize": 2048}},
+				},
+			})
+		case "/userres/v1/restore_share":
+			if tok, _ := body["accessToken"].(string); tok == "sh_tok_sensitive" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 166, "msg": "sensitive filename"})
+				return
+			}
+			restoreBatches.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"taskId": "tk_save"}})
+		// Offline endpoints
+		case "/cloudcollection/v1/resolve_res":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"resType": 2,
+					"url":     "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+					"btResInfo": map[string]any{
+						"fileName": "DemoPack",
+						"subfiles": []map[string]any{{"fileName": "ep1.mkv", "fileIndex": 0, "fileSize": 999}},
+					},
+				},
+			})
+		case "/cloudcollection/v1/create_task":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"taskId": "off_1"}})
+		case "/cloudcollection/v1/list_task":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"total": 1,
+					"list":  []map[string]any{{"taskId": "off_1", "fileName": "DemoPack", "status": 2, "progress": 100, "fileId": "lf1"}},
+				},
+			})
+		case "/cloudcollection/v2/delete_task":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success"})
+		// Rapid upload probe
+		case "/nd.bizuserres.s/v1/get_res_center_token":
+			resMap, _ := body["res"].(map[string]any)
+			if md5, _ := resMap["md5"].(string); md5 == "hit_md5" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 156, "msg": "instant", "data": map[string]any{"taskId": "rt_hit"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"taskId": "rt_miss"}})
+		case "/nd.bizuserres.s/v1/check_can_flash_upload":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"canFlashUpload": false}})
+		case "/nd.bizuserres.s/v1/file/get_info_by_task_id":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"fileId": "rapid_f1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Legacy openapi_readonly keeps read-only behavior
+	ro := New(storage.DriverConfig{Host: srv.URL, Token: "t"})
+	if ro.Capabilities().CanWrite || ro.Capabilities().Mode != modeReadOnly {
+		t.Fatalf("expected readonly caps, got %+v", ro.Capabilities())
+	}
+	if items, err := ro.List(context.Background(), "/"); err != nil || len(items) != 1 {
+		t.Fatalf("readonly List failed: %+v err=%v", items, err)
+	}
+	if err := ro.Mkdir(context.Background(), "/x"); err == nil {
+		t.Fatalf("readonly Mkdir must fail")
+	}
+
+	// 2. api_full auto-refreshes 401 and calls OnTokenPersist
+	full := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Host:       srv.URL,
+		Token:      "old_tok",
+		Extra: map[string]any{
+			"auth_mode":     modeFull,
+			"api_base":      srv.URL,
+			"account_base":  srv.URL,
+			"refresh_token": "old_ref",
+		},
+		OnTokenPersist: func(acc, ref string, _ map[string]any) error {
+			persistedTok, persistedRef = acc, ref
+			return nil
+		},
+	})
+	if !full.Capabilities().CanWrite || !full.Capabilities().CanShare || !full.Capabilities().CanOffline {
+		t.Fatalf("expected full caps, got %+v", full.Capabilities())
+	}
+	entries, err := full.List(context.Background(), "/")
+	if err != nil || len(entries) != 2 || refreshCalls.Load() != 1 || persistedTok != "new_gy_tok" || persistedRef != "new_gy_ref" {
+		t.Fatalf("api_full List/refresh failed: entries=%d refresh=%d pTok=%q err=%v", len(entries), refreshCalls.Load(), persistedTok, err)
+	}
+	if err := full.Mkdir(context.Background(), "/newdir"); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.Rename(context.Background(), "/Movie.mkv", "Movie2.mkv"); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.Move(context.Background(), "/Movie.mkv", "/nas"); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.Remove(context.Background(), []string{"/Movie.mkv"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := full.WriteStream(context.Background(), "/a.mkv", 10, strings.NewReader("x"), false); err == nil {
+		t.Fatalf("WriteStream must refuse real upload to protect monthly quota")
+	}
+	if q, err := full.GetQuota(context.Background()); err != nil || q.TotalBytes != 10000 || q.FreeBytes != 7500 {
+		t.Fatalf("GetQuota mismatch: %+v err=%v", q, err)
+	}
+
+	// 3. Share parsing, list, search, >100 batching, code=204 & code=166
+	ref, err := full.ParseShareURL("https://www.guangyapan.com/s/abc123?code=8888", "")
+	if err != nil || ref.ShareID != "abc123" || ref.PassCode != "8888" {
+		t.Fatalf("ParseShareURL failed: %+v err=%v", ref, err)
+	}
+	if sl, err := full.ListShare(context.Background(), ref, storage.ShareListOptions{}); err != nil || len(sl.Entries) != 1 {
+		t.Fatalf("ListShare failed: %+v err=%v", sl, err)
+	}
+	if sr, _, err := full.SearchShare(context.Background(), ref, "EP", 0, 20); err != nil || len(sr) != 1 {
+		t.Fatalf("SearchShare failed: %+v err=%v", sr, err)
+	}
+	ids125 := make([]string, 125)
+	for i := range ids125 {
+		ids125[i] = fmt.Sprintf("fid_%d", i)
+	}
+	saved, err := full.SaveShare(context.Background(), ref, ids125, "/nas")
+	if err != nil || saved.SavedCount != 125 || restoreBatches.Load() != 2 {
+		t.Fatalf("expected 125 ids saved in 2 batches, got saved=%+v batches=%d err=%v", saved, restoreBatches.Load(), err)
+	}
+	if _, err := full.SaveShare(context.Background(), storage.ShareRef{ShareID: "self"}, []string{"f1"}, "/"); !errors.Is(err, storage.ErrSelfShare) {
+		t.Fatalf("expected ErrSelfShare for code=204, got %v", err)
+	}
+	if _, err := full.SaveShare(context.Background(), storage.ShareRef{ShareID: "sensitive"}, []string{"f1"}, "/"); !errors.Is(err, storage.ErrSensitiveFilename) {
+		t.Fatalf("expected ErrSensitiveFilename for code=166, got %v", err)
+	}
+
+	// 4. Offline resolve / create / get / delete
+	resv, err := full.ResolveOffline(context.Background(), "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+	if err != nil || len(resv.Files) != 1 || resv.Title != "DemoPack" {
+		t.Fatalf("ResolveOffline failed: %+v err=%v", resv, err)
+	}
+	if _, err := full.CreateOfflineTask(context.Background(), storage.OfflineCreateRequest{URL: resv.ResolvedURL, DstDirRel: "/nas", NewName: "DemoPack"}); err != nil {
+		t.Fatal(err)
+	}
+	if tk, err := full.GetOfflineTask(context.Background(), "off_1"); err != nil || tk.Status != "completed" || tk.Progress != 100 {
+		t.Fatalf("GetOfflineTask failed: %+v err=%v", tk, err)
+	}
+	if err := full.DeleteOfflineTask(context.Background(), []string{"off_1"}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Rapid upload probe: hit returns Matched=true, miss returns Matched=false without real upload
+	hit, err := full.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 1000, MD5: "hit_md5", DstDirRel: "/nas"})
+	if err != nil || !hit.Matched || hit.FileID != "rapid_f1" {
+		t.Fatalf("expected rapid hit, got %+v err=%v", hit, err)
+	}
+	miss, err := full.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "b.mkv", SizeByte: 1000, MD5: "miss_md5", GCID: "gc", DstDirRel: "/nas"})
+	if err != nil || miss.Matched {
+		t.Fatalf("expected rapid miss with zero upload, got %+v err=%v", miss, err)
+	}
+	if sn := SanitizeSensitiveName("敏感片名.mkv"); sn == "敏感片名.mkv" || !strings.HasSuffix(sn, ".mkv") {
+		t.Fatalf("SanitizeSensitiveName unexpected: %q", sn)
+	}
+}
