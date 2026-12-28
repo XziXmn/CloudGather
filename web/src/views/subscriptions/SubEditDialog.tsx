@@ -351,7 +351,11 @@ export function SubEditDialog({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[12px] font-medium text-muted-foreground">Bangumi ID</label>
+                    <KInput type="number" className="num" aria-label="Bangumi ID" placeholder="可选" value={form.bgmId} onChange={e => setForm(f => ({ ...f, bgmId: e.target.value }))} />
+                  </div>
                   <div className="space-y-1">
                     <label className="text-[12px] font-medium text-muted-foreground">自定义搜索词（留空用剧名）</label>
                     <KInput value={form.keyword} onChange={e => setForm(f => ({ ...f, keyword: e.target.value }))} placeholder="可选：精准搜索别名" />

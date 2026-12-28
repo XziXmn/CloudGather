@@ -120,6 +120,7 @@ export function PluginsView() {
   const auditDefaultDir = String(extensions.find(e => e.id === 'ext_audit')?.fields.find(f => f.k === 'auditDir')?.val || '')
   const [auditSubDir, setAuditSubDir] = useState(auditDefaultDir)
   const [auditingLib, setAuditingLib] = useState(false)
+  const [auditTruncated, setAuditTruncated] = useState(false)
   const [assetFilter, setAssetFilter] = useState('ALL')
   const [customRenameSample, setCustomRenameSample] = useState('')
 
@@ -405,6 +406,7 @@ export function PluginsView() {
         const res = await api.runLibraryAudit(auditSubDir.trim())
         setAuditStats(res.stats)
         setMediaAssets(res.assets)
+        setAuditTruncated(Boolean(res.truncated))
         toast.success(`巡检完成：共扫描 ${res.stats.total} 项`)
       } else {
         setAuditStats({ total: 128, ok: 123, duplicate: 2, deadLink: 1, unmatched: 1, missing: 1 })
@@ -584,6 +586,11 @@ export function PluginsView() {
                 <KButton variant="ghost" size="sm" onClick={() => setAssetFilter('ALL')}>查看全部</KButton>
               )}
             </div>
+            {(auditTruncated || (auditStats.total > mediaAssets.length && mediaAssets.length > 0)) && (
+              <div className="border-b border-border/75 bg-[hsl(var(--warning-soft))] px-5 py-2 text-[12px] warning-text">
+                仅展示前 {mediaAssets.length} 条明细（全库共 {auditStats.total} 项），可指定子目录缩小巡检范围
+              </div>
+            )}
             {filteredAssets.length === 0 ? (
               <div className="px-5 py-12 text-center text-[13px] text-muted-foreground">
                 {mediaAssets.length === 0 ? '点击上方「开始健康巡检」扫描本地媒体库状态。' : '当前筛选下没有匹配项。'}

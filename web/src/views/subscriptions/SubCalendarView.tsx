@@ -59,6 +59,11 @@ export function SubCalendarView({
     return m
   }, [airing])
 
+  const unscheduled = useMemo(
+    () => airing.filter(s => !parseLocalDateSafe(s.nextCheckAt)),
+    [airing],
+  )
+
   const mobileList = useMemo(() => {
     if (!selectedMobileDay) return airing
     return byDay.get(selectedMobileDay) || []
@@ -208,6 +213,29 @@ export function SubCalendarView({
               })}
             </div>
           </div>
+
+          {unscheduled.length > 0 && (
+            <div className="soft-card hidden space-y-2.5 p-4 sm:block">
+              <div className="text-[12.5px] font-medium text-muted-foreground num">
+                待排期（{unscheduled.length} 部）
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {unscheduled.map(s => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => onOpenDetail(s, 'episodes')}
+                    className="inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border border-border bg-subtle/55 px-2.5 py-1.5 text-[12px] text-foreground transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
+                  >
+                    <span className="truncate font-medium">{s.title}</span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground num">
+                      S{String(s.seasonNum || 1).padStart(2, '0')}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Mobile compact mini-calendar + filtered list */}
           <div className="space-y-2.5 sm:hidden">

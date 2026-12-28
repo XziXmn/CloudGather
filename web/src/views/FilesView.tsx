@@ -179,6 +179,12 @@ export function FilesView() {
     }
   }, [backendOnline, canOfflineCur, storageId])
 
+  const closeShareModal = () => {
+    shareReqRef.current += 1
+    setShareBusy(false)
+    setShareOpen(false)
+  }
+
   const loadShareDir = async (parentId = '', nextStack?: Array<{ id: string; name: string }>) => {
     const trimmedUrl = shareUrl.trim()
     if (!trimmedUrl) {
@@ -186,6 +192,7 @@ export function FilesView() {
       return
     }
     const seq = storageSeqRef.current
+    const reqId = ++shareReqRef.current
     setShareBusy(true)
     try {
       const res = await api.listStorageShare(storageId, {
@@ -195,20 +202,21 @@ export function FilesView() {
         maxDepth: 1,
         maxItems: 200,
       })
-      if (storageSeqRef.current !== seq) return
+      if (storageSeqRef.current !== seq || shareReqRef.current !== reqId) return
       setShareEntries(res.entries || [])
       setShareTruncated(Boolean(res.truncated))
       setShareSelected(new Set())
       if (nextStack !== undefined) setSharePathStack(nextStack)
     } catch (e: any) {
-      if (storageSeqRef.current === seq) toast.error(`解析分享失败：${e.message}`)
+      if (storageSeqRef.current === seq && shareReqRef.current === reqId) toast.error(`解析分享失败：${e.message}`)
     } finally {
-      if (storageSeqRef.current === seq) setShareBusy(false)
+      if (storageSeqRef.current === seq && shareReqRef.current === reqId) setShareBusy(false)
     }
   }
   const listReqRef = React.useRef(0)
   const previewReqRef = React.useRef(0)
   const identifyReqRef = React.useRef(0)
+  const shareReqRef = React.useRef(0)
 
   // Persist browser state across refreshes (SmartStrm v0.5.2)
   React.useEffect(() => {
@@ -229,6 +237,7 @@ export function FilesView() {
 
   React.useEffect(() => {
     storageSeqRef.current += 1
+    shareReqRef.current += 1
     setMoveTargetStorage(storageId)
     setShareBusy(false)
     setOfflineBusy(false)
@@ -406,6 +415,7 @@ export function FilesView() {
       pickedOriginalTitle: pickedMeta?.originalTitle || '',
       pickedYear: pickedMeta?.year || '',
       pickedTmdbId: pickedMeta?.tmdbId || 0,
+      lang: rnLang,
       skipIds: [...rnSkipped],
       files: videos.map(v => ({ id: v.id, name: v.name, path: v.path || '/' + [...pathSegs, v.name].join('/') })),
     }
@@ -441,7 +451,7 @@ export function FilesView() {
         })
     }, 180)
     return () => clearTimeout(timer)
-  }, [renameOpen, backendOnline, storageId, pathSegs, selectedKey, skipKey, rawSig, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, pickedMeta, regexError])
+  }, [renameOpen, backendOnline, storageId, pathSegs, selectedKey, skipKey, rawSig, rnMode, rnTemplate, rnRegexFind, rnRegexRep, rnPrefix, rnSeqSuffix, rnStart, rnStep, rnPad, rnLang, pickedMeta, regexError])
 
   // Narrow selected IDs to currently visible rows whenever filter or directory contents change.
   React.useEffect(() => {
@@ -1602,19 +1612,20 @@ export function FilesView() {
       {/* Cloud Share Transfer Modal */}
       <KDialog
         open={shareOpen}
-        onOpenChange={v => !v && setShareOpen(false)}
+        onOpenChange={v => !v && closeShareModal()}
         title={`分享转存 · ${curStorageObj?.name || ''}`}
         className="!w-[min(680px,calc(100vw-24px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground">转存至当前目录：/{pathSegs.join('/')}</span>
             <div className="flex items-center gap-2">
-              <KButton variant="outline" onClick={() => setShareOpen(false)}>关闭</KButton>
+              <KButton variant="outline" onClick={closeShareModal}>关闭</KButton>
               <KButton
                 variant="primary"
                 disabled={shareBusy || shareSelected.size === 0 || !shareUrl.trim()}
                 onClick={async () => {
                   const seq = storageSeqRef.current
+                  const reqId = ++shareReqRef.current
                   setShareBusy(true)
                   try {
                     const res = await api.saveStorageShare(storageId, {
@@ -1623,15 +1634,15 @@ export function FilesView() {
                       fileIds: [...shareSelected],
                       dstDirRel: '/' + pathSegs.join('/'),
                     })
-                    if (storageSeqRef.current !== seq) return
+                    if (storageSeqRef.current !== seq || shareReqRef.current !== reqId) return
                     toast.success(`已转存 ${res.savedCount ?? shareSelected.size} 项至当前目录`)
                     setShareSelected(new Set())
-                    setShareOpen(false)
+                    closeShareModal()
                     reloadLiveDir()
                   } catch (e: any) {
-                    if (storageSeqRef.current === seq) toast.error(`转存失败：${e.message}`)
+                    if (storageSeqRef.current === seq && shareReqRef.current === reqId) toast.error(`转存失败：${e.message}`)
                   } finally {
-                    if (storageSeqRef.current === seq) setShareBusy(false)
+                    if (storageSeqRef.current === seq && shareReqRef.current === reqId) setShareBusy(false)
                   }
                 }}
               >
@@ -1666,7 +1677,8 @@ export function FilesView() {
             <div className="flex flex-wrap items-center gap-1 text-[12px] text-muted-foreground">
               <button
                 type="button"
-                className="hover:text-foreground"
+                disabled={shareBusy}
+                className="hover:text-foreground disabled:opacity-50"
                 onClick={() => void loadShareDir('', [])}
               >
                 分享根目录
@@ -1676,7 +1688,8 @@ export function FilesView() {
                   <span className="opacity-50">/</span>
                   <button
                     type="button"
-                    className={cn(i === sharePathStack.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground')}
+                    disabled={shareBusy}
+                    className={cn(i === sharePathStack.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground', 'disabled:opacity-50')}
                     onClick={() => void loadShareDir(seg.id, sharePathStack.slice(0, i + 1))}
                   >
                     {seg.name}
@@ -1717,7 +1730,8 @@ export function FilesView() {
                       />
                       <button
                         type="button"
-                        className={cn('min-w-0 flex-1 truncate text-left', e.isDir ? 'font-medium text-foreground hover:underline' : 'text-foreground')}
+                        disabled={shareBusy}
+                        className={cn('min-w-0 flex-1 truncate text-left disabled:opacity-60', e.isDir ? 'font-medium text-foreground hover:underline' : 'text-foreground')}
                         onClick={() => {
                           if (e.isDir) {
                             void loadShareDir(e.fileId, [...sharePathStack, { id: e.fileId, name: e.name }])

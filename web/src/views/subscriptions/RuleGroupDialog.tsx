@@ -166,8 +166,10 @@ export function RuleGroupDialog({
   const [testing, setTesting] = useState(false)
 
   const busy = saving || deleting
+  const userInteractedRef = React.useRef(false)
 
   const selectGroup = (g: FilterRuleGroupItem) => {
+    userInteractedRef.current = true
     setActiveId(g.id)
     setName(g.name)
     setMediaType(g.mediaType || '')
@@ -180,6 +182,7 @@ export function RuleGroupDialog({
   }
 
   const startNew = () => {
+    userInteractedRef.current = true
     setActiveId('')
     setName('')
     setMediaType('')
@@ -196,17 +199,27 @@ export function RuleGroupDialog({
       setDeleteConfirmOpen(false)
       return
     }
+    userInteractedRef.current = false
     if (!backendOnline) return
+    let cancelled = false
     api.listFilterRuleGroups()
       .then(res => {
+        if (cancelled) return
         const list = res.groups || []
         setGroups(list)
         if (res.builtins && res.builtins.length > 0) setBuiltins(res.builtins)
         onChanged(list)
-        if (list.length > 0) selectGroup(list[0])
-        else startNew()
+        if (!userInteractedRef.current) {
+          if (list.length > 0) selectGroup(list[0])
+          else startNew()
+        }
       })
-      .catch((e: any) => toast.error(`读取规则组失败：${e.message}`))
+      .catch((e: any) => {
+        if (!cancelled) toast.error(`读取规则组失败：${e.message}`)
+      })
+    return () => {
+      cancelled = true
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, backendOnline])
 
@@ -359,7 +372,7 @@ export function RuleGroupDialog({
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div className="space-y-1 sm:col-span-1">
                 <label className="text-[12px] font-medium text-muted-foreground">规则组名称</label>
-                <KInput value={name} onChange={e => setName(e.target.value)} placeholder="例如：4K 中字优先" />
+                <KInput value={name} onChange={e => { userInteractedRef.current = true; setName(e.target.value) }} placeholder="例如：4K 中字优先" />
               </div>
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">适用类型</label>

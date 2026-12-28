@@ -112,6 +112,8 @@ export function StorageModal() {
     if (!storageModal.open) {
       stopQRPoll()
       stopSmsTimer()
+      setP123LoginBusy(false)
+      setGySmsBusy(false)
       setStep('pick')
       setDriver('openlist')
       setP123Tab('password')
@@ -429,9 +431,11 @@ export function StorageModal() {
       toast.info('离线演示模式下跳过真实登录验证')
       return
     }
+    const gen = pollGenRef.current
     setP123LoginBusy(true)
     try {
       const res = await api.loginPan123Password(user.trim(), password, storageModal.editing?.id || '')
+      if (pollGenRef.current !== gen) return
       setToken(res.token)
       setP123WebToken(res.token)
       setP123LoggedIn(true)
@@ -447,9 +451,12 @@ export function StorageModal() {
         toast.success('123 云盘登录验证成功，点击「保存修改」生效')
       }
     } catch (e: any) {
+      if (pollGenRef.current !== gen) return
       toast.error(e.message || '账号密码登录失败')
     } finally {
-      setP123LoginBusy(false)
+      if (pollGenRef.current === gen) {
+        setP123LoginBusy(false)
+      }
     }
   }
 
@@ -476,6 +483,7 @@ export function StorageModal() {
       toast.info('离线演示模式下跳过发送验证码')
       return
     }
+    const gen = pollGenRef.current
     setGySmsBusy(true)
     setGyCaptchaURL('')
     try {
@@ -485,6 +493,7 @@ export function StorageModal() {
       if (gyDeviceId.trim()) extra.device_id = gyDeviceId.trim()
       if (gyCaptchaToken.trim()) extra.captcha_token = gyCaptchaToken.trim()
       const res = await api.sendGuangyaSMS(gyPhone.trim(), extra)
+      if (pollGenRef.current !== gen) return
       if (res.deviceId) setGyDeviceId(res.deviceId)
       if (res.captchaToken) setGyCaptchaToken(res.captchaToken)
       if (res.captchaUrl) {
@@ -496,9 +505,12 @@ export function StorageModal() {
         toast.success('验证码已发送')
       }
     } catch (e: any) {
+      if (pollGenRef.current !== gen) return
       toast.error(e.message || '发送验证码失败')
     } finally {
-      setGySmsBusy(false)
+      if (pollGenRef.current === gen) {
+        setGySmsBusy(false)
+      }
     }
   }
 
@@ -507,6 +519,7 @@ export function StorageModal() {
       toast.error('请先获取并填写短信验证码')
       return
     }
+    const gen = pollGenRef.current
     setGySmsBusy(true)
     try {
       const res = await api.verifyGuangyaSMS({
@@ -521,6 +534,7 @@ export function StorageModal() {
           ...(gyClientId.trim() ? { client_id: gyClientId.trim() } : {}),
         },
       })
+      if (pollGenRef.current !== gen) return
       const devId = res.extra?.device_id ? String(res.extra.device_id) : gyDeviceId
       const cid = res.extra?.client_id ? String(res.extra.client_id) : gyClientId
       setToken(res.token)
@@ -541,9 +555,12 @@ export function StorageModal() {
         toast.success('光鸭验证码登录成功，点击「保存修改」生效')
       }
     } catch (e: any) {
+      if (pollGenRef.current !== gen) return
       toast.error(e.message || '验证码登录失败')
     } finally {
-      setGySmsBusy(false)
+      if (pollGenRef.current === gen) {
+        setGySmsBusy(false)
+      }
     }
   }
 

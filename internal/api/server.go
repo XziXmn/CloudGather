@@ -1368,7 +1368,10 @@ func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.Rena
 	}
 	sys, _ := s.DB.GetSystemSettings()
 	tmdbKey := strings.TrimSpace(sys.TmdbAPIKey)
-	lang := strings.TrimSpace(sys.TmdbLang)
+	lang := strings.TrimSpace(req.Lang)
+	if lang == "" {
+		lang = strings.TrimSpace(sys.TmdbLang)
+	}
 	proxyURL := strings.TrimSpace(sys.ProxyURL)
 	if tmdbKey == "" {
 		if plugs, err := s.DB.ListPlugins(); err == nil {

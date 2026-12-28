@@ -55,6 +55,7 @@ import {
 } from '@/data/store'
 import { api } from '@/lib/api'
 import {
+  ConfirmModal,
   KButton,
   KCheckbox,
   KDialog,
@@ -262,9 +263,35 @@ export function TaskModal() {
   const [creatingDir, setCreatingDir] = useState(false)
   const [saving, setSaving] = useState(false)
   const savingRef = React.useRef(false)
+  const initialSnapRef = React.useRef('')
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false)
+  const mobileDrawerRef = React.useRef<HTMLDivElement | null>(null)
   const [jsonOpen, setJsonOpen] = useState(false)
   const [jsonText, setJsonText] = useState('')
   const [customRenameSample, setCustomRenameSample] = useState('')
+
+  const buildTaskDirtySig = (d: TaskItem, w: WorkflowSpec, day: string, time: string, adv: boolean) =>
+    JSON.stringify({
+      name: d.name,
+      enabled: d.enabled,
+      scheduleMode: d.scheduleMode,
+      scheduleText: d.scheduleText,
+      cronExpr: d.cronExpr,
+      mountCheck: d.mountCheck,
+      mountFile: d.mountFile,
+      filter: d.filter,
+      safety: d.safety,
+      nodes: w.nodes,
+      day,
+      time,
+      adv,
+    })
+
+  useEffect(() => {
+    if (mobileInspectorOpen) {
+      mobileDrawerRef.current?.focus()
+    }
+  }, [mobileInspectorOpen])
 
   const defStorageId = storages[0]?.id || 'local-default'
 
@@ -279,33 +306,36 @@ export function TaskModal() {
     setJsonOpen(false)
     setJsonText('')
     setNewDirName('')
+    setDiscardConfirmOpen(false)
 
     if (taskModal.editing) {
       const next = normalizePipeline(JSON.parse(JSON.stringify(taskModal.editing)))
       const nextWf = normalizeWorkflowFromTask(next)
-      setDraft(next)
-      setWf(nextWf)
-      setSel(nextWf.nodes.length > 0 ? { kind: 'node', nodeId: nextWf.nodes[0].id } : { kind: 'trigger' })
+      let initDay = '每天'
+      let initTime = '03:17'
+      let initAdv = false
       if (next.scheduleMode === 'cron') {
         const parsed = parseStandardCron(next.cronExpr)
         if (parsed.ok) {
-          setCronDay(parsed.day)
-          setCronTime(parsed.time)
-          setAdvCron(false)
+          initDay = parsed.day
+          initTime = parsed.time
+          initAdv = false
         } else {
-          setCronDay('每天')
-          setCronTime('03:17')
-          setAdvCron(Boolean(next.cronExpr))
+          initAdv = Boolean(next.cronExpr)
         }
-      } else {
-        setCronDay('每天')
-        setCronTime('03:17')
-        setAdvCron(false)
       }
+      setDraft(next)
+      setWf(nextWf)
+      setSel(nextWf.nodes.length > 0 ? { kind: 'node', nodeId: nextWf.nodes[0].id } : { kind: 'trigger' })
+      setCronDay(initDay)
+      setCronTime(initTime)
+      setAdvCron(initAdv)
+      initialSnapRef.current = buildTaskDirtySig(next, nextWf, initDay, initTime, initAdv)
     } else {
       const next = makeDefaultTask(taskModal.preset, defStorageId)
       setDraft(next)
       // Start fresh with empty node canvas if no preset path was provided (clean template picker in canvas)
+      let nextWf: WorkflowSpec
       if (taskModal.preset) {
         const strmNode: WorkflowNode = {
           id: makeNodeId('strm_gen'),
@@ -318,15 +348,18 @@ export function TaskModal() {
             { id: makeModId('sidecar_sync'), type: 'sidecar_sync', enabled: true, config: { ...defOf('sidecar_sync').defaultConfig } },
           ],
         }
-        setWf({ version: 2, nodes: [strmNode] })
+        nextWf = { version: 2, nodes: [strmNode] }
+        setWf(nextWf)
         setSel({ kind: 'node', nodeId: strmNode.id })
       } else {
-        setWf({ version: 2, nodes: [] })
+        nextWf = { version: 2, nodes: [] }
+        setWf(nextWf)
         setSel({ kind: 'trigger' })
       }
       setCronDay('每天')
       setCronTime('03:17')
       setAdvCron(false)
+      initialSnapRef.current = buildTaskDirtySig(next, nextWf, '每天', '03:17', false)
     }
   }, [taskModal.open, taskModal.editing, taskModal.preset])
 
@@ -353,6 +386,15 @@ export function TaskModal() {
   }, [picker?.storageId, picker?.path, pickerReloadTick, backendOnline])
 
   if (!taskModal.open) return null
+
+  const isDirty = initialSnapRef.current !== '' && buildTaskDirtySig(draft, wf, cronDay, cronTime, advCron) !== initialSnapRef.current
+  const requestCloseTaskModal = () => {
+    if (isDirty && !savingRef.current) {
+      setDiscardConfirmOpen(true)
+      return
+    }
+    closeTaskModal()
+  }
 
   const storageOpts = storages.map(s => ({ value: s.id, label: s.name }))
 
@@ -1060,8 +1102,10 @@ export function TaskModal() {
               value={draft.scheduleMode}
               onValueChange={v => {
                 const m = v as ScheduleMode
-                if (m === 'interval') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每 30 分钟', cronExpr: '*/30 * * * *' }))
-                else if (m === 'cron') {
+                if (m === 'interval') {
+                  setAdvCron(false)
+                  setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '每 30 分钟', cronExpr: '*/30 * * * *' }))
+                } else if (m === 'cron') {
                   if (advCron && isValidCron5(draft.cronExpr)) {
                     setDraft(d => ({ ...d, scheduleMode: m, scheduleText: deriveScheduleText('cron', d.cronExpr) }))
                   } else {
@@ -1073,8 +1117,13 @@ export function TaskModal() {
                       setDraft(d => ({ ...d, scheduleMode: m, scheduleText: `${cronDay} ${cronTime || '03:17'}` }))
                     }
                   }
-                } else if (m === 'watch') setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '实时监听', cronExpr: '' }))
-                else setDraft(d => ({ ...d, scheduleMode: m, scheduleText: 'Webhook', cronExpr: '' }))
+                } else if (m === 'watch') {
+                  setAdvCron(false)
+                  setDraft(d => ({ ...d, scheduleMode: m, scheduleText: '实时监听', cronExpr: '' }))
+                } else {
+                  setAdvCron(false)
+                  setDraft(d => ({ ...d, scheduleMode: m, scheduleText: 'Webhook', cronExpr: '' }))
+                }
               }}
               items={[
                 { value: 'interval', label: '间隔' },
@@ -1764,7 +1813,7 @@ export function TaskModal() {
         {/* Top Bar */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-3.5 sm:px-5">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <KButton variant="ghost" size="sm" onClick={closeTaskModal}>
+            <KButton variant="ghost" size="sm" onClick={requestCloseTaskModal}>
               <IconArrowLeft className="h-4 w-4" />
               <span className="hidden sm:inline">返回</span>
             </KButton>
@@ -1775,6 +1824,11 @@ export function TaskModal() {
               placeholder="输入工作流名称，例如：4K 电影自动入库"
               className="min-w-0 flex-1 rounded-lg bg-transparent px-2 py-1 text-[15px] font-semibold text-foreground placeholder:font-normal placeholder:text-muted-foreground/70 focus:bg-subtle focus:outline-none focus:ring-2 focus:ring-ring/30"
             />
+            {isDirty && (
+              <span className="shrink-0 rounded bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[11px] font-medium warning-text">
+                未保存
+              </span>
+            )}
             <span className="hidden shrink-0 text-[12px] text-muted-foreground num lg:inline">
               {wf.nodes.length} 节点 · {totalModifiers} 挂件
             </span>
@@ -2074,7 +2128,12 @@ export function TaskModal() {
             onClick={() => setMobileInspectorOpen(false)}
           >
             <div
-              className="max-h-[82dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-5 shadow-2xl"
+              ref={mobileDrawerRef}
+              tabIndex={-1}
+              role="dialog"
+              aria-modal="true"
+              aria-label="节点参数配置"
+              className="max-h-[82dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-card p-5 shadow-2xl focus:outline-none"
               onClick={e => e.stopPropagation()}
             >
               <div className="mb-3 flex items-center justify-between">
@@ -2316,6 +2375,18 @@ export function TaskModal() {
           />
         </div>
       </KDialog>
+      <ConfirmModal
+        open={discardConfirmOpen}
+        title="放弃未保存的修改？"
+        desc="当前工作流存在未保存的更改，确定放弃并关闭吗？"
+        confirmText="放弃并关闭"
+        danger
+        onCancel={() => setDiscardConfirmOpen(false)}
+        onConfirm={() => {
+          setDiscardConfirmOpen(false)
+          closeTaskModal()
+        }}
+      />
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

@@ -590,6 +590,20 @@ export function SubscriptionsView() {
     })
   }, [subscriptions, statusFilter, typeFilter, keyword, sortBy])
 
+  useEffect(() => {
+    const visible = new Set(filteredSubs.map(s => s.id))
+    setSelectedIds(prev => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (visible.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [filteredSubs])
+
   const activeOfflineJobs = useMemo(
     () => allOfflineJobs.filter(j => j.status === 'pending' || j.status === 'running'),
     [allOfflineJobs],

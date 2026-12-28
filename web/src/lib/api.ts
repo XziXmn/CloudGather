@@ -704,7 +704,7 @@ export const api = {
       method: 'POST',
     }),
   runLibraryAudit: (dir?: string) =>
-    reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[] }>(
+    reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[]; truncated?: boolean }>(
       `/api/v2/library/audit${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,
       { method: 'POST' },
     ),

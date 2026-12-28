@@ -557,6 +557,7 @@ type RenameRequest struct {
 	PickedOriginalTitle string   `json:"pickedOriginalTitle,omitempty"`
 	PickedYear          string            `json:"pickedYear,omitempty"`
 	PickedTMDBID        int               `json:"pickedTmdbId,omitempty"`
+	Lang                string            `json:"lang,omitempty"`
 	EpisodeTitles       map[string]string `json:"episodeTitles,omitempty"`
 	SkipIDs             []string          `json:"skipIds"`
 	Files               []struct {
