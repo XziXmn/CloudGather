@@ -1502,8 +1502,8 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 		_ = resp2.Body.Close()
 		statusCode = resp2.StatusCode
 	}
-	// Fail-closed: only accept explicit 2xx/3xx responses (never treat 400/401/403/404 as valid).
-	valid := statusCode >= 200 && statusCode < 400
+	// Fail-closed: only accept explicit 2xx or 304; never treat 301/302/307/308 login redirects as valid auth.
+	valid := (statusCode >= 200 && statusCode < 300) || statusCode == http.StatusNotModified
 	ttl := credRejectTTL
 	if valid {
 		ttl = credValidTTL

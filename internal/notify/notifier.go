@@ -115,23 +115,106 @@ func isDisallowedNotifyIP(ip net.IP, allowLoopback bool) bool {
 	return false
 }
 
+func isNonCanonicalNumericHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	if !strings.Contains(host, ".") {
+		if strings.HasPrefix(host, "0x") || strings.HasPrefix(host, "0X") {
+			if len(host) <= 2 {
+				return false
+			}
+			for _, r := range host[2:] {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, r := range host {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	allNumeric := true
+	for _, seg := range strings.Split(host, ".") {
+		if seg == "" {
+			return true
+		}
+		if strings.HasPrefix(seg, "0x") || strings.HasPrefix(seg, "0X") {
+			if len(seg) == 2 {
+				allNumeric = false
+				break
+			}
+			for _, r := range seg[2:] {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+					allNumeric = false
+					break
+				}
+			}
+			continue
+		}
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				allNumeric = false
+				break
+			}
+		}
+		if !allNumeric {
+			break
+		}
+	}
+	return allNumeric
+}
+
+func isMetadataHostname(host string) bool {
+	return host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") ||
+		host == "metadata.goog" || strings.HasSuffix(host, ".metadata.goog") ||
+		host == "instance-data" || strings.HasSuffix(host, ".instance-data")
+}
+
+func isMetadataProxyHost(host string) bool {
+	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if isMetadataHostname(norm) {
+		return true
+	}
+	if addr, err := netip.ParseAddr(norm); err == nil {
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			notifyPrefixZeroNet.Contains(addr) || notifyPrefixLinkLocal4.Contains(addr) ||
+			notifyPrefixLinkLocal6.Contains(addr) || notifyPrefixNAT64.Contains(addr) ||
+			addr == notifyAWSMetaV6 {
+			return true
+		}
+	} else if isNonCanonicalNumericHost(norm) {
+		return true
+	}
+	return false
+}
+
 func validateHTTPURL(raw string, allowLoopback bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("仅支持 http/https 协议的通知地址：%s", redactURL(raw))
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return fmt.Errorf("通知地址缺少主机名：%s", redactURL(raw))
 	}
-	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+	if isMetadataHostname(host) {
 		return fmt.Errorf("出于安全限制禁止通知元数据地址：%s", redactURL(raw))
 	}
 	if !allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
 		return fmt.Errorf("出于安全限制禁止通知回环地址：%s", redactURL(raw))
 	}
-	if ip := net.ParseIP(host); ip != nil && isDisallowedNotifyIP(ip, allowLoopback) {
-		return fmt.Errorf("出于安全限制禁止通知目标地址：%s", redactURL(raw))
+	if ip := net.ParseIP(host); ip != nil {
+		if isDisallowedNotifyIP(ip, allowLoopback) {
+			return fmt.Errorf("出于安全限制禁止通知目标地址：%s", redactURL(raw))
+		}
+	} else if isNonCanonicalNumericHost(host) {
+		return fmt.Errorf("出于安全限制禁止非标准数字主机名：%s", redactURL(raw))
 	}
 	return nil
 }
@@ -196,6 +279,9 @@ func getNotifyClient(proxyURL string, allowLoopback bool) (*http.Client, error) 
 		sc := strings.ToLower(parsed.Scheme)
 		if sc != "http" && sc != "https" && sc != "socks5" && sc != "socks5h" {
 			return nil, fmt.Errorf("不支持的通知代理协议：%s", sc)
+		}
+		if isMetadataProxyHost(parsed.Hostname()) {
+			return nil, fmt.Errorf("出于安全限制禁止将元数据或保留地址作为通知代理")
 		}
 	}
 	cacheKey := fmt.Sprintf("%s|%t", pu, allowLoopback)

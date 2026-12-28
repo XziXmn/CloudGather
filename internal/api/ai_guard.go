@@ -1,13 +1,97 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
+
+var (
+	aiPrefixZeroNet    = netip.MustParsePrefix("0.0.0.0/8")
+	aiPrefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	aiPrefixLinkLocal4 = netip.MustParsePrefix("169.254.0.0/16")
+	aiPrefixLinkLocal6 = netip.MustParsePrefix("fe80::/10")
+	aiPrefixNAT64      = netip.MustParsePrefix("64:ff9b::/96")
+	aiAWSMetaV6        = netip.MustParseAddr("fd00:ec2::254")
+
+	aiURLLookupIP = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+)
+
+func isNonCanonicalNumericHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	if !strings.Contains(host, ".") {
+		// Single-label internal hostnames (e.g. "emby", "redis") or decimal integer IPs (e.g. "2130706433").
+		return true
+	}
+	allNumeric := true
+	for _, seg := range strings.Split(host, ".") {
+		if seg == "" {
+			return true
+		}
+		if strings.HasPrefix(seg, "0x") || strings.HasPrefix(seg, "0X") {
+			if len(seg) == 2 {
+				allNumeric = false
+				break
+			}
+			for _, r := range seg[2:] {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+					allNumeric = false
+					break
+				}
+			}
+			continue
+		}
+		for _, r := range seg {
+			if r < '0' || r > '9' {
+				allNumeric = false
+				break
+			}
+		}
+		if !allNumeric {
+			break
+		}
+	}
+	return allNumeric
+}
+
+func isBlockedAIHostname(host string) bool {
+	if host == "" {
+		return true
+	}
+	switch {
+	case host == "localhost" || strings.HasSuffix(host, ".localhost"),
+		host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal"),
+		host == "metadata.goog" || strings.HasSuffix(host, ".metadata.goog"),
+		host == "instance-data" || strings.HasSuffix(host, ".instance-data"),
+		host == "host.docker.internal" || strings.HasSuffix(host, ".internal"),
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".home.arpa"):
+		return true
+	}
+	return false
+}
+
+func isPrivateOrReservedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+		return true
+	}
+	return aiPrefixZeroNet.Contains(addr) || aiPrefixCGNAT.Contains(addr) ||
+		aiPrefixLinkLocal4.Contains(addr) || aiPrefixLinkLocal6.Contains(addr) ||
+		aiPrefixNAT64.Contains(addr) || addr == aiAWSMetaV6
+}
 
 func isBlockedAIURL(raw string) bool {
 	s := strings.TrimSpace(raw)
@@ -21,16 +105,26 @@ func isBlockedAIURL(raw string) bool {
 	if u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
 		return true
 	}
-	host := strings.TrimSpace(u.Hostname())
-	if host == "" {
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if isBlockedAIHostname(host) {
 		return true
 	}
-	lowHost := strings.ToLower(host)
-	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || lowHost == "metadata.google.internal" {
+	if addr, perr := netip.ParseAddr(host); perr == nil {
+		return isPrivateOrReservedAddr(addr)
+	}
+	if isNonCanonicalNumericHost(host) {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return isPrivateOrReservedIP(ip)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	addrs, lerr := aiURLLookupIP(ctx, host)
+	if lerr != nil || len(addrs) == 0 {
+		return true
+	}
+	for _, a := range addrs {
+		if isPrivateOrReservedAddr(a) {
+			return true
+		}
 	}
 	return false
 }
@@ -39,19 +133,11 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		// CGNAT 100.64.0.0/10
-		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-			return true
-		}
-	}
-	return false
+	return isPrivateOrReservedAddr(addr)
 }
 
 func isProtectedOutboundKey(k string) bool {

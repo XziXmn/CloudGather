@@ -45,16 +45,16 @@ func (s *Server) SetMediaWarpStatsProvider(fn func() any) {
 
 type rpcReq struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      any             `json:"id"`
+	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
 }
 
 type rpcResp struct {
-	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id"`
-	Result  any       `json:"result,omitempty"`
-	Error   *rpcError `json:"error,omitempty"`
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
 }
 
 type rpcError struct {
@@ -69,32 +69,87 @@ type rpcStatusError struct {
 
 func (e *rpcStatusError) Error() string { return e.msg }
 
+const maxMCPBatchSize = 32
+
+func isValidRPCID(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || !json.Valid(t) {
+		return false
+	}
+	if bytes.Equal(t, []byte("null")) {
+		return true
+	}
+	switch t[0] {
+	case '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return true
+	default:
+		return false
+	}
+}
+
+func marshalRPCError(id json.RawMessage, code int, msg string) []byte {
+	safeID := json.RawMessage("null")
+	if isValidRPCID(id) {
+		safeID = bytes.TrimSpace(id)
+	}
+	out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: safeID, Error: &rpcError{Code: code, Message: msg}})
+	return out
+}
+
 func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []byte {
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
-		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			return marshalRPCError(nil, -32700, "parse error")
+		}
+		if len(batch) == 0 {
+			return marshalRPCError(nil, -32600, "empty batch")
+		}
+		if len(batch) > maxMCPBatchSize {
+			return marshalRPCError(nil, -32600, fmt.Sprintf("batch size exceeds limit (%d)", maxMCPBatchSize))
+		}
+		resps := make([]json.RawMessage, 0, len(batch))
+		for _, item := range batch {
+			if out := s.handleSingleRPC(ctx, p, item); len(out) > 0 {
+				resps = append(resps, out)
+			}
+		}
+		if len(resps) == 0 {
+			return nil
+		}
+		out, _ := json.Marshal(resps)
 		return out
 	}
-	_, hasID := probe["id"]
+	return s.handleSingleRPC(ctx, p, trimmed)
+}
+
+func (s *Server) handleSingleRPC(ctx context.Context, p bus.Principal, raw []byte) []byte {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil || probe == nil {
+		return marshalRPCError(nil, -32700, "parse error")
+	}
+	rawID, hasID := probe["id"]
+	if hasID && !isValidRPCID(rawID) {
+		return marshalRPCError(nil, -32600, "invalid request id")
+	}
 	var req rpcReq
 	if err := json.Unmarshal(raw, &req); err != nil {
-		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
-		return out
+		return marshalRPCError(nil, -32700, "parse error")
 	}
 	if req.JSONRPC != "2.0" {
-		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "invalid jsonrpc version"}})
-		return out
+		return marshalRPCError(req.ID, -32600, "invalid jsonrpc version")
 	}
 	if strings.TrimSpace(req.Method) == "" {
-		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "empty method"}})
-		return out
+		return marshalRPCError(req.ID, -32600, "empty method")
 	}
 	// JSON-RPC 2.0 notifications (absent "id" member) must not emit a response payload.
 	if !hasID {
 		return nil
 	}
+	safeID := json.RawMessage(bytes.TrimSpace(rawID))
 	res, err := s.dispatch(ctx, p, req)
-	resp := rpcResp{JSONRPC: "2.0", ID: req.ID}
+	resp := rpcResp{JSONRPC: "2.0", ID: safeID}
 	if err != nil {
 		code := -32000
 		if se, ok := err.(*rpcStatusError); ok {
@@ -120,6 +175,8 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				"prompts":   map[string]any{},
 			},
 		}, nil
+	case "ping":
+		return map[string]any{}, nil
 	case "notifications/initialized":
 		return map[string]any{}, nil
 	case "tools/list":
@@ -241,7 +298,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		case "review_subscription_candidates":
 			msg = "请先读取 cirro://subscriptions/active 与 cirro://subscriptions/candidates，并调用 sub_rules_list 核对生效规则组；严格限定云盘三通道（分享转存/磁力离线/秒传，秒传未命中绝不实传），对比画质/字幕/洗版优先级后给出批准或忽略建议。"
 		default:
-			return nil, fmt.Errorf("unknown prompt: %s", params.Name)
+			return nil, &rpcStatusError{code: -32602, msg: fmt.Sprintf("unknown prompt: %s", params.Name)}
 		}
 		return map[string]any{
 			"description": params.Name,
@@ -433,7 +490,52 @@ func readBoundedLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
 	}
 }
 
-func isAllowedMCPOrigin(origin, reqHost string) bool {
+func isMCPTrustedProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	trustedRaw := strings.TrimSpace(os.Getenv("CIRRO_TRUSTED_PROXIES"))
+	if trustedRaw == "" {
+		return false
+	}
+	for _, tok := range strings.Split(trustedRaw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet.Contains(ip) {
+			return true
+		}
+		if tip := net.ParseIP(tok); tip != nil && tip.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMCPRequestHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
+		remoteHost = host
+	}
+	if !isMCPTrustedProxyIP(net.ParseIP(strings.Trim(remoteHost, "[]"))) {
+		return false
+	}
+	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if xfp == "" {
+		return false
+	}
+	first, _, _ := strings.Cut(xfp, ",")
+	return strings.EqualFold(strings.TrimSpace(first), "https")
+}
+
+func isAllowedMCPOrigin(origin, reqHost string, reqIsHTTPS bool) bool {
 	u, err := url.Parse(strings.TrimSpace(origin))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return false
@@ -445,6 +547,10 @@ func isAllowedMCPOrigin(origin, reqHost string) bool {
 				return true
 			}
 		}
+	}
+	reqScheme := "http"
+	if reqIsHTTPS {
+		reqScheme = "https"
 	}
 	normHost := func(h, scheme string) string {
 		host, port, err := net.SplitHostPort(h)
@@ -458,11 +564,27 @@ func isAllowedMCPOrigin(origin, reqHost string) bool {
 		}
 		return strings.ToLower(strings.Trim(host, "[]")) + ":" + port
 	}
-	return normHost(u.Host, u.Scheme) == normHost(reqHost, u.Scheme)
+	return u.Scheme == reqScheme && normHost(u.Host, u.Scheme) == normHost(reqHost, reqScheme)
 }
 
-// ServeStdio runs the MCP server over stdin/stdout JSON-RPC lines.
+// DefaultStdioPrincipal returns the default AI-scoped principal for stdio MCP sessions.
+// Explicit human-only operations stay blocked unless the operator opts into AdminPrincipal.
+func DefaultStdioPrincipal() bus.Principal {
+	return bus.Principal{
+		ID:    "stdio-mcp",
+		Name:  "Stdio MCP",
+		Kind:  "ai",
+		Perms: []string{bus.PermRead, bus.PermRun, bus.PermConfig, bus.PermClean},
+	}
+}
+
+// ServeStdio runs the MCP server over stdin/stdout JSON-RPC lines with default AI guardrails.
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	return s.ServeStdioWithPrincipal(ctx, DefaultStdioPrincipal(), r, w)
+}
+
+// ServeStdioWithPrincipal runs the MCP server over stdin/stdout JSON-RPC lines under principal p.
+func (s *Server) ServeStdioWithPrincipal(ctx context.Context, p bus.Principal, r io.Reader, w io.Writer) error {
 	ch := make(chan stdioLineMsg, 1)
 	go func() {
 		defer close(ch)
@@ -502,7 +624,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 				return msg.err
 			}
 			if msg.tooLarge {
-				errResp, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "request line exceeds 4MB limit"}})
+				errResp := marshalRPCError(nil, -32700, "request line exceeds 4MB limit")
 				if _, werr := fmt.Fprintf(w, "%s\n", errResp); werr != nil {
 					return werr
 				}
@@ -512,7 +634,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			if len(trimmed) == 0 {
 				continue
 			}
-			resp := s.HandleRPC(ctx, bus.AdminPrincipal(), trimmed)
+			resp := s.HandleRPC(ctx, p, trimmed)
 			if len(resp) == 0 {
 				continue
 			}
@@ -532,11 +654,12 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 // ServeHTTP exposes Streamable HTTP /mcp with Bearer token -> 4-level permission auth.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if !isAllowedMCPOrigin(origin, r.Host) {
+		if !isAllowedMCPOrigin(origin, r.Host, isMCPRequestHTTPS(r)) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}

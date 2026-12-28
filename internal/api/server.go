@@ -721,7 +721,7 @@ func withCORS(next http.Handler) http.Handler {
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/v2/")
 		isMCP := strings.HasPrefix(r.URL.Path, "/mcp")
 		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
-		reqHTTPS := r.TLS != nil
+		reqHTTPS := isRequestHTTPS(r)
 		if origin != "" && !strings.HasPrefix(r.URL.Path, "/webhook/") {
 			w.Header().Add("Vary", "Origin")
 			allowed := isAllowedOrigin(origin, r.Host, reqHTTPS)

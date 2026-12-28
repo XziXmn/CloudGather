@@ -104,42 +104,85 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 	})
 }
 
-func resolveLoginClientIP(r *http.Request) string {
-	remoteHost := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
-		remoteHost = host
+func isTrustedProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return false
 	}
 	trustedRaw := strings.TrimSpace(os.Getenv("CIRRO_TRUSTED_PROXIES"))
 	if trustedRaw == "" {
-		return remoteHost
+		return false
 	}
-	remoteIP := net.ParseIP(strings.Trim(remoteHost, "[]"))
-	if remoteIP == nil {
-		return remoteHost
-	}
-	trusted := false
 	for _, tok := range strings.Split(trustedRaw, ",") {
 		tok = strings.TrimSpace(tok)
 		if tok == "" {
 			continue
 		}
-		if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet.Contains(remoteIP) {
-			trusted = true
-			break
+		if _, ipNet, err := net.ParseCIDR(tok); err == nil && ipNet.Contains(ip) {
+			return true
 		}
-		if ip := net.ParseIP(tok); ip != nil && ip.Equal(remoteIP) {
-			trusted = true
-			break
+		if tip := net.ParseIP(tok); tip != nil && tip.Equal(ip) {
+			return true
 		}
 	}
-	if !trusted {
+	return false
+}
+
+func isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
+		remoteHost = host
+	}
+	return isTrustedProxyIP(net.ParseIP(strings.Trim(remoteHost, "[]")))
+}
+
+func isRequestHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !isTrustedProxyRequest(r) {
+		return false
+	}
+	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if xfp == "" {
+		return false
+	}
+	first, _, _ := strings.Cut(xfp, ",")
+	return strings.EqualFold(strings.TrimSpace(first), "https")
+}
+
+func resolveLoginClientIP(r *http.Request) string {
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
+		remoteHost = host
+	}
+	if !isTrustedProxyRequest(r) {
 		return remoteHost
 	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if cand := strings.TrimSpace(first); net.ParseIP(strings.Trim(cand, "[]")) != nil {
-			return cand
+	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
+	if xff == "" {
+		return remoteHost
+	}
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
+		if cand == "" {
+			continue
 		}
+		ip := net.ParseIP(cand)
+		if ip == nil {
+			// Malformed entry injected from the right-most untrusted edge -> fall back safely.
+			return remoteHost
+		}
+		if isTrustedProxyIP(ip) {
+			continue
+		}
+		return cand
 	}
 	return remoteHost
 }
@@ -203,6 +246,29 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(s.loginFails) >= 4096 && oldestIP != "" {
 			delete(s.loginFails, oldestIP)
+		}
+		// Hard cap: if all 4096 slots are locked/active, evict earliest lockedUntil non-inflight entry (or fail-closed).
+		if _, exists := s.loginFails[clientIP]; !exists && len(s.loginFails) >= 4096 {
+			var evictIP string
+			var evictUntil time.Time
+			var evictFail time.Time
+			for ip, fst := range s.loginFails {
+				if fst.inflight > 0 {
+					continue
+				}
+				if evictIP == "" || fst.lockedUntil.Before(evictUntil) || (fst.lockedUntil.Equal(evictUntil) && fst.lastFailAt.Before(evictFail)) {
+					evictIP = ip
+					evictUntil = fst.lockedUntil
+					evictFail = fst.lastFailAt
+				}
+			}
+			if evictIP != "" {
+				delete(s.loginFails, evictIP)
+			} else {
+				s.loginMu.Unlock()
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录请求过于频繁，请稍后再试"})
+				return
+			}
 		}
 	}
 	st := s.loginFails[clientIP]
@@ -426,11 +492,17 @@ func (s *Server) registerExtendedBusOps() {
 			if in.Config.Host == "" && in.Host != "" {
 				in.Config.Host = in.Host
 			}
+			if !storage.HasDriver(in.DriverType) {
+				return nil, fmt.Errorf("不支持的存储驱动类型：%s", in.DriverType)
+			}
 			var prev *store.Storage
 			if in.ID != "" {
 				if pv, gerr := s.DB.GetStorage(in.ID, true); gerr == nil {
 					prev = &pv
 				}
+			}
+			if p.Kind != "human" && prev != nil && !strings.EqualFold(prev.DriverType, in.DriverType) {
+				return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有存储的驱动类型（%s -> %s）", prev.DriverType, in.DriverType)
 			}
 			if p.Kind != "human" && strings.EqualFold(in.DriverType, "local") {
 				if prev == nil || !strings.EqualFold(prev.DriverType, "local") {

@@ -318,9 +318,44 @@ func stopServerQuietly(srv *api.Server) {
 func runMCP(args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
+	permsFlag := fs.String("perms", envOrDefault("CIRRO_MCP_STDIO_PERMS", "read,run,config,clean"), "Comma-separated MCP permissions (read,run,config,clean)")
+	allowHuman := fs.Bool("allow-human", false, "Opt in to human-level principal for local stdio MCP (disables AI guardrails)")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	allowedSet := map[string]bool{
+		bus.PermRead:   true,
+		bus.PermRun:    true,
+		bus.PermConfig: true,
+		bus.PermClean:  true,
+	}
+	var perms []string
+	seen := map[string]bool{}
+	for _, tok := range strings.Split(*permsFlag, ",") {
+		p := strings.ToLower(strings.TrimSpace(tok))
+		if p == "" || seen[p] {
+			continue
+		}
+		if !allowedSet[p] {
+			fmt.Fprintf(os.Stderr, "invalid --perms value: %s\n", p)
+			os.Exit(2)
+		}
+		seen[p] = true
+		perms = append(perms, p)
+	}
+	if len(perms) == 0 {
+		fmt.Fprintln(os.Stderr, "at least one valid permission is required via --perms")
+		os.Exit(2)
+	}
+	principal := bus.Principal{
+		ID:    "stdio-mcp",
+		Name:  "Stdio MCP",
+		Kind:  "ai",
+		Perms: perms,
+	}
+	if *allowHuman {
+		principal.Kind = "human"
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -334,7 +369,8 @@ func runMCP(args []string) {
 		stopServerQuietly(srv)
 		_ = srv.DB.Close()
 	}()
-	if err := srv.MCP.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
+	log.Printf("cirro mcp stdio ready (kind=%s perms=%v)", principal.Kind, principal.Perms)
+	if err := srv.MCP.ServeStdioWithPrincipal(ctx, principal, os.Stdin, os.Stdout); err != nil {
 		log.Printf("mcp stdio error: %v", err)
 		stopServerQuietly(srv)
 		_ = srv.DB.Close()
