@@ -1326,6 +1326,26 @@ func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.Rena
 	seasons := make([]int, 0, 4)
 	for _, f := range req.Files {
 		info := engine.ParseMediaInfoFull(f.Name)
+		if !info.HasExplicitSeason {
+			parentCands := []string{}
+			if fp := strings.ReplaceAll(strings.TrimSpace(f.Path), "\\", "/"); fp != "" {
+				if pd := path.Base(path.Dir(fp)); pd != "" && pd != "." && pd != "/" {
+					parentCands = append(parentCands, pd)
+				}
+			}
+			if dp := strings.ReplaceAll(strings.TrimSpace(req.DirPath), "\\", "/"); dp != "" {
+				if dd := path.Base(dp); dd != "" && dd != "." && dd != "/" {
+					parentCands = append(parentCands, dd)
+				}
+			}
+			for _, cand := range parentCands {
+				if sn, ok := engine.ParseSeasonDirName(cand); ok {
+					info.Season = sn
+					info.HasExplicitSeason = true
+					break
+				}
+			}
+		}
 		if info.Episode <= 0 {
 			continue
 		}

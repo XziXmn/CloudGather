@@ -2211,7 +2211,13 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&v0)
 		sc := resp.StatusCode
 		_ = resp.Body.Close()
-		if sc < 400 && derr == nil && len(v0.Data) > 0 {
+		if sc == http.StatusUnauthorized || sc == http.StatusTooManyRequests || sc >= 500 {
+			return nil, fmt.Errorf("Bangumi v0 请求失败 HTTP %d", sc)
+		}
+		if sc < 400 && derr == nil {
+			if len(v0.Data) == 0 {
+				return nil, nil
+			}
 			out := make([]MediaIdentifyResult, 0, len(v0.Data))
 			for _, it := range v0.Data {
 				origName := html.UnescapeString(strings.TrimSpace(it.Name))
@@ -2256,7 +2262,9 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		return nil, fmt.Errorf("Bangumi 请求失败 HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
-		List []struct {
+		Code  int    `json:"code"`
+		Error string `json:"error"`
+		List  []struct {
 			ID      int    `json:"id"`
 			Name    string `json:"name"`
 			NameCN  string `json:"name_cn"`
@@ -2273,6 +2281,13 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
 		return nil, err
+	}
+	if payload.Code != 0 && payload.Code != 404 {
+		msg := strings.TrimSpace(payload.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("code %d", payload.Code)
+		}
+		return nil, fmt.Errorf("Bangumi legacy 错误：%s", msg)
 	}
 	out := make([]MediaIdentifyResult, 0, len(payload.List))
 	for _, it := range payload.List {

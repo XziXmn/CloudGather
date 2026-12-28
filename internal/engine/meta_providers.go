@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -35,21 +36,46 @@ const (
 )
 
 type metaRateLimiter struct {
-	mu       sync.Mutex
-	rate     float64 // tokens per second
-	burst    float64
-	tokens   float64
-	lastTime time.Time
+	mu         sync.Mutex
+	rate       float64 // tokens per second
+	burst      float64
+	tokens     float64
+	lastTime   time.Time
+	pauseUntil time.Time
 }
 
 func newMetaRateLimiter(rps, burst float64) *metaRateLimiter {
 	return &metaRateLimiter{rate: rps, burst: burst, tokens: burst, lastTime: time.Now()}
 }
 
+func (l *metaRateLimiter) PauseFor(d time.Duration) {
+	if l == nil || d <= 0 {
+		return
+	}
+	l.mu.Lock()
+	until := time.Now().Add(d)
+	if until.After(l.pauseUntil) {
+		l.pauseUntil = until
+	}
+	l.mu.Unlock()
+}
+
 func (l *metaRateLimiter) wait(ctx context.Context) error {
 	for {
 		l.mu.Lock()
 		now := time.Now()
+		if now.Before(l.pauseUntil) {
+			waitDur := l.pauseUntil.Sub(now)
+			l.mu.Unlock()
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
 		elapsed := now.Sub(l.lastTime).Seconds()
 		l.lastTime = now
 		l.tokens += elapsed * l.rate
@@ -1117,6 +1143,10 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 		return
 	}
 	var body []byte
+	negKey := "neg:" + cacheKey
+	if isNegCacheHit(db, negKey) {
+		return
+	}
 	if cached, ok := db.GetMetadataCache(cacheKey); ok {
 		body = []byte(cached)
 	} else {
@@ -1132,6 +1162,10 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 			return
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			setNegCache(db, negKey, "fanart", 7*24*time.Hour)
+			return
+		}
 		if resp.StatusCode >= 400 {
 			return
 		}
@@ -1450,7 +1484,7 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 		}
 	}
 	base := strings.TrimRight(bgmAPIBase, "/")
-	for offset := 0; offset < 500; offset += 50 {
+	for offset := 0; offset < 5000; {
 		resp, err := bgmRequest(ctx, http.MethodGet, fmt.Sprintf("%s/v0/episodes?subject_id=%d&limit=50&offset=%d", base, subjectID, offset), token, proxyURL, nil)
 		if err != nil {
 			return normal, special, err
@@ -1482,11 +1516,18 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 			break
 		}
 		for _, ep := range page.Data {
+			isFrac := math.Floor(ep.Sort) != ep.Sort
+			// Never let fractional recap episodes (e.g. sort=12.5) overwrite regular episode 12.
+			if ep.Type == 0 && isFrac {
+				continue
+			}
 			num := int(ep.Sort)
-			if num <= 0 {
+			if ep.Type == 0 && ep.Sort == 0 && !isFrac {
+				num = 0
+			} else if num <= 0 {
 				num = ep.EP
 			}
-			if num <= 0 {
+			if num < 0 || (ep.Type != 0 && num == 0) {
 				continue
 			}
 			t := html.UnescapeString(strings.TrimSpace(ep.NameCN))
@@ -1522,7 +1563,8 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 				special[num] = em
 			}
 		}
-		if offset+50 >= page.Total {
+		offset += len(page.Data)
+		if page.Total > 0 && offset >= page.Total {
 			break
 		}
 	}

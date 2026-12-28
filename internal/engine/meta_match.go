@@ -294,7 +294,9 @@ func parseIntSafe(s string) (int, bool) {
 	return n, err == nil
 }
 
-// SplitChsEngTitles extracts Chinese and English title variants from a mixed title string.
+// SplitChsEngTitles extracts Chinese and English title variants from a mixed title string
+// (supporting Chinese->English, English->Chinese, parenthesized aliases, '/' or '-' separators,
+// and digit-leading English titles such as "三体 3 Body Problem").
 func SplitChsEngTitles(raw string) (chs, eng string) {
 	t := strings.TrimSpace(raw)
 	if t == "" {
@@ -311,23 +313,74 @@ func SplitChsEngTitles(raw string) (chs, eng string) {
 	if !hasChs && !hasEng {
 		return t, t
 	}
-	// Mixed Chinese + English: split at first boundary where Latin words start after Chinese.
-	rs := []rune(t)
-	splitAt := -1
-	for i := 1; i < len(rs); i++ {
-		if (rs[i-1] == ' ' || rs[i-1] == '.' || rs[i-1] == '_') && rs[i] < 128 && unicode.IsLetter(rs[i]) {
-			left := string(rs[:i])
-			if reChsTitleSplit.MatchString(left) {
-				right := strings.TrimSpace(string(rs[i:]))
-				if len(right) >= 2 && !reChsTitleSplit.MatchString(right) {
-					splitAt = i
-					break
+	classifyPair := func(a, b string) (string, string, bool) {
+		a = strings.TrimSpace(a)
+		b = strings.TrimSpace(b)
+		if a == "" || b == "" {
+			return "", "", false
+		}
+		aChs, aEng := reChsTitleSplit.MatchString(a), reEngTitleSeg.MatchString(a)
+		bChs, bEng := reChsTitleSplit.MatchString(b), reEngTitleSeg.MatchString(b)
+		if aChs && !bChs && bEng && len(b) >= 2 {
+			return a, b, true
+		}
+		if bChs && !aChs && aEng && len(a) >= 2 {
+			return b, a, true
+		}
+		return "", "", false
+	}
+
+	// 1. Trailing parentheses e.g. "沙丘 (Dune)" or "Dune（沙丘）"
+	if strings.HasSuffix(t, ")") || strings.HasSuffix(t, "）") {
+		openIdx := strings.LastIndexAny(t, "(（")
+		if openIdx > 0 {
+			inner := t[openIdx+1 : len(t)-1]
+			if strings.HasSuffix(t, "）") {
+				inner = t[openIdx+len("(") : len(t)-len("）")]
+				if t[openIdx:openIdx+1] != "(" {
+					inner = t[openIdx+len("（") : len(t)-len("）")]
 				}
+			} else if strings.HasPrefix(t[openIdx:], "（") {
+				inner = t[openIdx+len("（") : len(t)-1]
+			}
+			outer := t[:openIdx]
+			if c, e, ok := classifyPair(outer, inner); ok {
+				return c, e
 			}
 		}
 	}
-	if splitAt > 0 {
-		return strings.TrimSpace(string(rs[:splitAt])), strings.TrimSpace(string(rs[splitAt:]))
+
+	// 2. Explicit '/' or '-' separators e.g. "沙丘/Dune", "沙丘 - Dune"
+	for _, sep := range []string{"/", " - ", "-"} {
+		if idx := strings.Index(t, sep); idx > 0 {
+			left, right := t[:idx], t[idx+len(sep):]
+			if c, e, ok := classifyPair(left, right); ok {
+				return c, e
+			}
+		}
+	}
+
+	// 3. Space/dot/underscore boundary: Chinese -> English (allows digit-leading English like "3 Body Problem")
+	rs := []rune(t)
+	for i := 1; i < len(rs); i++ {
+		if (rs[i-1] == ' ' || rs[i-1] == '.' || rs[i-1] == '_') && rs[i] < 128 && (unicode.IsLetter(rs[i]) || unicode.IsDigit(rs[i])) {
+			left := strings.TrimSpace(string(rs[:i]))
+			right := strings.TrimSpace(string(rs[i:]))
+			if c, e, ok := classifyPair(left, right); ok {
+				return c, e
+			}
+		}
+	}
+
+	// 4. English -> Chinese boundary e.g. "Dune 沙丘" or "Frieren 葬送的芙莉莲"
+	for i := 1; i < len(rs); i++ {
+		if unicode.Is(unicode.Han, rs[i]) && (rs[i-1] == ' ' || rs[i-1] == '.' || rs[i-1] == '_' || (rs[i-1] < 128 && (unicode.IsLetter(rs[i-1]) || unicode.IsDigit(rs[i-1])))) {
+			left := strings.TrimSpace(string(rs[:i]))
+			right := strings.TrimSpace(string(rs[i:]))
+			if c, e, ok := classifyPair(left, right); ok {
+				return c, e
+			}
+		}
 	}
 	return t, ""
 }
@@ -455,9 +508,14 @@ func SelectBestCandidate(cands []MediaIdentifyResult, chsTitle, engTitle, year s
 		exact  bool
 		origIx int
 	}
+	hasQuery := strings.TrimSpace(chsTitle) != "" || strings.TrimSpace(engTitle) != ""
 	ranked := make([]scored, 0, len(cands))
 	for i, c := range cands {
 		sim, exact := bestTitleSimilarity(c, chsTitle, engTitle)
+		// Drop low-relevance candidates before tiering so an unrelated same-year title can never displace a valid match.
+		if hasQuery && !exact && sim < 0.55 {
+			continue
+		}
 		cYear, hasCYear := parseIntSafe(c.Year)
 		yDiff := 999
 		if hasQYear && hasCYear {
@@ -466,15 +524,15 @@ func SelectBestCandidate(cands []MediaIdentifyResult, chsTitle, engTitle, year s
 				yDiff = -yDiff
 			}
 		}
-		tier := 4
+		tier := 5
 		if exact && yDiff == 0 {
 			tier = 1
 		} else if exact && yDiff <= 1 {
 			tier = 2
-		} else if hasQYear && yDiff == 0 {
-			tier = 3
 		} else if exact {
 			tier = 3
+		} else if hasQYear && yDiff == 0 && sim >= 0.75 {
+			tier = 4
 		}
 		rankW := math.Max(0, 1.0-float64(i)*0.12)
 		vote := 0.0
@@ -497,14 +555,14 @@ func SelectBestCandidate(cands []MediaIdentifyResult, chsTitle, engTitle, year s
 		score := 0.65*sim + 0.20*rankW + 0.15*vote + yBonus
 		ranked = append(ranked, scored{cand: c, tier: tier, score: score, sim: sim, exact: exact, origIx: i})
 	}
+	if len(ranked) == 0 {
+		return MediaIdentifyResult{}, false
+	}
 	best := ranked[0]
 	for _, cur := range ranked[1:] {
 		if cur.tier < best.tier || (cur.tier == best.tier && cur.score > best.score) {
 			best = cur
 		}
-	}
-	if (strings.TrimSpace(chsTitle) != "" || strings.TrimSpace(engTitle) != "") && !best.exact && best.sim < 0.55 {
-		return MediaIdentifyResult{}, false
 	}
 	return best.cand, true
 }

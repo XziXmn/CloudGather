@@ -1314,12 +1314,58 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 		skip[id] = true
 	}
 	type ch struct{ Dir, OldName, NewName string }
-	applied := make([]ch, 0)
-	for _, row := range preview {
-		if row.Conflict || skip[row.ID] || row.OldName == row.NewName {
-			continue
+	planBatchRenameSteps := func(rows []engine.RenamePreviewRow) []ch {
+		byDir := make(map[string][]ch)
+		var dirOrder []string
+		for _, row := range rows {
+			if row.Conflict || skip[row.ID] || row.OldName == row.NewName {
+				continue
+			}
+			d := path.Dir(row.Path)
+			if _, seen := byDir[d]; !seen {
+				dirOrder = append(dirOrder, d)
+			}
+			byDir[d] = append(byDir[d], ch{Dir: d, OldName: row.OldName, NewName: row.NewName})
 		}
-		if err := drv.Rename(ctx, row.Path, row.NewName); err != nil {
+		steps := make([]ch, 0, len(rows))
+		for _, d := range dirOrder {
+			pending := byDir[d]
+			for len(pending) > 0 {
+				srcSet := make(map[string]bool, len(pending))
+				for _, it := range pending {
+					srcSet[strings.ToLower(it.OldName)] = true
+				}
+				progress := false
+				nextPending := make([]ch, 0, len(pending))
+				for _, it := range pending {
+					if !srcSet[strings.ToLower(it.NewName)] {
+						steps = append(steps, it)
+						progress = true
+					} else {
+						nextPending = append(nextPending, it)
+					}
+				}
+				if progress {
+					pending = nextPending
+					continue
+				}
+				// Cycle detected (e.g. A->B, B->A): break it with a unique temporary filename.
+				head := nextPending[0]
+				rnd := make([]byte, 4)
+				_, _ = randRead(rnd)
+				tmpName := fmt.Sprintf(".cirro_swap_%s_%s", hexEncode(rnd), head.OldName)
+				steps = append(steps, ch{Dir: d, OldName: head.OldName, NewName: tmpName})
+				nextPending[0] = ch{Dir: d, OldName: tmpName, NewName: head.NewName}
+				pending = nextPending
+			}
+		}
+		return steps
+	}
+
+	steps := planBatchRenameSteps(preview)
+	applied := make([]ch, 0, len(steps))
+	for _, stp := range steps {
+		if err := drv.Rename(ctx, path.Join(stp.Dir, stp.OldName), stp.NewName); err != nil {
 			var rbErrs []string
 			for i := len(applied) - 1; i >= 0; i-- {
 				if rerr := drv.Rename(ctx, path.Join(applied[i].Dir, applied[i].NewName), applied[i].OldName); rerr != nil {
@@ -1331,7 +1377,7 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 			}
 			return nil, fmt.Errorf("重命名失败并已全部回滚: %w", err)
 		}
-		applied = append(applied, ch{Dir: path.Dir(row.Path), OldName: row.OldName, NewName: row.NewName})
+		applied = append(applied, stp)
 	}
 	if len(applied) == 0 {
 		return map[string]any{"applied": 0}, nil

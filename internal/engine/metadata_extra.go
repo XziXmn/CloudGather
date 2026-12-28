@@ -36,6 +36,48 @@ func escapeXMLText(s string) string {
 	return b.String()
 }
 
+var maxMetadataRetryAfter = 60 * time.Second
+
+func parseRetryAfterHeader(raw string, now time.Time) (time.Duration, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(s); err == nil && secs >= 0 {
+		d := time.Duration(secs) * time.Second
+		if d > maxMetadataRetryAfter {
+			d = maxMetadataRetryAfter
+		}
+		return d, true
+	}
+	if when, err := http.ParseTime(s); err == nil {
+		d := when.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		if d > maxMetadataRetryAfter {
+			d = maxMetadataRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func pauseLimiterForHost(host string, wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	lh := strings.ToLower(strings.TrimSpace(host))
+	switch {
+	case strings.Contains(lh, "themoviedb.org") || strings.Contains(lh, "tmdb"):
+		tmdbLimiter.PauseFor(wait)
+	case strings.Contains(lh, "bgm.tv") || strings.Contains(lh, "bangumi"):
+		bgmLimiter.PauseFor(wait)
+	case strings.Contains(lh, "fanart.tv"):
+		fanartLimiter.PauseFor(wait)
+	}
+}
+
 func doMetadataHTTPWithRetry(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
 	backoffs := []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond, 3 * time.Second}
 	var lastResp *http.Response
@@ -44,11 +86,13 @@ func doMetadataHTTPWithRetry(ctx context.Context, client *http.Client, req *http
 		if attempt > 0 {
 			wait := backoffs[attempt-1]
 			if lastResp != nil {
-				if ra := strings.TrimSpace(lastResp.Header.Get("Retry-After")); ra != "" {
-					if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 && secs <= 10 {
-						wait = time.Duration(secs) * time.Second
-					}
+				if raWait, ok := parseRetryAfterHeader(lastResp.Header.Get("Retry-After"), time.Now()); ok {
+					wait = raWait
 				}
+				if lastResp.StatusCode == http.StatusTooManyRequests && req.URL != nil {
+					pauseLimiterForHost(req.URL.Host, wait)
+				}
+				_, _ = io.Copy(io.Discard, io.LimitReader(lastResp.Body, 4096))
 				_ = lastResp.Body.Close()
 				lastResp = nil
 			}
@@ -79,13 +123,17 @@ func doMetadataHTTPWithRetry(ctx context.Context, client *http.Client, req *http
 			}
 			return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 		}
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable) && attempt < len(backoffs) {
+		if (resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout) && attempt < len(backoffs) {
 			lastResp = resp
 			continue
 		}
 		return resp, nil
 	}
 	if lastResp != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(lastResp.Body, 4096))
 		_ = lastResp.Body.Close()
 	}
 	if lastErr != nil {

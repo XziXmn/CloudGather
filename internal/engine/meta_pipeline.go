@@ -945,6 +945,58 @@ func RunMetadataScrape(
 		}
 		sort.Ints(regularSeasons)
 
+		// Build absolute-episode map (e.g. Ep 26 -> S02E01) when implicit-season episodes exceed Season 1.
+		type absEpTarget struct {
+			Season  int
+			Episode int
+		}
+		needAbsMap := false
+		for _, ep := range eps {
+			if !ep.mctx.HasSeasonDir && ep.mctx.Season == 1 && !reHasExplicitSE.MatchString(path.Base(ep.rel)) {
+				if sm1, ok := seasonCache[1]; ok {
+					if _, hit := sm1.Episodes[ep.mctx.Episode]; !hit {
+						needAbsMap = true
+						break
+					}
+				}
+			}
+		}
+		absMap := make(map[int]absEpTarget)
+		if needAbsMap && showMeta.TMDBID > 0 && showMeta.TotalSeasons > 1 && tmdbKey != "" {
+			maxReg := showMeta.TotalSeasons
+			if maxReg > 10 {
+				maxReg = 10
+			}
+			for sn := 1; sn <= maxReg; sn++ {
+				if _, ok := seasonCache[sn]; !ok {
+					if fetched, ferr := FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, showMeta.TMDBID, sn); ferr == nil {
+						seasonCache[sn] = fetched
+					}
+				}
+			}
+			var orderedSeasons []int
+			for sn := range seasonCache {
+				if sn > 0 {
+					orderedSeasons = append(orderedSeasons, sn)
+				}
+			}
+			sort.Ints(orderedSeasons)
+			absIdx := 0
+			for _, sn := range orderedSeasons {
+				epNums := make([]int, 0, len(seasonCache[sn].Episodes))
+				for en := range seasonCache[sn].Episodes {
+					if en > 0 {
+						epNums = append(epNums, en)
+					}
+				}
+				sort.Ints(epNums)
+				for _, en := range epNums {
+					absIdx++
+					absMap[absIdx] = absEpTarget{Season: sn, Episode: en}
+				}
+			}
+		}
+
 		// L3: Bounded concurrent episode writer pool
 		var okA, skipA, failA int64
 		epCh := make(chan scrapeItem, len(eps))
@@ -987,7 +1039,22 @@ func RunMetadataScrape(
 					}
 					sm := seasonCache[ep.mctx.Season]
 					em, found := sm.Episodes[ep.mctx.Episode]
+					if !found && !ep.mctx.HasSeasonDir && ep.mctx.Season == 1 && !reHasExplicitSE.MatchString(path.Base(ep.rel)) {
+						if mapped, ok := absMap[ep.mctx.Episode]; ok {
+							if msm, ok2 := seasonCache[mapped.Season]; ok2 {
+								if mem, ok3 := msm.Episodes[mapped.Episode]; ok3 {
+									em = mem
+									em.Season = mapped.Season
+									em.Episode = mapped.Episode
+									found = true
+								}
+							}
+						}
+					}
 					if !found {
+						if logFn != nil {
+							logFn("warn", fmt.Sprintf("未命中剧集单集元数据：%s S%02dE%02d（%s）", showMeta.Title, ep.mctx.Season, ep.mctx.Episode, path.Base(ep.rel)))
+						}
 						em = RichEpisodeMeta{
 							Season:    ep.mctx.Season,
 							Episode:   ep.mctx.Episode,

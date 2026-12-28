@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -23,10 +24,12 @@ type MediaParsedInfo struct {
 
 var (
 	magicVarRe           = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe                 = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】])|-\s*(\d{2,4})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
+	epRe                 = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】])|-\s*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN|完结|最终话|最終話))?(?:$|[\s._\-\(\[【]))`)
+	multiContEpRe        = regexp.MustCompile(`(?i)^(?:[\s._-]*S0*\d{1,4})?[\s._-]*[Ee](\d{1,4})`)
+	bracketEpRe          = regexp.MustCompile(`(?i)(?:\[|【)\s*(\d{2,4})(?:v\d)?(?:\s*(?:END|FIN|完结|完))?\s*(?:\]|】)`)
 	spEpRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])`)
 	cnEpRe               = regexp.MustCompile(`第\s*([零一二三四五六七八九十百]+)\s*[集话話]`)
-	seasonTagRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S(\d{1,2})|Season[\s._-]*(\d{1,2})|第\s*(\d{1,2})\s*季)(?:$|[\s._\-\)\]】])`)
+	seasonTagRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S(\d{1,2})|Season[\s._-]*(\d{1,2})|第\s*(\d{1,2})\s*季|第\s*([零一二三四五六七八九十]+)\s*季|(\d{1,2})(?:st|nd|rd|th)\s+Season)(?:$|[\s._\-\)\]】])`)
 	dateYMDRe            = regexp.MustCompile(`(?:19|20)\d{2}-\d{2}-\d{2}`)
 	partTagRe            = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(CD|Disc|Part)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])`)
 	yearDigitsRe         = regexp.MustCompile(`(?:19|20)\d{2}`)
@@ -137,30 +140,75 @@ func findReleaseYear(s string, maxEnd int) (year string, cutPos int) {
 	return year, cutPos
 }
 
+func parseSeasonTagMatch(sm []string) (int, bool) {
+	if len(sm) < 6 {
+		return 0, false
+	}
+	if sm[1] != "" {
+		if n, err := strconv.Atoi(sm[1]); err == nil && n >= 0 && n <= 99 {
+			return n, true
+		}
+	}
+	if sm[2] != "" {
+		if n, err := strconv.Atoi(sm[2]); err == nil && n >= 0 && n <= 99 {
+			return n, true
+		}
+	}
+	if sm[3] != "" {
+		if n, err := strconv.Atoi(sm[3]); err == nil && n >= 0 && n <= 99 {
+			return n, true
+		}
+	}
+	if sm[4] != "" {
+		if n := chineseNumToInt(sm[4]); n >= 0 && n <= 99 {
+			return n, true
+		}
+	}
+	if sm[5] != "" {
+		if n, err := strconv.Atoi(sm[5]); err == nil && n >= 0 && n <= 99 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func isYearOrResolutionNum(n int) bool {
+	if n >= 1900 && n <= 2099 {
+		return true
+	}
+	switch n {
+	case 480, 576, 720, 1080, 2160, 4320:
+		return true
+	}
+	return false
+}
+
 func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 	origStem := strings.TrimSpace(rawStem)
 	stem := origStem
 	preSeason := -1
-	if sloc := seasonTagRe.FindStringSubmatchIndex(origStem); len(sloc) > 0 && sloc[0] == 0 {
-		sm := seasonTagRe.FindStringSubmatch(origStem)
-		sStr := sm[1]
-		if sStr == "" {
-			sStr = sm[2]
-		}
-		if sStr == "" {
-			sStr = sm[3]
-		}
-		if sNum, err := strconv.Atoi(sStr); err == nil && sNum >= 0 && sNum <= 99 {
-			preSeason = sNum
-		}
-	}
-	// Remove leading release group tags like [Nekomoe] or 【压制组】
+	// Remove leading release group tags like [Nekomoe] or 【压制组】, capturing any leading season tag like [字幕组][S02].
 	for {
-		next := noisePrefixRe.ReplaceAllString(stem, "")
-		if next == stem {
+		loc := noisePrefixRe.FindStringIndex(stem)
+		if loc == nil {
 			break
 		}
-		stem = next
+		prefixChunk := strings.TrimSpace(stem[loc[0]:loc[1]])
+		if preSeason < 0 {
+			if sm := seasonTagRe.FindStringSubmatch(prefixChunk); len(sm) > 0 {
+				if sn, ok := parseSeasonTagMatch(sm); ok {
+					preSeason = sn
+				}
+			}
+		}
+		stem = stem[loc[1]:]
+	}
+	if preSeason < 0 {
+		if sloc := seasonTagRe.FindStringSubmatchIndex(stem); len(sloc) > 0 && sloc[0] == 0 {
+			if sn, ok := parseSeasonTagMatch(seasonTagRe.FindStringSubmatch(stem)); ok {
+				preSeason = sn
+			}
+		}
 	}
 	if m := qualityRe.FindStringSubmatch(stem); len(m) > 1 {
 		q := strings.ToLower(m[1])
@@ -179,7 +227,7 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 		isDateHit := false
 		if m[11] != "" {
 			if epNum, perr := strconv.Atoi(m[11]); perr == nil {
-				if (epNum >= 1900 && epNum <= 2099) || epNum == 480 || epNum == 576 || epNum == 720 || epNum == 1080 || epNum == 2160 || epNum == 4320 {
+				if isYearOrResolutionNum(epNum) {
 					isDateHit = true
 				}
 			}
@@ -201,9 +249,28 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 					endStr = m[4]
 				}
 				if endStr != "" {
-					if epEnd, err := strconv.Atoi(endStr); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 6 {
+					if epEnd, err := strconv.Atoi(endStr); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 12 {
 						info.EpisodeEnd = epEnd
 					}
+				}
+				// Greedily consume chained episodes like S01E01E02E03 or S01E01.S01E02.S01E03.
+				tail := stem[loc[1]:]
+				maxEp := info.Episode
+				if info.EpisodeEnd > maxEp {
+					maxEp = info.EpisodeEnd
+				}
+				for {
+					cl := multiContEpRe.FindStringSubmatchIndex(tail)
+					if cl == nil {
+						break
+					}
+					nextNum, nerr := strconv.Atoi(tail[cl[2]:cl[3]])
+					if nerr != nil || nextNum <= maxEp || nextNum-info.Episode > 12 {
+						break
+					}
+					maxEp = nextNum
+					info.EpisodeEnd = nextNum
+					tail = tail[cl[1]:]
 				}
 			case m[5] != "" && m[6] != "":
 				info.Season, _ = strconv.Atoi(m[5])
@@ -250,24 +317,31 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 			}
 		}
 	}
+	if info.Episode == 0 {
+		for _, loc := range bracketEpRe.FindAllStringSubmatchIndex(stem, -1) {
+			if loc[0] <= 0 || strings.Trim(stem[:loc[0]], " \t._-([{【") == "" {
+				continue
+			}
+			n, err := strconv.Atoi(stem[loc[2]:loc[3]])
+			if err != nil || n < 1 || n > 2000 || isYearOrResolutionNum(n) {
+				continue
+			}
+			epPos = loc[0]
+			info.Season = 1
+			info.Episode = n
+			break
+		}
+	}
 	if info.Episode > 0 && !info.HasExplicitSeason {
 		if preSeason >= 0 {
 			info.Season = preSeason
 			info.HasExplicitSeason = true
 		} else if epPos > 0 {
 			if sloc := seasonTagRe.FindStringSubmatchIndex(stem[:epPos]); len(sloc) > 0 {
-				sm := seasonTagRe.FindStringSubmatch(stem[:epPos])
-				sStr := sm[1]
-				if sStr == "" {
-					sStr = sm[2]
-				}
-				if sStr == "" {
-					sStr = sm[3]
-				}
-				if sNum, err := strconv.Atoi(sStr); err == nil && sNum >= 0 && sNum <= 99 {
+				if sNum, ok := parseSeasonTagMatch(seasonTagRe.FindStringSubmatch(stem[:epPos])); ok {
 					info.Season = sNum
 					info.HasExplicitSeason = true
-					// Also pull cutPos earlier if season tag is leading prefix like [S02] Show - 05
+					// Also pull cutPos earlier if season tag is leading prefix like [S02] Show - 05 or Show 第二季 第05集
 					if sloc[0] < epPos && strings.Trim(stem[:sloc[0]], " \t._-([{【") != "" {
 						epPos = sloc[0]
 					}
@@ -457,7 +531,39 @@ type RenameRequest struct {
 	} `json:"files"`
 }
 
-// ComputeRenamePreview evaluates all 4 rename modes and flags case-insensitive collisions.
+// ParseMediaInfoWithDir enriches parsed filename metadata with season context from filePath/dirPath.
+func ParseMediaInfoWithDir(filePath, dirPath string) MediaParsedInfo {
+	fp := strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/")
+	dp := strings.ReplaceAll(strings.TrimSpace(dirPath), "\\", "/")
+	base := path.Base(fp)
+	if fp == "" || base == "." || base == "/" {
+		base = ""
+	}
+	info := ParseMediaInfoFull(base)
+	if !info.HasExplicitSeason {
+		parentCandidates := []string{}
+		if fp != "" {
+			if pd := path.Base(path.Dir(fp)); pd != "" && pd != "." && pd != "/" {
+				parentCandidates = append(parentCandidates, pd)
+			}
+		}
+		if dp != "" {
+			if dd := path.Base(dp); dd != "" && dd != "." && dd != "/" {
+				parentCandidates = append(parentCandidates, dd)
+			}
+		}
+		for _, cand := range parentCandidates {
+			if sn, ok := ParseSeasonDirName(cand); ok {
+				info.Season = sn
+				info.HasExplicitSeason = true
+				break
+			}
+		}
+	}
+	return info
+}
+
+// ComputeRenamePreview evaluates all 4 rename modes and flags per-directory case-insensitive collisions.
 func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 	rows := make([]RenamePreviewRow, 0, len(req.Files))
 	seen := make(map[string]int)
@@ -481,10 +587,45 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 	if req.Mode == "regex" && req.RegexFind != "" {
 		compiled, _ = regexp.Compile(req.RegexFind)
 	}
+	rowDirKey := func(filePath string) string {
+		norm := strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/")
+		if norm == "" {
+			return ""
+		}
+		d := path.Dir(norm)
+		if d == "." {
+			return ""
+		}
+		return strings.ToLower(d)
+	}
 
 	for _, f := range req.Files {
 		stem, ext := StripMediaCompoundExt(f.Name)
-		info := ParseMediaInfoFull(stem + ext)
+		parseFile := f.Name
+		if strings.TrimSpace(parseFile) == "" {
+			parseFile = f.Path
+		}
+		info := ParseMediaInfoFull(parseFile)
+		if !info.HasExplicitSeason {
+			parentCands := []string{}
+			if fp := strings.ReplaceAll(strings.TrimSpace(f.Path), "\\", "/"); fp != "" {
+				if pd := path.Base(path.Dir(fp)); pd != "" && pd != "." && pd != "/" {
+					parentCands = append(parentCands, pd)
+				}
+			}
+			if dp := strings.ReplaceAll(strings.TrimSpace(req.DirPath), "\\", "/"); dp != "" {
+				if dd := path.Base(dp); dd != "" && dd != "." && dd != "/" {
+					parentCands = append(parentCands, dd)
+				}
+			}
+			for _, cand := range parentCands {
+				if sn, ok := ParseSeasonDirName(cand); ok {
+					info.Season = sn
+					info.HasExplicitSeason = true
+					break
+				}
+			}
+		}
 		title := info.Title
 		year := info.Year
 		quality := info.Quality
@@ -513,6 +654,9 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 			}
 			if hasEpisode {
 				base += " - " + se
+			}
+			if info.PartTag != "" {
+				base += " - " + info.PartTag
 			}
 			if quality != "" {
 				base += fmt.Sprintf(" [%s]", quality)
@@ -545,6 +689,7 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				"season":         seasonStr,
 				"episode":        epStr,
 				"quality":        quality,
+				"part":           info.PartTag,
 				"episode_name":   epTitle,
 				"ep_title":       epTitle,
 				"tmdbid":         tmdbStr,
@@ -573,18 +718,23 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 				next = rep + ext
 			}
 		case "seq":
-			n := seq
-			seq += step
-			next = fmt.Sprintf("%s%0*d%s%s", req.SeqPrefix, pad, n, req.SeqSuffix, ext)
+			if skipSet[f.ID] {
+				next = f.Name
+			} else {
+				n := seq
+				seq += step
+				next = fmt.Sprintf("%s%0*d%s%s", req.SeqPrefix, pad, n, req.SeqSuffix, ext)
+			}
 		}
 		next = SanitizeFilenameText(next, "_", true, false)
 		if next == "" {
 			next = f.Name
 		}
+		dk := rowDirKey(f.Path)
 		if skipSet[f.ID] {
-			seen[strings.ToLower(f.Name)]++
+			seen[dk+"\x00"+strings.ToLower(f.Name)]++
 		} else {
-			seen[strings.ToLower(next)]++
+			seen[dk+"\x00"+strings.ToLower(next)]++
 		}
 		rows = append(rows, RenamePreviewRow{ID: f.ID, Path: f.Path, OldName: f.Name, NewName: next})
 	}
@@ -592,7 +742,8 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 		if skipSet[rows[i].ID] {
 			continue
 		}
-		if seen[strings.ToLower(rows[i].NewName)] > 1 {
+		dk := rowDirKey(rows[i].Path)
+		if seen[dk+"\x00"+strings.ToLower(rows[i].NewName)] > 1 {
 			rows[i].Conflict = true
 		}
 	}
