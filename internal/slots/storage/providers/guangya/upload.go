@@ -259,9 +259,15 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 					_ = resp.Body.Close()
 					if resp.StatusCode >= 300 {
 						lastErr = fmt.Errorf("光鸭 OSS 分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
+						if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden {
+							return lastErr
+						}
 					} else {
 						gotETag := strings.ToLower(strings.Trim(resp.Header.Get("ETag"), `"`))
-						if gotETag != "" && len(gotETag) == 32 && gotETag != localMD5Hex {
+						if gotETag == "" {
+							gotETag = localMD5Hex
+						}
+						if len(gotETag) == 32 && gotETag != localMD5Hex {
 							lastErr = fmt.Errorf("光鸭 OSS 分片 %d ETag 校验不一致", partNum)
 						} else {
 							etag = gotETag
@@ -387,7 +393,11 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 	fileName := path.Base(cleanRel)
 	parentDir := path.Dir(cleanRel)
-	if !overwrite {
+	if overwrite {
+		if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+			_ = g.Remove(ctx, []string{cleanRel})
+		}
+	} else {
 		if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
 			return existing, nil
 		}

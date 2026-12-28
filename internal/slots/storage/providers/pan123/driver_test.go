@@ -69,7 +69,7 @@ func TestPan123OpenAPIAndOfflineRapidShare(t *testing.T) {
 		case "/upload/v2/file/create":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["etag"] == "md5_hit" {
+			if body["etag"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"reuse": true, "fileID": 777}})
 				return
 			}
@@ -149,11 +149,11 @@ func TestPan123OpenAPIAndOfflineRapidShare(t *testing.T) {
 	}
 
 	// 3. Rapid upload probe: reuse=true hits, reuse=false misses with zero upload
-	hit, err := d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 100, MD5: "md5_hit", DstDirRel: "/"})
+	hit, err := d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 100, MD5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", DstDirRel: "/"})
 	if err != nil || !hit.Matched || hit.FileID != "777" {
 		t.Fatalf("expected rapid hit, got %+v err=%v", hit, err)
 	}
-	miss, err := d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "b.mkv", SizeByte: 100, MD5: "md5_miss", DstDirRel: "/"})
+	miss, err := d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "b.mkv", SizeByte: 100, MD5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", DstDirRel: "/"})
 	if err != nil || miss.Matched {
 		t.Fatalf("expected rapid miss, got %+v err=%v", miss, err)
 	}
@@ -343,7 +343,7 @@ func TestPan123WebAuth302OfflineRapidAndUpload(t *testing.T) {
 		Username:   "13800138000",
 		Password:   "pw123",
 		Token:      "stale_tok",
-		Extra:      map[string]any{"auth_mode": "web", "login_api_base": srv.URL, "web_api_base": srv.URL},
+		Extra:      map[string]any{"auth_mode": "web", "login_api_base": srv.URL, "web_api_base": srv.URL, "allow_upload": true},
 		OnTokenPersist: func(acc, _ string, _ map[string]any) error {
 			persistedTok = acc
 			return nil
@@ -567,7 +567,7 @@ func TestPan123Round2Alignment(t *testing.T) {
 		Username:   "13800138000",
 		Password:   "pw",
 		Token:      "stale",
-		Extra:      map[string]any{"auth_mode": "web", "login_api_base": srv.URL, "web_api_base": srv.URL},
+		Extra:      map[string]any{"auth_mode": "web", "login_api_base": srv.URL, "web_api_base": srv.URL, "allow_upload": true},
 	})
 	q, err := wd.GetQuota(context.Background())
 	if err != nil || q.TotalBytes != 10240 || q.UsedBytes != 2048 || signIns.Load() != 1 {

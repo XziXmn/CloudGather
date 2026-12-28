@@ -18,7 +18,7 @@ import (
 
 var (
 	reGuangyaShareURL      = regexp.MustCompile(`(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)`)
-	reGuangyaInlinePassCode = regexp.MustCompile(`(?i)(?:提取码|密码)\s*[:：=]\s*([A-Za-z0-9]{4,8})`)
+	reGuangyaInlinePassCode = regexp.MustCompile(`(?i)(?:提取码|访问码|密码)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
 )
 
 const shareSaveBatchSize = 100

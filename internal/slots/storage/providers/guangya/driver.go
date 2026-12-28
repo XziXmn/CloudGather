@@ -71,7 +71,7 @@ func (g *Driver) Ping(ctx context.Context) (int64, error) {
 
 func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
 	const (
-		pageSize = 200
+		pageSize = 100
 		maxPages = 500
 	)
 	out := make([]storage.Entry, 0)
@@ -165,7 +165,7 @@ func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, re
 
 func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
 	const (
-		pageSize = 200
+		pageSize = 100
 		maxPages = 500
 	)
 	out := make([]storage.Entry, 0)
@@ -206,8 +206,12 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 			seen[key] = true
 			added++
 			isDir := it.ResType == 2
-			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.FileName)
-			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + it.FileName)
+			safeName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(it.FileName, "/", "_"), "\\", "_"))
+			if safeName == "" || safeName == "." || safeName == ".." {
+				continue
+			}
+			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + safeName)
+			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + safeName)
 			if isDir {
 				g.setCache(cacheKey, it.FileID)
 			}
@@ -221,20 +225,23 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 			out = append(out, storage.Entry{
 				ID:       "gy_" + it.FileID,
 				FileID:   it.FileID,
-				Name:     it.FileName,
+				Name:     safeName,
 				Path:     childPath,
 				IsDir:    isDir,
 				SizeByte: it.FileSize,
 				Size:     storage.FormatBytes(it.FileSize),
 				Mtime:    mt,
 				MtimeNs:  mtNs,
-				Kind:     storage.DetectKind(it.FileName, isDir),
+				Kind:     storage.DetectKind(safeName, isDir),
 			})
 		}
-		if len(resp.Data.List) < pageSize || added == 0 {
+		if len(resp.Data.List) == 0 || added == 0 {
 			break
 		}
 		if resp.Data.Total > 0 && len(out) >= resp.Data.Total {
+			break
+		}
+		if resp.Data.Total <= 0 && len(resp.Data.List) < pageSize {
 			break
 		}
 		if page == maxPages-1 {
@@ -264,6 +271,9 @@ func (g *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 	for _, seg := range strings.Split(strings.Trim(full, "/"), "/") {
 		if seg == "" {
 			continue
+		}
+		if err := storage.ValidateSafeFilename(seg); err != nil {
+			return "", err
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := g.getCache(nextPath); ok {
@@ -309,6 +319,9 @@ func (g *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 	for _, seg := range strings.Split(strings.Trim(full, "/"), "/") {
 		if seg == "" {
 			continue
+		}
+		if err := storage.ValidateSafeFilename(seg); err != nil {
+			return "", err
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := g.getCache(nextPath); ok {
@@ -392,6 +405,9 @@ func (g *Driver) Mkdir(ctx context.Context, relPath string) error {
 	}
 	cleanRel, err := storage.ValidateRemotePath(relPath, false)
 	if err != nil {
+		return err
+	}
+	if err := storage.ValidateSafeFilename(path.Base(cleanRel)); err != nil {
 		return err
 	}
 	parentID, err := g.resolveDirID(ctx, path.Dir(cleanRel))
@@ -532,7 +548,13 @@ func (g *Driver) Stat(ctx context.Context, relPath string) (storage.Entry, error
 		return storage.Entry{}, err
 	}
 	if cleanRel == "/" {
-		return storage.Entry{FileID: "", Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
+		fid := ""
+		if strings.Trim(g.root, "/") != "" {
+			if resolved, rerr := g.resolveDirID(ctx, "/"); rerr == nil {
+				fid = resolved
+			}
+		}
+		return storage.Entry{FileID: fid, Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
 	}
 	parentItems, err := g.List(ctx, path.Dir(cleanRel))
 	if err != nil {

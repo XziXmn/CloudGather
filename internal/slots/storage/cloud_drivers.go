@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -251,7 +252,21 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 		m.mu.Unlock()
 		return m.Poll(id)
 	}
-	res, err := prov.PollQRLogin(ctx, stateCopy)
+	var (
+		res *QRPollResult
+		err error
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				m.mu.Lock()
+				delete(m.inFlight, id)
+				m.mu.Unlock()
+				err = fmt.Errorf("扫码轮询异常：%v", r)
+			}
+		}()
+		res, err = prov.PollQRLogin(ctx, stateCopy)
+	}()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.inFlight, id)
@@ -264,6 +279,9 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 		return cloneAuthSession(s), true
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return cloneAuthSession(s), true
+		}
 		s.failCount++
 		if s.failCount < 5 {
 			s.Message = "网络波动，正在自动重试轮询..."

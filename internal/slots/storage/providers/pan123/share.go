@@ -27,7 +27,7 @@ import (
 var (
 	rePan123ShareURL       = regexp.MustCompile(`(?i)(?:123pan\.(?:com|cn)|123684\.com|123685\.com|123865\.com|123912\.com|123panfx\.com)/s/([A-Za-z0-9_-]+)`)
 	rePan123OpenShareURL   = regexp.MustCompile(`(?i)[a-z0-9-]+\.share\.123pan\.(?:cn|com)/123pan/([A-Za-z0-9_-]+)`)
-	rePan123InlinePassCode = regexp.MustCompile(`(?i)(?:提取码|密码)\s*[:：=]\s*([A-Za-z0-9]{4,8})`)
+	rePan123InlinePassCode = regexp.MustCompile(`(?i)(?:提取码|访问码|密码)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
 
 	globalShareMetaMu sync.RWMutex
 	globalShareMeta   = make(map[string]shareMetaEntry)
@@ -149,72 +149,115 @@ func (p *Driver) getShareMeta(shareID, fileID string) shareFileMeta {
 }
 
 func (p *Driver) webRequest(ctx context.Context, method, fullURL string, body any, requireAuth bool, out any) error {
-	var r io.Reader
+	var bodyBytes []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		var merr error
+		bodyBytes, merr = json.Marshal(body)
+		if merr != nil {
+			return merr
+		}
+	}
+	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
+	retries := 0
+	anonFallback := false
+	stripAuth := false
+	idempotent := isIdempotentPan123Endpoint(method, fullURL)
+	for {
+		var r io.Reader
+		if bodyBytes != nil {
+			r = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, p.signedWebURL(fullURL), r)
 		if err != nil {
-			return err
+			return storage.SanitizeNetErr(err)
 		}
-		r = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, p.signedWebURL(fullURL), r)
-	if err != nil {
-		return storage.SanitizeNetErr(err)
-	}
-	origin := p.webOrigin()
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
-	plat := strings.TrimSpace(p.platform)
-	if plat == "" {
-		plat = "web"
-	}
-	req.Header.Set("Platform", plat)
-	req.Header.Set("App-Version", "3")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	tok := p.readWebTokenLocked()
-	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	} else if requireAuth {
-		return storage.ErrShareChannelNotConfigured
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return storage.SanitizeNetErr(err)
-	}
-	defer resp.Body.Close()
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
-	var status struct {
-		Code    *int   `json:"code"`
-		Message string `json:"message"`
-		TraceID string `json:"trace_id"`
-	}
-	parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
-	if resp.StatusCode >= 400 {
+		origin := p.webOrigin()
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Referer", origin+"/")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
+		plat := strings.TrimSpace(p.platform)
+		if plat == "" {
+			plat = "web"
+		}
+		req.Header.Set("Platform", plat)
+		req.Header.Set("App-Version", "3")
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		tok := ""
+		if !stripAuth {
+			tok = p.readWebTokenLocked()
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		} else if requireAuth {
+			return storage.ErrShareChannelNotConfigured
+		}
+		resp, err := p.client.Do(req)
+		if err != nil {
+			if idempotent && ctx.Err() == nil && retries < len(backoffs) {
+				wait := backoffs[retries]
+				retries++
+				if werr := waitCtx(ctx, wait); werr != nil {
+					return storage.SanitizeNetErr(werr)
+				}
+				continue
+			}
+			return storage.SanitizeNetErr(err)
+		}
+		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		drainAndClose(resp.Body)
+		if rerr != nil {
+			return rerr
+		}
+		var status struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+			TraceID string `json:"trace_id"`
+		}
+		parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+		bizCode := 0
 		if parsed {
-			return fmt.Errorf("123 分享接口请求失败（HTTP %d, code=%d）：%s", resp.StatusCode, *status.Code, strings.TrimSpace(status.Message))
+			bizCode = *status.Code
 		}
-		return fmt.Errorf("123 分享接口请求失败（HTTP %d）", resp.StatusCode)
-	}
-	if !parsed {
-		return errors.New("123 分享接口返回非 JSON 响应（可能被网关或风控拦截）")
-	}
-	if *status.Code != 0 {
-		low := strings.ToLower(status.Message)
-		if strings.Contains(low, "expired") || strings.Contains(low, "过期") || strings.Contains(low, "不存在") || strings.Contains(low, "取消") {
-			return fmt.Errorf("%w: %s", storage.ErrShareExpired, status.Message)
+		if !requireAuth && !anonFallback && tok != "" && (resp.StatusCode == http.StatusUnauthorized || (parsed && bizCode == 401)) {
+			anonFallback = true
+			stripAuth = true
+			continue
 		}
-		return fmt.Errorf("123 分享接口错误（错误码 %d）：%s", *status.Code, status.Message)
+		canRetry := (resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransient123(resp.StatusCode, bizCode, status.Message))) && retries < len(backoffs)
+		if canRetry {
+			wait := backoffs[retries]
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				wait = ra
+			}
+			retries++
+			if werr := waitCtx(ctx, wait); werr != nil {
+				return storage.SanitizeNetErr(werr)
+			}
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			if parsed {
+				return fmt.Errorf("123 分享接口请求失败（HTTP %d, code=%d）：%s", resp.StatusCode, bizCode, strings.TrimSpace(status.Message))
+			}
+			return fmt.Errorf("123 分享接口请求失败（HTTP %d）", resp.StatusCode)
+		}
+		if !parsed {
+			return errors.New("123 分享接口返回非 JSON 响应（可能被网关或风控拦截）")
+		}
+		if bizCode != 0 {
+			low := strings.ToLower(status.Message)
+			if strings.Contains(low, "expired") || strings.Contains(low, "过期") || strings.Contains(low, "不存在") || strings.Contains(low, "取消") {
+				return fmt.Errorf("%w: %s", storage.ErrShareExpired, status.Message)
+			}
+			return fmt.Errorf("123 分享接口错误（错误码 %d）：%s", bizCode, status.Message)
+		}
+		if out != nil {
+			return json.Unmarshal(rawResp, out)
+		}
+		return nil
 	}
-	if out != nil {
-		return json.Unmarshal(rawResp, out)
-	}
-	return nil
 }
 
 func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts storage.ShareListOptions) (storage.ShareListResult, error) {
@@ -240,17 +283,23 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 	}
 	queue := []node{{parentID: startParent, prefix: "", depth: 0}}
 	var out storage.ShareListResult
+	seenFileIDs := make(map[string]bool)
 
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
+		nextCursor := strings.TrimSpace(opts.Cursor)
+		if nextCursor == "" {
+			nextCursor = "0"
+		}
+		seenNext := make(map[string]bool)
 		for page := 1; page <= 50; page++ {
 			if err := p.waitWebRate(ctx); err != nil {
 				return out, err
 			}
 			q := url.Values{}
 			q.Set("limit", strconv.Itoa(limit))
-			q.Set("next", "0")
+			q.Set("next", nextCursor)
 			q.Set("orderBy", "file_id")
 			q.Set("orderDirection", "desc")
 			q.Set("parentFileId", cur.parentID)
@@ -263,12 +312,13 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 				Data struct {
 					Next     flexString `json:"Next"`
 					InfoList []struct {
-						FileID   int64  `json:"FileId"`
-						FileName string `json:"FileName"`
-						Size     int64  `json:"Size"`
-						Type     int    `json:"Type"` // 1=dir
-						Etag     string `json:"Etag"`
-						UpdateAt string `json:"UpdateAt"`
+						FileID   int64    `json:"FileId"`
+						FileName string   `json:"FileName"`
+						Size     int64    `json:"Size"`
+						Type     int      `json:"Type"` // 1=dir
+						Trashed  flexBool `json:"Trashed"`
+						Etag     string   `json:"Etag"`
+						UpdateAt string   `json:"UpdateAt"`
 					} `json:"InfoList"`
 				} `json:"data"`
 			}
@@ -276,22 +326,33 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 				return out, err
 			}
 			for _, it := range resp.Data.InfoList {
+				if bool(it.Trashed) {
+					continue
+				}
+				safeName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(it.FileName, "/", "_"), "\\", "_"))
+				if safeName == "" || safeName == "." || safeName == ".." {
+					continue
+				}
 				if len(out.Entries) >= maxItems {
 					out.Truncated = true
 					return out, nil
 				}
-				isDir := it.Type == 1
 				fid := strconv.FormatInt(it.FileID, 10)
-				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+it.FileName, "/"))
+				if seenFileIDs[fid] {
+					continue
+				}
+				seenFileIDs[fid] = true
+				isDir := it.Type == 1
+				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+safeName, "/"))
 				p.rememberShareMeta(ref.ShareID, fid, shareFileMeta{
-					FileName: it.FileName,
+					FileName: safeName,
 					Etag:     it.Etag,
 					Size:     it.Size,
 				})
 				out.Entries = append(out.Entries, storage.ShareEntry{
 					FileID:   fid,
 					ParentID: cur.parentID,
-					Name:     it.FileName,
+					Name:     safeName,
 					RelPath:  rel,
 					IsDir:    isDir,
 					SizeByte: it.Size,
@@ -301,8 +362,14 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					queue = append(queue, node{parentID: fid, prefix: rel, depth: cur.depth + 1})
 				}
 			}
-			if len(resp.Data.InfoList) == 0 || string(resp.Data.Next) == "-1" {
+			nxt := strings.TrimSpace(string(resp.Data.Next))
+			if len(resp.Data.InfoList) == 0 || nxt == "" || nxt == "-1" || seenNext[nxt] {
 				break
+			}
+			seenNext[nxt] = true
+			nextCursor = nxt
+			if opts.MaxDepth == 0 {
+				out.NextCursor = nxt
 			}
 			if page == 50 {
 				out.Truncated = true
@@ -454,7 +521,6 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/copy/async", payload, &resp); err != nil {
 			return storage.ShareSaveResult{TaskID: lastTaskID, SavedCount: savedCount, Completed: false}, err
 		}
-		savedCount += end - start
 		taskID := ""
 		if resp.Data.TaskID != nil {
 			taskID = strings.TrimSpace(fmt.Sprint(resp.Data.TaskID))
@@ -469,6 +535,7 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 				allCompleted = false
 			}
 		}
+		savedCount += end - start
 	}
 	return storage.ShareSaveResult{
 		TaskID:     lastTaskID,
@@ -510,7 +577,7 @@ func (p *Driver) waitCopyAsyncDone(ctx context.Context, taskID string) (bool, er
 			return false, errors.New(m)
 		}
 		if werr := waitCtx(ctx, 500*time.Millisecond); werr != nil {
-			return false, nil
+			return false, werr
 		}
 	}
 	return false, nil

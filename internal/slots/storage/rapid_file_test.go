@@ -39,7 +39,7 @@ func TestRapidManifestAndHashCalculation(t *testing.T) {
 	}
 
 	parsedSimple, err := ParseRapidManifest(md5Hex + "#4096#test.mkv\n" + gcidHex + "#8192#gy.mkv")
-	if err != nil || len(parsedSimple) != 2 || parsedSimple[0].MD5 != md5Hex || parsedSimple[1].GCID != gcidHex || parsedSimple[1].SHA1 != strings.ToLower(gcidHex) {
+	if err != nil || len(parsedSimple) != 2 || parsedSimple[0].MD5 != md5Hex || parsedSimple[1].GCID != gcidHex || parsedSimple[1].SHA1 != "" {
 		t.Fatalf("ParseRapidManifest(simple) failed: %+v err=%v", parsedSimple, err)
 	}
 

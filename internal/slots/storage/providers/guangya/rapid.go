@@ -6,9 +6,31 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
+
+func isHexLen(s string, want int) bool {
+	if len(s) != want {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Driver) cleanupRapidTask(taskID string) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g.deleteUploadTask(cctx, taskID)
+}
 
 func isRapidAlreadyDoneMsg(msg string) bool {
 	m := strings.TrimSpace(msg)
@@ -27,16 +49,24 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	if strings.TrimSpace(probe.Name) == "" || probe.SizeByte <= 0 {
 		return storage.RapidUploadResult{}, errors.New("秒传探测需要有效的文件名与体积")
 	}
-	if probe.MD5 == "" && probe.GCID == "" {
+	md5Clean := strings.ToLower(strings.TrimSpace(probe.MD5))
+	gcidClean := strings.ToUpper(strings.TrimSpace(probe.GCID))
+	if md5Clean == "" && gcidClean == "" {
 		return storage.RapidUploadResult{Matched: false}, nil
+	}
+	if md5Clean != "" && !isHexLen(md5Clean, 32) {
+		return storage.RapidUploadResult{}, errors.New("秒传探测需要 32 位十六进制 MD5")
+	}
+	if gcidClean != "" && !isHexLen(gcidClean, 40) {
+		return storage.RapidUploadResult{}, errors.New("秒传探测需要 40 位十六进制 GCID")
 	}
 	parentID, err := g.EnsureDir(ctx, probe.DstDirRel)
 	if err != nil {
 		return storage.RapidUploadResult{}, err
 	}
 	resBody := map[string]any{"fileSize": probe.SizeByte}
-	if probe.MD5 != "" {
-		resBody["md5"] = strings.ToLower(strings.TrimSpace(probe.MD5))
+	if md5Clean != "" {
+		resBody["md5"] = md5Clean
 	}
 	var tokResp struct {
 		Code int    `json:"code"`
@@ -62,14 +92,17 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		if err != nil {
 			fid, _ = g.lookupFileIDByTask(ctx, taskID)
 		}
+		if strings.TrimSpace(fid) == "" {
+			return storage.RapidUploadResult{}, errors.New("光鸭秒传返回成功但未确认落盘 fileId")
+		}
 		return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 	}
-	gcid := strings.ToUpper(strings.TrimSpace(probe.GCID))
+	gcid := gcidClean
 	if gcid == "" {
 		gcid = strings.ToUpper(strings.TrimSpace(tokResp.Data.GCID))
 	}
 	if taskID == "" || gcid == "" {
-		g.deleteUploadTask(ctx, taskID)
+		g.cleanupRapidTask(taskID)
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
 	var flashResp struct {
@@ -81,16 +114,19 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		"taskId": taskID,
 		"gcid":   gcid,
 	}, &flashResp); err != nil {
-		g.deleteUploadTask(ctx, taskID)
+		g.cleanupRapidTask(taskID)
 		return storage.RapidUploadResult{}, err
 	}
 	if !flashResp.Data.CanFlashUpload {
-		g.deleteUploadTask(ctx, taskID)
+		g.cleanupRapidTask(taskID)
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
 	fid, err := g.waitUploadFileID(ctx, taskID)
 	if err != nil {
 		fid, _ = g.lookupFileIDByTask(ctx, taskID)
+	}
+	if strings.TrimSpace(fid) == "" {
+		return storage.RapidUploadResult{}, errors.New("光鸭秒传探测命中但未确认落盘 fileId")
 	}
 	return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 }

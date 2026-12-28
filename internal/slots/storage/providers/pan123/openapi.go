@@ -56,7 +56,7 @@ type Driver struct {
 	mu      sync.RWMutex
 	token   string
 	tokExp  time.Time
-	idCache map[string]string
+	idCache     map[string]cachedDirID
 
 	rateMu      sync.Mutex
 	nextAPITime time.Time
@@ -66,6 +66,52 @@ type Driver struct {
 
 	fileMetaMu sync.RWMutex
 	fileMeta   map[string]cachedWebFileMeta // key: fileId
+}
+
+type cachedDirID struct {
+	id        string
+	expiresAt time.Time
+}
+
+const dirCacheTTL = 5 * time.Minute
+
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+	_ = rc.Close()
+}
+
+func isIdempotentPan123Endpoint(method, endpoint string) bool {
+	if strings.EqualFold(method, http.MethodGet) || strings.EqualFold(method, http.MethodHead) {
+		return true
+	}
+	low := strings.ToLower(endpoint)
+	for _, nonIdemp := range []string{
+		"mkdir", "offline/download", "offline_download/task/submit",
+		"copy/async", "upload_request", "upload_complete",
+		"file/delete", "file/trash", "file/create",
+	} {
+		if strings.Contains(low, nonIdemp) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRetryAfter(val string) time.Duration {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+		if secs > 30 {
+			secs = 30
+		}
+		return time.Duration(secs) * time.Second
+	}
+	return 0
 }
 
 type cachedWebFileMeta struct {
@@ -177,13 +223,13 @@ func New(cfg storage.DriverConfig) *Driver {
 		shareMode:    shareMode,
 		webAuthToken: webTok,
 		externalURL:  strings.TrimRight(storage.ExtraStr(cfg.Extra, "external_share_url", ""), "/"),
-		allowUpload:  extraBool(cfg.Extra, "allow_upload", authMode == "web"),
+		allowUpload:  extraBool(cfg.Extra, "allow_upload", false),
 		token:        strings.TrimSpace(cfg.Token),
 		root:         cfg.RootPath,
 		client:       hc,
 		streamClient: sc,
 		onPersist:    cfg.OnTokenPersist,
-		idCache:      map[string]string{"/": "0", "": "0"},
+		idCache:      map[string]cachedDirID{"/": {id: "0"}, "": {id: "0"}},
 		shareMeta:    make(map[string]shareFileMeta),
 		fileMeta:     make(map[string]cachedWebFileMeta),
 	}
@@ -218,7 +264,11 @@ func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", storage.SanitizeNetErr(err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	rawTok, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return "", rerr
+	}
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("123 云盘获取令牌失败（HTTP %d）", resp.StatusCode)
 	}
@@ -230,7 +280,7 @@ func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 			ExpiredAt   string `json:"expiredAt"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+	if err := json.Unmarshal(rawTok, &out); err != nil {
 		return "", err
 	}
 	if out.Code != 0 || out.Data.AccessToken == "" {
@@ -252,17 +302,30 @@ func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 
 func (p *Driver) getCache(key string) (string, bool) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	v, ok := p.idCache[key]
-	return v, ok
+	ent, ok := p.idCache[key]
+	p.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if !ent.expiresAt.IsZero() && time.Now().After(ent.expiresAt) {
+		p.mu.Lock()
+		delete(p.idCache, key)
+		p.mu.Unlock()
+		return "", false
+	}
+	return ent.id, true
 }
 
 func (p *Driver) setCache(key, val string) {
 	p.mu.Lock()
 	if len(p.idCache) >= 4096 {
-		p.idCache = map[string]string{"/": "0", "": "0"}
+		p.idCache = map[string]cachedDirID{"/": {id: "0"}, "": {id: "0"}}
 	}
-	p.idCache[key] = val
+	var exp time.Time
+	if key != "/" && key != "" {
+		exp = time.Now().Add(dirCacheTTL)
+	}
+	p.idCache[key] = cachedDirID{id: val, expiresAt: exp}
 	p.mu.Unlock()
 }
 
@@ -308,6 +371,7 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
 	refreshed := false
 	retries := 0
+	idempotent := isIdempotentPan123Endpoint(method, endpoint)
 	for {
 		tok, err := p.ensureToken(ctx)
 		if err != nil {
@@ -328,7 +392,7 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 		}
 		resp, err := p.client.Do(req)
 		if err != nil {
-			if ctx.Err() == nil && retries < len(backoffs) {
+			if idempotent && ctx.Err() == nil && retries < len(backoffs) {
 				wait := backoffs[retries]
 				retries++
 				if werr := waitCtx(ctx, wait); werr != nil {
@@ -339,7 +403,7 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
@@ -363,8 +427,12 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 			refreshed = true
 			continue
 		}
-		if isTransient123(resp.StatusCode, bizCode, status.Message) && retries < len(backoffs) {
+		canRetry := (resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransient123(resp.StatusCode, bizCode, status.Message))) && retries < len(backoffs)
+		if canRetry {
 			wait := backoffs[retries]
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				wait = ra
+			}
 			retries++
 			if werr := waitCtx(ctx, wait); werr != nil {
 				return storage.SanitizeNetErr(werr)
@@ -485,6 +553,9 @@ func (p *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 		if seg == "" {
 			continue
 		}
+		if err := storage.ValidateSafeFilename(seg); err != nil {
+			return "", err
+		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := p.getCache(nextPath); ok {
 			curID = cached
@@ -526,6 +597,9 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 	for _, seg := range strings.Split(strings.Trim(full, "/"), "/") {
 		if seg == "" {
 			continue
+		}
+		if err := storage.ValidateSafeFilename(seg); err != nil {
+			return "", err
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := p.getCache(nextPath); ok {
@@ -616,6 +690,9 @@ func (p *Driver) List(ctx context.Context, relPath string) ([]storage.Entry, err
 func (p *Driver) Mkdir(ctx context.Context, relPath string) error {
 	cleanRel, err := storage.ValidateRemotePath(relPath, false)
 	if err != nil {
+		return err
+	}
+	if err := storage.ValidateSafeFilename(path.Base(cleanRel)); err != nil {
 		return err
 	}
 	parentID, err := p.resolveDirID(ctx, path.Dir(cleanRel))
@@ -759,7 +836,13 @@ func (p *Driver) Stat(ctx context.Context, relPath string) (storage.Entry, error
 		return storage.Entry{}, err
 	}
 	if cleanRel == "/" {
-		return storage.Entry{FileID: "0", Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
+		fid := "0"
+		if strings.Trim(p.root, "/") != "" {
+			if resolved, rerr := p.resolveDirID(ctx, "/"); rerr == nil && resolved != "" {
+				fid = resolved
+			}
+		}
+		return storage.Entry{FileID: fid, Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
 	}
 	parentItems, err := p.List(ctx, path.Dir(cleanRel))
 	if err != nil {
@@ -807,6 +890,7 @@ func (p *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 	if p.authMode == "web" {
 		return p.webResolveDirectURL(ctx, relPath, fileID)
 	}
+	fileID = strings.TrimPrefix(strings.TrimSpace(fileID), "p123_")
 	if fileID == "" && relPath != "" {
 		st, err := p.Stat(ctx, relPath)
 		if err != nil {
@@ -829,7 +913,7 @@ func (p *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 	if resp.Data.DownloadURL == "" {
 		return "", 0, fmt.Errorf("123 云盘未返回有效直链，请检查授权令牌是否已过期")
 	}
-	return resp.Data.DownloadURL, 10 * time.Minute, nil
+	return resp.Data.DownloadURL, computeSignedURLTTL(resp.Data.DownloadURL, 10*time.Minute), nil
 }
 
 // GetQuota queries storage space usage via Web /b/api/user/info or OpenAPI /api/v1/user/info.

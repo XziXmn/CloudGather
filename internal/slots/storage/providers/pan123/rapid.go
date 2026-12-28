@@ -25,6 +25,14 @@ func (p *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	if etag == "" {
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
+	if len(etag) != 32 {
+		return storage.RapidUploadResult{}, errors.New("秒传探测需要 32 位十六进制 MD5")
+	}
+	for _, c := range etag {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return storage.RapidUploadResult{}, errors.New("秒传探测需要合法的十六进制 MD5")
+		}
+	}
 	parentIDStr, err := p.EnsureDir(ctx, probe.DstDirRel)
 	if err != nil {
 		return storage.RapidUploadResult{}, err

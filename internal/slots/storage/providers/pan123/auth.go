@@ -121,7 +121,14 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	rawQR, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return nil, rerr
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("123 云盘生成二维码失败（HTTP %d）", resp.StatusCode)
+	}
 	var out struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -130,7 +137,7 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 			URL   string `json:"url"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+	if err := json.Unmarshal(rawQR, &out); err != nil {
 		return nil, err
 	}
 	if (out.Code != 0 && out.Code != 200) || strings.TrimSpace(out.Data.UniID) == "" {
@@ -178,7 +185,14 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 	if err != nil {
 		return "", false, false, storage.SanitizeNetErr(err)
 	}
-	defer resp1.Body.Close()
+	defer drainAndClose(resp1.Body)
+	rawWX, rerr := io.ReadAll(io.LimitReader(resp1.Body, 1<<20))
+	if rerr != nil {
+		return "", false, false, rerr
+	}
+	if resp1.StatusCode >= 400 {
+		return "", false, false, fmt.Errorf("获取微信扫码凭证失败（HTTP %d）", resp1.StatusCode)
+	}
 	var wxOut struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -186,7 +200,7 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 			WxCode string `json:"wxCode"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp1.Body, 1<<20)).Decode(&wxOut); err != nil {
+	if err := json.Unmarshal(rawWX, &wxOut); err != nil {
 		return "", false, false, err
 	}
 	if wxOut.Code != 0 && wxOut.Code != 200 {
@@ -218,7 +232,14 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 	if err != nil {
 		return "", false, false, storage.SanitizeNetErr(err)
 	}
-	defer resp2.Body.Close()
+	defer drainAndClose(resp2.Body)
+	rawSign, rerr := io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
+	if rerr != nil {
+		return "", false, false, rerr
+	}
+	if resp2.StatusCode >= 400 {
+		return "", false, false, fmt.Errorf("微信扫码换取登录令牌失败（HTTP %d）", resp2.StatusCode)
+	}
 	var signOut struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -227,7 +248,7 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 			Bind  *bool  `json:"bind"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp2.Body, 1<<20)).Decode(&signOut); err != nil {
+	if err := json.Unmarshal(rawSign, &signOut); err != nil {
 		return "", false, false, err
 	}
 	if signOut.Data.Bind != nil && !*signOut.Data.Bind {
@@ -267,7 +288,14 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	rawPoll, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return nil, rerr
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("123 云盘扫码状态查询失败（HTTP %d）", resp.StatusCode)
+	}
 	var out struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -278,7 +306,7 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 			Token        string `json:"token"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+	if err := json.Unmarshal(rawPoll, &out); err != nil {
 		return nil, err
 	}
 	if out.Code != 0 && out.Code != 200 {
@@ -366,7 +394,7 @@ func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string
 	defer p.tokenMu.Unlock()
 	p.mu.RLock()
 	cur := strings.TrimSpace(p.webAuthToken)
-	if cur == "" {
+	if cur == "" && p.authMode == "web" {
 		cur = strings.TrimSpace(p.token)
 	}
 	p.mu.RUnlock()
@@ -380,14 +408,23 @@ func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string
 	}
 	p.mu.Lock()
 	p.webAuthToken = res.Token
-	p.token = res.Token
-	p.tokExp = time.Now().Add(25 * 24 * time.Hour)
+	isWeb := p.authMode == "web"
+	if isWeb {
+		p.token = res.Token
+		p.tokExp = time.Now().Add(25 * 24 * time.Hour)
+	}
 	p.mu.Unlock()
 	if p.onPersist != nil {
-		_ = p.onPersist(res.Token, "", map[string]any{
-			"auth_mode":      "web",
-			"web_auth_token": res.Token,
-		})
+		if isWeb {
+			_ = p.onPersist(res.Token, "", map[string]any{
+				"auth_mode":      "web",
+				"web_auth_token": res.Token,
+			})
+		} else {
+			_ = p.onPersist("", "", map[string]any{
+				"web_auth_token": res.Token,
+			})
+		}
 	}
 	return res.Token, nil
 }

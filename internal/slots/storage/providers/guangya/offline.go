@@ -81,12 +81,24 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	}
 	newName := strings.TrimSpace(req.NewName)
 	fileIndexes := req.FileIndexes
-	if strings.HasPrefix(strings.ToLower(targetURL), "magnet:") && len(fileIndexes) == 0 && newName == "" {
+	if len(targetURL) == 40 {
+		isHex := true
+		for _, c := range targetURL {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				isHex = false
+				break
+			}
+		}
+		if isHex {
+			targetURL = "magnet:?xt=urn:btih:" + strings.ToLower(targetURL)
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(targetURL), "magnet:") && (len(fileIndexes) == 0 || newName == "") {
 		if rsv, rerr := g.ResolveOffline(ctx, targetURL); rerr == nil {
-			if strings.TrimSpace(rsv.Title) != "" {
+			if newName == "" && strings.TrimSpace(rsv.Title) != "" {
 				newName = strings.TrimSpace(rsv.Title)
 			}
-			if len(rsv.RecommendIndexes) > 0 {
+			if len(fileIndexes) == 0 && len(rsv.RecommendIndexes) > 0 {
 				fileIndexes = rsv.RecommendIndexes
 			}
 		}
@@ -159,9 +171,9 @@ func (g *Driver) queryOfflineTasks(ctx context.Context, taskIDs []string, page, 
 				FileName   string `json:"fileName"`
 				Status     int    `json:"status"`
 				CreateTime int64  `json:"createTime"`
-				Res        string `json:"res"`
-				Progress   int    `json:"progress"`
-				FileID     string `json:"fileId"`
+				Res        string  `json:"res"`
+				Progress   float64 `json:"progress"`
+				FileID     string  `json:"fileId"`
 			} `json:"list"`
 		} `json:"data"`
 	}
@@ -174,17 +186,23 @@ func (g *Driver) queryOfflineTasks(ctx context.Context, taskIDs []string, page, 
 		if it.CreateTime > 0 {
 			ut = time.Unix(it.CreateTime, 0).Format(time.RFC3339)
 		}
+		prog := int(it.Progress)
+		if prog < 0 {
+			prog = 0
+		} else if prog > 100 {
+			prog = 100
+		}
 		out = append(out, storage.OfflineTask{
 			TaskID:    it.TaskID,
 			Name:      it.FileName,
 			URL:       it.Res,
 			Status:    mapOfflineStatus(it.Status),
-			Progress:  it.Progress,
+			Progress:  prog,
 			FileID:    it.FileID,
 			UpdatedAt: ut,
 		})
 	}
-	hasMore := resp.Data.Cursor != "" || (resp.Data.Total > 0 && (page+1)*pageSize < resp.Data.Total)
+	hasMore := len(resp.Data.List) > 0 && (resp.Data.Cursor != "" || (resp.Data.Total > 0 && (page+1)*pageSize < resp.Data.Total))
 	return out, hasMore, nil
 }
 
@@ -235,22 +253,27 @@ func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, delete
 		}
 		batch := taskIDs[start:end]
 		if deleteFiles {
-			if items, _, err := g.queryOfflineTasks(ctx, batch, 0, len(batch)); err == nil {
-				var fids []string
-				for _, it := range items {
-					if strings.TrimSpace(it.FileID) != "" {
-						fids = append(fids, strings.TrimSpace(it.FileID))
-					}
+			items, _, err := g.queryOfflineTasks(ctx, batch, 0, len(batch))
+			if err != nil {
+				return fmt.Errorf("查询待删离线任务文件失败：%w", err)
+			}
+			var fids []string
+			for _, it := range items {
+				if strings.TrimSpace(it.FileID) != "" {
+					fids = append(fids, strings.TrimSpace(it.FileID))
 				}
-				if len(fids) > 0 {
-					var delResp struct {
-						Data struct {
-							TaskID string `json:"taskId"`
-						} `json:"data"`
-					}
-					if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr == nil {
-						_ = g.waitTaskDone(ctx, delResp.Data.TaskID)
-					}
+			}
+			if len(fids) > 0 {
+				var delResp struct {
+					Data struct {
+						TaskID string `json:"taskId"`
+					} `json:"data"`
+				}
+				if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr != nil {
+					return fmt.Errorf("删除离线关联文件失败：%w", derr)
+				}
+				if werr := g.waitTaskDone(ctx, delResp.Data.TaskID); werr != nil {
+					return fmt.Errorf("等待删除离线关联文件完成失败：%w", werr)
 				}
 			}
 		}

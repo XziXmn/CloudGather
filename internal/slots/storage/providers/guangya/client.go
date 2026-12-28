@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +55,46 @@ type Driver struct {
 	token     string
 	refresh   string
 	tokenExp  time.Time
-	idCache   map[string]string
+	idCache   map[string]cachedDirID
+}
+
+type cachedDirID struct {
+	id        string
+	expiresAt time.Time
+}
+
+const dirCacheTTL = 5 * time.Minute
+
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+	_ = rc.Close()
+}
+
+func parseRetryAfter(val string) time.Duration {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+		if secs > 30 {
+			secs = 30
+		}
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+func isTokenAuthFailureMsg(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{"token_expired", "invalid_token", "unauthorized", "token无效", "token已过期", "登录失效", "凭证失效"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // New constructs a Guangya Driver from a store-agnostic DriverConfig.
@@ -117,7 +157,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		token:        strings.TrimSpace(cfg.Token),
 		refresh:      storage.ExtraStr(cfg.Extra, "refresh_token", ""),
 		tokenExp:     tokExp,
-		idCache:      map[string]string{"/": "", "": ""},
+		idCache:      map[string]cachedDirID{"/": {id: ""}, "": {id: ""}},
 	}
 }
 
@@ -139,17 +179,30 @@ func normalizeDeviceID(raw string) string {
 
 func (g *Driver) getCache(key string) (string, bool) {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
-	v, ok := g.idCache[key]
-	return v, ok
+	ent, ok := g.idCache[key]
+	g.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if !ent.expiresAt.IsZero() && time.Now().After(ent.expiresAt) {
+		g.mu.Lock()
+		delete(g.idCache, key)
+		g.mu.Unlock()
+		return "", false
+	}
+	return ent.id, true
 }
 
 func (g *Driver) setCache(key, val string) {
 	g.mu.Lock()
 	if len(g.idCache) >= 4096 {
-		g.idCache = map[string]string{"/": "", "": ""}
+		g.idCache = map[string]cachedDirID{"/": {id: ""}, "": {id: ""}}
 	}
-	g.idCache[key] = val
+	var exp time.Time
+	if key != "/" && key != "" {
+		exp = time.Now().Add(dirCacheTTL)
+	}
+	g.idCache[key] = cachedDirID{id: val, expiresAt: exp}
 	g.mu.Unlock()
 }
 
@@ -310,52 +363,83 @@ func isSuccessCodeMsg(code int, msg string) bool {
 	return m == "" || strings.EqualFold(m, "success")
 }
 
-// postOpenAPI handles legacy openapi_readonly requests.
+// postOpenAPI handles legacy openapi_readonly requests with 429/5xx backoff.
 func (g *Driver) postOpenAPI(ctx context.Context, endpoint string, body any, out any) error {
 	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.openAPIBase+endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return storage.SanitizeNetErr(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("traceparent", storage.NewTraceparent())
-	g.mu.RLock()
-	tok := g.token
-	g.mu.RUnlock()
-	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return storage.SanitizeNetErr(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
-	}
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
-	if !json.Valid(rawResp) {
-		return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
-	}
-	var status struct {
-		Code    *int   `json:"code"`
-		Message string `json:"message"`
-		Msg     string `json:"msg"`
-	}
-	if json.Unmarshal(rawResp, &status) == nil && status.Code != nil && *status.Code != 0 {
-		msg := status.Message
-		if msg == "" {
-			msg = status.Msg
+	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
+	retries := 0
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.openAPIBase+endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return storage.SanitizeNetErr(err)
 		}
-		return classifyCode(*status.Code, msg)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("traceparent", storage.NewTraceparent())
+		g.mu.RLock()
+		tok := g.token
+		g.mu.RUnlock()
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := g.client.Do(req)
+		if err != nil {
+			if ctx.Err() == nil && retries < len(backoffs) {
+				wait := backoffs[retries]
+				retries++
+				t := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return storage.SanitizeNetErr(ctx.Err())
+				case <-t.C:
+				}
+				continue
+			}
+			return storage.SanitizeNetErr(err)
+		}
+		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		drainAndClose(resp.Body)
+		if rerr != nil {
+			return rerr
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || isTransientGuangya(resp.StatusCode)) && retries < len(backoffs) && ctx.Err() == nil {
+			wait := backoffs[retries]
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				wait = ra
+			}
+			retries++
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return storage.SanitizeNetErr(ctx.Err())
+			case <-t.C:
+			}
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
+		}
+		if !json.Valid(rawResp) {
+			return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
+		}
+		var status struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+			Msg     string `json:"msg"`
+		}
+		if json.Unmarshal(rawResp, &status) == nil && status.Code != nil && *status.Code != 0 {
+			msg := status.Message
+			if msg == "" {
+				msg = status.Msg
+			}
+			return classifyCode(*status.Code, msg)
+		}
+		if out != nil {
+			return json.Unmarshal(rawResp, out)
+		}
+		return nil
 	}
-	if out != nil {
-		return json.Unmarshal(rawResp, out)
-	}
-	return nil
 }
 
 // postAPI handles api_full authenticated requests with concurrent-safe 401 refresh.
@@ -440,7 +524,15 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		if outCode != nil && parsed {
 			*outCode = bizCode
 		}
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (parsed && bizCode == 401)) && !refreshed {
+		errMsg := strings.TrimSpace(status.Msg)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(status.Message)
+		}
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(status.ErrorDesc)
+		}
+		shouldRefresh := resp.StatusCode == http.StatusUnauthorized || (parsed && bizCode == 401) || (resp.StatusCode == http.StatusForbidden && isTokenAuthFailureMsg(errMsg))
+		if shouldRefresh && !refreshed {
 			g.mu.RLock()
 			hasRef := g.refresh != ""
 			g.mu.RUnlock()
@@ -455,6 +547,9 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		canRetryStatus := resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransientGuangya(resp.StatusCode))
 		if canRetryStatus && retries < len(backoffs) && ctx.Err() == nil {
 			wait := backoffs[retries]
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				wait = ra
+			}
 			retries++
 			t := time.NewTimer(wait)
 			select {
@@ -464,13 +559,6 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 			case <-t.C:
 			}
 			continue
-		}
-		errMsg := strings.TrimSpace(status.Msg)
-		if errMsg == "" {
-			errMsg = strings.TrimSpace(status.Message)
-		}
-		if errMsg == "" {
-			errMsg = strings.TrimSpace(status.ErrorDesc)
 		}
 		if resp.StatusCode >= 400 {
 			if errMsg != "" {
@@ -494,46 +582,77 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 	}
 }
 
-// postPublic posts unauthenticated requests for public share discovery.
+// postPublic posts unauthenticated requests for public share discovery with 429/5xx backoff.
 func (g *Driver) postPublic(ctx context.Context, endpoint string, body any, out any) error {
 	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.apiBase+endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return storage.SanitizeNetErr(err)
-	}
-	g.applyAPIHeaders(req.Header, "")
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return storage.SanitizeNetErr(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("光鸭分享接口请求失败（HTTP %d）", resp.StatusCode)
-	}
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
-	var status struct {
-		Code    *int   `json:"code"`
-		Message string `json:"message"`
-		Msg     string `json:"msg"`
-	}
-	parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
-	if !parsed {
-		return errors.New("光鸭分享接口返回非 JSON 响应（可能被网关或风控拦截）")
-	}
-	if *status.Code != 0 {
-		msg := status.Msg
-		if msg == "" {
-			msg = status.Message
+	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
+	retries := 0
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.apiBase+endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return storage.SanitizeNetErr(err)
 		}
-		return classifyCode(*status.Code, msg)
+		g.applyAPIHeaders(req.Header, "")
+		resp, err := g.client.Do(req)
+		if err != nil {
+			if ctx.Err() == nil && retries < len(backoffs) {
+				wait := backoffs[retries]
+				retries++
+				t := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return storage.SanitizeNetErr(ctx.Err())
+				case <-t.C:
+				}
+				continue
+			}
+			return storage.SanitizeNetErr(err)
+		}
+		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		drainAndClose(resp.Body)
+		if rerr != nil {
+			return rerr
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || isTransientGuangya(resp.StatusCode)) && retries < len(backoffs) && ctx.Err() == nil {
+			wait := backoffs[retries]
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				wait = ra
+			}
+			retries++
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return storage.SanitizeNetErr(ctx.Err())
+			case <-t.C:
+			}
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("光鸭分享接口请求失败（HTTP %d）", resp.StatusCode)
+		}
+		var status struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+			Msg     string `json:"msg"`
+		}
+		parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+		if !parsed {
+			return errors.New("光鸭分享接口返回非 JSON 响应（可能被网关或风控拦截）")
+		}
+		if *status.Code != 0 {
+			msg := status.Msg
+			if msg == "" {
+				msg = status.Message
+			}
+			return classifyCode(*status.Code, msg)
+		}
+		if out != nil {
+			return json.Unmarshal(rawResp, out)
+		}
+		return nil
 	}
-	if out != nil {
-		return json.Unmarshal(rawResp, out)
-	}
-	return nil
 }
 
 // waitTaskDone polls /nd.bizuserres.s/v1/get_task_status for async move/copy/delete ops.

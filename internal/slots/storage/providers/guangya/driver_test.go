@@ -134,7 +134,7 @@ func TestGuangyaFullAndReadOnlyCompatibility(t *testing.T) {
 		// Rapid upload probe
 		case "/nd.bizuserres.s/v1/get_res_center_token":
 			resMap, _ := body["res"].(map[string]any)
-			if md5, _ := resMap["md5"].(string); md5 == "hit_md5" {
+			if md5, _ := resMap["md5"].(string); md5 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 156, "msg": "instant", "data": map[string]any{"taskId": "rt_hit"}})
 				return
 			}
@@ -245,11 +245,11 @@ func TestGuangyaFullAndReadOnlyCompatibility(t *testing.T) {
 	}
 
 	// 5. Rapid upload probe: hit returns Matched=true, miss returns Matched=false without real upload
-	hit, err := full.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 1000, MD5: "hit_md5", DstDirRel: "/nas"})
+	hit, err := full.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "a.mkv", SizeByte: 1000, MD5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", DstDirRel: "/nas"})
 	if err != nil || !hit.Matched || hit.FileID != "rapid_f1" {
 		t.Fatalf("expected rapid hit, got %+v err=%v", hit, err)
 	}
-	miss, err := full.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "b.mkv", SizeByte: 1000, MD5: "miss_md5", GCID: "gc", DstDirRel: "/nas"})
+	miss, err := full.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "b.mkv", SizeByte: 1000, MD5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", GCID: "0123456789abcdef0123456789abcdef01234567", DstDirRel: "/nas"})
 	if err != nil || miss.Matched {
 		t.Fatalf("expected rapid miss with zero upload, got %+v err=%v", miss, err)
 	}

@@ -8,22 +8,64 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+)
+
+const (
+	maxStdoutBytes = 8 << 20
+	maxStderrBytes = 256 << 10
+	maxSearchChats = 20
+	maxQueryLen    = 256
+	maxChatLen     = 128
+	healthCacheTTL = 5 * time.Second
 )
 
 var (
 	bridgeToken string
 	tgcliBin    string
-	sem         = make(chan struct{}, 2) // max 2 concurrent tgcli invocations
+	searchSem   = make(chan struct{}, 2) // max 2 concurrent tgcli search/list invocations
+	healthSem   = make(chan struct{}, 1) // isolated health slot so slow searches never starve health
+
+	healthMu      sync.Mutex
+	healthCached  []byte
+	healthExpires time.Time
 )
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remain := l.max - l.buf.Len()
+	if remain <= 0 {
+		l.truncated = true
+		return origLen, nil
+	}
+	if len(p) > remain {
+		p = p[:remain]
+		l.truncated = true
+	}
+	_, _ = l.buf.Write(p)
+	return origLen, nil
+}
+
+func (l *limitedBuffer) Bytes() []byte  { return l.buf.Bytes() }
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 func envOr(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -32,23 +74,53 @@ func envOr(k, def string) string {
 	return def
 }
 
-func runTGCLI(parent context.Context, args ...string) ([]byte, error) {
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func hasControlChars(s string) bool {
+	return strings.ContainsAny(s, "\x00\r\n")
+}
+
+func runTGCLIWithTimeout(parent context.Context, timeout time.Duration, sem chan struct{}, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	if dl, ok := parent.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 100*time.Millisecond {
+			return nil, context.DeadlineExceeded
+		}
+		if rem < timeout {
+			timeout = rem
+		}
+	}
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	case <-parent.Done():
 		return nil, parent.Err()
 	}
-	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, tgcliBin, args...)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	cmd.WaitDelay = 3 * time.Second
+	outBuf := &limitedBuffer{max: maxStdoutBytes}
+	errBuf := &limitedBuffer{max: maxStderrBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	if err := cmd.Run(); err != nil {
+		if es := strings.TrimSpace(errBuf.String()); es != "" {
+			if len(es) > 300 {
+				es = es[:300]
+			}
+			log.Printf("tgcli %v failed: %v | stderr=%s", args[0:min(len(args), 2)], err, es)
+		}
 		return nil, err
 	}
-	return out.Bytes(), nil
+	return outBuf.Bytes(), nil
 }
 
 func withAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -56,11 +128,15 @@ func withAuth(next http.HandlerFunc) http.HandlerFunc {
 		if bridgeToken != "" {
 			got := strings.TrimSpace(r.Header.Get("X-Bridge-Token"))
 			if subtle.ConstantTimeCompare([]byte(got), []byte(bridgeToken)) != 1 {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 		} else if os.Getenv("ALLOW_INSECURE_NO_AUTH") != "1" {
-			http.Error(w, "bridge token not configured", http.StatusServiceUnavailable)
+			writeJSONError(w, http.StatusServiceUnavailable, "bridge token not configured")
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -68,20 +144,95 @@ func withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func decodeJSONUseNumber(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+func parseTGCLIList(raw []byte) ([]map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return []map[string]any{}, nil
+	}
+	candidates := [][]byte{trimmed}
+	if idx := bytes.IndexAny(trimmed, "[{"); idx > 0 {
+		candidates = append(candidates, bytes.TrimSpace(trimmed[idx:]))
+	}
+	for _, cand := range candidates {
+		if len(cand) == 0 {
+			continue
+		}
+		if cand[0] == '[' {
+			var rows []map[string]any
+			if err := decodeJSONUseNumber(cand, &rows); err == nil {
+				if rows == nil {
+					rows = []map[string]any{}
+				}
+				return rows, nil
+			}
+		}
+		if cand[0] == '{' {
+			var obj map[string]any
+			if err := decodeJSONUseNumber(cand, &obj); err == nil {
+				for _, key := range []string{"messages", "channels", "items", "data", "results"} {
+					if arr, ok := obj[key].([]any); ok {
+						rows := make([]map[string]any, 0, len(arr))
+						for _, it := range arr {
+							if m, ok := it.(map[string]any); ok {
+								rows = append(rows, m)
+							}
+						}
+						return rows, nil
+					}
+					if nested, ok := obj[key].(map[string]any); ok {
+						for _, nk := range []string{"messages", "channels", "items", "list"} {
+							if arr, ok := nested[nk].([]any); ok {
+								rows := make([]map[string]any, 0, len(arr))
+								for _, it := range arr {
+									if m, ok := it.(map[string]any); ok {
+										rows = append(rows, m)
+									}
+								}
+								return rows, nil
+							}
+						}
+					}
+				}
+				return []map[string]any{}, nil
+			}
+		}
+	}
+	return nil, errors.New("invalid JSON list output from tgcli")
+}
+
 func handleHealth(w http.ResponseWriter, r *http.Request) {
-	raw, err := runTGCLI(r.Context(), "doctor", "--json")
+	now := time.Now()
+	healthMu.Lock()
+	if len(healthCached) > 0 && now.Before(healthExpires) {
+		cp := append([]byte(nil), healthCached...)
+		healthMu.Unlock()
+		_, _ = w.Write(cp)
+		return
+	}
+	healthMu.Unlock()
+
+	raw, err := runTGCLIWithTimeout(r.Context(), 8*time.Second, healthSem, "doctor", "--json")
 	if err != nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "detail": "tgcli doctor failed"})
 		return
 	}
 	trimmed := bytes.TrimSpace(raw)
+	if idx := bytes.IndexByte(trimmed, '{'); idx > 0 {
+		trimmed = bytes.TrimSpace(trimmed[idx:])
+	}
 	if !json.Valid(trimmed) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "detail": "tgcli returned non-JSON output", "rawText": string(trimmed)})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "detail": "tgcli returned non-JSON output"})
 		return
 	}
 	okVal := true
 	var obj map[string]any
-	if json.Unmarshal(trimmed, &obj) == nil {
+	if decodeJSONUseNumber(trimmed, &obj) == nil {
 		if b, exists := obj["ok"].(bool); exists {
 			okVal = b
 		}
@@ -90,7 +241,34 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	if !okVal {
 		detail = "tgcli doctor reported unhealthy"
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": okVal, "detail": detail, "raw": json.RawMessage(trimmed)})
+	payload, _ := json.Marshal(map[string]any{"ok": okVal, "detail": detail, "raw": json.RawMessage(trimmed)})
+	healthMu.Lock()
+	healthCached = payload
+	healthExpires = time.Now().Add(healthCacheTTL)
+	healthMu.Unlock()
+	_, _ = w.Write(payload)
+}
+
+func extractEntityURLs(row map[string]any) []string {
+	ents, ok := row["entities"].([]any)
+	if !ok {
+		return nil
+	}
+	var urls []string
+	seen := make(map[string]bool)
+	for _, it := range ents {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		u := strings.TrimSpace(html.UnescapeString(toStr(m["url"])))
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		urls = append(urls, u)
+	}
+	return urls
 }
 
 func normalizeBridgeMessage(row map[string]any, fallbackChat string) map[string]any {
@@ -106,11 +284,30 @@ func normalizeBridgeMessage(row map[string]any, fallbackChat string) map[string]
 	if chatRef == "" {
 		chatRef = fallbackChat
 	}
+	text := firstStr("text", "message", "body", "content")
+	caption := strings.TrimSpace(toStr(row["caption"]))
+	if caption != "" && !strings.Contains(text, caption) {
+		if text != "" {
+			text += "\n" + caption
+		} else {
+			text = caption
+		}
+	}
+	text = html.UnescapeString(text)
+	for _, eu := range extractEntityURLs(row) {
+		if !strings.Contains(text, eu) {
+			if text != "" {
+				text += "\n" + eu
+			} else {
+				text = eu
+			}
+		}
+	}
 	return map[string]any{
 		"chatId":  firstStr("chatId", "chat_id", "peerId", "peer_id"),
 		"chatRef": chatRef,
 		"msgId":   firstStr("msgId", "msg_id", "message_id", "id"),
-		"text":    firstStr("text", "message", "body", "content"),
+		"text":    text,
 		"date":    firstStr("date", "createdAt", "created_at", "timestamp"),
 	}
 }
@@ -140,14 +337,14 @@ func validateRFC3339Optional(after string) bool {
 }
 
 func handleChannels(w http.ResponseWriter, r *http.Request) {
-	raw, err := runTGCLI(r.Context(), "channels", "list", "--json")
+	raw, err := runTGCLIWithTimeout(r.Context(), 10*time.Second, searchSem, "channels", "list", "--json")
 	if err != nil {
-		http.Error(w, `{"error":"channels list failed"}`, http.StatusBadGateway)
+		writeJSONError(w, http.StatusBadGateway, "channels list failed")
 		return
 	}
-	var rows []map[string]any
-	if json.Unmarshal(bytes.TrimSpace(raw), &rows) != nil {
-		_, _ = w.Write(raw)
+	rows, err := parseTGCLIList(raw)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "channels list returned invalid JSON")
 		return
 	}
 	out := make([]map[string]any, 0, len(rows))
@@ -159,13 +356,13 @@ func handleChannels(w http.ResponseWriter, r *http.Request) {
 
 func handleMessages(w http.ResponseWriter, r *http.Request) {
 	chat := strings.TrimSpace(r.URL.Query().Get("chat"))
-	if chat == "" {
-		http.Error(w, `{"error":"chat is required"}`, http.StatusBadRequest)
+	if chat == "" || len(chat) > maxChatLen || hasControlChars(chat) {
+		writeJSONError(w, http.StatusBadRequest, "chat is invalid or missing")
 		return
 	}
 	after := strings.TrimSpace(r.URL.Query().Get("after"))
 	if !validateRFC3339Optional(after) {
-		http.Error(w, `{"error":"after must be RFC3339 timestamp"}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "after must be RFC3339 timestamp")
 		return
 	}
 	limit := r.URL.Query().Get("limit")
@@ -176,14 +373,14 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 	if after != "" {
 		args = append(args, "--after="+after)
 	}
-	raw, err := runTGCLI(r.Context(), args...)
+	raw, err := runTGCLIWithTimeout(r.Context(), 10*time.Second, searchSem, args...)
 	if err != nil {
-		http.Error(w, `{"error":"messages list failed"}`, http.StatusBadGateway)
+		writeJSONError(w, http.StatusBadGateway, "messages list failed")
 		return
 	}
-	var rows []map[string]any
-	if json.Unmarshal(bytes.TrimSpace(raw), &rows) != nil {
-		_, _ = w.Write(raw)
+	rows, err := parseTGCLIList(raw)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "messages list returned invalid JSON")
 		return
 	}
 	out := make([]map[string]any, 0, len(rows))
@@ -195,30 +392,51 @@ func handleMessages(w http.ResponseWriter, r *http.Request) {
 
 func handleSearch(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	if query == "" {
-		http.Error(w, `{"error":"q is required"}`, http.StatusBadRequest)
+	if query == "" || len(query) > maxQueryLen || hasControlChars(query) {
+		writeJSONError(w, http.StatusBadRequest, "q is invalid or missing")
 		return
 	}
 	chatsRaw := strings.TrimSpace(r.URL.Query().Get("chats"))
 	after := strings.TrimSpace(r.URL.Query().Get("after"))
 	if !validateRFC3339Optional(after) {
-		http.Error(w, `{"error":"after must be RFC3339 timestamp"}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "after must be RFC3339 timestamp")
 		return
 	}
 	limit := r.URL.Query().Get("limit")
 	if n, err := strconv.Atoi(limit); err != nil || n <= 0 || n > 100 {
 		limit = "30"
 	}
+	seenChat := make(map[string]bool)
 	var chats []string
 	for _, c := range strings.Split(chatsRaw, ",") {
-		if t := strings.TrimSpace(c); t != "" {
-			chats = append(chats, t)
+		t := strings.TrimSpace(c)
+		if t == "" || seenChat[t] {
+			continue
+		}
+		if len(t) > maxChatLen || hasControlChars(t) {
+			writeJSONError(w, http.StatusBadRequest, "invalid chat identifier")
+			return
+		}
+		seenChat[t] = true
+		chats = append(chats, t)
+		if len(chats) >= maxSearchChats {
+			break
 		}
 	}
 	if len(chats) == 0 {
-		http.Error(w, `{"error":"chats is required"}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "chats is required")
 		return
 	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 18*time.Second)
+	defer cancel()
+
+	jobs := make(chan string, len(chats))
+	for _, ch := range chats {
+		jobs <- ch
+	}
+	close(jobs)
+
 	var (
 		mu       sync.Mutex
 		merged   []map[string]any
@@ -227,47 +445,60 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 		failList []string
 		wg       sync.WaitGroup
 	)
-	for _, chat := range chats {
+	workers := 2
+	if len(chats) < workers {
+		workers = len(chats)
+	}
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func(ch string) {
+		go func() {
 			defer wg.Done()
-			args := []string{"messages", "search", "--query=" + query, "--chat=" + ch, "--source=both", "--limit=" + limit, "--json"}
-			if after != "" {
-				args = append(args, "--after="+after)
-			}
-			raw, err := runTGCLI(r.Context(), args...)
-			if err != nil {
-				mu.Lock()
-				failCnt++
-				failList = append(failList, ch)
-				mu.Unlock()
-				return
-			}
-			var rows []map[string]any
-			if json.Unmarshal(bytes.TrimSpace(raw), &rows) != nil {
-				mu.Lock()
-				failCnt++
-				failList = append(failList, ch)
-				mu.Unlock()
-				return
-			}
-			mu.Lock()
-			for _, row := range rows {
-				norm := normalizeBridgeMessage(row, ch)
-				key := ch + "|" + strings.TrimSpace(toStr(norm["msgId"])) + "|" + strings.TrimSpace(toStr(norm["text"]))
-				if seen[key] {
+			for ch := range jobs {
+				if ctx.Err() != nil {
+					mu.Lock()
+					failCnt++
+					failList = append(failList, ch)
+					mu.Unlock()
 					continue
 				}
-				seen[key] = true
-				merged = append(merged, norm)
+				args := []string{"messages", "search", "--query=" + query, "--chat=" + ch, "--source=both", "--limit=" + limit, "--json"}
+				if after != "" {
+					args = append(args, "--after="+after)
+				}
+				raw, err := runTGCLIWithTimeout(ctx, 8*time.Second, searchSem, args...)
+				if err != nil {
+					mu.Lock()
+					failCnt++
+					failList = append(failList, ch)
+					mu.Unlock()
+					continue
+				}
+				rows, perr := parseTGCLIList(raw)
+				if perr != nil {
+					mu.Lock()
+					failCnt++
+					failList = append(failList, ch)
+					mu.Unlock()
+					continue
+				}
+				mu.Lock()
+				for _, row := range rows {
+					norm := normalizeBridgeMessage(row, ch)
+					key := ch + "|" + strings.TrimSpace(toStr(norm["msgId"])) + "|" + strings.TrimSpace(toStr(norm["text"]))
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					merged = append(merged, norm)
+				}
+				mu.Unlock()
 			}
-			mu.Unlock()
-		}(chat)
+		}()
 	}
 	wg.Wait()
 	if failCnt == len(chats) && len(chats) > 0 {
 		w.Header().Set("X-Bridge-Failed-Chats", strings.Join(failList, ","))
-		http.Error(w, `{"error":"all channel searches failed"}`, http.StatusBadGateway)
+		writeJSONError(w, http.StatusBadGateway, "all channel searches failed")
 		return
 	}
 	if len(failList) > 0 {
@@ -318,7 +549,21 @@ func main() {
 		Addr:              listen,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
 	log.Printf("tg-search-bridge listening on %s (bin=%s, auth=%v)", listen, tgcliBin, bridgeToken != "")
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)

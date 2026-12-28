@@ -245,9 +245,13 @@ func parseRapidManifestDepth(raw string, depth int) ([]RapidFileEntry, error) {
 		} else if strings.HasPrefix(lowLn, "123fastlink://") {
 			ln = ln[len("123fastlink://"):]
 		}
-		// Strip trailing ?s3_key_flag query on 123://name|size|md5?flag links.
+		// Strip trailing ?s3_key_flag query on 123://name|size|md5?flag links ONLY after the last '|' segment.
 		if is123Scheme {
-			if qidx := strings.IndexByte(ln, '?'); qidx > 0 {
+			if lastPipe := strings.LastIndexByte(ln, '|'); lastPipe > 0 {
+				if qidx := strings.IndexByte(ln[lastPipe:], '?'); qidx > 0 {
+					ln = ln[:lastPipe+qidx]
+				}
+			} else if qidx := strings.IndexByte(ln, '?'); qidx > 0 {
 				ln = ln[:qidx]
 			}
 		}
@@ -292,7 +296,6 @@ func parseRapidManifestDepth(raw string, depth int) ([]RapidFileEntry, error) {
 					}
 					if reSHA1Hex.MatchString(h) {
 						e.GCID = h
-						e.SHA1 = h
 						out = append(out, normalizeRapidEntry(e))
 						continue
 					}
@@ -315,7 +318,6 @@ func parseRapidManifestDepth(raw string, depth int) ([]RapidFileEntry, error) {
 			}
 			if reSHA1Hex.MatchString(h2) {
 				e.GCID = h2
-				e.SHA1 = h2
 			}
 			if e.MD5 == "" && e.GCID == "" {
 				continue

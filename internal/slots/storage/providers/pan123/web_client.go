@@ -184,6 +184,7 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
 	retried := false
 	retries := 0
+	idempotent := isIdempotentPan123Endpoint(method, fullURL)
 	for {
 		tok, err := p.activeWebToken(ctx)
 		if err != nil {
@@ -213,7 +214,7 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 		}
 		resp, err := p.client.Do(req)
 		if err != nil {
-			if ctx.Err() == nil && retries < len(backoffs) {
+			if idempotent && ctx.Err() == nil && retries < len(backoffs) {
 				wait := backoffs[retries]
 				retries++
 				if werr := waitCtx(ctx, wait); werr != nil {
@@ -225,7 +226,7 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		traceID := strings.TrimSpace(resp.Header.Get("x-traceID"))
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
@@ -245,8 +246,12 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 			}
 			continue
 		}
-		if isTransient123(resp.StatusCode, bizCode, status.Message) && retries < len(backoffs) {
+		canRetry := (resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransient123(resp.StatusCode, bizCode, status.Message))) && retries < len(backoffs)
+		if canRetry {
 			wait := backoffs[retries]
+			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+				wait = ra
+			}
 			retries++
 			if werr := waitCtx(ctx, wait); werr != nil {
 				return storage.SanitizeNetErr(werr)
@@ -485,10 +490,14 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 			return http.ErrUseLastResponse
 		},
 	}
+	if tu, uerr := url.Parse(target); uerr != nil || (tu.Scheme != "http" && tu.Scheme != "https") {
+		return "", 0, fmt.Errorf("123 云盘直链协议非法：%s", target)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return target, 10 * time.Minute, nil
 	}
+	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Referer", p.webOrigin()+"/")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
 	res, err := noRedirClient.Do(req)
@@ -498,21 +507,25 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 		}
 		return target, computeSignedURLTTL(target, 10*time.Minute), nil
 	}
-	defer res.Body.Close()
+	defer drainAndClose(res.Body)
 	if res.StatusCode >= 400 {
 		return "", 0, fmt.Errorf("123 云盘直链解析失败（HTTP %d）", res.StatusCode)
 	}
-	if res.StatusCode == http.StatusFound || res.StatusCode == http.StatusMovedPermanently || res.StatusCode == http.StatusTemporaryRedirect {
+	if res.StatusCode == http.StatusFound || res.StatusCode == http.StatusMovedPermanently || res.StatusCode == http.StatusSeeOther || res.StatusCode == http.StatusTemporaryRedirect || res.StatusCode == http.StatusPermanentRedirect {
 		if loc := strings.TrimSpace(res.Header.Get("Location")); loc != "" {
+			if lu, lerr := url.Parse(loc); lerr == nil && res.Request != nil && res.Request.URL != nil {
+				loc = res.Request.URL.ResolveReference(lu).String()
+			}
 			return loc, computeSignedURLTTL(loc, 20*time.Minute), nil
 		}
-	} else if res.StatusCode < 300 {
+	} else if res.StatusCode < 300 && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "json") {
+		rawBody, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		var redirResp struct {
 			Data struct {
 				RedirectURL string `json:"redirect_url"`
 			} `json:"data"`
 		}
-		if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&redirResp) == nil && redirResp.Data.RedirectURL != "" {
+		if json.Unmarshal(rawBody, &redirResp) == nil && redirResp.Data.RedirectURL != "" {
 			return redirResp.Data.RedirectURL, computeSignedURLTTL(redirResp.Data.RedirectURL, 20*time.Minute), nil
 		}
 	}
@@ -771,12 +784,14 @@ func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCr
 	var selectIDs []int64
 	if len(req.FileIndexes) > 0 {
 		for _, id := range req.FileIndexes {
-			if id > 0 {
+			if id >= 0 {
 				selectIDs = append(selectIDs, int64(id))
 			}
 		}
-	}
-	if len(selectIDs) == 0 {
+		if len(selectIDs) == 0 {
+			return storage.OfflineTask{}, errors.New("指定的文件索引列表全部无效，已取消提交离线任务")
+		}
+	} else {
 		for _, f := range first.Files {
 			if f.ID > 0 {
 				selectIDs = append(selectIDs, f.ID)
