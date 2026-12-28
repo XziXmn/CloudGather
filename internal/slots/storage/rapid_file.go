@@ -112,12 +112,17 @@ func normalizeRapidEntry(e RapidFileEntry) RapidFileEntry {
 	e.GCID = strings.ToUpper(strings.TrimSpace(e.GCID))
 	e.SHA1 = strings.ToLower(strings.TrimSpace(e.SHA1))
 	e.Path = strings.TrimSpace(strings.ReplaceAll(e.Path, "\\", "/"))
-	e.Name = strings.TrimSpace(e.Name)
-	if e.Name == "" && e.Path != "" {
+	rawName := strings.TrimSpace(strings.ReplaceAll(e.Name, "\\", "/"))
+	if e.Path == "" && rawName != "" {
+		e.Path = rawName
+	}
+	if rawName != "" {
+		e.Name = path.Base(rawName)
+	} else if e.Path != "" {
 		e.Name = path.Base(e.Path)
 	}
-	if e.Path == "" && e.Name != "" {
-		e.Path = e.Name
+	if e.Name == "." || e.Name == "/" {
+		e.Name = ""
 	}
 	return e
 }

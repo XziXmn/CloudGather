@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -95,6 +96,36 @@ func (s *Scheduler) Start(parent context.Context) error {
 	return nil
 }
 
+// Pause temporarily clears active Cron jobs and stops watchers during maintenance/restore
+// without marking the Scheduler permanently stopped, so Reload() resumes scheduling cleanly.
+func (s *Scheduler) Pause() {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
+	s.mu.Lock()
+	if !s.started || s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	oldCancel := s.watchCancel
+	oldWG := s.watchWG
+	s.watchCancel = nil
+	s.watchWG = nil
+	if s.cron != nil {
+		for _, entry := range s.cron.Entries() {
+			s.cron.Remove(entry.ID)
+		}
+	}
+	s.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldWG != nil {
+		oldWG.Wait()
+	}
+}
+
 // Reload refreshes all active Cron jobs and watchers (no-op before Start or after Stop).
 func (s *Scheduler) Reload() error {
 	s.reloadMu.Lock()
@@ -170,37 +201,62 @@ func (s *Scheduler) reloadLocked() error {
 			}
 		} else if p.ScheduleMode == "watch" {
 			if st, err := s.db.GetStorage(p.SrcStorage, false); err == nil && st.DriverType == "local" {
-				if dir, serr := storage.SafeJoin(st.Config.RootPath, p.SrcPath); serr == nil {
-					pid := p.ID
-					pName := p.Name
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						warned := false
-						for {
-							if wCtx.Err() != nil {
-								return
-							}
-							if err := StartWatchPath(wCtx, dir, func() {
-								_, _ = s.runner.Run(wCtx, pid, "watch", "", false, false)
-							}); err != nil {
-								if !warned {
-									warned = true
-									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听暂不可用，将每 15 秒重试："+err.Error())
-								}
-								t := time.NewTimer(15 * time.Second)
-								select {
-								case <-wCtx.Done():
-									t.Stop()
-									return
-								case <-t.C:
-								}
-								continue
-							}
+				pid := p.ID
+				pName := p.Name
+				srcStorageID := p.SrcStorage
+				srcPath := p.SrcPath
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					warned := false
+					for {
+						if wCtx.Err() != nil {
 							return
 						}
-					}()
-				}
+						curSt, gerr := s.db.GetStorage(srcStorageID, true)
+						if gerr != nil || !curSt.Enabled || curSt.DriverType != "local" {
+							if !warned {
+								warned = true
+								_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听源存储不可用或已停用，将每 15 秒重试")
+							}
+						} else {
+							drv, derr := storage.OpenDriverWithDB(s.db, curSt)
+							var pingErr error
+							if derr == nil {
+								_, pingErr = drv.Ping(wCtx)
+							} else {
+								pingErr = derr
+							}
+							if pingErr != nil {
+								if !warned {
+									warned = true
+									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听存储未就绪（防掉盘校验未通过），将每 15 秒重试："+pingErr.Error())
+								}
+							} else if dir, serr := storage.SafeJoin(curSt.Config.RootPath, srcPath); serr != nil {
+								if !warned {
+									warned = true
+									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听路径无效，将每 15 秒重试："+serr.Error())
+								}
+							} else if werr := StartWatchPath(wCtx, dir, func() {
+								_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
+							}); werr != nil {
+								if !warned {
+									warned = true
+									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听暂不可用，将每 15 秒重试："+werr.Error())
+								}
+							} else {
+								return
+							}
+						}
+						t := time.NewTimer(15 * time.Second)
+						select {
+						case <-wCtx.Done():
+							t.Stop()
+							return
+						case <-t.C:
+						}
+					}
+				}()
 			}
 		}
 	}
@@ -347,15 +403,20 @@ func shouldIgnoreWatchEvent(ev fsnotify.Event) bool {
 	return false
 }
 
+var watchHealthInterval = 20 * time.Second
+
 // StartWatchPath watches dir recursively with a 5-second debounce and dynamically watches new subdirs.
 func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
-	addTree := func(root string) {
+	addTree := func(opCtx context.Context, root string) {
 		warned := 0
 		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if opCtx.Err() != nil {
+				return opCtx.Err()
+			}
 			if err != nil {
 				return nil
 			}
@@ -371,12 +432,42 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 			return nil
 		})
 	}
-	if _, err := os.Stat(dir); err != nil {
+	rootInfo, err := os.Stat(dir)
+	if err != nil {
 		_ = w.Close()
 		return err
 	}
-	addTree(dir)
-	defer w.Close()
+	cleanRoot := filepath.Clean(dir)
+	addTree(ctx, dir)
+	type watchOp struct {
+		add  bool
+		path string
+	}
+	opCtx, opCancel := context.WithCancel(ctx)
+	opCh := make(chan watchOp, 256)
+	opDone := make(chan struct{})
+	go func() {
+		defer close(opDone)
+		for {
+			select {
+			case <-opCtx.Done():
+				return
+			case op := <-opCh:
+				if op.add {
+					addTree(opCtx, op.path)
+				} else {
+					_ = w.Remove(op.path)
+				}
+			}
+		}
+	}()
+	defer func() {
+		opCancel()
+		_ = w.Close()
+		<-opDone
+	}()
+	healthTicker := time.NewTicker(watchHealthInterval)
+	defer healthTicker.Stop()
 	var (
 		timerMu sync.Mutex
 		timer   *time.Timer
@@ -398,16 +489,38 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-healthTicker.C:
+			f, oerr := os.Open(dir)
+			if oerr != nil {
+				return fmt.Errorf("监听根目录不可访问或已删除：%s (%w)", dir, oerr)
+			}
+			curInfo, serr := f.Stat()
+			_ = f.Close()
+			if serr != nil || !os.SameFile(rootInfo, curInfo) {
+				return fmt.Errorf("监听根目录不可访问或挂载已变更：%s", dir)
+			}
 		case ev, ok := <-w.Events:
 			if !ok {
-				return nil
+				return errors.New("fsnotify watcher 事件通道意外关闭")
+			}
+			if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+				if filepath.Clean(ev.Name) == cleanRoot {
+					return fmt.Errorf("监听根目录已删除或重命名：%s", dir)
+				}
+				select {
+				case opCh <- watchOp{add: false, path: ev.Name}:
+				default:
+				}
 			}
 			if shouldIgnoreWatchEvent(ev) {
 				continue
 			}
 			if ev.Has(fsnotify.Create) {
 				if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() && !shouldIgnoreWatchDir(info.Name()) {
-					addTree(ev.Name)
+					select {
+					case opCh <- watchOp{add: true, path: ev.Name}:
+					default:
+					}
 				}
 			}
 			timerMu.Lock()
@@ -432,7 +545,7 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 			timerMu.Unlock()
 		case werr, ok := <-w.Errors:
 			if !ok {
-				return nil
+				return errors.New("fsnotify watcher 错误通道意外关闭")
 			}
 			log.Printf("fsnotify watch error (%s): %v", dir, werr)
 		}

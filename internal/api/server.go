@@ -1011,6 +1011,9 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			storage.InvalidateSharedDriver(saved.ID)
 			s.MediaWarp.InvalidateStorage(saved.ID)
+			if saved.DriverType == "local" && s.Scheduler != nil {
+				_ = s.Scheduler.Reload()
+			}
 			if pct, label, ok := s.refreshStorageQuota(r.Context(), saved.ID); ok {
 				saved.UsedPct = pct
 				saved.UsedLabel = label
@@ -1113,6 +1116,9 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		}
 		storage.InvalidateSharedDriver(id)
 		s.MediaWarp.InvalidateStorage(id)
+		if prev.DriverType == "local" && s.Scheduler != nil {
+			_ = s.Scheduler.Reload()
+		}
 		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "存储连接", "移除了存储「"+prev.Name+"」", "storage.delete", prev)
 		writeJSON(w, 200, map[string]any{"deleted": id, "auditId": aid})
 		return

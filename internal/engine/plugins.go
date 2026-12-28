@@ -758,7 +758,11 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 		if drv.Type() != "local" {
 			return "", false, fmt.Errorf("安全保护：禁止远端驱动返回 file:// 协议提取封面")
 		}
-		srcURL = strings.TrimPrefix(srcURL, "file://")
+		lp, ok := storage.ParseLocalFileURL(srcURL)
+		if !ok {
+			return "", false, fmt.Errorf("无效的本地 file:// 源地址")
+		}
+		srcURL = lp
 		protoWhitelist = "file"
 	} else if !strings.HasPrefix(srcURL, "http://") && !strings.HasPrefix(srcURL, "https://") {
 		return "", false, fmt.Errorf("不支持的封面提取源协议")

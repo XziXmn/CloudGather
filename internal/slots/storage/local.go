@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -69,10 +71,20 @@ func (l *LocalDriver) touchesMountMarker(fullPath string) bool {
 	}
 	cleanFull := filepath.Clean(fullPath)
 	cleanMarker := filepath.Clean(markerPath)
-	if cleanFull == cleanMarker {
+	if fi1, e1 := os.Stat(cleanFull); e1 == nil {
+		if fi2, e2 := os.Stat(cleanMarker); e2 == nil && os.SameFile(fi1, fi2) {
+			return true
+		}
+	}
+	cmpFull, cmpMarker := cleanFull, cleanMarker
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		cmpFull = strings.ToLower(cmpFull)
+		cmpMarker = strings.ToLower(cmpMarker)
+	}
+	if cmpFull == cmpMarker {
 		return true
 	}
-	rel, err := filepath.Rel(cleanFull, cleanMarker)
+	rel, err := filepath.Rel(cmpFull, cmpMarker)
 	if err != nil {
 		return false
 	}
@@ -323,6 +335,10 @@ func (l *LocalDriver) OpenRead(ctx context.Context, relPath string) (io.ReadClos
 		_ = f.Close()
 		return nil, 0, err
 	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("不能以文件流方式读取目录：%s", relPath)
+	}
 	return f, info.Size(), nil
 }
 
@@ -346,10 +362,13 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 	}
 	targetPerm := os.FileMode(0o644)
 	if info, serr := os.Stat(full); serr == nil {
+		if info.IsDir() {
+			return Entry{}, fmt.Errorf("目标路径是目录，拒绝覆盖写入：%s", relPath)
+		}
 		if !overwrite {
 			return l.Stat(ctx, relPath)
 		}
-		if !info.IsDir() && info.Mode().Perm() != 0 {
+		if info.Mode().Perm() != 0 {
 			targetPerm = info.Mode().Perm()
 		}
 	}
@@ -397,7 +416,38 @@ func (l *LocalDriver) ResolveDirectURL(ctx context.Context, relPath, fileID stri
 	if _, err := os.Stat(full); err != nil {
 		return "", 0, err
 	}
-	return "file://" + filepath.ToSlash(full), 5 * time.Minute, nil
+	slashPath := filepath.ToSlash(full)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath}).String(), 5 * time.Minute, nil
+}
+
+// ParseLocalFileURL decodes an RFC 8089 file:///... (or legacy file://...) URL to a native OS file path.
+func ParseLocalFileURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return "", false
+	}
+	p := u.Path
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		if len(u.Host) == 2 && u.Host[1] == ':' {
+			p = u.Host + p
+		} else {
+			p = "//" + u.Host + p
+		}
+	}
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	if p == "" {
+		return "", false
+	}
+	return filepath.FromSlash(p), true
 }
 
 func maxInt64(a, b int64) int64 {

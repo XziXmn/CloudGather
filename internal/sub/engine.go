@@ -181,6 +181,48 @@ func (e *Engine) StopWithContext(ctx context.Context) {
 	}
 }
 
+// DrainAndReset cancels pending cascade timers and in-flight workers during backup restore,
+// then restores a fresh context if the engine has not been permanently stopped.
+func (e *Engine) DrainAndReset() {
+	e.stopMu.Lock()
+	if e.stopped {
+		e.stopMu.Unlock()
+		return
+	}
+	e.stopped = true
+	if e.baseCancel != nil {
+		e.baseCancel()
+	}
+	e.stopMu.Unlock()
+
+	e.cascadeMu.Lock()
+	for k, t := range e.cascadeTimers {
+		t.Stop()
+		delete(e.cascadeTimers, k)
+	}
+	e.cascadeMu.Unlock()
+
+	e.ingestMu.Lock()
+	e.ingestSeeds = make(map[string][]Candidate)
+	e.ingestActive = make(map[string]bool)
+	e.ingestMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+
+	e.stopMu.Lock()
+	e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
+	e.stopped = false
+	e.stopMu.Unlock()
+}
+
 func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	if pipelineID == "" || e.runner == nil {
 		return
@@ -1131,6 +1173,9 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			fileID string
 		})
 		for _, ent := range entries {
+			if storage.ValidateSafeFilename(ent.Name) != nil || strings.Contains(ent.Path, "..") {
+				continue
+			}
 			res, rerr := rd.CheckRapidUpload(ctx, storage.RapidUploadProbe{
 				Name:      ent.Name,
 				SizeByte:  ent.Size,

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -120,6 +121,9 @@ func runTGCLIWithTimeout(parent context.Context, timeout time.Duration, sem chan
 		}
 		return nil, err
 	}
+	if outBuf.truncated {
+		return nil, fmt.Errorf("tgcli stdout exceeded %d bytes limit", maxStdoutBytes)
+	}
 	return outBuf.Bytes(), nil
 }
 
@@ -144,10 +148,17 @@ func withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func decodeJSONUseNumber(raw []byte, dst any) error {
+func decodeJSONUseNumberStrict(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("trailing non-whitespace data after JSON payload")
+	}
+	return nil
 }
 
 func parseTGCLIList(raw []byte) ([]map[string]any, error) {
@@ -156,14 +167,21 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 		return []map[string]any{}, nil
 	}
 	var candidates [][]byte
-	if trimmed[0] == '[' || trimmed[0] == '{' {
-		candidates = append(candidates, trimmed)
-	}
-	// Try every subsequent '[' / '{' offset so log prefixes like "[INFO] ..." never block JSON decoding.
-	for i := 0; i < len(trimmed); i++ {
-		if (trimmed[i] == '[' || trimmed[i] == '{') && (i > 0 || len(candidates) == 0) {
-			candidates = append(candidates, bytes.TrimSpace(trimmed[i:]))
+	// Only consider line-start '[' / '{' offsets so log lines containing "[INFO]" or "cfg={...}"
+	// never shadow the real JSON payload or cause O(N^2) decoding amplification.
+	for i := 0; i < len(trimmed); {
+		j := i
+		for j < len(trimmed) && (trimmed[j] == ' ' || trimmed[j] == '\t' || trimmed[j] == '\r') {
+			j++
 		}
+		if j < len(trimmed) && (trimmed[j] == '[' || trimmed[j] == '{') {
+			candidates = append(candidates, bytes.TrimSpace(trimmed[j:]))
+		}
+		nl := bytes.IndexByte(trimmed[i:], '\n')
+		if nl < 0 {
+			break
+		}
+		i += nl + 1
 	}
 	var explicitErr error
 	for _, cand := range candidates {
@@ -172,7 +190,7 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 		}
 		if cand[0] == '[' {
 			var rows []map[string]any
-			if err := decodeJSONUseNumber(cand, &rows); err == nil {
+			if err := decodeJSONUseNumberStrict(cand, &rows); err == nil {
 				if rows == nil {
 					rows = []map[string]any{}
 				}
@@ -181,7 +199,7 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 		}
 		if cand[0] == '{' {
 			var obj map[string]any
-			if err := decodeJSONUseNumber(cand, &obj); err == nil {
+			if err := decodeJSONUseNumberStrict(cand, &obj); err == nil {
 				if okVal, hasOK := obj["ok"].(bool); hasOK && !okVal {
 					msg := "tgcli returned ok=false"
 					for _, ek := range []string{"error", "err", "message"} {
@@ -229,7 +247,9 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 						}
 					}
 				}
-				return []map[string]any{}, nil
+				if len(obj) == 0 {
+					return []map[string]any{}, nil
+				}
 			}
 		}
 	}
@@ -265,7 +285,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	okVal := true
 	var obj map[string]any
-	if decodeJSONUseNumber(trimmed, &obj) == nil {
+	if decodeJSONUseNumberStrict(trimmed, &obj) == nil {
 		if b, exists := obj["ok"].(bool); exists {
 			okVal = b
 		}

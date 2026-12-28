@@ -2667,6 +2667,15 @@ func VerifyBackup(db *store.DB, id string) (bool, string, error) {
 	return VerifyBackupInDir(db, "", id)
 }
 
+func sqliteReadOnlyImmutableURI(filePath string) string {
+	absFile, _ := filepath.Abs(filePath)
+	slashFile := filepath.ToSlash(absFile)
+	if !strings.HasPrefix(slashFile, "/") {
+		slashFile = "/" + slashFile
+	}
+	return (&url.URL{Scheme: "file", Path: slashFile, RawQuery: "mode=ro&immutable=1"}).String()
+}
+
 func VerifyBackupInDir(db *store.DB, backupDir, id string) (bool, string, error) {
 	b, err := db.GetBackupByID(id)
 	if err != nil {
@@ -2700,12 +2709,7 @@ func VerifyBackupInDir(db *store.DB, backupDir, id string) (bool, string, error)
 		return false, hash, nil
 	}
 	// Open strictly READ-ONLY with valid RFC 8089 file: URI so verifying never modifies the backup file.
-	absFile, _ := filepath.Abs(b.Path)
-	slashFile := filepath.ToSlash(absFile)
-	if !strings.HasPrefix(slashFile, "/") {
-		slashFile = "/" + slashFile
-	}
-	roURI := (&url.URL{Scheme: "file", Path: slashFile, RawQuery: "mode=ro&immutable=1"}).String()
+	roURI := sqliteReadOnlyImmutableURI(b.Path)
 	roDB, err := sql.Open("sqlite", roURI)
 	if err != nil {
 		return false, hash, err
@@ -2746,6 +2750,11 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 		return store.BackupSnapshot{}, fmt.Errorf("创建恢复前安全快照失败：%w", err)
 	}
 
+	// Re-verify snapshot SHA-256 right before attaching read-only immutable URI.
+	if hashNow, herr := fileSHA256(b.Path); herr != nil || hashNow != b.SHA256 {
+		return preSnap, fmt.Errorf("恢复前复验快照 SHA-256 失败，已拒绝挂载")
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	conn, err := db.SQL().Conn(ctx)
@@ -2753,7 +2762,7 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 		return preSnap, fmt.Errorf("获取独占数据库连接失败: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS restore_src`, filepath.ToSlash(b.Path)); err != nil {
+	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS restore_src`, sqliteReadOnlyImmutableURI(b.Path)); err != nil {
 		return preSnap, fmt.Errorf("挂载备份快照失败: %w", err)
 	}
 	defer func() {
@@ -2798,16 +2807,20 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 			}
 			_ = rows.Close()
 		}
+		// Always wipe target table even when older backup lacks the table, preventing mixed stale state.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+tbl); err != nil {
+			return preSnap, fmt.Errorf("清空表 %s 失败: %w", tbl, err)
+		}
 		if len(common) == 0 {
 			continue
 		}
 		colList := strings.Join(common, ",")
-		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+tbl); err != nil {
-			return preSnap, fmt.Errorf("清空表 %s 失败: %w", tbl, err)
-		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO main.%s(%s) SELECT %s FROM restore_src.%s", tbl, colList, colList, tbl)); err != nil {
 			return preSnap, fmt.Errorf("恢复表 %s 失败: %w", tbl, err)
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM main.metadata_cache`); err != nil {
+		return preSnap, fmt.Errorf("清空元数据缓存表失败: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
 		return preSnap, err
@@ -2822,6 +2835,10 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	if err := tx.Commit(); err != nil {
 		return preSnap, err
 	}
+	// Release the exclusive SQLite connection BEFORE calling EnsureDefaultPlugins() (MaxOpenConns=1 pool).
+	_, _ = conn.ExecContext(context.Background(), `DETACH DATABASE restore_src`)
+	_ = conn.Close()
+	_ = db.EnsureDefaultPlugins()
 	db.ResetMcpUsage()
 	db.InvalidateSystemSettingsCache()
 	storage.InvalidateSharedDriver("")

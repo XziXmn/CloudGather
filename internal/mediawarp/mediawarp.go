@@ -746,12 +746,16 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "local storage root path is empty", http.StatusForbidden)
 			return
 		}
-		lp := strings.TrimPrefix(target, "file://")
+		lp, ok := storage.ParseLocalFileURL(target)
+		if !ok {
+			http.Error(w, "invalid local file url", http.StatusForbidden)
+			return
+		}
 		absRoot, aerr := filepath.Abs(rootPath)
 		if aerr != nil {
 			absRoot = filepath.Clean(rootPath)
 		}
-		relLocal, rerr := filepath.Rel(absRoot, filepath.FromSlash(lp))
+		relLocal, rerr := filepath.Rel(absRoot, lp)
 		if rerr != nil || relLocal == ".." || strings.HasPrefix(relLocal, ".."+string(filepath.Separator)) {
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
@@ -823,6 +827,14 @@ func (s *Service) InvalidateStorage(storageID string) {
 		s.credMu.Lock()
 		s.credCache = make(map[string]credCacheItem)
 		s.credMu.Unlock()
+		s.msMu.Lock()
+		s.msPaths = make(map[string]msPathEntry)
+		s.msOrder = nil
+		s.msMu.Unlock()
+		s.subMu.Lock()
+		s.subPathMap = make(map[string]string)
+		s.subOrder = nil
+		s.subMu.Unlock()
 		return
 	}
 	prefix := storageID + "\x00"

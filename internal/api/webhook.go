@@ -87,6 +87,36 @@ func (d *WebhookDispatcher) SubmitRefresh(fn func(ctx context.Context)) bool {
 	return true
 }
 
+// ResetPending cancels all pending delayed/debounced timers and waits briefly for in-flight
+// refresh callbacks during backup restore without permanently stopping the dispatcher.
+func (d *WebhookDispatcher) ResetPending() {
+	d.mu.Lock()
+	if d.stopped {
+		d.mu.Unlock()
+		return
+	}
+	d.baseCancel()
+	for k, t := range d.timers {
+		t.Stop()
+		delete(d.timers, k)
+	}
+	d.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+	d.mu.Lock()
+	if !d.stopped {
+		d.baseCtx, d.baseCancel = context.WithCancel(context.Background())
+	}
+	d.mu.Unlock()
+}
+
 // Stop cancels all pending debounced/delayed webhook triggers cleanly before DB shutdown.
 func (d *WebhookDispatcher) Stop() {
 	d.mu.Lock()
@@ -242,17 +272,22 @@ func applyXListFix(savePath, fix string) string {
 }
 
 func relativeSubpath(taskSrcPath, incomingPath string) (string, bool) {
-	src := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSpace(taskSrcPath), "\\", "/"), "/")
-	inc := strings.ReplaceAll(strings.TrimSpace(incomingPath), "\\", "/")
-	for _, seg := range strings.Split(inc, "/") {
+	incRaw := strings.ReplaceAll(strings.TrimSpace(incomingPath), "\\", "/")
+	if incRaw == "" {
+		return "", false
+	}
+	for _, seg := range strings.Split(incRaw, "/") {
 		if seg == ".." {
 			return "", false
 		}
 	}
-	if inc == "" {
-		return "", true
+	inc := path.Clean("/" + strings.TrimPrefix(incRaw, "/"))
+	srcRaw := strings.ReplaceAll(strings.TrimSpace(taskSrcPath), "\\", "/")
+	src := "/"
+	if srcRaw != "" {
+		src = path.Clean("/" + strings.TrimPrefix(srcRaw, "/"))
 	}
-	if src == "" || src == "/" {
+	if src == "/" {
 		return strings.TrimPrefix(inc, "/"), true
 	}
 	if inc == src {
@@ -262,6 +297,23 @@ func relativeSubpath(taskSrcPath, incomingPath string) (string, bool) {
 		return strings.TrimPrefix(inc, src+"/"), true
 	}
 	return "", false
+}
+
+func matchesWebSaveDriveType(wantDrive, driverType string) bool {
+	if wantDrive == "" {
+		return true
+	}
+	got := strings.ToLower(strings.TrimSpace(driverType))
+	switch strings.ToLower(strings.TrimSpace(wantDrive)) {
+	case "quark", "pan115", "115", "cloud189", "ali", "aliyun", "alipan", "pikpak":
+		return got == "openlist" || got == "webdav"
+	case "123", "pan123", "pan123_oauth":
+		return got == "pan123" || got == "pan123_oauth"
+	case "guangya":
+		return got == "guangya"
+	default:
+		return got == strings.ToLower(strings.TrimSpace(wantDrive))
+	}
 }
 
 func clampWebhookSec(v int) int {
@@ -506,7 +558,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 	}
 
 	// 4. Web userscript save (web_save)
-	if event == "web_save" {
+	if event == "web_save" || subEndpoint == "web_save" {
 		matched := make([]string, 0)
 		scheduled, dropped := 0, 0
 		pipelines, _ := s.DB.ListPipelines()
@@ -519,12 +571,16 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		if debounce == 0 {
 			debounce = clampWebhookSec(sys.WebhookDebounceSec)
 		}
+		if strings.TrimSpace(p.SavePath) == "" {
+			return map[string]any{"accepted": false, "adapter": "web_save", "reason": "savepath 不能为空"}
+		}
 		for _, pl := range pipelines {
 			if !pl.Enabled {
 				continue
 			}
 			if dt != "" {
-				if st, err := s.DB.GetStorage(pl.SrcStorage, false); err == nil && strings.ToLower(st.DriverType) != dt {
+				st, err := s.DB.GetStorage(pl.SrcStorage, false)
+				if err != nil || !matchesWebSaveDriveType(dt, st.DriverType) {
 					continue
 				}
 			}
@@ -589,6 +645,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			switch v := it.IsDir.(type) {
 			case bool:
 				isDirFlag = v
+			case float64:
+				isDirFlag = v != 0
 			case string:
 				lv := strings.ToLower(strings.TrimSpace(v))
 				if lv == "false" || lv == "0" || lv == "no" {
@@ -671,31 +729,47 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		relFromStrm := "/" + strings.TrimPrefix(strings.TrimPrefix(itemPath, prefix), "/")
 		pipelines, _ := s.DB.ListPipelines()
 		var best *store.Pipeline
+		var bestTarget engine.StrmOutputTarget
 		bestLen := -1
 		for i := range pipelines {
 			pl := &pipelines[i]
-			if !pl.Enabled {
+			if !pl.Enabled || !engine.PipelineHasEnabledStrm(*pl) {
 				continue
 			}
-			dst := strings.TrimRight(strings.ReplaceAll(pl.DstPath, "\\", "/"), "/")
-			if dst == "" {
-				dst = "/"
-			}
-			matched := false
-			if dst == "/" {
-				matched = true
-			} else if relFromStrm == dst || strings.HasPrefix(relFromStrm, dst+"/") {
-				matched = true
-			}
-			if matched && len(dst) > bestLen {
-				best = pl
-				bestLen = len(dst)
+			for _, tgt := range engine.CollectPipelineStrmOutputs(*pl) {
+				dstSt, serr := s.DB.GetStorage(tgt.StorageID, false)
+				if serr != nil || dstSt.DriverType != "local" {
+					continue
+				}
+				dst := strings.TrimRight(strings.ReplaceAll(tgt.Path, "\\", "/"), "/")
+				if dst == "" {
+					dst = "/"
+				}
+				matched := false
+				if dst == "/" {
+					matched = true
+				} else if relFromStrm == dst || strings.HasPrefix(relFromStrm, dst+"/") {
+					matched = true
+				}
+				if matched && len(dst) > bestLen {
+					best = pl
+					bestTarget = tgt
+					bestLen = len(dst)
+				}
 			}
 		}
 		if best == nil {
-			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "未匹配到对应的已启用 STRM 任务"}
+			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "未匹配到对应的已启用本地 STRM 任务"}
 		}
-		cleanSrc := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(best.SrcPath, "\\", "/"), "/"))
+		srcStorageID := bestTarget.SrcStorageID
+		if srcStorageID == "" {
+			srcStorageID = best.SrcStorage
+		}
+		srcBasePath := bestTarget.SrcPath
+		if srcBasePath == "" {
+			srcBasePath = best.SrcPath
+		}
+		cleanSrc := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(srcBasePath, "\\", "/"), "/"))
 		localStrmRoot := strings.TrimRight(strings.ReplaceAll(sys.StrmRootDir, "\\", "/"), "/")
 		localStrmPath := ""
 		var remoteTarget string
@@ -707,7 +781,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					if strings.Contains(line, "/play/path/") {
 						parts := strings.SplitN(line[strings.Index(line, "/play/path/")+len("/play/path/"):], "/", 2)
 						if len(parts) == 2 {
-							if parts[0] != best.SrcStorage {
+							if parts[0] != srcStorageID {
 								return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "STRM 文件指向其他存储（" + parts[0] + "），已拦截删除"}
 							}
 							rawP := strings.Split(parts[1], "?")[0]
@@ -719,7 +793,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					} else if strings.Contains(line, "/play/id/") {
 						parts := strings.SplitN(line[strings.Index(line, "/play/id/")+len("/play/id/"):], "/", 2)
 						if len(parts) == 2 {
-							if parts[0] != best.SrcStorage {
+							if parts[0] != srcStorageID {
 								return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "STRM 文件指向其他存储（" + parts[0] + "），已拦截删除"}
 							}
 							fid := strings.Split(parts[1], "?")[0]
@@ -733,7 +807,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 								var foundRel string
 								_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
 								if foundRel != "" {
-									cleanDst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
+									cleanDst := strings.TrimRight(strings.ReplaceAll(bestTarget.Path, "\\", "/"), "/")
 									trimmedRel := strings.TrimPrefix(foundRel, cleanDst)
 									if cleanDst == "/" || trimmedRel == "" || strings.HasPrefix(trimmedRel, "/") {
 										trimmedRel = strings.TrimPrefix(trimmedRel, "/")
@@ -757,20 +831,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			}
 		}
 		if remoteTarget == "" {
-			dst := strings.TrimRight(strings.ReplaceAll(best.DstPath, "\\", "/"), "/")
-			subRel := relFromStrm
-			if dst != "/" && strings.HasPrefix(subRel, dst+"/") {
-				subRel = strings.TrimPrefix(subRel, dst+"/")
-			} else if dst == "/" {
-				subRel = strings.TrimPrefix(subRel, "/")
-			}
-			if strings.HasSuffix(strings.ToLower(subRel), ".strm") {
-				subRel = subRel[:len(subRel)-len(".strm")]
-			}
-			if subRel == "" || subRel == "." || subRel == ".." {
-				return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "解析出的远端目标路径为空或非法"}
-			}
-			remoteTarget = path.Join(cleanSrc, subRel)
+			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "未找到该 .strm 的文件归属记录，出于安全保护拒绝盲拼远端路径删除"}
 		}
 		// Strictly ensure remoteTarget is a proper child inside cleanSrc (never equal to cleanSrc or root).
 		for _, seg := range strings.Split(strings.ReplaceAll(remoteTarget, "\\", "/"), "/") {
@@ -786,7 +847,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		deletedTargets := make([]string, 0)
 		failedTargets := make([]string, 0)
 		if !dryRun {
-			st, err := s.DB.GetStorage(best.SrcStorage, true)
+			st, err := s.DB.GetStorage(srcStorageID, true)
 			if err != nil {
 				failedTargets = append(failedTargets, "存储不存在")
 			} else if !storage.DriverCapabilities(st).CanWrite {
@@ -807,7 +868,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					parentLocal := filepath.Dir(localStrmPath)
 					if entries, err := os.ReadDir(parentLocal); err == nil && len(entries) == 0 {
 						remoteParent := path.Dir(remoteTarget)
-						if remoteParent != "" && remoteParent != "/" && remoteParent != cleanSrc && strings.HasPrefix(remoteParent, cleanSrc+"/") {
+						if remoteParent != "" && remoteParent != "/" && remoteParent != cleanSrc && (cleanSrc == "/" || strings.HasPrefix(remoteParent, cleanSrc+"/")) {
 							if remItems, lerr := drv.List(ctx, remoteParent); lerr == nil && len(remItems) == 0 {
 								_ = drv.Remove(ctx, []string{remoteParent})
 							}

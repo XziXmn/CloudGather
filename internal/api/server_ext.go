@@ -431,6 +431,57 @@ func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 404, map[string]string{"error": "未找到对应的已保存媒体服务器"})
 }
 
+func (s *Server) rebuildRuntimeAfterRestore() {
+	s.clearSessions()
+	storage.InvalidateSharedDriver("")
+	s.posterCacheMu.Lock()
+	s.posterCache = make(map[string]posterCacheEntry)
+	s.posterCacheOrd = nil
+	s.posterCacheSz = 0
+	s.posterCacheMu.Unlock()
+	s.posterClientMu.Lock()
+	if s.posterClient != nil {
+		s.posterClient.CloseIdleConnections()
+		s.posterClient = nil
+		s.posterProxyURL = ""
+	}
+	s.posterClientMu.Unlock()
+	if s.MediaWarp != nil {
+		s.MediaWarp.InvalidateStorage("")
+		if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
+			s.MediaWarp.ConfigureCaches(mw)
+		}
+		if !s.Headless {
+			_ = s.MediaWarp.SyncProxy()
+		}
+	}
+	if s.Scheduler != nil {
+		_ = s.Scheduler.Reload()
+	}
+}
+
+func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupSnapshot, error) {
+	if s.Scheduler != nil {
+		s.Scheduler.Pause()
+	}
+	if s.WebhookDisp != nil {
+		s.WebhookDisp.ResetPending()
+	}
+	if s.SubEngine != nil {
+		s.SubEngine.DrainAndReset()
+	}
+	preSnap, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, id)
+	if err != nil {
+		if s.Scheduler != nil {
+			_ = s.Scheduler.Reload()
+		}
+		return preSnap, err
+	}
+	s.rebuildRuntimeAfterRestore()
+	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "备份与恢复", "从快照 "+id+" 恢复配置", "backup.restore", nil)
+	return preSnap, nil
+}
+
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -441,22 +492,11 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	preSnap, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, in.ID)
+	preSnap, err := s.restoreBackupSafely("我", "human", in.ID)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	s.clearSessions()
-	storage.InvalidateSharedDriver("")
-	if s.MediaWarp != nil {
-		s.MediaWarp.InvalidateStorage("")
-	}
-	if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
-		s.MediaWarp.ConfigureCaches(mw)
-	}
-	_ = s.Scheduler.Reload()
-	_ = s.MediaWarp.SyncProxy()
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "备份与恢复", "从快照 "+in.ID+" 恢复配置", "backup.restore", nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "preBackup": preSnap})
 }
 
@@ -572,6 +612,9 @@ func (s *Server) registerExtendedBusOps() {
 			if err == nil {
 				storage.InvalidateSharedDriver(saved.ID)
 				s.MediaWarp.InvalidateStorage(saved.ID)
+				if saved.DriverType == "local" && s.Scheduler != nil {
+					_ = s.Scheduler.Reload()
+				}
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "保存了存储连接「"+saved.Name+"」", "storage.save", nil)
 			}
 			return saved, err
@@ -594,6 +637,9 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			storage.InvalidateSharedDriver(in.ID)
 			s.MediaWarp.InvalidateStorage(in.ID)
+			if prev.DriverType == "local" && s.Scheduler != nil {
+				_ = s.Scheduler.Reload()
+			}
 			aid, _ := s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "移除了存储「"+prev.Name+"」", "storage.delete", prev)
 			return map[string]any{"deleted": in.ID, "auditId": aid}, nil
 		},
@@ -1218,23 +1264,10 @@ func (s *Server) registerExtendedBusOps() {
 			if p.Kind != "human" {
 				return nil, fmt.Errorf("安全保护：恢复备份快照仅限人类管理员在 Web 端操作")
 			}
-			pre, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, in.ID)
+			pre, err := s.restoreBackupSafely(p.Name, p.Kind, in.ID)
 			if err != nil {
 				return nil, err
 			}
-			s.clearSessions()
-			storage.InvalidateSharedDriver("")
-			if s.MediaWarp != nil {
-				s.MediaWarp.InvalidateStorage("")
-			}
-			if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
-				s.MediaWarp.ConfigureCaches(mw)
-			}
-			if !s.Headless {
-				_ = s.MediaWarp.SyncProxy()
-			}
-			_ = s.Scheduler.Reload()
-			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "备份恢复", "从快照恢复了系统配置（"+in.ID+"）", "backup.restore", nil)
 			return map[string]any{"ok": true, "preBackup": pre}, nil
 		},
 	})

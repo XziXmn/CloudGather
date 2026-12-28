@@ -175,19 +175,28 @@ func isMetadataHostname(host string) bool {
 		host == "instance-data" || strings.HasSuffix(host, ".instance-data")
 }
 
+func isBlockedProxyIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		notifyPrefixZeroNet.Contains(addr) || notifyPrefixLinkLocal4.Contains(addr) ||
+		notifyPrefixLinkLocal6.Contains(addr) || notifyPrefixNAT64.Contains(addr) ||
+		addr == notifyAWSMetaV6
+}
+
 func isMetadataProxyHost(host string) bool {
 	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if isMetadataHostname(norm) {
 		return true
 	}
 	if addr, err := netip.ParseAddr(norm); err == nil {
-		addr = addr.Unmap()
-		if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-			notifyPrefixZeroNet.Contains(addr) || notifyPrefixLinkLocal4.Contains(addr) ||
-			notifyPrefixLinkLocal6.Contains(addr) || notifyPrefixNAT64.Contains(addr) ||
-			addr == notifyAWSMetaV6 {
-			return true
-		}
+		return isBlockedProxyIP(addr.AsSlice())
 	} else if isNonCanonicalNumericHost(norm) {
 		return true
 	}
@@ -312,9 +321,37 @@ func getNotifyClient(proxyURL string, allowLoopback bool) (*http.Client, error) 
 		proxyAddr = net.JoinHostPort(parsed.Hostname(), pPort)
 	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		// Permit dialing the explicitly configured proxy server itself (e.g. local http://127.0.0.1:7890).
+		// Permit dialing the explicitly configured proxy server itself (e.g. local http://127.0.0.1:7890),
+		// while still resolving hostnames and blocking cloud metadata / reserved proxy IPs.
 		if proxyAddr != "" && strings.EqualFold(addr, proxyAddr) {
-			return dialer.DialContext(ctx, network, addr)
+			pHost, pPort, perr := net.SplitHostPort(addr)
+			if perr != nil {
+				return nil, perr
+			}
+			if ip := net.ParseIP(pHost); ip != nil {
+				if isBlockedProxyIP(ip) {
+					return nil, fmt.Errorf("出于安全限制禁止将元数据或保留地址作为通知代理")
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), pPort))
+			}
+			pIPs, lerr := net.DefaultResolver.LookupIPAddr(ctx, pHost)
+			if lerr != nil || len(pIPs) == 0 {
+				return nil, fmt.Errorf("解析通知代理主机失败")
+			}
+			for _, ipAddr := range pIPs {
+				if isBlockedProxyIP(ipAddr.IP) {
+					return nil, fmt.Errorf("出于安全限制禁止通知代理域名解析至元数据或保留地址")
+				}
+			}
+			var lastErr error
+			for _, ipAddr := range pIPs {
+				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), pPort))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
 		}
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -349,7 +386,7 @@ func getNotifyClient(proxyURL string, allowLoopback bool) (*http.Client, error) 
 	}
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   8 * time.Second,
+		Timeout:   5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -510,7 +547,7 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 		wg.Add(1)
 		go func(t task) {
 			defer wg.Done()
-			tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			tCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
 			if err := t.fn(tCtx); err != nil {
 				mu.Lock()

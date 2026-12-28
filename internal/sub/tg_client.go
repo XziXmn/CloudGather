@@ -37,9 +37,14 @@ type TGBridgeClient struct {
 
 func NewTGBridgeClient(baseURL, token string) *TGBridgeClient {
 	return &TGBridgeClient{
-		base:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		token:  strings.TrimSpace(token),
-		client: &http.Client{Timeout: 20 * time.Second},
+		base:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		token: strings.TrimSpace(token),
+		client: &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -59,7 +64,7 @@ func (c *TGBridgeClient) getJSON(ctx context.Context, pathWithQuery string, out 
 		return fmt.Errorf("tg-search-bridge 请求失败")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return fmt.Errorf("tg-search-bridge 返回异常（HTTP %d）", resp.StatusCode)
 	}
 	if out != nil {

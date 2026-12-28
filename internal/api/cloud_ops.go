@@ -661,6 +661,15 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 	if hasDotDotSegment(req.SrcPath) || hasDotDotSegment(req.DstDirRel) {
 		return nil, fmt.Errorf("路径不能包含非法穿越段")
 	}
+	normSrcPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(req.SrcPath), "\\", "/"), "/"))
+	fileName := path.Base(normSrcPath)
+	if err := storage.ValidateSafeFilename(fileName); err != nil {
+		return nil, fmt.Errorf("源文件名非法：%w", err)
+	}
+	normDstDir := "/"
+	if strings.TrimSpace(req.DstDirRel) != "" {
+		normDstDir = path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(req.DstDirRel), "\\", "/"), "/"))
+	}
 	srcSt, err := s.DB.GetStorage(req.SrcStorageID, true)
 	if err != nil {
 		return nil, err
@@ -672,18 +681,24 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 	if err != nil {
 		return nil, err
 	}
-	rc, sz, err := srcDrv.OpenRead(ctx, req.SrcPath)
+	rc, sz, err := srcDrv.OpenRead(ctx, normSrcPath)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
 	if sz <= 0 {
-		if stInfo, serr := srcDrv.Stat(ctx, req.SrcPath); serr == nil && stInfo.SizeByte > 0 {
+		if stInfo, serr := srcDrv.Stat(ctx, normSrcPath); serr == nil && stInfo.SizeByte > 0 {
 			sz = stInfo.SizeByte
 		}
 	}
 
+	select {
+	case rapidLocalHashSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	md5Hex, gcidHex, err := storage.CalculateFileHashesContext(ctx, rc, sz)
+	<-rapidLocalHashSem
 	if err != nil {
 		return nil, err
 	}
@@ -693,11 +708,7 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 	if err != nil {
 		return nil, err
 	}
-	dstDir := req.DstDirRel
-	if dstDir == "" {
-		dstDir = "/"
-	}
-	fileName := path.Base(req.SrcPath)
+	dstDir := normDstDir
 	if rd, ok := dstDrv.(storage.RapidUploadDriver); ok && storage.CapabilitiesOf(dstDrv).CanRapidUpload {
 		res, rerr := rd.CheckRapidUpload(ctx, storage.RapidUploadProbe{
 			Name:      fileName,

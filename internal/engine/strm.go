@@ -1013,16 +1013,44 @@ func isFourDigitYear(s string) bool {
 
 // StrmOutputTarget identifies one enabled STRM output root of a pipeline (supports multi strm_gen nodes).
 type StrmOutputTarget struct {
-	StorageID string
-	Path      string
-	NodeID    string
+	StorageID    string
+	Path         string
+	NodeID       string
+	SrcStorageID string
+	SrcPath      string
+}
+
+// PipelineHasEnabledStrm reports whether the pipeline has an active STRM generation stage.
+func PipelineHasEnabledStrm(p store.Pipeline) bool {
+	if p.Workflow != nil && len(p.Workflow.Nodes) > 0 {
+		for _, n := range p.Workflow.Nodes {
+			if n.Enabled && n.Type == "strm_gen" {
+				return true
+			}
+		}
+		return false
+	}
+	if len(p.Modules) > 0 {
+		for _, m := range p.Modules {
+			if m.Enabled && m.Type == "strm_gen" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, st := range p.Steps {
+		if strings.EqualFold(strings.TrimSpace(st), "strm") {
+			return true
+		}
+	}
+	return false
 }
 
 // CollectPipelineStrmOutputs returns deduplicated local/remote STRM output targets across all enabled strm_gen nodes.
 func CollectPipelineStrmOutputs(p store.Pipeline) []StrmOutputTarget {
 	out := make([]StrmOutputTarget, 0)
 	seen := make(map[string]bool)
-	add := func(stID, pth, nodeID string) {
+	add := func(stID, pth, nodeID, srcID, srcP string) {
 		stID = strings.TrimSpace(stID)
 		if stID == "" {
 			return
@@ -1033,7 +1061,19 @@ func CollectPipelineStrmOutputs(p store.Pipeline) []StrmOutputTarget {
 			return
 		}
 		seen[key] = true
-		out = append(out, StrmOutputTarget{StorageID: stID, Path: cleanP, NodeID: nodeID})
+		if strings.TrimSpace(srcID) == "" {
+			srcID = p.SrcStorage
+		}
+		if strings.TrimSpace(srcP) == "" {
+			srcP = p.SrcPath
+		}
+		out = append(out, StrmOutputTarget{
+			StorageID:    stID,
+			Path:         cleanP,
+			NodeID:       nodeID,
+			SrcStorageID: strings.TrimSpace(srcID),
+			SrcPath:      cleanSlashPath(srcP),
+		})
 	}
 	if p.Workflow != nil && len(p.Workflow.Nodes) > 0 {
 		var prevOut *store.WorkflowEndpoint
@@ -1050,14 +1090,15 @@ func CollectPipelineStrmOutputs(p store.Pipeline) []StrmOutputTarget {
 				oID, oPath := resolveNodeEndpoint(n.Output, nil, outFallbackID, outFallbackPath)
 				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
 			case "strm_gen":
+				inID, inPath := resolveNodeEndpoint(n.Input, prevOut, p.SrcStorage, p.SrcPath)
 				oID, oPath := resolveNodeEndpoint(n.Output, prevOut, p.DstStorage, p.DstPath)
-				add(oID, oPath, n.ID)
+				add(oID, oPath, n.ID, inID, inPath)
 				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
 			}
 		}
 	}
 	if len(out) == 0 {
-		add(p.DstStorage, p.DstPath, "")
+		add(p.DstStorage, p.DstPath, "", p.SrcStorage, p.SrcPath)
 	}
 	return out
 }
