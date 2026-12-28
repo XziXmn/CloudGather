@@ -1868,6 +1868,7 @@ export function TaskModal() {
                 <span className="text-[13px] font-semibold text-muted-foreground">节点参数配置</span>
                 <button
                   type="button"
+                  aria-label="关闭参数面板"
                   onClick={() => setMobileInspectorOpen(false)}
                   className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-muted"
                 >

@@ -234,14 +234,30 @@ export function ShTabs({
       )}
       style={fullWidth ? { gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` } : undefined}
     >
-      {items.map(it => {
+      {items.map((it, idx) => {
         const active = value === it.value
+        const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+          let nextIdx = -1
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % items.length
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + items.length) % items.length
+          else if (e.key === 'Home') nextIdx = 0
+          else if (e.key === 'End') nextIdx = items.length - 1
+          if (nextIdx >= 0) {
+            e.preventDefault()
+            onValueChange(items[nextIdx].value)
+            const list = e.currentTarget.closest('[role="tablist"]')
+            const tabs = list?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+            tabs?.[nextIdx]?.focus()
+          }
+        }
         return (
           <button
             key={it.value}
             type="button"
             role="tab"
+            tabIndex={active ? 0 : -1}
             aria-selected={active}
+            onKeyDown={handleKeyDown}
             onClick={() => onValueChange(it.value)}
             className={cn(
               'relative inline-flex h-7 min-w-0 items-center justify-center gap-1 overflow-hidden whitespace-nowrap rounded-[7px] px-2 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 sm:px-3 sm:text-[13px]',
@@ -260,7 +276,7 @@ export function ShTabs({
               <span
                 className={cn(
                   'relative z-10 text-[11.5px] num transition-colors duration-150',
-                  active ? 'primary-text' : 'text-muted-foreground/70',
+                  active ? 'primary-text' : 'text-muted-foreground',
                 )}
               >
                 {it.count}
@@ -305,7 +321,10 @@ export function ShDialog({
             <DialogPrimitive.Title className="min-w-0 truncate text-[15.5px] font-semibold text-foreground">
               {title}
             </DialogPrimitive.Title>
-            <DialogPrimitive.Close className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45">
+            <DialogPrimitive.Close
+              aria-label="关闭弹窗"
+              className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+            >
               <IconClose className="h-4 w-4" />
             </DialogPrimitive.Close>
           </div>

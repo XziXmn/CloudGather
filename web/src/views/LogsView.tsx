@@ -197,7 +197,7 @@ export function LogsView() {
               </div>
             </div>
             <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
-              <KCheckbox checked={foldEmpty} onCheckedChange={setFoldEmpty} />
+              <KCheckbox checked={foldEmpty} aria-label="隐藏无变更记录" onCheckedChange={setFoldEmpty} />
               <span>隐藏无变更记录</span>
             </label>
           </div>
@@ -328,7 +328,7 @@ export function LogsView() {
             <div className="flex items-center gap-2">
               <span className="text-[12px] text-muted-foreground num">共 {visibleLogs.length} 条</span>
               <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
-                <KCheckbox checked={autoScroll} onCheckedChange={setAutoScroll} />
+                <KCheckbox checked={autoScroll} aria-label="自动滚动实时日志" onCheckedChange={setAutoScroll} />
                 <span>自动滚动</span>
               </label>
               <KButton variant="ghost" size="sm" onClick={() => setClearLogsConfirm(true)}>

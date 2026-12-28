@@ -22,6 +22,7 @@ export function KButton({
   disabled,
   title,
   type = 'button',
+  'aria-label': ariaLabel,
 }: {
   variant?: 'primary' | 'outline' | 'ghost' | 'danger' | 'dangerSoft'
   size?: 'default' | 'sm' | 'icon'
@@ -31,6 +32,7 @@ export function KButton({
   disabled?: boolean
   title?: string
   type?: 'button' | 'submit'
+  'aria-label'?: string
 }) {
   return (
     <ShButton
@@ -39,6 +41,7 @@ export function KButton({
       size={size}
       disabled={disabled}
       title={title}
+      aria-label={ariaLabel}
       onClick={onClick}
       className={className}
     >

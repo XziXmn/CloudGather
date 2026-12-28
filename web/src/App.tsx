@@ -179,6 +179,7 @@ export function App() {
                   key={id}
                   type="button"
                   data-nav={id}
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => setRoute(id)}
                   className={cn(
                     'relative flex h-full w-16 items-center justify-center text-[14px] font-medium transition-colors duration-150',
@@ -228,6 +229,8 @@ export function App() {
                   key={p.id}
                   type="button"
                   data-palette-btn={p.id}
+                  aria-label={`切换配色：${p.label}`}
+                  aria-pressed={active}
                   title={`${p.label} · ${p.desc}`}
                   onClick={() => setPalette(p.id)}
                   className={cn(
@@ -275,6 +278,7 @@ export function App() {
               key={id}
               type="button"
               data-mnav={id}
+              aria-current={active ? 'page' : undefined}
               onClick={() => setRoute(id)}
               className={cn(
                 'pressable flex h-14 flex-col items-center justify-center gap-0.5 text-[11px] font-medium',

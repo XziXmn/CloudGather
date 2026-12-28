@@ -1011,8 +1011,8 @@ export function SettingsView() {
                               <div
                                 key={inst.id}
                                 className={cn(
-                                  'rounded-xl border border-border bg-subtle/45 p-4 transition-opacity',
-                                  !inst.enabled && 'opacity-75',
+                                  'rounded-xl border border-border bg-subtle/45 p-4 transition-colors',
+                                  !inst.enabled && 'border-dashed',
                                 )}
                               >
                                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1489,7 +1489,10 @@ export function SettingsView() {
                       })}>移除</KButton>
                       <div className="flex items-center gap-1.5 pl-1 text-[12px] text-muted-foreground">
                         <span>自动刷新</span>
-                        <KSwitch checked={ms.autoRefresh} onCheckedChange={async v => {
+                        <KSwitch
+                          checked={ms.autoRefresh}
+                          aria-label={`任务完成后自动刷新 ${ms.name}`}
+                          onCheckedChange={async v => {
                           const prev = mediaServers
                           const next = mediaServers.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x))
                           setMediaServers(next)
@@ -1528,6 +1531,7 @@ export function SettingsView() {
                   </div>
                   <KSwitch
                     checked={mcpEnabled}
+                    aria-label="启用或关闭 MCP 能力开放"
                     onCheckedChange={async v => {
                       const prev = mcpEnabled
                       setMcpEnabled(v)

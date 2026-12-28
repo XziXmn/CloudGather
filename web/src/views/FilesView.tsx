@@ -644,6 +644,7 @@ export function FilesView() {
                       <KCheckbox
                         checked={checked}
                         disabled={p.conflict}
+                        aria-label={`包含 ${p.oldName}`}
                         onCheckedChange={() =>
                           setRnSkipped(prev => {
                             const n = new Set(prev)
@@ -989,6 +990,7 @@ export function FilesView() {
                 >
                   <KCheckbox
                     checked={checked}
+                    aria-label={`选择 ${f.name}`}
                     onCheckedChange={() =>
                       setSelected(prev => {
                         const n = new Set(prev)
@@ -1076,7 +1078,7 @@ export function FilesView() {
                   )}
                 >
                   <div className="absolute left-2.5 top-2.5 z-10 rounded bg-card/85 p-0.5 backdrop-blur-sm" onClick={e => e.stopPropagation()}>
-                    <KCheckbox checked={checked} onCheckedChange={() => setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })} />
+                    <KCheckbox checked={checked} aria-label={`选择 ${f.name}`} onCheckedChange={() => setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })} />
                   </div>
                   <div className="grid h-20 place-items-center overflow-hidden rounded-lg bg-card text-muted-foreground">
                     {f.thumbUrl && !brokenThumbs.has(f.thumbUrl) ? (
@@ -1133,7 +1135,7 @@ export function FilesView() {
             <KButton variant="ghost" size="sm" onClick={openRenameWorkbench}>批量重命名</KButton>
             <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
             <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
-            <KButton variant="ghost" size="icon" onClick={() => setSelected(new Set())}>
+            <KButton variant="ghost" size="icon" title="取消全部选择" aria-label="取消全部选择" onClick={() => setSelected(new Set())}>
               <IconClose className="h-3.5 w-3.5" />
             </KButton>
           </motion.div>

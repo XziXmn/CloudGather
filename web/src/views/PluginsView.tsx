@@ -278,6 +278,16 @@ export function PluginsView() {
     return (
       <div
         key={ext.id}
+        role="button"
+        tabIndex={0}
+        aria-label={`配置插件 ${ext.name}`}
+        onKeyDown={e => {
+          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault()
+            if (isAudit) setTab('audit')
+            else setActiveExtDraft(JSON.parse(JSON.stringify(ext)))
+          }
+        }}
         onClick={() => {
           if (isAudit) {
             setTab('audit')
@@ -286,8 +296,8 @@ export function PluginsView() {
           }
         }}
         className={cn(
-          'task-card flex cursor-pointer flex-col justify-between gap-3 p-4 transition-colors',
-          !ext.enabled && 'opacity-75',
+          'task-card flex cursor-pointer flex-col justify-between gap-3 p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+          !ext.enabled && 'border-dashed bg-subtle/40',
         )}
       >
         <div className="space-y-2.5">
@@ -909,6 +919,7 @@ body = '''
               <div className="flex items-center gap-2.5 text-[13px]">
                 <KSwitch
                   checked={activeExtDraft.enabled}
+                  aria-label={`启用或停用 ${activeExtDraft.name}`}
                   onCheckedChange={v => setActiveExtDraft(d => (d ? { ...d, enabled: v } : null))}
                 />
                 <span>{activeExtDraft.enabled ? '已启用' : '已停用'}</span>

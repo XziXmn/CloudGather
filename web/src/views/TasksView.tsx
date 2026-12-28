@@ -215,7 +215,7 @@ function StepChain({
                 )}
                 <span>{compact ? (def?.short || node.type) : (def?.name || node.type)}</span>
                 {modCount > 0 && (
-                  <span className="ml-0.5 rounded bg-background/70 px-1 text-[10px] font-semibold opacity-80 num">
+                  <span className="ml-0.5 rounded bg-card px-1 text-[10px] font-semibold text-foreground/85 num">
                     +{modCount}
                   </span>
                 )}
@@ -674,8 +674,17 @@ export function TasksView() {
                     delay: Math.min(index * 0.032, 0.14),
                   }}
                   onClick={() => openDetail(t.id)}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`查看任务 ${t.name} 详情`}
+                  onKeyDown={e => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault()
+                      openDetail(t.id)
+                    }
+                  }}
                   className={cn(
-                    'task-card task-card-pad flex cursor-pointer flex-col justify-between gap-4 p-5',
+                    'task-card task-card-pad flex cursor-pointer flex-col justify-between gap-4 p-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
                     spanClass,
                   )}
                 >
@@ -789,7 +798,7 @@ export function TasksView() {
                       >
                         <div className="min-w-0 truncate text-muted-foreground">
                           <span className="font-medium text-foreground">{storageName(ep.srcStorage)}</span>
-                          <span className="opacity-65"> / {shortFolder(ep.srcPath)}</span>
+                          <span> / {shortFolder(ep.srcPath)}</span>
                         </div>
                         <div className="flex w-7 shrink-0 items-center gap-0.5 sm:w-12">
                           <div className="flow-track flex-1 opacity-90">
@@ -811,7 +820,7 @@ export function TasksView() {
                           <span className="font-medium text-foreground">
                             {t.steps.includes('refresh') && t.mediaServer ? t.mediaServer : storageName(ep.dstStorage)}
                           </span>
-                          <span className="opacity-65"> / {shortFolder(ep.dstPath)}</span>
+                          <span> / {shortFolder(ep.dstPath)}</span>
                         </div>
                       </div>
 
