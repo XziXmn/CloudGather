@@ -101,6 +101,14 @@ func (g *Driver) listShareFolder(ctx context.Context, accessToken, parentID stri
 	return resp, err
 }
 
+func sanitizeShareName(name string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(name, "/", "_"), "\\", "_"))
+	if s == "" || s == "." || s == ".." {
+		return ""
+	}
+	return s
+}
+
 func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts storage.ShareListOptions) (storage.ShareListResult, error) {
 	if ref.ShareID == "" {
 		return storage.ShareListResult{}, errors.New("缺少光鸭 shareId")
@@ -143,13 +151,19 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 		if cur.depth == 0 {
 			page = startPage
 		}
+		dirLoaded := 0
 		for ; page < 100; page++ {
 			resp, err := g.listShareFolder(ctx, accTok, cur.parentID, page, pageSize)
 			if err != nil {
 				return out, err
 			}
+			dirLoaded += len(resp.Data.List)
 			added := 0
 			for _, it := range resp.Data.List {
+				safeName := sanitizeShareName(it.FileName)
+				if safeName == "" {
+					continue
+				}
 				if it.FileID != "" && seenIDs[it.FileID] {
 					continue
 				}
@@ -162,7 +176,7 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					return out, nil
 				}
 				isDir := it.ResType == 2
-				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+it.FileName, "/"))
+				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+safeName, "/"))
 				mt := ""
 				if it.UTime > 0 {
 					mt = time.Unix(it.UTime, 0).Format(time.RFC3339)
@@ -170,7 +184,7 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 				out.Entries = append(out.Entries, storage.ShareEntry{
 					FileID:   it.FileID,
 					ParentID: it.ParentID,
-					Name:     it.FileName,
+					Name:     safeName,
 					RelPath:  rel,
 					IsDir:    isDir,
 					SizeByte: it.FileSize,
@@ -180,17 +194,28 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					queue = append(queue, node{parentID: it.FileID, prefix: rel, depth: cur.depth + 1})
 				}
 			}
-			if added == 0 || len(resp.Data.List) < pageSize {
+			if len(resp.Data.List) == 0 || added == 0 {
 				break
 			}
 			if maxDepth == 0 && opts.PageSize > 0 {
-				if resp.Data.Total <= 0 || (page+1)*pageSize < resp.Data.Total {
+				hasMore := (resp.Data.Total > 0 && (page+1)*pageSize < resp.Data.Total) ||
+					(resp.Data.Total <= 0 && len(resp.Data.List) >= pageSize)
+				if hasMore {
 					out.NextCursor = strconv.Itoa(page + 1)
+				} else {
+					out.NextCursor = ""
 				}
 				return out, nil
 			}
-			if maxDepth == 0 && resp.Data.Total > 0 && (page+1)*pageSize >= resp.Data.Total {
+			if resp.Data.Total > 0 {
+				if dirLoaded >= resp.Data.Total {
+					break
+				}
+			} else if len(resp.Data.List) < pageSize {
 				break
+			}
+			if page == 99 {
+				out.Truncated = true
 			}
 		}
 	}
@@ -222,6 +247,10 @@ func (g *Driver) SearchShare(ctx context.Context, ref storage.ShareRef, keyword 
 	}
 	out := make([]storage.ShareEntry, 0, len(resp.Data.List))
 	for _, it := range resp.Data.List {
+		safeName := sanitizeShareName(it.FileName)
+		if safeName == "" {
+			continue
+		}
 		mt := ""
 		if it.UTime > 0 {
 			mt = time.Unix(it.UTime, 0).Format(time.RFC3339)
@@ -229,8 +258,8 @@ func (g *Driver) SearchShare(ctx context.Context, ref storage.ShareRef, keyword 
 		out = append(out, storage.ShareEntry{
 			FileID:   it.FileID,
 			ParentID: it.ParentID,
-			Name:     it.FileName,
-			RelPath:  "/" + it.FileName,
+			Name:     safeName,
+			RelPath:  "/" + safeName,
 			IsDir:    it.ResType == 2,
 			SizeByte: it.FileSize,
 			Mtime:    mt,

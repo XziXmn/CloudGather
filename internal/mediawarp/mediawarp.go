@@ -286,6 +286,9 @@ func NewService(db *store.DB) *Service {
 		subTransSem:    make(chan struct{}, 8),
 		prewarmSem:     make(chan struct{}, 12),
 	}
+	if db != nil {
+		storage.RegisterDBPersistHook(db, fmt.Sprintf("mediawarp:%p", s), s.InvalidateStorage)
+	}
 	return s
 }
 
@@ -836,7 +839,7 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 		if !st.Enabled {
 			return "", fmt.Errorf("storage is disabled")
 		}
-		drv, err := storage.OpenDriverWithDB(s.db, st, s.InvalidateStorage)
+		drv, err := storage.OpenDriverWithDB(s.db, st)
 		if err != nil {
 			return "", err
 		}

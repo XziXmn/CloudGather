@@ -112,6 +112,8 @@ type webFileObj struct {
 	UpdateAt    string   `json:"UpdateAt"`
 	FileID      int64    `json:"FileId"`
 	Type        int      `json:"Type"` // 1=dir
+	Status      int      `json:"Status"`
+	PunishFlag  int      `json:"PunishFlag"`
 	Etag        string   `json:"Etag"`
 	S3KeyFlag   string   `json:"S3KeyFlag"`
 	DownloadURL string   `json:"DownloadUrl"`
@@ -311,6 +313,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 	nextCursor := "0"
 	seenNext := make(map[string]bool)
 	seenFileIDs := make(map[int64]bool)
+	seenNoIDNames := make(map[string]bool)
 	for page := 1; page <= maxPages; page++ {
 		if err := p.waitWebRate(ctx); err != nil {
 			return nil, err
@@ -342,7 +345,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 		}
 		added := 0
 		for _, f := range resp.Data.InfoList {
-			if bool(f.Trashed) {
+			if bool(f.Trashed) || f.Status > 100 || f.PunishFlag != 0 {
 				continue
 			}
 			if f.FileID > 0 {
@@ -350,6 +353,12 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 					continue
 				}
 				seenFileIDs[f.FileID] = true
+			} else {
+				nameKey := strings.ToLower(strings.TrimSpace(f.FileName))
+				if nameKey == "" || seenNoIDNames[nameKey] {
+					continue
+				}
+				seenNoIDNames[nameKey] = true
 			}
 			added++
 			p.rememberFileMeta(f)
@@ -380,7 +389,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 		if len(resp.Data.InfoList) == 0 || nxt == "-1" {
 			break
 		}
-		if (nxt == "" || nxt == "0") && added == 0 {
+		if (nxt == "" || nxt == "0") && (added == 0 || len(resp.Data.InfoList) < 100 || (resp.Data.Total > 0 && len(out) >= resp.Data.Total)) {
 			break
 		}
 		if page == maxPages {

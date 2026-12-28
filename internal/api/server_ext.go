@@ -605,11 +605,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
-				if s.MediaWarp != nil {
-					s.MediaWarp.InvalidateStorage(sid)
-				}
-			})
+			drv, err := storage.OpenDriverWithDB(s.DB, st)
 			if err != nil {
 				return map[string]any{"status": "offline", "error": engine.SanitizeErrForLog(err)}, nil
 			}
@@ -1652,11 +1648,7 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 		if err != nil {
 			return totalRemoved, err
 		}
-		drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
-			if s.MediaWarp != nil {
-				s.MediaWarp.InvalidateStorage(sid)
-			}
-		})
+		drv, err := storage.OpenDriverWithDB(s.DB, st)
 		if err != nil {
 			return totalRemoved, err
 		}

@@ -1241,6 +1241,33 @@ func (d *DB) DeleteFilterRuleGroup(id string) error {
 				return err
 			}
 		}
+		if sys, serr := txd.GetSystemSettings(); serr == nil && len(sys.DefaultSubscribeConfigs) > 0 {
+			defChanged := false
+			for mt, cfg := range sys.DefaultSubscribeConfigs {
+				if len(cfg.FilterGroupIDs) == 0 {
+					continue
+				}
+				kept := make([]string, 0, len(cfg.FilterGroupIDs))
+				changed := false
+				for _, x := range cfg.FilterGroupIDs {
+					if x == id {
+						changed = true
+						continue
+					}
+					kept = append(kept, x)
+				}
+				if changed {
+					cfg.FilterGroupIDs = kept
+					sys.DefaultSubscribeConfigs[mt] = cfg
+					defChanged = true
+				}
+			}
+			if defChanged {
+				if serr := txd.SaveSystemSettings(sys); serr != nil {
+					return serr
+				}
+			}
+		}
 		return nil
 	})
 }

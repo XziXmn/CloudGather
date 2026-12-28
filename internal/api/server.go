@@ -127,7 +127,7 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
 	s.SubEngine = sub.NewEngine(db, s.Runner, func(st store.Storage) (storage.Driver, error) {
-		return storage.OpenDriverWithDB(db, st, s.invalidateMediaWarpOnPersist)
+		return storage.OpenDriverWithDB(db, st)
 	})
 	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
 		CheckDue:      s.SubEngine.RunDueChecks,
@@ -368,11 +368,7 @@ func (s *Server) registerBusOps() {
 		if err != nil {
 			return err
 		}
-		drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
-			if s.MediaWarp != nil {
-				s.MediaWarp.InvalidateStorage(sid)
-			}
-		})
+		drv, err := storage.OpenDriverWithDB(s.DB, st)
 		if err != nil {
 			return err
 		}
@@ -1174,7 +1170,7 @@ func (s *Server) openDriverByID(id string) (storage.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return storage.OpenDriverWithDB(s.DB, st, s.invalidateMediaWarpOnPersist)
+	return storage.OpenDriverWithDB(s.DB, st)
 }
 
 func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
@@ -2219,11 +2215,7 @@ func (s *Server) handleFSStrmURL(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
-		if s.MediaWarp != nil {
-			s.MediaWarp.InvalidateStorage(sid)
-		}
-	})
+	drv, err := storage.OpenDriverWithDB(s.DB, st)
 	if err != nil {
 		writeResult(w, nil, err)
 		return

@@ -288,9 +288,11 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		nextCursor := strings.TrimSpace(opts.Cursor)
-		if nextCursor == "" {
-			nextCursor = "0"
+		nextCursor := "0"
+		if cur.depth == 0 {
+			if c := strings.TrimSpace(opts.Cursor); c != "" {
+				nextCursor = c
+			}
 		}
 		seenNext := make(map[string]bool)
 		for page := 1; page <= 50; page++ {
@@ -364,12 +366,18 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 			}
 			nxt := strings.TrimSpace(string(resp.Data.Next))
 			if len(resp.Data.InfoList) == 0 || nxt == "" || nxt == "-1" || seenNext[nxt] {
+				if opts.MaxDepth == 0 {
+					out.NextCursor = ""
+				}
 				break
 			}
 			seenNext[nxt] = true
 			nextCursor = nxt
 			if opts.MaxDepth == 0 {
 				out.NextCursor = nxt
+				if opts.PageSize > 0 {
+					return out, nil
+				}
 			}
 			if page == 50 {
 				out.Truncated = true

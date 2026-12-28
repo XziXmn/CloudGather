@@ -86,22 +86,27 @@ func signOSSHeaders(method, bucket, objectKey, ak, sk, secTok, contentType, cont
 		}
 		resource += "?" + strings.Join(parts, "&")
 	}
-	canonical := strings.Join([]string{
+	canonicalLines := []string{
 		strings.ToUpper(method),
 		contentMD5,
 		contentType,
 		date,
 		"x-oss-date:" + date,
-		"x-oss-security-token:" + secTok,
-		resource,
-	}, "\n")
+	}
+	if secTok != "" {
+		canonicalLines = append(canonicalLines, "x-oss-security-token:"+secTok)
+	}
+	canonicalLines = append(canonicalLines, resource)
+	canonical := strings.Join(canonicalLines, "\n")
 	mac := hmac.New(sha1.New, []byte(sk))
 	_, _ = mac.Write([]byte(canonical))
 	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 	h := make(http.Header)
 	h.Set("Authorization", "OSS "+ak+":"+sig)
 	h.Set("X-Oss-Date", date)
-	h.Set("X-Oss-Security-Token", secTok)
+	if secTok != "" {
+		h.Set("X-Oss-Security-Token", secTok)
+	}
 	if contentType != "" {
 		h.Set("Content-Type", contentType)
 	}
@@ -172,13 +177,21 @@ func (g *Driver) deleteUploadTask(ctx context.Context, taskID string) {
 	_ = g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_upload_task", map[string]any{"taskId": tid}, nil)
 }
 
+func escapeOSSObjectPath(objectKey string) string {
+	segs := strings.Split(objectKey, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
 func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, file *os.File, fileSize int64) error {
 	tok.normalize()
 	if tok.FullEndPoint == "" || tok.BucketName == "" || tok.ObjectPath == "" || tok.AccessKeyID == "" || tok.SecretAccessKey == "" {
 		return errors.New("光鸭上传 OSS 凭据不完整")
 	}
 	objectKey := strings.TrimLeft(tok.ObjectPath, "/")
-	baseURL := strings.TrimRight(tok.FullEndPoint, "/") + "/" + objectKey
+	baseURL := strings.TrimRight(tok.FullEndPoint, "/") + "/" + escapeOSSObjectPath(objectKey)
 
 	// 0-byte files must use a single PUT object (OSS rejects empty CompleteMultipartUpload).
 	if fileSize == 0 {
@@ -452,7 +465,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	if size <= 0 {
 		size = written
 	}
-	md5Hex, gcidHex, err := storage.CalculateFileHashes(file, written)
+	md5Hex, gcidHex, err := storage.CalculateFileHashesContext(ctx, file, written)
 	if err != nil {
 		return storage.Entry{}, err
 	}
@@ -478,12 +491,16 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
 				"fileIds": []string{oldFileID},
 			}, &delOut); err != nil {
-				cleanupTempFile()
-				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败：%w", uploadName, err)
+				if ctx.Err() == nil {
+					cleanupTempFile()
+				}
+				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
 			}
 			if err := g.waitTaskDone(ctx, delOut.Data.TaskID); err != nil {
-				cleanupTempFile()
-				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但等待旧文件删除完成失败：%w", uploadName, err)
+				if errors.Is(err, errGuangyaTaskFailed) {
+					cleanupTempFile()
+				}
+				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但等待旧文件删除完成失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
 			}
 			// Once the old file has been removed, always invalidate parent cache regardless of rename outcome.
 			defer g.invalidateCachePrefix(parentFull)

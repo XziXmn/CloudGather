@@ -611,8 +611,8 @@ func parseSignedURLTTL(rawURL string) time.Duration {
 				} else {
 					ttl = time.Duration(n)*time.Second - 30*time.Second
 				}
-				if ttl < time.Minute {
-					return time.Minute
+				if ttl <= 0 {
+					return 0
 				}
 				if ttl > 30*time.Minute {
 					return 30 * time.Minute

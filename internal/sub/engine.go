@@ -185,23 +185,30 @@ func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	if pipelineID == "" || e.runner == nil {
 		return
 	}
-	e.stopMu.RLock()
-	if e.stopped {
-		e.stopMu.RUnlock()
-		return
-	}
-	bCtx := e.baseCtx
-	e.stopMu.RUnlock()
-	if bCtx == nil {
-		bCtx = context.Background()
-	}
 	if e.cascadeDebounce <= 0 {
+		e.stopMu.RLock()
+		if e.stopped {
+			e.stopMu.RUnlock()
+			return
+		}
+		e.wg.Add(1)
+		bCtx := e.baseCtx
+		e.stopMu.RUnlock()
+		defer e.wg.Done()
+		if bCtx == nil {
+			bCtx = context.Background()
+		}
 		if _, err := e.runner.Run(bCtx, pipelineID, "subscription", subpath, false, false); err != nil {
 			log.Printf("subscription cascade run warning (%s): %v", pipelineID, err)
 		}
 		return
 	}
 	key := pipelineID + "|" + subpath
+	e.stopMu.RLock()
+	if e.stopped {
+		e.stopMu.RUnlock()
+		return
+	}
 	e.cascadeMu.Lock()
 	if e.cascadeTimers == nil {
 		e.cascadeTimers = make(map[string]*time.Timer)
@@ -234,6 +241,7 @@ func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	})
 	e.cascadeTimers[key] = self
 	e.cascadeMu.Unlock()
+	e.stopMu.RUnlock()
 }
 
 func seasonHintWithPath(name, fullPath string) int {

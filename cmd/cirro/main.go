@@ -280,8 +280,15 @@ func runServe(args []string) {
 		log.Printf("http server error: %v", err)
 	}
 	// Graceful shutdown order:
-	// 1. Stop accepting new HTTP/SSE/MediaWarp traffic and halt triggers immediately
+	// 1. Stop accepting new HTTP/SSE/MediaWarp traffic immediately
 	srv.BeginShutdown()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		_ = httpSrv.Close()
+	}
+	srv.MediaWarp.StopProxy()
+	// 2. Stop background dispatchers/schedulers/subscription engine
 	srv.WebhookDisp.Stop()
 	srv.Scheduler.Stop()
 	subStopCtx, subCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -289,13 +296,7 @@ func runServe(args []string) {
 	if srv.SubEngine != nil {
 		srv.SubEngine.StopWithContext(subStopCtx)
 	}
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		_ = httpSrv.Close()
-	}
-	srv.MediaWarp.StopProxy()
-	// 2. Cancel & wait for active pipeline runs before closing DB
+	// 3. Cancel & wait for active pipeline runs before closing DB
 	runStopCtx, runCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer runCancel()
 	srv.Runner.Shutdown(runStopCtx)

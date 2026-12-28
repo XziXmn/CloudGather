@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -121,9 +120,8 @@ type sharedDriverKey struct {
 }
 
 type sharedAfterHooks struct {
-	mu   sync.RWMutex
-	ptrs map[uintptr]struct{}
-	fns  []func(storageID string)
+	mu  sync.RWMutex
+	fns []func(storageID string)
 }
 
 func (h *sharedAfterHooks) add(fns ...func(storageID string)) {
@@ -132,21 +130,13 @@ func (h *sharedAfterHooks) add(fns ...func(storageID string)) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.ptrs == nil {
-		h.ptrs = make(map[uintptr]struct{})
-	}
 	for _, fn := range fns {
 		if fn == nil {
 			continue
 		}
-		pc := reflect.ValueOf(fn).Pointer()
-		if _, exists := h.ptrs[pc]; exists {
+		if len(h.fns) >= 32 {
 			continue
 		}
-		if len(h.fns) >= 16 {
-			continue
-		}
-		h.ptrs[pc] = struct{}{}
 		h.fns = append(h.fns, fn)
 	}
 }
@@ -169,8 +159,10 @@ type sharedDriverEntry struct {
 
 var (
 	sharedDriverMu    sync.Mutex
+	sharedDriverGen   uint64
 	sharedDrivers     = make(map[sharedDriverKey]sharedDriverEntry)
 	sharedDriverOrder []sharedDriverKey
+	dbPersistHooks    = make(map[*store.DB]map[string]func(storageID string))
 	sharedDriverSF    singleflight.Group
 )
 
@@ -178,13 +170,51 @@ func init() {
 	store.RegisterDBCloseHook(InvalidateSharedDriversForDB)
 }
 
-// InvalidateSharedDriversForDB drops all cached shared Driver instances bound to db.
+// RegisterDBPersistHook registers a named token-persistence callback bound to db.
+// Duplicate registrations with the same hookKey replace the previous callback without slot growth.
+func RegisterDBPersistHook(db *store.DB, hookKey string, fn func(storageID string)) {
+	if db == nil || hookKey == "" || fn == nil {
+		return
+	}
+	sharedDriverMu.Lock()
+	defer sharedDriverMu.Unlock()
+	m := dbPersistHooks[db]
+	if m == nil {
+		m = make(map[string]func(storageID string))
+		dbPersistHooks[db] = m
+	}
+	m[hookKey] = fn
+}
+
+func fireDBPersistHooks(db *store.DB, storageID string) {
+	if db == nil {
+		return
+	}
+	sharedDriverMu.Lock()
+	m := dbPersistHooks[db]
+	if len(m) == 0 {
+		sharedDriverMu.Unlock()
+		return
+	}
+	list := make([]func(storageID string), 0, len(m))
+	for _, fn := range m {
+		list = append(list, fn)
+	}
+	sharedDriverMu.Unlock()
+	for _, fn := range list {
+		fn(storageID)
+	}
+}
+
+// InvalidateSharedDriversForDB drops all cached shared Driver instances and persist hooks bound to db.
 func InvalidateSharedDriversForDB(db *store.DB) {
 	if db == nil {
 		return
 	}
 	sharedDriverMu.Lock()
 	defer sharedDriverMu.Unlock()
+	sharedDriverGen++
+	delete(dbPersistHooks, db)
 	kept := sharedDriverOrder[:0]
 	for _, k := range sharedDriverOrder {
 		if k.db == db {
@@ -202,36 +232,38 @@ func stableConfigFingerprint(s store.Storage) string {
 	filteredExtra := make(map[string]any, len(s.Config.Extra))
 	for k, v := range s.Config.Extra {
 		switch k {
-		case "refresh_token", "token_expires_at", "access_token":
+		case "refresh_token", "token_expires_at", "access_token", "web_auth_token":
 			continue
 		default:
 			filteredExtra[k] = v
 		}
 	}
 	payload := struct {
-		DriverType string         `json:"driverType"`
-		RootPath   string         `json:"rootPath"`
-		Host       string         `json:"host"`
-		Username   string         `json:"username"`
-		Password   string         `json:"password"`
-		HasToken   bool           `json:"hasToken"`
-		MountFile  string         `json:"mountFile"`
-		MountGuard bool           `json:"mountGuard"`
-		TimeoutSec int            `json:"timeoutSec"`
-		PublicURL  string         `json:"publicUrl"`
-		Extra      map[string]any `json:"extra"`
+		DriverType  string         `json:"driverType"`
+		RootPath    string         `json:"rootPath"`
+		Host        string         `json:"host"`
+		Username    string         `json:"username"`
+		Password    string         `json:"password"`
+		HasToken    bool           `json:"hasToken"`
+		HasWebToken bool           `json:"hasWebToken"`
+		MountFile   string         `json:"mountFile"`
+		MountGuard  bool           `json:"mountGuard"`
+		TimeoutSec  int            `json:"timeoutSec"`
+		PublicURL   string         `json:"publicUrl"`
+		Extra       map[string]any `json:"extra"`
 	}{
-		DriverType: s.DriverType,
-		RootPath:   s.Config.RootPath,
-		Host:       s.Config.Host,
-		Username:   s.Config.Username,
-		Password:   s.Config.Password,
-		HasToken:   strings.TrimSpace(s.Config.Token) != "",
-		MountFile:  s.Config.MountFile,
-		MountGuard: s.MountGuard,
-		TimeoutSec: s.Config.TimeoutSec,
-		PublicURL:  s.Config.PublicURL,
-		Extra:      filteredExtra,
+		DriverType:  s.DriverType,
+		RootPath:    s.Config.RootPath,
+		Host:        s.Config.Host,
+		Username:    s.Config.Username,
+		Password:    s.Config.Password,
+		HasToken:    strings.TrimSpace(s.Config.Token) != "",
+		HasWebToken: strings.TrimSpace(ExtraStr(s.Config.Extra, "web_auth_token", "")) != "",
+		MountFile:   s.Config.MountFile,
+		MountGuard:  s.MountGuard,
+		TimeoutSec:  s.Config.TimeoutSec,
+		PublicURL:   s.Config.PublicURL,
+		Extra:       filteredExtra,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -242,6 +274,7 @@ func stableConfigFingerprint(s store.Storage) string {
 func InvalidateSharedDriver(storageID string) {
 	sharedDriverMu.Lock()
 	defer sharedDriverMu.Unlock()
+	sharedDriverGen++
 	if storageID == "" {
 		sharedDrivers = make(map[sharedDriverKey]sharedDriverEntry)
 		sharedDriverOrder = nil
@@ -268,6 +301,7 @@ func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storag
 	fp := stableConfigFingerprint(s)
 
 	sharedDriverMu.Lock()
+	startGen := sharedDriverGen
 	if ent, ok := sharedDrivers[key]; ok && ent.fp == fp {
 		ent.hooks.add(afterPersist...)
 		drv := ent.drv
@@ -276,10 +310,10 @@ func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storag
 	}
 	sharedDriverMu.Unlock()
 
-	sfKey := fmt.Sprintf("%p|%s|%s", db, sid, fp)
+	sfKey := fmt.Sprintf("%p|%s|%s|%d", db, sid, fp, startGen)
 	val, err, _ := sharedDriverSF.Do(sfKey, func() (any, error) {
 		sharedDriverMu.Lock()
-		if ent, ok := sharedDrivers[key]; ok && ent.fp == fp {
+		if ent, ok := sharedDrivers[key]; ok && ent.fp == fp && sharedDriverGen == startGen {
 			ent.hooks.add(afterPersist...)
 			sharedDriverMu.Unlock()
 			return ent, nil
@@ -293,6 +327,7 @@ func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storag
 				return perr
 			}
 			hooks.fire(sid)
+			fireDBPersistHooks(db, sid)
 			return nil
 		})
 		if oerr != nil {
@@ -301,6 +336,10 @@ func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storag
 
 		ent := sharedDriverEntry{drv: drv, fp: fp, hooks: hooks}
 		sharedDriverMu.Lock()
+		if sharedDriverGen != startGen {
+			sharedDriverMu.Unlock()
+			return ent, nil
+		}
 		if existing, ok := sharedDrivers[key]; ok && existing.fp == fp {
 			existing.hooks.add(afterPersist...)
 			sharedDriverMu.Unlock()

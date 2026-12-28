@@ -171,6 +171,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	}
 	if is123RapidHit(&upResp) {
 		fid := strconv.FormatInt(upResp.Data.FileID, 10)
+		p.deleteFileMeta(fid)
 		return storage.Entry{
 			ID:       "p123_" + fid,
 			FileID:   fid,
@@ -337,6 +338,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		finalFID = compResp.Data.FileInfo.FileID
 	}
 	fid := strconv.FormatInt(finalFID, 10)
+	p.deleteFileMeta(fid)
 	return storage.Entry{
 		ID:       "p123_" + fid,
 		FileID:   fid,

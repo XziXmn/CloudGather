@@ -573,7 +573,7 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		if errMsg == "" {
 			errMsg = strings.TrimSpace(status.ErrorDesc)
 		}
-		shouldRefresh := resp.StatusCode == http.StatusUnauthorized || (parsed && bizCode == 401) || (resp.StatusCode == http.StatusForbidden && isTokenAuthFailureMsg(errMsg))
+		shouldRefresh := resp.StatusCode == http.StatusUnauthorized || (parsed && bizCode == 401) || (resp.StatusCode == http.StatusForbidden && isTokenAuthFailureMsg(errMsg)) || (parsed && bizCode != 0 && isTokenAuthFailureMsg(errMsg))
 		if shouldRefresh && !refreshed {
 			g.mu.RLock()
 			hasRef := g.refresh != ""
@@ -697,6 +697,8 @@ func (g *Driver) postPublic(ctx context.Context, endpoint string, body any, out 
 	}
 }
 
+var errGuangyaTaskFailed = errors.New("光鸭异步任务失败")
+
 // waitTaskDone polls /nd.bizuserres.s/v1/get_task_status for async move/copy/delete ops.
 func (g *Driver) waitTaskDone(ctx context.Context, taskID string) error {
 	taskID = strings.TrimSpace(taskID)
@@ -719,7 +721,7 @@ func (g *Driver) waitTaskDone(ctx context.Context, taskID string) error {
 		case 2:
 			return nil
 		case -1, 3:
-			return fmt.Errorf("光鸭异步任务失败（taskId=%s, status=%d）", taskID, resp.Data.Status)
+			return fmt.Errorf("%w（taskId=%s, status=%d）", errGuangyaTaskFailed, taskID, resp.Data.Status)
 		}
 		interval := 300 * time.Millisecond
 		if i >= 10 {
