@@ -615,13 +615,20 @@ func (d *DB) UpdatePipelineStatus(id, status, activeStep, lastRun, nextRun strin
 	return err
 }
 
+func escapeSQLLike(s string) string {
+	r := strings.ReplaceAll(s, `\`, `\\`)
+	r = strings.ReplaceAll(r, `%`, `\%`)
+	r = strings.ReplaceAll(r, `_`, `\_`)
+	return r
+}
+
 func (d *DB) DeletePipeline(id string) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, id); err != nil {
+	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR pipeline_id LIKE ? ESCAPE '\'`, id, escapeSQLLike(id)+`\_%`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM deletion_queue WHERE pipeline_id=?`, id); err != nil {
@@ -789,6 +796,7 @@ func (d *DB) GetFileStateErr(pipelineID, relPath string) (size, mtimeNs int64, e
 // GetRemotePathForFileState looks up the original remote video path persisted when a .strm was generated.
 func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (string, error) {
 	var rp string
+	scopedLike := escapeSQLLike(pipelineID) + `\_%`
 	if relPath != "" {
 		err := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id=? AND rel_path=?`, pipelineID, relPath).Scan(&rp)
 		if err == nil && rp != "" {
@@ -796,6 +804,15 @@ func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (s
 		}
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
+		}
+		if err == sql.ErrNoRows {
+			err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND rel_path=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, relPath).Scan(&rp)
+			if err2 == nil && rp != "" {
+				return rp, nil
+			}
+			if err2 != nil && err2 != sql.ErrNoRows {
+				return "", err2
+			}
 		}
 	}
 	if remoteFID != "" {
@@ -805,6 +822,15 @@ func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (s
 		}
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
+		}
+		if err == sql.ErrNoRows {
+			err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND remote_fid=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, remoteFID).Scan(&rp)
+			if err2 == nil && rp != "" {
+				return rp, nil
+			}
+			if err2 != nil && err2 != sql.ErrNoRows {
+				return "", err2
+			}
 		}
 	}
 	return "", nil

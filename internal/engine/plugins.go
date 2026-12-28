@@ -441,6 +441,8 @@ type StrmNameContext struct {
 var seasonDirRe = regexp.MustCompile(`(?i)^(?:season\s*\d+|s\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季|specials?)$`)
 var pureEpTitleRe = regexp.MustCompile(`(?i)^(?:s\d{1,4}e\d{1,4}|e[p]?\d{1,4}|\d{1,4}|第\s*\d{1,4}\s*[集话話])$`)
 
+var pureNumStemRe = regexp.MustCompile(`^[0-9]{1,4}$`)
+
 func resolveCloudLabel(ctx StrmNameContext, custom string) string {
 	clean := func(s string) string {
 		s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\\", "_"), "/", "_"))
@@ -547,7 +549,24 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 			if maxLen < 0 {
 				maxLen = 0
 			}
-			info := ParseMediaInfoFull(videoName)
+			var info MediaParsedInfo
+			if strings.TrimSpace(ctx.RelPath) != "" {
+				relDir := path.Dir(strings.ReplaceAll(strings.TrimSpace(ctx.RelPath), "\\", "/"))
+				if relDir == "." || relDir == "/" {
+					relDir = ""
+				}
+				info = ParseMediaInfoWithDir(videoName, relDir)
+			} else {
+				info = ParseMediaInfoFull(videoName)
+			}
+			if info.Episode == 0 && info.HasExplicitSeason {
+				trimmedStem := strings.TrimSpace(stem)
+				if pureNumStemRe.MatchString(trimmedStem) {
+					if n, err := strconv.Atoi(trimmedStem); err == nil && n >= 1 && n <= 1999 && !isYearOrResolutionNum(n) {
+						info.Episode = n
+					}
+				}
+			}
 			rawTitle := info.Title
 			year := info.Year
 			quality := info.Quality

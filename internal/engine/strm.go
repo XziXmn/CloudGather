@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -496,12 +498,19 @@ func isLeafLocalDir(dir string) bool {
 	return true
 }
 
+const dirMtimeStateStatus = "DIR_MTIME"
+
+func dirMtimeStateKey(remoteDir string) string {
+	return "dir_mtime:" + cleanSlashPath(remoteDir)
+}
+
 func walkWithDirMtimeCheck(
 	ctx context.Context,
 	srcDrv storage.Driver,
 	scanRoot string,
 	localDstRoot string,
 	dirTimeCheck bool,
+	lookupSyncedDirMtime func(remoteDir string) (int64, bool),
 	skipPlugin ResolvedPlugin,
 	taskKeywords []string,
 	ignoreRe *regexp.Regexp,
@@ -554,13 +563,14 @@ func walkWithDirMtimeCheck(
 					}
 				}
 				if it.IsDir {
-					res.dirMtimes[cleanSlashPath(it.Path)] = it.MtimeNs
-					if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
+					cleanItPath := cleanSlashPath(it.Path)
+					res.dirMtimes[cleanItPath] = it.MtimeNs
+					if dirTimeCheck && localDstRoot != "" && lookupSyncedDirMtime != nil && it.MtimeNs > 0 {
 						rel := relUnderRoot(it.Path, scanRoot, it.Name)
 						if rel != "" {
 							if localDir, jerr := storage.SafeJoin(localDstRoot, rel); jerr == nil {
 								if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
-									if it.MtimeNs <= info.ModTime().UnixNano() {
+									if syncedMt, ok := lookupSyncedDirMtime(cleanItPath); ok && syncedMt > 0 && it.MtimeNs <= syncedMt {
 										res.prunedDirs++
 										res.prunedLocalDirs = append(res.prunedLocalDirs, localDir)
 										continue
@@ -635,13 +645,14 @@ func walkWithDirMtimeCheck(
 							}
 						}
 						if it.IsDir {
-							localMtimes[cleanSlashPath(it.Path)] = it.MtimeNs
-							if dirTimeCheck && localDstRoot != "" && it.MtimeNs > 0 {
+							cleanItPath := cleanSlashPath(it.Path)
+							localMtimes[cleanItPath] = it.MtimeNs
+							if dirTimeCheck && localDstRoot != "" && lookupSyncedDirMtime != nil && it.MtimeNs > 0 {
 								rel := relUnderRoot(it.Path, scanRoot, it.Name)
 								if rel != "" {
 									if localDir, jerr := storage.SafeJoin(localDstRoot, rel); jerr == nil {
 										if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
-											if it.MtimeNs <= info.ModTime().UnixNano() {
+											if syncedMt, ok := lookupSyncedDirMtime(cleanItPath); ok && syncedMt > 0 && it.MtimeNs <= syncedMt {
 												prunedCnt++
 												localPruned = append(localPruned, localDir)
 												continue
@@ -799,16 +810,41 @@ func extractDisambigTag(videoName string) string {
 	return strings.Join(parts, " ")
 }
 
-func insertBeforeCloudSuffix(outName, addition, cloud string) string {
+func insertBeforeCloudSuffixBounded(outName, addition, cloud string, maxBytes int, trim bool) string {
 	base, extPart := StripMediaCompoundExt(outName)
+	core := base
+	cloudSfx := ""
 	if cloud != "" {
 		for _, sfx := range []string{"(" + cloud + ")", "（" + cloud + "）", "-" + cloud} {
 			if strings.HasSuffix(base, sfx) && len(base) > len(sfx) {
-				return base[:len(base)-len(sfx)] + addition + sfx + extPart
+				core = base[:len(base)-len(sfx)]
+				cloudSfx = sfx
+				break
 			}
 		}
 	}
-	return base + addition + extPart
+	if maxBytes > 0 {
+		allowed := maxBytes - len(extPart) - len(cloudSfx) - len(addition)
+		if allowed <= 0 && cloudSfx != "" {
+			cloudSfx = ""
+			allowed = maxBytes - len(extPart) - len(addition)
+		}
+		if allowed > 0 {
+			if len(core) > allowed {
+				core = truncateUTF8Bytes(core, allowed)
+				if trim {
+					core = strings.TrimRight(strings.TrimSpace(core), ". ")
+				}
+			}
+		} else {
+			core = ""
+		}
+	}
+	return core + addition + cloudSfx + extPart
+}
+
+func insertBeforeCloudSuffix(outName, addition, cloud string) string {
+	return insertBeforeCloudSuffixBounded(outName, addition, cloud, 0, false)
 }
 
 func buildPlannedOutRel(structure, rel, outName string) string {
@@ -841,6 +877,15 @@ func disambiguateStrmOutputs(
 			cfgBool(cleanPlugin.Config, "trim", true),
 			cfgBool(cleanPlugin.Config, "compatTruncate", true),
 		)
+	}
+	maxBytes := 0
+	trimName := cfgBool(cleanPlugin.Config, "trim", true)
+	if cleanPlugin.Enabled {
+		if cfgBool(cleanPlugin.Config, "compatTruncate", true) {
+			maxBytes = 230
+		} else {
+			maxBytes = 255
+		}
 	}
 
 	for i, f := range videos {
@@ -886,7 +931,7 @@ func disambiguateStrmOutputs(
 			if tag == "" {
 				continue
 			}
-			cand := insertBeforeCloudSuffix(planned[idx].outName, " ["+tag+"]", planned[idx].cloud)
+			cand := insertBeforeCloudSuffixBounded(planned[idx].outName, " ["+tag+"]", planned[idx].cloud, maxBytes, trimName)
 			if cleanPlugin.Enabled {
 				cand = sanitizeLocal(cand)
 			}
@@ -905,6 +950,7 @@ func disambiguateStrmOutputs(
 		return planned[order[a]].entry.Path < planned[order[b]].entry.Path
 	})
 	used := make(map[string]bool, len(planned))
+	maxAttempts := len(planned) + 1000
 	for _, idx := range order {
 		baseName := planned[idx].outName
 		lowRel := strings.ToLower(planned[idx].outRel)
@@ -915,8 +961,9 @@ func disambiguateStrmOutputs(
 		if structure == "flat" {
 			flatCollision = true
 		}
-		for n := 2; ; n++ {
-			cand := insertBeforeCloudSuffix(baseName, fmt.Sprintf(" (%d)", n), planned[idx].cloud)
+		resolved := false
+		for n := 2; n <= maxAttempts; n++ {
+			cand := insertBeforeCloudSuffixBounded(baseName, fmt.Sprintf(" (%d)", n), planned[idx].cloud, maxBytes, trimName)
 			if cleanPlugin.Enabled {
 				cand = sanitizeLocal(cand)
 			}
@@ -927,8 +974,21 @@ func disambiguateStrmOutputs(
 				planned[idx].outRel = candRel
 				used[candLow] = true
 				disambigCount++
+				resolved = true
 				break
 			}
+		}
+		if !resolved {
+			sum := sha1.Sum([]byte(fmt.Sprintf("%s#%d", planned[idx].entry.Path, idx)))
+			cand := insertBeforeCloudSuffixBounded(baseName, "_"+hex.EncodeToString(sum[:4]), planned[idx].cloud, maxBytes, trimName)
+			if cleanPlugin.Enabled {
+				cand = sanitizeLocal(cand)
+			}
+			candRel := buildPlannedOutRel(structure, planned[idx].rel, cand)
+			planned[idx].outName = cand
+			planned[idx].outRel = candRel
+			used[strings.ToLower(candRel)] = true
+			disambigCount++
 		}
 	}
 
@@ -1097,6 +1157,10 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 	sys, _ := r.db.GetSystemSettings()
 	mw, _ := r.db.GetMediaWarpSettings()
 	srcSt, _ := r.db.GetStorage(srcStorageID, false)
+	effectiveScopeKey := strings.TrimSpace(scopeKey)
+	if effectiveScopeKey == "" {
+		effectiveScopeKey = p.ID
+	}
 
 	skipPlugin := effPlugins["ext_skip"]
 	scanPlugin := effPlugins["ext_scan"]
@@ -1151,8 +1215,15 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 	}
 	keepLocalAsset := p.Strm.KeepLocalAsset || p.Strm.KeepLocal
 
+	var lookupSyncedDirMtime func(remoteDir string) (int64, bool)
+	if dirTimeCheck && r.db != nil {
+		lookupSyncedDirMtime = func(remoteDir string) (int64, bool) {
+			_, mt, exists, err := r.db.GetFileStateErr(effectiveScopeKey, dirMtimeStateKey(remoteDir))
+			return mt, err == nil && exists && mt > 0
+		}
+	}
 	walkRes := walkWithDirMtimeCheck(
-		ctx, srcDrv, scanRoot, localTargetDir, dirTimeCheck,
+		ctx, srcDrv, scanRoot, localTargetDir, dirTimeCheck, lookupSyncedDirMtime,
 		skipPlugin, p.Filter.SkipKeywords, ignoreRe,
 		delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
 		p.Filter.ScanConc,
@@ -1267,11 +1338,14 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("检测到同目录多版本重名，已自动消歧 %d 个文件", disambigCount))
 	}
 
-	// Group videos by parent dir for sidecar sync + Chtimes.
+	// Group videos by parent dir for sidecar sync + Chtimes / persisted remote dir mtime.
 	syncedSidecarDirs := make(map[string]bool)
 	writtenLocalDirs := make(map[string]int64)
 	failedLocalDirs := make(map[string]bool)
 	bdmvLocalDirs := make(map[string]bool)
+	syncedRemoteDirs := make(map[string]int64)
+	failedRemoteDirs := make(map[string]bool)
+	bdmvRemoteDirs := make(map[string]bool)
 	extraVideosByDir := make(map[string][]storage.Entry)
 	for _, pl := range plannedOutputs {
 		if strings.HasPrefix(pl.entry.ID, "bdmv_root:") {
@@ -1316,6 +1390,22 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		remoteParent := cleanSlashPath(path.Dir(f.Path))
 		if strings.HasPrefix(f.ID, "bdmv_root:") {
 			remoteParent = cleanSlashPath(strings.TrimPrefix(f.ID, "bdmv_root:"))
+			bdmvRemoteDirs[remoteParent] = true
+		}
+		markDirSynced := func() {
+			if !bdmvRemoteDirs[remoteParent] && !failedRemoteDirs[remoteParent] {
+				if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
+					syncedRemoteDirs[remoteParent] = mt
+				}
+			}
+			if localStrmPath != "" {
+				parent := filepath.Dir(localStrmPath)
+				if !bdmvLocalDirs[parent] && !failedLocalDirs[parent] {
+					if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
+						writtenLocalDirs[parent] = mt
+					}
+				}
+			}
 		}
 		sidecarOverwrite := forceOverwrite || p.Strm.Overwrite || cfgBool(sidecarCfg, "overwrite", false)
 		if len(copyExts) > 0 && !syncedSidecarDirs[remoteParent] {
@@ -1341,6 +1431,15 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 			stats.ExtraSynced += extraOK
 			stats.ExtraFailed += extraFail
 			stats.Failed += extraFail
+			if extraFail > 0 {
+				failedRemoteDirs[remoteParent] = true
+				delete(syncedRemoteDirs, remoteParent)
+				if localStrmPath != "" {
+					pDir := filepath.Dir(localStrmPath)
+					delete(writtenLocalDirs, pDir)
+					failedLocalDirs[pDir] = true
+				}
+			}
 		}
 		if thumbPlugin.Enabled && localStrmPath != "" {
 			strmStem, _ := StripMediaCompoundExt(outName)
@@ -1364,13 +1463,15 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 					if existingRaw, rerr := os.ReadFile(localStrmPath); rerr == nil &&
 						normalizeStrmContentForCompare(string(existingRaw), true) == normalizeStrmContentForCompare(prebuiltContent, false) {
 						stats.Skipped++
-						_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, int64(len(existingRaw)), f.MtimeNs, "", "STRM_SYNCED")
+						markDirSynced()
+						_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, strmRel, f.FileID, f.Path, int64(len(existingRaw)), f.MtimeNs, "", "STRM_SYNCED")
 						continue
 					}
 					shouldOverwrite = true
 				} else {
 					stats.Skipped++
-					_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
+					markDirSynced()
+					_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
 					continue
 				}
 			}
@@ -1387,6 +1488,8 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), shouldOverwrite)
 		if werr != nil {
 			stats.Failed++
+			failedRemoteDirs[remoteParent] = true
+			delete(syncedRemoteDirs, remoteParent)
 			if localStrmPath != "" {
 				pDir := filepath.Dir(localStrmPath)
 				delete(writtenLocalDirs, pDir)
@@ -1402,19 +1505,23 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				_ = os.Chtimes(localStrmPath, ft, ft)
 			}
 			stats.GeneratedLocalPaths = append(stats.GeneratedLocalPaths, localStrmPath)
-			parent := filepath.Dir(localStrmPath)
-			if !bdmvLocalDirs[parent] && !failedLocalDirs[parent] {
-				if mt := walkRes.dirMtimes[remoteParent]; mt > 0 {
-					writtenLocalDirs[parent] = mt
-				}
-			}
 		}
-		_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
+		markDirSynced()
+		_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, strmRel, f.FileID, f.Path, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
 	}
 
-	// Write back remote directory mtime only when run wasn't cancelled;
-	// rewind failed directories to epoch so dir_time_check retries them next run.
+	// Persist remote directory mtime only when run wasn't cancelled and directory had zero failures;
+	// clear failed directories so dir_time_check always retries them next run.
 	if ctx.Err() == nil {
+		for rDir, mtNs := range syncedRemoteDirs {
+			if failedRemoteDirs[rDir] || bdmvRemoteDirs[rDir] {
+				continue
+			}
+			_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, dirMtimeStateKey(rDir), "", rDir, 0, mtNs, "", dirMtimeStateStatus)
+		}
+		for rDir := range failedRemoteDirs {
+			_ = r.db.DeleteFileState(effectiveScopeKey, dirMtimeStateKey(rDir))
+		}
 		for lDir, mtNs := range writtenLocalDirs {
 			if failedLocalDirs[lDir] || bdmvLocalDirs[lDir] {
 				continue
@@ -1448,7 +1555,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		if _, perr := dstDrv.Ping(ctx); perr != nil {
 			stats.DeletionSkipReason = "dst_offline"
 			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除：目标存储掉盘或不可用")
-		} else if hasHist, herr := r.db.HasAnyStrmHistory(p.ID); herr != nil {
+		} else if hasHist, herr := r.db.HasAnyStrmHistory(effectiveScopeKey); herr != nil {
 			stats.DeletionSkipReason = "db_error"
 			r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除：读取历史归属索引失败")
 		} else if !hasHist {
@@ -1467,7 +1574,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				relFromTarget, _ := filepath.Rel(localTargetDir, ep)
 				stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relFromTarget)))
 				// Only allow deleting files proven to be created by this task.
-				_, _, seen, serr := r.db.GetFileStateErr(p.ID, stateKey)
+				_, _, seen, serr := r.db.GetFileStateErr(effectiveScopeKey, stateKey)
 				if serr != nil {
 					dbFailed = true
 					break
@@ -1500,10 +1607,6 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 							stateRootDir = j
 						}
 					}
-					effectiveScopeKey := strings.TrimSpace(scopeKey)
-					if effectiveScopeKey == "" {
-						effectiveScopeKey = p.ID
-					}
 					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, effectiveScopeKey, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
 					mgr.SetMinFileCount(p.Safety.MinFileCount)
 					approved, protCnt, retCnt := mgr.ProcessScoped(toDelete, present, managedTotal, walkRes.complete, scopePrefix)
@@ -1522,7 +1625,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 							stats.Deleted++
 							if relDel, rerr := filepath.Rel(absTargetRoot, delPath); rerr == nil {
 								stateKey := filepath.ToSlash(filepath.Join(targetRoot, filepath.ToSlash(relDel)))
-								_ = r.db.DeleteFileState(p.ID, stateKey)
+								_ = r.db.DeleteFileState(effectiveScopeKey, stateKey)
 							}
 							// Clean orphaned sidecar files strictly matching exact stem suffixes (incl. extracted cover .jpg/.png/.webp).
 							delDir := filepath.Dir(delPath)
@@ -1944,6 +2047,14 @@ func relUnderRootStrm(fullPath, scanRoot, fallbackName string) string {
 // ReconstructStrmCache scans all existing local STRM output directories (adapting multiple Workflow v2 strm_gen nodes)
 // and registers all .strm files in file_states so sync-mode deletion knows task ownership (V1 port).
 func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
+	enabledStrmNodes := 0
+	if p.Workflow != nil {
+		for _, n := range p.Workflow.Nodes {
+			if n.Enabled && n.Type == "strm_gen" {
+				enabledStrmNodes++
+			}
+		}
+	}
 	targets := CollectPipelineStrmOutputs(p)
 	localTargets := 0
 	totalCount := 0
@@ -1958,6 +2069,10 @@ func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
 			continue
 		}
 		localTargets++
+		targetScopeKey := p.ID
+		if enabledStrmNodes > 1 && strings.TrimSpace(tgt.NodeID) != "" {
+			targetScopeKey = p.ID + "_" + strings.TrimSpace(tgt.NodeID)
+		}
 		localDir, err := storage.SafeJoin(dstSt.Config.RootPath, tgt.Path)
 		if err != nil {
 			lastErr = err
@@ -1974,7 +2089,7 @@ func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
 				continue
 			}
 			stateKey := filepath.ToSlash(filepath.Join(tgt.Path, filepath.ToSlash(relFromTarget)))
-			if err := db.UpsertFileState(p.ID, stateKey, "", info.Size(), info.ModTime().UnixNano(), "", "STRM_SYNCED"); err == nil {
+			if err := db.UpsertFileState(targetScopeKey, stateKey, "", info.Size(), info.ModTime().UnixNano(), "", "STRM_SYNCED"); err == nil {
 				totalCount++
 			}
 		}

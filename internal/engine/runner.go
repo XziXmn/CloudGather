@@ -32,6 +32,104 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
+func tryAtomicLocalLink(ctx context.Context, dstSt store.Storage, dstDrv storage.Driver, resolvedSrc, dstRel, writeMode string, allowOverwrite bool) (done bool, skippedExisting bool, blockedErr error, warnMsg string) {
+	if _, pingErr := dstDrv.Ping(ctx); pingErr != nil {
+		return false, false, nil, "目标存储挂载校验失败，跳过硬链/软链写入"
+	}
+	resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel)
+	if derr != nil {
+		return false, false, derr, ""
+	}
+	absRoot, rerr := filepath.Abs(dstSt.Config.RootPath)
+	if rerr != nil {
+		return false, false, rerr, ""
+	}
+	if filepath.Clean(resolvedDst) == filepath.Clean(absRoot) {
+		return false, false, fmt.Errorf("拒绝写入存储根目录"), ""
+	}
+	if dstSt.MountGuard && strings.TrimSpace(dstSt.Config.MountFile) != "" {
+		if marker, merr := storage.SafeJoin(dstSt.Config.RootPath, dstSt.Config.MountFile); merr == nil {
+			cleanDst := filepath.Clean(resolvedDst)
+			cleanMarker := filepath.Clean(marker)
+			if cleanDst == cleanMarker {
+				return false, false, fmt.Errorf("安全保护：禁止覆写防掉盘标识文件"), ""
+			}
+			if rel, relErr := filepath.Rel(cleanDst, cleanMarker); relErr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+				return false, false, fmt.Errorf("安全保护：禁止覆写防掉盘标识文件"), ""
+			}
+		}
+	}
+	if dstInfo, serr := os.Stat(resolvedDst); serr == nil {
+		if !allowOverwrite {
+			return true, true, nil, ""
+		}
+		if writeMode == "hardlink" {
+			if srcInfo, siErr := os.Stat(resolvedSrc); siErr == nil && os.SameFile(srcInfo, dstInfo) {
+				return true, false, nil, ""
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(resolvedDst), 0o755); err != nil {
+		return false, false, nil, "链接写入降级为复制"
+	}
+	tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
+	_ = os.Remove(tmpDst)
+	var linkErr error
+	if writeMode == "hardlink" {
+		linkErr = os.Link(resolvedSrc, tmpDst)
+	} else {
+		linkErr = os.Symlink(resolvedSrc, tmpDst)
+	}
+	if linkErr != nil {
+		return false, false, nil, "链接写入降级为复制"
+	}
+	if err := os.Rename(tmpDst, resolvedDst); err != nil {
+		_ = os.Remove(tmpDst)
+		return false, false, nil, "链接写入降级为复制"
+	}
+	if _, lerr := os.Lstat(tmpDst); lerr == nil {
+		_ = os.Remove(tmpDst)
+	}
+	return true, false, nil, ""
+}
+
+func (r *Runner) resolveMediaRefreshPath(storageID, relPath string) string {
+	if strings.TrimSpace(relPath) == "" || strings.TrimSpace(storageID) == "" {
+		return relPath
+	}
+	if mw, merr := r.db.GetMediaWarpSettings(); merr == nil {
+		normRel := cleanSlashPath(relPath)
+		bestLen := -1
+		bestTarget := ""
+		for _, pm := range mw.PathMappings {
+			if pm.StorageID != storageID || strings.TrimSpace(pm.ServerPrefix) == "" {
+				continue
+			}
+			pfx := strings.TrimSuffix(cleanSlashPath(pm.StoragePrefix), "/")
+			if pfx == "" || pfx == "/" {
+				if 0 > bestLen {
+					bestLen = 0
+					bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + normRel
+				}
+			} else if normRel == pfx || strings.HasPrefix(normRel, pfx+"/") {
+				if len(pfx) > bestLen {
+					bestLen = len(pfx)
+					bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + strings.TrimPrefix(normRel, pfx)
+				}
+			}
+		}
+		if bestTarget != "" {
+			return bestTarget
+		}
+	}
+	if st, serr := r.db.GetStorage(storageID, false); serr == nil && st.DriverType == "local" && strings.TrimSpace(st.Config.RootPath) != "" {
+		if joined, jerr := storage.SafeJoin(st.Config.RootPath, relPath); jerr == nil {
+			return joined
+		}
+	}
+	return relPath
+}
+
 func newRunID() string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
@@ -820,6 +918,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 							var sz int64
 							var localHash string
 							var done bool
+							var lastErr error
+							allowOverwrite := forceOverwrite || p.Backup.ForceOverwrite || p.Backup.IfSizeDiff || p.Backup.IfNewer
 							if srcSt.DriverType == "local" {
 								if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
 									// Only hash local file when deferred cleanup verification is enabled.
@@ -832,36 +932,30 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 									}
 									// Atomic temp-link + rename when both sides are local (re-verify MountGuard).
 									if dstSt.DriverType == "local" && (p.Backup.WriteMode == "hardlink" || p.Backup.WriteMode == "symlink") {
-										if _, pingErr := dstDrv.Ping(ctx); pingErr == nil {
-											if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
-												_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
-												tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
-												_ = os.Remove(tmpDst)
-												var linkErr error
-												if p.Backup.WriteMode == "hardlink" {
-													linkErr = os.Link(resolvedSrc, tmpDst)
-												} else {
-													linkErr = os.Symlink(resolvedSrc, tmpDst)
-												}
-												if linkErr == nil {
-													if err := os.Rename(tmpDst, resolvedDst); err == nil {
-														sz = f.SizeByte
-														done = true
-													} else {
-														_ = os.Remove(tmpDst)
-													}
-												}
-												if !done {
-													r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
-												}
-											}
-										} else {
-											r.log(rec.ID, p.ID, p.Name, "warn", "目标存储挂载校验失败，跳过硬链/软链写入："+f.Name)
+										linked, skippedEx, blockedErr, warnMsg := tryAtomicLocalLink(ctx, dstSt, dstDrv, resolvedSrc, dstRel, p.Backup.WriteMode, allowOverwrite)
+										if blockedErr != nil {
+											r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+sanitizeErrForLog(blockedErr)+")")
+											resMu.Lock()
+											total.fail++
+											resMu.Unlock()
+											continue
+										}
+										if warnMsg != "" {
+											r.log(rec.ID, p.ID, p.Name, "warn", warnMsg+"："+f.Name)
+										}
+										if skippedEx {
+											resMu.Lock()
+											total.skip++
+											resMu.Unlock()
+											continue
+										}
+										if linked {
+											sz = f.SizeByte
+											done = true
 										}
 									}
 								}
 							}
-							var lastErr error
 							if !done {
 								for attempt := 0; attempt <= maxRetries; attempt++ {
 									if ctx.Err() != nil {
@@ -876,7 +970,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 											readSz = f.SizeByte
 										}
 										sz = readSz
-										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, forceOverwrite || p.Backup.ForceOverwrite || p.Backup.IfSizeDiff || p.Backup.IfNewer)
+										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, allowOverwrite)
 										_ = rc.Close()
 										lastErr = werr
 									}
@@ -984,6 +1078,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	sortedMods := make([]store.TaskModule, len(mods))
 	copy(sortedMods, mods)
 	sort.SliceStable(sortedMods, func(i, j int) bool { return sortedMods[i].Order < sortedMods[j].Order })
+	strmExecuted := false
 
 	for _, mod := range sortedMods {
 		if !mod.Enabled || ctx.Err() != nil {
@@ -1042,6 +1137,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			rec.Skip += ss.Skipped
 			rec.Fail += ss.Failed
 			anyUpstreamExecuted = true
+			strmExecuted = true
 			totalExtraChanged += ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
 			if ss.ExtraSynced > 0 {
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已同步刮削与字幕等附属文件 %d 个", ss.ExtraSynced))
@@ -1085,7 +1181,13 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			if !ok {
 				continue
 			}
-			okCnt, skipCnt, failCnt := RunMetadataScrape(ctx, r.db, srcDrv, scanRoot, dstDrv, effectiveTargetRoot, sys, scrapeCfg, p.Filter, effPlugins["ext_skip"], func(level, msg string) {
+			scrapeSrcDrv := srcDrv
+			scrapeSrcRoot := scanRoot
+			if strmExecuted {
+				scrapeSrcDrv = dstDrv
+				scrapeSrcRoot = effectiveTargetRoot
+			}
+			okCnt, skipCnt, failCnt := RunMetadataScrape(ctx, r.db, scrapeSrcDrv, scrapeSrcRoot, dstDrv, effectiveTargetRoot, sys, scrapeCfg, p.Filter, effPlugins["ext_skip"], func(level, msg string) {
 				r.log(rec.ID, p.ID, p.Name, level, msg)
 			})
 			rec.OK += okCnt
@@ -1157,9 +1259,9 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				continue
 			}
 			refreshMode := cfgStr(refreshMod.Config, "mode", p.Refresh.Mode)
-			refreshPath := effectiveTargetRoot
-			if refreshMode == "library" {
-				refreshPath = ""
+			refreshPath := ""
+			if refreshMode != "library" {
+				refreshPath = r.resolveMediaRefreshPath(p.DstStorage, effectiveTargetRoot)
 			}
 			fnosPlugin := effPlugins["ext_fnos"]
 			refreshed := 0
@@ -2411,11 +2513,18 @@ func lookupPlexSectionKey(ctx context.Context, c *http.Client, base, token, targ
 			if normLoc == "" {
 				continue
 			}
-			if normTarget == normLoc || strings.HasPrefix(normTarget, normLoc+"/") {
-				if len(normLoc) > bestLen {
-					bestLen = len(normLoc)
-					bestKey = dir.Key
-				}
+			caseInsensitive := runtime.GOOS == "windows" || (len(normTarget) >= 2 && normTarget[1] == ':') || (len(normLoc) >= 2 && normLoc[1] == ':')
+			matched := false
+			if caseInsensitive {
+				lowTarget := strings.ToLower(normTarget)
+				lowLoc := strings.ToLower(normLoc)
+				matched = lowTarget == lowLoc || strings.HasPrefix(lowTarget, lowLoc+"/")
+			} else {
+				matched = normTarget == normLoc || strings.HasPrefix(normTarget, normLoc+"/")
+			}
+			if matched && len(normLoc) > bestLen {
+				bestLen = len(normLoc)
+				bestKey = dir.Key
 			}
 		}
 	}

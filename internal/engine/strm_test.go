@@ -110,6 +110,8 @@ func TestStrmGenerationModesAndPreSignRewrite(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(srcDir, "MovieA", "Movie #1.mkv"), []byte("video"), 0o644)
 	_ = os.WriteFile(filepath.Join(srcDir, "MovieA", "Movie #1.nfo"), []byte("<movie/>"), 0o644)
 	_ = os.WriteFile(filepath.Join(srcDir, "MovieA", "poster.jpg"), []byte("img"), 0o644)
+	past := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	_ = os.Chtimes(filepath.Join(srcDir, "MovieA"), past, past)
 
 	srcSt, _ := db.SaveStorage(store.Storage{Name: "SRC", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: srcDir}})
 	dstSt, _ := db.SaveStorage(store.Storage{Name: "DST", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: dstDir}})
@@ -1534,7 +1536,7 @@ func TestNight1EngineConcurrencyAndPriorities(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(sub, fmt.Sprintf("movie_%d.mkv", i)), []byte("v"), 0o644)
 	}
 	wRes := walkWithDirMtimeCheck(
-		context.Background(), storage.NewLocalDriver(wDir, false, ""), "/", "", false,
+		context.Background(), storage.NewLocalDriver(wDir, false, ""), "/", "", false, nil,
 		ResolvedPlugin{}, nil, nil, ResolvedPlugin{}, 0, false, 4,
 	)
 	if !wRes.complete || len(wRes.files) != 6 {

@@ -3,9 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -395,7 +393,10 @@ func (r *Runner) executeWorkflowV2(
 
 						var sz int64
 						var localHash string
+						var lastErr error
 						done := false
+						skippedExisting := false
+						blockedLink := false
 						if srcSt.DriverType == "local" {
 							if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
 								if hasCleanup {
@@ -406,38 +407,27 @@ func (r *Runner) executeWorkflowV2(
 									}
 								}
 								if dstSt.DriverType == "local" && (writeMode == "hardlink" || writeMode == "symlink") {
-									if _, pingErr := dstDrv.Ping(ctx); pingErr == nil {
-										if resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel); derr == nil {
-											_ = os.MkdirAll(filepath.Dir(resolvedDst), 0o755)
-											tmpDst := fmt.Sprintf("%s.cirro_%d.tmp", resolvedDst, time.Now().UnixNano())
-											_ = os.Remove(tmpDst)
-											var linkErr error
-											if writeMode == "hardlink" {
-												linkErr = os.Link(resolvedSrc, tmpDst)
-											} else {
-												linkErr = os.Symlink(resolvedSrc, tmpDst)
-											}
-											if linkErr == nil {
-												if err := os.Rename(tmpDst, resolvedDst); err == nil {
-													sz = f.SizeByte
-													done = true
-												} else {
-													_ = os.Remove(tmpDst)
-												}
-											}
-											if !done {
-												r.log(rec.ID, p.ID, p.Name, "warn", "链接写入降级为复制："+f.Name)
-											}
-										}
+									allowOverwrite := forceOv || ifSizeDiff || ifNewer
+									linked, skipEx, bErr, warnMsg := tryAtomicLocalLink(ctx, dstSt, dstDrv, resolvedSrc, dstRel, writeMode, allowOverwrite)
+									if bErr != nil {
+										lastErr = bErr
+										blockedLink = true
 									} else {
-										r.log(rec.ID, p.ID, p.Name, "warn", "目标存储挂载校验失败，跳过硬链/软链写入："+f.Name)
+										if warnMsg != "" {
+											r.log(rec.ID, p.ID, p.Name, "warn", warnMsg+"："+f.Name)
+										}
+										if skipEx {
+											skippedExisting = true
+											done = true
+										} else if linked {
+											sz = f.SizeByte
+											done = true
+										}
 									}
 								}
 							}
 						}
-						var lastErr error
-						skippedExisting := false
-						if !done {
+						if !done && !blockedLink {
 							for attempt := 0; attempt <= maxRetries; attempt++ {
 								if ctx.Err() != nil {
 									lastErr = ctx.Err()
@@ -831,42 +821,7 @@ func (r *Runner) executeWorkflowV2(
 				refreshPath = joinSubpath(refreshPath, subpath)
 			}
 			// Convert storage-relative path to media-server-visible path (PathMappings reverse lookup or local RootPath).
-			if strings.TrimSpace(refreshPath) != "" && refreshStorageID != "" {
-				mapped := false
-				if mw, merr := r.db.GetMediaWarpSettings(); merr == nil {
-					normRel := cleanSlashPath(refreshPath)
-					bestLen := -1
-					bestTarget := ""
-					for _, pm := range mw.PathMappings {
-						if pm.StorageID != refreshStorageID || strings.TrimSpace(pm.ServerPrefix) == "" {
-							continue
-						}
-						pfx := strings.TrimSuffix(cleanSlashPath(pm.StoragePrefix), "/")
-						if pfx == "" || pfx == "/" {
-							if 0 > bestLen {
-								bestLen = 0
-								bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + normRel
-							}
-						} else if normRel == pfx || strings.HasPrefix(normRel, pfx+"/") {
-							if len(pfx) > bestLen {
-								bestLen = len(pfx)
-								bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + strings.TrimPrefix(normRel, pfx)
-							}
-						}
-					}
-					if bestTarget != "" {
-						refreshPath = bestTarget
-						mapped = true
-					}
-				}
-				if !mapped {
-					if st, serr := r.db.GetStorage(refreshStorageID, false); serr == nil && st.DriverType == "local" && strings.TrimSpace(st.Config.RootPath) != "" {
-						if joined, jerr := storage.SafeJoin(st.Config.RootPath, refreshPath); jerr == nil {
-							refreshPath = joined
-						}
-					}
-				}
-			}
+			refreshPath = r.resolveMediaRefreshPath(refreshStorageID, refreshPath)
 			servers, _ := r.db.ListMediaServers()
 			targetServers := p.Refresh.Servers
 			hasExplicitServers := false

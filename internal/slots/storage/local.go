@@ -344,9 +344,13 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 	if l.touchesMountMarker(full) {
 		return Entry{}, fmt.Errorf("安全保护：禁止覆写防掉盘标识文件")
 	}
-	if !overwrite {
-		if _, err := os.Stat(full); err == nil {
+	targetPerm := os.FileMode(0o644)
+	if info, serr := os.Stat(full); serr == nil {
+		if !overwrite {
 			return l.Stat(ctx, relPath)
+		}
+		if !info.IsDir() && info.Mode().Perm() != 0 {
+			targetPerm = info.Mode().Perm()
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -362,7 +366,16 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 		_ = os.Remove(tmp)
 		return Entry{}, err
 	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return Entry{}, err
+	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return Entry{}, err
+	}
+	if err := os.Chmod(tmp, targetPerm); err != nil {
 		_ = os.Remove(tmp)
 		return Entry{}, err
 	}
