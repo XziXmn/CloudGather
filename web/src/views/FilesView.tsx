@@ -43,6 +43,7 @@ import {
   StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
+import { posterProxyUrl } from './subscriptions/constants'
 import { cn } from '@/lib/utils'
 
 export function FilesView() {
@@ -228,6 +229,10 @@ export function FilesView() {
   React.useEffect(() => {
     storageSeqRef.current += 1
     setMoveTargetStorage(storageId)
+    setShareBusy(false)
+    setOfflineBusy(false)
+    setRapidBusy(false)
+    setOfflineDeleteTarget(null)
     // Clear stale cloud modal state whenever switching storage.
     setOfflineUrl('')
     setOfflineResolvedUrl('')
@@ -678,6 +683,7 @@ export function FilesView() {
                     {idResults.map(r => {
                       const itemKey = `${r.provider}_${r.tmdbId || r.bangumiId || r.title}`
                       const isPicked = pickedMeta !== null && `${pickedMeta.provider}_${pickedMeta.tmdbId || pickedMeta.bangumiId || pickedMeta.title}` === itemKey
+                      const thumbSrc = posterProxyUrl(r.posterUrl, backendOnline)
                       return (
                         <button
                           key={itemKey}
@@ -688,11 +694,11 @@ export function FilesView() {
                             isPicked ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
                           )}
                         >
-                          {r.posterUrl && !brokenThumbs.has(r.posterUrl) ? (
+                          {thumbSrc && !brokenThumbs.has(thumbSrc) ? (
                             <img
-                              src={r.posterUrl}
+                              src={thumbSrc}
                               alt=""
-                              onError={() => setBrokenThumbs(prev => new Set(prev).add(r.posterUrl))}
+                              onError={() => setBrokenThumbs(prev => new Set(prev).add(thumbSrc))}
                               className="h-12 w-8 shrink-0 rounded object-cover"
                             />
                           ) : (
@@ -1746,9 +1752,11 @@ export function FilesView() {
                   size="sm"
                   disabled={offlineBusy || !offlineUrl.trim()}
                   onClick={async () => {
+                    const seq = storageSeqRef.current
                     setOfflineBusy(true)
                     try {
                       const res = await api.resolveStorageOffline(storageId, offlineUrl.trim())
+                      if (storageSeqRef.current !== seq) return
                       const files = res.files || []
                       setOfflineResolved(files)
                       setOfflineResolvedUrl(res.resolvedUrl || '')
@@ -1759,9 +1767,9 @@ export function FilesView() {
                       if (res.title && !offlineName) setOfflineName(res.title)
                       toast.success(`解析完成：${files.length} 个文件`)
                     } catch (e: any) {
-                      toast.error(`解析失败：${e.message}`)
+                      if (storageSeqRef.current === seq) toast.error(`解析失败：${e.message}`)
                     } finally {
-                      setOfflineBusy(false)
+                      if (storageSeqRef.current === seq) setOfflineBusy(false)
                     }
                   }}
                 >
@@ -1776,6 +1784,7 @@ export function FilesView() {
                       toast.warning('请至少勾选 1 个要离线下载的文件')
                       return
                     }
+                    const seq = storageSeqRef.current
                     setOfflineBusy(true)
                     try {
                       await api.addStorageOffline(storageId, {
@@ -1784,6 +1793,7 @@ export function FilesView() {
                         newName: offlineName.trim() || undefined,
                         fileIndexes: offlineResolved.length > 0 ? [...offlineSelectedIdx] : undefined,
                       })
+                      if (storageSeqRef.current !== seq) return
                       toast.success('离线任务已提交')
                       setOfflineUrl('')
                       setOfflineResolvedUrl('')
@@ -1793,9 +1803,9 @@ export function FilesView() {
                       setOfflineTab('list')
                       await refreshOfflineTasks(1, false, false)
                     } catch (e: any) {
-                      toast.error(`投递失败：${e.message}`)
+                      if (storageSeqRef.current === seq) toast.error(`投递失败：${e.message}`)
                     } finally {
-                      setOfflineBusy(false)
+                      if (storageSeqRef.current === seq) setOfflineBusy(false)
                     }
                   }}
                 >
@@ -1868,6 +1878,7 @@ export function FilesView() {
                               size="sm"
                               disabled={offlineBusy}
                               onClick={async () => {
+                                const seq = storageSeqRef.current
                                 setOfflineBusy(true)
                                 try {
                                   await api.addStorageOffline(storageId, {
@@ -1875,12 +1886,13 @@ export function FilesView() {
                                     dstDirRel: '/' + pathSegs.join('/'),
                                     newName: tk.name || undefined,
                                   })
+                                  if (storageSeqRef.current !== seq) return
                                   toast.success('已重新提交离线任务')
                                   await refreshOfflineTasks(1, false, false)
                                 } catch (e: any) {
-                                  toast.error(`重试失败：${e.message}`)
+                                  if (storageSeqRef.current === seq) toast.error(`重试失败：${e.message}`)
                                 } finally {
-                                  setOfflineBusy(false)
+                                  if (storageSeqRef.current === seq) setOfflineBusy(false)
                                 }
                               }}
                             >
@@ -1942,16 +1954,18 @@ export function FilesView() {
                 disabled={offlineBusy}
                 onClick={async () => {
                   if (!offlineDeleteTarget) return
+                  const seq = storageSeqRef.current
                   setOfflineBusy(true)
                   try {
                     await api.deleteStorageOfflineTasks(storageId, [offlineDeleteTarget.taskId], offlineDeleteFiles)
+                    if (storageSeqRef.current !== seq) return
                     toast.success('已删除离线任务')
                     setOfflineDeleteTarget(null)
                     await refreshOfflineTasks(1, false, false)
                   } catch (e: any) {
-                    toast.error(e.message)
+                    if (storageSeqRef.current === seq) toast.error(e.message)
                   } finally {
-                    setOfflineBusy(false)
+                    if (storageSeqRef.current === seq) setOfflineBusy(false)
                   }
                 }}
               >

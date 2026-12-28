@@ -133,6 +133,7 @@ export function ShSelect({
   className,
   disabled,
   footerAction,
+  'aria-label': ariaLabel,
 }: {
   value: string
   onValueChange: (v: string) => void
@@ -141,12 +142,14 @@ export function ShSelect({
   className?: string
   disabled?: boolean
   footerAction?: { label: string; onClick: () => void }
+  'aria-label'?: string
 }) {
   const [open, setOpen] = React.useState(false)
   return (
     <SelectPrimitive.Root value={value} onValueChange={onValueChange} open={open} onOpenChange={setOpen} disabled={disabled}>
       <SelectPrimitive.Trigger
         disabled={disabled}
+        aria-label={ariaLabel}
         className={cn(
           'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55',
           className,
@@ -311,7 +314,11 @@ export function ShDialog({
         <DialogPrimitive.Overlay className="anim-overlay fixed inset-0 z-[100] bg-slate-950/25 backdrop-blur-[2px] dark:bg-black/55" />
         <DialogPrimitive.Content
           aria-describedby={undefined}
-          onOpenAutoFocus={e => e.preventDefault()}
+          tabIndex={-1}
+          onOpenAutoFocus={e => {
+            e.preventDefault()
+            ;(e.currentTarget as HTMLElement)?.focus()
+          }}
           className={cn(
             'anim-dialog fixed left-1/2 top-1/2 z-[101] flex max-h-[calc(100dvh-28px)] w-[min(460px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl focus:outline-none',
             className,

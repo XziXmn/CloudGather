@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { IconSliders, IconSearch } from '@/components/icons/AppIcons'
 import { KButton, KCheckbox, KDialog, KInput, KSelect, KTabs, SwitchRow } from '@/components/kit/KitPrimitives'
@@ -12,7 +12,15 @@ import {
   type TMDBEpisodeGroupItem,
 } from '@/lib/api'
 import type { StorageConn, TaskItem } from '@/data/store'
-import { EFFECT_OPTIONS, MEDIA_TYPE_LABEL, QUALITY_OPTIONS, RESOLUTION_OPTIONS, type SubFormState } from './constants'
+import {
+  EFFECT_OPTIONS,
+  MEDIA_TYPE_LABEL,
+  QUALITY_OPTIONS,
+  RESOLUTION_OPTIONS,
+  applyDefaultConfigToForm,
+  makeEmptySubForm,
+  type SubFormState,
+} from './constants'
 
 export function SubEditDialog({
   open,
@@ -29,6 +37,7 @@ export function SubEditDialog({
   saving,
   onSave,
   onOpenRuleGroups,
+  defaultStorageId,
   defaultConfigs,
   onSaveDefaults,
 }: {
@@ -46,6 +55,7 @@ export function SubEditDialog({
   saving: boolean
   onSave: () => Promise<void>
   onOpenRuleGroups: () => void
+  defaultStorageId: string
   defaultConfigs: Record<string, DefaultSubscribeConfig>
   onSaveDefaults: (mt: string, cfg: DefaultSubscribeConfig) => Promise<void>
 }) {
@@ -55,41 +65,20 @@ export function SubEditDialog({
   const [epGroups, setEpGroups] = useState<TMDBEpisodeGroupItem[]>([])
   const [defType, setDefType] = useState<'tv' | 'anime' | 'variety' | 'movie'>('tv')
   const [savingDef, setSavingDef] = useState(false)
+  const identifyReqRef = useRef(0)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      identifyReqRef.current += 1
+      setIdentifyBusy(false)
+      return
+    }
     setTab('basic')
     setIdentifyResults([])
     if (mode === 'default') {
-      const cfg = defaultConfigs[defType] || {}
-      setForm(f => ({
-        ...f,
-        mediaType: defType,
-        primaryStorageId: cfg.primaryStorageId || f.primaryStorageId,
-        primaryDstPath: cfg.primaryDstPath || f.primaryDstPath,
-        secondaryStorageId: cfg.secondaryStorageId || '',
-        secondaryDstPath: cfg.secondaryDstPath || '',
-        routingPolicy: cfg.routingPolicy || 'prefer_primary',
-        linkedPipelineId: cfg.linkedPipelineId || '',
-        autoMode: cfg.autoMode === 'ask_first' ? 'ask_first' : 'auto',
-        zhOnly: cfg.zhOnly !== false,
-        minQuality: cfg.minQuality || '1080p',
-        minSeeds: String(cfg.minSeeds ?? 5),
-        quality: cfg.quality || '',
-        resolution: cfg.resolution || '',
-        effect: cfg.effect || '',
-        includeRegex: cfg.includeRegex || '',
-        excludeRegex: cfg.excludeRegex || '',
-        filterGroupIds: Array.isArray(cfg.filterGroupIds) ? [...cfg.filterGroupIds] : [],
-        customWords: cfg.customWords || '',
-        sourceSites: Array.isArray(cfg.sourceSites) ? [...cfg.sourceSites] : [],
-        searchIntervalHours: String(cfg.searchIntervalHours || 0),
-        allowUpgrade: Boolean(cfg.allowUpgrade),
-        bestVersionFull: Boolean(cfg.bestVersionFull),
-      }))
+      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType))
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mode, defType])
+  }, [open, mode, defType, defaultConfigs, defaultStorageId, setForm])
 
   useEffect(() => {
     const tid = Number(form.tmdbId)
@@ -97,7 +86,17 @@ export function SubEditDialog({
       setEpGroups([])
       return
     }
-    api.listTMDBEpisodeGroups(tid).then(res => setEpGroups(res || [])).catch(() => setEpGroups([]))
+    let cancelled = false
+    api.listTMDBEpisodeGroups(tid)
+      .then(res => {
+        if (!cancelled) setEpGroups(res || [])
+      })
+      .catch(() => {
+        if (!cancelled) setEpGroups([])
+      })
+    return () => {
+      cancelled = true
+    }
   }, [open, mode, backendOnline, form.tmdbId])
 
   const handleIdentify = async () => {
@@ -109,6 +108,7 @@ export function SubEditDialog({
       toast.info('离线演示模式下无法调用 TMDB/Bangumi 识别')
       return
     }
+    const reqId = ++identifyReqRef.current
     setIdentifyBusy(true)
     try {
       const source = form.mediaType === 'anime' ? 'bangumi' : 'tmdb'
@@ -118,12 +118,14 @@ export function SubEditDialog({
         query: form.title.trim(),
         year: form.year.trim(),
       })
+      if (identifyReqRef.current !== reqId) return
       setIdentifyResults(res.results || [])
       if ((res.results || []).length === 0) toast.info('未找到匹配条目，可手动填写 TMDB / Bangumi ID')
     } catch (e: any) {
+      if (identifyReqRef.current !== reqId) return
       toast.error(`识别失败：${e.message}`)
     } finally {
-      setIdentifyBusy(false)
+      if (identifyReqRef.current === reqId) setIdentifyBusy(false)
     }
   }
 
@@ -259,8 +261,8 @@ export function SubEditDialog({
                             ...f,
                             title: r.title || f.title,
                             year: r.year || f.year,
-                            tmdbId: r.tmdbId ? String(r.tmdbId) : f.tmdbId,
-                            bgmId: r.bangumiId ? String(r.bangumiId) : f.bgmId,
+                            tmdbId: r.tmdbId ? String(r.tmdbId) : (r.bangumiId ? '' : f.tmdbId),
+                            bgmId: r.bangumiId ? String(r.bangumiId) : (r.tmdbId ? '' : f.bgmId),
                             posterUrl: r.posterUrl || f.posterUrl,
                             backdropUrl: r.backdropUrl || f.backdropUrl,
                             voteAverage: r.rating || f.voteAverage,
@@ -281,8 +283,37 @@ export function SubEditDialog({
                   <div className="space-y-1">
                     <label className="text-[12px] font-medium text-muted-foreground">类型</label>
                     <KSelect
+                      aria-label="类型"
                       value={form.mediaType}
-                      onValueChange={v => setForm(f => ({ ...f, mediaType: v }))}
+                      onValueChange={v => {
+                        if (mode === 'subscription' && !form.id) {
+                          setForm(f => {
+                            const next = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[v], v)
+                            return {
+                              ...next,
+                              title: f.title,
+                              aliasesText: f.aliasesText,
+                              year: f.year,
+                              seasonNum: f.seasonNum,
+                              tmdbId: f.tmdbId,
+                              bgmId: f.bgmId,
+                              posterUrl: f.posterUrl,
+                              backdropUrl: f.backdropUrl,
+                              voteAverage: f.voteAverage,
+                              overview: f.overview,
+                              keyword: f.keyword,
+                              startEpisode: f.startEpisode,
+                              totalEpisode: f.totalEpisode,
+                              manualTotalEpisode: f.manualTotalEpisode,
+                              episodeGroup: f.episodeGroup,
+                              scheduleOverrideJson: f.scheduleOverrideJson,
+                              syncSchedule: f.syncSchedule,
+                            }
+                          })
+                        } else {
+                          setForm(f => ({ ...f, mediaType: v }))
+                        }
+                      }}
                       options={[
                         { value: 'tv', label: '剧集' },
                         { value: 'anime', label: '番剧' },
@@ -324,7 +355,22 @@ export function SubEditDialog({
                     </div>
                     <div className="space-y-1">
                       <label className="text-[12px] font-medium text-muted-foreground">总集数（0 自动）</label>
-                      <KInput type="number" min={0} className="num" value={form.totalEpisode} onChange={e => setForm(f => ({ ...f, totalEpisode: e.target.value, manualTotalEpisode: true }))} />
+                      <KInput
+                        type="number"
+                        min={0}
+                        className="num"
+                        value={form.totalEpisode}
+                        onChange={e => {
+                          const raw = e.target.value
+                          const trimmed = raw.trim()
+                          const n = Number(trimmed)
+                          setForm(f => ({
+                            ...f,
+                            totalEpisode: raw,
+                            manualTotalEpisode: trimmed !== '' && Number.isFinite(n) && n > 0,
+                          }))
+                        }}
+                      />
                     </div>
                     <div className="flex items-end pb-1">
                       <label className="flex cursor-pointer items-center gap-2 text-[12px] text-muted-foreground">
@@ -341,6 +387,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">主目标云盘</label>
                 <KSelect
+                  aria-label="主目标云盘"
                   value={form.primaryStorageId || '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, primaryStorageId: v === '__none__' ? '' : v }))}
                   options={
@@ -357,6 +404,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">备选云盘（可选）</label>
                 <KSelect
+                  aria-label="备选云盘"
                   value={form.secondaryStorageId || '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, secondaryStorageId: v === '__none__' ? '' : v }))}
                   options={[{ value: '__none__', label: '不配置备选存储' }, ...storages.map(st => ({ value: st.id, label: st.name }))]}
@@ -372,6 +420,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">路由策略</label>
                 <KSelect
+                  aria-label="路由策略"
                   value={form.routingPolicy}
                   onValueChange={v => setForm(f => ({ ...f, routingPolicy: v }))}
                   options={[
@@ -384,6 +433,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">级联入库任务</label>
                 <KSelect
+                  aria-label="级联入库任务"
                   value={form.linkedPipelineId || '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, linkedPipelineId: v === '__none__' ? '' : v }))}
                   options={[{ value: '__none__', label: '不自动级联任务' }, ...tasks.map(t => ({ value: t.id, label: t.name }))]}
@@ -433,6 +483,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">质量筛选</label>
                 <KSelect
+                  aria-label="质量筛选"
                   value={form.quality || '__all__'}
                   onValueChange={v => setForm(f => ({ ...f, quality: v === '__all__' ? '' : v }))}
                   options={QUALITY_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
@@ -441,6 +492,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">分辨率筛选</label>
                 <KSelect
+                  aria-label="分辨率筛选"
                   value={form.resolution || '__all__'}
                   onValueChange={v => setForm(f => ({ ...f, resolution: v === '__all__' ? '' : v }))}
                   options={RESOLUTION_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
@@ -449,6 +501,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">特效筛选</label>
                 <KSelect
+                  aria-label="特效筛选"
                   value={form.effect || '__all__'}
                   onValueChange={v => setForm(f => ({ ...f, effect: v === '__all__' ? '' : v }))}
                   options={EFFECT_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
@@ -460,6 +513,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">最低清晰度兜底</label>
                 <KSelect
+                  aria-label="最低清晰度兜底"
                   value={form.minQuality}
                   onValueChange={v => setForm(f => ({ ...f, minQuality: v }))}
                   options={[
@@ -553,6 +607,7 @@ export function SubEditDialog({
               <div className="space-y-1">
                 <label className="text-[12px] font-medium text-muted-foreground">TMDB 剧集组（可选，用于绝对集数/DVD 排序）</label>
                 <KSelect
+                  aria-label="TMDB 剧集组"
                   value={form.episodeGroup || '__default__'}
                   onValueChange={v => setForm(f => ({ ...f, episodeGroup: v === '__default__' ? '' : v }))}
                   options={[

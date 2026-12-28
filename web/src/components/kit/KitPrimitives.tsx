@@ -80,6 +80,7 @@ export function KSelect(props: {
   className?: string
   disabled?: boolean
   footerAction?: { label: string; onClick: () => void }
+  'aria-label'?: string
 }) {
   return <ShSelect {...props} />
 }

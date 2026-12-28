@@ -1,4 +1,4 @@
-import type { BuiltinRuleSpecItem, SubscriptionItem } from '@/lib/api'
+import type { BuiltinRuleSpecItem, DefaultSubscribeConfig, SubscriptionItem } from '@/lib/api'
 
 export const MEDIA_TYPE_LABEL: Record<string, string> = {
   tv: '剧集',
@@ -144,6 +144,19 @@ export function fmtShortTime(iso?: string): string {
   return `${mm}-${dd} ${hh}:${mi}`
 }
 
+export function parseLocalDateSafe(raw?: string): Date | null {
+  if (!raw) return null
+  const s = raw.trim()
+  if (!s) return null
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (m) {
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  const d = new Date(s)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
 export function posterProxyUrl(raw?: string, backendOnline = true): string {
   const s = (raw || '').trim()
   if (!s) return ''
@@ -266,6 +279,38 @@ export function makeEmptySubForm(defaultStorageId: string): SubFormState {
     bestVersionFull: false,
     scheduleOverrideJson: '{}',
     syncSchedule: true,
+  }
+}
+
+export function applyDefaultConfigToForm(
+  base: SubFormState,
+  cfg?: DefaultSubscribeConfig,
+  mediaType?: string,
+): SubFormState {
+  return {
+    ...base,
+    ...(mediaType ? { mediaType } : {}),
+    primaryStorageId: cfg?.primaryStorageId || base.primaryStorageId,
+    primaryDstPath: cfg?.primaryDstPath || base.primaryDstPath,
+    secondaryStorageId: cfg?.secondaryStorageId || '',
+    secondaryDstPath: cfg?.secondaryDstPath || '',
+    routingPolicy: cfg?.routingPolicy || 'prefer_primary',
+    linkedPipelineId: cfg?.linkedPipelineId || '',
+    autoMode: cfg?.autoMode === 'ask_first' ? 'ask_first' : 'auto',
+    zhOnly: cfg?.zhOnly !== false,
+    minQuality: cfg?.minQuality || '1080p',
+    minSeeds: String(cfg?.minSeeds ?? 5),
+    quality: cfg?.quality || '',
+    resolution: cfg?.resolution || '',
+    effect: cfg?.effect || '',
+    includeRegex: cfg?.includeRegex || '',
+    excludeRegex: cfg?.excludeRegex || '',
+    filterGroupIds: Array.isArray(cfg?.filterGroupIds) ? [...cfg.filterGroupIds] : [],
+    customWords: cfg?.customWords || '',
+    sourceSites: Array.isArray(cfg?.sourceSites) ? [...cfg.sourceSites] : [],
+    searchIntervalHours: String(cfg?.searchIntervalHours || 0),
+    allowUpgrade: Boolean(cfg?.allowUpgrade),
+    bestVersionFull: Boolean(cfg?.bestVersionFull),
   }
 }
 

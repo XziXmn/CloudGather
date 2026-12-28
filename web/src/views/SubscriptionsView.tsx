@@ -58,6 +58,7 @@ import {
   SOURCE_STATUS_LABEL,
   SOURCE_TYPE_LABEL,
   WINDOW_STATE_LABEL,
+  applyDefaultConfigToForm,
   fmtShortTime,
   makeEmptySubForm,
   subToForm,
@@ -100,15 +101,22 @@ export function SubscriptionsView() {
 
   const [health, setHealth] = useState<DiscoveryHealthResponse | null>(null)
   const [checkingHealth, setCheckingHealth] = useState(false)
-  const [checkingSubId, setCheckingSubId] = useState<string | null>(null)
+  const [checkingSubIds, setCheckingSubIds] = useState<Set<string>>(new Set())
+  const [pausingSubIds, setPausingSubIds] = useState<Set<string>>(new Set())
 
   // Offline jobs aggregated across subscriptions
   const [allOfflineJobs, setAllOfflineJobs] = useState<Array<SubscriptionOfflineJobItem & { subTitle: string }>>([])
+  const [loadingOffline, setLoadingOffline] = useState(false)
+  const offlineLoadedRef = useRef(false)
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
   const [submittingCandKey, setSubmittingCandKey] = useState<string | null>(null)
   const [unbindingSrcId, setUnbindingSrcId] = useState<string | null>(null)
   const detailReqRef = useRef(0)
   const subTitleMap = useMemo(() => new Map(subscriptions.map(s => [s.id, s.title])), [subscriptions])
+  const defaultStorageId = useMemo(
+    () => storages.find(x => x.type === 'pan123' || x.type === 'guangya')?.id || storages[0]?.id || 'local-default',
+    [storages],
+  )
 
   // Create/Edit & Default Template modal
   const [editMode, setEditMode] = useState<'subscription' | 'default'>('subscription')
@@ -187,14 +195,19 @@ export function SubscriptionsView() {
   const loadOfflineOverview = useCallback(async () => {
     if (!backendOnline) {
       setAllOfflineJobs([])
+      offlineLoadedRef.current = true
       return
     }
+    setLoadingOffline(true)
     try {
       const jobs = await api.listAllSubscriptionOfflineJobs()
       const merged = (jobs || []).map(j => ({ ...j, subTitle: j.subscriptionId }))
       merged.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
       setAllOfflineJobs(merged)
-    } catch { /* ignore */ }
+      offlineLoadedRef.current = true
+    } catch { /* ignore */ } finally {
+      setLoadingOffline(false)
+    }
   }, [backendOnline])
 
   const loadTGChannels = useCallback(async () => {
@@ -220,11 +233,22 @@ export function SubscriptionsView() {
   }, [checkChannelsHealth, loadTGChannels, loadSharedMeta])
 
   useEffect(() => {
-    if (subTab === 'offline' || allOfflineJobs.length === 0) {
+    if (!offlineLoadedRef.current || subTab === 'offline') {
       void loadOfflineOverview()
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subTab, backendOnline, loadOfflineOverview])
+
+  const closeDetail = useCallback(() => {
+    detailReqRef.current += 1
+    setDetailOpen(false)
+    setDetailLoading(false)
+    setSearchingSources(false)
+    setRefreshingSchedule(false)
+    setBusyCandId(null)
+    setSubmittingCandKey(null)
+    setBindingSrc(false)
+    setUnbindingSrcId(null)
+  }, [])
 
   const refreshDetail = useCallback(async (subId: string) => {
     if (!backendOnline) return
@@ -244,6 +268,12 @@ export function SubscriptionsView() {
   }, [backendOnline])
 
   const openDetail = (s: SubscriptionItem, tab: 'episodes' | 'candidates' | 'sources' | 'offline' = 'episodes') => {
+    setSearchingSources(false)
+    setRefreshingSchedule(false)
+    setBusyCandId(null)
+    setSubmittingCandKey(null)
+    setBindingSrc(false)
+    setUnbindingSrcId(null)
     setDetailTab(tab)
     setDetailOpen(true)
     setDetailData({ subscription: s, sources: [], episodes: [], candidates: [], offlineJobs: [] })
@@ -255,9 +285,8 @@ export function SubscriptionsView() {
   }
 
   const openCreate = () => {
-    const defSt = storages.find(x => x.type === 'pan123' || x.type === 'guangya')?.id || storages[0]?.id || 'local-default'
     setEditMode('subscription')
-    setForm(makeEmptySubForm(defSt))
+    setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
     setFormOpen(true)
   }
 
@@ -268,10 +297,18 @@ export function SubscriptionsView() {
   }
 
   const openDefaults = () => {
-    const defSt = storages.find(x => x.type === 'pan123' || x.type === 'guangya')?.id || storages[0]?.id || 'local-default'
     setEditMode('default')
-    setForm(makeEmptySubForm(defSt))
+    setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
     setFormOpen(true)
+  }
+
+  const resetTgForm = () => {
+    setTgEditingId(null)
+    setTgChatRef('')
+    setTgTitle('')
+    setTgPriority('100')
+    setTgTags(new Set(['guangya', '123', 'magnet']))
+    setTgEnabled(true)
   }
 
   const handleSaveForm = async () => {
@@ -377,6 +414,7 @@ export function SubscriptionsView() {
       toast.success(`已保存${MEDIA_TYPE_LABEL[mt] || mt}默认规则`)
     } catch (e: any) {
       toast.error(e.message)
+      throw e
     }
   }
 
@@ -385,30 +423,45 @@ export function SubscriptionsView() {
       toast.info('离线演示模式下跳过实盘对账')
       return
     }
-    setCheckingSubId(s.id)
+    setCheckingSubIds(prev => new Set(prev).add(s.id))
+    const reqId = detailReqRef.current
     try {
       const sum = await api.checkSubscriptionNow(s.id)
       await reloadSubscriptions()
       toast.success(`「${s.title}」检查完成：对账 ${sum.reconciled} · 候选 ${sum.newCandidates} · 自动 ${sum.autoExecuted}`)
-      if (detailOpen && detailData?.subscription.id === s.id) await refreshDetail(s.id)
+      if (detailOpen && detailReqRef.current === reqId && detailData?.subscription.id === s.id) {
+        await refreshDetail(s.id)
+      }
     } catch (e: any) {
       toast.error(`检查失败：${e.message}`)
     } finally {
-      setCheckingSubId(null)
+      setCheckingSubIds(prev => {
+        const next = new Set(prev)
+        next.delete(s.id)
+        return next
+      })
     }
   }
 
   const handleTogglePause = async (s: SubscriptionItem) => {
+    if (pausingSubIds.has(s.id)) return
     if (!backendOnline) {
       setSubscriptions(prev => prev.map(x => (x.id === s.id ? { ...x, status: x.status === 'paused' ? 'airing' : 'paused' } : x)))
       return
     }
+    setPausingSubIds(prev => new Set(prev).add(s.id))
     try {
       const updated = s.status === 'paused' ? await api.resumeSubscription(s.id) : await api.pauseSubscription(s.id)
       setSubscriptions(prev => prev.map(x => (x.id === s.id ? updated : x)))
       toast.success(updated.status === 'paused' ? `已暂停「${s.title}」` : `已恢复「${s.title}」`)
     } catch (e: any) {
       toast.error(e.message)
+    } finally {
+      setPausingSubIds(prev => {
+        const next = new Set(prev)
+        next.delete(s.id)
+        return next
+      })
     }
   }
 
@@ -542,6 +595,24 @@ export function SubscriptionsView() {
     [allOfflineJobs],
   )
 
+  const mergedCandidates = useMemo(() => {
+    if (!detailData) return []
+    const seen = new Set<string>()
+    const out: Array<SubscriptionCandidateItem & { __isLive?: boolean }> = []
+    for (const c of detailData.candidates) {
+      const key = c.fingerprint || `${c.kind}:${c.url}`
+      if (key) seen.add(key)
+      out.push({ ...c, __isLive: false })
+    }
+    for (const c of liveCandidates) {
+      const key = c.fingerprint || `${c.kind}:${c.url}`
+      if (key && seen.has(key)) continue
+      if (key) seen.add(key)
+      out.push({ ...c, id: '', status: 'pending_approval', __isLive: true })
+    }
+    return out
+  }, [detailData, liveCandidates])
+
   const toggleSelectId = (id: string) => {
     setSelectedIds(prev => {
       const next = new Set(prev)
@@ -640,9 +711,10 @@ export function SubscriptionsView() {
           />
         </div>
         {subTab === 'list' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="w-28">
+          <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+            <div className="sm:w-28">
               <KSelect
+                aria-label="按类型筛选"
                 value={typeFilter}
                 onValueChange={v => setTypeFilter(v as typeof typeFilter)}
                 options={[
@@ -654,8 +726,9 @@ export function SubscriptionsView() {
                 ]}
               />
             </div>
-            <div className="w-28">
+            <div className="sm:w-28">
               <KSelect
+                aria-label="按状态筛选"
                 value={statusFilter}
                 onValueChange={v => setStatusFilter(v as typeof statusFilter)}
                 options={[
@@ -666,8 +739,9 @@ export function SubscriptionsView() {
                 ]}
               />
             </div>
-            <div className="w-28">
+            <div className="sm:w-28">
               <KSelect
+                aria-label="排序方式"
                 value={sortBy}
                 onValueChange={v => setSortBy(v as typeof sortBy)}
                 options={[
@@ -678,7 +752,7 @@ export function SubscriptionsView() {
                 ]}
               />
             </div>
-            <div className="relative w-44">
+            <div className="relative col-span-2 sm:w-44">
               <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <KInput className="pl-8" placeholder="搜索剧名/别名..." value={keyword} onChange={e => setKeyword(e.target.value)} />
             </div>
@@ -741,7 +815,8 @@ export function SubscriptionsView() {
                 backendOnline={backendOnline}
                 batchMode={batchMode}
                 selected={selectedIds.has(s.id)}
-                checking={checkingSubId === s.id}
+                checking={checkingSubIds.has(s.id)}
+                pausing={pausingSubIds.has(s.id)}
                 onToggleSelect={() => toggleSelectId(s.id)}
                 onOpenDetail={() => openDetail(s, 'episodes')}
                 onCheckNow={() => void handleCheckNow(s)}
@@ -770,8 +845,8 @@ export function SubscriptionsView() {
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <p className="text-[12.5px] text-muted-foreground">汇总所有订阅自动或人工投递的云盘磁力离线任务进度。</p>
-            <KButton variant="outline" size="sm" onClick={() => void loadOfflineOverview()}>
-              <IconRefresh className="h-3.5 w-3.5" /> 刷新列表
+            <KButton variant="outline" size="sm" disabled={loadingOffline} onClick={() => void loadOfflineOverview()}>
+              <IconRefresh className={cn('h-3.5 w-3.5', loadingOffline && 'animate-spin')} /> 刷新列表
             </KButton>
           </div>
           <div className="soft-card divide-y divide-border/75 overflow-hidden">
@@ -859,18 +934,7 @@ export function SubscriptionsView() {
               </div>
               <div className="flex items-center gap-2">
                 {tgEditingId && (
-                  <KButton
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setTgEditingId(null)
-                      setTgChatRef('')
-                      setTgTitle('')
-                      setTgPriority('100')
-                      setTgTags(new Set(['guangya', '123', 'magnet']))
-                      setTgEnabled(true)
-                    }}
-                  >
+                  <KButton variant="outline" size="sm" onClick={resetTgForm}>
                     取消编辑
                   </KButton>
                 )}
@@ -896,10 +960,7 @@ export function SubscriptionsView() {
                         priority: prioVal,
                         enabled: tgEnabled,
                       })
-                      setTgEditingId(null)
-                      setTgChatRef('')
-                      setTgTitle('')
-                      setTgPriority('100')
+                      resetTgForm()
                       await loadTGChannels()
                       toast.success('TG 频道已保存')
                     } catch (e: any) {
@@ -981,6 +1042,7 @@ export function SubscriptionsView() {
                           confirmText: '确认移除',
                           action: async () => {
                             await api.deleteTGChannel(ch.id)
+                            if (tgEditingId === ch.id) resetTgForm()
                             await loadTGChannels()
                             toast.success('已移除 TG 频道')
                           },
@@ -1059,6 +1121,7 @@ export function SubscriptionsView() {
         saving={savingForm}
         onSave={handleSaveForm}
         onOpenRuleGroups={() => setRulesOpen(true)}
+        defaultStorageId={defaultStorageId}
         defaultConfigs={defaultConfigs}
         onSaveDefaults={handleSaveDefaults}
       />
@@ -1068,7 +1131,14 @@ export function SubscriptionsView() {
         open={rulesOpen}
         onOpenChange={setRulesOpen}
         backendOnline={backendOnline}
-        onChanged={setRuleGroups}
+        onChanged={groups => {
+          setRuleGroups(groups)
+          const validIds = new Set(groups.map(g => g.id))
+          setForm(prev => {
+            if (!prev.filterGroupIds.some(id => !validIds.has(id))) return prev
+            return { ...prev, filterGroupIds: prev.filterGroupIds.filter(id => validIds.has(id)) }
+          })
+        }}
       />
 
       {/* Subscription History Archive Dialog */}
@@ -1083,10 +1153,7 @@ export function SubscriptionsView() {
       <KDialog
         open={detailOpen}
         onOpenChange={v => {
-          if (!v) {
-            detailReqRef.current += 1
-            setDetailOpen(false)
-          }
+          if (!v) closeDetail()
         }}
         title={detailData?.subscription.title || '订阅详情'}
         className="!w-[min(820px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-44px))]"
@@ -1094,19 +1161,19 @@ export function SubscriptionsView() {
           detailData ? (
             <>
               <div className="flex flex-wrap items-center gap-2">
-                <KButton variant="outline" size="sm" onClick={() => { detailReqRef.current += 1; setDetailOpen(false); openEdit(detailData.subscription) }}>
+                <KButton variant="outline" size="sm" onClick={() => { const cur = detailData.subscription; closeDetail(); openEdit(cur) }}>
                   <IconEdit className="h-3.5 w-3.5" /> 编辑规则
                 </KButton>
                 <KButton
                   variant="outline"
                   size="sm"
-                  disabled={checkingSubId === detailData.subscription.id}
+                  disabled={checkingSubIds.has(detailData.subscription.id)}
                   onClick={() => void handleCheckNow(detailData.subscription)}
                 >
-                  <IconRadar className="h-3.5 w-3.5" /> {checkingSubId === detailData.subscription.id ? '检查中...' : '立即检查'}
+                  <IconRadar className="h-3.5 w-3.5" /> {checkingSubIds.has(detailData.subscription.id) ? '检查中...' : '立即检查'}
                 </KButton>
               </div>
-              <KButton variant="primary" onClick={() => { detailReqRef.current += 1; setDetailOpen(false) }}>关闭</KButton>
+              <KButton variant="primary" onClick={closeDetail}>关闭</KButton>
             </>
           ) : undefined
         }
@@ -1129,7 +1196,7 @@ export function SubscriptionsView() {
                 layoutId="sub-detail-tabs"
                 items={[
                   { value: 'episodes', label: '分集进度', count: detailData.episodes.length },
-                  { value: 'candidates', label: '候选资源', count: detailData.candidates.length + liveCandidates.length },
+                  { value: 'candidates', label: '候选资源', count: mergedCandidates.length },
                   { value: 'sources', label: '已绑定老源', count: detailData.sources.length },
                   { value: 'offline', label: '关联离线', count: detailData.offlineJobs.length },
                 ]}
@@ -1151,17 +1218,20 @@ export function SubscriptionsView() {
                     disabled={refreshingSchedule}
                     onClick={async () => {
                       if (!backendOnline) { toast.info('离线演示模式下跳过刷新'); return }
+                      const reqId = detailReqRef.current
+                      const subId = detailData.subscription.id
                       setRefreshingSchedule(true)
                       try {
-                        const res = await api.refreshSubscriptionSchedule(detailData.subscription.id)
+                        const res = await api.refreshSubscriptionSchedule(subId)
+                        if (detailReqRef.current !== reqId) return
                         toast.success(`已刷新排期（共 ${res.episodeCount} 集）`)
                         if (res.warning) toast.warning(res.warning)
-                        await refreshDetail(detailData.subscription.id)
+                        await refreshDetail(subId)
                         await reloadSubscriptions()
                       } catch (e: any) {
-                        toast.error(e.message)
+                        if (detailReqRef.current === reqId) toast.error(e.message)
                       } finally {
-                        setRefreshingSchedule(false)
+                        if (detailReqRef.current === reqId) setRefreshingSchedule(false)
                       }
                     }}
                   >
@@ -1201,16 +1271,19 @@ export function SubscriptionsView() {
                     disabled={searchingSources}
                     onClick={async () => {
                       if (!backendOnline) { toast.info('离线演示模式下跳过寻源'); return }
+                      const reqId = detailReqRef.current
+                      const subId = detailData.subscription.id
                       setSearchingSources(true)
                       try {
-                        const res = await api.searchSubscriptionSources(detailData.subscription.id, '', 15)
+                        const res = await api.searchSubscriptionSources(subId, '', 15)
+                        if (detailReqRef.current !== reqId) return
                         setLiveCandidates(res.candidates || [])
                         toast.success(`检索完成，命中 ${res.candidates.length} 条符合规则的候选`)
                         if (res.errors && res.errors.length > 0) toast.warning(res.errors.join('；'))
                       } catch (e: any) {
-                        toast.error(e.message)
+                        if (detailReqRef.current === reqId) toast.error(e.message)
                       } finally {
-                        setSearchingSources(false)
+                        if (detailReqRef.current === reqId) setSearchingSources(false)
                       }
                     }}
                   >
@@ -1218,142 +1291,162 @@ export function SubscriptionsView() {
                   </KButton>
                 </div>
 
-                {(() => {
-                  const merged = [...detailData.candidates, ...liveCandidates.map(c => ({ ...c, id: c.id || '', status: 'pending_approval' as const }))]
-                  if (merged.length === 0) {
-                    return <div className="rounded-xl border border-border bg-subtle/40 px-4 py-8 text-center text-[13px] text-muted-foreground">暂无候选资源。</div>
-                  }
-                  return (
-                    <div className="space-y-2.5">
-                      {merged.map((c, idx) => {
-                        const meta = CAND_STATUS_LABEL[c.status] || { label: c.status, tone: 'muted' as const }
-                        const isLive = !c.id
-                        const isShare = c.kind === 'share_123' || c.kind === 'share_guangya'
-                        const isMagnet = c.kind === 'magnet'
-                        const isRapid = c.kind === 'rapid'
-                        const actionKey = c.id || c.url
-                        return (
-                          <div key={c.id || `live-${idx}`} className="rounded-xl border border-border bg-card p-3.5 space-y-2">
-                            <div className="flex flex-wrap items-start justify-between gap-2">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-[13.5px] font-medium text-foreground break-words">{c.title}</span>
-                                  {c.rulePriority && c.rulePriority > 0 ? (
-                                    <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[10.5px] font-semibold primary-text num">
-                                      P={c.rulePriority}
-                                    </span>
-                                  ) : null}
-                                  {isRapid && (
-                                    <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
-                                      零流量秒传
-                                    </span>
-                                  )}
-                                  <StatusText tone={meta.tone}>{isLive ? '即时搜索' : meta.label}</StatusText>
-                                </div>
-                                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground num">
-                                  <span>{ORIGIN_LABEL[c.origin] || c.origin}</span>
-                                  <span>{KIND_LABEL[c.kind] || c.kind}</span>
-                                  <span>{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
-                                  {(c.hasZhSub || c.hasChineseSub) && <span className="success-text">中字</span>}
-                                  {c.confidence > 0 && <span>置信度 {Math.round(c.confidence * 100)}%</span>}
-                                </div>
+                {mergedCandidates.length === 0 ? (
+                  <div className="rounded-xl border border-border bg-subtle/40 px-4 py-8 text-center text-[13px] text-muted-foreground">暂无候选资源。</div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {mergedCandidates.map((c, idx) => {
+                      const meta = CAND_STATUS_LABEL[c.status] || { label: c.status, tone: 'muted' as const }
+                      const isLive = Boolean(c.__isLive)
+                      const isShare = c.kind === 'share_123' || c.kind === 'share_guangya'
+                      const isMagnet = c.kind === 'magnet'
+                      const isRapid = c.kind === 'rapid'
+                      const actionKey = c.id || c.url
+                      const prio = (c.rulePriority && c.rulePriority > 0) ? c.rulePriority : Number(c.rawMeta?.rulePriority || 0)
+                      return (
+                        <div key={c.id || `live-${idx}`} className="rounded-xl border border-border bg-card p-3.5 space-y-2">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[13.5px] font-medium text-foreground break-words">{c.title}</span>
+                                {prio > 0 ? (
+                                  <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[10.5px] font-semibold primary-text num">
+                                    P={prio}
+                                  </span>
+                                ) : null}
+                                {isRapid && (
+                                  <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
+                                    零流量秒传
+                                  </span>
+                                )}
+                                <StatusText tone={meta.tone}>{isLive ? '即时搜索' : meta.label}</StatusText>
                               </div>
-                              <KButton variant="ghost" size="sm" onClick={() => void copyText(c.url, '已复制链接')}>复制链接</KButton>
+                              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground num">
+                                <span>{ORIGIN_LABEL[c.origin] || c.origin}</span>
+                                <span>{KIND_LABEL[c.kind] || c.kind}</span>
+                                <span>{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
+                                {(c.hasZhSub || c.hasChineseSub) && <span className="success-text">中字</span>}
+                                {c.confidence > 0 && <span>置信度 {Math.round(c.confidence * 100)}%</span>}
+                              </div>
                             </div>
-                            <div className="flex flex-wrap justify-end gap-2">
-                              {!isLive && (c.status === 'pending_approval' || c.status === 'needs_ai_review') && (
-                                <>
-                                  <KButton
-                                    variant="ghost"
-                                    size="sm"
-                                    disabled={busyCandId === c.id}
-                                    onClick={async () => {
-                                      setBusyCandId(c.id)
-                                      try {
-                                        await api.rejectSubscriptionCandidate(detailData.subscription.id, c.id, '人工忽略')
-                                        toast.success('已忽略该候选')
-                                        await refreshDetail(detailData.subscription.id)
-                                      } catch (e: any) { toast.error(e.message) }
-                                      finally { setBusyCandId(null) }
-                                    }}
-                                  >
-                                    忽略
-                                  </KButton>
-                                  <KButton
-                                    variant="primary"
-                                    size="sm"
-                                    disabled={busyCandId === c.id}
-                                    onClick={async () => {
-                                      setBusyCandId(c.id)
-                                      try {
-                                        await api.approveSubscriptionCandidate(detailData.subscription.id, c.id, '人工批准执行')
-                                        toast.success('已执行该候选')
-                                        await refreshDetail(detailData.subscription.id)
-                                        await reloadSubscriptions()
-                                      } catch (e: any) { toast.error(e.message) }
-                                      finally { setBusyCandId(null) }
-                                    }}
-                                  >
-                                    <IconCheck className="h-3.5 w-3.5" /> {isRapid ? '一键秒传' : isMagnet ? '批准离线' : '一键转存'}
-                                  </KButton>
-                                </>
-                              )}
-                              {isLive && isMagnet && (
-                                <KButton
-                                  variant="primary"
-                                  size="sm"
-                                  disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey}
-                                  onClick={async () => {
-                                    if (!backendOnline) return
-                                    setSubmittingCandKey(actionKey)
-                                    try {
-                                      await api.addStorageOffline(detailData.subscription.primaryStorageId, {
-                                        url: c.url,
-                                        dstDirRel: detailData.subscription.primaryDstPath || '/',
-                                        newName: c.title,
-                                      })
-                                      toast.success('已投递至云盘离线队列')
-                                      await refreshDetail(detailData.subscription.id)
-                                    } catch (e: any) { toast.error(`投递失败：${e.message}`) }
-                                    finally { setSubmittingCandKey(null) }
-                                  }}
-                                >
-                                  <IconCloudDownload className="h-3.5 w-3.5" /> {submittingCandKey === actionKey ? '投递中...' : '投递离线'}
-                                </KButton>
-                              )}
-                              {isLive && isRapid && (
-                                <KButton
-                                  variant="primary"
-                                  size="sm"
-                                  disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey}
-                                  onClick={async () => {
-                                    if (!backendOnline) return
-                                    setSubmittingCandKey(actionKey)
-                                    try {
-                                      const res = await api.importRapidFiles(detailData.subscription.primaryStorageId, {
-                                        dstDirRel: detailData.subscription.primaryDstPath || '/',
-                                        manifest: c.url,
-                                      })
-                                      toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
-                                    } catch (e: any) { toast.error(`秒传失败：${e.message}`) }
-                                    finally { setSubmittingCandKey(null) }
-                                  }}
-                                >
-                                  <IconBolt className="h-3.5 w-3.5" /> {submittingCandKey === actionKey ? '秒传中...' : '一键秒传'}
-                                </KButton>
-                              )}
-                              {isLive && isShare && (
-                                <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground">
-                                  <IconWarning className="h-3 w-3" /> 复制链接或点「立即检查」由引擎自动转存
-                                </span>
-                              )}
-                            </div>
+                            <KButton variant="ghost" size="sm" onClick={() => void copyText(c.url, '已复制链接')}>复制链接</KButton>
                           </div>
-                        )
-                      })}
-                    </div>
-                  )
-                })()}
+                          <div className="flex flex-wrap justify-end gap-2">
+                            {!isLive && (c.status === 'pending_approval' || c.status === 'needs_ai_review') && (
+                              <>
+                                <KButton
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busyCandId === c.id}
+                                  onClick={async () => {
+                                    const reqId = detailReqRef.current
+                                    const subId = detailData.subscription.id
+                                    setBusyCandId(c.id)
+                                    try {
+                                      await api.rejectSubscriptionCandidate(subId, c.id, '人工忽略')
+                                      if (detailReqRef.current !== reqId) return
+                                      toast.success('已忽略该候选')
+                                      await refreshDetail(subId)
+                                    } catch (e: any) {
+                                      if (detailReqRef.current === reqId) toast.error(e.message)
+                                    } finally {
+                                      if (detailReqRef.current === reqId) setBusyCandId(null)
+                                    }
+                                  }}
+                                >
+                                  忽略
+                                </KButton>
+                                <KButton
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={busyCandId === c.id}
+                                  onClick={async () => {
+                                    const reqId = detailReqRef.current
+                                    const subId = detailData.subscription.id
+                                    setBusyCandId(c.id)
+                                    try {
+                                      await api.approveSubscriptionCandidate(subId, c.id, '人工批准执行')
+                                      if (detailReqRef.current !== reqId) return
+                                      toast.success('已执行该候选')
+                                      await refreshDetail(subId)
+                                      await reloadSubscriptions()
+                                    } catch (e: any) {
+                                      if (detailReqRef.current === reqId) toast.error(e.message)
+                                    } finally {
+                                      if (detailReqRef.current === reqId) setBusyCandId(null)
+                                    }
+                                  }}
+                                >
+                                  <IconCheck className="h-3.5 w-3.5" /> {isRapid ? '一键秒传' : isMagnet ? '批准离线' : '一键转存'}
+                                </KButton>
+                              </>
+                            )}
+                            {isLive && isMagnet && (
+                              <KButton
+                                variant="primary"
+                                size="sm"
+                                disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey}
+                                onClick={async () => {
+                                  if (!backendOnline) return
+                                  const reqId = detailReqRef.current
+                                  const subId = detailData.subscription.id
+                                  setSubmittingCandKey(actionKey)
+                                  try {
+                                    await api.addStorageOffline(detailData.subscription.primaryStorageId, {
+                                      url: c.url,
+                                      dstDirRel: detailData.subscription.primaryDstPath || '/',
+                                      newName: c.title,
+                                    })
+                                    if (detailReqRef.current !== reqId) return
+                                    toast.success('已投递至云盘离线队列')
+                                    await refreshDetail(subId)
+                                  } catch (e: any) {
+                                    if (detailReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
+                                  } finally {
+                                    if (detailReqRef.current === reqId) setSubmittingCandKey(null)
+                                  }
+                                }}
+                              >
+                                <IconCloudDownload className="h-3.5 w-3.5" /> {submittingCandKey === actionKey ? '投递中...' : '投递离线'}
+                              </KButton>
+                            )}
+                            {isLive && isRapid && (
+                              <KButton
+                                variant="primary"
+                                size="sm"
+                                disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey}
+                                onClick={async () => {
+                                  if (!backendOnline) return
+                                  const reqId = detailReqRef.current
+                                  setSubmittingCandKey(actionKey)
+                                  try {
+                                    const res = await api.importRapidFiles(detailData.subscription.primaryStorageId, {
+                                      dstDirRel: detailData.subscription.primaryDstPath || '/',
+                                      manifest: c.url,
+                                    })
+                                    if (detailReqRef.current !== reqId) return
+                                    toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
+                                  } catch (e: any) {
+                                    if (detailReqRef.current === reqId) toast.error(`秒传失败：${e.message}`)
+                                  } finally {
+                                    if (detailReqRef.current === reqId) setSubmittingCandKey(null)
+                                  }
+                                }}
+                              >
+                                <IconBolt className="h-3.5 w-3.5" /> {submittingCandKey === actionKey ? '秒传中...' : '一键秒传'}
+                              </KButton>
+                            )}
+                            {isLive && isShare && (
+                              <span className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground">
+                                <IconWarning className="h-3 w-3" /> 复制链接或点「立即检查」由引擎自动转存
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1386,21 +1479,27 @@ export function SubscriptionsView() {
                       onClick={async () => {
                         if (!backendOnline) { toast.info('离线演示模式下跳过绑定老源'); return }
                         if (!bindUrl.trim()) { toast.error('请填写分享或详情页链接'); return }
+                        const reqId = detailReqRef.current
+                        const subId = detailData.subscription.id
                         setBindingSrc(true)
                         try {
-                          await api.bindSubscriptionSource(detailData.subscription.id, {
+                          await api.bindSubscriptionSource(subId, {
                             sourceType: bindType,
                             sourceUrl: bindUrl.trim(),
                             passCode: bindPass.trim(),
                             label: bindLabel.trim(),
                           })
+                          if (detailReqRef.current !== reqId) return
                           setBindUrl('')
                           setBindPass('')
                           setBindLabel('')
                           toast.success('已绑定老源')
-                          await refreshDetail(detailData.subscription.id)
-                        } catch (e: any) { toast.error(e.message) }
-                        finally { setBindingSrc(false) }
+                          await refreshDetail(subId)
+                        } catch (e: any) {
+                          if (detailReqRef.current === reqId) toast.error(e.message)
+                        } finally {
+                          if (detailReqRef.current === reqId) setBindingSrc(false)
+                        }
                       }}
                     >
                       <IconLink className="h-3.5 w-3.5" /> 绑定
@@ -1429,13 +1528,19 @@ export function SubscriptionsView() {
                           disabled={unbindingSrcId === src.id}
                           onClick={async () => {
                             if (unbindingSrcId === src.id) return
+                            const reqId = detailReqRef.current
+                            const subId = detailData.subscription.id
                             setUnbindingSrcId(src.id)
                             try {
-                              await api.unbindSubscriptionSource(detailData.subscription.id, src.id)
+                              await api.unbindSubscriptionSource(subId, src.id)
+                              if (detailReqRef.current !== reqId) return
                               toast.success('已解绑老源')
-                              await refreshDetail(detailData.subscription.id)
-                            } catch (e: any) { toast.error(e.message) }
-                            finally { setUnbindingSrcId(null) }
+                              await refreshDetail(subId)
+                            } catch (e: any) {
+                              if (detailReqRef.current === reqId) toast.error(e.message)
+                            } finally {
+                              if (detailReqRef.current === reqId) setUnbindingSrcId(null)
+                            }
                           }}
                         >
                           {unbindingSrcId === src.id ? '解绑中...' : '解绑'}

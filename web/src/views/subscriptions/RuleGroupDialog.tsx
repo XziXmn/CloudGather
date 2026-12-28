@@ -1,20 +1,119 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { IconArrowDown, IconArrowUp, IconPlus, IconTrash } from '@/components/icons/AppIcons'
-import { KButton, KDialog, KInput, KSelect, SwitchRow } from '@/components/kit/KitPrimitives'
+import { ConfirmModal, KButton, KDialog, KInput, KSelect, SwitchRow } from '@/components/kit/KitPrimitives'
 import { api, type BuiltinRuleSpecItem, type FilterRuleGroupItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { FALLBACK_BUILTINS } from './constants'
 
+function consumeRegexToken(expr: string, start: number): number {
+  let i = start + 3 // skip "re:"
+  let inClass = false
+  let escaped = false
+  while (i < expr.length) {
+    const ch = expr[i]
+    if (escaped) {
+      escaped = false
+      i++
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      i++
+      continue
+    }
+    if (ch === '[') {
+      inClass = true
+      i++
+      continue
+    }
+    if (ch === ']' && inClass) {
+      inClass = false
+      i++
+      continue
+    }
+    if (!inClass && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '&' || ch === '|' || ch === '>' || ch === ')')) {
+      break
+    }
+    i++
+  }
+  return i
+}
+
+function splitTopLevel(expr: string, sep: '>' | '&' | '|'): string[] {
+  const out: string[] = []
+  let depth = 0
+  let inClass = false
+  let escaped = false
+  let start = 0
+  let i = 0
+  while (i < expr.length) {
+    const ch = expr[i]
+    if (escaped) {
+      escaped = false
+      i++
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      i++
+      continue
+    }
+    if (ch === '[') {
+      inClass = true
+      i++
+      continue
+    }
+    if (ch === ']' && inClass) {
+      inClass = false
+      i++
+      continue
+    }
+    if (!inClass) {
+      if (expr.slice(i, i + 3).toLowerCase() === 're:') {
+        const prev = i > 0 ? expr[i - 1] : ''
+        if (i === 0 || prev === ' ' || prev === '\t' || prev === '(' || prev === '!' || prev === '&' || prev === '|' || prev === '>') {
+          i = consumeRegexToken(expr, i)
+          continue
+        }
+      }
+      if (ch === '(') {
+        depth++
+        i++
+        continue
+      }
+      if (ch === ')' && depth > 0) {
+        depth--
+        i++
+        continue
+      }
+      if (depth === 0 && ch === sep) {
+        const seg = expr.slice(start, i).trim()
+        if (seg) out.push(seg)
+        start = i + 1
+      }
+    }
+    i++
+  }
+  const tail = expr.slice(start).trim()
+  if (tail) out.push(tail)
+  return out
+}
+
 function splitLayers(ruleStr: string): string[] {
-  const parts = ruleStr.split('>').map(x => x.trim()).filter(Boolean)
+  const parts = splitTopLevel(ruleStr, '>')
   return parts.length > 0 ? parts : ['']
 }
 
 function toggleTokenInLayer(layer: string, token: string): string {
-  const parts = layer.split('&').map(x => x.trim()).filter(Boolean)
+  const trimmed = layer.trim()
   const upperTok = token.toUpperCase()
-  const idx = parts.findIndex(p => p.replace(/^!/, '').toUpperCase() === upperTok)
+  const hasTopOr = splitTopLevel(trimmed, '|').length > 1
+  if (hasTopOr) {
+    return `(${trimmed}) & ${upperTok}`
+  }
+  const parts = splitTopLevel(trimmed, '&')
+  const idx = parts.findIndex(p => !p.includes('(') && p.replace(/^!/, '').toUpperCase() === upperTok)
   if (idx < 0) {
     return [...parts, upperTok].join(' & ')
   }
@@ -27,9 +126,11 @@ function toggleTokenInLayer(layer: string, token: string): string {
 }
 
 function tokenState(layer: string, token: string): 'off' | 'req' | 'not' {
-  const parts = layer.split('&').map(x => x.trim()).filter(Boolean)
+  const trimmed = layer.trim()
+  if (splitTopLevel(trimmed, '|').length > 1) return 'off'
+  const parts = splitTopLevel(trimmed, '&')
   const upperTok = token.toUpperCase()
-  const hit = parts.find(p => p.replace(/^!/, '').toUpperCase() === upperTok)
+  const hit = parts.find(p => !p.includes('(') && p.replace(/^!/, '').toUpperCase() === upperTok)
   if (!hit) return 'off'
   return hit.startsWith('!') ? 'not' : 'req'
 }
@@ -54,13 +155,17 @@ export function RuleGroupDialog({
   const [layers, setLayers] = useState<string[]>(['4K & CNSUB'])
   const [isDefaultSub, setIsDefaultSub] = useState(false)
   const [isDefaultUpgrade, setIsDefaultUpgrade] = useState(false)
+  const [sortOrder, setSortOrder] = useState(50)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
 
   // Live tester state
   const [sampleTitle, setSampleTitle] = useState('Dune.2024.2160p.WEB-DL.HDR.DDP5.1.中字.mkv')
   const [testResult, setTestResult] = useState<null | { matched: boolean; tierIndex: number; totalTiers: number; priority: number; matchedExpr: string }>(null)
   const [testing, setTesting] = useState(false)
+
+  const busy = saving || deleting
 
   const selectGroup = (g: FilterRuleGroupItem) => {
     setActiveId(g.id)
@@ -70,6 +175,7 @@ export function RuleGroupDialog({
     setLayers(splitLayers(g.ruleString || ''))
     setIsDefaultSub(Boolean(g.isDefaultSub))
     setIsDefaultUpgrade(Boolean(g.isDefaultUpgrade))
+    setSortOrder(g.sortOrder ?? 50)
     setTestResult(null)
   }
 
@@ -81,11 +187,16 @@ export function RuleGroupDialog({
     setLayers(['1080P & CNSUB'])
     setIsDefaultSub(false)
     setIsDefaultUpgrade(false)
+    setSortOrder(50)
     setTestResult(null)
   }
 
   useEffect(() => {
-    if (!open || !backendOnline) return
+    if (!open) {
+      setDeleteConfirmOpen(false)
+      return
+    }
+    if (!backendOnline) return
     api.listFilterRuleGroups()
       .then(res => {
         const list = res.groups || []
@@ -124,7 +235,7 @@ export function RuleGroupDialog({
         ruleString,
         isDefaultSub,
         isDefaultUpgrade,
-        sortOrder: 50,
+        sortOrder,
       })
       const refreshed = await api.listFilterRuleGroups()
       setGroups(refreshed.groups || [])
@@ -149,6 +260,7 @@ export function RuleGroupDialog({
       onChanged(list)
       if (list.length > 0) selectGroup(list[0])
       else startNew()
+      setDeleteConfirmOpen(false)
       toast.success('已删除规则组')
     } catch (e: any) {
       toast.error(e.message)
@@ -171,212 +283,251 @@ export function RuleGroupDialog({
       const res = await api.testFilterRuleGroup({ title: sampleTitle.trim(), ruleString })
       setTestResult(res)
     } catch (e: any) {
+      setTestResult(null)
       toast.error(`试算失败：${e.message}`)
     } finally {
       setTesting(false)
     }
   }
 
+  const missingDefaultSub = groups.length > 0 && !groups.some(g => g.isDefaultSub)
+  const missingDefaultUpgrade = groups.length > 0 && !groups.some(g => g.isDefaultUpgrade)
+
   return (
-    <KDialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="优先级规则组管理"
-      className="!w-[min(920px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-48px))]"
-      footer={
-        <>
-          <div>
-            {activeId && (
-              <KButton variant="dangerSoft" size="sm" disabled={deleting} onClick={() => void handleDelete()}>
-                <IconTrash className="h-3.5 w-3.5" /> {deleting ? '删除中...' : '删除规则组'}
+    <>
+      <KDialog
+        open={open}
+        onOpenChange={v => { if (!v && !busy) onOpenChange(false) }}
+        title="优先级规则组管理"
+        className="!w-[min(920px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-48px))]"
+        footer={
+          <>
+            <div>
+              {activeId && (
+                <KButton variant="dangerSoft" size="sm" disabled={busy} onClick={() => setDeleteConfirmOpen(true)}>
+                  <IconTrash className="h-3.5 w-3.5" /> {deleting ? '删除中...' : '删除规则组'}
+                </KButton>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <KButton variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>关闭</KButton>
+              <KButton variant="primary" disabled={busy} onClick={() => void handleSave()}>
+                {saving ? '保存中...' : '保存规则组'}
               </KButton>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <KButton variant="outline" onClick={() => onOpenChange(false)}>关闭</KButton>
-            <KButton variant="primary" disabled={saving} onClick={() => void handleSave()}>
-              {saving ? '保存中...' : '保存规则组'}
+            </div>
+          </>
+        }
+      >
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto sm:grid-cols-[220px_minmax(0,1fr)] sm:overflow-hidden">
+          {/* Left List */}
+          <div className="border-b border-border bg-subtle/35 p-3 sm:overflow-y-auto sm:border-b-0 sm:border-r">
+            <KButton variant="outline" size="sm" className="mb-2.5 w-full" disabled={busy} onClick={startNew}>
+              <IconPlus className="h-3.5 w-3.5" /> 新建规则组
             </KButton>
-          </div>
-        </>
-      }
-    >
-      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto sm:grid-cols-[220px_minmax(0,1fr)] sm:overflow-hidden">
-        {/* Left List */}
-        <div className="border-b border-border bg-subtle/35 p-3 sm:overflow-y-auto sm:border-b-0 sm:border-r">
-          <KButton variant="outline" size="sm" className="mb-2.5 w-full" onClick={startNew}>
-            <IconPlus className="h-3.5 w-3.5" /> 新建规则组
-          </KButton>
-          <div className="space-y-1.5">
-            {groups.map(g => (
-              <button
-                key={g.id}
-                type="button"
-                onClick={() => selectGroup(g)}
-                className={cn(
-                  'w-full rounded-lg border px-2.5 py-2 text-left transition-colors',
-                  activeId === g.id ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
-                )}
-              >
-                <div className="truncate text-[13px] font-medium text-foreground">{g.name}</div>
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {g.isDefaultSub && <span className="rounded bg-card px-1 text-[10px] primary-text">默认普通</span>}
-                  {g.isDefaultUpgrade && <span className="rounded bg-[hsl(var(--success-soft))] px-1 text-[10px] success-text">默认洗版</span>}
-                  {!g.isDefaultSub && !g.isDefaultUpgrade && <span className="text-[10px] text-muted-foreground">{g.category || '自定义'}</span>}
-                </div>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Right Builder */}
-        <div className="min-h-0 space-y-4 p-4 sm:overflow-y-auto [scrollbar-gutter:stable]">
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <div className="space-y-1 sm:col-span-1">
-              <label className="text-[12px] font-medium text-muted-foreground">规则组名称</label>
-              <KInput value={name} onChange={e => setName(e.target.value)} placeholder="例如：4K 中字优先" />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[12px] font-medium text-muted-foreground">适用类型</label>
-              <KSelect
-                value={mediaType || '__all__'}
-                onValueChange={v => setMediaType(v === '__all__' ? '' : v)}
-                options={[
-                  { value: '__all__', label: '全部类型' },
-                  { value: 'tv', label: '剧集' },
-                  { value: 'anime', label: '番剧' },
-                  { value: 'variety', label: '综艺' },
-                  { value: 'movie', label: '电影' },
-                ]}
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[12px] font-medium text-muted-foreground">分类标签</label>
-              <KInput value={category} onChange={e => setCategory(e.target.value)} placeholder="通用 / 国漫 / 发烧" />
+            <div className="space-y-1.5">
+              {groups.map(g => (
+                <button
+                  key={g.id}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => selectGroup(g)}
+                  className={cn(
+                    'w-full rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-55',
+                    activeId === g.id ? 'border-primary bg-primary-soft/60' : 'border-border bg-card hover:bg-subtle',
+                  )}
+                >
+                  <div className="truncate text-[13px] font-medium text-foreground">{g.name}</div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {g.isDefaultSub && <span className="rounded bg-card px-1 text-[10px] primary-text">默认普通</span>}
+                    {g.isDefaultUpgrade && <span className="rounded bg-[hsl(var(--success-soft))] px-1 text-[10px] success-text">默认洗版</span>}
+                    {!g.isDefaultSub && !g.isDefaultUpgrade && <span className="text-[10px] text-muted-foreground">{g.category || '自定义'}</span>}
+                  </div>
+                </button>
+              ))}
             </div>
           </div>
 
-          <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-            <SwitchRow title="设为全局默认「普通订阅」规则组" checked={isDefaultSub} onCheckedChange={setIsDefaultSub} />
-            <SwitchRow title="设为全局默认「洗版升级」规则组" checked={isDefaultUpgrade} onCheckedChange={setIsDefaultUpgrade} />
-          </div>
-
-          {/* Priority Tiers */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <div className="text-[12.5px] font-medium text-foreground">优先级层级（从高到低，依次匹配；点击标签切换 要求 / !排除 / 取消）</div>
-              <KButton variant="outline" size="sm" onClick={() => setLayers(prev => [...prev, ''])}>
-                <IconPlus className="h-3.5 w-3.5" /> 新增层级
-              </KButton>
-            </div>
-            {layers.map((layer, idx) => (
-              <div key={idx} className="space-y-2 rounded-xl border border-border bg-subtle/30 p-3">
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-semibold primary-text num">P{idx + 1}</span>
-                  <KInput
-                    className="min-w-0 flex-1 font-mono text-[12px]"
-                    value={layer}
-                    onChange={e => setLayers(prev => prev.map((x, i) => (i === idx ? e.target.value : x)))}
-                    placeholder="例如：4K & CNSUB & !BLU"
-                  />
-                  <KButton
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8"
-                    disabled={idx === 0}
-                    aria-label="上移层级"
-                    onClick={() => setLayers(prev => {
-                      const next = prev.slice()
-                      ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
-                      return next
-                    })}
-                  >
-                    <IconArrowUp className="h-3.5 w-3.5" />
-                  </KButton>
-                  <KButton
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8"
-                    disabled={idx === layers.length - 1}
-                    aria-label="下移层级"
-                    onClick={() => setLayers(prev => {
-                      const next = prev.slice()
-                      ;[next[idx], next[idx + 1]] = [next[idx + 1], next[idx]]
-                      return next
-                    })}
-                  >
-                    <IconArrowDown className="h-3.5 w-3.5" />
-                  </KButton>
-                  <KButton
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 destructive-text"
-                    disabled={layers.length <= 1}
-                    aria-label="删除层级"
-                    onClick={() => setLayers(prev => prev.filter((_, i) => i !== idx))}
-                  >
-                    <IconTrash className="h-3.5 w-3.5" />
-                  </KButton>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {builtins.map(b => {
-                    const st = tokenState(layer, b.name)
-                    return (
-                      <button
-                        key={b.name}
-                        type="button"
-                        title={b.description}
-                        onClick={() => setLayers(prev => prev.map((x, i) => (i === idx ? toggleTokenInLayer(x, b.name) : x)))}
-                        className={cn(
-                          'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
-                          st === 'req'
-                            ? 'border-primary bg-primary-soft primary-text'
-                            : st === 'not'
-                              ? 'border-[hsl(var(--destructive)/0.5)] bg-[hsl(var(--destructive-soft))] destructive-text'
-                              : 'border-border bg-card text-muted-foreground hover:text-foreground',
-                        )}
-                      >
-                        {st === 'not' ? `!${b.label}` : b.label}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Raw Expression & Live Tester */}
-          <div className="space-y-2 rounded-xl border border-border bg-card p-3.5">
-            <div className="text-[12px] font-medium text-muted-foreground">合并规则串（支持 &amp; / | / ! / () / re:正则）</div>
-            <div className="break-all rounded-lg bg-subtle px-3 py-2 font-mono text-[11.5px] text-foreground">{ruleString || '（空）'}</div>
-            <div className="flex flex-wrap gap-2 pt-1">
-              <KInput
-                className="min-w-[200px] flex-1 font-mono text-[12px]"
-                value={sampleTitle}
-                onChange={e => setSampleTitle(e.target.value)}
-                placeholder="粘贴资源文件名或 TG 标题进行试算..."
-              />
-              <KButton variant="outline" size="sm" disabled={testing} onClick={() => void handleTest()}>
-                {testing ? '试算中...' : '试算命中'}
-              </KButton>
-            </div>
-            {testResult && (
-              <div
-                className={cn(
-                  'rounded-lg border px-3 py-2 text-[12.5px] num',
-                  testResult.matched
-                    ? 'border-[hsl(var(--success)/0.4)] bg-[hsl(var(--success-soft))] success-text'
-                    : 'border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] warning-text',
-                )}
-              >
-                {testResult.matched
-                  ? `命中第 ${testResult.tierIndex}/${testResult.totalTiers} 层（${testResult.matchedExpr}）· 优先级分 ${testResult.priority}`
-                  : `未命中任何层级（共 ${testResult.totalTiers} 层），该资源将被过滤`}
+          {/* Right Builder */}
+          <div className="min-h-0 space-y-4 p-4 sm:overflow-y-auto [scrollbar-gutter:stable]">
+            {(missingDefaultSub || missingDefaultUpgrade) && (
+              <div className="rounded-xl border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] px-3.5 py-2 text-[12px] warning-text">
+                提示：当前未设置默认
+                {[missingDefaultSub ? '「普通订阅」' : '', missingDefaultUpgrade ? '「洗版升级」' : ''].filter(Boolean).join('与')}
+                规则组，未显式绑定规则组的订阅将回退至内置打分策略。
               </div>
             )}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="space-y-1 sm:col-span-1">
+                <label className="text-[12px] font-medium text-muted-foreground">规则组名称</label>
+                <KInput value={name} onChange={e => setName(e.target.value)} placeholder="例如：4K 中字优先" />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-medium text-muted-foreground">适用类型</label>
+                <KSelect
+                  aria-label="适用类型"
+                  value={mediaType || '__all__'}
+                  onValueChange={v => setMediaType(v === '__all__' ? '' : v)}
+                  options={[
+                    { value: '__all__', label: '全部类型' },
+                    { value: 'tv', label: '剧集' },
+                    { value: 'anime', label: '番剧' },
+                    { value: 'variety', label: '综艺' },
+                    { value: 'movie', label: '电影' },
+                  ]}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-medium text-muted-foreground">分类标签</label>
+                <KInput value={category} onChange={e => setCategory(e.target.value)} placeholder="通用 / 国漫 / 发烧" />
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-border bg-card px-3.5 py-1">
+              <SwitchRow title="设为全局默认「普通订阅」规则组" checked={isDefaultSub} onCheckedChange={setIsDefaultSub} />
+              <SwitchRow title="设为全局默认「洗版升级」规则组" checked={isDefaultUpgrade} onCheckedChange={setIsDefaultUpgrade} />
+            </div>
+
+            {/* Priority Tiers */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[12.5px] font-medium text-foreground">优先级层级（从高到低，依次匹配；点击标签切换 要求 / !排除 / 取消）</div>
+                <KButton variant="outline" size="sm" onClick={() => { setLayers(prev => [...prev, '']); setTestResult(null) }}>
+                  <IconPlus className="h-3.5 w-3.5" /> 新增层级
+                </KButton>
+              </div>
+              {layers.map((layer, idx) => (
+                <div key={idx} className="space-y-2 rounded-xl border border-border bg-subtle/30 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="shrink-0 rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-semibold primary-text num">P{idx + 1}</span>
+                    <KInput
+                      className="min-w-[160px] flex-1 font-mono text-[12px]"
+                      value={layer}
+                      onChange={e => { setLayers(prev => prev.map((x, i) => (i === idx ? e.target.value : x))); setTestResult(null) }}
+                      placeholder="例如：4K & CNSUB & !BLU"
+                    />
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        disabled={idx === 0}
+                        aria-label="上移层级"
+                        onClick={() => {
+                          setLayers(prev => {
+                            const next = prev.slice()
+                            ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
+                            return next
+                          })
+                          setTestResult(null)
+                        }}
+                      >
+                        <IconArrowUp className="h-3.5 w-3.5" />
+                      </KButton>
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        disabled={idx === layers.length - 1}
+                        aria-label="下移层级"
+                        onClick={() => {
+                          setLayers(prev => {
+                            const next = prev.slice()
+                            ;[next[idx], next[idx + 1]] = [next[idx + 1], next[idx]]
+                            return next
+                          })
+                          setTestResult(null)
+                        }}
+                      >
+                        <IconArrowDown className="h-3.5 w-3.5" />
+                      </KButton>
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 destructive-text"
+                        disabled={layers.length <= 1}
+                        aria-label="删除层级"
+                        onClick={() => {
+                          setLayers(prev => prev.filter((_, i) => i !== idx))
+                          setTestResult(null)
+                        }}
+                      >
+                        <IconTrash className="h-3.5 w-3.5" />
+                      </KButton>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {builtins.map(b => {
+                      const st = tokenState(layer, b.name)
+                      return (
+                        <button
+                          key={b.name}
+                          type="button"
+                          title={b.description}
+                          onClick={() => {
+                            setLayers(prev => prev.map((x, i) => (i === idx ? toggleTokenInLayer(x, b.name) : x)))
+                            setTestResult(null)
+                          }}
+                          className={cn(
+                            'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                            st === 'req'
+                              ? 'border-primary bg-primary-soft primary-text'
+                              : st === 'not'
+                                ? 'border-[hsl(var(--destructive)/0.5)] bg-[hsl(var(--destructive-soft))] destructive-text'
+                                : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          {st === 'not' ? `!${b.label}` : b.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Raw Expression & Live Tester */}
+            <div className="space-y-2 rounded-xl border border-border bg-card p-3.5">
+              <div className="text-[12px] font-medium text-muted-foreground">合并规则串（支持 &amp; / | / ! / () / re:正则）</div>
+              <div className="break-all rounded-lg bg-subtle px-3 py-2 font-mono text-[11.5px] text-foreground">{ruleString || '（空）'}</div>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <KInput
+                  className="min-w-[200px] flex-1 font-mono text-[12px]"
+                  value={sampleTitle}
+                  onChange={e => { setSampleTitle(e.target.value); setTestResult(null) }}
+                  placeholder="粘贴资源文件名或 TG 标题进行试算..."
+                />
+                <KButton variant="outline" size="sm" disabled={testing} onClick={() => void handleTest()}>
+                  {testing ? '试算中...' : '试算命中'}
+                </KButton>
+              </div>
+              {testResult && (
+                <div
+                  className={cn(
+                    'rounded-lg border px-3 py-2 text-[12.5px] num',
+                    testResult.matched
+                      ? 'border-[hsl(var(--success)/0.4)] bg-[hsl(var(--success-soft))] success-text'
+                      : 'border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] warning-text',
+                  )}
+                >
+                  {testResult.matched
+                    ? `命中第 ${testResult.tierIndex}/${testResult.totalTiers} 层（${testResult.matchedExpr}）· 优先级分 ${testResult.priority}`
+                    : `未命中任何层级（共 ${testResult.totalTiers} 层），该资源将被过滤`}
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      </div>
-    </KDialog>
+      </KDialog>
+
+      <ConfirmModal
+        open={deleteConfirmOpen}
+        title={`删除规则组「${name || activeId}」`}
+        desc="删除后引用此规则组的订阅将自动解除关联并回退至默认规则。"
+        confirmText="确认删除规则组"
+        danger
+        onCancel={() => { if (!deleting) setDeleteConfirmOpen(false) }}
+        onConfirm={handleDelete}
+      />
+    </>
   )
 }

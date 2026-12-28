@@ -3,7 +3,7 @@ import { IconArrowLeft, IconArrowRight, IconCalendar } from '@/components/icons/
 import { KButton, KTabs, StatusText } from '@/components/kit/KitPrimitives'
 import type { SubscriptionItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { MEDIA_TYPE_LABEL, fmtShortTime } from './constants'
+import { MEDIA_TYPE_LABEL, fmtShortTime, parseLocalDateSafe } from './constants'
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 
@@ -34,6 +34,8 @@ export function SubCalendarView({
     return new Date(now.getFullYear(), now.getMonth(), 1)
   })
   const [typeFilter, setTypeFilter] = useState('all')
+  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set())
+  const [selectedMobileDay, setSelectedMobileDay] = useState<string>('')
 
   const airing = useMemo(
     () =>
@@ -47,9 +49,8 @@ export function SubCalendarView({
   const byDay = useMemo(() => {
     const m = new Map<string, SubscriptionItem[]>()
     for (const s of airing) {
-      if (!s.nextCheckAt) continue
-      const dt = new Date(s.nextCheckAt)
-      if (Number.isNaN(dt.getTime())) continue
+      const dt = parseLocalDateSafe(s.nextCheckAt)
+      if (!dt) continue
       const k = dateKey(dt)
       const arr = m.get(k) || []
       arr.push(s)
@@ -57,6 +58,20 @@ export function SubCalendarView({
     }
     return m
   }, [airing])
+
+  const mobileList = useMemo(() => {
+    if (!selectedMobileDay) return airing
+    return byDay.get(selectedMobileDay) || []
+  }, [airing, byDay, selectedMobileDay])
+
+  const toggleExpandedDay = (key: string) => {
+    setExpandedDays(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
 
   const cells = useMemo(() => {
     const y = cursor.getFullYear()
@@ -93,17 +108,25 @@ export function SubCalendarView({
         </div>
         <div className="flex items-center gap-2">
           {mode === 'month' && (
-            <div className="hidden items-center gap-1 sm:flex">
+            <div className="flex items-center gap-1">
               <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="上个月" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1))}>
                 <IconArrowLeft className="h-3.5 w-3.5" />
               </KButton>
-              <span className="min-w-[96px] text-center text-[13px] font-medium num">
+              <span className="min-w-[88px] text-center text-[13px] font-medium num sm:min-w-[96px]">
                 {cursor.getFullYear()} 年 {cursor.getMonth() + 1} 月
               </span>
               <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="下个月" onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))}>
                 <IconArrowRight className="h-3.5 w-3.5" />
               </KButton>
-              <KButton variant="ghost" size="sm" onClick={() => { const n = new Date(); setCursor(new Date(n.getFullYear(), n.getMonth(), 1)) }}>
+              <KButton
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  const n = new Date()
+                  setCursor(new Date(n.getFullYear(), n.getMonth(), 1))
+                  setSelectedMobileDay('')
+                }}
+              >
                 今天
               </KButton>
             </div>
@@ -132,13 +155,19 @@ export function SubCalendarView({
             <div className="grid grid-cols-7 divide-x divide-y divide-border/70">
               {cells.map(c => {
                 const items = byDay.get(c.key) || []
+                const expanded = expandedDays.has(c.key)
+                const shown = expanded ? items : items.slice(0, 3)
                 return (
-                  <div key={c.key} className={cn('min-h-[92px] p-1.5', !c.inMonth && 'bg-subtle/35 opacity-60')}>
+                  <div key={c.key} className={cn('min-h-[92px] p-1.5', !c.inMonth && 'bg-subtle/45')}>
                     <div className="mb-1 flex items-center justify-between px-1">
                       <span
                         className={cn(
                           'inline-flex h-5 w-5 items-center justify-center rounded-full text-[11.5px] num',
-                          c.isToday ? 'bg-primary font-semibold text-primary-foreground' : 'text-muted-foreground',
+                          c.isToday
+                            ? 'bg-primary font-semibold text-primary-foreground'
+                            : c.inMonth
+                              ? 'text-foreground/85'
+                              : 'text-muted-foreground/70',
                         )}
                       >
                         {c.date.getDate()}
@@ -146,7 +175,7 @@ export function SubCalendarView({
                       {items.length > 0 && <span className="text-[10.5px] text-muted-foreground num">{items.length}</span>}
                     </div>
                     <div className="space-y-1">
-                      {items.slice(0, 3).map(s => (
+                      {shown.map(s => (
                         <button
                           key={s.id}
                           type="button"
@@ -165,7 +194,13 @@ export function SubCalendarView({
                         </button>
                       ))}
                       {items.length > 3 && (
-                        <div className="px-1 text-[10.5px] text-muted-foreground num">+{items.length - 3} 部</div>
+                        <button
+                          type="button"
+                          onClick={() => toggleExpandedDay(c.key)}
+                          className="w-full rounded px-1 py-0.5 text-left text-[10.5px] font-medium primary-text hover:bg-primary-soft/60 num"
+                        >
+                          {expanded ? '收起' : `+${items.length - 3} 部`}
+                        </button>
                       )}
                     </div>
                   </div>
@@ -174,36 +209,92 @@ export function SubCalendarView({
             </div>
           </div>
 
-          {/* Mobile timeline fallback */}
-          <div className="soft-card divide-y divide-border/75 overflow-hidden sm:hidden">
-            {airing.length === 0 ? (
-              <div className="flex flex-col items-center gap-1.5 px-5 py-10 text-center text-[13px] text-muted-foreground">
-                <IconCalendar className="h-6 w-6 opacity-50" />
-                <span>暂无追更中剧集</span>
+          {/* Mobile compact mini-calendar + filtered list */}
+          <div className="space-y-2.5 sm:hidden">
+            <div className="soft-card overflow-hidden">
+              <div className="grid grid-cols-7 border-b border-border bg-subtle/60">
+                {WEEKDAYS.map(w => (
+                  <div key={w} className="py-1.5 text-center text-[11px] font-medium text-muted-foreground">{w}</div>
+                ))}
               </div>
-            ) : (
-              airing.map(s => (
-                <div
-                  key={s.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onOpenDetail(s, 'episodes')}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      onOpenDetail(s, 'episodes')
-                    }
-                  }}
-                  className="flex cursor-pointer items-center justify-between gap-2 px-4 py-3 hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[14px] font-medium text-foreground">{s.title}</div>
-                    <div className="text-[11.5px] text-muted-foreground num">{fmtShortTime(s.nextCheckAt)} · {MEDIA_TYPE_LABEL[s.mediaType] || s.mediaType}</div>
-                  </div>
-                  {renderSmallStatus(s)}
-                </div>
-              ))
+              <div className="grid grid-cols-7 gap-y-0.5 p-1.5">
+                {cells.map(c => {
+                  const items = byDay.get(c.key) || []
+                  const active = selectedMobileDay === c.key
+                  return (
+                    <button
+                      key={c.key}
+                      type="button"
+                      onClick={() => setSelectedMobileDay(prev => (prev === c.key ? '' : c.key))}
+                      className={cn(
+                        'relative flex h-9 flex-col items-center justify-center rounded-lg text-[12px] num transition-colors',
+                        active
+                          ? 'bg-primary font-semibold text-primary-foreground'
+                          : c.isToday
+                            ? 'bg-primary-soft font-semibold primary-text'
+                            : c.inMonth
+                              ? 'text-foreground hover:bg-subtle'
+                              : 'text-muted-foreground/60 hover:bg-subtle/60',
+                      )}
+                    >
+                      <span>{c.date.getDate()}</span>
+                      {items.length > 0 && (
+                        <span
+                          className={cn(
+                            'mt-0.5 h-1 w-1 rounded-full',
+                            active
+                              ? 'bg-primary-foreground'
+                              : items.some(x => x.windowState === 'MISSING_ALERT')
+                                ? 'bg-destructive'
+                                : 'bg-primary',
+                          )}
+                        />
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {selectedMobileDay && (
+              <div className="flex items-center justify-between px-1 text-[12px] text-muted-foreground">
+                <span className="num">已筛选：{selectedMobileDay}（{mobileList.length} 部）</span>
+                <button type="button" onClick={() => setSelectedMobileDay('')} className="font-medium primary-text hover:underline">
+                  查看全部
+                </button>
+              </div>
             )}
+
+            <div className="soft-card divide-y divide-border/75 overflow-hidden">
+              {mobileList.length === 0 ? (
+                <div className="flex flex-col items-center gap-1.5 px-5 py-10 text-center text-[13px] text-muted-foreground">
+                  <IconCalendar className="h-6 w-6 opacity-50" />
+                  <span>{selectedMobileDay ? '该日期暂无追更计划' : '暂无追更中剧集'}</span>
+                </div>
+              ) : (
+                mobileList.map(s => (
+                  <div
+                    key={s.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onOpenDetail(s, 'episodes')}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onOpenDetail(s, 'episodes')
+                      }
+                    }}
+                    className="flex cursor-pointer items-center justify-between gap-2 px-4 py-3 hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-[14px] font-medium text-foreground">{s.title}</div>
+                      <div className="text-[11.5px] text-muted-foreground num">{fmtShortTime(s.nextCheckAt)} · {MEDIA_TYPE_LABEL[s.mediaType] || s.mediaType}</div>
+                    </div>
+                    {renderSmallStatus(s)}
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </>
       ) : (

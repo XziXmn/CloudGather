@@ -1,12 +1,12 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
+  IconArchive,
   IconBolt,
   IconEdit,
   IconVideoFile,
   IconPause,
   IconPlay,
   IconRadar,
-  IconRefresh,
   IconTrash,
   IconUndo,
 } from '@/components/icons/AppIcons'
@@ -31,6 +31,7 @@ export function SubCard({
   batchMode,
   selected,
   checking,
+  pausing = false,
   onToggleSelect,
   onOpenDetail,
   onCheckNow,
@@ -46,6 +47,7 @@ export function SubCard({
   batchMode: boolean
   selected: boolean
   checking: boolean
+  pausing?: boolean
   onToggleSelect: () => void
   onOpenDetail: () => void
   onCheckNow: () => void
@@ -56,6 +58,9 @@ export function SubCard({
   onDelete: () => void
 }) {
   const [imgErr, setImgErr] = useState(false)
+  useEffect(() => {
+    setImgErr(false)
+  }, [item.posterUrl])
   const posterSrc = imgErr ? '' : posterProxyUrl(item.posterUrl, backendOnline)
   const prog = computeSubProgress(item)
   const upgPct = Math.max(0, Math.min(100, item.currentPriority || 0))
@@ -76,6 +81,13 @@ export function SubCard({
         !selected && 'hover:border-primary/40',
       )}
     >
+      {/* Batch checkbox as sibling (avoids nested interactive element inside role="button") */}
+      {batchMode && (
+        <div className="absolute left-5 top-5 z-10 rounded bg-card/90 p-0.5 shadow-sm">
+          <KCheckbox checked={selected} onCheckedChange={() => onToggleSelect()} aria-label={`选择 ${item.title}`} />
+        </div>
+      )}
+
       {/* Top clickable body: poster + metadata */}
       <div
         role="button"
@@ -104,14 +116,6 @@ export function SubCard({
             <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-muted-foreground/60">
               <IconVideoFile className="h-7 w-7" />
               <span className="text-[10.5px] font-medium">{MEDIA_TYPE_LABEL[item.mediaType] || item.mediaType}</span>
-            </div>
-          )}
-          {batchMode && (
-            <div
-              className="absolute left-1.5 top-1.5 rounded bg-card/90 p-0.5 shadow-sm"
-              onClick={e => e.stopPropagation()}
-            >
-              <KCheckbox checked={selected} onCheckedChange={() => onToggleSelect()} aria-label={`选择 ${item.title}`} />
             </div>
           )}
           {!batchMode && item.voteAverage && item.voteAverage > 0 ? (
@@ -168,7 +172,7 @@ export function SubCard({
 
       {/* Bottom Action Footer */}
       {!batchMode && (
-        <div className="flex items-center justify-between gap-1 border-t border-border/70 bg-subtle/35 px-3 py-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-1.5 border-t border-border/70 bg-subtle/35 px-3 py-1.5">
           <div className="flex flex-wrap items-center gap-1">
             <KButton
               variant="ghost"
@@ -191,6 +195,7 @@ export function SubCard({
             <KButton
               variant="ghost"
               size="sm"
+              disabled={pausing}
               onClick={onTogglePause}
               className="h-7 px-2 text-[12px]"
             >
@@ -198,7 +203,7 @@ export function SubCard({
               {item.status === 'paused' ? '恢复' : '暂停'}
             </KButton>
           </div>
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-0.5">
             <KButton variant="ghost" size="icon" className="h-7 w-7" title="编辑订阅" aria-label={`编辑 ${item.title}`} onClick={onEdit}>
               <IconEdit className="h-3.5 w-3.5" />
             </KButton>
@@ -206,7 +211,7 @@ export function SubCard({
               <IconUndo className="h-3.5 w-3.5" />
             </KButton>
             <KButton variant="ghost" size="icon" className="h-7 w-7" title="归档到历史" aria-label={`归档 ${item.title}`} onClick={onArchive}>
-              <IconRefresh className="h-3.5 w-3.5" />
+              <IconArchive className="h-3.5 w-3.5" />
             </KButton>
             <KButton variant="ghost" size="icon" className="h-7 w-7 destructive-text" title="删除订阅" aria-label="删除订阅" onClick={onDelete}>
               <IconTrash className="h-3.5 w-3.5" />
