@@ -140,17 +140,26 @@ func looksLikeWindows1252(sample []byte) bool {
 	highCount := 0
 	isolatedHigh := 0
 	winPunct := 0
-	for i, b := range sample {
+	cjkTrail := func(b byte) bool {
+		return (b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFE)
+	}
+	for i := 0; i < len(sample); i++ {
+		b := sample[i]
 		if b < 0x80 {
 			continue
 		}
 		highCount++
+		if b >= 0x81 && b <= 0xFE && i+1 < len(sample) && cjkTrail(sample[i+1]) {
+			// Skip probable CJK double-byte pair so trail bytes 0x40-0x7E aren't misread as isolated ASCII neighbors.
+			highCount++
+			i++
+			continue
+		}
 		prevASCII := i == 0 || sample[i-1] < 0x80
 		nextASCII := i+1 >= len(sample) || sample[i+1] < 0x80
 		if b >= 0x91 && b <= 0x97 && (prevASCII || nextASCII) {
 			winPunct++
-		}
-		if isLikelyWin1252Byte(b) && prevASCII && nextASCII {
+		} else if isLikelyWin1252Byte(b) && prevASCII && nextASCII {
 			isolatedHigh++
 		}
 	}
@@ -158,15 +167,30 @@ func looksLikeWindows1252(sample []byte) bool {
 		return false
 	}
 	ratio := float64(highCount) / float64(len(sample))
-	if ratio < 0.20 && (isolatedHigh >= 1 || winPunct >= 1) && (isolatedHigh+winPunct)*2 >= highCount {
+	return ratio < 0.20 && (isolatedHigh >= 1 || winPunct >= 1) && (isolatedHigh+winPunct)*2 >= highCount
+}
+
+func isWin1252Latin(r rune) bool {
+	if r >= 0x00C0 && r <= 0x00FF && r != 0x00D7 && r != 0x00F7 {
+		return true
+	}
+	switch r {
+	case 'Œ', 'œ', 'Š', 'š', 'Ÿ', 'Ž', 'ž':
 		return true
 	}
 	return false
 }
 
+func isWin1252Punct(r rune) bool {
+	return strings.ContainsRune("“”‘’–—…€", r)
+}
+
 func scoreDecodedSubtitle(text string, kind string) int {
 	score := 0
 	var kana, simp, trad int
+	var winPunct, winLatin, winJunk, adjNonASCII int
+	var lSQuote, rSQuote, lDQuote, rDQuote int
+	var prevR rune
 	for _, r := range text {
 		switch {
 		case r == utf8.RuneError:
@@ -188,17 +212,45 @@ func scoreDecodedSubtitle(text string, kind string) int {
 			// Slight bonus for valid CJK ideographs; common/trad/simp sets differentiate GB vs Big5.
 			score += 1
 		}
+		if kind == "win1252" {
+			if r >= 0x80 {
+				if isWin1252Punct(r) {
+					winPunct++
+					switch r {
+					case '‘':
+						lSQuote++
+					case '’':
+						rSQuote++
+					case '“':
+						lDQuote++
+					case '”':
+						rDQuote++
+					}
+				} else if isWin1252Latin(r) {
+					winLatin++
+				} else {
+					winJunk++
+				}
+				if prevR >= 0x80 && !(isWin1252Latin(prevR) && isWin1252Latin(r)) {
+					adjNonASCII++
+				}
+			}
+		}
+		prevR = r
 	}
 	switch kind {
 	case "sjis":
-		score += kana*8 + simp + trad
+		score += kana*8 + (simp+trad)*4
 	case "big5":
 		score += trad*6 + simp - kana*2
 	case "gb18030":
 		score += simp*5 - trad*3 - kana*2
 	case "win1252":
 		if kana == 0 && simp == 0 && trad == 0 {
-			score += 10
+			score += 4 + winLatin*4 + winPunct*3 - winJunk*5 - adjNonASCII*6
+			if winLatin == 0 && winPunct > 0 && ((lSQuote >= 2 && rSQuote == 0) || (lDQuote >= 2 && rDQuote == 0)) {
+				score -= winPunct * 4
+			}
 		}
 	}
 	return score
@@ -208,12 +260,6 @@ func decodeLegacySubtitleBytes(raw []byte) []byte {
 	sample := raw
 	if len(sample) > 16384 {
 		sample = sample[:16384]
-	}
-	// Try Windows-1252 first when high bytes are sparse/isolated (avoids GB18030 swallowing ASCII letters like “Hello”).
-	if looksLikeWindows1252(sample) {
-		if out, _, err := transform.Bytes(charmap.Windows1252.NewDecoder(), raw); err == nil {
-			return out
-		}
 	}
 	type candidate struct {
 		kind string
@@ -241,6 +287,13 @@ func decodeLegacySubtitleBytes(raw []byte) []byte {
 				return out, err
 			},
 		},
+		{
+			kind: "win1252",
+			dec: func(b []byte) ([]byte, error) {
+				out, _, err := transform.Bytes(charmap.Windows1252.NewDecoder(), b)
+				return out, err
+			},
+		},
 	}
 	bestKind := ""
 	bestScore := -1 << 30
@@ -262,6 +315,10 @@ func decodeLegacySubtitleBytes(raw []byte) []byte {
 		}
 	case "sjis":
 		if out, _, err := transform.Bytes(japanese.ShiftJIS.NewDecoder(), raw); err == nil {
+			return out
+		}
+	case "win1252":
+		if out, _, err := transform.Bytes(charmap.Windows1252.NewDecoder(), raw); err == nil {
 			return out
 		}
 	case "gb18030":

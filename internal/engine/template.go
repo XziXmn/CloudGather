@@ -24,7 +24,8 @@ type MediaParsedInfo struct {
 
 var (
 	magicVarRe           = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe                 = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】])|-\s*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN|完结|最终话|最終話))?(?:$|[\s._\-\(\[【]))`)
+	strongEpRe           = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】]))`)
+	weakDashEpRe         = regexp.MustCompile(`(?i)-\s*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN|完结|最终话|最終話))?(?:$|[\s._\-\(\[【])`)
 	multiContEpRe        = regexp.MustCompile(`(?i)^(?:[\s._-]*S0*\d{1,4})?[\s._-]*[Ee](\d{1,4})`)
 	bracketEpRe          = regexp.MustCompile(`(?i)(?:\[|【)\s*(\d{2,4})(?:v\d)?(?:\s*(?:END|FIN|完结|完))?\s*(?:\]|】)`)
 	spEpRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])`)
@@ -221,81 +222,64 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 		info.PartTag = strings.ToUpper(pm[1]) + pm[2]
 	}
 	epPos := -1
-	if loc := epRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
-		m := epRe.FindStringSubmatch(stem)
-		// Guard against YYYY-MM-DD dates and 4-digit years/resolutions misclassified as anime "- 05 -" episodes.
-		isDateHit := false
-		if m[11] != "" {
-			if epNum, perr := strconv.Atoi(m[11]); perr == nil {
-				if isYearOrResolutionNum(epNum) {
-					isDateHit = true
+	// Tier 1: High-confidence explicit season/episode patterns (SxxExx, 1x02, 第x集, EPx).
+	if loc := strongEpRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
+		m := strongEpRe.FindStringSubmatch(stem)
+		epPos = loc[0]
+		switch {
+		case m[1] != "" && m[2] != "":
+			info.Season, _ = strconv.Atoi(m[1])
+			info.Episode, _ = strconv.Atoi(m[2])
+			info.HasExplicitSeason = true
+			endStr := m[3]
+			if endStr == "" {
+				endStr = m[4]
+			}
+			if endStr != "" {
+				if epEnd, err := strconv.Atoi(endStr); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 12 {
+					info.EpisodeEnd = epEnd
 				}
 			}
-			if !isDateHit && loc[0] >= 4 {
-				if dloc := dateYMDRe.FindStringIndex(stem); dloc != nil && loc[0] >= dloc[0] && loc[0] < dloc[1] {
-					isDateHit = true
+			// Greedily consume chained episodes like S01E01E02E03 or S01E01.S01E02.S01E03.
+			tail := stem[loc[1]:]
+			maxEp := info.Episode
+			if info.EpisodeEnd > maxEp {
+				maxEp = info.EpisodeEnd
+			}
+			for {
+				cl := multiContEpRe.FindStringSubmatchIndex(tail)
+				if cl == nil {
+					break
+				}
+				nextNum, nerr := strconv.Atoi(tail[cl[2]:cl[3]])
+				if nerr != nil || nextNum <= maxEp || nextNum-info.Episode > 12 {
+					break
+				}
+				maxEp = nextNum
+				info.EpisodeEnd = nextNum
+				tail = tail[cl[1]:]
+			}
+		case m[5] != "" && m[6] != "":
+			info.Season, _ = strconv.Atoi(m[5])
+			info.Episode, _ = strconv.Atoi(m[6])
+			info.HasExplicitSeason = true
+			if m[7] != "" {
+				if epEnd, err := strconv.Atoi(m[7]); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 6 {
+					info.EpisodeEnd = epEnd
 				}
 			}
-		}
-		if !isDateHit {
-			epPos = loc[0]
-			switch {
-			case m[1] != "" && m[2] != "":
-				info.Season, _ = strconv.Atoi(m[1])
-				info.Episode, _ = strconv.Atoi(m[2])
-				info.HasExplicitSeason = true
-				endStr := m[3]
-				if endStr == "" {
-					endStr = m[4]
-				}
-				if endStr != "" {
-					if epEnd, err := strconv.Atoi(endStr); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 12 {
-						info.EpisodeEnd = epEnd
-					}
-				}
-				// Greedily consume chained episodes like S01E01E02E03 or S01E01.S01E02.S01E03.
-				tail := stem[loc[1]:]
-				maxEp := info.Episode
-				if info.EpisodeEnd > maxEp {
-					maxEp = info.EpisodeEnd
-				}
-				for {
-					cl := multiContEpRe.FindStringSubmatchIndex(tail)
-					if cl == nil {
-						break
-					}
-					nextNum, nerr := strconv.Atoi(tail[cl[2]:cl[3]])
-					if nerr != nil || nextNum <= maxEp || nextNum-info.Episode > 12 {
-						break
-					}
-					maxEp = nextNum
-					info.EpisodeEnd = nextNum
-					tail = tail[cl[1]:]
-				}
-			case m[5] != "" && m[6] != "":
-				info.Season, _ = strconv.Atoi(m[5])
-				info.Episode, _ = strconv.Atoi(m[6])
-				info.HasExplicitSeason = true
-				if m[7] != "" {
-					if epEnd, err := strconv.Atoi(m[7]); err == nil && epEnd > info.Episode && epEnd-info.Episode <= 6 {
-						info.EpisodeEnd = epEnd
-					}
-				}
-			case m[8] != "":
-				info.Season = 1
-				info.Episode, _ = strconv.Atoi(m[8])
-			case m[9] != "":
-				info.Season = 1
-				info.Episode, _ = strconv.Atoi(m[9])
-			case m[10] != "":
-				info.Season = 1
-				info.Episode, _ = strconv.Atoi(m[10])
-			case m[11] != "":
-				info.Season = 1
-				info.Episode, _ = strconv.Atoi(m[11])
-			}
+		case m[8] != "":
+			info.Season = 1
+			info.Episode, _ = strconv.Atoi(m[8])
+		case m[9] != "":
+			info.Season = 1
+			info.Episode, _ = strconv.Atoi(m[9])
+		case m[10] != "":
+			info.Season = 1
+			info.Episode, _ = strconv.Atoi(m[10])
 		}
 	}
+	// Tier 2: Explicit specials (SP/OVA/OAD) and Chinese numeral episodes.
 	if info.Episode == 0 {
 		if loc := spEpRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
 			m := spEpRe.FindStringSubmatch(stem)
@@ -317,6 +301,57 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 			}
 		}
 	}
+	// Tier 3: Weak dash-episode patterns ("- 05"), iterating all matches so dates/channels/sequels don't short-circuit real episodes.
+	if info.Episode == 0 {
+		dateLocs := dateYMDRe.FindAllStringIndex(stem, -1)
+		for _, loc := range weakDashEpRe.FindAllStringSubmatchIndex(stem, -1) {
+			epStr := stem[loc[2]:loc[3]]
+			epNum, perr := strconv.Atoi(epStr)
+			if perr != nil || epNum <= 0 || isYearOrResolutionNum(epNum) {
+				continue
+			}
+			inDate := false
+			for _, dloc := range dateLocs {
+				if loc[0] >= dloc[0] && loc[0] < dloc[1] {
+					inDate = true
+					break
+				}
+			}
+			if inDate {
+				continue
+			}
+			epEnd := loc[3]
+			// Guard against audio channels / version decimals like "- 5.1" or "- 7.1.2024".
+			if epEnd+1 < len(stem) && stem[epEnd] == '.' && stem[epEnd+1] >= '0' && stem[epEnd+1] <= '9' {
+				continue
+			}
+			// Guard against movie sequel numbering like "Dune - 2 (2024)" or "Spider-Man - 2 [2004]".
+			if len(epStr) == 1 && epNum >= 1 && epNum <= 9 {
+				matchedLow := strings.ToLower(stem[loc[2]:loc[1]])
+				hasEpMarker := strings.Contains(matchedLow, "v") ||
+					strings.Contains(matchedLow, "end") ||
+					strings.Contains(matchedLow, "fin") ||
+					strings.Contains(matchedLow, "完结") ||
+					strings.Contains(matchedLow, "最终话") ||
+					strings.Contains(matchedLow, "最終話")
+				if !hasEpMarker {
+					after := strings.TrimLeft(stem[epEnd:], " \t._-([【")
+					if len(after) >= 4 {
+						if y, yerr := strconv.Atoi(after[:4]); yerr == nil && y >= 1900 && y <= 2030 {
+							if len(after) == 4 || isTokenDelim(after[4]) {
+								continue
+							}
+						}
+					}
+				}
+			}
+			epPos = loc[0]
+			info.Season = 1
+			info.Episode = epNum
+			break
+		}
+	}
+	// Tier 4: Bracketed episode numbers like [05].
 	if info.Episode == 0 {
 		for _, loc := range bracketEpRe.FindAllStringSubmatchIndex(stem, -1) {
 			if loc[0] <= 0 || strings.Trim(stem[:loc[0]], " \t._-([{【") == "" {

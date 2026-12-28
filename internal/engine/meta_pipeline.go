@@ -475,6 +475,54 @@ func saveArtworkToTargets(
 }
 
 // RunMetadataScrape executes professional 3-tier TV (tvshow/season/episode) & full-field Movie scraping.
+type absEpTarget struct {
+	Season  int
+	Episode int
+}
+
+func buildAbsoluteEpisodeMap(
+	maxReg int,
+	seasonCache map[int]RichSeasonMeta,
+	fetchSeason func(sn int) (RichSeasonMeta, error),
+	logFn func(level, msg string),
+	showTitle string,
+) map[int]absEpTarget {
+	absMap := make(map[int]absEpTarget)
+	absIdx := 0
+	for sn := 1; sn <= maxReg; sn++ {
+		sm, ok := seasonCache[sn]
+		if !ok {
+			fetched, ferr := fetchSeason(sn)
+			if ferr != nil {
+				if logFn != nil {
+					logFn("warn", fmt.Sprintf("绝对集数映射中止（%s）：拉取第 %d 季元数据失败（%s），保留后续集数原样以防跨季错位", showTitle, sn, SanitizeErrForLog(ferr)))
+				}
+				break
+			}
+			seasonCache[sn] = fetched
+			sm = fetched
+		}
+		epNums := make([]int, 0, len(sm.Episodes))
+		for en := range sm.Episodes {
+			if en > 0 {
+				epNums = append(epNums, en)
+			}
+		}
+		if len(epNums) == 0 {
+			if logFn != nil {
+				logFn("warn", fmt.Sprintf("绝对集数映射中止（%s）：第 %d 季集数为空，保留后续集数原样以防跨季错位", showTitle, sn))
+			}
+			break
+		}
+		sort.Ints(epNums)
+		for _, en := range epNums {
+			absIdx++
+			absMap[absIdx] = absEpTarget{Season: sn, Episode: en}
+		}
+	}
+	return absMap
+}
+
 func RunMetadataScrape(
 	ctx context.Context,
 	db *store.DB,
@@ -946,10 +994,6 @@ func RunMetadataScrape(
 		sort.Ints(regularSeasons)
 
 		// Build absolute-episode map (e.g. Ep 26 -> S02E01) when implicit-season episodes exceed Season 1.
-		type absEpTarget struct {
-			Season  int
-			Episode int
-		}
 		needAbsMap := false
 		for _, ep := range eps {
 			if !ep.mctx.HasSeasonDir && ep.mctx.Season == 1 && !reHasExplicitSE.MatchString(path.Base(ep.rel)) {
@@ -967,34 +1011,9 @@ func RunMetadataScrape(
 			if maxReg > 10 {
 				maxReg = 10
 			}
-			for sn := 1; sn <= maxReg; sn++ {
-				if _, ok := seasonCache[sn]; !ok {
-					if fetched, ferr := FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, showMeta.TMDBID, sn); ferr == nil {
-						seasonCache[sn] = fetched
-					}
-				}
-			}
-			var orderedSeasons []int
-			for sn := range seasonCache {
-				if sn > 0 {
-					orderedSeasons = append(orderedSeasons, sn)
-				}
-			}
-			sort.Ints(orderedSeasons)
-			absIdx := 0
-			for _, sn := range orderedSeasons {
-				epNums := make([]int, 0, len(seasonCache[sn].Episodes))
-				for en := range seasonCache[sn].Episodes {
-					if en > 0 {
-						epNums = append(epNums, en)
-					}
-				}
-				sort.Ints(epNums)
-				for _, en := range epNums {
-					absIdx++
-					absMap[absIdx] = absEpTarget{Season: sn, Episode: en}
-				}
-			}
+			absMap = buildAbsoluteEpisodeMap(maxReg, seasonCache, func(sn int) (RichSeasonMeta, error) {
+				return FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, showMeta.TMDBID, sn)
+			}, logFn, showMeta.Title)
 		}
 
 		// L3: Bounded concurrent episode writer pool

@@ -1254,13 +1254,6 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 
 /* ---------------- MediaAssetGraph + FTS5 ---------------- */
 
-func escapeLikePrefix(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `%`, `\%`)
-	s = strings.ReplaceAll(s, `_`, `\_`)
-	return s
-}
-
 func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
 	return d.ReplaceMediaAssetsUnderPrefix("", assets)
 }
@@ -1277,12 +1270,39 @@ func (d *DB) ReplaceMediaAssetsUnderPrefix(scopePrefix string, assets []MediaAss
 			return err
 		}
 	} else {
-		likePat := escapeLikePrefix(cleanScope) + "/%"
-		if _, err := tx.Exec(
-			`DELETE FROM media_assets WHERE LOWER(REPLACE(local_path, '\', '/')) = ? OR LOWER(REPLACE(local_path, '\', '/')) LIKE ? ESCAPE '\'`,
-			cleanScope, likePat,
-		); err != nil {
-			return err
+		rows, qerr := tx.Query(`SELECT id, local_path FROM media_assets`)
+		if qerr != nil {
+			return qerr
+		}
+		var delIDs []string
+		for rows.Next() {
+			var id, lp string
+			if serr := rows.Scan(&id, &lp); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			norm := strings.TrimRight(strings.ToLower(strings.ReplaceAll(filepath.Clean(strings.TrimSpace(lp)), `\`, `/`)), "/")
+			if norm == cleanScope || strings.HasPrefix(norm, cleanScope+"/") {
+				delIDs = append(delIDs, id)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return rerr
+		}
+		_ = rows.Close()
+		if len(delIDs) > 0 {
+			delStmt, perr := tx.Prepare(`DELETE FROM media_assets WHERE id = ?`)
+			if perr != nil {
+				return perr
+			}
+			for _, id := range delIDs {
+				if _, derr := delStmt.Exec(id); derr != nil {
+					_ = delStmt.Close()
+					return derr
+				}
+			}
+			_ = delStmt.Close()
 		}
 	}
 	stmt, err := tx.Prepare(

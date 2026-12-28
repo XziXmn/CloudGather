@@ -1448,9 +1448,10 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 		skip[id] = true
 	}
 	type ch struct{ Dir, OldName, NewName string }
-	planBatchRenameSteps := func(rows []engine.RenamePreviewRow) []ch {
+	planBatchRenameSteps := func(rows []engine.RenamePreviewRow) ([]ch, int) {
 		byDir := make(map[string][]ch)
 		var dirOrder []string
+		fileCount := 0
 		for _, row := range rows {
 			if row.Conflict || skip[row.ID] || row.OldName == row.NewName {
 				continue
@@ -1460,14 +1461,18 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 				dirOrder = append(dirOrder, d)
 			}
 			byDir[d] = append(byDir[d], ch{Dir: d, OldName: row.OldName, NewName: row.NewName})
+			fileCount++
 		}
 		steps := make([]ch, 0, len(rows))
 		for _, d := range dirOrder {
 			pending := byDir[d]
+			usedTmp := make(map[string]bool)
 			for len(pending) > 0 {
 				srcSet := make(map[string]bool, len(pending))
+				dstSet := make(map[string]bool, len(pending))
 				for _, it := range pending {
 					srcSet[strings.ToLower(it.OldName)] = true
+					dstSet[strings.ToLower(it.NewName)] = true
 				}
 				progress := false
 				nextPending := make([]ch, 0, len(pending))
@@ -1483,20 +1488,29 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 					pending = nextPending
 					continue
 				}
-				// Cycle detected (e.g. A->B, B->A): break it with a unique temporary filename.
+				// Cycle detected (e.g. A->B, B->A): break it with a fixed-length short temporary filename (22 bytes).
 				head := nextPending[0]
-				rnd := make([]byte, 4)
-				_, _ = randRead(rnd)
-				tmpName := fmt.Sprintf(".cirro_swap_%s_%s", hexEncode(rnd), head.OldName)
+				var tmpName string
+				for {
+					rnd := make([]byte, 5)
+					_, _ = randRead(rnd)
+					cand := fmt.Sprintf(".cirro_swap_%s", hexEncode(rnd))
+					low := strings.ToLower(cand)
+					if !srcSet[low] && !dstSet[low] && !usedTmp[low] {
+						tmpName = cand
+						usedTmp[low] = true
+						break
+					}
+				}
 				steps = append(steps, ch{Dir: d, OldName: head.OldName, NewName: tmpName})
 				nextPending[0] = ch{Dir: d, OldName: tmpName, NewName: head.NewName}
 				pending = nextPending
 			}
 		}
-		return steps
+		return steps, fileCount
 	}
 
-	steps := planBatchRenameSteps(preview)
+	steps, fileCount := planBatchRenameSteps(preview)
 	applied := make([]ch, 0, len(steps))
 	for _, stp := range steps {
 		if err := drv.Rename(ctx, path.Join(stp.Dir, stp.OldName), stp.NewName); err != nil {
@@ -1518,11 +1532,11 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	}
 	aid, _ := s.DB.RecordAuditAndUndo(
 		actor, actorKind, "批量重命名",
-		fmt.Sprintf("批量重命名 %d 个文件", len(applied)),
+		fmt.Sprintf("批量重命名 %d 个文件", fileCount),
 		"fs.rename_batch",
 		map[string]any{"storageId": req.StorageID, "changes": applied},
 	)
-	return map[string]any{"applied": len(applied), "auditId": aid}, nil
+	return map[string]any{"applied": fileCount, "auditId": aid}, nil
 }
 
 func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, allowPrivileged bool) (store.MediaWarpSettings, error) {

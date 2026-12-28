@@ -2156,8 +2156,7 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		"@eadir": true, "#recycle": true, ".git": true,
 		"$recycle.bin": true, "system volume information": true,
 		"extras": true, "trailers": true, "featurettes": true, "samples": true,
-		".trickplay": true, "certificate": true, "clipinf": true, "playlist": true,
-		"auxdata": true, "jar": true, "meta": true, "backup": true, "stream": true,
+		".trickplay": true,
 	}
 
 	walkErr := filepath.WalkDir(rootDir, func(p string, d os.DirEntry, err error) error {
