@@ -552,12 +552,13 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 }
 
 // computeSignedURLTTL inspects common CDN expiration parameters (t/e/expires/X-Amz-Expires/auth_key)
-// and subtracts a 60s safety margin, returning 0 if already expired/imminent or clamped to max 20m.
+// and subtracts a 60s safety margin, returning -time.Second if already expired/imminent (do not cache)
+// or clamped to max 20m.
 func computeSignedURLTTL(rawURL string, fallback time.Duration) time.Duration {
 	const maxTTL = 20 * time.Minute
 	clamp := func(d time.Duration) time.Duration {
 		if d <= 0 {
-			return 0
+			return -time.Second
 		}
 		if d > maxTTL {
 			return maxTTL

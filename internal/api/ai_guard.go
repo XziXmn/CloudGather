@@ -144,6 +144,7 @@ func isProtectedOutboundKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
 		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url",
+		"aimodel", "ai_model", "metaaimodel", "meta_ai_model",
 		"custombase", "custom_base", "overrideserver", "override_server",
 		"tmdbapikey", "tmdb_api_key", "bangumitoken", "bangumi_token",
 		"fanartapikey", "fanart_api_key", "metaaiapikey", "meta_ai_api_key", "aiapikey", "ai_api_key",
@@ -181,6 +182,9 @@ func validateSafePluginMapForAI(cur, prev map[string]any) error {
 func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 	for k, v := range cur {
 		if sub, ok := v.(map[string]any); ok {
+			if isProtectedOutboundKey(k) {
+				return fmt.Errorf("安全保护：禁止 AI 客户端以对象类型覆写%s（%s）", label, k)
+			}
 			var prevSub map[string]any
 			if prev != nil {
 				for pk, pv := range prev {
@@ -207,6 +211,14 @@ func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 						}
 						break
 					}
+				}
+			}
+			if isProtectedOutboundKey(k) {
+				if !strings.EqualFold(k, "webhookurls") {
+					return fmt.Errorf("安全保护：禁止 AI 客户端以数组类型覆写%s（%s）", label, k)
+				}
+				if len(arr) == 0 && len(prevArr) > 0 {
+					return fmt.Errorf("安全保护：禁止 AI 客户端清空%s（%s）", label, k)
 				}
 			}
 			if err := validateSafeSliceForAI(arr, prevArr, label, k); err != nil {

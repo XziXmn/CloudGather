@@ -768,11 +768,16 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 			if err1 != nil || err2 != nil {
 				return "", false, fmt.Errorf("安全保护：无法校验本地封面源路径边界")
 			}
-			rel, rerr := filepath.Rel(absRoot, absLP)
-			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			realRoot, err1 := filepath.EvalSymlinks(absRoot)
+			realLP, err2 := filepath.EvalSymlinks(absLP)
+			if err1 != nil || err2 != nil {
+				return "", false, fmt.Errorf("安全保护：无法解析本地封面源真实路径")
+			}
+			rel, rerr := filepath.Rel(realRoot, realLP)
+			if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				return "", false, fmt.Errorf("安全保护：本地封面源路径越出存储根目录")
 			}
-			lp = absLP
+			lp = realLP
 		}
 		srcURL = lp
 		protoWhitelist = "file"

@@ -37,12 +37,14 @@ type Scheduler struct {
 	mu          sync.Mutex
 	started     bool
 	stopped     bool
-	cron        *cron.Cron
-	watchCancel context.CancelFunc
-	watchWG     *sync.WaitGroup
-	ctx         context.Context
-	cancel      context.CancelFunc
-	subHooks    *SubscriptionHooks
+	cron             *cron.Cron
+	watchCancel      context.CancelFunc
+	watchWG          *sync.WaitGroup
+	drainingCronDone <-chan struct{}
+	drainingWG       <-chan struct{}
+	ctx              context.Context
+	cancel           context.CancelFunc
+	subHooks         *SubscriptionHooks
 }
 
 // SetSubscriptionHooks registers subscription scheduler callbacks and must be followed by Reload/Start.
@@ -99,19 +101,21 @@ func (s *Scheduler) Start(parent context.Context) error {
 
 // Pause temporarily stops active Cron jobs (waiting up to 3s for in-flight callbacks)
 // and stops watchers during maintenance/restore without marking the Scheduler permanently stopped,
-// so Reload() rebuilds and resumes scheduling cleanly.
-func (s *Scheduler) Pause() {
+// returning an error if in-flight work has not drained so callers never overwrite SQLite concurrently.
+func (s *Scheduler) Pause() error {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
 	s.mu.Lock()
 	if !s.started || s.stopped {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
 	oldCron := s.cron
+	prevCronDone := s.drainingCronDone
+	prevWGDone := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
 	s.cron = nil
@@ -120,28 +124,79 @@ func (s *Scheduler) Pause() {
 	if oldCancel != nil {
 		oldCancel()
 	}
+
+	var cronDone <-chan struct{}
 	if oldCron != nil {
-		done := oldCron.Stop()
+		cronDone = oldCron.Stop().Done()
+	} else {
+		cronDone = prevCronDone
+	}
+	var wgDone <-chan struct{}
+	if oldWG != nil {
+		ch := make(chan struct{})
+		go func() {
+			oldWG.Wait()
+			close(ch)
+		}()
+		wgDone = ch
+	} else {
+		wgDone = prevWGDone
+	}
+
+	cronTimedOut := false
+	if cronDone != nil {
 		t := time.NewTimer(3 * time.Second)
 		select {
-		case <-done.Done():
+		case <-cronDone:
+			cronDone = nil
 		case <-t.C:
+			cronTimedOut = true
 		}
 		t.Stop()
 	}
-	if oldWG != nil {
-		wgDone := make(chan struct{})
-		go func() {
-			oldWG.Wait()
-			close(wgDone)
-		}()
+	wgTimedOut := false
+	if wgDone != nil {
 		t := time.NewTimer(3 * time.Second)
 		select {
 		case <-wgDone:
+			wgDone = nil
 		case <-t.C:
+			wgTimedOut = true
 		}
 		t.Stop()
 	}
+
+	s.mu.Lock()
+	s.drainingCronDone = cronDone
+	s.drainingWG = wgDone
+	s.mu.Unlock()
+
+	if cronTimedOut || wgTimedOut {
+		return errors.New("调度器仍有在途任务未排空，已中止恢复以防并发写库")
+	}
+	return nil
+}
+
+// ScheduleResumeAfterDrain waits asynchronously for draining jobs from a timed-out Pause
+// and then calls Reload once so the scheduler resumes cleanly without spawning a concurrent generation.
+func (s *Scheduler) ScheduleResumeAfterDrain() {
+	s.mu.Lock()
+	cd := s.drainingCronDone
+	wd := s.drainingWG
+	s.mu.Unlock()
+	if cd == nil && wd == nil {
+		go func() { _ = s.Reload() }()
+		return
+	}
+	go func() {
+		if cd != nil {
+			<-cd
+		}
+		if wd != nil {
+			<-wd
+		}
+		_ = s.Reload()
+	}()
 }
 
 // Reload refreshes all active Cron jobs and watchers (no-op before Start or after Stop).
@@ -156,12 +211,45 @@ func (s *Scheduler) Reload() error {
 	}
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
+	drainCron := s.drainingCronDone
+	drainWG := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
 	s.mu.Unlock()
 
 	if oldCancel != nil {
 		oldCancel()
+	}
+	// Never start a second cron generation while a paused generation is still draining.
+	if drainCron != nil {
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-drainCron:
+			s.mu.Lock()
+			if s.drainingCronDone == drainCron {
+				s.drainingCronDone = nil
+			}
+			s.mu.Unlock()
+		case <-t.C:
+			t.Stop()
+			return errors.New("旧调度周期尚未排空，暂缓重启新调度实例")
+		}
+		t.Stop()
+	}
+	if drainWG != nil {
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-drainWG:
+			s.mu.Lock()
+			if s.drainingWG == drainWG {
+				s.drainingWG = nil
+			}
+			s.mu.Unlock()
+		case <-t.C:
+			t.Stop()
+			return errors.New("旧监听协程尚未排空，暂缓重启新调度实例")
+		}
+		t.Stop()
 	}
 	// Wait for the previous watcher generation outside s.mu with a bounded timeout
 	// so hung SMB/NFS/FUSE mounts never stall HTTP mutations forever.

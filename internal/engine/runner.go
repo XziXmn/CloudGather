@@ -828,6 +828,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	maxRetries := sys.MaxRetries
 	if maxRetries < 0 {
 		maxRetries = 0
+	} else if maxRetries > 20 {
+		maxRetries = 20
 	}
 
 	// Step 1: File backup sync module (supports copy / atomic hardlink / symlink + worker pool + retries + due_at queue).

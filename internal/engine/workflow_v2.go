@@ -181,6 +181,8 @@ func (r *Runner) executeWorkflowV2(
 	maxRetries := sys.MaxRetries
 	if maxRetries < 0 {
 		maxRetries = 0
+	} else if maxRetries > 20 {
+		maxRetries = 20
 	}
 
 	var prevOut *store.WorkflowEndpoint

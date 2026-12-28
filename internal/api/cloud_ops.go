@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path"
@@ -155,6 +157,21 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "当前构建未启用 123 云盘认证模块"})
 		return
 	}
+	if sid := strings.TrimSpace(in.StorageID); sid != "" {
+		cur, gerr := s.DB.GetStorage(sid, true)
+		if gerr != nil {
+			if errors.Is(gerr, sql.ErrNoRows) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "目标存储不存在"})
+				return
+			}
+			writeResult(w, nil, gerr)
+			return
+		}
+		if cur.DriverType != "pan123" && cur.DriverType != "pan123_oauth" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标存储并非 123 云盘，已拒绝覆写凭据"})
+			return
+		}
+	}
 	res, err := prov.LoginPassword(r.Context(), in.Username, in.Password, in.Extra)
 	if err != nil {
 		writeResult(w, nil, err)
@@ -245,6 +262,21 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if sid := strings.TrimSpace(in.StorageID); sid != "" {
+		cur, gerr := s.DB.GetStorage(sid, true)
+		if gerr != nil {
+			if errors.Is(gerr, sql.ErrNoRows) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "目标存储不存在"})
+				return
+			}
+			writeResult(w, nil, gerr)
+			return
+		}
+		if cur.DriverType != "guangya" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标存储并非光鸭云盘，已拒绝覆写凭据"})
+			return
+		}
+	}
 	res, err := prov.VerifySMSLogin(r.Context(), in.Phone, in.Code, extra)
 	if err != nil {
 		writeResult(w, nil, err)
@@ -296,6 +328,22 @@ func (s *Server) execStorageOfflineDelete(ctx context.Context, req offlineDelete
 	if strings.TrimSpace(req.StorageID) == "" || len(req.TaskIDs) == 0 {
 		return fmt.Errorf("storageId 和 taskIds 不能为空")
 	}
+	dedup := make([]string, 0, len(req.TaskIDs))
+	seen := make(map[string]bool, len(req.TaskIDs))
+	for _, tid := range req.TaskIDs {
+		tid = strings.TrimSpace(tid)
+		if tid == "" || seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		dedup = append(dedup, tid)
+	}
+	if len(dedup) == 0 {
+		return fmt.Errorf("taskIds 不能为空")
+	}
+	if len(dedup) > 500 {
+		return fmt.Errorf("单次批量删除离线任务最多支持 500 项（当前 %d 项）", len(dedup))
+	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
 		return err
@@ -304,7 +352,7 @@ func (s *Server) execStorageOfflineDelete(ctx context.Context, req offlineDelete
 	if !ok || !storage.CapabilitiesOf(drv).CanOffline {
 		return storage.ErrNotSupported
 	}
-	return od.DeleteOfflineTask(ctx, req.TaskIDs, req.DeleteFiles)
+	return od.DeleteOfflineTask(ctx, dedup, req.DeleteFiles)
 }
 
 func (s *Server) handleStorageOfflineResolve(w http.ResponseWriter, r *http.Request, storageID string) {
@@ -750,7 +798,7 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 			}
 		}
 	}
-	rc2, sz2, err := srcDrv.OpenRead(ctx, req.SrcPath)
+	rc2, sz2, err := srcDrv.OpenRead(ctx, normSrcPath)
 	if err != nil {
 		return nil, err
 	}

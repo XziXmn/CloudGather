@@ -55,6 +55,7 @@ type Engine struct {
 	cascadeTimers      map[string]*time.Timer
 	cascadeDebounce    time.Duration
 	drainMu            sync.Mutex
+	drainGen           uint64
 	stopMu             sync.RWMutex
 	stopped            bool
 	permanentlyStopped bool
@@ -203,6 +204,8 @@ func (e *Engine) StopWithContext(ctx context.Context) {
 func (e *Engine) DrainAndReset() error {
 	e.drainMu.Lock()
 	defer e.drainMu.Unlock()
+	e.drainGen++
+	myGen := e.drainGen
 
 	e.stopMu.Lock()
 	if e.permanentlyStopped {
@@ -233,6 +236,24 @@ func (e *Engine) DrainAndReset() error {
 	case <-done:
 		timer.Stop()
 	case <-timer.C:
+		go func(gen uint64, waitDone <-chan struct{}) {
+			<-waitDone
+			e.drainMu.Lock()
+			defer e.drainMu.Unlock()
+			if e.drainGen != gen {
+				return
+			}
+			e.ingestMu.Lock()
+			e.ingestSeeds = make(map[string][]Candidate)
+			e.ingestActive = make(map[string]uint64)
+			e.ingestMu.Unlock()
+			e.stopMu.Lock()
+			if !e.permanentlyStopped {
+				e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
+				e.stopped = false
+			}
+			e.stopMu.Unlock()
+		}(myGen, done)
 		return errors.New("订阅引擎仍有在途任务未排空，已中止恢复以防并发写库")
 	}
 
@@ -834,7 +855,7 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 		}
 		_, drv, dstRel, err := e.resolveTargetStorage(s, src.SourceType)
 		if err != nil {
-			errs = append(errs, "老源缺少可用存储："+err.Error())
+			errs = append(errs, "老源缺少可用存储："+engine.SanitizeErrForLog(err))
 			continue
 		}
 		sd, ok := drv.(storage.ShareDriver)
@@ -843,7 +864,7 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 		}
 		ref, err := sd.ParseShareURL(src.SourceURL, src.PassCode)
 		if err != nil {
-			_ = e.db.UpdateSubscriptionSourceState(src.ID, "expired", src.SnapshotJSON, src.FailCount+1, now, src.LastNewItemAt, err.Error())
+			_ = e.db.UpdateSubscriptionSourceState(src.ID, "expired", src.SnapshotJSON, src.FailCount+1, now, src.LastNewItemAt, engine.SanitizeErrForLog(err))
 			continue
 		}
 		res, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 2000})
@@ -855,8 +876,9 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 			} else if errors.Is(err, storage.ErrShareExpired) || fails >= 2 {
 				newStatus = "expired"
 			}
-			_ = e.db.UpdateSubscriptionSourceState(src.ID, newStatus, src.SnapshotJSON, fails, now, src.LastNewItemAt, err.Error())
-			errs = append(errs, fmt.Sprintf("老源失败(%s): %v", src.SourceType, err))
+			sanErr := engine.SanitizeErrForLog(err)
+			_ = e.db.UpdateSubscriptionSourceState(src.ID, newStatus, src.SnapshotJSON, fails, now, src.LastNewItemAt, sanErr)
+			errs = append(errs, fmt.Sprintf("老源失败(%s): %s", src.SourceType, sanErr))
 			if newStatus == "expired" {
 				e.notifyFn(ctx, notify.Event{
 					Type:  "source_expired",
@@ -1793,7 +1815,7 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 				}
 				cmu.Lock()
 				if perr != nil {
-					sum.Errors = append(sum.Errors, p.Name()+": "+perr.Error())
+					sum.Errors = append(sum.Errors, p.Name()+": "+engine.SanitizeErrForLog(perr))
 				}
 				allCands = append(allCands, res...)
 				cmu.Unlock()
@@ -1831,12 +1853,13 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 			stored, _, _ := e.persistCandidate(best, "approved", "高置信度自动匹配")
 			best.ID = stored.ID
 			if err := e.executeCandidate(ctx, s, best, epMap); err != nil {
-				sum.Errors = append(sum.Errors, err.Error())
+				sanErr := engine.SanitizeErrForLog(err)
+				sum.Errors = append(sum.Errors, sanErr)
 				if errors.Is(err, storage.ErrShareChannelNotConfigured) {
 					_ = e.db.UpdateCandidateDecision(stored.ID, "pending_approval", "目标存储未配置分享转存通道")
 					sum.QueuedApproval++
 				} else {
-					_ = e.db.UpdateCandidateDecision(stored.ID, "failed", err.Error())
+					_ = e.db.UpdateCandidateDecision(stored.ID, "failed", sanErr)
 				}
 			} else {
 				_ = e.db.UpdateCandidateDecision(stored.ID, "executed", "自动执行成功")
@@ -1890,7 +1913,7 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 		nextStatus = "completed"
 		_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
 	}
-	lastErr := strings.Join(sum.Errors, "；")
+	lastErr := store.SanitizeURLSecrets(strings.Join(sum.Errors, "；"))
 	_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, nowStr, sum.NextCheckAt, lastErr)
 	if alertMissing {
 		e.notifyFn(ctx, notify.Event{
@@ -2536,7 +2559,7 @@ func (e *Engine) SearchAllSources(ctx context.Context, q SearchQuery) ([]Candida
 			}
 			mu.Lock()
 			if err != nil {
-				errs = append(errs, prov.Name()+": "+err.Error())
+				errs = append(errs, prov.Name()+": "+engine.SanitizeErrForLog(err))
 			}
 			all = append(all, res...)
 			mu.Unlock()

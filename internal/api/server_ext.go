@@ -464,7 +464,10 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 	s.restoreMu.Lock()
 	defer s.restoreMu.Unlock()
 	if s.Scheduler != nil {
-		s.Scheduler.Pause()
+		if err := s.Scheduler.Pause(); err != nil {
+			s.Scheduler.ScheduleResumeAfterDrain()
+			return store.BackupSnapshot{}, err
+		}
 	}
 	if s.WebhookDisp != nil {
 		s.WebhookDisp.ResetPending()
@@ -584,10 +587,10 @@ func (s *Server) registerExtendedBusOps() {
 					if prev != nil {
 						isAllowedSameURL := func(prevVal, nextVal string) bool {
 							nv := strings.TrimSpace(nextVal)
-							if nv == "" {
-								return true
-							}
 							pv := strings.TrimSpace(prevVal)
+							if nv == "" {
+								return pv == ""
+							}
 							if pv == "" {
 								return false
 							}
@@ -766,6 +769,23 @@ func (s *Server) registerExtendedBusOps() {
 			if len(in.Paths) == 0 {
 				return nil, fmt.Errorf("待移动路径列表不能为空")
 			}
+			dedup := make([]string, 0, len(in.Paths))
+			seen := make(map[string]bool, len(in.Paths))
+			for _, rawPath := range in.Paths {
+				tp := strings.TrimSpace(rawPath)
+				if tp == "" || seen[tp] {
+					continue
+				}
+				seen[tp] = true
+				dedup = append(dedup, tp)
+			}
+			if len(dedup) == 0 {
+				return nil, fmt.Errorf("待移动路径列表不能为空")
+			}
+			if len(dedup) > 500 {
+				return nil, fmt.Errorf("单次批量移动最多支持 500 项（当前 %d 项）", len(dedup))
+			}
+			in.Paths = dedup
 			cleanDst, err := storage.ValidateRemotePath(in.DstDir, true)
 			if err != nil {
 				return nil, err
@@ -814,6 +834,23 @@ func (s *Server) registerExtendedBusOps() {
 			if err := storage.ValidateRemovePaths(in.Paths); err != nil {
 				return nil, err
 			}
+			dedupRm := make([]string, 0, len(in.Paths))
+			seenRm := make(map[string]bool, len(in.Paths))
+			for _, rawPath := range in.Paths {
+				tp := strings.TrimSpace(rawPath)
+				if tp == "" || seenRm[tp] {
+					continue
+				}
+				seenRm[tp] = true
+				dedupRm = append(dedupRm, tp)
+			}
+			if len(dedupRm) == 0 {
+				return nil, fmt.Errorf("待删除路径列表不能为空")
+			}
+			if len(dedupRm) > 500 {
+				return nil, fmt.Errorf("单次批量删除最多支持 500 项（当前 %d 项）", len(dedupRm))
+			}
+			in.Paths = dedupRm
 			drv, err := s.openDriverByID(in.StorageID)
 			if err != nil {
 				return nil, err
@@ -969,9 +1006,12 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "pipeline.rewrite_strm", Domain: "pipeline", Summary: "批量替换任务 STRM 文件内容（支持一键撤销）", Perm: bus.PermClean,
+		ID: "pipeline.rewrite_strm", Domain: "pipeline", Summary: "批量替换任务 STRM 文件内容（支持一键撤销）", Perm: bus.PermClean, HumanOnly: true,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id","find","replace"],"properties":{"id":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			if p.Kind != "human" {
+				return nil, fmt.Errorf("安全保护：批量替换 STRM 内容仅限人类管理员在 Web 端操作")
+			}
 			var in struct{ ID, Find, Replace string }
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -1129,6 +1169,7 @@ func (s *Server) registerExtendedBusOps() {
 						prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
 						prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
 						prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
+						prevCfg["aiModel"] = sysCur.MetaAIModel
 					}
 					if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
 						return nil, err
@@ -1257,6 +1298,9 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			ok, hash, err := engine.VerifyBackupInDir(s.DB, filepath.Join(s.DataDir, "backups"), in.ID)
+			if err == nil {
+				_ = s.DB.UpdateBackupVerified(in.ID, ok)
+			}
 			return map[string]any{"ok": ok, "sha256": hash}, err
 		},
 	})
@@ -1392,6 +1436,10 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(mergedRaw, &in); err != nil {
 				s.settingsMu.Unlock()
 				return nil, err
+			}
+			if in.MaxRetries < 0 || in.MaxRetries > 20 {
+				s.settingsMu.Unlock()
+				return nil, fmt.Errorf("失败重试次数 maxRetries 必须在 0 到 20 之间")
 			}
 			err = s.DB.SaveSystemSettings(in)
 			s.settingsMu.Unlock()

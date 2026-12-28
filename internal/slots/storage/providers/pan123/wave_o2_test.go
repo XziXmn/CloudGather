@@ -40,12 +40,12 @@ func TestWaveO2Pan123TokenIsolationAndIdempotency(t *testing.T) {
 
 func TestWaveO2Pan123SignedURLTTLAndSchemeValidation(t *testing.T) {
 	pastTS := time.Now().Add(-10 * time.Second).Unix()
-	if ttl := computeSignedURLTTL(fmt.Sprintf("https://cdn.example.com/a.mkv?t=%d", pastTS), 10*time.Minute); ttl != 0 {
-		t.Fatalf("expected ttl=0 for expired link, got %v", ttl)
+	if ttl := computeSignedURLTTL(fmt.Sprintf("https://cdn.example.com/a.mkv?t=%d", pastTS), 10*time.Minute); ttl >= 0 {
+		t.Fatalf("expected negative (non-cacheable) ttl for expired link, got %v", ttl)
 	}
 	soonTS := time.Now().Add(30 * time.Second).Unix()
-	if ttl := computeSignedURLTTL(fmt.Sprintf("https://cdn.example.com/a.mkv?e=%d", soonTS), 10*time.Minute); ttl != 0 {
-		t.Fatalf("expected ttl=0 for imminent (<60s) link, got %v", ttl)
+	if ttl := computeSignedURLTTL(fmt.Sprintf("https://cdn.example.com/a.mkv?e=%d", soonTS), 10*time.Minute); ttl >= 0 {
+		t.Fatalf("expected negative (non-cacheable) ttl for imminent (<60s) link, got %v", ttl)
 	}
 	freshTS := time.Now().Add(5 * time.Minute).Unix()
 	if ttl := computeSignedURLTTL(fmt.Sprintf("https://cdn.example.com/a.mkv?t=%d", freshTS), 10*time.Minute); ttl <= 0 {

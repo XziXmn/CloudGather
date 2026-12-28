@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
 	"github.com/XziXmn/CloudGather/v2/internal/engine"
@@ -25,10 +27,95 @@ type Server struct {
 	db            *store.DB
 	statsProvider func() any
 	version       string
+	httpSem       chan struct{}
+	authFailMu    sync.Mutex
+	authFails     map[string][]time.Time
+	rpcTimeout    time.Duration
 }
 
+const (
+	defaultMCPHTTPConcurrency = 16
+	defaultMCPAuthFailWindow  = time.Minute
+	defaultMCPAuthFailMax     = 20
+	defaultMCPAuthFailMaxIPs  = 2048
+	defaultMCPRPCTimeout      = 60 * time.Second
+)
+
 func NewServer(reg *bus.Registry, db *store.DB) *Server {
-	return &Server{bus: reg, db: db, version: "2.0.0"}
+	return &Server{
+		bus:        reg,
+		db:         db,
+		version:    "2.0.0",
+		httpSem:    make(chan struct{}, defaultMCPHTTPConcurrency),
+		authFails:  make(map[string][]time.Time),
+		rpcTimeout: defaultMCPRPCTimeout,
+	}
+}
+
+func (s *Server) pruneAuthFailsLocked(ip string, now time.Time) []time.Time {
+	cutoff := now.Add(-defaultMCPAuthFailWindow)
+	arr := s.authFails[ip]
+	if len(arr) == 0 {
+		return nil
+	}
+	keep := arr[:0]
+	for _, ts := range arr {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	if len(keep) == 0 {
+		delete(s.authFails, ip)
+		return nil
+	}
+	s.authFails[ip] = keep
+	return keep
+}
+
+func (s *Server) isAuthRateLimited(ip string, now time.Time) bool {
+	s.authFailMu.Lock()
+	defer s.authFailMu.Unlock()
+	if s.authFails == nil {
+		return false
+	}
+	return len(s.pruneAuthFailsLocked(ip, now)) >= defaultMCPAuthFailMax
+}
+
+func (s *Server) recordAuthFailure(ip string, now time.Time) {
+	s.authFailMu.Lock()
+	defer s.authFailMu.Unlock()
+	if s.authFails == nil {
+		s.authFails = make(map[string][]time.Time)
+	}
+	if len(s.authFails) >= defaultMCPAuthFailMaxIPs {
+		for k := range s.authFails {
+			s.pruneAuthFailsLocked(k, now)
+		}
+		if len(s.authFails) >= defaultMCPAuthFailMaxIPs {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, arr := range s.authFails {
+				ts := time.Time{}
+				if len(arr) > 0 {
+					ts = arr[len(arr)-1]
+				}
+				if oldestKey == "" || ts.Before(oldestTS) {
+					oldestKey, oldestTS = k, ts
+				}
+			}
+			if oldestKey != "" {
+				delete(s.authFails, oldestKey)
+			}
+		}
+	}
+	cur := s.pruneAuthFailsLocked(ip, now)
+	s.authFails[ip] = append(cur, now)
+}
+
+func (s *Server) clearAuthFailure(ip string) {
+	s.authFailMu.Lock()
+	delete(s.authFails, ip)
+	s.authFailMu.Unlock()
 }
 
 // SetVersion injects the host application version reported in MCP initialize.
@@ -111,6 +198,10 @@ func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []b
 		}
 		resps := make([]json.RawMessage, 0, len(batch))
 		for _, item := range batch {
+			if ctx.Err() != nil {
+				resps = append(resps, marshalRPCError(nil, -32000, "request timeout or cancelled"))
+				break
+			}
 			if out := s.handleSingleRPC(ctx, p, item); len(out) > 0 {
 				resps = append(resps, out)
 			}
@@ -402,7 +493,7 @@ func (s *Server) readResource(uri string) (any, error) {
 				"sourceSites":         sub.SourceSites,
 				"searchIntervalHours": sub.SearchIntervalHours,
 				"nextCheckAt":         sub.NextCheckAt,
-				"lastError":           sub.LastError,
+				"lastError":           store.SanitizeURLSecrets(sub.LastError),
 			})
 		}
 		return out, nil
@@ -682,20 +773,44 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "MCP service is disabled", http.StatusForbidden)
 		return
 	}
+	clientIP := r.RemoteAddr
+	if host, _, serr := net.SplitHostPort(r.RemoteAddr); serr == nil && host != "" {
+		clientIP = host
+	}
+	now := time.Now()
+	if s.isAuthRateLimited(clientIP, now) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
+		return
+	}
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
+		s.recordAuthFailure(clientIP, now)
 		http.Error(w, "unauthorized MCP token", http.StatusUnauthorized)
 		return
 	}
 	token := strings.TrimSpace(authHeader[7:])
 	if token == "" {
+		s.recordAuthFailure(clientIP, now)
 		http.Error(w, "unauthorized MCP token", http.StatusUnauthorized)
 		return
 	}
 	client, ok := s.db.AuthenticateMcpToken(token)
 	if !ok {
+		s.recordAuthFailure(clientIP, now)
 		http.Error(w, "unauthorized MCP token", http.StatusUnauthorized)
 		return
+	}
+	s.clearAuthFailure(clientIP)
+	sem := s.httpSem
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "too many concurrent MCP requests", http.StatusTooManyRequests)
+			return
+		}
 	}
 	p := bus.Principal{ID: client.ID, Name: client.Name, Kind: "ai", Perms: client.Perms}
 	if r.ContentLength > 4<<20 {
@@ -713,7 +828,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read error", http.StatusBadRequest)
 		return
 	}
-	resp := s.HandleRPC(r.Context(), p, body)
+	timeout := s.rpcTimeout
+	if timeout <= 0 {
+		timeout = defaultMCPRPCTimeout
+	}
+	rpcCtx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	resp := s.HandleRPC(rpcCtx, p, body)
 	if len(resp) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return

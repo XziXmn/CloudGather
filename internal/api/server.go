@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2005,8 +2006,16 @@ func (s *Server) handleMcpClientDelete(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/v2/mcp/clients/")
+	id := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v2/mcp/clients/"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "客户端 ID 不能为空"})
+		return
+	}
 	if err := s.DB.RevokeMcpClient(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到对应的外部客户端密钥"})
+			return
+		}
 		writeResult(w, nil, err)
 		return
 	}
@@ -2116,6 +2125,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	if in.MaxRetries < 0 || in.MaxRetries > 20 {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "失败重试次数 maxRetries 必须在 0 到 20 之间"})
+		return
+	}
 	in.AdminPassword = strings.TrimSpace(in.AdminPassword)
 	pwChanged := in.AdminPassword != "" && in.AdminPassword != prev.AdminPassword
 	if pwChanged {
@@ -2187,7 +2201,10 @@ func (s *Server) handleAuthQRStart(w http.ResponseWriter, r *http.Request) {
 		Name       string            `json:"name"`
 		Extra      map[string]string `json:"extra"`
 	}
-	_ = readJSONOptional(r, &in)
+	if err := readJSONOptional(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
 	if err := rejectAuthBaseOverride(in.Extra); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -2331,6 +2348,7 @@ func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	_ = s.DB.UpdateBackupVerified(id, ok)
 	writeJSON(w, 200, map[string]any{"ok": ok, "sha256": hash})
 }
 

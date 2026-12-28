@@ -450,6 +450,9 @@ func ParseLocalFileURL(raw string) (string, bool) {
 	if strings.ContainsRune(p, '\x00') {
 		return "", false
 	}
+	if strings.HasPrefix(p, "//") || strings.HasPrefix(p, "/\\") || strings.HasPrefix(p, "\\") {
+		return "", false
+	}
 	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' &&
 		((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && p[2] == ':' {
 		p = p[1:]
@@ -457,7 +460,11 @@ func ParseLocalFileURL(raw string) (string, bool) {
 	if p == "" {
 		return "", false
 	}
-	return filepath.FromSlash(p), true
+	res := filepath.FromSlash(p)
+	if strings.HasPrefix(res, "//") || (runtime.GOOS == "windows" && strings.HasPrefix(res, `\\`)) {
+		return "", false
+	}
+	return res, true
 }
 
 func maxInt64(a, b int64) int64 {

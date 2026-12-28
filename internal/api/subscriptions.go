@@ -35,6 +35,31 @@ var reservedSubIDs = map[string]bool{
 
 var reValidEpisodeGroup = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+func sanitizeCreateSubscriptionRuntime(dst, prev *store.Subscription) {
+	if prev != nil {
+		dst.Status = prev.Status
+		dst.WindowState = prev.WindowState
+		dst.WindowRetryCount = prev.WindowRetryCount
+		dst.LackEpisode = prev.LackEpisode
+		dst.CurrentPriority = prev.CurrentPriority
+		dst.LastCheckAt = prev.LastCheckAt
+		dst.NextCheckAt = prev.NextCheckAt
+		dst.LastError = prev.LastError
+		dst.CreatedAt = prev.CreatedAt
+		return
+	}
+	dst.Status = ""
+	dst.WindowState = ""
+	dst.WindowRetryCount = 0
+	dst.LackEpisode = 0
+	dst.CurrentPriority = 0
+	dst.LastCheckAt = ""
+	dst.NextCheckAt = ""
+	dst.LastError = ""
+	dst.CreatedAt = ""
+	dst.UpdatedAt = ""
+}
+
 func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 	if in.ID != "" {
 		tid := strings.TrimSpace(in.ID)
@@ -131,10 +156,14 @@ func (s *Server) registerSubscriptionBusOps() {
 			var prevPtr *store.Subscription
 			if in.ID != "" {
 				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
+					if p.Kind == "ai" || p.Kind == "mcp" {
+						return nil, fmt.Errorf("安全保护：订阅已存在，请使用 sub.update 修改既有订阅")
+					}
 					cp := prev
 					prevPtr = &cp
 				}
 			}
+			sanitizeCreateSubscriptionRuntime(&in.Subscription, prevPtr)
 			saved, err := s.DB.SaveSubscription(in.Subscription)
 			if err != nil {
 				return nil, err
@@ -481,21 +510,7 @@ func (s *Server) registerSubscriptionBusOps() {
 					break
 				}
 			}
-			if !hasEnabled {
-				exists := false
-				if list, lerr := s.DB.ListTGSourceChannels(false); lerr == nil {
-					for _, ch := range list {
-						if (in.ID != "" && ch.ID == in.ID) || strings.EqualFold(ch.ChatRef, strings.TrimSpace(in.ChatRef)) {
-							exists = true
-							break
-						}
-					}
-				}
-				if !exists {
-					in.Enabled = true
-				}
-			}
-			return s.upsertTGChannelWithUndo(p.Name, p.Kind, in)
+			return s.upsertTGChannelWithUndo(p.Name, p.Kind, in, hasEnabled)
 		},
 	})
 	s.Bus.RegisterRollback("tg.channels.upsert", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
@@ -891,10 +906,14 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 		ruleSet, _ = sub.CompileRuleLayers(picked)
 	}
 	ranked := sub.ScoreAndRankCandidatesWithRules(rankSub, nil, all, ruleSet, item.OriginalLang)
+	safeErrs := make([]string, 0, len(errs))
+	for _, em := range errs {
+		safeErrs = append(safeErrs, store.SanitizeURLSecrets(em))
+	}
 	return map[string]any{
 		"candidates": ranked,
 		"rawCount":   len(all),
-		"errors":     errs,
+		"errors":     safeErrs,
 	}, nil
 }
 
@@ -910,7 +929,7 @@ func (s *Server) retryOfflineJob(ctx context.Context, actor, actorKind, jobID st
 	return created, err
 }
 
-func (s *Server) upsertTGChannelWithUndo(actor, actorKind string, in store.TGSourceChannel) (map[string]any, error) {
+func (s *Server) upsertTGChannelWithUndo(actor, actorKind string, in store.TGSourceChannel, hasEnabled bool) (map[string]any, error) {
 	existing, _ := s.DB.ListTGSourceChannels(false)
 	var prevPtr *store.TGSourceChannel
 	for i := range existing {
@@ -919,6 +938,22 @@ func (s *Server) upsertTGChannelWithUndo(actor, actorKind string, in store.TGSou
 			prevPtr = &cp
 			break
 		}
+	}
+	if prevPtr != nil {
+		if !hasEnabled {
+			in.Enabled = prevPtr.Enabled
+		}
+		in.ID = prevPtr.ID
+		in.LastCursorISO = prevPtr.LastCursorISO
+		in.LastCheckedAt = prevPtr.LastCheckedAt
+		in.LastError = prevPtr.LastError
+	} else {
+		if !hasEnabled {
+			in.Enabled = true
+		}
+		in.LastCursorISO = ""
+		in.LastCheckedAt = ""
+		in.LastError = ""
 	}
 	saved, err := s.DB.UpsertTGSourceChannel(in)
 	if err != nil {
@@ -1041,6 +1076,23 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (st
 	if len(req.FileIDs) == 0 {
 		return storage.ShareSaveResult{}, fmt.Errorf("fileIds 不能为空")
 	}
+	dedup := make([]string, 0, len(req.FileIDs))
+	seen := make(map[string]bool, len(req.FileIDs))
+	for _, fid := range req.FileIDs {
+		fid = strings.TrimSpace(fid)
+		if fid == "" || seen[fid] {
+			continue
+		}
+		seen[fid] = true
+		dedup = append(dedup, fid)
+	}
+	if len(dedup) == 0 {
+		return storage.ShareSaveResult{}, fmt.Errorf("fileIds 不能为空")
+	}
+	if len(dedup) > 500 {
+		return storage.ShareSaveResult{}, fmt.Errorf("单次批量转存最多支持 500 个文件（当前 %d 个）", len(dedup))
+	}
+	req.FileIDs = dedup
 	if hasDotDotSegment(req.DstDirRel) {
 		return storage.ShareSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
@@ -1104,6 +1156,14 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 	if strings.TrimSpace(req.NewName) != "" {
 		if err := storage.ValidateSafeFilename(req.NewName); err != nil {
 			return storage.OfflineTask{}, err
+		}
+	}
+	if len(req.FileIndexes) > 500 {
+		return storage.OfflineTask{}, fmt.Errorf("单次离线任务最多选择 500 个子文件（当前 %d 个）", len(req.FileIndexes))
+	}
+	for _, idx := range req.FileIndexes {
+		if idx < 0 {
+			return storage.OfflineTask{}, fmt.Errorf("离线子文件索引不能为负数：%d", idx)
 		}
 	}
 	drv, err := s.openDriverByID(req.StorageID)
@@ -1181,6 +1241,7 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 				prevPtr = &cp
 			}
 		}
+		sanitizeCreateSubscriptionRuntime(&in.Subscription, prevPtr)
 		saved, err := s.DB.SaveSubscription(in.Subscription)
 		if err != nil {
 			writeResult(w, nil, err)
@@ -1278,7 +1339,10 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 			Keyword        string `json:"keyword"`
 			Limit          int    `json:"limit"`
 		}
-		_ = readJSONOptional(r, &in)
+		if err := readJSONOptional(r, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+			return
+		}
 		res, err := s.searchSubscriptionSources(r.Context(), in.SubscriptionID, in.Keyword, in.Limit)
 		writeResult(w, res, err)
 		return
@@ -1288,7 +1352,10 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 	if len(parts) == 3 && parts[0] == "candidates" && r.Method == http.MethodPost {
 		candID := parts[1]
 		var in struct{ Note string `json:"note"` }
-		_ = readJSONOptional(r, &in)
+		if err := readJSONOptional(r, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+			return
+		}
 		switch parts[2] {
 		case "approve":
 			if err := s.SubEngine.ApproveCandidate(r.Context(), candID, in.Note); err != nil {
@@ -1419,7 +1486,10 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 				Keyword string `json:"keyword"`
 				Limit   int    `json:"limit"`
 			}
-			_ = readJSONOptional(r, &in)
+			if err := readJSONOptional(r, &in); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+				return
+			}
 			res, err := s.searchSubscriptionSources(r.Context(), id, in.Keyword, in.Limit)
 			writeResult(w, res, err)
 		case "offline-jobs":
@@ -1444,7 +1514,10 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 			var in struct {
 				ArchiveRemove bool `json:"archiveRemove"`
 			}
-			_ = readJSONOptional(r, &in)
+			if err := readJSONOptional(r, &in); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+				return
+			}
 			res, err := s.completeSubscription(id, in.ArchiveRemove, "我", "human")
 			writeResult(w, res, err)
 		default:
@@ -1469,7 +1542,10 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		var in struct{ Note string `json:"note"` }
-		_ = readJSONOptional(r, &in)
+		if err := readJSONOptional(r, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+			return
+		}
 		switch parts[3] {
 		case "approve":
 			if err := s.SubEngine.ApproveCandidate(r.Context(), candID, in.Note); err != nil {
@@ -1500,12 +1576,27 @@ func (s *Server) handleTGChannels(w http.ResponseWriter, r *http.Request) {
 		res, err := s.DB.ListTGSourceChannels(onlyEnabled)
 		writeResult(w, res, err)
 	case http.MethodPost, http.MethodPut:
-		var in store.TGSourceChannel
-		if err := readJSON(r, &in); err != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
 			writeResult(w, nil, err)
 			return
 		}
-		res, err := s.upsertTGChannelWithUndo("我", "human", in)
+		var in store.TGSourceChannel
+		if err := json.Unmarshal(rawBody, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+			return
+		}
+		var rawFields map[string]json.RawMessage
+		_ = json.Unmarshal(rawBody, &rawFields)
+		hasEnabled := false
+		for k := range rawFields {
+			if strings.EqualFold(k, "enabled") {
+				hasEnabled = true
+				break
+			}
+		}
+		res, err := s.upsertTGChannelWithUndo("我", "human", in, hasEnabled)
 		writeResult(w, res, err)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)

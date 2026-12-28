@@ -891,6 +891,10 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 		if err != nil {
 			return "", err
 		}
+		if ttl < 0 {
+			// Driver explicitly marked this signed URL as expired/imminent and non-cacheable.
+			return directURL, nil
+		}
 		cacheTTL := time.Duration(float64(ttl) * 0.7)
 		if cacheTTL <= 0 {
 			cacheTTL = 3 * time.Minute

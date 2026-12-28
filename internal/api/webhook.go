@@ -798,6 +798,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 								return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "STRM 文件指向其他存储（" + parts[0] + "），已拦截删除"}
 							}
 							fid := strings.Split(parts[1], "?")[0]
+							fid = strings.Split(fid, "/")[0]
 							if unesc, uerr := url.PathUnescape(fid); uerr == nil {
 								fid = unesc
 							}
@@ -1117,7 +1118,7 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 }
 
 func readSafeFirstLineLimited(p string, maxBytes int64) (string, bool) {
-	if strings.Contains(p, "..") {
+	if hasDotDotSegment(p) {
 		return "", false
 	}
 	info, err := os.Lstat(p)

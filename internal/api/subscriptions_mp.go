@@ -833,8 +833,13 @@ func (s *Server) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Request, parts []string) bool {
 	switch parts[0] {
 	case "batch":
-		if len(parts) != 1 || r.Method != http.MethodPost {
-			return false
+		if len(parts) != 1 {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到订阅批处理接口"})
+			return true
+		}
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
 		}
 		var in struct {
 			IDs    []string `json:"ids"`
@@ -849,7 +854,11 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 		return true
 
 	case "history":
-		if len(parts) == 1 && r.Method == http.MethodGet {
+		if len(parts) == 1 {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
 			q := r.URL.Query()
 			limit, _ := strconv.Atoi(q.Get("limit"))
 			offset, _ := strconv.Atoi(q.Get("offset"))
@@ -857,7 +866,11 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			writeResult(w, res, err)
 			return true
 		}
-		if len(parts) == 2 && r.Method == http.MethodDelete {
+		if len(parts) == 2 {
+			if r.Method != http.MethodDelete {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
 			err := s.DB.DeleteSubscriptionHistory(parts[1])
 			if errors.Is(err, sql.ErrNoRows) {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该订阅历史记录"})
@@ -869,16 +882,22 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			writeResult(w, map[string]any{"deleted": parts[1]}, err)
 			return true
 		}
-		if len(parts) == 3 && parts[2] == "resubscribe" && r.Method == http.MethodPost {
+		if len(parts) == 3 && parts[2] == "resubscribe" {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
 			res, err := s.resubscribeFromHistory(r.Context(), "我", "human", parts[1])
 			writeResult(w, res, err)
 			return true
 		}
-		return false
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到订阅历史接口"})
+		return true
 
 	case "defaults":
 		if len(parts) != 1 {
-			return false
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到订阅默认配置接口"})
+			return true
 		}
 		switch r.Method {
 		case http.MethodGet:
@@ -927,7 +946,11 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			}
 			return true
 		}
-		if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
+		if len(parts) == 2 && parts[1] == "test" {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
 			var in struct {
 				Title      string   `json:"title"`
 				RuleString string   `json:"ruleString"`
@@ -942,7 +965,11 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			writeResult(w, res, err)
 			return true
 		}
-		if len(parts) == 2 && r.Method == http.MethodDelete {
+		if len(parts) == 2 {
+			if r.Method != http.MethodDelete {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
 			aid, err := s.deleteFilterRuleGroupWithUndo(parts[1], "我", "human")
 			if errors.Is(err, sql.ErrNoRows) {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该规则组"})
@@ -951,17 +978,27 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			writeResult(w, map[string]any{"deleted": parts[1], "auditId": aid}, err)
 			return true
 		}
-		return false
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到规则组接口"})
+		return true
 
 	case "providers":
-		if len(parts) == 1 && r.Method == http.MethodGet {
-			writeJSON(w, 200, s.SubEngine.ListProviders(r.Context()))
+		if len(parts) != 1 {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到检索源接口"})
 			return true
 		}
-		return false
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
+		}
+		writeJSON(w, 200, s.SubEngine.ListProviders(r.Context()))
+		return true
 
 	case "tmdb":
-		if len(parts) == 3 && parts[2] == "episode-groups" && r.Method == http.MethodGet {
+		if len(parts) == 3 && parts[2] == "episode-groups" {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
 			tid, err := strconv.Atoi(parts[1])
 			if err != nil || tid <= 0 {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tmdbId 无效"})
@@ -972,14 +1009,16 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			writeResult(w, res, err)
 			return true
 		}
-		return false
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到 TMDB 接口"})
+		return true
 
 	case "poster-proxy":
-		if len(parts) == 1 {
-			s.handlePosterProxy(w, r)
+		if len(parts) != 1 {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到海报代理接口"})
 			return true
 		}
-		return false
+		s.handlePosterProxy(w, r)
+		return true
 	}
 	return false
 }

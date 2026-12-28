@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -142,7 +143,7 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 					return strings.TrimRight(strings.TrimSpace(strings.ToLower(u)), "/")
 				}
 				hostChanged := normOrigin(prev.Config.Host) != normOrigin(s.Config.Host) ||
-					(normOrigin(prev.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != normOrigin(prev.Config.PublicURL))
+					(normOrigin(s.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != normOrigin(prev.Config.PublicURL))
 				if !hostChanged {
 					if isRedactedPlaceholder(s.Config.Password) {
 						s.Config.Password = prev.Config.Password
@@ -1248,9 +1249,11 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		newBangumiTok = strings.TrimSpace(strDefault(cfg["bangumiToken"], ""))
 		newFanartKey = strings.TrimSpace(strDefault(cfg["fanartApiKey"], ""))
 		newLang = strings.TrimSpace(strDefault(cfg["lang"], ""))
-		if _, ok := cfg["proxyUrl"]; ok {
-			hasProxyField = true
-			newProxy = strings.TrimSpace(strDefault(cfg["proxyUrl"], ""))
+		if rawProxy, ok := cfg["proxyUrl"]; ok {
+			if s, isStr := rawProxy.(string); isStr {
+				hasProxyField = true
+				newProxy = strings.TrimSpace(s)
+			}
 		}
 		clean := make(map[string]any, len(cfg))
 		for k, v := range cfg {
@@ -1262,13 +1265,17 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		cfg = clean
 	} else if id == "ext_zh" {
 		newAIKey = strings.TrimSpace(strDefault(cfg["aiApiKey"], ""))
-		if _, ok := cfg["aiBaseUrl"]; ok {
-			hasAIBase = true
-			newAIBase = strings.TrimSpace(strDefault(cfg["aiBaseUrl"], ""))
+		if rawAIBase, ok := cfg["aiBaseUrl"]; ok {
+			if s, isStr := rawAIBase.(string); isStr {
+				hasAIBase = true
+				newAIBase = strings.TrimSpace(s)
+			}
 		}
-		if _, ok := cfg["aiModel"]; ok {
-			hasAIModel = true
-			newAIModel = strings.TrimSpace(strDefault(cfg["aiModel"], ""))
+		if rawAIModel, ok := cfg["aiModel"]; ok {
+			if s, isStr := rawAIModel.(string); isStr {
+				hasAIModel = true
+				newAIModel = strings.TrimSpace(s)
+			}
 		}
 		clean := make(map[string]any, len(cfg))
 		for k, v := range cfg {
@@ -1684,13 +1691,21 @@ func (d *DB) AuthenticateMcpToken(rawKey string) (McpClient, bool) {
 }
 
 func (d *DB) RevokeMcpClient(id string) error {
-	_, err := d.sql.Exec(`DELETE FROM mcp_clients WHERE id=?`, id)
-	if err == nil {
-		d.mcpUsageMu.Lock()
-		delete(d.mcpUsage, id)
-		d.mcpUsageMu.Unlock()
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("client id 不能为空")
 	}
-	return err
+	res, err := d.sql.Exec(`DELETE FROM mcp_clients WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, aerr := res.RowsAffected(); aerr == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	d.mcpUsageMu.Lock()
+	delete(d.mcpUsage, id)
+	d.mcpUsageMu.Unlock()
+	return nil
 }
 
 /* ---------------- Audit & UndoJournal (No Approval Queue) ---------------- */
@@ -1798,10 +1813,16 @@ func (d *DB) PruneOldRecords() {
 	auditCutoff := now.AddDate(0, 0, -90).Format(time.RFC3339)
 	undoPayloadCutoff := now.AddDate(0, 0, -7).Format(time.RFC3339)
 
-	deleteBatched := func(query string, args ...any) {
+	execLogged := func(label, query string, args ...any) {
+		if _, err := d.sql.Exec(query, args...); err != nil {
+			log.Printf("[store] PruneOldRecords 裁剪失败 (%s): %v", label, err)
+		}
+	}
+	deleteBatched := func(label, query string, args ...any) {
 		for i := 0; i < 20; i++ {
 			res, err := d.sql.Exec(query, args...)
 			if err != nil {
+				log.Printf("[store] PruneOldRecords 裁剪失败 (%s): %v", label, err)
 				return
 			}
 			if n, _ := res.RowsAffected(); n < 1000 {
@@ -1810,20 +1831,22 @@ func (d *DB) PruneOldRecords() {
 		}
 	}
 
-	deleteBatched(`DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE created_at < ? LIMIT 1000)`, logCutoff)
-	deleteBatched(`DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE id < (SELECT id FROM run_logs ORDER BY id DESC LIMIT 1 OFFSET 9999) LIMIT 1000)`)
-	deleteBatched(`DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500) LIMIT 1000)`, queueCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed','pending_approval','needs_ai_review') AND updated_at < ?`, queueCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ?`, queueCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM subscription_history WHERE id NOT IN (SELECT id FROM subscription_history ORDER BY archived_at DESC LIMIT 500)`)
-	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
-	deleteBatched(`DELETE FROM metadata_cache WHERE cache_key IN (SELECT cache_key FROM metadata_cache WHERE expires_at <= ? LIMIT 1000)`, now.Format(time.RFC3339))
+	deleteBatched("run_logs_age", `DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE created_at < ? LIMIT 1000)`, logCutoff)
+	deleteBatched("run_logs_cap", `DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE id < (SELECT id FROM run_logs ORDER BY id DESC LIMIT 1 OFFSET 9999) LIMIT 1000)`)
+	deleteBatched("runs", `DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500) LIMIT 1000)`, queueCutoff)
+	execLogged("deletion_queue", `DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
+	execLogged("subscription_candidates", `DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ?`, queueCutoff)
+	execLogged("subscription_offline_jobs", `DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ?`, queueCutoff)
+	execLogged("subscription_history", `DELETE FROM subscription_history WHERE id NOT IN (SELECT id FROM subscription_history ORDER BY completed_at DESC, rowid DESC LIMIT 500)`)
+	execLogged("undo_journal_payload", `UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
+	execLogged("audit_logs", `DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
+	execLogged("undo_journal", `DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
+	deleteBatched("metadata_cache", `DELETE FROM metadata_cache WHERE cache_key IN (SELECT cache_key FROM metadata_cache WHERE expires_at <= ? LIMIT 1000)`, now.Format(time.RFC3339))
 
 	d.pruneOldBackups(maxRetainedBackups)
-	_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	if _, err := d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		log.Printf("[store] PruneOldRecords checkpoint 失败: %v", err)
+	}
 }
 
 /* ---------------- Persistent Metadata Cache ---------------- */
@@ -1972,4 +1995,9 @@ func (d *DB) GetBackupByID(id string) (BackupSnapshot, error) {
 	b.Verified = v != 0
 	b.Size = FormatBytes(b.SizeByte)
 	return b, err
+}
+
+func (d *DB) UpdateBackupVerified(id string, verified bool) error {
+	_, err := d.sql.Exec(`UPDATE backups SET verified=? WHERE id=?`, boolInt(verified), id)
+	return err
 }

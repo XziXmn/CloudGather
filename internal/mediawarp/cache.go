@@ -597,6 +597,7 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	if needEvict {
 		if c.evicting.Load() {
 			c.needReEvict.Store(true)
+			c.scheduleReEvict(diskEvictMinInterval)
 		} else {
 			go c.evictDiskIfNeeded()
 		}
