@@ -180,6 +180,7 @@ export function SettingsView() {
     setSettingsTab,
     storages,
     setStorages,
+    storageCapabilities,
     tasks,
     openNewStorage,
     openEditStorage,
@@ -190,6 +191,12 @@ export function SettingsView() {
     setMediaWarpStats,
     hasAdminPass,
     setHasAdminPass,
+    hasTgBridgeToken,
+    setHasTgBridgeToken,
+    hasTgIngestSecret,
+    setHasTgIngestSecret,
+    hasNotifyTgToken,
+    setHasNotifyTgToken,
     backendOnline,
     appVersion,
     configPath,
@@ -316,6 +323,15 @@ export function SettingsView() {
   const [mediaMinSizeMb, setMediaMinSizeMb] = useState(String(systemSettings.mediaMinSizeMb ?? 0))
   const [copyExtsText, setCopyExtsText] = useState((systemSettings.copyExts || ['srt', 'ass', 'ssa', 'vtt', 'jpg', 'jpeg', 'png', 'webp', 'nfo']).join(', '))
   const [urlEncodeGlobal, setUrlEncodeGlobal] = useState(Boolean(systemSettings.urlEncode ?? true))
+  const [tgBridgeUrl, setTgBridgeUrl] = useState(String(systemSettings.tgBridgeUrl ?? ''))
+  const [tgBridgeTokenDraft, setTgBridgeTokenDraft] = useState('')
+  const [tgIngestSecretDraft, setTgIngestSecretDraft] = useState('')
+  const [hgemeScriptPath, setHgemeScriptPath] = useState(String(systemSettings.hgemeScriptPath ?? ''))
+  const [notifyWebhookUrl, setNotifyWebhookUrl] = useState(String(systemSettings.notifyWebhookUrl ?? ''))
+  const [notifyMuseUrl, setNotifyMuseUrl] = useState(String(systemSettings.notifyMuseUrl ?? ''))
+  const [notifyMuseChatId, setNotifyMuseChatId] = useState(String(systemSettings.notifyMuseChatId ?? ''))
+  const [notifyTgBotTokenDraft, setNotifyTgBotTokenDraft] = useState('')
+  const [notifyTgChatId, setNotifyTgChatId] = useState(String(systemSettings.notifyTgChatId ?? ''))
 
   // Gracefully redirect legacy 'metadata' settings tab now moved to Plugins
   React.useEffect(() => {
@@ -346,6 +362,12 @@ export function SettingsView() {
     setDefMaxDeletePct(String(systemSettings.defaultMaxDeletePct ?? 30))
     setDefMinFileCount(String(systemSettings.defaultMinFileCount ?? 100))
     setDefGraceRuns(String(systemSettings.defaultGraceRuns ?? 3))
+    setTgBridgeUrl(String(systemSettings.tgBridgeUrl ?? ''))
+    setHgemeScriptPath(String(systemSettings.hgemeScriptPath ?? ''))
+    setNotifyWebhookUrl(String(systemSettings.notifyWebhookUrl ?? ''))
+    setNotifyMuseUrl(String(systemSettings.notifyMuseUrl ?? ''))
+    setNotifyMuseChatId(String(systemSettings.notifyMuseChatId ?? ''))
+    setNotifyTgChatId(String(systemSettings.notifyTgChatId ?? ''))
   }, [systemSettings])
 
   React.useEffect(() => {
@@ -600,6 +622,33 @@ export function SettingsView() {
                       </div>
                       <KProgress value={s.usedPct} tone={s.status === 'offline' || s.usedPct > 70 ? 'warning' : 'primary'} />
                     </div>
+                    {(() => {
+                      const caps = storageCapabilities[s.id]
+                      if (!caps) return null
+                      const badges: Array<{ label: string; highlight?: boolean }> = []
+                      if (caps.canWrite) badges.push({ label: '读写' })
+                      if (caps.canShare) badges.push({ label: '分享转存', highlight: true })
+                      if (caps.canOffline) badges.push({ label: '磁力离线', highlight: true })
+                      if (caps.canRapidUpload) badges.push({ label: '秒传探测' })
+                      if (badges.length === 0) badges.push({ label: '只读' })
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {badges.map(b => (
+                            <span
+                              key={b.label}
+                              className={cn(
+                                'rounded-md border px-1.5 py-0.5 text-[11px] font-medium',
+                                b.highlight
+                                  ? 'border-primary/30 bg-primary-soft primary-text'
+                                  : 'border-border bg-subtle text-muted-foreground',
+                              )}
+                            >
+                              {b.label}
+                            </span>
+                          ))}
+                        </div>
+                      )
+                    })()}
                     <div className="flex items-center justify-end gap-1.5 pt-0.5" onClick={e => e.stopPropagation()}>
                       <KButton
                         variant="outline"
@@ -1673,86 +1722,200 @@ export function SettingsView() {
           )}
 
           {settingsTab === 'general' && (
-            <div className="soft-card space-y-4 p-5">
-              <div>
-                <h2 className="text-[15.5px] font-semibold text-foreground">常规运行设置</h2>
-                <p className="mt-0.5 text-[12.5px] text-muted-foreground">管理全局调度开关、失败重试与并发限制。</p>
-              </div>
-              <div>
-                <SwitchRow
-                  title="后台计划调度总开关"
-                  desc="关闭后立即暂停全部定时任务，仍可手动触发"
-                  checked={schedulerRunning}
-                  onCheckedChange={async v => {
-                    const prev = schedulerRunning
-                    setSchedulerRunning(v)
-                    if (backendOnline) {
-                      try {
-                        setSystemSettings(await api.saveSettings({ schedulerRunning: v }))
-                        toast.success(v ? '已恢复后台计划调度' : '已暂停后台计划调度')
-                      } catch (e: any) {
-                        setSchedulerRunning(prev)
-                        toast.error(e.message)
-                      }
-                    } else {
-                      toast.success(v ? '已恢复后台计划调度' : '已暂停后台计划调度')
-                    }
-                  }}
-                />
-                <SwitchRow title="可复核自动清源总开关" desc="控制延迟清理队列是否自动执行到期删除" checked={globalCleanup} onCheckedChange={setGlobalCleanup} />
-              </div>
-              <div className="h-px bg-border" />
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">失败自动重试 (0–10)</label>
-                  <KInput type="number" min={0} max={10} value={maxRetries} onChange={e => setMaxRetries(e.target.value)} className="num" />
+            <div className="space-y-4">
+              <div className="soft-card space-y-4 p-5">
+                <div>
+                  <h2 className="text-[15.5px] font-semibold text-foreground">常规运行设置</h2>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">管理全局调度开关、失败重试与并发限制。</p>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">最大并发存储 (1–4)</label>
-                  <KInput type="number" min={1} max={4} value={maxStorages} onChange={e => setMaxStorages(e.target.value)} className="num" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">最大并发任务</label>
-                  <KInput type="number" min={1} max={12} value={maxTasks} onChange={e => setMaxTasks(e.target.value)} className="num" />
-                </div>
-              </div>
-              <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
-                <button
-                  type="button"
-                  onClick={() => { setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
-                  className="rounded text-[12px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
-                >
-                  网络代理与 TMDB/Bangumi 密钥请在 <span className="primary-text underline-offset-2 hover:underline">插件 → 媒体刮削</span> 中配置
-                </button>
-                <KButton
-                  variant="primary"
-                  size="sm"
-                  disabled={savingSection === 'general'}
-                  onClick={async () => {
-                    const patch = {
-                      schedulerRunning,
-                      globalCleanup,
-                      maxRetries: Math.max(0, Math.min(10, Number(maxRetries) || 0)),
-                      maxStorages: Math.max(1, Math.min(4, Number(maxStorages) || 1)),
-                      maxTasks: Math.max(1, Math.min(12, Number(maxTasks) || 1)),
-                    }
-                    setSavingSection('general')
-                    try {
+                <div>
+                  <SwitchRow
+                    title="后台计划调度总开关"
+                    desc="关闭后立即暂停全部定时任务，仍可手动触发"
+                    checked={schedulerRunning}
+                    onCheckedChange={async v => {
+                      const prev = schedulerRunning
+                      setSchedulerRunning(v)
                       if (backendOnline) {
-                        setSystemSettings(await api.saveSettings(patch))
+                        try {
+                          setSystemSettings(await api.saveSettings({ schedulerRunning: v }))
+                          toast.success(v ? '已恢复后台计划调度' : '已暂停后台计划调度')
+                        } catch (e: any) {
+                          setSchedulerRunning(prev)
+                          toast.error(e.message)
+                        }
                       } else {
-                        setSystemSettings({ ...systemSettings, ...patch })
+                        toast.success(v ? '已恢复后台计划调度' : '已暂停后台计划调度')
                       }
-                      toast.success('常规设置已保存')
-                    } catch (e: any) {
-                      toast.error(e.message)
-                    } finally {
-                      setSavingSection(null)
-                    }
-                  }}
-                >
-                  {savingSection === 'general' ? '保存中...' : '保存常规设置'}
-                </KButton>
+                    }}
+                  />
+                  <SwitchRow title="可复核自动清源总开关" desc="控制延迟清理队列是否自动执行到期删除" checked={globalCleanup} onCheckedChange={setGlobalCleanup} />
+                </div>
+                <div className="h-px bg-border" />
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">失败自动重试 (0–10)</label>
+                    <KInput type="number" min={0} max={10} value={maxRetries} onChange={e => setMaxRetries(e.target.value)} className="num" />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">最大并发存储 (1–4)</label>
+                    <KInput type="number" min={1} max={4} value={maxStorages} onChange={e => setMaxStorages(e.target.value)} className="num" />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">最大并发任务</label>
+                    <KInput type="number" min={1} max={12} value={maxTasks} onChange={e => setMaxTasks(e.target.value)} className="num" />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => { setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
+                    className="rounded text-[12px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                  >
+                    网络代理与 TMDB/Bangumi 密钥请在 <span className="primary-text underline-offset-2 hover:underline">插件 → 媒体刮削</span> 中配置
+                  </button>
+                  <KButton
+                    variant="primary"
+                    size="sm"
+                    disabled={savingSection === 'general'}
+                    onClick={async () => {
+                      const patch = {
+                        schedulerRunning,
+                        globalCleanup,
+                        maxRetries: Math.max(0, Math.min(10, Number(maxRetries) || 0)),
+                        maxStorages: Math.max(1, Math.min(4, Number(maxStorages) || 1)),
+                        maxTasks: Math.max(1, Math.min(12, Number(maxTasks) || 1)),
+                      }
+                      setSavingSection('general')
+                      try {
+                        if (backendOnline) {
+                          setSystemSettings(await api.saveSettings(patch))
+                        } else {
+                          setSystemSettings({ ...systemSettings, ...patch })
+                        }
+                        toast.success('常规设置已保存')
+                      } catch (e: any) {
+                        toast.error(e.message)
+                      } finally {
+                        setSavingSection(null)
+                      }
+                    }}
+                  >
+                    {savingSection === 'general' ? '保存中...' : '保存常规设置'}
+                  </KButton>
+                </div>
+              </div>
+
+              <div className="soft-card space-y-4 p-5">
+                <div>
+                  <h2 className="text-[15.5px] font-semibold text-foreground">订阅寻源与静默通知</h2>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+                    配置腾讯云 TG 搜索桥接、家宽 hgeme 脚本路径与出站静默通知；仅在新集到账、48h 缺集、待裁决、老源失效、凭据告警与反爬熔断 6 类事件触发通知。
+                  </p>
+                </div>
+                <div className="space-y-3">
+                  <div className="text-[13px] font-medium text-foreground">TG 桥接与本地寻源</div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">TG 搜索桥接地址（tgBridgeUrl）</label>
+                      <KInput className="font-mono text-[12px]" value={tgBridgeUrl} onChange={e => setTgBridgeUrl(e.target.value)} placeholder="http://100.64.0.10:19090" />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">TG 桥接密钥（tgBridgeToken）</label>
+                      <KInput
+                        type="password"
+                        value={tgBridgeTokenDraft}
+                        onChange={e => setTgBridgeTokenDraft(e.target.value)}
+                        placeholder={hasTgBridgeToken ? '已配置，留空保持不变' : '留空不校验或首次填写'}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">TG Push 独立密钥（tgIngestSecret）</label>
+                      <KInput
+                        type="password"
+                        value={tgIngestSecretDraft}
+                        onChange={e => setTgIngestSecretDraft(e.target.value)}
+                        placeholder={hasTgIngestSecret ? '已配置，留空保持不变' : '用于 /api/v2/subscriptions/ingest/tg'}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">家宽 hgeme 脚本路径</label>
+                      <KInput className="font-mono text-[12px]" value={hgemeScriptPath} onChange={e => setHgemeScriptPath(e.target.value)} placeholder="/opt/scripts/hgeme_search.py" />
+                    </div>
+                  </div>
+                </div>
+                <div className="h-px bg-border" />
+                <div className="space-y-3">
+                  <div className="text-[13px] font-medium text-foreground">出站静默通知通道</div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1 sm:col-span-2">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">通用 Webhook 地址（notifyWebhookUrl）</label>
+                      <KInput className="font-mono text-[12px]" value={notifyWebhookUrl} onChange={e => setNotifyWebhookUrl(e.target.value)} placeholder="https://api.day.app/... 或其他 JSON POST 地址" />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Muse 侧聊地址（notifyMuseUrl）</label>
+                      <KInput className="font-mono text-[12px]" value={notifyMuseUrl} onChange={e => setNotifyMuseUrl(e.target.value)} placeholder="http://100.64.0.10:8788/api/push" />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Muse 会话 ID（notifyMuseChatId）</label>
+                      <KInput className="font-mono text-[12px]" value={notifyMuseChatId} onChange={e => setNotifyMuseChatId(e.target.value)} placeholder="chat_id" />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Telegram Bot Token（notifyTgBotToken）</label>
+                      <KInput
+                        type="password"
+                        value={notifyTgBotTokenDraft}
+                        onChange={e => setNotifyTgBotTokenDraft(e.target.value)}
+                        placeholder={hasNotifyTgToken ? '已配置，留空保持不变' : '可选，留空不启用'}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Telegram 目标 Chat ID（notifyTgChatId）</label>
+                      <KInput className="font-mono text-[12px]" value={notifyTgChatId} onChange={e => setNotifyTgChatId(e.target.value)} placeholder="-100xxxxxxxxxx" />
+                    </div>
+                  </div>
+                </div>
+                <div className="flex justify-end border-t border-border/70 pt-3">
+                  <KButton
+                    variant="primary"
+                    size="sm"
+                    disabled={savingSection === 'sub_notify'}
+                    onClick={async () => {
+                      const patch: Record<string, any> = {
+                        tgBridgeUrl: tgBridgeUrl.trim(),
+                        hgemeScriptPath: hgemeScriptPath.trim(),
+                        notifyWebhookUrl: notifyWebhookUrl.trim(),
+                        notifyMuseUrl: notifyMuseUrl.trim(),
+                        notifyMuseChatId: notifyMuseChatId.trim(),
+                        notifyTgChatId: notifyTgChatId.trim(),
+                      }
+                      if (tgBridgeTokenDraft.trim()) patch.tgBridgeToken = tgBridgeTokenDraft.trim()
+                      if (tgIngestSecretDraft.trim()) patch.tgIngestSecret = tgIngestSecretDraft.trim()
+                      if (notifyTgBotTokenDraft.trim()) patch.notifyTgBotToken = notifyTgBotTokenDraft.trim()
+                      setSavingSection('sub_notify')
+                      try {
+                        if (backendOnline) {
+                          setSystemSettings(await api.saveSettings(patch))
+                        } else {
+                          setSystemSettings({ ...systemSettings, ...patch })
+                        }
+                        if (tgBridgeTokenDraft.trim()) setHasTgBridgeToken(true)
+                        if (tgIngestSecretDraft.trim()) setHasTgIngestSecret(true)
+                        if (notifyTgBotTokenDraft.trim()) setHasNotifyTgToken(true)
+                        setTgBridgeTokenDraft('')
+                        setTgIngestSecretDraft('')
+                        setNotifyTgBotTokenDraft('')
+                        toast.success('订阅寻源与通知设置已保存')
+                      } catch (e: any) {
+                        toast.error(e.message)
+                      } finally {
+                        setSavingSection(null)
+                      }
+                    }}
+                  >
+                    {savingSection === 'sub_notify' ? '保存中...' : '保存订阅与通知设置'}
+                  </KButton>
+                </div>
               </div>
             </div>
           )}

@@ -137,6 +137,160 @@ export interface MediaAssetRow {
   detail?: string
 }
 
+export interface StorageCapabilities {
+  canWrite: boolean
+  canShare: boolean
+  canOffline: boolean
+  canQuota: boolean
+  canRapidUpload: boolean
+  mode?: string
+}
+
+export interface SubscriptionItem {
+  id: string
+  title: string
+  aliases: string[]
+  mediaType: 'tv' | 'anime' | 'variety' | 'movie' | string
+  year: number
+  seasonNum: number
+  tmdbId: number
+  bgmId: number
+  imdbId: string
+  primaryStorageId: string
+  primaryDstPath: string
+  secondaryStorageId: string
+  secondaryDstPath: string
+  routingPolicy: 'prefer_primary' | 'match_source_drive' | 'mirror_both' | string
+  linkedPipelineId: string
+  autoMode: 'auto' | 'ask_first' | string
+  zhOnly: boolean
+  minQuality: 'all' | '4k' | '1080p' | '720p' | string
+  minSeeds: number
+  allowUpgrade: boolean
+  scheduleOverrideJson: string
+  status: 'airing' | 'completed' | 'paused' | string
+  windowState: 'UPCOMING' | 'WINDOW_ACTIVE' | 'CAUGHT_UP' | 'MISSING_ALERT' | 'COMPLETED' | string
+  windowRetryCount: number
+  lastCheckAt: string
+  nextCheckAt: string
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SubscriptionSourceItem {
+  id: string
+  subscriptionId: string
+  sourceType: 'share_guangya' | 'share_123' | 'hgeme_detail' | 'magnet_set' | string
+  sourceUrl: string
+  passCode: string
+  label: string
+  snapshotJson: string
+  status: 'active' | 'expired' | 'disabled_self_share' | 'manual_disabled' | string
+  failCount: number
+  lastCheckedAt: string
+  lastNewItemAt: string
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SubscriptionEpisodeItem {
+  id: string
+  subscriptionId: string
+  seasonNum: number
+  episodeNum: number
+  title: string
+  airDate: string
+  status: 'upcoming' | 'missing' | 'offline_pending' | 'saved' | 'verified' | string
+  targetStorageId: string
+  landedPath: string
+  landedFileId: string
+  landedSize: number
+  qualityRank: number
+  hasZhSub: boolean
+  sourceOrigin: string
+  updatedAt: string
+}
+
+export interface SubscriptionCandidateItem {
+  id: string
+  subscriptionId: string
+  fingerprint: string
+  origin: 'old_share' | 'old_detail' | 'tg' | 'hgeme' | string
+  originRef: string
+  kind: 'share_guangya' | 'share_123' | 'magnet' | string
+  title: string
+  url: string
+  passCode: string
+  infoHash: string
+  shareFileIds?: string[]
+  episodes?: number[]
+  hasZhSub?: boolean
+  hasChineseSub?: boolean
+  qualityRank: number
+  sizeBytes: number
+  seeds: number
+  activityLabel: string
+  confidence: number
+  score: number
+  status: 'pending_approval' | 'needs_ai_review' | 'approved' | 'executed' | 'rejected' | 'failed' | string
+  decisionNote: string
+  rawMeta?: Record<string, any>
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface SubscriptionOfflineJobItem {
+  id: string
+  subscriptionId: string
+  candidateId: string
+  storageId: string
+  provider: string
+  remoteTaskId: string
+  magnetUrl: string
+  targetDir: string
+  episodes?: number[]
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'archived' | string
+  progress: number
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TGSourceChannelItem {
+  id: string
+  chatRef: string
+  title: string
+  driveTags: string[]
+  priority: number
+  enabled: boolean
+  lastCursorIso: string
+  lastCheckedAt: string
+  lastError: string
+  updatedAt: string
+}
+
+export interface ProviderHealthItem {
+  name: string
+  healthy: boolean
+  detail?: string
+}
+
+export interface DiscoveryHealthResponse {
+  tg: ProviderHealthItem
+  hgeme: ProviderHealthItem
+  providers: ProviderHealthItem[]
+}
+
+export interface SubscriptionDetailResponse {
+  subscription: SubscriptionItem
+  sources: SubscriptionSourceItem[]
+  episodes: SubscriptionEpisodeItem[]
+  candidates: SubscriptionCandidateItem[]
+  offlineJobs: SubscriptionOfflineJobItem[]
+}
+
 async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
   let resp: Response
   try {
@@ -191,6 +345,63 @@ export const api = {
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
   deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}`, { method: 'DELETE' }),
   testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}/test`, { method: 'POST' }),
+  getStorageCapabilities: (id: string) => reqJSON<StorageCapabilities>(`/api/v2/storages/${encodeURIComponent(id)}/capabilities`),
+  listStorageShare: (id: string, body: { url: string; passCode?: string; parentId?: string; maxDepth?: number; maxItems?: number }) =>
+    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', body: JSON.stringify(body) }),
+  saveStorageShare: (id: string, body: { url: string; passCode?: string; fileIds: string[]; dstDirRel: string }) =>
+    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', body: JSON.stringify(body) }),
+  addStorageOffline: (id: string, body: { url: string; dstDirRel: string; newName?: string; fileIndexes?: number[] }) =>
+    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', body: JSON.stringify(body) }),
+  listStorageOfflineTasks: (id: string, page = 1, pageSize = 50) =>
+    reqJSON<{ tasks: any[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
+
+  // AI-native subscriptions & TG discovery pool
+  listSubscriptions: () => reqJSON<SubscriptionItem[]>('/api/v2/subscriptions'),
+  getSubscription: (id: string) => reqJSON<SubscriptionDetailResponse>(`/api/v2/subscriptions/${encodeURIComponent(id)}`),
+  createSubscription: (body: Partial<SubscriptionItem> & { syncSchedule?: boolean }) =>
+    reqJSON<{ subscription: SubscriptionItem; id: string; auditId: string }>('/api/v2/subscriptions', { method: 'POST', body: JSON.stringify(body) }),
+  updateSubscription: (id: string, patch: Partial<SubscriptionItem>) =>
+    reqJSON<{ subscription: SubscriptionItem; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  deleteSubscription: (id: string) =>
+    reqJSON<{ deleted: string; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  pauseSubscription: (id: string) =>
+    reqJSON<SubscriptionItem>(`/api/v2/subscriptions/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
+  resumeSubscription: (id: string) =>
+    reqJSON<SubscriptionItem>(`/api/v2/subscriptions/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  listSubscriptionEpisodes: (id: string) =>
+    reqJSON<SubscriptionEpisodeItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/episodes`),
+  refreshSubscriptionSchedule: (id: string) =>
+    reqJSON<{ subscriptionId: string; episodeCount: number; episodes: SubscriptionEpisodeItem[]; warning?: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/refresh-schedule`, { method: 'POST' }),
+  listSubscriptionSources: (id: string) =>
+    reqJSON<SubscriptionSourceItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources`),
+  bindSubscriptionSource: (id: string, body: { sourceType: string; sourceUrl: string; passCode?: string; label?: string }) =>
+    reqJSON<{ source: SubscriptionSourceItem; id: string; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources`, { method: 'POST', body: JSON.stringify(body) }),
+  unbindSubscriptionSource: (id: string, sourceId: string) =>
+    reqJSON<{ deleted: string; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
+  checkSubscriptionNow: (id: string) =>
+    reqJSON<{ subscriptionId: string; reconciled: number; missingEps?: number[]; oldShareHits: number; newCandidates: number; autoExecuted: number; queuedReview: number; queuedApproval: number; windowState: string; nextCheckAt?: string; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/check`, { method: 'POST' }),
+  listSubscriptionCandidates: (id: string, status?: string) =>
+    reqJSON<SubscriptionCandidateItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/candidates${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  approveSubscriptionCandidate: (subId: string, candId: string, note = '') =>
+    reqJSON<{ ok: boolean; candidateId: string }>(`/api/v2/subscriptions/${encodeURIComponent(subId)}/candidates/${encodeURIComponent(candId)}/approve`, { method: 'POST', body: JSON.stringify({ note }) }),
+  rejectSubscriptionCandidate: (subId: string, candId: string, note = '') =>
+    reqJSON<{ ok: boolean; candidateId: string }>(`/api/v2/subscriptions/${encodeURIComponent(subId)}/candidates/${encodeURIComponent(candId)}/reject`, { method: 'POST', body: JSON.stringify({ note }) }),
+  searchSubscriptionSources: (id: string, keyword = '', limit = 15) =>
+    reqJSON<{ candidates: SubscriptionCandidateItem[]; rawCount: number; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/search`, { method: 'POST', body: JSON.stringify({ keyword, limit }) }),
+  listSubscriptionOfflineJobs: (id: string) =>
+    reqJSON<SubscriptionOfflineJobItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/offline-jobs`),
+  retryOfflineJob: (jobId: string) =>
+    reqJSON<SubscriptionOfflineJobItem>(`/api/v2/subscriptions/offline-jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' }),
+
+  listTGChannels: (onlyEnabled = false) =>
+    reqJSON<TGSourceChannelItem[]>(`/api/v2/tg/channels${onlyEnabled ? '?onlyEnabled=1' : ''}`),
+  upsertTGChannel: (body: Partial<TGSourceChannelItem> & { chatRef: string }) =>
+    reqJSON<{ channel: TGSourceChannelItem; id: string; auditId: string }>('/api/v2/tg/channels', { method: 'POST', body: JSON.stringify(body) }),
+  deleteTGChannel: (id: string) =>
+    reqJSON<{ deleted: string; auditId: string }>(`/api/v2/tg/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  searchTG: (keyword: string, after = '', limit = 20) =>
+    reqJSON<{ candidates: SubscriptionCandidateItem[]; count: number }>('/api/v2/tg/search', { method: 'POST', body: JSON.stringify({ keyword, after, limit }) }),
+  getTGHealth: () => reqJSON<DiscoveryHealthResponse>('/api/v2/tg/health'),
 
   listFiles: (storageId: string, path: string) =>
     reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}`),

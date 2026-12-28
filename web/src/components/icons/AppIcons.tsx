@@ -8,12 +8,17 @@ import {
   IconArrowRight as TArrowRight,
   IconArrowUp as TArrowUp,
   IconArrowsLeftRight as TArrowsLeftRight,
+  IconBell as TBell,
+  IconBolt as TBolt,
   IconBraces as TBraces,
+  IconBrandTelegram as TBrandTelegram,
+  IconCalendarEvent as TCalendarEvent,
   IconCheck as TCheck,
   IconChevronDown as TChevronDown,
   IconChevronRight as TChevronRight,
   IconClock as TClock,
   IconCloudDataConnection as TCloudDataConnection,
+  IconCloudDownload as TCloudDownload,
   IconCloudUpload as TCloudUpload,
   IconCopy as TCopy,
   IconCornerDownRight as TCornerDownRight,
@@ -39,17 +44,20 @@ import {
   IconMovie as TMovie,
   IconPencil as TPencil,
   IconPhoto as TPhoto,
+  IconPlayerPause as TPlayerPause,
   IconPlayerPlay as TPlayerPlay,
   IconPlayerStop as TPlayerStop,
   IconPlug as TPlug,
   IconPlus as TPlus,
   IconPuzzle as TPuzzle,
+  IconRadar as TRadar,
   IconRefresh as TRefresh,
   IconRotate as TRotate,
   IconRoute as TRoute,
   IconSearch as TSearch,
   IconServer as TServer,
   IconSettings as TSettings,
+  IconShare as TShare,
   IconShieldCheck as TShieldCheck,
   IconSubtitles as TSubtitles,
   IconTrash as TTrash,
@@ -97,7 +105,15 @@ export const IconTrash = makeTabler(TTrash)
 export const IconCopy = makeTabler(TCopy)
 export const IconDownload = makeTabler(TDownload)
 export const IconPlay = makeTabler(TPlayerPlay)
+export const IconPause = makeTabler(TPlayerPause)
 export const IconStop = makeTabler(TPlayerStop)
+export const IconCalendar = makeTabler(TCalendarEvent)
+export const IconBell = makeTabler(TBell)
+export const IconTelegram = makeTabler(TBrandTelegram)
+export const IconCloudDownload = makeTabler(TCloudDownload)
+export const IconShare = makeTabler(TShare)
+export const IconBolt = makeTabler(TBolt)
+export const IconRadar = makeTabler(TRadar)
 export const IconUndo = makeTabler(TRotate)
 export const IconRefresh = makeTabler(TRefresh)
 export const IconInfo = makeTabler(TInfoCircle)

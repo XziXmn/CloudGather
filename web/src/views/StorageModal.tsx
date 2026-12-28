@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { IconArrowLeft } from '@/components/icons/AppIcons'
+import { IconArrowLeft, IconChevronDown, IconChevronRight } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { STORAGE_DRIVERS, useApp } from '@/data/store'
 import { api } from '@/lib/api'
@@ -7,7 +7,7 @@ import { KButton, KDialog, KInput, KTabs, SwitchRow } from '@/components/kit/Kit
 import { cn } from '@/lib/utils'
 
 export function StorageModal() {
-  const { storageModal, closeStorageModal, setStorages, backendOnline } = useApp()
+  const { storageModal, closeStorageModal, setStorages, setStorageCapabilities, backendOnline } = useApp()
   const [step, setStep] = useState<'pick' | 'config'>('pick')
   const [driver, setDriver] = useState('openlist')
   const [name, setName] = useState('')
@@ -22,6 +22,19 @@ export function StorageModal() {
   const [extraMode, setExtraMode] = useState('proxy')
   const [mountFile, setMountFile] = useState('.mount_ok')
   const [mountGuard, setMountGuard] = useState(false)
+  // Guangya api_full options
+  const [gyAuthMode, setGyAuthMode] = useState<'openapi_readonly' | 'api_full'>('openapi_readonly')
+  const [gyApiBase, setGyApiBase] = useState('https://api.guangyapan.com')
+  const [gyAccountBase, setGyAccountBase] = useState('https://account.guangyapan.com')
+  const [gyRefreshToken, setGyRefreshToken] = useState('')
+  const [gyClientId, setGyClientId] = useState('')
+  const [gyDeviceId, setGyDeviceId] = useState('')
+  // Pan123 optional share channel options
+  const [p123ShareMode, setP123ShareMode] = useState<'web_token' | 'external_adapter' | 'disabled'>('web_token')
+  const [p123WebToken, setP123WebToken] = useState('')
+  const [p123WebApiBase, setP123WebApiBase] = useState('')
+  const [p123ExternalUrl, setP123ExternalUrl] = useState('')
+  const [p123ShareExpanded, setP123ShareExpanded] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -43,6 +56,18 @@ export function StorageModal() {
       setExtraMode(extra.strm_mode || 'proxy')
       setMountFile(cfg.mount_file || '.mount_ok')
       setMountGuard(Boolean(ed?.mountGuard))
+      setGyAuthMode(extra.auth_mode === 'api_full' ? 'api_full' : 'openapi_readonly')
+      setGyApiBase(extra.api_base || 'https://api.guangyapan.com')
+      setGyAccountBase(extra.account_base || 'https://account.guangyapan.com')
+      setGyRefreshToken('')
+      setGyClientId(extra.client_id || '')
+      setGyDeviceId(extra.device_id || '')
+      const sm = extra.share_mode === 'disabled' || extra.share_mode === 'external_adapter' ? extra.share_mode : 'web_token'
+      setP123ShareMode(sm)
+      setP123WebToken('')
+      setP123WebApiBase(extra.web_api_base || '')
+      setP123ExternalUrl(extra.external_share_url || '')
+      setP123ShareExpanded(Boolean(extra.web_api_base || extra.external_share_url || extra.share_mode))
     }
   }, [storageModal.open, storageModal.editing])
 
@@ -63,8 +88,11 @@ export function StorageModal() {
         return
       }
     } else {
-      const h = host.trim()
-      if (!h || !/^https?:\/\/.+/i.test(h)) {
+      const effectiveHost =
+        driver === 'guangya' && gyAuthMode === 'api_full' && !host.trim()
+          ? (gyApiBase.trim() || 'https://api.guangyapan.com')
+          : host.trim()
+      if (!effectiveHost || !/^https?:\/\/.+/i.test(effectiveHost)) {
         toast.error('请填写以 http:// 或 https:// 开头的有效服务地址')
         return
       }
@@ -98,11 +126,33 @@ export function StorageModal() {
       try {
         const nextExtra: Record<string, any> = {}
         if (driver === 'webdav') nextExtra.strm_mode = extraMode
-        if (driver === 'pan123') {
-          if (clientId.trim()) nextExtra.client_id = clientId.trim()
-          if (clientSecret.trim()) nextExtra.client_secret = clientSecret.trim()
+        if (driver === 'pan123' || driver === 'pan123_oauth') {
+          if (driver === 'pan123') {
+            if (clientId.trim()) nextExtra.client_id = clientId.trim()
+            if (clientSecret.trim()) nextExtra.client_secret = clientSecret.trim()
+          }
+          nextExtra.share_mode = p123ShareMode
+          if (p123WebToken.trim()) nextExtra.web_auth_token = p123WebToken.trim()
+          if (p123WebApiBase.trim()) nextExtra.web_api_base = p123WebApiBase.trim()
+          if (p123ExternalUrl.trim()) nextExtra.external_share_url = p123ExternalUrl.trim()
+        }
+        if (driver === 'guangya') {
+          nextExtra.auth_mode = gyAuthMode
+          if (gyAuthMode === 'api_full') {
+            nextExtra.api_base = gyApiBase.trim() || 'https://api.guangyapan.com'
+            nextExtra.account_base = gyAccountBase.trim() || 'https://account.guangyapan.com'
+            if (gyRefreshToken.trim()) nextExtra.refresh_token = gyRefreshToken.trim()
+            if (gyClientId.trim()) nextExtra.client_id = gyClientId.trim()
+            if (gyDeviceId.trim()) nextExtra.device_id = gyDeviceId.trim()
+          }
         }
         const safeRoot = rootPath.trim() || '/'
+        const savedHost =
+          driver === 'local'
+            ? '本地目录'
+            : driver === 'guangya' && gyAuthMode === 'api_full' && !host.trim()
+              ? (gyApiBase.trim() || 'https://api.guangyapan.com')
+              : host.trim()
         const editing = storageModal.editing
         const payload = {
           id: editing?.id || '',
@@ -115,10 +165,10 @@ export function StorageModal() {
           lastError: editing?.lastError ?? '',
           mountGuard: driver === 'local' ? mountGuard : false,
           rootPath: safeRoot,
-          host: driver === 'local' ? '本地目录' : host.trim(),
+          host: savedHost,
           config: {
             root_path: safeRoot,
-            host: driver === 'local' ? '本地目录' : host.trim(),
+            host: savedHost,
             public_url: driver === 'openlist' ? publicUrl.trim() : '',
             username: driver === 'openlist' || driver === 'webdav' ? user.trim() : '',
             password: driver === 'openlist' || driver === 'webdav' ? password : '',
@@ -129,6 +179,10 @@ export function StorageModal() {
         }
         const saved = await api.saveStorage(payload)
         setStorages(prev => (prev.some(s => s.id === saved.id) ? prev.map(s => (s.id === saved.id ? saved : s)) : [...prev, saved]))
+        try {
+          const caps = await api.getStorageCapabilities(saved.id)
+          setStorageCapabilities(prev => ({ ...prev, [saved.id]: caps }))
+        } catch { /* ignore non-blocking caps refresh */ }
         toast.success('存储连接已保存')
         closeStorageModal()
       } catch (e: any) {
@@ -213,6 +267,17 @@ export function StorageModal() {
                       setExtraMode('proxy')
                       setMountGuard(false)
                       setMountFile('.mount_ok')
+                      setGyAuthMode('openapi_readonly')
+                      setGyApiBase('https://api.guangyapan.com')
+                      setGyAccountBase('https://account.guangyapan.com')
+                      setGyRefreshToken('')
+                      setGyClientId('')
+                      setGyDeviceId('')
+                      setP123ShareMode('web_token')
+                      setP123WebToken('')
+                      setP123WebApiBase('')
+                      setP123ExternalUrl('')
+                      setP123ShareExpanded(false)
                     }
                   }}
                   className={cn(
@@ -250,7 +315,7 @@ export function StorageModal() {
               </div>
             </div>
 
-            {driver !== 'local' && (
+            {driver !== 'local' && !(driver === 'guangya' && gyAuthMode === 'api_full') && (
               <div className="space-y-1">
                 <label className="text-[12.5px] font-medium text-muted-foreground">服务 / 接口地址</label>
                 <KInput
@@ -342,16 +407,136 @@ export function StorageModal() {
               </>
             )}
 
-            {(driver === 'pan123_oauth' || driver === 'guangya') && (
-              <div className="space-y-2">
-                {driver === 'guangya' && (
-                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
-                    光鸭云盘当前为只读模式（支持浏览目录、生成 STRM 与 302 直链播放，不支持上传、重命名与删除）。
+            {driver === 'pan123_oauth' && (
+              <div className="space-y-1">
+                <label className="text-[12.5px] font-medium text-muted-foreground">OAuth AccessToken</label>
+                <KInput type="password" value={token} onChange={e => setToken(e.target.value)} placeholder={storageModal.editing ? '留空保持原有令牌' : '请填写开放平台 AccessToken'} />
+              </div>
+            )}
+
+            {(driver === 'pan123' || driver === 'pan123_oauth') && (
+              <div className="rounded-xl border border-border bg-subtle/60">
+                <button
+                  type="button"
+                  onClick={() => setP123ShareExpanded(v => !v)}
+                  className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[13px] font-medium text-foreground"
+                >
+                  <span>分享转存通道（可选）</span>
+                  {p123ShareExpanded ? (
+                    <IconChevronDown className="h-4 w-4 text-muted-foreground" />
+                  ) : (
+                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
+                  )}
+                </button>
+                {p123ShareExpanded && (
+                  <div className="space-y-3 border-t border-border/75 px-3.5 py-3">
+                    <KTabs
+                      fullWidth
+                      value={p123ShareMode}
+                      onValueChange={v => setP123ShareMode(v as 'web_token' | 'external_adapter' | 'disabled')}
+                      items={[
+                        { value: 'web_token', label: 'Web 令牌（默认）' },
+                        { value: 'external_adapter', label: '外部适配器' },
+                        { value: 'disabled', label: '仅 OpenAPI' },
+                      ]}
+                    />
+                    <p className="text-[11.5px] text-muted-foreground">
+                      未配置 Web 分享令牌时，123 云盘仍支持 OpenAPI 读写、磁力离线与秒传探测；分享转存会自动降级为待确认。
+                    </p>
+                    {p123ShareMode === 'web_token' && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">Web 分享授权令牌</label>
+                          <KInput
+                            type="password"
+                            value={p123WebToken}
+                            onChange={e => setP123WebToken(e.target.value)}
+                            placeholder={storageModal.editing ? '留空保持原有令牌' : '填入 web_auth_token 启用自动转存'}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[12px] font-medium text-muted-foreground">Web API 地址（可选）</label>
+                          <KInput
+                            className="font-mono text-[12px]"
+                            value={p123WebApiBase}
+                            onChange={e => setP123WebApiBase(e.target.value)}
+                            placeholder="留空使用默认接口"
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {p123ShareMode === 'external_adapter' && (
+                      <div className="space-y-1">
+                        <label className="text-[12px] font-medium text-muted-foreground">外部转存适配器地址</label>
+                        <KInput
+                          className="font-mono text-[12px]"
+                          value={p123ExternalUrl}
+                          onChange={e => setP123ExternalUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:9099"
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
+              </div>
+            )}
+
+            {driver === 'guangya' && (
+              <div className="space-y-3">
                 <div className="space-y-1">
-                  <label className="text-[12.5px] font-medium text-muted-foreground">OAuth AccessToken</label>
-                  <KInput type="password" value={token} onChange={e => setToken(e.target.value)} placeholder={storageModal.editing ? '留空保持原有令牌' : '请填写开放平台 AccessToken'} />
+                  <label className="text-[12.5px] font-medium text-muted-foreground">认证与能力模式</label>
+                  <KTabs
+                    fullWidth
+                    value={gyAuthMode}
+                    onValueChange={v => setGyAuthMode(v as 'openapi_readonly' | 'api_full')}
+                    items={[
+                      { value: 'openapi_readonly', label: '只读模式（OpenAPI）' },
+                      { value: 'api_full', label: '全能模式（api_full）' },
+                    ]}
+                  />
+                </div>
+                {gyAuthMode === 'openapi_readonly' ? (
+                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12px] text-muted-foreground">
+                    只读模式支持浏览目录、生成 STRM 与 302 直链播放，不支持写入、分享转存或磁力离线。
+                  </div>
+                ) : (
+                  <div className="space-y-3 rounded-xl border border-border bg-subtle/60 p-3.5">
+                    <div className="text-[12px] text-muted-foreground">
+                      全能模式解锁目录读写、分享转存、磁力离线与秒传探测；未命中秒传绝不自动实传耗流量。
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <label className="text-[12px] font-medium text-muted-foreground">API 地址</label>
+                        <KInput className="font-mono text-[12px]" value={gyApiBase} onChange={e => setGyApiBase(e.target.value)} placeholder="https://api.guangyapan.com" />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[12px] font-medium text-muted-foreground">账号服务地址</label>
+                        <KInput className="font-mono text-[12px]" value={gyAccountBase} onChange={e => setGyAccountBase(e.target.value)} placeholder="https://account.guangyapan.com" />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <label className="text-[12px] font-medium text-muted-foreground">Client ID（可选）</label>
+                        <KInput value={gyClientId} onChange={e => setGyClientId(e.target.value)} placeholder="留空使用默认" />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[12px] font-medium text-muted-foreground">设备 ID（可选）</label>
+                        <KInput value={gyDeviceId} onChange={e => setGyDeviceId(e.target.value)} placeholder="留空自动生成" />
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className={cn('grid grid-cols-1 gap-3', gyAuthMode === 'api_full' && 'sm:grid-cols-2')}>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">AccessToken</label>
+                    <KInput type="password" value={token} onChange={e => setToken(e.target.value)} placeholder={storageModal.editing ? '留空保持原有令牌' : '请填写 AccessToken'} />
+                  </div>
+                  {gyAuthMode === 'api_full' && (
+                    <div className="space-y-1">
+                      <label className="text-[12.5px] font-medium text-muted-foreground">RefreshToken（可选，自动续期）</label>
+                      <KInput type="password" value={gyRefreshToken} onChange={e => setGyRefreshToken(e.target.value)} placeholder={storageModal.editing ? '留空保持原有令牌' : '可选'} />
+                    </div>
+                  )}
                 </div>
               </div>
             )}

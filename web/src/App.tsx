@@ -1,6 +1,7 @@
 import React from 'react'
 import {
   BrandMark,
+  IconCalendar,
   IconFiles,
   IconLogs,
   IconPlugins,
@@ -14,6 +15,7 @@ import { PALETTES, useApp, type RouteId } from '@/data/store'
 import { api } from '@/lib/api'
 import { KButton, KInput } from '@/components/kit/KitPrimitives'
 import { TasksView } from '@/views/TasksView'
+import { SubscriptionsView } from '@/views/SubscriptionsView'
 import { FilesView } from '@/views/FilesView'
 import { PluginsView } from '@/views/PluginsView'
 import { LogsView } from '@/views/LogsView'
@@ -28,6 +30,7 @@ const NAV_ITEMS: Array<{
   Icon: AppIconComponent
 }> = [
   { id: 'tasks', label: '任务', Icon: IconTasks },
+  { id: 'subscriptions', label: '订阅', Icon: IconCalendar },
   { id: 'files', label: '文件', Icon: IconFiles },
   { id: 'plugins', label: '插件', Icon: IconPlugins },
   { id: 'logs', label: '日志', Icon: IconLogs },
@@ -259,6 +262,7 @@ export function App() {
           transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
         >
           {route === 'tasks' && <TasksView />}
+          {route === 'subscriptions' && <SubscriptionsView />}
           {route === 'files' && <FilesView />}
           {route === 'plugins' && <PluginsView />}
           {route === 'logs' && <LogsView />}
@@ -269,7 +273,7 @@ export function App() {
       {/* Mobile Bottom Navigation with safe-area padding */}
       <nav
         aria-label="移动端导航"
-        className="fixed bottom-0 left-0 right-0 z-40 grid grid-cols-5 border-t border-border bg-card pb-[env(safe-area-inset-bottom)] md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 grid grid-cols-6 border-t border-border bg-card pb-[env(safe-area-inset-bottom)] md:hidden"
       >
         {NAV_ITEMS.map(({ id, label, Icon }) => {
           const active = route === id

@@ -1,9 +1,9 @@
 import React, { createContext, useContext, useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { api, type LibraryAuditStats, type MediaAssetRow, type MediaWarpConfig, type MediaWarpStats } from '@/lib/api'
+import { api, type LibraryAuditStats, type MediaAssetRow, type MediaWarpConfig, type MediaWarpStats, type StorageCapabilities, type SubscriptionItem } from '@/lib/api'
 
 export type PaletteId = 'sky' | 'morandi' | 'chinese' | 'dark'
-export type RouteId = 'tasks' | 'files' | 'plugins' | 'logs' | 'settings'
+export type RouteId = 'tasks' | 'subscriptions' | 'files' | 'plugins' | 'logs' | 'settings'
 export type TaskStep = 'backup' | 'strm' | 'metadata' | 'refresh'
 export type TaskModuleType =
   | 'file_sync'
@@ -549,9 +549,9 @@ export const STORAGE_DRIVERS = [
   { id: 'local', name: '本地存储', sub: '支持实时监听与防掉盘保护', auth: 'form' as const },
   { id: 'openlist', name: 'OpenList', sub: '账密自动登录与令牌，转接各类网盘', auth: 'form' as const },
   { id: 'webdav', name: 'WebDAV', sub: '支持代理解析 / 直链模式', auth: 'form' as const },
-  { id: 'pan123_oauth', name: '123 云盘第三方挂载', sub: '官方 OAuth2 授权，免开发者包', auth: 'oauth' as const },
-  { id: 'pan123', name: '123 云盘开发者', sub: 'ClientID+Secret 自动换取 Token', auth: 'oauth' as const },
-  { id: 'guangya', name: '光鸭云盘', sub: 'OAuth 点播直链（只读）', auth: 'oauth' as const },
+  { id: 'pan123_oauth', name: '123 云盘第三方挂载', sub: '支持离线/秒传与可选分享转存', auth: 'oauth' as const },
+  { id: 'pan123', name: '123 云盘开发者', sub: '密钥自动续期，离线/秒传/可选转存', auth: 'oauth' as const },
+  { id: 'guangya', name: '光鸭云盘', sub: '支持只读与 api_full 全能模式（分享/离线/秒传）', auth: 'oauth' as const },
 ]
 
 export const PALETTES: Array<{ id: PaletteId; label: string; desc: string; swatch: string }> = [
@@ -866,6 +866,10 @@ interface AppContextValue {
   setTasks: React.Dispatch<React.SetStateAction<TaskItem[]>>
   storages: StorageConn[]
   setStorages: React.Dispatch<React.SetStateAction<StorageConn[]>>
+  storageCapabilities: Record<string, StorageCapabilities>
+  setStorageCapabilities: React.Dispatch<React.SetStateAction<Record<string, StorageCapabilities>>>
+  subscriptions: SubscriptionItem[]
+  setSubscriptions: React.Dispatch<React.SetStateAction<SubscriptionItem[]>>
   storageName: (id: string) => string
   flowText: (storageId: string, path: string) => string
 
@@ -901,6 +905,12 @@ interface AppContextValue {
   setHasFanartKey: (v: boolean) => void
   hasMetaAiKey: boolean
   setHasMetaAiKey: (v: boolean) => void
+  hasTgBridgeToken: boolean
+  setHasTgBridgeToken: (v: boolean) => void
+  hasTgIngestSecret: boolean
+  setHasTgIngestSecret: (v: boolean) => void
+  hasNotifyTgToken: boolean
+  setHasNotifyTgToken: (v: boolean) => void
   metadataCacheCount: number
   setMetadataCacheCount: (v: number) => void
   mediaAssets: MediaAssetRow[]
@@ -964,6 +974,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [tasks, setTasks] = useState<TaskItem[]>(initialTasks)
   const [storages, setStorages] = useState<StorageConn[]>(initialStorages)
+  const [storageCapabilities, setStorageCapabilities] = useState<Record<string, StorageCapabilities>>({
+    st_local: { canWrite: true, canShare: false, canOffline: false, canQuota: false, canRapidUpload: false },
+    st_123: { canWrite: true, canShare: false, canOffline: true, canQuota: true, canRapidUpload: true, mode: 'openapi_only' },
+    st_guangya: { canWrite: false, canShare: false, canOffline: false, canQuota: false, canRapidUpload: false, mode: 'openapi_readonly' },
+  })
+  const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>([
+    {
+      id: 'sub_demo_1',
+      title: '葬送的芙莉莲',
+      aliases: ['Frieren'],
+      mediaType: 'anime',
+      year: 2023,
+      seasonNum: 1,
+      tmdbId: 209867,
+      bgmId: 400602,
+      imdbId: '',
+      primaryStorageId: 'st_123',
+      primaryDstPath: '/追番/葬送的芙莉莲/Season 01',
+      secondaryStorageId: '',
+      secondaryDstPath: '',
+      routingPolicy: 'prefer_primary',
+      linkedPipelineId: 't2',
+      autoMode: 'auto',
+      zhOnly: true,
+      minQuality: '1080p',
+      minSeeds: 5,
+      allowUpgrade: false,
+      scheduleOverrideJson: '{}',
+      status: 'airing',
+      windowState: 'UPCOMING',
+      windowRetryCount: 0,
+      lastCheckAt: '',
+      nextCheckAt: '',
+      lastError: '',
+      createdAt: '',
+      updatedAt: '',
+    },
+  ])
   const [filesTree, setFilesTree] = useState<Record<string, FileEntry[]>>(initialFilesTree)
   const [extensions, setExtensions] = useState<ExtensionItem[]>(initialExtensions)
   const [webhookToken, setWebhookToken] = useState('wh_9f3c2a7d1e5b8840')
@@ -1072,6 +1120,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [hasBangumiToken, setHasBangumiToken] = useState(false)
   const [hasFanartKey, setHasFanartKey] = useState(false)
   const [hasMetaAiKey, setHasMetaAiKey] = useState(false)
+  const [hasTgBridgeToken, setHasTgBridgeToken] = useState(false)
+  const [hasTgIngestSecret, setHasTgIngestSecret] = useState(false)
+  const [hasNotifyTgToken, setHasNotifyTgToken] = useState(false)
   const [metadataCacheCount, setMetadataCacheCount] = useState(0)
   const [moduleCatalog, setModuleCatalog] = useState<ModuleDef[]>(MODULE_CATALOG)
   const [sampleUrl, setSampleUrl] = useState('')
@@ -1129,6 +1180,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (Array.isArray(data.modules) && data.modules.length > 0) setModuleCatalog(data.modules)
         if (data.sampleUrl) setSampleUrl(String(data.sampleUrl))
         if (Array.isArray(data.storages)) setStorages(data.storages)
+        if (data.storageCapabilities && typeof data.storageCapabilities === 'object') {
+          setStorageCapabilities(data.storageCapabilities as Record<string, StorageCapabilities>)
+        }
+        if (Array.isArray(data.subscriptions)) setSubscriptions(data.subscriptions)
         if (Array.isArray(data.pipelines)) setTasks(data.pipelines.map(normalizePipeline))
         if (Array.isArray(data.plugins)) setExtensions(data.plugins)
         if (Array.isArray(data.runs)) setRuns(data.runs)
@@ -1151,6 +1206,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (typeof data.hasBangumiToken === 'boolean') setHasBangumiToken(data.hasBangumiToken)
         if (typeof data.hasFanartKey === 'boolean') setHasFanartKey(data.hasFanartKey)
         if (typeof data.hasMetaAiKey === 'boolean') setHasMetaAiKey(data.hasMetaAiKey)
+        if (typeof data.hasTgBridgeToken === 'boolean') setHasTgBridgeToken(data.hasTgBridgeToken)
+        if (typeof data.hasTgIngestSecret === 'boolean') setHasTgIngestSecret(data.hasTgIngestSecret)
+        if (typeof data.hasNotifyTgToken === 'boolean') setHasNotifyTgToken(data.hasNotifyTgToken)
         if (typeof data.metadataCacheCount === 'number') setMetadataCacheCount(data.metadataCacheCount)
         if (Array.isArray(data.assets)) {
           setMediaAssets(data.assets)
@@ -1183,6 +1241,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 .then(fresh => {
                   if (Array.isArray(fresh.pipelines)) setTasks(fresh.pipelines.map(normalizePipeline))
                   if (Array.isArray(fresh.runs)) setRuns(fresh.runs)
+                  if (Array.isArray(fresh.subscriptions)) setSubscriptions(fresh.subscriptions)
+                  if (fresh.storageCapabilities && typeof fresh.storageCapabilities === 'object') {
+                    setStorageCapabilities(fresh.storageCapabilities as Record<string, StorageCapabilities>)
+                  }
                 })
                 .catch(() => {})
             }
@@ -1197,6 +1259,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   if (line.id && prev.some(x => x.id === line.id)) return prev
                   return [line, ...prev].slice(0, 200)
                 })
+              }
+            } catch { /* ignore */ }
+          })
+          es.addEventListener('subscription', evt => {
+            try {
+              const parsed = JSON.parse((evt as MessageEvent).data)
+              const subItem = parsed?.data
+              if (!subItem?.id) return
+              if (subItem.deleted) {
+                setSubscriptions(prev => prev.filter(x => x.id !== subItem.id))
+              } else {
+                setSubscriptions(prev =>
+                  prev.some(x => x.id === subItem.id)
+                    ? prev.map(x => (x.id === subItem.id ? { ...x, ...subItem } : x))
+                    : [subItem as SubscriptionItem, ...prev],
+                )
               }
             } catch { /* ignore */ }
           })
@@ -1353,6 +1431,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         emptyDemo, setEmptyDemo,
         tasks, setTasks,
         storages, setStorages,
+        storageCapabilities, setStorageCapabilities,
+        subscriptions, setSubscriptions,
         storageName, flowText,
         filesTree, setFilesTree,
         extensions, setExtensions,
@@ -1368,6 +1448,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         hasBangumiToken, setHasBangumiToken,
         hasFanartKey, setHasFanartKey,
         hasMetaAiKey, setHasMetaAiKey,
+        hasTgBridgeToken, setHasTgBridgeToken,
+        hasTgIngestSecret, setHasTgIngestSecret,
+        hasNotifyTgToken, setHasNotifyTgToken,
         metadataCacheCount, setMetadataCacheCount,
         mediaAssets, setMediaAssets,
         auditStats, setAuditStats,
