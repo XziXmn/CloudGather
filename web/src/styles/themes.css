@@ -74,16 +74,16 @@
   --accent: 201 22% 91%;
   --accent-foreground: 201 26% 36%;
 
-  --destructive: 0 31% 56%;
+  --destructive: 0 34% 46%;
   --destructive-foreground: 0 0% 100%;
   --destructive-soft: 0 36% 93%;
-  --destructive-text: #8F4F4F;
+  --destructive-text: #833B3B;
   --success: 136 15% 47%;
   --success-soft: 132 18% 91%;
   --success-text: #486950;
   --warning: 32 42% 54%;
   --warning-soft: 34 42% 92%;
-  --warning-text: #8A6132;
+  --warning-text: #7A5325;
 
   --border: 34 15% 86%;
   --input: 34 14% 82%;

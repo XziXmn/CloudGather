@@ -1235,17 +1235,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
           es.addEventListener('ready', () => {
             if (sawReadyOnce) {
-              // Re-sync pipelines & runs after SSE reconnect so cards never stay stuck in 'running'.
+              // Full state resync after SSE reconnect so no card or badge stays stale.
               api.bootstrap()
                 .then(fresh => {
                   if (Array.isArray(fresh.pipelines)) setTasks(fresh.pipelines.map(normalizePipeline))
                   if (Array.isArray(fresh.runs)) setRuns(fresh.runs)
                   if (Array.isArray(fresh.subscriptions)) setSubscriptions(fresh.subscriptions)
+                  if (Array.isArray(fresh.storages)) setStorages(fresh.storages)
+                  if (Array.isArray(fresh.cleanup)) setCleanupQueue(fresh.cleanup)
+                  if (Array.isArray(fresh.audit)) setAuditLog(fresh.audit)
                   if (fresh.storageCapabilities && typeof fresh.storageCapabilities === 'object') {
                     setStorageCapabilities(fresh.storageCapabilities as Record<string, StorageCapabilities>)
                   }
                 })
                 .catch(() => {})
+              void api.getMediaWarp().then(res => { if (res?.stats) setMediaWarpStats(res.stats) }).catch(() => {})
             }
             sawReadyOnce = true
           })

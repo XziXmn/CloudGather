@@ -289,6 +289,7 @@ export function TaskModal() {
   useEffect(() => {
     if (!taskModal.open) return
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key !== 'Escape' || e.defaultPrevented) return
       // Never dismiss the workflow editor when Escape is closing an open dropdown/popover.
       if (document.querySelector('[data-state="open"][role="listbox"], [data-radix-popper-content-wrapper]')) return
@@ -1105,7 +1106,7 @@ export function TaskModal() {
                 <IconArrowLeft className="h-3 w-3" /> 所属：{defOf(activeNodeObj.type).name}
               </button>
               <div className="flex items-center gap-2">
-                <NodeIcon type={activeModObj.type} className="h-4.5 w-4.5 primary-text" />
+                <NodeIcon type={activeModObj.type} className="h-[18px] w-[18px] primary-text" />
                 <span className="text-[14.5px] font-semibold text-foreground">{mDef.name}</span>
               </div>
               <p className="mt-0.5 text-[12px] text-muted-foreground">{mDef.desc}</p>

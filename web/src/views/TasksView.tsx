@@ -586,7 +586,14 @@ export function TasksView() {
                   if (backendOnline) {
                     const res = await api.testStorage(offlineStorage.id)
                     if (res.status === 'online') {
-                      setStorages(prev => prev.map(s => (s.id === offlineStorage.id ? { ...s, status: 'online', latency: res.latency || '1 ms' } : s)))
+                      setStorages(prev => prev.map(s => (s.id === offlineStorage.id ? {
+                        ...s,
+                        status: 'online',
+                        latency: res.latency || '1 ms',
+                        lastError: '',
+                        ...(typeof res.usedPct === 'number' ? { usedPct: res.usedPct } : {}),
+                        ...(res.usedLabel ? { usedLabel: res.usedLabel } : {}),
+                      } : s)))
                       toast.success(`「${offlineStorage.name}」已恢复连接`)
                     } else {
                       toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)

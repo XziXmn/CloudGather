@@ -1648,7 +1648,7 @@ export function FilesView() {
         open={offlineOpen}
         onOpenChange={v => !v && setOfflineOpen(false)}
         title={`离线下载 · ${curStorageObj?.name || ''}`}
-        className="!w-[min(640px,calc(100vw-24px))]"
+        className="!w-[min(640px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
@@ -1928,7 +1928,7 @@ export function FilesView() {
         open={rapidOpen}
         onOpenChange={v => !v && setRapidOpen(false)}
         title={`秒传文件工具 · ${curStorageObj?.name || ''}`}
-        className="!w-[min(660px,calc(100vw-24px))]"
+        className="!w-[min(660px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
         footer={
           <>
             <span className="text-[12px] text-muted-foreground">零流量哈希秒传，支持 .cas JSON、哈希清单与本地秒传上传</span>

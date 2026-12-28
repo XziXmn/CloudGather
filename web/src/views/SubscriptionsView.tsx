@@ -43,7 +43,7 @@ import {
   StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
-import { cn } from '@/lib/utils'
+import { cn, copyText } from '@/lib/utils'
 
 const MEDIA_TYPE_LABEL: Record<string, string> = {
   tv: '剧集',
@@ -61,8 +61,42 @@ const ROUTING_LABEL: Record<string, string> = {
 const SOURCE_TYPE_LABEL: Record<string, string> = {
   share_guangya: '光鸭分享',
   share_123: '123 分享',
-  hgeme_detail: 'hgeme 详情',
+  hgeme_detail: '磁力详情页',
   magnet_set: '磁链集合',
+}
+
+const WINDOW_STATE_LABEL: Record<string, string> = {
+  UPCOMING: '待开播',
+  WINDOW_ACTIVE: '追更窗口中',
+  CAUGHT_UP: '已追平',
+  MISSING_ALERT: '缺集告警',
+  COMPLETED: '已完结',
+}
+
+const ORIGIN_LABEL: Record<string, string> = {
+  old_share: '老源分享',
+  old_detail: '详情页追踪',
+  tg: 'Telegram',
+  hgeme: '磁力站',
+}
+
+const KIND_LABEL: Record<string, string> = {
+  share_guangya: '光鸭分享',
+  share_123: '123 分享',
+  magnet: '磁力链接',
+}
+
+const SOURCE_STATUS_LABEL: Record<string, string> = {
+  active: '正常追踪',
+  expired: '链接已失效',
+  disabled_self_share: '自己的分享（已停用）',
+  manual_disabled: '已手动停用',
+}
+
+const PROVIDER_LABEL: Record<string, string> = {
+  pan123: '123 云盘',
+  guangya: '光鸭云盘',
+  magnet: '磁力离线',
 }
 
 const QUALITY_RANK_LABEL: Record<number, string> = {
@@ -207,6 +241,7 @@ export function SubscriptionsView() {
   const [tgTags, setTgTags] = useState<Set<string>>(new Set(['guangya', '123', 'magnet']))
   const [tgEnabled, setTgEnabled] = useState(true)
   const [savingTg, setSavingTg] = useState(false)
+  const [togglingTgId, setTogglingTgId] = useState<string | null>(null)
   const [tgSearchKw, setTgSearchKw] = useState('')
   const [tgSearchBusy, setTgSearchBusy] = useState(false)
   const [tgSearchRes, setTgSearchRes] = useState<SubscriptionCandidateItem[]>([])
@@ -599,7 +634,7 @@ export function SubscriptionsView() {
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className={cn('h-2 w-2 rounded-full', health?.hgeme?.healthy ? 'bg-[hsl(var(--success))]' : 'bg-muted-foreground/45')} />
-              <span className="text-muted-foreground">hgeme</span>
+              <span className="text-muted-foreground">磁力站</span>
             </span>
             <button
               type="button"
@@ -846,7 +881,7 @@ export function SubscriptionsView() {
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-[14px] text-foreground">{j.subTitle}</span>
-                        <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{j.provider}</span>
+                        <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{PROVIDER_LABEL[j.provider] || j.provider}</span>
                         {j.episodes && j.episodes.length > 0 && (
                           <span className="text-[12px] text-muted-foreground num">EP {j.episodes.join(',')}</span>
                         )}
@@ -881,13 +916,13 @@ export function SubscriptionsView() {
           <div className="soft-card space-y-3 p-5">
             <div>
               <h2 className="flex items-center gap-2 text-[15.5px] font-semibold text-foreground">
-                <IconTelegram className="h-4.5 w-4.5 primary-text" /> 新增或更新 TG 资源频道
+                <IconTelegram className="h-[18px] w-[18px] primary-text" /> 新增或更新 TG 资源频道
               </h2>
-              <p className="mt-0.5 text-[12.5px] text-muted-foreground">填入频道用户名（如 @duck_pan）或数字 ID（如 -100xxxx），供 tg-search-bridge 按优先级并行检索。</p>
+              <p className="mt-0.5 text-[12.5px] text-muted-foreground">填入频道用户名（如 @duck_pan）或数字 ID（如 -100xxxx），供 Telegram 检索服务按优先级并行搜索。</p>
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">频道标识（chatRef）</label>
+                <label className="text-[12px] font-medium text-muted-foreground">频道用户名或 ID</label>
                 <KInput className="font-mono text-[12px]" value={tgChatRef} onChange={e => setTgChatRef(e.target.value)} placeholder="@duck_pan" />
               </div>
               <div className="space-y-1">
@@ -928,7 +963,7 @@ export function SubscriptionsView() {
                 disabled={savingTg}
                 onClick={async () => {
                   if (!tgChatRef.trim()) {
-                    toast.error('请填写频道标识 chatRef')
+                    toast.error('请填写频道用户名或 ID')
                     return
                   }
                   if (!backendOnline) {
@@ -979,14 +1014,35 @@ export function SubscriptionsView() {
                   </div>
                   <div className="flex items-center gap-2">
                     <KButton
+                      variant="ghost"
+                      size="icon"
+                      title="编辑频道"
+                      aria-label={`编辑频道 ${ch.chatRef}`}
+                      onClick={() => {
+                        setTgChatRef(ch.chatRef)
+                        setTgTitle(ch.title || '')
+                        setTgPriority(String(ch.priority ?? 100))
+                        setTgTags(new Set(ch.driveTags && ch.driveTags.length > 0 ? ch.driveTags : ['guangya', '123', 'magnet']))
+                        setTgEnabled(Boolean(ch.enabled))
+                        toast.info(`已载入「${ch.title || ch.chatRef}」到上方表单`)
+                      }}
+                    >
+                      <IconEdit className="h-3.5 w-3.5" />
+                    </KButton>
+                    <KButton
                       variant="outline"
                       size="sm"
+                      disabled={togglingTgId === ch.id}
                       onClick={async () => {
+                        if (!backendOnline) { toast.info('离线演示模式下跳过修改'); return }
+                        setTogglingTgId(ch.id)
                         try {
                           await api.upsertTGChannel({ ...ch, enabled: !ch.enabled })
                           await loadTGChannels()
                         } catch (e: any) {
                           toast.error(e.message)
+                        } finally {
+                          setTogglingTgId(null)
                         }
                       }}
                     >
@@ -1023,7 +1079,7 @@ export function SubscriptionsView() {
             <div className="flex flex-wrap gap-2">
               <KInput
                 className="min-w-[200px] flex-1"
-                placeholder="输入片名关键词测试 tg-search-bridge 解析..."
+                placeholder="输入片名关键词测试资源解析..."
                 value={tgSearchKw}
                 onChange={e => setTgSearchKw(e.target.value)}
               />
@@ -1058,12 +1114,22 @@ export function SubscriptionsView() {
             {tgSearchRes.length > 0 && (
               <div className="divide-y divide-border/70 rounded-lg border border-border bg-subtle/40">
                 {tgSearchRes.slice(0, 10).map((c, idx) => (
-                  <div key={c.fingerprint || idx} className="space-y-0.5 px-3 py-2 text-[12px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-medium text-foreground">{c.title}</span>
-                      <span className="shrink-0 rounded bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground">{c.kind}</span>
+                  <div key={c.fingerprint || idx} className="flex items-start justify-between gap-2 px-3 py-2 text-[12px]">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-medium text-foreground">{c.title}</span>
+                        <span className="shrink-0 rounded bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground">{KIND_LABEL[c.kind] || c.kind}</span>
+                      </div>
+                      <div className="truncate font-mono text-[11px] text-muted-foreground">{c.url}</div>
                     </div>
-                    <div className="truncate font-mono text-[11px] text-muted-foreground">{c.url}</div>
+                    <KButton
+                      variant="ghost"
+                      size="sm"
+                      className="shrink-0"
+                      onClick={() => void copyText(c.url, '已复制资源链接')}
+                    >
+                      复制链接
+                    </KButton>
                   </div>
                 ))}
               </div>
@@ -1273,16 +1339,31 @@ export function SubscriptionsView() {
         open={detailOpen}
         onOpenChange={v => !v && setDetailOpen(false)}
         title={detailData ? `订阅详情 · ${detailData.subscription.title}` : '订阅详情'}
-        className="!w-[min(780px,calc(100vw-24px))]"
+        className="!w-[min(780px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-48px))]"
         footer={
           detailData ? (
             <>
               <span className="text-[12px] text-muted-foreground num">
-                上次检查 {fmtShortTime(detailData.subscription.lastCheckAt)} · 窗口 {detailData.subscription.windowState}
+                上次检查 {fmtShortTime(detailData.subscription.lastCheckAt)} · {WINDOW_STATE_LABEL[detailData.subscription.windowState] || detailData.subscription.windowState}
               </span>
-              <div className="flex items-center gap-2">
-                <KButton variant="outline" onClick={() => void handleCheckNow(detailData.subscription)}>
-                  <IconRefresh className="h-3.5 w-3.5" /> 立即检查
+              <div className="flex flex-wrap items-center gap-2">
+                <KButton
+                  variant="outline"
+                  onClick={() => {
+                    const target = detailData.subscription
+                    setDetailOpen(false)
+                    openEdit(target)
+                  }}
+                >
+                  <IconEdit className="h-3.5 w-3.5" /> 编辑订阅
+                </KButton>
+                <KButton
+                  variant="outline"
+                  disabled={checkingSubId === detailData.subscription.id}
+                  onClick={() => void handleCheckNow(detailData.subscription)}
+                >
+                  <IconRefresh className={cn('h-3.5 w-3.5', checkingSubId === detailData.subscription.id && 'animate-spin')} />
+                  {checkingSubId === detailData.subscription.id ? '检查中' : '立即检查'}
                 </KButton>
                 <KButton variant="primary" onClick={() => setDetailOpen(false)}>关闭</KButton>
               </div>
@@ -1292,16 +1373,26 @@ export function SubscriptionsView() {
       >
         {detailData && (
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
-            <KTabs
-              value={detailTab}
-              onValueChange={v => setDetailTab(v as 'episodes' | 'candidates' | 'sources' | 'offline')}
-              items={[
-                { value: 'episodes', label: '分集进度', count: detailData.episodes.length },
-                { value: 'candidates', label: '候选资源', count: detailData.candidates.length + liveCandidates.length },
-                { value: 'sources', label: '已绑定老源', count: detailData.sources.length },
-                { value: 'offline', label: '关联离线', count: detailData.offlineJobs.length },
-              ]}
-            />
+            <div className="overflow-x-auto pb-0.5">
+              <KTabs
+                value={detailTab}
+                onValueChange={v => setDetailTab(v as 'episodes' | 'candidates' | 'sources' | 'offline')}
+                items={[
+                  { value: 'episodes', label: '分集进度', count: detailData.episodes.length },
+                  {
+                    value: 'candidates',
+                    label: '候选资源',
+                    count: (() => {
+                      const seen = new Set(detailData.candidates.map(x => x.fingerprint || x.url))
+                      const extra = liveCandidates.filter(x => !seen.has(x.fingerprint || x.url))
+                      return detailData.candidates.length + extra.length
+                    })(),
+                  },
+                  { value: 'sources', label: '已绑定老源', count: detailData.sources.length },
+                  { value: 'offline', label: '关联离线', count: detailData.offlineJobs.length },
+                ]}
+              />
+            </div>
 
             {detailLoading && (
               <div className="py-4 text-center text-[12.5px] text-muted-foreground">正在加载最新数据...</div>
@@ -1316,6 +1407,7 @@ export function SubscriptionsView() {
                     size="sm"
                     disabled={refreshingSchedule}
                     onClick={async () => {
+                      if (!backendOnline) { toast.info('离线演示模式下跳过刷新排期'); return }
                       setRefreshingSchedule(true)
                       try {
                         const res = await api.refreshSubscriptionSchedule(detailData.subscription.id)
@@ -1364,6 +1456,7 @@ export function SubscriptionsView() {
                     size="sm"
                     disabled={searchingSources}
                     onClick={async () => {
+                      if (!backendOnline) { toast.info('离线演示模式下跳过跨源搜新'); return }
                       setSearchingSources(true)
                       try {
                         const res = await api.searchSubscriptionSources(detailData.subscription.id)
@@ -1380,79 +1473,201 @@ export function SubscriptionsView() {
                   </KButton>
                 </div>
 
-                {[...detailData.candidates, ...liveCandidates].length === 0 ? (
-                  <div className="rounded-xl border border-border bg-subtle/40 px-4 py-8 text-center text-[13px] text-muted-foreground">
-                    暂无候选资源，可点击「跨源搜新」或「立即检查」。
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {[...detailData.candidates, ...liveCandidates].map((c, idx) => {
-                      const stInfo = CAND_STATUS_LABEL[c.status] || { label: c.status || '即时搜得', tone: 'primary' as const }
-                      const zh = Boolean(c.hasZhSub || c.hasChineseSub)
-                      return (
-                        <div key={c.id || c.fingerprint || idx} className="rounded-xl border border-border bg-card p-3.5 space-y-2">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-[13.5px] font-medium text-foreground">{c.title}</div>
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                                <span className="rounded bg-subtle px-1.5 py-0.5">{c.origin}</span>
-                                <span className="rounded bg-subtle px-1.5 py-0.5">{c.kind}</span>
-                                <span className="rounded bg-subtle px-1.5 py-0.5">{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
-                                {zh && <span className="rounded bg-primary-soft px-1.5 py-0.5 primary-text">中字</span>}
-                                {c.activityLabel && <span className="rounded bg-subtle px-1.5 py-0.5">{c.activityLabel}</span>}
-                                <span className="num">置信 {((c.confidence || 0) * 100).toFixed(0)}%</span>
+                {(() => {
+                  const seen = new Set<string>()
+                  const merged: SubscriptionCandidateItem[] = []
+                  for (const item of [...detailData.candidates, ...liveCandidates]) {
+                    const key = item.fingerprint || item.url
+                    if (key && seen.has(key)) continue
+                    if (key) seen.add(key)
+                    merged.push(item)
+                  }
+                  if (merged.length === 0) {
+                    return (
+                      <div className="rounded-xl border border-border bg-subtle/40 px-4 py-8 text-center text-[13px] text-muted-foreground">
+                        暂无候选资源，可点击「跨源搜新」或「立即检查」。
+                      </div>
+                    )
+                  }
+                  return (
+                    <div className="space-y-2.5">
+                      {merged.map((c, idx) => {
+                        const stInfo = CAND_STATUS_LABEL[c.status] || { label: c.status || '即时搜得', tone: 'primary' as const }
+                        const zh = Boolean(c.hasZhSub || c.hasChineseSub)
+                        const isShare = c.kind === 'share_123' || c.kind === 'share_guangya'
+                        const isMagnet = c.kind === 'magnet'
+                        return (
+                          <div key={c.id || c.fingerprint || idx} className="rounded-xl border border-border bg-card p-3.5 space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-[13.5px] font-medium text-foreground">{c.title}</div>
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                                  <span className="rounded bg-subtle px-1.5 py-0.5">{ORIGIN_LABEL[c.origin] || c.origin}</span>
+                                  <span className="rounded bg-subtle px-1.5 py-0.5">{KIND_LABEL[c.kind] || c.kind}</span>
+                                  <span className="rounded bg-subtle px-1.5 py-0.5">{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
+                                  {c.episodes && c.episodes.length > 0 && (
+                                    <span className="rounded bg-subtle px-1.5 py-0.5 num">E{c.episodes.join(',')}</span>
+                                  )}
+                                  {c.sizeBytes > 0 && (
+                                    <span className="rounded bg-subtle px-1.5 py-0.5 num">{(c.sizeBytes / 1073741824).toFixed(2)} GB</span>
+                                  )}
+                                  {c.seeds > 0 && (
+                                    <span className="rounded bg-subtle px-1.5 py-0.5 num">做种 {c.seeds}</span>
+                                  )}
+                                  {zh && <span className="rounded bg-primary-soft px-1.5 py-0.5 primary-text">中字</span>}
+                                  {c.activityLabel && <span className="rounded bg-subtle px-1.5 py-0.5">{c.activityLabel}</span>}
+                                  <span className="num">置信 {((c.confidence || 0) * 100).toFixed(0)}%</span>
+                                </div>
                               </div>
+                              <StatusText tone={stInfo.tone}>{stInfo.label}</StatusText>
                             </div>
-                            <StatusText tone={stInfo.tone}>{stInfo.label}</StatusText>
+                            <div className="truncate font-mono text-[11px] text-muted-foreground">{c.url}</div>
+                            {c.decisionNote && (
+                              <div className="text-[11.5px] text-muted-foreground">备注：{c.decisionNote}</div>
+                            )}
+                            {c.id && (c.status === 'pending_approval' || c.status === 'needs_ai_review' || c.status === 'failed') ? (
+                              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                                <KButton
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busyCandId === c.id}
+                                  onClick={async () => {
+                                    if (!backendOnline) { toast.info('离线演示模式下跳过操作'); return }
+                                    setBusyCandId(c.id)
+                                    try {
+                                      await api.rejectSubscriptionCandidate(detailData.subscription.id, c.id, '人工忽略')
+                                      toast.success('已忽略该候选')
+                                      await refreshDetail(detailData.subscription.id)
+                                    } catch (e: any) {
+                                      toast.error(e.message)
+                                    } finally {
+                                      setBusyCandId(null)
+                                    }
+                                  }}
+                                >
+                                  忽略
+                                </KButton>
+                                <KButton
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={busyCandId === c.id}
+                                  onClick={async () => {
+                                    if (!backendOnline) { toast.info('离线演示模式下跳过操作'); return }
+                                    setBusyCandId(c.id)
+                                    try {
+                                      await api.approveSubscriptionCandidate(detailData.subscription.id, c.id, '人工批准执行')
+                                      toast.success('已批准并执行转存/离线')
+                                      await refreshDetail(detailData.subscription.id)
+                                    } catch (e: any) {
+                                      toast.error(e.message)
+                                    } finally {
+                                      setBusyCandId(null)
+                                    }
+                                  }}
+                                >
+                                  <IconCheck className="h-3.5 w-3.5" /> 批准转存/离线
+                                </KButton>
+                              </div>
+                            ) : !c.id && (
+                              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                                <KButton variant="ghost" size="sm" onClick={() => void copyText(c.url, '已复制资源链接')}>
+                                  复制链接
+                                </KButton>
+                                {isShare && (
+                                  <>
+                                    <KButton
+                                      variant="outline"
+                                      size="sm"
+                                      disabled={bindingSrc}
+                                      onClick={async () => {
+                                        if (!backendOnline) { toast.info('离线演示模式下跳过绑定'); return }
+                                        setBindingSrc(true)
+                                        try {
+                                          await api.bindSubscriptionSource(detailData.subscription.id, {
+                                            sourceType: c.kind,
+                                            sourceUrl: c.url,
+                                            passCode: c.passCode || '',
+                                            label: c.title,
+                                          })
+                                          toast.success('已绑定为老源')
+                                          await refreshDetail(detailData.subscription.id)
+                                        } catch (e: any) {
+                                          toast.error(e.message)
+                                        } finally {
+                                          setBindingSrc(false)
+                                        }
+                                      }}
+                                    >
+                                      <IconLink className="h-3.5 w-3.5" /> 绑定为老源
+                                    </KButton>
+                                    <KButton
+                                      variant="primary"
+                                      size="sm"
+                                      disabled={bindingSrc || checkingSubId === detailData.subscription.id}
+                                      onClick={async () => {
+                                        if (!backendOnline) { toast.info('离线演示模式下跳过转存'); return }
+                                        setBindingSrc(true)
+                                        try {
+                                          if (c.shareFileIds && c.shareFileIds.length > 0 && detailData.subscription.primaryStorageId) {
+                                            const res = await api.saveStorageShare(detailData.subscription.primaryStorageId, {
+                                              url: c.url,
+                                              passCode: c.passCode || undefined,
+                                              fileIds: c.shareFileIds,
+                                              dstDirRel: detailData.subscription.primaryDstPath || '/',
+                                            })
+                                            toast.success(`已转存 ${res.savedCount ?? c.shareFileIds.length} 项`)
+                                            await refreshDetail(detailData.subscription.id)
+                                          } else {
+                                            await api.bindSubscriptionSource(detailData.subscription.id, {
+                                              sourceType: c.kind,
+                                              sourceUrl: c.url,
+                                              passCode: c.passCode || '',
+                                              label: c.title,
+                                            })
+                                            await handleCheckNow(detailData.subscription)
+                                          }
+                                        } catch (e: any) {
+                                          toast.error(`转存失败：${e.message}`)
+                                        } finally {
+                                          setBindingSrc(false)
+                                        }
+                                      }}
+                                    >
+                                      <IconCheck className="h-3.5 w-3.5" /> 一键转存
+                                    </KButton>
+                                  </>
+                                )}
+                                {isMagnet && (
+                                  <KButton
+                                    variant="primary"
+                                    size="sm"
+                                    disabled={!detailData.subscription.primaryStorageId}
+                                    onClick={async () => {
+                                      if (!backendOnline) { toast.info('离线演示模式下跳过投递'); return }
+                                      try {
+                                        await api.addStorageOffline(detailData.subscription.primaryStorageId, {
+                                          url: c.url,
+                                          dstDirRel: detailData.subscription.primaryDstPath || '/',
+                                          newName: c.title,
+                                        })
+                                        toast.success('已投递至云盘离线队列')
+                                        await refreshDetail(detailData.subscription.id)
+                                      } catch (e: any) {
+                                        toast.error(`投递失败：${e.message}`)
+                                      }
+                                    }}
+                                  >
+                                    <IconCloudDownload className="h-3.5 w-3.5" /> 投递离线
+                                  </KButton>
+                                )}
+                              </div>
+                            )}
                           </div>
-                          <div className="truncate font-mono text-[11px] text-muted-foreground">{c.url}</div>
-                          {c.id && (c.status === 'pending_approval' || c.status === 'needs_ai_review' || c.status === 'failed') && (
-                            <div className="flex items-center justify-end gap-2 pt-1">
-                              <KButton
-                                variant="ghost"
-                                size="sm"
-                                disabled={busyCandId === c.id}
-                                onClick={async () => {
-                                  setBusyCandId(c.id)
-                                  try {
-                                    await api.rejectSubscriptionCandidate(detailData.subscription.id, c.id, '人工忽略')
-                                    toast.success('已忽略该候选')
-                                    await refreshDetail(detailData.subscription.id)
-                                  } catch (e: any) {
-                                    toast.error(e.message)
-                                  } finally {
-                                    setBusyCandId(null)
-                                  }
-                                }}
-                              >
-                                忽略
-                              </KButton>
-                              <KButton
-                                variant="primary"
-                                size="sm"
-                                disabled={busyCandId === c.id}
-                                onClick={async () => {
-                                  setBusyCandId(c.id)
-                                  try {
-                                    await api.approveSubscriptionCandidate(detailData.subscription.id, c.id, '人工批准执行')
-                                    toast.success('已批准并执行转存/离线')
-                                    await refreshDetail(detailData.subscription.id)
-                                  } catch (e: any) {
-                                    toast.error(e.message)
-                                  } finally {
-                                    setBusyCandId(null)
-                                  }
-                                }}
-                              >
-                                <IconCheck className="h-3.5 w-3.5" /> 批准转存/离线
-                              </KButton>
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
+                        )
+                      })}
+                    </div>
+                  )
+                })()}
               </div>
             )}
 
@@ -1469,7 +1684,7 @@ export function SubscriptionsView() {
                       options={[
                         { value: 'share_123', label: '123 分享' },
                         { value: 'share_guangya', label: '光鸭分享' },
-                        { value: 'hgeme_detail', label: 'hgeme 详情' },
+                        { value: 'hgeme_detail', label: '磁力详情页' },
                         { value: 'magnet_set', label: '磁链集合' },
                       ]}
                     />
@@ -1483,6 +1698,7 @@ export function SubscriptionsView() {
                       size="sm"
                       disabled={bindingSrc}
                       onClick={async () => {
+                        if (!backendOnline) { toast.info('离线演示模式下跳过绑定老源'); return }
                         if (!bindUrl.trim()) {
                           toast.error('请填写分享或详情页链接')
                           return
@@ -1521,7 +1737,7 @@ export function SubscriptionsView() {
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="font-medium text-foreground">{src.label || SOURCE_TYPE_LABEL[src.sourceType] || src.sourceType}</span>
-                            <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{src.status}</span>
+                            <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{SOURCE_STATUS_LABEL[src.status] || src.status}</span>
                             {src.failCount > 0 && <span className="text-[11px] warning-text num">失败 {src.failCount}</span>}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{src.sourceUrl}</div>
@@ -1557,7 +1773,7 @@ export function SubscriptionsView() {
                   {detailData.offlineJobs.map(j => (
                     <div key={j.id} className="rounded-xl border border-border p-3.5 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="font-mono text-[12px] text-muted-foreground truncate">{j.targetDir} · {j.provider}</span>
+                        <span className="font-mono text-[12px] text-muted-foreground truncate">{j.targetDir} · {PROVIDER_LABEL[j.provider] || j.provider}</span>
                         <div className="flex items-center gap-2">
                           <span className="num font-medium">{j.progress}%</span>
                           {j.status === 'failed' && (

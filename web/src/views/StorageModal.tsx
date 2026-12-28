@@ -58,7 +58,6 @@ export function StorageModal() {
   const [gyLoggedIn, setGyLoggedIn] = useState(false)
 
   // Shared QR session state
-  const [qrSessionId, setQrSessionId] = useState('')
   const [qrImage, setQrImage] = useState('')
   const [qrStatus, setQrStatus] = useState('')
   const [qrMessage, setQrMessage] = useState('')
@@ -95,7 +94,6 @@ export function StorageModal() {
   const resetAuthUI = () => {
     stopQRPoll()
     stopSmsTimer()
-    setQrSessionId('')
     setQrImage('')
     setQrStatus('')
     setQrMessage('')
@@ -320,7 +318,6 @@ export function StorageModal() {
         ? storageModal.editing.name.trim()
         : autoCloudStorageName(autoBase, storages)
       const sess = await api.startStorageQR(targetDriver, qrDisplayName, extra)
-      setQrSessionId(sess.id)
       setQrImage(sess.qrImage || '')
       setQrStatus(sess.status)
       setQrMessage(sess.message || '请使用手机扫一扫')
@@ -484,7 +481,7 @@ export function StorageModal() {
       if (res.captchaToken) setGyCaptchaToken(res.captchaToken)
       if (res.captchaUrl) {
         setGyCaptchaURL(res.captchaUrl)
-        toast.warning('需要完成人机验证后填入 captcha_token')
+        toast.warning('需要完成人机验证后填入校验令牌')
       } else if (res.verificationId) {
         setGyVerificationID(res.verificationId)
         startSmsCountdown()
@@ -844,9 +841,9 @@ export function StorageModal() {
                     </div>
                     {gyCaptchaURL && (
                       <div className="space-y-2 rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] p-2.5 text-[12px] warning-text">
-                        <div>需先完成人机校验后填入 captcha_token：</div>
+                        <div>需先完成人机校验后粘贴校验令牌：</div>
                         <div className="break-all font-mono text-[11px]">{gyCaptchaURL}</div>
-                        <KInput value={gyCaptchaToken} onChange={e => setGyCaptchaToken(e.target.value)} placeholder="粘贴 captcha_token" />
+                        <KInput value={gyCaptchaToken} onChange={e => setGyCaptchaToken(e.target.value)} placeholder="粘贴人机校验令牌" />
                       </div>
                     )}
                     <KInput
@@ -882,7 +879,7 @@ export function StorageModal() {
                   onValueChange={v => setGyAuthMode(v as 'openapi_readonly' | 'api_full')}
                   items={[
                     { value: 'openapi_readonly', label: '只读模式（OpenAPI）' },
-                    { value: 'api_full', label: '全能模式（api_full）' },
+                    { value: 'api_full', label: '全能模式（支持分享 / 离线 / 秒传）' },
                   ]}
                 />
                 {gyAuthMode === 'openapi_readonly' ? (

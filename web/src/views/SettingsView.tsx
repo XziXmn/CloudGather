@@ -1311,11 +1311,11 @@ export function SettingsView() {
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px] text-muted-foreground num">
                       <div className="space-y-1">
                         <div className="flex justify-between"><span>内存占用</span><span>{((mediaWarpStats.imageMemBytes || 0) / 1048576).toFixed(1)} / {mwDraft.imageMemMaxMb} MB</span></div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-border/80"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.min(100, mwDraft.imageMemMaxMb > 0 ? ((mediaWarpStats.imageMemBytes || 0) / 1048576 / mwDraft.imageMemMaxMb) * 100 : 0)}%` }} /></div>
+                        <KProgress value={Math.min(100, mwDraft.imageMemMaxMb > 0 ? ((mediaWarpStats.imageMemBytes || 0) / 1048576 / mwDraft.imageMemMaxMb) * 100 : 0)} tone="primary" />
                       </div>
                       <div className="space-y-1">
                         <div className="flex justify-between"><span>硬盘占用</span><span>{((mediaWarpStats.imageDiskBytes || 0) / 1048576).toFixed(1)} / {mwDraft.imageDiskMaxMb} MB</span></div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-border/80"><div className="h-full rounded-full bg-[hsl(var(--success))] transition-all" style={{ width: `${Math.min(100, mwDraft.imageDiskMaxMb > 0 ? ((mediaWarpStats.imageDiskBytes || 0) / 1048576 / mwDraft.imageDiskMaxMb) * 100 : 0)}%` }} /></div>
+                        <KProgress value={Math.min(100, mwDraft.imageDiskMaxMb > 0 ? ((mediaWarpStats.imageDiskBytes || 0) / 1048576 / mwDraft.imageDiskMaxMb) * 100 : 0)} tone="success" />
                       </div>
                     </div>
                     <SwitchRow title="启用海报与图片缓存" desc="加速 Emby / Jellyfin / 飞牛影视海报墙加载，重启服务器仍可复用" checked={mwDraft.imageCacheEnabled} onCheckedChange={v => setMwDraft(p => ({ ...p, imageCacheEnabled: v }))} />
@@ -1365,11 +1365,11 @@ export function SettingsView() {
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px] text-muted-foreground num">
                       <div className="space-y-1">
                         <div className="flex justify-between"><span>内存占用</span><span>{((mediaWarpStats.subtitleMemBytes || 0) / 1048576).toFixed(1)} / {mwDraft.subtitleMemMaxMb} MB</span></div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-border/80"><div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.min(100, mwDraft.subtitleMemMaxMb > 0 ? ((mediaWarpStats.subtitleMemBytes || 0) / 1048576 / mwDraft.subtitleMemMaxMb) * 100 : 0)}%` }} /></div>
+                        <KProgress value={Math.min(100, mwDraft.subtitleMemMaxMb > 0 ? ((mediaWarpStats.subtitleMemBytes || 0) / 1048576 / mwDraft.subtitleMemMaxMb) * 100 : 0)} tone="primary" />
                       </div>
                       <div className="space-y-1">
                         <div className="flex justify-between"><span>硬盘占用</span><span>{((mediaWarpStats.subtitleDiskBytes || 0) / 1048576).toFixed(1)} / {mwDraft.subtitleDiskMaxMb} MB</span></div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-border/80"><div className="h-full rounded-full bg-[hsl(var(--success))] transition-all" style={{ width: `${Math.min(100, mwDraft.subtitleDiskMaxMb > 0 ? ((mediaWarpStats.subtitleDiskBytes || 0) / 1048576 / mwDraft.subtitleDiskMaxMb) * 100 : 0)}%` }} /></div>
+                        <KProgress value={Math.min(100, mwDraft.subtitleDiskMaxMb > 0 ? ((mediaWarpStats.subtitleDiskBytes || 0) / 1048576 / mwDraft.subtitleDiskMaxMb) * 100 : 0)} tone="success" />
                       </div>
                     </div>
                     <SwitchRow title="启用字幕缓存" desc="修改下方样式后自动失效旧缓存" checked={mwDraft.subtitleCacheEnabled} onCheckedChange={v => setMwDraft(p => ({ ...p, subtitleCacheEnabled: v }))} />
@@ -1833,7 +1833,7 @@ export function SettingsView() {
                   <div className="text-[13px] font-medium text-foreground">TG 桥接与本地寻源</div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">TG 搜索桥接地址（tgBridgeUrl）</label>
+                      <label className="text-[12.5px] font-medium text-muted-foreground">Telegram 检索服务地址</label>
                       <KInput className="font-mono text-[12px]" value={tgBridgeUrl} onChange={e => setTgBridgeUrl(e.target.value)} placeholder="http://100.64.0.10:19090" />
                     </div>
                     <div className="space-y-1">
@@ -2211,14 +2211,20 @@ export function SettingsView() {
       {/* Add MCP Client Modal */}
       <KDialog
         open={mcpAddOpen}
-        onOpenChange={setMcpAddOpen}
+        onOpenChange={v => {
+          setMcpAddOpen(v)
+          if (!v) {
+            setNewMcpName('')
+            setNewMcpPerms(new Set(['read', 'run']))
+          }
+        }}
         title="新增外部 AI 访问密钥"
         className="!w-[min(450px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => setMcpAddOpen(false)}>取消</KButton>
+              <KButton variant="outline" onClick={() => { setMcpAddOpen(false); setNewMcpName(''); setNewMcpPerms(new Set(['read', 'run'])) }}>取消</KButton>
               <KButton
                 variant="primary"
                 disabled={savingSection === 'mcpAdd' || newMcpPerms.size === 0}

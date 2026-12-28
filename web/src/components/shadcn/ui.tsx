@@ -76,7 +76,7 @@ export function ShSwitch({
       aria-label={ariaLabel}
       className={cn(
         'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-45',
-        checked ? 'bg-primary' : 'bg-input',
+        checked ? 'bg-primary' : 'bg-muted-foreground/30 ring-1 ring-inset ring-foreground/10 dark:bg-input',
       )}
     >
       <SwitchPrimitive.Thumb

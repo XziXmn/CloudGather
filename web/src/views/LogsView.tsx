@@ -343,17 +343,19 @@ export function LogsView() {
                   {liveLogs.length === 0 ? '暂无实时日志显示' : '暂无匹配的实时日志'}
                 </div>
               ) : visibleLogs.map((l, i) => (
-                <div key={l.id ? `log-${l.id}` : `${l.t}-${l.task}-${i}`} className="flex gap-3 rounded px-1.5 py-0.5 hover:bg-subtle">
-                  <span className="shrink-0 text-muted-foreground num">{l.t}</span>
-                  <span
-                    className={cn(
-                      'w-9 shrink-0 font-medium',
-                      l.lvl === 'ok' ? 'success-text' : l.lvl === 'warn' ? 'warning-text' : l.lvl === 'err' ? 'destructive-text' : 'primary-text',
-                    )}
-                  >
-                    {l.lvl === 'ok' ? '完成' : l.lvl === 'warn' ? '提醒' : l.lvl === 'err' ? '异常' : '信息'}
-                  </span>
-                  <span className="max-w-[120px] shrink-0 truncate text-muted-foreground" title={l.task}>[{l.task}]</span>
+                <div key={l.id ? `log-${l.id}` : `${l.t}-${l.task}-${i}`} className="flex flex-col gap-0.5 rounded px-1.5 py-1 hover:bg-subtle sm:flex-row sm:gap-3 sm:py-0.5">
+                  <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+                    <span className="shrink-0 text-muted-foreground num">{l.t}</span>
+                    <span
+                      className={cn(
+                        'w-9 shrink-0 font-medium',
+                        l.lvl === 'ok' ? 'success-text' : l.lvl === 'warn' ? 'warning-text' : l.lvl === 'err' ? 'destructive-text' : 'primary-text',
+                      )}
+                    >
+                      {l.lvl === 'ok' ? '完成' : l.lvl === 'warn' ? '提醒' : l.lvl === 'err' ? '异常' : '信息'}
+                    </span>
+                    <span className="max-w-[140px] shrink-0 truncate text-muted-foreground sm:max-w-[120px]" title={l.task}>[{l.task}]</span>
+                  </div>
                   <span className="min-w-0 break-words text-foreground">{l.msg}</span>
                 </div>
               ))}
