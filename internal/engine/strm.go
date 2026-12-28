@@ -668,7 +668,7 @@ var (
 		"chs": true, "cht": true, "zh": true, "en": true, "eng": true,
 		"jpn": true, "kor": true, "sc": true, "tc": true,
 	}
-	disambigEditionRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(REMUX|HDR10\+?|HDR10Plus|DoVi|DV|HDR|IMAX|EXTENDED|UNRATED|UNCUT|DIRECTOR'?S?[\s._-]*CUT|THEATRICAL)(?:$|[\s._\-\)\]】])`)
+	disambigEditionRe = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(REMUX|HDR10\+?|HDR10Plus|HDR10P|DoVi|DV|HDR|SDR|IMAX|EXTENDED|UNRATED|UNCUT|DIRECTOR'?S?[\s._-]*CUT|THEATRICAL)(?:$|[\s._\-\)\]】])`)
 )
 
 func isExactSidecarOfStem(name, stem string) bool {

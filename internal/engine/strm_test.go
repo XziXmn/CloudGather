@@ -1652,3 +1652,60 @@ func TestNight1EngineConcurrencyAndPriorities(t *testing.T) {
 		t.Fatalf("node2 leaked node1 customBase: %q", string(b2))
 	}
 }
+
+func TestNASRound2RealFilenameParsingRenameAndDisambig(t *testing.T) {
+	np := ResolvedPlugin{
+		Enabled: true,
+		Config: map[string]any{
+			"pattern":           "{short}{(,cloud,)}.strm",
+			"cloudLabel":        "123pan",
+			"maxTitleLen":       "24",
+			"stripEnglishAlias": true,
+		},
+	}
+	iso := ResolvedPlugin{Enabled: false}
+
+	// 1. 4-digit year season numbers (classic cartoons / docs) must NOT collapse to S00E00.
+	tomCases := map[string]string{
+		"Tom and Jerry (1940) - S1960E45 - Shutter-Bugged Cat (1080p AMZN WEB-DL x265 Ghost).mkv": "Tom and Jerry S1960E45(123pan).strm",
+		"Tom and Jerry (1940) - S1960E47 - Purr-Chance to Dream (1080p AMZN WEB-DL x265 Ghost).mkv": "Tom and Jerry S1960E47(123pan).strm",
+		"Tom and Jerry (1940) - S1950E68 - Tot Watchers (1080p AMZN WEB-DL x265 Ghost).mkv":         "Tom and Jerry S1950E68(123pan).strm",
+		"Tom and Jerry (1940) - S1940E44 - Love That Pup (1080p AMZN WEB-DL x265 Ghost).mkv":        "Tom and Jerry S1940E44(123pan).strm",
+	}
+	for raw, want := range tomCases {
+		got := BuildStrmFilenameWithContext(raw, StrmNameContext{}, np, iso)
+		if got != want {
+			t.Fatalf("4-digit season rename(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// 2. Real movie/anime/EN names with [tmdbid=], subtitle groups & HDR10P tags.
+	realCases := map[string]string{
+		"花束般的恋爱 (2021) [tmdbid=695932] - WEB-DL(2160p).mp4":                                       "花束般的恋爱(123pan).strm",
+		"入凶宅 (2026) [tmdbid=1726224] - WEB-DL HDR(2160p) - ADWeb.mkv":                              "入凶宅(123pan).strm",
+		"[绿茶字幕组] 不动声色的柏田小姐与喜形于色的太田君 (2025) [tmdbid=286388] S01E06.mkv":                              "不动声色的柏田小姐与喜形于色的太田君S01E06(123pan).strm",
+		"山海经密码.Threads of Fate：A War Untold.2025.S01E06.2160p.WEB-DL.H265 10bit.AAC.UBWEB.mkv":    "山海经密码S01E06(123pan).strm",
+		"Big.Mouth.S01E14.2022.DSNP.WEB-DL.1080p.H264.AAC-Xiaomi.mkv":                              "Big Mouth S01E14(123pan).strm",
+		"Chainsaw.Man.The.Movie.--.Reze.Arc.2025.2160p.iT.WEB-DL.DD5.1.HDR10P.H.265-JZMM.mkv":      "Chainsaw Man The Movie(123pan).strm",
+	}
+	for raw, want := range realCases {
+		got := BuildStrmFilenameWithContext(raw, StrmNameContext{}, np, iso)
+		if got != want {
+			t.Fatalf("real rename(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// 3. Multi-version disambiguation distinguishes 2160p SDR vs 2160p DV vs 1080p cleanly.
+	videos := []storage.Entry{
+		{Name: "罗小黑战记 2.2025.2160p.WEB-DL.HQ.SDR.H.265.DTS 5.1.mp4", Path: "/m/罗小黑战记 2.2025.2160p.WEB-DL.HQ.SDR.H.265.DTS 5.1.mp4"},
+		{Name: "罗小黑战记 2.2025.2160p.WEB-DL.HQ.DoVi.H.265.DTS 5.1.mp4", Path: "/m/罗小黑战记 2.2025.2160p.WEB-DL.HQ.DoVi.H.265.DTS 5.1.mp4"},
+		{Name: "罗小黑战记 2.2025.1080p.WEB-DL.H.264.AAC.mp4", Path: "/m/罗小黑战记 2.2025.1080p.WEB-DL.H.264.AAC.mp4"},
+	}
+	planned, _, _, _ := disambiguateStrmOutputs(videos, "/m", "tree", store.Storage{Name: "123", DriverType: "pan123"}, np, iso, ResolvedPlugin{}, nil)
+	gotNames := []string{planned[0].outName, planned[1].outName, planned[2].outName}
+	if gotNames[0] != "罗小黑战记 2 [2160p SDR](123pan).strm" ||
+		gotNames[1] != "罗小黑战记 2 [2160p DV](123pan).strm" ||
+		gotNames[2] != "罗小黑战记 2 [1080p](123pan).strm" {
+		t.Fatalf("unexpected 3-version disambiguation: %v", gotNames)
+	}
+}

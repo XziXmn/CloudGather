@@ -23,13 +23,13 @@ type MediaParsedInfo struct {
 
 var (
 	magicVarRe      = regexp.MustCompile(`\{([^}]*)\}`)
-	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,2})E(\d{1,3})(?:[-_]?[Ee](\d{1,3})|-(\d{2,3})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
+	epRe            = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,3})(?:[-_]?[Ee](\d{1,3})|-(\d{2,3})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,3})\s*[集话話]|(?:^|[\s._\-\(\[])E[Pp]?(\d{2,3})(?:$|[\s._\-\)\]])|-\s*(\d{2,3})\s*(?:[\-_\(\[]|\s+(?:1080p|2160p|720p|4K|REMUX|x264|x265|HEVC)))`)
 	dateYMDRe       = regexp.MustCompile(`(?:19|20)\d{2}-\d{2}-\d{2}`)
 	partTagRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(CD|Disc|Part)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])`)
 	yearDigitsRe    = regexp.MustCompile(`(?:19|20)\d{2}`)
 	qualityRe       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(2160p|4K|1080p|720p|480p|REMUX)(?:$|[\s._\-\)\]】])`)
 	noisePrefixRe   = regexp.MustCompile(`^(?:\[[^\]]*\]|【[^】]*】)\s*`)
-	techNoiseRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,2}E\d{1,3}(?:[-_]?[Ee]\d{1,3})?|\d{1,2}x\d{2,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
+	techNoiseRe     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S\d{1,4}E\d{1,3}(?:[-_]?[Ee]\d{1,3})?|\d{1,2}x\d{2,3}|第\s*\d{1,3}\s*[集话話]|WEB[- .]?DL|WEB[- .]?Rip|Blu[- .]?Ray|BD[- .]?Rip|BDRemux|HDTV|DVD[- .]?Rip|CAMRip|HDTS|HDR10\+?|HDR10Plus|HDR10P|HDR|DoVi|DV|Dolby(?:[\s._-]*(?:Vision|Atmos))?|Atmos|TrueHD|DTS(?:[\s._-]*HD)?(?:[\s._-]*(?:MA|HR))?|LPCM|AAC(?:\d\.\d)?|DDP(?:\d(?:\.\d)?)?|DD\+|DD\d\.\d|EAC3|AC3|FLAC|Opus|H\.?26[45]|x26[45]|HEVC|AVC|AV1|10bit|8bit|2160p|1080[pi]|720p|576p|480p|4K|UHD|SDR|REMUX|国语|粤语|中字|双语|简繁|内封|内嵌|特效字幕)(?:$|[\s._\-\)\]】])`)
 	editionNoiseRe  = regexp.MustCompile(`(?i)(?:[\s._\-\(\[【])(?:PROPER|REPACK|INTERNAL|EXTENDED|UNRATED|UNCUT|THEATRICAL|DIRECTOR'?S?[\s._-]*CUT|REMASTERED|IMAX|HYBRID|MULTI|DUAL|COMPLETE|NF|AMZN|DSNP|ATVP|HMAX|HULU|PMTP|WEBMux)(?:$|[\s._\-\)\]】])`)
 	cjkLatinSplitRe = regexp.MustCompile(`^([\p{Han}][\p{Han}0-9\s:：·\-—]*?)\s+[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
 )
