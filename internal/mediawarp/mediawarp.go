@@ -1103,6 +1103,12 @@ func (s *Service) StopProxy() {
 	s.proxyConfigSig = make(map[string]string)
 	s.proxyMu.Unlock()
 	shutdownServersParallel(oldServers)
+	if s.upstreamClient != nil {
+		s.upstreamClient.CloseIdleConnections()
+	}
+	if s.redirectClient != nil {
+		s.redirectClient.CloseIdleConnections()
+	}
 }
 
 // ClientAllowed evaluates MediaWarp's whitelist/blacklist client filter.

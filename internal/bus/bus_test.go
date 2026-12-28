@@ -67,4 +67,10 @@ func TestBusPermissionsAndUndo(t *testing.T) {
 	if err := reg.Undo(context.Background(), AdminPrincipal(), aid); err == nil {
 		t.Fatalf("expected double undo to fail")
 	}
+
+	// Registry.List returns registered operations cleanly
+	ops := reg.List()
+	if len(ops) != 1 || ops[0].ID != "demo.mutate" {
+		t.Fatalf("unexpected Registry.List(): %+v", ops)
+	}
 }

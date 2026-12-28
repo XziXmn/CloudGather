@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -293,5 +294,162 @@ func TestNight4StoreDSNThrottleMigrateAndPrune(t *testing.T) {
 	}
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("external sentinel file must NOT be deleted! err=%v", err)
+	}
+}
+
+func TestNight7StoreRepoFullCoverage(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(filepath.Join(dir, "repo_cov.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Storage list / health / delete
+	if _, err := db.SaveStorage(Storage{ID: "st_cov", Name: "Repo盘", DriverType: "local", Enabled: true, Config: StorageConfig{RootPath: dir}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateStorageHealth("st_cov", "offline", 55, "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	sts, err := db.ListStorages(false)
+	if err != nil || len(sts) < 2 {
+		t.Fatalf("ListStorages failed: %+v err=%v", sts, err)
+	}
+	if err := db.DeleteStorage("st_cov"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pipeline list / status / delete
+	if _, err := db.SavePipeline(Pipeline{ID: "p_cov", Name: "CovPipe", Steps: []string{"strm"}, Enabled: true, SrcStorage: "local-default", SrcPath: "/", DstStorage: "local-default", DstPath: "/out"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdatePipelineStatus("p_cov", "running", "strm", "刚刚", ""); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := db.ListPipelines(); err != nil || len(ps) != 1 {
+		t.Fatalf("ListPipelines failed: %+v err=%v", ps, err)
+	}
+
+	// RunRecord & RunLogs CRUD
+	if err := db.CreateRun(RunRecord{ID: "r_cov", TaskID: "p_cov", TaskName: "CovPipe", Status: "queued"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkRunRunning("r_cov"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishRun(RunRecord{ID: "r_cov", TaskID: "p_cov", Status: "ok", OK: 3, Detail: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := db.ListRuns(10); err != nil || len(runs) != 1 || runs[0].Status != "ok" {
+		t.Fatalf("ListRuns failed: %+v err=%v", runs, err)
+	}
+	if _, err := db.AppendLog("r_cov", "p_cov", "CovPipe", "info", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if logs, err := db.ListLogs(10); err != nil || len(logs) != 1 {
+		t.Fatalf("ListLogs failed: %+v err=%v", logs, err)
+	}
+	if err := db.ClearLogs(); err != nil {
+		t.Fatal(err)
+	}
+
+	// FileStates CRUD
+	if err := db.UpsertFileStateWithRemote("p_cov", "Movies/Dune.strm", "fid_1", "/Movies/Dune.mkv", 100, 200, "h1", "STRM_SYNCED"); err != nil {
+		t.Fatal(err)
+	}
+	if sz, mt, ok := db.GetFileState("p_cov", "Movies/Dune.strm"); !ok || sz != 100 || mt != 200 {
+		t.Fatalf("GetFileState mismatch: %d %d %v", sz, mt, ok)
+	}
+	if _, _, ex, err := db.GetFileStateErr("p_cov", "Movies/Dune.strm"); err != nil || !ex {
+		t.Fatalf("GetFileStateErr mismatch: ex=%v err=%v", ex, err)
+	}
+	if rp, err := db.GetRemotePathForFileState("p_cov", "Movies/Dune.strm", "fid_1"); err != nil || rp != "/Movies/Dune.mkv" {
+		t.Fatalf("GetRemotePathForFileState mismatch: %q err=%v", rp, err)
+	}
+	if has, err := db.HasAnyStrmHistory("p_cov"); err != nil || !has {
+		t.Fatalf("HasAnyStrmHistory expected true, got %v err=%v", has, err)
+	}
+	if err := db.DeleteFileState("p_cov", "Movies/Dune.strm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ClearPipelineFileStates("p_cov"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeletePipeline("p_cov"); err != nil {
+		t.Fatal(err)
+	}
+
+	// CleanupQueue CRUD
+	cid, err := db.EnqueueCleanup(CleanupItem{TaskID: "p_cov", Task: "CovPipe", File: "/tmp/old.mkv", Status: "ready"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateCleanupStatus(cid, "dismissed", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if it, err := db.GetCleanupItem(cid); err != nil || it.Status != "dismissed" {
+		t.Fatalf("GetCleanupItem mismatch: %+v err=%v", it, err)
+	}
+	if list, err := db.ListCleanupQueue(); err != nil || len(list) != 0 {
+		t.Fatalf("ListCleanupQueue expected dismissed item excluded, got %+v err=%v", list, err)
+	}
+
+	// SavePlugin ext_scrape must move secrets to SystemSettings, not config_json
+	if err := db.SavePlugin("ext_scrape", true, map[string]any{"tmdbApiKey": "tok_tmdb_secret", "lang": "zh-TW", "proxyUrl": "http://127.0.0.1:7890"}); err != nil {
+		t.Fatal(err)
+	}
+	var cfgRaw string
+	_ = db.SQL().QueryRow(`SELECT config_json FROM plugins WHERE id='ext_scrape'`).Scan(&cfgRaw)
+	if strings.Contains(cfgRaw, "tok_tmdb_secret") {
+		t.Fatalf("secret leaked into plugins.config_json: %s", cfgRaw)
+	}
+	sys, _ := db.GetSystemSettings()
+	if sys.TmdbAPIKey != "tok_tmdb_secret" || sys.TmdbLang != "zh-TW" {
+		t.Fatalf("ext_scrape did not sync to SystemSettings: %+v", sys)
+	}
+
+	// MediaAsset stats
+	_ = db.ReplaceMediaAssets([]MediaAsset{
+		{ID: "m1", MediaType: "movie", Title: "A", LocalPath: "/a.strm", State: "OK"},
+		{ID: "m2", MediaType: "movie", Title: "B", LocalPath: "/b.strm", State: "DEAD_LINK"},
+	})
+	if stats, err := db.GetMediaAssetStats(); err != nil || stats["total"] != 2 || stats["deadLink"] != 1 {
+		t.Fatalf("GetMediaAssetStats mismatch: %+v err=%v", stats, err)
+	}
+
+	// MCP revoke + Audit/Undo + double undo rejection
+	mc, _, err := db.CreateMcpClient("RevokeMe", []string{"read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RevokeMcpClient(mc.ID); err != nil {
+		t.Fatal(err)
+	}
+	aid, err := db.RecordAuditAndUndo("tester", "human", "test", "do", "op.test", map[string]string{"k": "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aus, err := db.ListAuditLogs(10); err != nil || len(aus) != 1 {
+		t.Fatalf("ListAuditLogs failed: %+v err=%v", aus, err)
+	}
+	u, err := db.GetUndoByAuditID(aid)
+	if err != nil || u.ID == "" {
+		t.Fatalf("GetUndoByAuditID failed: %+v err=%v", u, err)
+	}
+	if err := db.MarkAuditUndone(aid, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkAuditUndone(aid, u.ID); err == nil {
+		t.Fatalf("expected double MarkAuditUndone error")
+	}
+
+	// Backup meta save/get
+	bk := BackupSnapshot{ID: "bk_cov", Path: filepath.Join(dir, "bk_cov.db"), Ver: "v2", SizeByte: 123, SHA256: "abc", Note: "n", Verified: true}
+	if err := db.SaveBackupMeta(bk); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.GetBackupByID("bk_cov"); err != nil || got.SHA256 != "abc" {
+		t.Fatalf("GetBackupByID mismatch: %+v err=%v", got, err)
 	}
 }
