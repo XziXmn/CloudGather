@@ -36,6 +36,7 @@ func loginPasswordHTTP(ctx context.Context, hc *http.Client, loginBase, username
 			"mail":     u,
 			"password": password,
 			"type":     2,
+			"remember": true,
 		}
 	} else {
 		payload = map[string]any{
@@ -139,7 +140,16 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 	if baseQR == "" {
 		baseQR = "https://www.123pan.com/qr-login"
 	}
-	qrURL := fmt.Sprintf("%s?env=production&uniID=%s&source=123pan&type=login", baseQR, url.QueryEscape(out.Data.UniID))
+	qrURL := baseQR
+	if pu, perr := url.Parse(baseQR); perr == nil {
+		q := pu.Query()
+		q.Set("env", "production")
+		q.Set("uniID", out.Data.UniID)
+		q.Set("source", "123pan")
+		q.Set("type", "login")
+		pu.RawQuery = q.Encode()
+		qrURL = pu.String()
+	}
 	return &storage.QRStartResult{
 		SessionData: map[string]string{
 			"uniID":          out.Data.UniID,
@@ -179,7 +189,7 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 	if err := json.NewDecoder(io.LimitReader(resp1.Body, 1<<20)).Decode(&wxOut); err != nil {
 		return "", false, false, err
 	}
-	if wxOut.Code != 0 {
+	if wxOut.Code != 0 && wxOut.Code != 200 {
 		return "", false, false, fmt.Errorf("获取微信扫码凭证失败：%s (code=%d)", wxOut.Message, wxOut.Code)
 	}
 	wxCode := strings.TrimSpace(wxOut.Data.WxCode)
@@ -271,6 +281,13 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return nil, err
 	}
+	if out.Code != 0 && out.Code != 200 {
+		msg := strings.TrimSpace(out.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("code=%d", out.Code)
+		}
+		return &storage.QRPollResult{Status: "failed", Message: fmt.Sprintf("扫码状态查询失败：%s", msg)}, nil
+	}
 	// Branch 1: 123 App QR login directly returns token.
 	if (out.Code == 200 || out.Data.LoginStatus == 3) && strings.TrimSpace(out.Data.Token) != "" {
 		tok := strings.TrimSpace(out.Data.Token)
@@ -288,7 +305,7 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if out.Data.LoginStatus == 3 {
 		tok, notBound, emptyCode, err := exchangeWechatQRToken(ctx, hc, loginBase, uniID)
 		if err != nil {
-			return nil, err
+			return &storage.QRPollResult{Status: "failed", Message: err.Error()}, nil
 		}
 		if notBound {
 			return &storage.QRPollResult{
@@ -340,19 +357,29 @@ func (a *authProvider) VerifySMSLogin(_ context.Context, _, _ string, _ map[stri
 }
 
 // webLoginPassword refreshes the driver's Web token using stored username/password and persists it.
-func (p *Driver) webLoginPassword(ctx context.Context) (string, error) {
+// Uses tokenMu singleflight double-check against failedTok to prevent concurrent relogin storms.
+func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string, error) {
 	if p.username == "" || p.password == "" {
 		return "", errors.New("未配置 123 云盘账号或密码")
 	}
+	p.mu.Lock()
+	cur := strings.TrimSpace(p.webAuthToken)
+	if cur == "" {
+		cur = strings.TrimSpace(p.token)
+	}
+	if cur != "" && cur != failedTok {
+		p.mu.Unlock()
+		return cur, nil
+	}
+	defer p.mu.Unlock()
+
 	res, err := loginPasswordHTTP(ctx, p.client, p.loginBase, p.username, p.password)
 	if err != nil {
 		return "", err
 	}
-	p.mu.Lock()
 	p.webAuthToken = res.Token
 	p.token = res.Token
 	p.tokExp = time.Now().Add(25 * 24 * time.Hour)
-	p.mu.Unlock()
 	if p.onPersist != nil {
 		_ = p.onPersist(res.Token, "", map[string]any{
 			"auth_mode":      "web",

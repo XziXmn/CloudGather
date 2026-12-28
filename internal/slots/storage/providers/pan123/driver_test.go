@@ -87,7 +87,7 @@ func TestPan123OpenAPIAndOfflineRapidShare(t *testing.T) {
 					},
 				},
 			})
-		case "/api/file/copy/async":
+		case "/b/api/file/copy/async":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			_, hasShareKey := body["share_key"]
@@ -451,5 +451,159 @@ func TestPan123WechatQRTwoStepExchange(t *testing.T) {
 	r3, err := ap.PollQRLogin(context.Background(), state)
 	if err != nil || r3.Status != "failed" || !strings.Contains(r3.Message, "绑定") {
 		t.Fatalf("expected unbound WeChat failed message, got %+v err=%v", r3, err)
+	}
+}
+
+func TestPan123Round2Alignment(t *testing.T) {
+	// 1. Offline status mapping (0=running, 1=failed, 2=completed, 3=running, 4=pending)
+	cases := map[int]string{0: "running", 1: "failed", 2: "completed", 3: "running", 4: "pending"}
+	for code, want := range cases {
+		if got := map123WebOfflineStatus(code); got != want {
+			t.Fatalf("map123WebOfflineStatus(%d)=%q want %q", code, got, want)
+		}
+	}
+
+	// 2. ParseShareURL supports open-share subdomain and inline Chinese passcode
+	d := New(storage.DriverConfig{DriverType: "pan123"})
+	refOpen, err := d.ParseShareURL("https://12345.share.123pan.cn/123pan/OPENKEY-1?提取码:Ab12", "")
+	if err != nil || refOpen.ShareID != "OPENKEY-1" || refOpen.PassCode != "Ab12" {
+		t.Fatalf("open share parse failed: %+v err=%v", refOpen, err)
+	}
+
+	// 3. Singleflight 401 refresh + quota big-string total + cross-instance SaveShare metadata backfill + status_arr includes 4
+	var signIns atomic.Int32
+	var sawStatus4 atomic.Bool
+	var sawShareMeta atomic.Bool
+	var sawPutName atomic.Bool
+	var listCount atomic.Int32
+	var srvURL string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/sign_in":
+			signIns.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"token": "fresh_sf_tok"}})
+		case "/b/api/user/info":
+			if r.Header.Get("Authorization") != "Bearer fresh_sf_tok" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "expired"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"SpaceUsed": 0, "SpacePermanent": 0, "SpaceUsedTotal": "2048", "SpacePermanentTotal": "10240"},
+			})
+		case "/b/api/offline_download/task/list":
+			var body struct {
+				StatusArr []int `json:"status_arr"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			for _, st := range body.StatusArr {
+				if st == 4 {
+					sawStatus4.Store(true)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"total": 1, "list": []map[string]any{{"task_id": 1, "status": 4, "progress": 0}}},
+			})
+		case "/b/api/share/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"Next":     "-1",
+					"InfoList": []map[string]any{{"FileId": 7771, "FileName": "CrossReq.mkv", "Size": 4096, "Type": 0, "Etag": "et7771"}},
+				},
+			})
+		case "/b/api/file/copy/async":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if fl, ok := body["file_list"].([]any); ok && len(fl) == 1 {
+				it := fl[0].(map[string]any)
+				if it["file_name"] == "CrossReq.mkv" && it["etag"] == "et7771" {
+					sawShareMeta.Store(true)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"task_id": "t_cross"}})
+		case "/b/api/file/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"infoList": []map[string]any{{"FileId": 99, "FileName": "Clip.mkv", "Size": 100, "Type": 0, "Etag": "e99", "S3KeyFlag": "1-0"}}},
+			})
+		case "/b/api/file/download_info":
+			// RawStdEncoding (no padding)
+			b64 := base64.RawStdEncoding.EncodeToString([]byte(srvURL + "/dl-err"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"DownloadUrl": srvURL + "/wrap?params=" + b64}})
+		case "/dl-err":
+			w.WriteHeader(http.StatusForbidden)
+		case "/api/v2/file/list":
+			listCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"lastFileId": -1,
+					"fileList": []map[string]any{
+						{"fileId": 42, "filename": "Old.mkv", "type": 0, "size": 512, "etag": "AABBCC", "s3KeyFlag": "2-1", "status": 1, "punishFlag": 0},
+						{"fileId": 43, "filename": "Banned.mkv", "type": 0, "size": 512, "punishFlag": 1},
+					},
+				},
+			})
+		case "/api/v1/file/name":
+			if r.Method == http.MethodPut {
+				sawPutName.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	wd := New(storage.DriverConfig{
+		DriverType: "pan123",
+		Host:       srv.URL,
+		Username:   "13800138000",
+		Password:   "pw",
+		Token:      "stale",
+		Extra:      map[string]any{"auth_mode": "web", "login_api_base": srv.URL, "web_api_base": srv.URL},
+	})
+	q, err := wd.GetQuota(context.Background())
+	if err != nil || q.TotalBytes != 10240 || q.UsedBytes != 2048 || signIns.Load() != 1 {
+		t.Fatalf("webGetQuota big string or singleflight failed: %+v signIns=%d err=%v", q, signIns.Load(), err)
+	}
+	tks, _, err := wd.ListOfflineTasks(context.Background(), 1, 20)
+	if err != nil || !sawStatus4.Load() || len(tks) != 1 || tks[0].Status != "pending" {
+		t.Fatalf("offline status=4 failed: tks=%+v sawStatus4=%v err=%v", tks, sawStatus4.Load(), err)
+	}
+	// Cross-instance SaveShare (no prior ListShare on this instance)
+	globalShareMetaMu.Lock()
+	globalShareMeta = make(map[string]shareMetaEntry)
+	globalShareMetaMu.Unlock()
+	refCross, _ := wd.ParseShareURL("https://www.123pan.cn/s/CROSS1", "")
+	if _, err := wd.SaveShare(context.Background(), refCross, []string{"7771"}, "/"); err != nil || !sawShareMeta.Load() {
+		t.Fatalf("cross-instance SaveShare backfill failed: sawMeta=%v err=%v", sawShareMeta.Load(), err)
+	}
+	// 403 on unwrapped direct URL must error instead of caching dead link
+	if _, _, err := wd.ResolveDirectURL(context.Background(), "", "99"); err == nil {
+		t.Fatalf("expected HTTP 403 unwrap error, got nil")
+	}
+
+	// 4. OpenAPI List returns Hash/S3KeyFlag, filters PunishFlag!=0, and Rename uses PUT /api/v1/file/name
+	od := New(storage.DriverConfig{
+		DriverType: "pan123",
+		Host:       srv.URL,
+		Token:      "oa_tok",
+		Extra:      map[string]any{"auth_mode": "openapi"},
+	})
+	items, err := od.List(context.Background(), "/")
+	if err != nil || len(items) != 1 || items[0].Hash != "aabbcc" || items[0].S3KeyFlag != "2-1" {
+		t.Fatalf("openapi List etag/filter failed: %+v err=%v", items, err)
+	}
+	if err := od.Rename(context.Background(), "/Old.mkv", "New.mkv"); err != nil || !sawPutName.Load() {
+		t.Fatalf("openapi Rename PUT /api/v1/file/name failed: saw=%v err=%v", sawPutName.Load(), err)
+	}
+	// OpenAPI ResolveOffline rejects magnet:
+	if _, err := od.ResolveOffline(context.Background(), "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"); err == nil {
+		t.Fatalf("expected openapi ResolveOffline to reject magnet:")
 	}
 }

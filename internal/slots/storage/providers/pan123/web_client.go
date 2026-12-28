@@ -14,12 +14,65 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
+
+var reInfoHash40 = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
+type flexInt64 int64
+
+func (fi *flexInt64) UnmarshalJSON(data []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(data)), `"`)
+	if s == "" || s == "null" {
+		*fi = 0
+		return nil
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+		*fi = flexInt64(v)
+		return nil
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f >= float64(1<<62) {
+			*fi = flexInt64(1<<62 - 1)
+			return nil
+		}
+		*fi = flexInt64(f)
+		return nil
+	}
+	*fi = 0
+	return nil
+}
+
+func (p *Driver) readWebTokenLocked() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if tok := strings.TrimSpace(p.webAuthToken); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(p.token)
+}
+
+func (p *Driver) webOrigin() string {
+	low := strings.ToLower(p.webBase)
+	if strings.Contains(low, "127.0.0.1") || strings.Contains(low, "localhost") {
+		return p.webBase
+	}
+	if strings.Contains(low, "123pan.cn") {
+		return "https://yun.123pan.cn"
+	}
+	return "https://yun.123pan.com"
+}
+
+func (p *Driver) deleteFileMeta(fid string) {
+	p.fileMetaMu.Lock()
+	delete(p.fileMeta, fid)
+	p.fileMetaMu.Unlock()
+}
 
 type flexBool bool
 
@@ -86,17 +139,11 @@ func (p *Driver) getFileMeta(fid string) (webFileObj, bool) {
 }
 
 func (p *Driver) activeWebToken(ctx context.Context) (string, error) {
-	p.mu.RLock()
-	tok := strings.TrimSpace(p.webAuthToken)
-	if tok == "" {
-		tok = strings.TrimSpace(p.token)
-	}
-	p.mu.RUnlock()
-	if tok != "" {
+	if tok := p.readWebTokenLocked(); tok != "" {
 		return tok, nil
 	}
 	if p.username != "" && p.password != "" {
-		return p.webLoginPassword(ctx)
+		return p.webLoginPassword(ctx, "")
 	}
 	return "", errors.New("123 云盘未登录，请使用账号密码或扫码登录")
 }
@@ -123,9 +170,15 @@ func (p *Driver) waitWebRate(ctx context.Context) error {
 func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body any, out any) error {
 	var bodyBytes []byte
 	if body != nil {
-		bodyBytes, _ = json.Marshal(body)
+		var merr error
+		bodyBytes, merr = json.Marshal(body)
+		if merr != nil {
+			return merr
+		}
 	}
+	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
 	retried := false
+	retries := 0
 	for {
 		tok, err := p.activeWebToken(ctx)
 		if err != nil {
@@ -139,45 +192,79 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 		if err != nil {
 			return storage.SanitizeNetErr(err)
 		}
-		req.Header.Set("Origin", p.webBase)
-		req.Header.Set("Referer", p.webBase+"/")
+		origin := p.webOrigin()
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Referer", origin+"/")
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) openlist-client")
-		req.Header.Set("Platform", p.platform)
+		plat := strings.TrimSpace(p.platform)
+		if plat == "" {
+			plat = "web"
+		}
+		req.Header.Set("Platform", plat)
 		req.Header.Set("App-Version", "3")
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		resp, err := p.client.Do(req)
 		if err != nil {
+			if ctx.Err() == nil && retries < len(backoffs) {
+				wait := backoffs[retries]
+				retries++
+				if werr := waitCtx(ctx, wait); werr != nil {
+					return storage.SanitizeNetErr(werr)
+				}
+				continue
+			}
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		traceID := strings.TrimSpace(resp.Header.Get("x-traceID"))
 		_ = resp.Body.Close()
 		if rerr != nil {
 			return rerr
 		}
 		var status struct {
-			Code    int    `json:"code"`
+			Code    *int   `json:"code"`
 			Message string `json:"message"`
 		}
-		parsed := json.Unmarshal(rawResp, &status) == nil
-		if (resp.StatusCode == http.StatusUnauthorized || (parsed && status.Code == 401)) && !retried && p.username != "" && p.password != "" {
+		parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+		bizCode := 0
+		if parsed {
+			bizCode = *status.Code
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || (parsed && bizCode == 401)) && !retried && p.username != "" && p.password != "" {
 			retried = true
-			p.mu.Lock()
-			p.webAuthToken = ""
-			p.token = ""
-			p.mu.Unlock()
-			if _, lerr := p.webLoginPassword(ctx); lerr != nil {
+			if _, lerr := p.webLoginPassword(ctx, tok); lerr != nil {
 				return lerr
 			}
 			continue
 		}
+		if isTransient123(resp.StatusCode, bizCode, status.Message) && retries < len(backoffs) {
+			wait := backoffs[retries]
+			retries++
+			if werr := waitCtx(ctx, wait); werr != nil {
+				return storage.SanitizeNetErr(werr)
+			}
+			continue
+		}
 		if resp.StatusCode >= 400 {
+			if parsed {
+				if traceID != "" {
+					return fmt.Errorf("123 云盘 Web 请求失败（HTTP %d, code=%d, trace=%s）：%s", resp.StatusCode, bizCode, traceID, strings.TrimSpace(status.Message))
+				}
+				return fmt.Errorf("123 云盘 Web 请求失败（HTTP %d, code=%d）：%s", resp.StatusCode, bizCode, strings.TrimSpace(status.Message))
+			}
 			return fmt.Errorf("123 云盘 Web 请求失败（HTTP %d）", resp.StatusCode)
 		}
-		if parsed && status.Code != 0 {
-			return fmt.Errorf("123 云盘 Web 接口错误（code=%d）：%s", status.Code, status.Message)
+		if !parsed {
+			return errors.New("123 云盘 Web 接口返回非 JSON 响应（可能被网关或风控拦截）")
+		}
+		if bizCode != 0 {
+			if traceID != "" {
+				return fmt.Errorf("123 云盘 Web 接口错误（code=%d, trace=%s）：%s", bizCode, traceID, status.Message)
+			}
+			return fmt.Errorf("123 云盘 Web 接口错误（code=%d）：%s", bizCode, status.Message)
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
@@ -209,15 +296,18 @@ func make123Thumb(downloadURL, fileName string) string {
 }
 
 func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
+	const maxPages = 1000
 	out := make([]storage.Entry, 0)
-	for page := 1; page <= 50; page++ {
+	nextCursor := "0"
+	seenNext := make(map[string]bool)
+	for page := 1; page <= maxPages; page++ {
 		if err := p.waitWebRate(ctx); err != nil {
 			return nil, err
 		}
 		q := url.Values{
 			"driveId":              {"0"},
 			"limit":                {"100"},
-			"next":                 {"0"},
+			"next":                 {nextCursor},
 			"orderBy":              {"file_id"},
 			"orderDirection":       {"desc"},
 			"parentFileId":         {parentID},
@@ -267,8 +357,19 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 				Kind:      storage.DetectKind(f.FileName, isDir),
 			})
 		}
-		if len(resp.Data.InfoList) == 0 || string(resp.Data.Next) == "-1" {
+		nxt := strings.TrimSpace(string(resp.Data.Next))
+		if len(resp.Data.InfoList) == 0 || nxt == "-1" {
 			break
+		}
+		if page == maxPages {
+			return nil, fmt.Errorf("123 云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
+		}
+		if nxt != "" && nxt != "0" {
+			if seenNext[nxt] {
+				return nil, fmt.Errorf("123 云盘分页游标重复（Next=%s），为防漏项已中止扫描", nxt)
+			}
+			seenNext[nxt] = true
+			nextCursor = nxt
 		}
 	}
 	return out, nil
@@ -296,6 +397,9 @@ func (p *Driver) webGetFileInfoByID(ctx context.Context, fileID string) (webFile
 		return webFileObj{}, os.ErrNotExist
 	}
 	f := resp.Data.InfoList[0]
+	if bool(f.Trashed) {
+		return webFileObj{}, os.ErrNotExist
+	}
 	p.rememberFileMeta(f)
 	return f, nil
 }
@@ -348,14 +452,18 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 	}
 	target := ou.String()
 	if encParams := ou.Query().Get("params"); encParams != "" {
-		if dec, derr := base64.StdEncoding.DecodeString(encParams); derr == nil {
-			if pu, perr := url.Parse(string(dec)); perr == nil && pu.Scheme != "" {
-				target = pu.String()
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			if dec, derr := enc.DecodeString(encParams); derr == nil {
+				if pu, perr := url.Parse(string(dec)); perr == nil && pu.Scheme != "" {
+					target = pu.String()
+					break
+				}
 			}
 		}
 	}
 	noRedirClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: p.client.Transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -364,13 +472,16 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 	if err != nil {
 		return target, 10 * time.Minute, nil
 	}
-	req.Header.Set("Referer", "https://yun.123pan.com/")
+	req.Header.Set("Referer", p.webOrigin()+"/")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
 	res, err := noRedirClient.Do(req)
 	if err != nil {
 		return target, 10 * time.Minute, nil
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		return "", 0, fmt.Errorf("123 云盘直链解析失败（HTTP %d）", res.StatusCode)
+	}
 	if res.StatusCode == http.StatusFound || res.StatusCode == http.StatusMovedPermanently || res.StatusCode == http.StatusTemporaryRedirect {
 		if loc := strings.TrimSpace(res.Header.Get("Location")); loc != "" {
 			return loc, 20 * time.Minute, nil
@@ -411,6 +522,9 @@ func (p *Driver) webMkdirByParent(ctx context.Context, parentID, dirName string)
 	fid := resp.Data.Info.FileID
 	if fid == 0 {
 		fid = resp.Data.FileID
+	}
+	if fid <= 0 {
+		return "", errors.New("123 云盘创建目录未返回有效 ID")
 	}
 	return strconv.FormatInt(fid, 10), nil
 }
@@ -453,22 +567,32 @@ func (p *Driver) webRemove(ctx context.Context, fileIDs []string) error {
 func (p *Driver) webGetQuota(ctx context.Context) (storage.QuotaInfo, error) {
 	var resp struct {
 		Data struct {
-			SpaceUsed      int64 `json:"SpaceUsed"`
-			SpacePermanent int64 `json:"SpacePermanent"`
-			SpaceTemp      int64 `json:"SpaceTemp"`
+			SpaceUsed           flexInt64 `json:"SpaceUsed"`
+			SpacePermanent      flexInt64 `json:"SpacePermanent"`
+			SpaceTemp           flexInt64 `json:"SpaceTemp"`
+			SpaceUsedTotal      flexInt64 `json:"SpaceUsedTotal"`
+			SpacePermanentTotal flexInt64 `json:"SpacePermanentTotal"`
 		} `json:"data"`
 	}
 	if err := p.webAPICall(ctx, http.MethodGet, p.webBase+"/b/api/user/info", nil, &resp); err != nil {
 		return storage.QuotaInfo{}, err
 	}
-	total := resp.Data.SpacePermanent + resp.Data.SpaceTemp
-	free := total - resp.Data.SpaceUsed
+	used := int64(resp.Data.SpaceUsed)
+	if used <= 0 && resp.Data.SpaceUsedTotal > 0 {
+		used = int64(resp.Data.SpaceUsedTotal)
+	}
+	perm := int64(resp.Data.SpacePermanent)
+	if perm <= 0 && resp.Data.SpacePermanentTotal > 0 {
+		perm = int64(resp.Data.SpacePermanentTotal)
+	}
+	total := perm + int64(resp.Data.SpaceTemp)
+	free := total - used
 	if free < 0 {
 		free = 0
 	}
 	return storage.QuotaInfo{
 		TotalBytes: total,
-		UsedBytes:  resp.Data.SpaceUsed,
+		UsedBytes:  used,
 		FreeBytes:  free,
 		CheckedAt:  time.Now(),
 	}, nil
@@ -519,9 +643,16 @@ func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.
 			rec = append(rec, int(f.ID))
 		}
 	}
+	lowURL := strings.ToLower(strings.TrimSpace(rawURL))
+	if reInfoHash40.MatchString(strings.TrimSpace(rawURL)) {
+		rawURL = "magnet:?xt=urn:btih:" + strings.TrimSpace(rawURL)
+		lowURL = strings.ToLower(rawURL)
+	}
 	resType := "url"
-	if strings.HasPrefix(strings.ToLower(rawURL), "magnet:") {
+	if strings.HasPrefix(lowURL, "magnet:") {
 		resType = "magnet"
+	} else if strings.HasPrefix(lowURL, "ed2k:") {
+		resType = "ed2k"
 	}
 	return storage.OfflineResolveResult{
 		ResolvedURL:      rawURL,
@@ -600,7 +731,11 @@ func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCr
 		return storage.OfflineTask{}, err
 	}
 	if len(submitResp.Data.TaskList) == 0 || submitResp.Data.TaskList[0].Result != 0 || submitResp.Data.TaskList[0].TaskID == 0 {
-		return storage.OfflineTask{}, errors.New("123 云盘提交离线任务失败")
+		resCode := 0
+		if len(submitResp.Data.TaskList) > 0 {
+			resCode = submitResp.Data.TaskList[0].Result
+		}
+		return storage.OfflineTask{}, fmt.Errorf("123 云盘提交离线任务失败（result=%d）", resCode)
 	}
 	tid := strconv.FormatInt(submitResp.Data.TaskList[0].TaskID, 10)
 	return storage.OfflineTask{
@@ -615,14 +750,14 @@ func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCr
 
 func map123WebOfflineStatus(st int) string {
 	switch st {
-	case 0:
-		return "pending"
+	case 0, 3:
+		return "running" // 0=进行中, 3=重试中
 	case 1:
-		return "running"
+		return "failed" // 1=下载失败
 	case 2:
-		return "completed"
-	case 3:
-		return "failed"
+		return "completed" // 2=下载成功
+	case 4:
+		return "pending" // 4=等待中
 	default:
 		return "running"
 	}
@@ -651,7 +786,7 @@ func (p *Driver) webListOfflineTasks(ctx context.Context, page, pageSize int) ([
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/offline_download/task/list", map[string]any{
 		"current_page": page,
 		"page_size":    pageSize,
-		"status_arr":   []int{0, 1, 2, 3},
+		"status_arr":   []int{0, 1, 2, 3, 4},
 	}, &resp); err != nil {
 		return nil, false, err
 	}
@@ -687,6 +822,7 @@ func (p *Driver) webDeleteOfflineTasks(ctx context.Context, taskIDs []string) er
 		return nil
 	}
 	return p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/offline_download/task/delete", map[string]any{
-		"task_ids": ids,
+		"task_ids":   ids,
+		"status_arr": []int{},
 	}, nil)
 }

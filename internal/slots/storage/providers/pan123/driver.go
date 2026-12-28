@@ -76,15 +76,19 @@ func init() {
 func (p *Driver) Type() string { return "pan123" }
 
 func (p *Driver) Capabilities() storage.Capabilities {
+	p.mu.RLock()
+	webTok := p.webAuthToken
+	tok := p.token
+	p.mu.RUnlock()
 	extra := map[string]any{
 		"auth_mode":          p.authMode,
 		"share_mode":         p.shareMode,
-		"web_auth_token":     p.webAuthToken,
+		"web_auth_token":     webTok,
 		"external_share_url": p.externalURL,
 	}
 	return computeCaps(storage.DriverConfig{
 		DriverType: p.driverType,
-		Token:      p.token,
+		Token:      tok,
 		Username:   p.username,
 		Password:   p.password,
 		Extra:      extra,

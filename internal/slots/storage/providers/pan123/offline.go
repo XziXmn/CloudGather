@@ -24,16 +24,15 @@ func (p *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.Off
 		return p.webResolveOffline(ctx, u)
 	}
 	low := strings.ToLower(u)
-	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") && !strings.HasPrefix(low, "magnet:") {
-		return storage.OfflineResolveResult{}, fmt.Errorf("123 云盘不支持的离线协议：%s", u)
-	}
-	resType := "url"
 	if strings.HasPrefix(low, "magnet:") {
-		resType = "magnet"
+		return storage.OfflineResolveResult{}, errors.New("123 开放平台接口不支持磁力链接，请使用账号密码或扫码登录的 Web 模式")
+	}
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		return storage.OfflineResolveResult{}, fmt.Errorf("123 云盘不支持的离线协议：%s", u)
 	}
 	return storage.OfflineResolveResult{
 		ResolvedURL: u,
-		ResType:     resType,
+		ResType:     "url",
 	}, nil
 }
 

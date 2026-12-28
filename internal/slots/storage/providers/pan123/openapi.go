@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -71,14 +72,21 @@ func resolveAuthMode(cfg storage.DriverConfig) string {
 	if explicit := strings.ToLower(storage.ExtraStr(cfg.Extra, "auth_mode", "")); explicit == "web" || explicit == "openapi" {
 		return explicit
 	}
+	if storage.ExtraStr(cfg.Extra, "client_id", "") != "" || storage.ExtraStr(cfg.Extra, "client_secret", "") != "" {
+		return "openapi"
+	}
 	if strings.TrimSpace(cfg.Username) != "" && strings.TrimSpace(cfg.Password) != "" {
 		return "web"
 	}
-	if storage.ExtraStr(cfg.Extra, "client_id", "") == "" && strings.TrimSpace(cfg.Token) == "" && storage.ExtraStr(cfg.Extra, "web_auth_token", "") != "" {
+	if storage.ExtraStr(cfg.Extra, "web_auth_token", "") != "" {
 		return "web"
 	}
 	host := strings.ToLower(strings.TrimSpace(cfg.Host))
-	if strings.Contains(host, "yun.123pan.com") {
+	if strings.Contains(host, "open-api.123pan.com") {
+		return "openapi"
+	}
+	if host == "" || strings.Contains(host, "yun.123pan.com") || strings.Contains(host, "yun.123pan.cn") ||
+		strings.Contains(host, "www.123pan.com") || strings.Contains(host, "api.123278.com") {
 		return "web"
 	}
 	return "openapi"
@@ -331,11 +339,16 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 			return rerr
 		}
 		var status struct {
-			Code    int    `json:"code"`
+			Code    *int   `json:"code"`
 			Message string `json:"message"`
 		}
-		parsedStatus := json.Unmarshal(rawResp, &status) == nil
-		if (resp.StatusCode == http.StatusUnauthorized || (parsedStatus && status.Code == 401)) && !refreshed && p.clientID != "" && p.clientSecret != "" {
+		traceID := strings.TrimSpace(resp.Header.Get("x-traceID"))
+		parsedStatus := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+		bizCode := 0
+		if parsedStatus {
+			bizCode = *status.Code
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || (parsedStatus && bizCode == 401)) && !refreshed && p.clientID != "" && p.clientSecret != "" {
 			p.mu.Lock()
 			if p.token == tok {
 				p.token = ""
@@ -345,7 +358,7 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 			refreshed = true
 			continue
 		}
-		if isTransient123(resp.StatusCode, status.Code, status.Message) && retries < len(backoffs) {
+		if isTransient123(resp.StatusCode, bizCode, status.Message) && retries < len(backoffs) {
 			wait := backoffs[retries]
 			retries++
 			if werr := waitCtx(ctx, wait); werr != nil {
@@ -354,10 +367,22 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 			continue
 		}
 		if resp.StatusCode >= 400 {
+			if parsedStatus {
+				if traceID != "" {
+					return fmt.Errorf("123 云盘请求失败（HTTP %d, code=%d, trace=%s）：%s", resp.StatusCode, bizCode, traceID, strings.TrimSpace(status.Message))
+				}
+				return fmt.Errorf("123 云盘请求失败（HTTP %d, code=%d）：%s", resp.StatusCode, bizCode, strings.TrimSpace(status.Message))
+			}
 			return fmt.Errorf("123 云盘请求失败（HTTP %d）", resp.StatusCode)
 		}
-		if parsedStatus && status.Code != 0 {
-			return fmt.Errorf("123 云盘接口错误（错误码 %d）：%s", status.Code, status.Message)
+		if !parsedStatus {
+			return errors.New("123 云盘接口返回非 JSON 响应")
+		}
+		if bizCode != 0 {
+			if traceID != "" {
+				return fmt.Errorf("123 云盘接口错误（错误码 %d, trace=%s）：%s", bizCode, traceID, status.Message)
+			}
+			return fmt.Errorf("123 云盘接口错误（错误码 %d）：%s", bizCode, status.Message)
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
@@ -370,21 +395,26 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 	if p.authMode == "web" {
 		return p.webListByParentID(ctx, parentID, fullPath, relPath)
 	}
+	const maxPages = 1000
 	var out []storage.Entry
 	lastFileID := int64(0)
 	seenCursors := make(map[int64]bool)
-	for page := 0; page < 50; page++ {
+	for page := 0; page < maxPages; page++ {
 		var resp struct {
 			Code int `json:"code"`
 			Data struct {
 				LastFileID int64 `json:"lastFileId"`
 				FileList   []struct {
-					FileID   int64  `json:"fileId"`
-					Filename string `json:"filename"`
-					Type     int    `json:"type"` // 1=dir
-					Size     int64  `json:"size"`
-					Trashed  int    `json:"trashed"`
-					UpdateAt string `json:"updateAt"`
+					FileID     int64  `json:"fileId"`
+					Filename   string `json:"filename"`
+					Type       int    `json:"type"` // 1=dir
+					Size       int64  `json:"size"`
+					Etag       string `json:"etag"`
+					S3KeyFlag  string `json:"s3KeyFlag"`
+					Trashed    int    `json:"trashed"`
+					Status     int    `json:"status"`
+					PunishFlag int    `json:"punishFlag"`
+					UpdateAt   string `json:"updateAt"`
 				} `json:"fileList"`
 			} `json:"data"`
 		}
@@ -396,7 +426,7 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 			return nil, err
 		}
 		for _, f := range resp.Data.FileList {
-			if f.Trashed != 0 {
+			if f.Trashed != 0 || f.Status > 100 || f.PunishFlag != 0 {
 				continue
 			}
 			isDir := f.Type == 1
@@ -407,16 +437,18 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 				p.setCache(cacheKey, fid)
 			}
 			out = append(out, storage.Entry{
-				ID:       "p123_" + fid,
-				FileID:   fid,
-				Name:     f.Filename,
-				Path:     childPath,
-				IsDir:    isDir,
-				SizeByte: f.Size,
-				Size:     storage.FormatBytes(f.Size),
-				Mtime:    f.UpdateAt,
-				MtimeNs:  storage.ParseAnyTimeNs(f.UpdateAt),
-				Kind:     storage.DetectKind(f.Filename, isDir),
+				ID:        "p123_" + fid,
+				FileID:    fid,
+				Name:      f.Filename,
+				Path:      childPath,
+				IsDir:     isDir,
+				SizeByte:  f.Size,
+				Size:      storage.FormatBytes(f.Size),
+				Mtime:     f.UpdateAt,
+				MtimeNs:   storage.ParseAnyTimeNs(f.UpdateAt),
+				Hash:      strings.ToLower(strings.TrimSpace(f.Etag)),
+				S3KeyFlag: f.S3KeyFlag,
+				Kind:      storage.DetectKind(f.Filename, isDir),
 			})
 		}
 		if resp.Data.LastFileID <= 0 || resp.Data.LastFileID == -1 {
@@ -427,8 +459,8 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 		}
 		seenCursors[resp.Data.LastFileID] = true
 		lastFileID = resp.Data.LastFileID
-		if page == 49 {
-			return nil, fmt.Errorf("123 云盘目录条目过多（超过 50 页），为防漏项已中止扫描")
+		if page == maxPages-1 {
+			return nil, fmt.Errorf("123 云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
 		}
 	}
 	return out, nil
@@ -524,6 +556,9 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 				if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": seg, "parentID": pidInt}, &cr); err != nil {
 					return "", err
 				}
+				if cr.Data.DirID <= 0 {
+					return "", errors.New("123 云盘创建目录未返回有效 dirID")
+				}
 				found = strconv.FormatInt(cr.Data.DirID, 10)
 			}
 		}
@@ -592,13 +627,18 @@ func (p *Driver) Rename(ctx context.Context, relPath, newName string) error {
 		if err := p.webRename(ctx, st.FileID, newName); err != nil {
 			return err
 		}
+		p.deleteFileMeta(st.FileID)
 		p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanRel))
+		p.invalidateCachePrefix(storage.JoinRemote(p.root, path.Join(path.Dir(cleanRel), newName)))
 		return nil
 	}
-	if err := p.call(ctx, http.MethodPut, "/api/v1/file/rename", map[string]any{"renameList": []string{st.FileID + "|" + newName}}, nil); err != nil {
+	fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
+	if err := p.call(ctx, http.MethodPut, "/api/v1/file/name", map[string]any{"fileId": fidInt, "fileName": newName}, nil); err != nil {
 		return err
 	}
+	p.deleteFileMeta(st.FileID)
 	p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanRel))
+	p.invalidateCachePrefix(storage.JoinRemote(p.root, path.Join(path.Dir(cleanRel), newName)))
 	return nil
 }
 
@@ -626,7 +666,9 @@ func (p *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 		if err := p.webMove(ctx, st.FileID, dstID); err != nil {
 			return err
 		}
+		p.deleteFileMeta(st.FileID)
 		p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanSrc))
+		p.invalidateCachePrefix(storage.JoinRemote(p.root, path.Join(cleanDst, path.Base(cleanSrc))))
 		return nil
 	}
 	fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
@@ -634,7 +676,9 @@ func (p *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 	if err := p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []int64{fidInt}, "toParentFileID": dstIDInt}, nil); err != nil {
 		return err
 	}
+	p.deleteFileMeta(st.FileID)
 	p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanSrc))
+	p.invalidateCachePrefix(storage.JoinRemote(p.root, path.Join(cleanDst, path.Base(cleanSrc))))
 	return nil
 }
 
@@ -663,6 +707,9 @@ func (p *Driver) Remove(ctx context.Context, relPaths []string) error {
 		if err := p.webRemove(ctx, idStrs); err != nil {
 			return err
 		}
+		for _, fid := range idStrs {
+			p.deleteFileMeta(fid)
+		}
 		for _, cp := range cleanPaths {
 			p.invalidateCachePrefix(storage.JoinRemote(p.root, cp))
 		}
@@ -670,6 +717,9 @@ func (p *Driver) Remove(ctx context.Context, relPaths []string) error {
 	}
 	if err := p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": ids}, nil); err != nil {
 		return err
+	}
+	for _, fid := range idStrs {
+		p.deleteFileMeta(fid)
 	}
 	for _, cp := range cleanPaths {
 		p.invalidateCachePrefix(storage.JoinRemote(p.root, cp))
@@ -689,7 +739,7 @@ func (p *Driver) Stat(ctx context.Context, relPath string) (storage.Entry, error
 	if err != nil {
 		return storage.Entry{}, err
 	}
-	base := path.Base(relPath)
+	base := path.Base(cleanRel)
 	for _, it := range parentItems {
 		if it.Name == base {
 			return it, nil
@@ -708,6 +758,7 @@ func (p *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
+	req.Header.Set("Referer", p.webOrigin()+"/")
 	resp, err := p.streamClient.Do(req)
 	if err != nil {
 		return nil, 0, storage.SanitizeNetErr(err)
