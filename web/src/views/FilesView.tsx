@@ -291,22 +291,36 @@ export function FilesView() {
       const ep = f.ep || seq
       const epTitle = f.epTitle || ''
       const quality = f.quality || ''
+      const seMatch = f.name.match(/S(\d{1,4})E\d{1,3}/i)
+      const seasonNum = seMatch ? Number(seMatch[1]) : 1
+      const seasonPadded = String(seasonNum).padStart(2, '0')
       let next = f.name
       if (rnMode === 'meta') {
-        next = `${title}${year ? ` (${year})` : ''} - S01E${String(ep).padStart(2, '0')}${epTitle ? ' - ' + epTitle : ''}${quality ? ` [${quality}]` : ''}${ext}`
+        next = `${title}${year ? ` (${year})` : ''} - S${seasonPadded}E${String(ep).padStart(2, '0')}${epTitle ? ' - ' + epTitle : ''}${quality ? ` [${quality}]` : ''}${ext}`
       } else if (rnMode === 'template') {
-        next =
-          rnTemplate
-            .replace(/\{title\}/g, title)
-            .replace(/\{title_original\}/g, origTitle)
-            .replace(/\{orig\}/g, stem)
-            .replace(/\{year\}/g, year)
-            .replace(/\{tmdbid\}/g, tmdbid)
-            .replace(/\{season:(\d+)\}/g, (_, n) => '1'.padStart(Number(n), '0'))
-            .replace(/\{episode:(\d+)\}/g, (_, n) => String(ep).padStart(Number(n), '0'))
-            .replace(/\{quality\}/g, quality)
-            .replace(/\{([^},]*),\s*(?:ep_title|episode_name)\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
-            .trim() + ext
+        const rawExt = ext.replace(/^\./, '')
+        const tplUsesExt = /\{ext\}/i.test(rnTemplate)
+        let rendered = rnTemplate
+          .replace(/\{title\}/g, title)
+          .replace(/\{title_original\}/g, origTitle)
+          .replace(/\{orig\}/g, stem)
+          .replace(/\{ext\}/gi, rawExt)
+          .replace(/\{year\}/g, year)
+          .replace(/\{tmdbid\}/g, tmdbid)
+          .replace(/\{season:(\d+)\}/g, (_, n) => String(seasonNum).padStart(Number(n), '0'))
+          .replace(/\{episode:(\d+)\}/g, (_, n) => String(ep).padStart(Number(n), '0'))
+          .replace(/\{quality\}/g, quality)
+          .replace(/\{([^},]*),\s*(?:ep_title|episode_name)\}/g, (_, pre) => (epTitle ? pre + epTitle : ''))
+          .trim()
+        if (ext && tplUsesExt) {
+          const lowR = rendered.toLowerCase()
+          if (lowR.endsWith(ext.toLowerCase())) {
+            rendered = rendered.slice(0, rendered.length - ext.length)
+          } else if (rawExt && lowR.endsWith(rawExt.toLowerCase())) {
+            rendered = rendered.slice(0, rendered.length - rawExt.length).replace(/\.+$/, '')
+          }
+        }
+        next = rendered + ext
       } else if (rnMode === 'regex') {
         if (!regexError && rnRegexFind) {
           next = stem.replace(new RegExp(rnRegexFind, 'g'), rnRegexRep).trim() + ext
