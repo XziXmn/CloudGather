@@ -109,16 +109,18 @@ func resolveFullMovieMeta(
 	}
 	if source == "bangumi" {
 		if bgmID == 0 {
-			res, err := IdentifyBangumi(ctx, bgmTok, proxyURL, mctx.Title)
-			if err != nil || len(res) == 0 {
+			best, ok := SearchBangumiMultiStep(ctx, bgmTok, proxyURL, mctx.ChsTitle, mctx.EngTitle, mctx.Title, mctx.Year)
+			if !ok {
 				return RichMediaMeta{}, fmt.Errorf("Bangumi 未匹配到「%s」", mctx.Title)
 			}
-			best, _ := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, mctx.Year)
 			bgmID = best.BangumiID
 		}
 		meta, err := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID)
 		if err != nil {
 			return RichMediaMeta{}, err
+		}
+		if maxActors > 0 && len(meta.Actors) > maxActors {
+			meta.Actors = meta.Actors[:maxActors]
 		}
 		meta.MediaType = "movie"
 		return meta, nil
@@ -186,16 +188,18 @@ func resolveFullTVMeta(
 	}
 	if source == "bangumi" {
 		if bgmID == 0 {
-			res, err := IdentifyBangumi(ctx, bgmTok, proxyURL, mctx.Title)
-			if err != nil || len(res) == 0 {
+			best, ok := SearchBangumiMultiStep(ctx, bgmTok, proxyURL, mctx.ChsTitle, mctx.EngTitle, mctx.Title, mctx.Year)
+			if !ok {
 				return RichMediaMeta{}, fmt.Errorf("Bangumi 未匹配到剧集「%s」", mctx.Title)
 			}
-			best, _ := SelectBestCandidate(res, mctx.ChsTitle, mctx.EngTitle, mctx.Year)
 			bgmID = best.BangumiID
 		}
 		meta, err := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID)
 		if err != nil {
 			return RichMediaMeta{}, err
+		}
+		if maxActors > 0 && len(meta.Actors) > maxActors {
+			meta.Actors = meta.Actors[:maxActors]
 		}
 		meta.MediaType = "tv"
 		return meta, nil
@@ -754,7 +758,7 @@ func RunMetadataCompleteWithDB(
 	filled, skipped, failed = RunMetadataScrape(ctx, db, dstDrv, targetRoot, dstDrv, targetRoot, sys, scrapeCfg, store.FilterOptions{}, ResolvedPlugin{}, nil)
 
 	// Second pass: optionally patch placeholder titles ("第 1 集") and empty plots inside existing NFOs.
-	if fillMissingFields && sys.TmdbAPIKey != "" {
+	if fillMissingFields && (sys.TmdbAPIKey != "" || source == "bangumi" || source == "hybrid") {
 		files, err := walkStorage(ctx, dstDrv, targetRoot)
 		if err == nil {
 			for _, f := range files {
@@ -777,17 +781,38 @@ func RunMetadataCompleteWithDB(
 				if !needTitle && !needPlot {
 					continue
 				}
-				showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path)
-				if showID <= 0 {
-					continue
+				var em RichEpisodeMeta
+				found := false
+				if sys.TmdbAPIKey != "" {
+					if showID := readShowTMDBIDFromAncestors(ctx, dstDrv, f.Path); showID > 0 {
+						if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
+							if cand, ok := sm.Episodes[parsed.Episode]; ok {
+								em, found = cand, true
+							}
+						} else {
+							failed++
+						}
+					}
 				}
-				sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season)
-				if serr != nil {
-					failed++
-					continue
+				if !found {
+					if bgmID := readShowBangumiIDFromAncestors(ctx, dstDrv, f.Path); bgmID > 0 {
+						if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr == nil {
+							mp := norm
+							if parsed.Season == 0 {
+								mp = spec
+								if len(mp) == 0 {
+									mp = norm
+								}
+							}
+							if cand, ok := mp[parsed.Episode]; ok {
+								em, found = cand, true
+							}
+						} else {
+							failed++
+						}
+					}
 				}
-				em, ok := sm.Episodes[parsed.Episode]
-				if !ok {
+				if !found {
 					continue
 				}
 				patches := make(map[string]string)
@@ -851,7 +876,7 @@ func RunMetadataZhWithDB(
 	if !translateTitle && !translatePlot && !translateGenre && !translateTagline {
 		return 0, 0, 0
 	}
-	if strings.TrimSpace(sys.TmdbAPIKey) == "" && !aiFallback && !translateGenre {
+	if strings.TrimSpace(sys.TmdbAPIKey) == "" && !aiFallback && !translateGenre && !fallbackBangumi {
 		return 0, 0, 1
 	}
 
@@ -974,12 +999,18 @@ func RunMetadataZhWithDB(
 
 		// 2. Bangumi fallback for anime if still missing Chinese
 		if fallbackBangumi && (needTitle || needPlot) && (parsed.RootTag == "tvshow" || parsed.RootTag == "movie" || parsed.RootTag == "episodedetails") {
-			bgmID := parsed.BangumiID
-			if bgmID == 0 && parsed.RootTag != "episodedetails" && query != "" {
-				if res, berr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, query); berr == nil && len(res) > 0 {
-					chs, eng := SplitChsEngTitles(query)
-					if best, ok := SelectBestCandidate(res, chs, eng, parsed.Year); ok {
-						bgmID = best.BangumiID
+			bgmID := 0
+			if parsed.RootTag == "episodedetails" {
+				// Episode NFO's own uniqueid[bangumi] is BangumiEpID, NOT the show SubjectID.
+				bgmID = readShowBangumiIDFromAncestors(ctx, dstDrv, f.Path)
+			} else {
+				bgmID = parsed.BangumiID
+				if bgmID == 0 && query != "" {
+					if res, berr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, query); berr == nil && len(res) > 0 {
+						chs, eng := SplitChsEngTitles(query)
+						if best, ok := SelectBestCandidate(res, chs, eng, parsed.Year); ok {
+							bgmID = best.BangumiID
+						}
 					}
 				}
 			}

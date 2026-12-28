@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -396,5 +397,208 @@ func TestMetaEndToEndTVThreeTierFanartCacheHybridAndZh(t *testing.T) {
 	afterOK, _ := os.ReadFile(zhFile)
 	if upd != 1 || !strings.Contains(string(afterOK), "穿越虫洞拯救人类") {
 		t.Fatalf("expected AI translation applied, upd=%d nfo=%s", upd, string(afterOK))
+	}
+}
+
+func TestNASRound4BangumiRealWorldFixesAndPureBangumiPipelines(t *testing.T) {
+	// 1. AnalyzeMediaPath: pure SxxEyy inherits parent title; S00 stays 0; non-SE "VHS01" keeps season dir.
+	m1 := AnalyzeMediaPath("番剧/葬送的芙莉莲 (2023)/Specials/S00E01.strm")
+	if !m1.IsEpisode || m1.Title != "葬送的芙莉莲" || m1.Season != 0 || m1.Episode != 1 {
+		t.Fatalf("Specials/S00E01 parsed wrong: %+v", m1)
+	}
+	m2 := AnalyzeMediaPath("番剧/葬送的芙莉莲 (2023)/Season 2/S02E05.strm")
+	if !m2.IsEpisode || m2.Title != "葬送的芙莉莲" || m2.Season != 2 || m2.Episode != 5 {
+		t.Fatalf("Season 2/S02E05 parsed wrong: %+v", m2)
+	}
+	m3 := AnalyzeMediaPath("番剧/经典老番/Season 3/VHS01 EP04.mkv")
+	if m3.Season != 3 {
+		t.Fatalf("VHS01 EP04 should keep season dir 3, got %d", m3.Season)
+	}
+
+	// 2. MarshalTVShowNFO sorts NamedSeasons deterministically in ascending order.
+	tvXML, err := MarshalTVShowNFO(RichMediaMeta{
+		Title:        "Demo",
+		NamedSeasons: map[int]string{3: "第三季", 1: "第一季", 2: "第二季"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i1 := strings.Index(string(tvXML), `number="1"`)
+	i2 := strings.Index(string(tvXML), `number="2"`)
+	i3 := strings.Index(string(tvXML), `number="3"`)
+	if !(i1 > 0 && i1 < i2 && i2 < i3) {
+		t.Fatalf("NamedSeasons not sorted ascending: %s", string(tvXML))
+	}
+
+	// 3. Offline mock Bangumi v0 server testing retry body replay, multi-step search, HTML unescape,
+	//    studio/infobox extraction, actor/director dedup, sequel sort/ep mapping, pure Bangumi complete & zh.
+	oldBgmBase := bgmAPIBase
+	defer func() { bgmAPIBase = oldBgmBase }()
+
+	var searchAttempts atomic.Int32
+	var retryBodyNonEmpty atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v0/search/subjects":
+			raw, _ := io.ReadAll(r.Body)
+			n := searchAttempts.Add(1)
+			if n == 1 {
+				// Trigger 429 to verify POST body replay on retry
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if len(raw) > 2 {
+				retryBodyNonEmpty.Store(true)
+			}
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			kw, _ := body["keyword"].(string)
+			if kw == "山海经密码" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{
+						"id":       403731,
+						"name":     "Rock &amp; Myth",
+						"name_cn":  "山海经 &amp; 密码",
+						"date":     "2025-10-01",
+						"platform": "TV",
+						"rating":   map[string]any{"score": 7.2},
+						"images":   map[string]any{"large": "https://img.example/p.jpg"},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+		case "/v0/subjects/403731":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       403731,
+				"name":     "山海经密码",
+				"name_cn":  "山海经密码",
+				"date":     "2025-10-01",
+				"platform": "TV",
+				"eps":      13,
+				"summary":  "一段上古奇幻冒险故事简介。",
+				"rating":   map[string]any{"score": 7.2, "total": 100},
+				"infobox": []map[string]any{
+					{"key": "动画制作", "value": []map[string]any{{"v": "Infobox Studio"}}},
+				},
+			})
+		case "/v0/subjects/403731/characters":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"name": "主角A", "relation": "主角",
+					"actors": []map[string]any{
+						{"id": 1, "name": "声优甲", "images": map[string]any{"large": ""}},
+						{"id": 1, "name": "声优甲", "images": map[string]any{"large": ""}}, // duplicate
+					},
+				},
+			})
+		case "/v0/subjects/403731/persons":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"name": "导演A", "relation": "导演"},
+				{"name": "导演A", "relation": "監督"}, // duplicate
+				{"name": "导演B", "relation": "导演"},
+				{"name": "导演C", "relation": "导演"},
+				{"name": "导演D", "relation": "导演"},
+				{"name": "导演E", "relation": "导演"},
+				{"name": "导演F", "relation": "导演"},
+				{"name": "导演G", "relation": "导演"}, // >6 should be capped
+				{"name": "编剧A", "relation": "系列构成"},
+				{"name": "Studio P", "relation": "动画制作"},
+				{"name": "Studio P2", "relation": "制作会社"},
+			})
+		case "/v0/episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total": 2,
+				"data": []map[string]any{
+					{"id": 90001, "type": 0, "sort": 13, "ep": 1, "name": "第一話", "name_cn": "苍穹之启", "airdate": "2025-10-01", "desc": "这是续季第一集的完整中文剧情简介。"},
+					{"id": 90002, "type": 0, "sort": 14, "ep": 2, "name": "第二話", "name_cn": "焰火之夜", "airdate": "2025-10-08", "desc": "这是续季第二集的完整中文剧情简介。"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	bgmAPIBase = srv.URL
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "r4.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Test retry body replay + multi-step + HTML unescape
+	best, ok := SearchBangumiMultiStep(context.Background(), "", "", "山海经密码", "Threads of Fate", "山海经密码 Threads of Fate", "2025")
+	if !ok || best.BangumiID != 403731 {
+		t.Fatalf("SearchBangumiMultiStep failed: ok=%v best=%+v", ok, best)
+	}
+	if !retryBodyNonEmpty.Load() {
+		t.Fatalf("expected non-empty POST body replayed after 429 retry")
+	}
+	if best.Title != "山海经 & 密码" || best.OriginalTitle != "Rock & Myth" {
+		t.Fatalf("expected HTML entities unescaped, got title=%q orig=%q", best.Title, best.OriginalTitle)
+	}
+
+	// Test studio extraction, dedup & cap
+	meta, err := FetchBangumiSubjectFull(context.Background(), db, "", "", 403731)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.Actors) != 1 {
+		t.Fatalf("expected duplicate actor collapsed to 1, got %d", len(meta.Actors))
+	}
+	if len(meta.Directors) != 6 {
+		t.Fatalf("expected directors deduped and capped at 6, got %d (%v)", len(meta.Directors), meta.Directors)
+	}
+	if len(meta.Studios) != 3 {
+		t.Fatalf("expected persons+infobox studios=3, got %d (%v)", len(meta.Studios), meta.Studios)
+	}
+
+	// Test sequel episode sort=13, ep=1 dual mapping
+	norm, _, err := FetchBangumiEpisodes(context.Background(), db, "", "", 403731)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if norm[13].Title != "苍穹之启" || norm[1].Title != "苍穹之启" || norm[1].Episode != 1 {
+		t.Fatalf("expected sequel sort=13 ep=1 dual-mapped, got norm[13]=%+v norm[1]=%+v", norm[13], norm[1])
+	}
+
+	// Test pure Bangumi Complete (TmdbAPIKey="") + pure Bangumi Zh ignoring episode uniqueid
+	dir := t.TempDir()
+	showDir := filepath.Join(dir, "山海经密码 (2025)")
+	sDir := filepath.Join(showDir, "Season 1")
+	_ = os.MkdirAll(sDir, 0o755)
+	_ = os.WriteFile(filepath.Join(showDir, "tvshow.nfo"), []byte(`<tvshow><title>山海经密码</title><plot>这是一部已包含中文简介的测试番剧内容。</plot><uniqueid type="bangumi" default="true">403731</uniqueid></tvshow>`), 0o644)
+	ep1 := filepath.Join(sDir, "S01E01.nfo")
+	ep2 := filepath.Join(sDir, "S01E02.nfo")
+	_ = os.WriteFile(ep1, []byte(`<episodedetails><title>第 1 集</title><season>1</season><episode>1</episode><plot></plot></episodedetails>`), 0o644)
+	_ = os.WriteFile(ep2, []byte(`<episodedetails><title>魔法なんて使わなくても</title><season>1</season><episode>2</episode><uniqueid type="bangumi" default="true">90002</uniqueid><plot>这是第二集已有的剧情简介内容。</plot><genre>Adventure</genre></episodedetails>`), 0o644)
+
+	drv := storage.NewLocalDriver(dir, false, "")
+	sys := store.SystemSettings{TmdbLang: "zh-CN"}
+	filled, _, cfail := RunMetadataCompleteWithDB(context.Background(), db, drv, "/", sys, map[string]any{
+		"source": "bangumi", "fillNfo": false, "fillPoster": false, "fillFanart": false,
+		"fillClearlogo": false, "fillSeasonPoster": false, "fillEpisodeThumb": false, "fillMissingFields": true,
+	}, nil)
+	if filled != 1 || cfail != 0 {
+		t.Fatalf("pure Bangumi complete failed: filled=%d fail=%d", filled, cfail)
+	}
+	ep1Raw, _ := os.ReadFile(ep1)
+	if !strings.Contains(string(ep1Raw), "苍穹之启") || !strings.Contains(string(ep1Raw), "这是续季第一集的完整中文剧情简介") {
+		t.Fatalf("expected ep1 patched via Bangumi ancestor ID, got: %s", string(ep1Raw))
+	}
+
+	upd, _, zfail := RunMetadataZhWithDB(context.Background(), db, drv, "/", sys, map[string]any{
+		"translateTitle": true, "translatePlot": true, "translateGenre": true,
+		"onlyNonChinese": true, "fallbackBangumi": true, "aiFallback": false,
+	}, nil)
+	if upd != 1 || zfail != 0 {
+		t.Fatalf("pure Bangumi zh failed: upd=%d fail=%d", upd, zfail)
+	}
+	ep2Raw, _ := os.ReadFile(ep2)
+	if !strings.Contains(string(ep2Raw), "焰火之夜") || !strings.Contains(string(ep2Raw), "<genre>冒险</genre>") {
+		t.Fatalf("expected ep2 localized via Bangumi ancestor ID (ignoring ep 90002), got: %s", string(ep2Raw))
 	}
 }

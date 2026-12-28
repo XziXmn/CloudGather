@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -1858,9 +1859,10 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		if sc < 400 && derr == nil && len(v0.Data) > 0 {
 			out := make([]MediaIdentifyResult, 0, len(v0.Data))
 			for _, it := range v0.Data {
-				title := strings.TrimSpace(it.NameCN)
+				origName := html.UnescapeString(strings.TrimSpace(it.Name))
+				title := html.UnescapeString(strings.TrimSpace(it.NameCN))
 				if title == "" {
-					title = strings.TrimSpace(it.Name)
+					title = origName
 				}
 				yr := ""
 				if len(it.Date) >= 4 {
@@ -1875,7 +1877,7 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 					BangumiID:     it.ID,
 					MediaType:     mt,
 					Title:         title,
-					OriginalTitle: it.Name,
+					OriginalTitle: origName,
 					Year:          yr,
 					Rating:        fmt.Sprintf("%.1f", it.Rating.Score),
 					Overview:      it.Summary,
@@ -1919,9 +1921,10 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 	}
 	out := make([]MediaIdentifyResult, 0, len(payload.List))
 	for _, it := range payload.List {
-		title := it.NameCN
+		origName := html.UnescapeString(strings.TrimSpace(it.Name))
+		title := html.UnescapeString(strings.TrimSpace(it.NameCN))
 		if title == "" {
-			title = it.Name
+			title = origName
 		}
 		yr := ""
 		if len(it.AirDate) >= 4 {
@@ -1936,7 +1939,7 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 			BangumiID:     it.ID,
 			MediaType:     "tv",
 			Title:         title,
-			OriginalTitle: it.Name,
+			OriginalTitle: origName,
 			Year:          yr,
 			Rating:        fmt.Sprintf("%.1f", it.Rating.Score),
 			Overview:      it.Summary,
@@ -1945,6 +1948,42 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		})
 	}
 	return out, nil
+}
+
+// SearchBangumiMultiStep tries deduplicated [chsTitle, engTitle, rawTitle] queries against Bangumi
+// and selects the best candidate using tiered matching.
+func SearchBangumiMultiStep(ctx context.Context, token, proxyURL, chsTitle, engTitle, rawTitle, year string) (MediaIdentifyResult, bool) {
+	seen := make(map[string]bool)
+	var queries []string
+	add := func(q string) {
+		t := strings.TrimSpace(q)
+		if t == "" {
+			return
+		}
+		key := strings.ToLower(t)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		queries = append(queries, t)
+	}
+	add(chsTitle)
+	add(engTitle)
+	add(rawTitle)
+
+	for _, q := range queries {
+		if ctx.Err() != nil {
+			return MediaIdentifyResult{}, false
+		}
+		res, err := IdentifyBangumi(ctx, token, proxyURL, q)
+		if err != nil || len(res) == 0 {
+			continue
+		}
+		if best, ok := SelectBestCandidate(res, chsTitle, engTitle, year); ok {
+			return best, true
+		}
+	}
+	return MediaIdentifyResult{}, false
 }
 
 // FormatStandardNFO produces Emby/Jellyfin/Kodi/Infuse-compatible XML metadata without CDATA.

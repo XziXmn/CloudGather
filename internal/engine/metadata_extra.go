@@ -63,6 +63,11 @@ func doMetadataHTTPWithRetry(ctx context.Context, client *http.Client, req *http
 			}
 		}
 		cloned := req.Clone(ctx)
+		if attempt > 0 && req.GetBody != nil {
+			if nb, gerr := req.GetBody(); gerr == nil {
+				cloned.Body = nb
+			}
+		}
 		resp, err := client.Do(cloned)
 		if err != nil {
 			lastErr = err
@@ -649,6 +654,28 @@ func readShowTMDBIDFromAncestors(ctx context.Context, dstDrv storage.Driver, nfo
 			if rerr == nil && len(raw) > 0 {
 				if parsed := parseNFODirectFields(raw); parsed.TMDBID > 0 {
 					return parsed.TMDBID
+				}
+			}
+		}
+		parent := path.Dir(cur)
+		if parent == cur || parent == "." || parent == "" {
+			break
+		}
+		cur = parent
+	}
+	return 0
+}
+
+func readShowBangumiIDFromAncestors(ctx context.Context, dstDrv storage.Driver, nfoPath string) int {
+	cur := path.Dir(nfoPath)
+	for i := 0; i < 3; i++ {
+		cand := path.Join(cur, "tvshow.nfo")
+		if rc, _, err := dstDrv.OpenRead(ctx, cand); err == nil {
+			raw, rerr := io.ReadAll(io.LimitReader(rc, 512<<10))
+			_ = rc.Close()
+			if rerr == nil && len(raw) > 0 {
+				if parsed := ParseNFOExtended(raw); parsed.BangumiID > 0 {
+					return parsed.BangumiID
 				}
 			}
 		}

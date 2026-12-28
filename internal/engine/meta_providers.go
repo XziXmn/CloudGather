@@ -1193,6 +1193,10 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 			Name  string `json:"name"`
 			Count int    `json:"count"`
 		} `json:"tags"`
+		Infobox []struct {
+			Key   string `json:"key"`
+			Value any    `json:"value"`
+		} `json:"infobox"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&s); err != nil {
 		return RichMediaMeta{}, err
@@ -1267,11 +1271,17 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 				}
 			}
 			sort.SliceStable(chars, func(i, j int) bool { return relRank(chars[i].Relation) < relRank(chars[j].Relation) })
+			seenActor := make(map[string]bool)
 			for _, ch := range chars {
 				for _, va := range ch.Actors {
-					if len(meta.Actors) >= 20 {
+					if len(meta.Actors) >= 25 {
 						break
 					}
+					ak := strings.ToLower(strings.TrimSpace(va.Name) + "|" + strings.TrimSpace(ch.Name))
+					if seenActor[ak] {
+						continue
+					}
+					seenActor[ak] = true
 					meta.Actors = append(meta.Actors, RichActor{
 						Name:      va.Name,
 						Role:      ch.Name,
@@ -1285,7 +1295,7 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 		_ = cr.Body.Close()
 	}
 
-	// Best-effort persons (director / writer)
+	// Best-effort persons (director / writer / studio)
 	if pr, perr := bgmRequest(ctx, http.MethodGet, fmt.Sprintf("%s/v0/subjects/%d/persons", base, subjectID), token, proxyURL, nil); perr == nil {
 		var persons []struct {
 			Name     string `json:"name"`
@@ -1293,15 +1303,50 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 		}
 		if json.NewDecoder(io.LimitReader(pr.Body, 2<<20)).Decode(&persons) == nil {
 			for _, pn := range persons {
+				rel := strings.TrimSpace(pn.Relation)
 				switch {
-				case strings.Contains(pn.Relation, "导演"), strings.Contains(pn.Relation, "監督"):
+				case strings.Contains(rel, "导演"), strings.Contains(rel, "監督"):
 					meta.Directors = append(meta.Directors, pn.Name)
-				case strings.Contains(pn.Relation, "脚本"), strings.Contains(pn.Relation, "原作"), strings.Contains(pn.Relation, "系列构成"):
+				case strings.Contains(rel, "脚本"), strings.Contains(rel, "原作"), strings.Contains(rel, "系列构成"):
 					meta.Credits = append(meta.Credits, pn.Name)
+				case rel == "动画制作" || rel == "制作会社":
+					meta.Studios = append(meta.Studios, pn.Name)
 				}
 			}
 		}
 		_ = pr.Body.Close()
+	}
+	// Infobox fallback for Studios ("动画制作")
+	for _, info := range s.Infobox {
+		if strings.TrimSpace(info.Key) != "动画制作" {
+			continue
+		}
+		switch v := info.Value.(type) {
+		case string:
+			if tv := strings.TrimSpace(v); tv != "" {
+				meta.Studios = append(meta.Studios, tv)
+			}
+		case []any:
+			for _, item := range v {
+				if mp, ok := item.(map[string]any); ok {
+					if sv, ok := mp["v"].(string); ok && strings.TrimSpace(sv) != "" {
+						meta.Studios = append(meta.Studios, strings.TrimSpace(sv))
+					}
+				}
+			}
+		}
+	}
+	meta.Directors = dedupStrings(meta.Directors)
+	if len(meta.Directors) > 6 {
+		meta.Directors = meta.Directors[:6]
+	}
+	meta.Credits = dedupStrings(meta.Credits)
+	if len(meta.Credits) > 8 {
+		meta.Credits = meta.Credits[:8]
+	}
+	meta.Studios = dedupStrings(meta.Studios)
+	if len(meta.Studios) > 4 {
+		meta.Studios = meta.Studios[:4]
 	}
 
 	if raw, err := json.Marshal(meta); err == nil {
@@ -1380,6 +1425,13 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 			if ep.Type == 0 {
 				em.Season = 1
 				normal[num] = em
+				if ep.EP > 0 && ep.EP != num {
+					if _, exists := normal[ep.EP]; !exists {
+						dup := em
+						dup.Episode = ep.EP
+						normal[ep.EP] = dup
+					}
+				}
 			} else if ep.Type == 1 || ep.Type == 6 {
 				em.Season = 0
 				special[num] = em
@@ -1473,6 +1525,8 @@ func DownloadArtworkChecked(ctx context.Context, imageURL, proxyURL string) ([]b
 	if err != nil {
 		return nil, "", err
 	}
+	req.Header.Set("User-Agent", metaUserAgent)
+	req.Header.Set("Accept", "image/*,*/*;q=0.8")
 	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s", SanitizeErrForLog(err))

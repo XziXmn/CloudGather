@@ -25,9 +25,11 @@ var (
 	reSeasonDirNum     = regexp.MustCompile(`(?i)^(?:season|s|第)\s*0*(\d{1,2})\s*(?:季|部)?$`)
 	reSeasonDirChinese = regexp.MustCompile(`^第\s*([零一二三四五六七八九十]+)\s*[季部]$`)
 	reSeasonDirSpecial = regexp.MustCompile(`(?i)^(?:specials?|sps?|ova|oad|特典|特别篇|特別篇|番外)$`)
+	reHasExplicitSE    = regexp.MustCompile(`(?i)(?:S\d{1,4}E\d{1,3}|(?:^|[\s._\-\(\[])\d{1,2}x\d{2,3})`)
 	reSeasonDirRoman   = regexp.MustCompile(`(?i)^(?:part\s*)?(iv|iii|ii|i|4th|3rd|2nd|1st)$`)
 	reExcludedMetaDir  = regexp.MustCompile(`(?i)^(?:\.trickplay|@eadir|extras?|featurettes?|bonus|menu|pv|cm|ncop|nced|trailers?|samples?|花絮|预告片?)$`)
 	reGenericEpTitle   = regexp.MustCompile(`(?i)^(?:第\s*\d+\s*[集话話期]|(?:episode|ep|e|s\d+e)?\s*\d+|#\d+)$`)
+	rePureSEFileTitle  = regexp.MustCompile(`(?i)^(?:s\d{1,4}\s*e\d{1,3}(?:[-_]?e?\d{1,3})?|\d{1,2}x\d{2,3}|e[p]?\s*\d{1,3}|第\s*\d+\s*[集话話期])$`)
 	reJunkPlot         = regexp.MustCompile(`暂无.{0,10}简介|尚无简介|帮助我们完善|暂无剧情|暂无介绍`)
 	reChsTitleSplit    = regexp.MustCompile(`[\p{Han}]`)
 	reEngTitleSeg      = regexp.MustCompile(`[A-Za-z]`)
@@ -163,7 +165,8 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 
 	cleanName := normalizeMediaFilenameForParse(fileName)
 	fTitle, fYear, fSeason, fEp, _ := ParseMediaInfo(cleanName)
-	if fSeason == 0 {
+	hasExplicitSE := reHasExplicitSE.MatchString(cleanName)
+	if !hasExplicitSE && fSeason == 0 {
 		fSeason = 1
 	}
 
@@ -186,8 +189,8 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 		ctx.IsEpisode = true
 		ctx.Episode = fEp
 		if ctx.HasSeasonDir {
-			// Keep file's explicit S00/Sxx if different, otherwise trust season dir.
-			if strings.Contains(strings.ToUpper(cleanName), "S00") || strings.Contains(strings.ToUpper(cleanName), "S0") {
+			// Keep file's explicit SxxEyy (including S00!) if present; otherwise trust season dir.
+			if hasExplicitSE {
 				ctx.Season = fSeason
 			}
 		} else {
@@ -227,8 +230,8 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 	fTitleClean = strings.TrimSpace(reExplicitBangumi.ReplaceAllString(fTitleClean, ""))
 	_, isPureDigits := parseIntSafe(fTitleClean)
 
-	// Prefer parent folder title when file name is just "01", "S01E01", or empty.
-	if ctx.IsEpisode && (fTitleClean == "" || isPureDigits || strings.HasPrefix(strings.ToUpper(fTitleClean), "EP")) && pTitle != "" {
+	// Prefer parent folder title when file name is just "01", "S01E01", "EP01", or empty.
+	if ctx.IsEpisode && (fTitleClean == "" || isPureDigits || rePureSEFileTitle.MatchString(fTitleClean) || strings.HasPrefix(strings.ToUpper(fTitleClean), "EP")) && pTitle != "" {
 		ctx.Title = pTitle
 	} else if !ctx.IsEpisode && (fTitleClean == "" || isPureDigits) && pTitle != "" {
 		ctx.Title = pTitle

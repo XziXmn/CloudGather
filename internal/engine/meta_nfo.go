@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -417,9 +418,17 @@ func MarshalTVShowNFO(m RichMediaMeta) ([]byte, error) {
 		fanart = &xmlFanart{Thumb: []xmlThumb{{Preview: m.FanartURL, URL: m.FanartURL}}}
 	}
 	var named []xmlNamedSeason
-	for num, label := range m.NamedSeasons {
-		if strings.TrimSpace(label) != "" {
-			named = append(named, xmlNamedSeason{Number: num, Name: label})
+	if len(m.NamedSeasons) > 0 {
+		keys := make([]int, 0, len(m.NamedSeasons))
+		for num := range m.NamedSeasons {
+			keys = append(keys, num)
+		}
+		sort.Ints(keys)
+		for _, num := range keys {
+			label := m.NamedSeasons[num]
+			if strings.TrimSpace(label) != "" {
+				named = append(named, xmlNamedSeason{Number: num, Name: label})
+			}
 		}
 	}
 	premiered := m.Premiered
