@@ -205,13 +205,44 @@ func (o *OpenListDriver) getToken(ctx context.Context) (string, error) {
 	return "", nil
 }
 
+func isTransientOpenListHTTP(status int) bool {
+	return status == http.StatusTooManyRequests ||
+		status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable ||
+		status == http.StatusGatewayTimeout
+}
+
+func isTransientOpenListBiz(code int, msg string) bool {
+	if code == http.StatusTooManyRequests {
+		return true
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "too many requests") ||
+		strings.Contains(low, "rate limit") ||
+		strings.Contains(low, "frequen")
+}
+
+func waitBackoffCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any, out any) error {
 	tok, err := o.getToken(ctx)
 	if err != nil {
 		return err
 	}
 	raw, _ := json.Marshal(body)
-	for attempt := 0; attempt < 2; attempt++ {
+	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
+	refreshed := false
+	retries := 0
+	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+endpoint, bytes.NewReader(raw))
 		if err != nil {
 			return err
@@ -223,6 +254,14 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		}
 		resp, err := o.client.Do(req)
 		if err != nil {
+			if ctx.Err() == nil && retries < len(backoffs) {
+				wait := backoffs[retries]
+				retries++
+				if werr := waitBackoffCtx(ctx, wait); werr != nil {
+					return sanitizeNetErr(werr)
+				}
+				continue
+			}
 			return sanitizeNetErr(err)
 		}
 		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -236,12 +275,21 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		}
 		parsedProbe := len(data) > 0 && json.Unmarshal(data, &probe) == nil
 		needRefresh := resp.StatusCode == http.StatusUnauthorized || (parsedProbe && probe.Code == 401)
-		if needRefresh && attempt == 0 && o.username != "" && o.password != "" {
+		if needRefresh && !refreshed && o.username != "" && o.password != "" {
 			newTok, lerr := o.login(ctx, tok)
 			if lerr != nil {
 				return fmt.Errorf("OpenList 令牌已失效且自动重新登录失败：%w", lerr)
 			}
 			tok = newTok
+			refreshed = true
+			continue
+		}
+		if (isTransientOpenListHTTP(resp.StatusCode) || (parsedProbe && isTransientOpenListBiz(probe.Code, probe.Message))) && retries < len(backoffs) {
+			wait := backoffs[retries]
+			retries++
+			if werr := waitBackoffCtx(ctx, wait); werr != nil {
+				return sanitizeNetErr(werr)
+			}
 			continue
 		}
 		if resp.StatusCode >= 400 {
@@ -256,7 +304,6 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		}
 		return nil
 	}
-	return fmt.Errorf("OpenList 鉴权失败，请检查账号密码或访问令牌")
 }
 
 func (o *OpenListDriver) Ping(ctx context.Context) (int64, error) {

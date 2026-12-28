@@ -462,6 +462,22 @@ type walkResult struct {
 	errors          []string
 }
 
+func countStrmFilesInPrunedDirs(dirs []string) int {
+	total := 0
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			if !de.IsDir() && strings.HasSuffix(strings.ToLower(de.Name()), ".strm") {
+				total++
+			}
+		}
+	}
+	return total
+}
+
 func isLeafLocalDir(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -989,12 +1005,16 @@ func (r *Runner) ExecuteStrmModule(
 	stats.ScanIncomplete = !walkRes.complete
 	stats.PrunedDirs = walkRes.prunedDirs
 	stats.ScanErrors = walkRes.errors
+	prunedStrmCount := countStrmFilesInPrunedDirs(walkRes.prunedLocalDirs)
+	if prunedStrmCount > 0 {
+		stats.Skipped += prunedStrmCount
+	}
 
 	if !walkRes.complete {
 		r.log(rec.ID, p.ID, p.Name, "warn", fmt.Sprintf("远端扫描不完整（%d 处异常），本轮跳过全部删除决策", len(walkRes.errors)))
 	}
 	if walkRes.prunedDirs > 0 {
-		r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("目录时间检查跳过 %d 个未变动目录", walkRes.prunedDirs))
+		r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("目录时间检查跳过 %d 个未变动目录（%d 个 STRM）", walkRes.prunedDirs, prunedStrmCount))
 	}
 
 	mediaExts := resolveEffectiveMediaExts(p.Filter, sys, scanPlugin, p.Strm)

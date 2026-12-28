@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
@@ -412,5 +413,63 @@ func TestNASRound1OpenListFieldsStrictEscapeAndNotFound(t *testing.T) {
 	dl := ol.DirectLinkURL("/dir/A & B + [4K].mkv")
 	if strings.Contains(dl, "&") || strings.Contains(dl, "+") || !strings.Contains(dl, "%26") || !strings.Contains(dl, "%2B") {
 		t.Fatalf("expected strict escaping for & and + in DirectLinkURL, got %s", dl)
+	}
+}
+
+func TestNASRound5OpenListTransientRetryAndNoRetryOn400(t *testing.T) {
+	var hits429 atomic.Int32
+	var hits400 atomic.Int32
+	var hitsBiz429 atomic.Int32
+	var hitsVault179 atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Path string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Path {
+		case "/retry-http-429":
+			if hits429.Add(1) == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"code":429,"message":"too many requests"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{"total": 1, "content": []map[string]any{{"name": "ok.mkv", "is_dir": false, "size": 10}}},
+			})
+		case "/retry-biz-429":
+			if hitsBiz429.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "API rate limit exceeded"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{"total": 1, "content": []map[string]any{{"name": "ok2.mkv", "is_dir": false, "size": 10}}},
+			})
+		case "/no-retry-400":
+			hits400.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 400, "message": "password is incorrect"})
+		case "/no-retry-vault-179":
+			hitsVault179.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "list files failed: code=179 msg=保险箱token无效"})
+		}
+	}))
+	defer srv.Close()
+
+	ol := NewOpenListDriver(store.StorageConfig{Host: srv.URL, Token: "tok", RootPath: "/"})
+	items, err := ol.List(context.Background(), "/retry-http-429")
+	if err != nil || len(items) != 1 || hits429.Load() != 2 {
+		t.Fatalf("expected HTTP 429 retry to succeed on 2nd call, items=%d hits=%d err=%v", len(items), hits429.Load(), err)
+	}
+	items2, err := ol.List(context.Background(), "/retry-biz-429")
+	if err != nil || len(items2) != 1 || hitsBiz429.Load() != 2 {
+		t.Fatalf("expected business rate limit retry to succeed on 2nd call, items=%d hits=%d err=%v", len(items2), hitsBiz429.Load(), err)
+	}
+	if _, err := ol.List(context.Background(), "/no-retry-400"); err == nil || hits400.Load() != 1 {
+		t.Fatalf("expected 400 password error NOT retried, hits=%d err=%v", hits400.Load(), err)
+	}
+	if _, err := ol.List(context.Background(), "/no-retry-vault-179"); err == nil || hitsVault179.Load() != 1 {
+		t.Fatalf("expected vault code=179 error NOT retried, hits=%d err=%v", hitsVault179.Load(), err)
 	}
 }

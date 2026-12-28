@@ -1709,3 +1709,94 @@ func TestNASRound2RealFilenameParsingRenameAndDisambig(t *testing.T) {
 		t.Fatalf("unexpected 3-version disambiguation: %v", gotNames)
 	}
 }
+
+type r5MockDriver struct {
+	storage.Driver
+	dirs map[string][]storage.Entry
+	errs map[string]error
+}
+
+func (m *r5MockDriver) List(_ context.Context, relPath string) ([]storage.Entry, error) {
+	if err, ok := m.errs[relPath]; ok {
+		return nil, err
+	}
+	return m.dirs[relPath], nil
+}
+
+func TestNASRound5PrunedDirSkippedCountAndPartialErrorProtection(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "r5.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// 1. Pruned leaf dir accumulates existing .strm count into stats.Skipped
+	outDir := filepath.Join(dir, "out")
+	_ = os.MkdirAll(outDir, 0o755)
+	oldMtime := time.Now().Add(-2 * time.Hour).UnixNano()
+	mock1 := &r5MockDriver{
+		dirs: map[string][]storage.Entry{
+			"/": {
+				{Name: "MovieA", Path: "/MovieA", IsDir: true, MtimeNs: oldMtime},
+			},
+			"/MovieA": {
+				{Name: "MovieA.1080p.mkv", Path: "/MovieA/MovieA.1080p.mkv", IsDir: false, SizeByte: 1000, MtimeNs: oldMtime},
+				{Name: "MovieA.2160p.mkv", Path: "/MovieA/MovieA.2160p.mkv", IsDir: false, SizeByte: 2000, MtimeNs: oldMtime},
+			},
+		},
+	}
+	dstSt := store.Storage{ID: "dst", Name: "local", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: outDir}}
+	dstDrv := storage.NewLocalDriver(outDir, false, "")
+	runner := NewRunner(db, nil)
+	p := store.Pipeline{
+		ID:     "p_r5",
+		Name:   "R5",
+		Filter: store.FilterOptions{ScanConc: 2},
+		Strm:   store.StrmOptions{DirTimeCheck: true, UpdateMode: "incremental", Format: "path", URLEncode: true},
+	}
+	rec := &store.RunRecord{ID: "rec1", TaskID: p.ID, TaskName: p.Name}
+	s1 := runner.ExecuteStrmModule(context.Background(), p, rec, "src", mock1, dstSt, dstDrv, "/", "/", map[string]ResolvedPlugin{}, false, nil, false, nil, false)
+	if s1.Created != 2 || s1.PrunedDirs != 0 {
+		t.Fatalf("pass1 expected created=2 pruned=0, got %+v", s1)
+	}
+	s2 := runner.ExecuteStrmModule(context.Background(), p, rec, "src", mock1, dstSt, dstDrv, "/", "/", map[string]ResolvedPlugin{}, false, nil, false, nil, false)
+	if s2.PrunedDirs != 1 || s2.Skipped != 2 || s2.Created != 0 {
+		t.Fatalf("pass2 expected pruned=1 skipped=2 created=0, got %+v", s2)
+	}
+
+	// 2. Partial encrypted dir error marks ScanIncomplete=true, protects existing .strm, still creates sibling .strm
+	outErrDir := filepath.Join(dir, "out_err")
+	_ = os.MkdirAll(outErrDir, 0o755)
+	keepFile := filepath.Join(outErrDir, "keep.strm")
+	_ = os.WriteFile(keepFile, []byte("http://example.invalid/keep.mkv"), 0o644)
+	mock2 := &r5MockDriver{
+		dirs: map[string][]storage.Entry{
+			"/": {
+				{Name: "保险箱", Path: "/保险箱", IsDir: true},
+				{Name: "正常目录", Path: "/正常目录", IsDir: true},
+			},
+			"/正常目录": {
+				{Name: "Ok.mkv", Path: "/正常目录/Ok.mkv", IsDir: false, SizeByte: 512},
+			},
+		},
+		errs: map[string]error{
+			"/保险箱": fmt.Errorf("openlist error 500: list files failed: code=179 msg=保险箱token无效"),
+		},
+	}
+	dstErrSt := store.Storage{ID: "dst_err", Name: "local", DriverType: "local", Enabled: true, Config: store.StorageConfig{RootPath: outErrDir}}
+	dstErrDrv := storage.NewLocalDriver(outErrDir, false, "")
+	pSync := store.Pipeline{
+		ID:     "p_r5_err",
+		Name:   "R5Err",
+		Filter: store.FilterOptions{ScanConc: 2},
+		Strm:   store.StrmOptions{DirTimeCheck: false, UpdateMode: "sync", SyncDeleteCloud: true, Format: "path", URLEncode: true},
+	}
+	s3 := runner.ExecuteStrmModule(context.Background(), pSync, rec, "src", mock2, dstErrSt, dstErrDrv, "/", "/", map[string]ResolvedPlugin{}, false, nil, false, nil, false)
+	if !s3.ScanIncomplete || s3.Created != 1 || s3.Deleted != 0 {
+		t.Fatalf("expected ScanIncomplete=true created=1 deleted=0, got %+v", s3)
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("keep.strm must be preserved when ScanIncomplete=true")
+	}
+}
