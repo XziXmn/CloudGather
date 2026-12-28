@@ -796,6 +796,10 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
 		saved, err := s.DB.SaveStorage(in)
 		if err == nil {
 			s.MediaWarp.InvalidateStorage(saved.ID)
+			if pct, label, ok := s.refreshStorageQuota(r.Context(), saved.ID); ok {
+				saved.UsedPct = pct
+				saved.UsedLabel = label
+			}
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "保存了存储「"+saved.Name+"」", "storage.save", nil)
 		}
 		writeResult(w, saved, err)
@@ -854,12 +858,11 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
-		st, err := s.DB.GetStorage(id, true)
-		if err != nil {
+		if _, err := s.DB.GetStorage(id, true); err != nil {
 			writeResult(w, nil, err)
 			return
 		}
-		drv, err := storage.OpenDriver(st)
+		drv, err := s.openDriverByID(id)
 		if err != nil {
 			safeErr := engine.SanitizeErrForLog(err)
 			_ = s.DB.UpdateStorageHealth(id, "offline", 0, safeErr)
@@ -875,7 +878,12 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.DB.UpdateStorageHealth(id, "online", ms, "")
 		s.MediaWarp.InvalidateStorage(id)
-		writeJSON(w, 200, map[string]any{"status": "online", "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)})
+		resp := map[string]any{"status": "online", "latencyMs": ms, "latency": fmt.Sprintf("%d ms", ms)}
+		if pct, label, ok := s.refreshStorageQuota(r.Context(), id); ok {
+			resp["usedPct"] = pct
+			resp["usedLabel"] = label
+		}
+		writeJSON(w, 200, resp)
 		return
 	}
 	if r.Method == http.MethodDelete && len(parts) == 1 && id != "" {
@@ -894,6 +902,33 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(405)
+}
+
+func (s *Server) refreshStorageQuota(ctx context.Context, storageID string) (int, string, bool) {
+	qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	drv, err := s.openDriverByID(storageID)
+	if err != nil {
+		return 0, "", false
+	}
+	qd, ok := drv.(storage.QuotaDriver)
+	if !ok {
+		return 0, "", false
+	}
+	q, err := qd.GetQuota(qctx)
+	if err != nil || q.TotalBytes <= 0 {
+		return 0, "", false
+	}
+	pct := int((q.UsedBytes * 100) / q.TotalBytes)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	label := fmt.Sprintf("%s / %s", storage.FormatBytes(q.UsedBytes), storage.FormatBytes(q.TotalBytes))
+	_ = s.DB.UpdateStorageQuota(storageID, pct, label)
+	return pct, label, true
 }
 
 func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {

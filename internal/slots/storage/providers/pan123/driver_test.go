@@ -234,7 +234,8 @@ func TestPan123WebAuth302OfflineRapidAndUpload(t *testing.T) {
 				"data": map[string]any{
 					"Next": "-1",
 					"InfoList": []map[string]any{
-						{"FileId": 888, "FileName": "Movie.mkv", "Size": 4096, "Type": 0, "Etag": "etag888", "S3KeyFlag": "1-0"},
+						{"FileId": 888, "FileName": "Movie.mkv", "Size": 4096, "Type": 0, "Etag": "etag888", "S3KeyFlag": "1-0", "Trashed": false},
+						{"FileId": 889, "FileName": "Trash.mkv", "Size": 1024, "Type": 0, "Etag": "etag889", "S3KeyFlag": "1-0", "Trashed": true},
 					},
 				},
 			})

@@ -169,6 +169,15 @@ func (d *DB) UpdateStorageHealth(id, status string, latencyMs int64, lastErr str
 	return err
 }
 
+// UpdateStorageQuota persists measured used percentage and human-readable capacity label.
+func (d *DB) UpdateStorageQuota(id string, usedPct int, usedLabel string) error {
+	_, err := d.sql.Exec(
+		`UPDATE storages SET used_pct=?, used_label=?, updated_at=? WHERE id=?`,
+		usedPct, usedLabel, nowISO(), id,
+	)
+	return err
+}
+
 func (d *DB) DeleteStorage(id string) error {
 	_, err := d.sql.Exec(`DELETE FROM storages WHERE id=?`, id)
 	return err

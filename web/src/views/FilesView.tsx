@@ -47,6 +47,7 @@ export function FilesView() {
     setFilesTree,
     addAudit,
     openNewTask,
+    openEditStorage,
     mediaWarp,
     backendOnline,
     setRoute,
@@ -1028,7 +1029,16 @@ export function FilesView() {
             <div className="text-[13.5px] font-medium destructive-text">读取目录失败：{dirError}</div>
             <div className="flex gap-2">
               <KButton variant="outline" size="sm" onClick={reloadLiveDir}>重新加载</KButton>
-              <KButton variant="ghost" size="sm" onClick={() => { setRoute('settings'); setSettingsTab('storage') }}>检查存储连接</KButton>
+              <KButton
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  if (curStorageObj) openEditStorage(curStorageObj)
+                  else { setRoute('settings'); setSettingsTab('storage') }
+                }}
+              >
+                编辑存储连接
+              </KButton>
             </div>
           </div>
         ) : items.length === 0 ? (

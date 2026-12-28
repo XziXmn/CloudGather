@@ -617,7 +617,7 @@ export function SettingsView() {
                     </div>
                     <div className="space-y-1.5">
                       <div className="flex justify-between text-[12px] text-muted-foreground num">
-                        <span>{s.usedLabel}</span>
+                        <span>{s.usedLabel || '空间待刷新'}</span>
                         <span>延时 {s.latency}</span>
                       </div>
                       <KProgress value={s.usedPct} tone={s.status === 'offline' || s.usedPct > 70 ? 'warning' : 'primary'} />
@@ -659,7 +659,13 @@ export function SettingsView() {
                           try {
                             if (backendOnline) {
                               const res = await api.testStorage(s.id)
-                              setStorages(prev => prev.map(x => (x.id === s.id ? { ...x, status: res.status === 'online' ? 'online' : 'offline', latency: res.latency || '超时' } : x)))
+                              setStorages(prev => prev.map(x => (x.id === s.id ? {
+                                ...x,
+                                status: res.status === 'online' ? 'online' : 'offline',
+                                latency: res.latency || '超时',
+                                ...(typeof res.usedPct === 'number' ? { usedPct: res.usedPct } : {}),
+                                ...(res.usedLabel ? { usedLabel: res.usedLabel } : {}),
+                              } : x)))
                               if (res.status === 'online') toast.success(`「${s.name}」连通正常，延时 ${res.latency}`)
                               else toast.warning(`「${s.name}」连接失败：${res.error || '请检查配置'}`)
                             } else {

@@ -21,16 +21,48 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
+type flexBool bool
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(strings.ToLower(string(data)))
+	switch s {
+	case "", "null", "false", "0", `"0"`, `"false"`:
+		*b = false
+		return nil
+	case "true", "1", `"1"`, `"true"`:
+		*b = true
+		return nil
+	}
+	return fmt.Errorf("invalid bool value: %s", s)
+}
+
+type flexString string
+
+func (fs *flexString) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*fs = ""
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(data, &str); err == nil {
+		*fs = flexString(str)
+		return nil
+	}
+	*fs = flexString(strings.Trim(s, `"`))
+	return nil
+}
+
 type webFileObj struct {
-	FileName    string `json:"FileName"`
-	Size        int64  `json:"Size"`
-	UpdateAt    string `json:"UpdateAt"`
-	FileID      int64  `json:"FileId"`
-	Type        int    `json:"Type"` // 1=dir
-	Etag        string `json:"Etag"`
-	S3KeyFlag   string `json:"S3KeyFlag"`
-	DownloadURL string `json:"DownloadUrl"`
-	Trashed     int    `json:"Trashed"`
+	FileName    string   `json:"FileName"`
+	Size        int64    `json:"Size"`
+	UpdateAt    string   `json:"UpdateAt"`
+	FileID      int64    `json:"FileId"`
+	Type        int      `json:"Type"` // 1=dir
+	Etag        string   `json:"Etag"`
+	S3KeyFlag   string   `json:"S3KeyFlag"`
+	DownloadURL string   `json:"DownloadUrl"`
+	Trashed     flexBool `json:"Trashed"`
 }
 
 func (p *Driver) rememberFileMeta(f webFileObj) {
@@ -199,7 +231,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 		}
 		var resp struct {
 			Data struct {
-				Next     string       `json:"Next"`
+				Next     flexString   `json:"Next"`
 				Total    int          `json:"Total"`
 				InfoList []webFileObj `json:"InfoList"`
 			} `json:"data"`
@@ -208,7 +240,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 			return nil, err
 		}
 		for _, f := range resp.Data.InfoList {
-			if f.Trashed != 0 {
+			if bool(f.Trashed) {
 				continue
 			}
 			p.rememberFileMeta(f)
@@ -235,7 +267,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 				Kind:      storage.DetectKind(f.FileName, isDir),
 			})
 		}
-		if len(resp.Data.InfoList) == 0 || resp.Data.Next == "-1" {
+		if len(resp.Data.InfoList) == 0 || string(resp.Data.Next) == "-1" {
 			break
 		}
 	}
