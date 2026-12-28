@@ -461,3 +461,163 @@ func TestGuangyaRound3UploadAndRapidCleanup(t *testing.T) {
 		t.Fatalf("expected 0-byte single PUT + code=145 poll success, got ent=%+v zeroPut=%v err=%v", zEnt, zeroPut.Load(), err)
 	}
 }
+
+func TestGuangyaRound4Alignment(t *testing.T) {
+	// 1. Offline status mapping (0=pending, 1/3/4=running, 2=completed, 5=failed)
+	wantStatuses := map[int]string{0: "pending", 1: "running", 2: "completed", 3: "running", 4: "running", 5: "failed"}
+	for code, want := range wantStatuses {
+		if got := mapOfflineStatus(code); got != want {
+			t.Fatalf("mapOfflineStatus(%d)=%q want %q", code, got, want)
+		}
+	}
+
+	// 2. Phone normalization for +86 with hyphens and 0086 prefix
+	if got := normalizePhoneE164("+86-138-0013-8000"); got != "+86 13800138000" {
+		t.Fatalf("unexpected +86 hyphen norm: %q", got)
+	}
+	if got := normalizePhoneE164("008613800138000"); got != "+86 13800138000" {
+		t.Fatalf("unexpected 0086 norm: %q", got)
+	}
+
+	var listPageSeen int
+	var hasStatus5 atomic.Bool
+	var sawDeleteFile atomic.Bool
+	var deleteTaskHasLegacyField atomic.Bool
+	var sawDownloadFID string
+	var captchaInits atomic.Int32
+	var verifyCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/cloudcollection/v1/list_task":
+			if pg, ok := body["page"].(float64); ok {
+				listPageSeen = int(pg)
+			}
+			if arr, ok := body["status"].([]any); ok {
+				for _, v := range arr {
+					if int(v.(float64)) == 5 {
+						hasStatus5.Store(true)
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"total": 100,
+					"list":  []map[string]any{{"taskId": "off_x", "fileId": "fid_del", "status": 5, "progress": 0}},
+				},
+			})
+		case "/nd.bizuserres.s/v1/file/delete_file":
+			sawDeleteFile.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"taskId": "tdel"}})
+		case "/nd.bizuserres.s/v1/get_task_status":
+			tid, _ := body["taskId"].(string)
+			st := 2
+			if tid == "t_fail_neg1" {
+				st = -1
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"status": st}})
+		case "/cloudcollection/v2/delete_task":
+			if _, exists := body["deleteFile"]; exists {
+				deleteTaskHasLegacyField.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success"})
+		case "/userres/v1/get_share_access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"accessToken": "pub_tok"}})
+		case "/userres/v1/get_share_page_files_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"total": 5,
+					"list": []map[string]any{
+						{"fileId": "dup1", "fileName": "A.mkv", "resType": 1, "fileSize": 10},
+						{"fileId": "dup1", "fileName": "A.mkv", "resType": 1, "fileSize": 10},
+					},
+				},
+			})
+		case "/nd.bizuserres.s/v1/file/create_dir":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"fileId": ""}})
+		case "/userres/v1/file/get_file_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"total": 0, "list": []any{}}})
+		case "/nd.bizassets.s/v1/get_assets", "/assets/v1/get_assets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"totalSpaceSize": 0, "usedSpaceSize": 0}})
+		case "/nd.bizuserres.s/v1/get_res_download_url":
+			sawDownloadFID, _ = body["fileId"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"signedURL": "https://cdn.example/f.mkv"}})
+		case "/v1/shield/captcha/init":
+			captchaInits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"captcha_token": "fresh_cap"})
+		case "/v1/auth/verification":
+			if verifyCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "captcha_invalid", "error_description": "captcha expired"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"verification_id": "ver_fresh"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	d := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Host:       srv.URL,
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": modeFull, "api_base": srv.URL, "account_base": srv.URL},
+	})
+
+	// 1-based -> 0-based page conversion & status=5
+	tks, hasMore, err := d.ListOfflineTasks(context.Background(), 1, 2)
+	if err != nil || listPageSeen != 0 || !hasStatus5.Load() || !hasMore || len(tks) != 1 || tks[0].Status != "failed" {
+		t.Fatalf("ListOfflineTasks(page=1) failed: pageSeen=%d has5=%v hasMore=%v tks=%+v err=%v", listPageSeen, hasStatus5.Load(), hasMore, tks, err)
+	}
+	if _, _, err := d.ListOfflineTasks(context.Background(), 2, 2); err != nil || listPageSeen != 1 {
+		t.Fatalf("expected ListOfflineTasks(page=2) -> api page 1, got %d err=%v", listPageSeen, err)
+	}
+
+	// DeleteOfflineTask(deleteFiles=true) cleans file via delete_file without legacy deleteFile field
+	if err := d.DeleteOfflineTask(context.Background(), []string{"off_x"}, true); err != nil || !sawDeleteFile.Load() || deleteTaskHasLegacyField.Load() {
+		t.Fatalf("DeleteOfflineTask failed: sawDel=%v legacy=%v err=%v", sawDeleteFile.Load(), deleteTaskHasLegacyField.Load(), err)
+	}
+
+	// Share cursor on page > 0 + dedup + inline Chinese passcode + readonly ListShare allowed
+	ro := New(storage.DriverConfig{DriverType: "guangya", Host: srv.URL, Extra: map[string]any{"api_base": srv.URL}})
+	sref, err := ro.ParseShareURL("https://www.guangyapan.com/s/SH123 提取码：Ab99", "")
+	if err != nil || sref.PassCode != "Ab99" {
+		t.Fatalf("ParseShareURL inline passcode failed: %+v err=%v", sref, err)
+	}
+	sl, err := ro.ListShare(context.Background(), sref, storage.ShareListOptions{Cursor: "1", PageSize: 2})
+	if err != nil || len(sl.Entries) != 1 || sl.NextCursor != "2" {
+		t.Fatalf("ListShare cursor=1/dedup failed: %+v err=%v", sl, err)
+	}
+
+	// waitTaskDone treats status=-1 as immediate failure
+	if err := d.waitTaskDone(context.Background(), "t_fail_neg1"); err == nil {
+		t.Fatalf("expected waitTaskDone to fail on status=-1")
+	}
+
+	// EnsureDir refuses empty fileId without caching root
+	if _, err := d.EnsureDir(context.Background(), "/empty_dir"); err == nil {
+		t.Fatalf("expected EnsureDir to fail when create_dir returns empty fileId")
+	}
+
+	// GetQuota fails when totalSpaceSize is 0
+	if _, err := d.GetQuota(context.Background()); err == nil {
+		t.Fatalf("expected GetQuota to error on zero totalSpaceSize")
+	}
+
+	// ResolveDirectURL strips gy_ prefix
+	if _, _, err := d.ResolveDirectURL(context.Background(), "", "gy_abc123"); err != nil || sawDownloadFID != "abc123" {
+		t.Fatalf("expected gy_ prefix stripped, got %q err=%v", sawDownloadFID, err)
+	}
+
+	// SendSMSCode auto-refreshes expired captcha_token
+	ap, _ := storage.GetAuthProvider("guangya")
+	smsRes, err := ap.SendSMSCode(context.Background(), "+86-138-0013-8000", map[string]string{"account_base": srv.URL, "captcha_token": "stale_cap"})
+	if err != nil || smsRes.VerificationID != "ver_fresh" || captchaInits.Load() != 1 || verifyCalls.Load() != 2 {
+		t.Fatalf("SendSMSCode captcha auto-refresh failed: res=%+v inits=%d verifies=%d err=%v", smsRes, captchaInits.Load(), verifyCalls.Load(), err)
+	}
+}

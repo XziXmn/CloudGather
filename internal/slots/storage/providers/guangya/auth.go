@@ -19,15 +19,9 @@ import (
 type authProvider struct{}
 
 func normalizePhoneE164(phone string) string {
-	p := strings.TrimSpace(strings.ReplaceAll(phone, " ", ""))
+	p := strings.TrimSpace(phone)
 	if p == "" {
 		return ""
-	}
-	if strings.HasPrefix(p, "+") {
-		if strings.HasPrefix(p, "+86") && len(p) > 3 {
-			return "+86 " + strings.TrimPrefix(p, "+86")
-		}
-		return p
 	}
 	var b strings.Builder
 	for _, r := range p {
@@ -36,7 +30,18 @@ func normalizePhoneE164(phone string) string {
 		}
 	}
 	digits := b.String()
-	if strings.HasPrefix(digits, "86") && len(digits) > 11 {
+	if strings.HasPrefix(p, "+") {
+		if strings.HasPrefix(digits, "86") && len(digits) > 2 {
+			return "+86 " + digits[2:]
+		}
+		if digits != "" {
+			return "+" + digits
+		}
+		return p
+	}
+	if strings.HasPrefix(digits, "0086") && len(digits) > 4 {
+		digits = digits[4:]
+	} else if strings.HasPrefix(digits, "86") && len(digits) > 11 {
 		digits = digits[2:]
 	}
 	if len(digits) == 11 {
@@ -197,70 +202,80 @@ func (a *authProvider) SendSMSCode(ctx context.Context, phone string, extra map[
 	}
 	d := newTempAccountDriver(extra)
 	captchaTok := strings.TrimSpace(extra["captcha_token"])
-	if captchaTok == "" {
-		var capOut struct {
-			CaptchaToken string `json:"captcha_token"`
-			URL          string `json:"url"`
-			Error        string `json:"error"`
-			ErrorDesc    string `json:"error_description"`
+	usedExisting := captchaTok != ""
+	for attempt := 0; attempt < 2; attempt++ {
+		if captchaTok == "" {
+			var capOut struct {
+				CaptchaToken string `json:"captcha_token"`
+				URL          string `json:"url"`
+				Error        string `json:"error"`
+				ErrorDesc    string `json:"error_description"`
+			}
+			code, _, err := a.postAccount(ctx, d, "/v1/shield/captcha/init", nil, map[string]any{
+				"client_id": d.clientID,
+				"action":    "POST:/v1/auth/verification",
+				"device_id": d.deviceID,
+				"meta": map[string]any{
+					"username":           normPhone,
+					"phone_number":       normPhone,
+					"VERIFICATION_PHONE": normPhone,
+				},
+			}, &capOut)
+			if err != nil {
+				return nil, err
+			}
+			if capOut.URL != "" && capOut.CaptchaToken == "" {
+				return &storage.SMSSendResult{
+					DeviceID:   d.deviceID,
+					CaptchaURL: capOut.URL,
+					Message:    "需要完成人机校验后获取 captcha_token",
+				}, nil
+			}
+			if code >= 400 || capOut.Error != "" || strings.TrimSpace(capOut.CaptchaToken) == "" {
+				msg := strings.TrimSpace(capOut.ErrorDesc)
+				if msg == "" {
+					msg = strings.TrimSpace(capOut.Error)
+				}
+				return nil, fmt.Errorf("光鸭初始化验证码失败：%s (HTTP %d)", msg, code)
+			}
+			captchaTok = strings.TrimSpace(capOut.CaptchaToken)
 		}
-		code, _, err := a.postAccount(ctx, d, "/v1/shield/captcha/init", nil, map[string]any{
-			"client_id": d.clientID,
-			"action":    "POST:/v1/auth/verification",
-			"device_id": d.deviceID,
-			"meta": map[string]any{
-				"username":           normPhone,
-				"phone_number":       normPhone,
-				"VERIFICATION_PHONE": normPhone,
-			},
-		}, &capOut)
+		var step1 struct {
+			VerificationID string `json:"verification_id"`
+			Error          string `json:"error"`
+			ErrorDesc      string `json:"error_description"`
+		}
+		code, _, err := a.postAccount(ctx, d, "/v1/auth/verification", map[string]string{
+			"X-Captcha-Token": captchaTok,
+		}, map[string]any{
+			"phone_number": normPhone,
+			"target":       "ANY",
+			"client_id":    d.clientID,
+		}, &step1)
 		if err != nil {
 			return nil, err
 		}
-		if capOut.URL != "" && capOut.CaptchaToken == "" {
-			return &storage.SMSSendResult{
-				DeviceID:   d.deviceID,
-				CaptchaURL: capOut.URL,
-				Message:    "需要完成人机校验后获取 captcha_token",
-			}, nil
-		}
-		if code >= 400 || capOut.Error != "" || strings.TrimSpace(capOut.CaptchaToken) == "" {
-			msg := strings.TrimSpace(capOut.ErrorDesc)
-			if msg == "" {
-				msg = strings.TrimSpace(capOut.Error)
+		if code >= 400 || step1.Error != "" || strings.TrimSpace(step1.VerificationID) == "" {
+			low := strings.ToLower(step1.Error + " " + step1.ErrorDesc)
+			if usedExisting && attempt == 0 && (strings.Contains(low, "captcha") || strings.Contains(low, "expired")) {
+				captchaTok = ""
+				usedExisting = false
+				continue
 			}
-			return nil, fmt.Errorf("光鸭初始化验证码失败：%s (HTTP %d)", msg, code)
+			msg := strings.TrimSpace(step1.ErrorDesc)
+			if msg == "" {
+				msg = strings.TrimSpace(step1.Error)
+			}
+			return nil, fmt.Errorf("光鸭发送短信验证码失败：%s (HTTP %d)", msg, code)
 		}
-		captchaTok = strings.TrimSpace(capOut.CaptchaToken)
+		return &storage.SMSSendResult{
+			VerificationID: strings.TrimSpace(step1.VerificationID),
+			CaptchaToken:   captchaTok,
+			DeviceID:       d.deviceID,
+			Message:        "短信验证码已发送，请查收并填写",
+		}, nil
 	}
-	var step1 struct {
-		VerificationID string `json:"verification_id"`
-		Error          string `json:"error"`
-		ErrorDesc      string `json:"error_description"`
-	}
-	code, _, err := a.postAccount(ctx, d, "/v1/auth/verification", map[string]string{
-		"X-Captcha-Token": captchaTok,
-	}, map[string]any{
-		"phone_number": normPhone,
-		"target":       "ANY",
-		"client_id":    d.clientID,
-	}, &step1)
-	if err != nil {
-		return nil, err
-	}
-	if code >= 400 || step1.Error != "" || strings.TrimSpace(step1.VerificationID) == "" {
-		msg := strings.TrimSpace(step1.ErrorDesc)
-		if msg == "" {
-			msg = strings.TrimSpace(step1.Error)
-		}
-		return nil, fmt.Errorf("光鸭发送短信验证码失败：%s (HTTP %d)", msg, code)
-	}
-	return &storage.SMSSendResult{
-		VerificationID: strings.TrimSpace(step1.VerificationID),
-		CaptchaToken:   captchaTok,
-		DeviceID:       d.deviceID,
-		Message:        "短信验证码已发送，请查收并填写",
-	}, nil
+	return nil, errors.New("光鸭发送短信验证码失败：人机校验重试耗尽")
 }
 
 func (a *authProvider) VerifySMSLogin(ctx context.Context, phone, verifyCode string, extra map[string]string) (*storage.LoginResult, error) {

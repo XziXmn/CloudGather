@@ -79,14 +79,23 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 		"url":      targetURL,
 		"parentId": parentID,
 	}
-	if nm := strings.TrimSpace(req.NewName); nm != "" {
-		body["newName"] = nm
+	newName := strings.TrimSpace(req.NewName)
+	fileIndexes := req.FileIndexes
+	if strings.HasPrefix(strings.ToLower(targetURL), "magnet:") && len(fileIndexes) == 0 && newName == "" {
+		if rsv, rerr := g.ResolveOffline(ctx, targetURL); rerr == nil {
+			if strings.TrimSpace(rsv.Title) != "" {
+				newName = strings.TrimSpace(rsv.Title)
+			}
+			if len(rsv.RecommendIndexes) > 0 {
+				fileIndexes = rsv.RecommendIndexes
+			}
+		}
 	}
-	if len(req.FileIndexes) > 0 {
-		body["fileIndexes"] = req.FileIndexes
+	if newName != "" {
+		body["newName"] = newName
 	}
-	if rt, err := strconv.Atoi(strings.TrimSpace(req.ResType)); err == nil && req.ResType != "" {
-		body["resType"] = rt
+	if len(fileIndexes) > 0 {
+		body["fileIndexes"] = fileIndexes
 	}
 	var resp struct {
 		Data struct {
@@ -113,17 +122,16 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 }
 
 func mapOfflineStatus(s int) string {
+	// Upstream enum: 0=pending, 1=running, 2=completed, 3=retrying, 4=running, 5=failed/partial.
 	switch s {
 	case 0:
 		return "pending"
-	case 1:
+	case 1, 3, 4:
 		return "running"
 	case 2:
 		return "completed"
-	case 3:
+	case 5:
 		return "failed"
-	case 4:
-		return "deleted"
 	default:
 		return "running"
 	}
@@ -140,7 +148,7 @@ func (g *Driver) queryOfflineTasks(ctx context.Context, taskIDs []string, page, 
 	if len(taskIDs) > 0 {
 		body["taskIds"] = taskIDs
 	} else {
-		body["status"] = []int{0, 1, 2, 3}
+		body["status"] = []int{0, 1, 2, 3, 4, 5}
 	}
 	var resp struct {
 		Data struct {
@@ -184,10 +192,12 @@ func (g *Driver) ListOfflineTasks(ctx context.Context, page, pageSize int) ([]st
 	if g.authMode != modeFull {
 		return nil, false, storage.ErrNotSupported
 	}
-	if page < 0 {
-		page = 0
+	// External contract is 1-based; Guangya API list_task is 0-based.
+	apiPage := 0
+	if page > 1 {
+		apiPage = page - 1
 	}
-	return g.queryOfflineTasks(ctx, nil, page, pageSize)
+	return g.queryOfflineTasks(ctx, nil, apiPage, pageSize)
 }
 
 func (g *Driver) GetOfflineTask(ctx context.Context, taskID string) (storage.OfflineTask, error) {
@@ -217,8 +227,27 @@ func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, delete
 	if len(taskIDs) == 0 {
 		return nil
 	}
+	if deleteFiles {
+		if items, _, err := g.queryOfflineTasks(ctx, taskIDs, 0, len(taskIDs)); err == nil {
+			var fids []string
+			for _, it := range items {
+				if strings.TrimSpace(it.FileID) != "" {
+					fids = append(fids, strings.TrimSpace(it.FileID))
+				}
+			}
+			if len(fids) > 0 {
+				var delResp struct {
+					Data struct {
+						TaskID string `json:"taskId"`
+					} `json:"data"`
+				}
+				if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr == nil {
+					_ = g.waitTaskDone(ctx, delResp.Data.TaskID)
+				}
+			}
+		}
+	}
 	return g.postAPI(ctx, "/cloudcollection/v2/delete_task", map[string]any{
-		"taskIds":    taskIDs,
-		"deleteFile": deleteFiles,
+		"taskIds": taskIDs,
 	}, nil)
 }

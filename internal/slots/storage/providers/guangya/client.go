@@ -42,6 +42,7 @@ type Driver struct {
 	accountBase  string
 	clientID     string
 	deviceID     string
+	deviceSign   string
 	allowUpload  bool
 	root         string
 	client       *http.Client
@@ -72,7 +73,7 @@ func New(cfg storage.DriverConfig) *Driver {
 	if mode == modeFull && storage.ExtraStr(cfg.Extra, "api_base", "") == "" && strings.TrimSpace(cfg.Host) != "" && !strings.Contains(cfg.Host, "openapi.guangyapan.com") {
 		apiBase = strings.TrimRight(cfg.Host, "/")
 	}
-	devID := storage.ExtraStr(cfg.Extra, "device_id", "")
+	devID := normalizeDeviceID(storage.ExtraStr(cfg.Extra, "device_id", ""))
 	if devID == "" {
 		devID = randomHex(16)
 	}
@@ -101,6 +102,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		accountBase:  accBase,
 		clientID:     storage.ExtraStr(cfg.Extra, "client_id", defaultClientID),
 		deviceID:     devID,
+		deviceSign:   "wdi10." + devID + randomHex(16),
 		allowUpload:  allowUpload,
 		root:         cfg.RootPath,
 		client:       hc,
@@ -116,6 +118,16 @@ func randomHex(bytesLen int) string {
 	b := make([]byte, bytesLen)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+var reDeviceIDHex = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func normalizeDeviceID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if reDeviceIDHex.MatchString(s) {
+		return s
+	}
+	return ""
 }
 
 func (g *Driver) getCache(key string) (string, bool) {
@@ -161,7 +173,7 @@ func (g *Driver) accountHeaders() http.Header {
 	h.Set("X-Device-Id", g.deviceID)
 	h.Set("X-Device-Model", "chrome%2F147.0.0.0")
 	h.Set("X-Device-Name", "PC-Chrome")
-	h.Set("X-Device-Sign", "wdi10."+g.deviceID+randomHex(8))
+	h.Set("X-Device-Sign", g.deviceSign)
 	h.Set("X-Net-Work-Type", "NONE")
 	h.Set("X-OS-Version", "MacIntel")
 	h.Set("X-Platform-Version", "1")
@@ -233,8 +245,19 @@ func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (stri
 		newRef = curRef
 	}
 	var newExp time.Time
+	extraPatch := map[string]any{"device_id": g.deviceID}
 	if out.ExpiresIn > 0 {
-		newExp = time.Now().Add(time.Duration(out.ExpiresIn)*time.Second - 2*time.Minute)
+		var ttl time.Duration
+		if out.ExpiresIn <= 120 {
+			ttl = time.Duration(out.ExpiresIn*4/5) * time.Second
+		} else {
+			ttl = time.Duration(out.ExpiresIn)*time.Second - 2*time.Minute
+		}
+		if ttl < 10*time.Second {
+			ttl = 10 * time.Second
+		}
+		newExp = time.Now().Add(ttl)
+		extraPatch["token_expires_at"] = newExp.Format(time.RFC3339)
 	}
 	g.mu.Lock()
 	g.token = out.AccessToken
@@ -242,7 +265,7 @@ func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (stri
 	g.tokenExp = newExp
 	g.mu.Unlock()
 	if g.onPersist != nil {
-		_ = g.onPersist(out.AccessToken, newRef, nil)
+		_ = g.onPersist(out.AccessToken, newRef, extraPatch)
 	}
 	return out.AccessToken, nil
 }
@@ -332,9 +355,22 @@ func (g *Driver) postAPI(ctx context.Context, endpoint string, body any, out any
 	return err
 }
 
+func isTransientGuangya(httpCode int) bool {
+	return httpCode == http.StatusTooManyRequests ||
+		httpCode == http.StatusBadGateway ||
+		httpCode == http.StatusServiceUnavailable ||
+		httpCode == http.StatusGatewayTimeout
+}
+
 func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out any, outCode *int, allowCode156 bool) error {
-	raw, _ := json.Marshal(body)
-	for attempt := 0; attempt < 2; attempt++ {
+	raw, merr := json.Marshal(body)
+	if merr != nil {
+		return merr
+	}
+	backoffs := []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond}
+	refreshed := false
+	retries := 0
+	for {
 		tok, err := g.ensureToken(ctx)
 		if err != nil {
 			return err
@@ -346,6 +382,18 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		g.applyAPIHeaders(req.Header, tok)
 		resp, err := g.client.Do(req)
 		if err != nil {
+			if ctx.Err() == nil && retries < len(backoffs) {
+				wait := backoffs[retries]
+				retries++
+				t := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return storage.SanitizeNetErr(ctx.Err())
+				case <-t.C:
+				}
+				continue
+			}
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -354,41 +402,63 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 			return rerr
 		}
 		var status struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-			Msg     string `json:"msg"`
+			Code      int    `json:"code"`
+			Message   string `json:"message"`
+			Msg       string `json:"msg"`
+			ErrorDesc string `json:"error_description"`
 		}
 		parsed := json.Unmarshal(rawResp, &status) == nil
 		if outCode != nil && parsed {
 			*outCode = status.Code
 		}
-		if (resp.StatusCode == http.StatusUnauthorized || (parsed && status.Code == 401)) && attempt == 0 {
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (parsed && status.Code == 401)) && !refreshed {
 			g.mu.RLock()
 			hasRef := g.refresh != ""
 			g.mu.RUnlock()
 			if hasRef {
+				refreshed = true
 				if _, rerr := g.refreshAccessToken(ctx, tok); rerr != nil {
 					return rerr
 				}
 				continue
 			}
 		}
+		if isTransientGuangya(resp.StatusCode) && retries < len(backoffs) && ctx.Err() == nil {
+			wait := backoffs[retries]
+			retries++
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return storage.SanitizeNetErr(ctx.Err())
+			case <-t.C:
+			}
+			continue
+		}
+		errMsg := strings.TrimSpace(status.Msg)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(status.Message)
+		}
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(status.ErrorDesc)
+		}
 		if resp.StatusCode >= 400 {
+			if errMsg != "" {
+				return fmt.Errorf("光鸭云盘请求失败（HTTP %d）：%s", resp.StatusCode, errMsg)
+			}
 			return fmt.Errorf("光鸭云盘请求失败（HTTP %d）", resp.StatusCode)
 		}
-		if parsed && status.Code != 0 && !(allowCode156 && status.Code == 156) {
-			msg := status.Msg
-			if msg == "" {
-				msg = status.Message
-			}
-			return classifyCode(status.Code, msg)
+		if parsed && !(allowCode156 && status.Code == 156) && !isSuccessCodeMsg(status.Code, status.Msg) && status.Code != 0 {
+			return classifyCode(status.Code, errMsg)
+		}
+		if parsed && status.Code == 0 && status.Msg != "" && !isSuccessCodeMsg(status.Code, status.Msg) && !(allowCode156 && isRapidAlreadyDoneMsg(status.Msg)) {
+			return classifyCode(status.Code, errMsg)
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
 		}
 		return nil
 	}
-	return errors.New("光鸭云盘鉴权失败，请检查令牌配置")
 }
 
 // postPublic posts unauthenticated requests for public share discovery.
@@ -435,7 +505,7 @@ func (g *Driver) waitTaskDone(ctx context.Context, taskID string) error {
 	if taskID == "" {
 		return nil
 	}
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 65; i++ {
 		var resp struct {
 			Code int    `json:"code"`
 			Msg  string `json:"msg"`
@@ -446,14 +516,18 @@ func (g *Driver) waitTaskDone(ctx context.Context, taskID string) error {
 		if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/get_task_status", map[string]any{"taskId": taskID}, &resp); err != nil {
 			return err
 		}
-		// Observed status enum in OpenList: 2=done, 3=failed, 0/1=pending/running.
+		// Observed status enum in OpenList: 2=done, -1/3=failed, 0/1=pending/running.
 		switch resp.Data.Status {
 		case 2:
 			return nil
-		case 3:
-			return fmt.Errorf("光鸭异步任务失败（taskId=%s）", taskID)
+		case -1, 3:
+			return fmt.Errorf("光鸭异步任务失败（taskId=%s, status=%d）", taskID, resp.Data.Status)
 		}
-		t := time.NewTimer(300 * time.Millisecond)
+		interval := 300 * time.Millisecond
+		if i >= 10 {
+			interval = 1 * time.Second
+		}
+		t := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			t.Stop()

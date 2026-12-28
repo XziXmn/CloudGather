@@ -16,7 +16,10 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
-var reGuangyaShareURL = regexp.MustCompile(`(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)`)
+var (
+	reGuangyaShareURL      = regexp.MustCompile(`(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)`)
+	reGuangyaInlinePassCode = regexp.MustCompile(`(?i)(?:提取码|密码)\s*[:：=]\s*([A-Za-z0-9]{4,8})`)
+)
 
 const shareSaveBatchSize = 100
 
@@ -35,6 +38,11 @@ func (g *Driver) ParseShareURL(rawURL, passCode string) (storage.ShareRef, error
 			} else if p := strings.TrimSpace(q.Get("pwd")); p != "" {
 				code = p
 			}
+		}
+	}
+	if code == "" {
+		if m := reGuangyaInlinePassCode.FindStringSubmatch(uStr); len(m) == 2 {
+			code = m[1]
 		}
 	}
 	return storage.ShareRef{
@@ -94,9 +102,6 @@ func (g *Driver) listShareFolder(ctx context.Context, accessToken, parentID stri
 }
 
 func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts storage.ShareListOptions) (storage.ShareListResult, error) {
-	if g.authMode != modeFull {
-		return storage.ShareListResult{}, storage.ErrNotSupported
-	}
 	if ref.ShareID == "" {
 		return storage.ShareListResult{}, errors.New("缺少光鸭 shareId")
 	}
@@ -130,6 +135,7 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 		}
 	}
 	queue := []node{{parentID: opts.ParentID, prefix: "", depth: 0}}
+	seenIDs := make(map[string]bool)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -142,7 +148,15 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 			if err != nil {
 				return out, err
 			}
+			added := 0
 			for _, it := range resp.Data.List {
+				if it.FileID != "" && seenIDs[it.FileID] {
+					continue
+				}
+				if it.FileID != "" {
+					seenIDs[it.FileID] = true
+				}
+				added++
 				if len(out.Entries) >= maxItems {
 					out.Truncated = true
 					return out, nil
@@ -166,15 +180,17 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					queue = append(queue, node{parentID: it.FileID, prefix: rel, depth: cur.depth + 1})
 				}
 			}
-			if len(resp.Data.List) < pageSize {
+			if added == 0 || len(resp.Data.List) < pageSize {
 				break
 			}
-			if maxDepth == 0 && resp.Data.Total > 0 && len(out.Entries) >= resp.Data.Total {
-				break
-			}
-			if maxDepth == 0 && page == 0 && opts.PageSize > 0 {
-				out.NextCursor = strconv.Itoa(page + 1)
+			if maxDepth == 0 && opts.PageSize > 0 {
+				if resp.Data.Total <= 0 || (page+1)*pageSize < resp.Data.Total {
+					out.NextCursor = strconv.Itoa(page + 1)
+				}
 				return out, nil
+			}
+			if maxDepth == 0 && resp.Data.Total > 0 && (page+1)*pageSize >= resp.Data.Total {
+				break
 			}
 		}
 	}
@@ -182,9 +198,6 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 }
 
 func (g *Driver) SearchShare(ctx context.Context, ref storage.ShareRef, keyword string, page, pageSize int) ([]storage.ShareEntry, bool, error) {
-	if g.authMode != modeFull {
-		return nil, false, storage.ErrNotSupported
-	}
 	if ref.ShareID == "" {
 		return nil, false, errors.New("缺少光鸭 shareId")
 	}
@@ -262,9 +275,6 @@ func (g *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 			"accessToken": accTok,
 			"fileIds":     batch,
 			"parentId":    parentID,
-		}
-		if ref.PassCode != "" {
-			payload["shareCode"] = ref.PassCode
 		}
 		if err := g.postAPI(ctx, "/userres/v1/restore_share", payload, &resp); err != nil {
 			res.Completed = false

@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,12 +70,15 @@ func (g *Driver) Ping(ctx context.Context) (int64, error) {
 }
 
 func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
-	const pageSize = 200
+	const (
+		pageSize = 200
+		maxPages = 500
+	)
 	out := make([]storage.Entry, 0)
 	seenIDs := make(map[string]bool)
 	seenCursors := make(map[string]bool)
 	cursor := ""
-	for page := 1; page <= 50; page++ {
+	for page := 1; page <= maxPages; page++ {
 		var resp struct {
 			Data struct {
 				Items []struct {
@@ -138,6 +143,9 @@ func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, re
 			if seenCursors[nextCur] {
 				return nil, errors.New("光鸭云盘分页游标重复，为防漏项已中止扫描")
 			}
+			if page == maxPages {
+				return nil, fmt.Errorf("光鸭云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
+			}
 			seenCursors[nextCur] = true
 			cursor = nextCur
 			continue
@@ -148,18 +156,21 @@ func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, re
 		if len(resp.Data.Items) == 0 || (page > 1 && added == 0) {
 			break
 		}
-		if page == 50 {
-			return nil, errors.New("光鸭云盘目录条目过多（超过 50 页），为防漏项已中止扫描")
+		if page == maxPages {
+			return nil, fmt.Errorf("光鸭云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
 		}
 	}
 	return out, nil
 }
 
 func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, relPath string) ([]storage.Entry, error) {
-	const pageSize = 100
+	const (
+		pageSize = 200
+		maxPages = 500
+	)
 	out := make([]storage.Entry, 0)
 	seen := make(map[string]bool)
-	for page := 0; page < 100; page++ {
+	for page := 0; page < maxPages; page++ {
 		var resp struct {
 			Code int    `json:"code"`
 			Msg  string `json:"msg"`
@@ -225,6 +236,9 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 		}
 		if resp.Data.Total > 0 && len(out) >= resp.Data.Total {
 			break
+		}
+		if page == maxPages-1 {
+			return nil, fmt.Errorf("光鸭云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
 		}
 	}
 	return out, nil
@@ -320,12 +334,38 @@ func (g *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 				} `json:"data"`
 			}
 			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/create_dir", map[string]any{
-				"parentId": curID,
-				"dirName":  seg,
+				"parentId":        curID,
+				"dirName":         seg,
+				"failIfNameExist": true,
 			}, &cr); err != nil {
-				return "", err
+				// Re-check parent directory in case of concurrent creation or name-exists conflict.
+				if retryItems, rerr := g.listByParentFullAPI(ctx, curID, curPath, curPath); rerr == nil {
+					for _, it := range retryItems {
+						if it.IsDir && it.Name == seg && strings.TrimSpace(it.FileID) != "" {
+							found = strings.TrimSpace(it.FileID)
+							break
+						}
+					}
+				}
+				if found == "" {
+					return "", err
+				}
+			} else {
+				found = strings.TrimSpace(cr.Data.FileID)
 			}
-			found = cr.Data.FileID
+			if found == "" {
+				if retryItems, rerr := g.listByParentFullAPI(ctx, curID, curPath, curPath); rerr == nil {
+					for _, it := range retryItems {
+						if it.IsDir && it.Name == seg && strings.TrimSpace(it.FileID) != "" {
+							found = strings.TrimSpace(it.FileID)
+							break
+						}
+					}
+				}
+			}
+			if found == "" {
+				return "", fmt.Errorf("光鸭云盘创建目录未返回有效 ID：%s", nextPath)
+			}
 		}
 		g.setCache(nextPath, found)
 		curID = found
@@ -512,7 +552,8 @@ func (g *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 	if err != nil {
 		return nil, 0, storage.SanitizeNetErr(err)
 	}
-	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Referer", "https://www.guangyapan.com/")
 	resp, err := g.streamClient.Do(req)
 	if err != nil {
 		return nil, 0, storage.SanitizeNetErr(err)
@@ -528,10 +569,40 @@ func (g *Driver) WriteStream(ctx context.Context, relPath string, size int64, r 
 	return g.fullWriteStream(ctx, relPath, size, r, overwrite)
 }
 
+func parseSignedURLTTL(rawURL string) time.Duration {
+	const defaultTTL = 10 * time.Minute
+	pu, err := url.Parse(rawURL)
+	if err != nil {
+		return defaultTTL
+	}
+	q := pu.Query()
+	for _, k := range []string{"Expires", "expires", "x-oss-expires"} {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n > 0 {
+				var ttl time.Duration
+				if n > 1_000_000_000 {
+					ttl = time.Until(time.Unix(n, 0)) - 30*time.Second
+				} else {
+					ttl = time.Duration(n)*time.Second - 30*time.Second
+				}
+				if ttl < time.Minute {
+					return time.Minute
+				}
+				if ttl > 30*time.Minute {
+					return 30 * time.Minute
+				}
+				return ttl
+			}
+		}
+	}
+	return defaultTTL
+}
+
 func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	fileID = strings.TrimPrefix(strings.TrimSpace(fileID), "gy_")
 	if fileID == "" {
 		if st, err := g.Stat(ctx, relPath); err == nil && st.FileID != "" {
-			fileID = st.FileID
+			fileID = strings.TrimPrefix(strings.TrimSpace(st.FileID), "gy_")
 		}
 	}
 	if fileID == "" {
@@ -554,7 +625,7 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 		if u == "" {
 			return "", 0, errors.New("光鸭云盘未返回有效直链")
 		}
-		return u, 10 * time.Minute, nil
+		return u, parseSignedURLTTL(u), nil
 	}
 	var lastErr error
 	for _, ep := range []string{"/openapi/v1/file/get_res_download_url", "/openapi/v1/file/get_vod_download_url"} {
@@ -564,7 +635,7 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 			} `json:"data"`
 		}
 		if err := g.postOpenAPI(ctx, ep, map[string]any{"file_id": fileID}, &resp); err == nil && resp.Data.URL != "" {
-			return resp.Data.URL, 10 * time.Minute, nil
+			return resp.Data.URL, parseSignedURLTTL(resp.Data.URL), nil
 		} else if err != nil {
 			lastErr = err
 		}
@@ -575,24 +646,33 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 	return "", 0, errors.New("光鸭云盘未返回有效下载或点播直链")
 }
 
+type gyQuotaResp struct {
+	Data struct {
+		TotalSpaceSize int64 `json:"totalSpaceSize"`
+		UsedSpaceSize  int64 `json:"usedSpaceSize"`
+	} `json:"data"`
+}
+
 // GetQuota queries storage space usage in api_full mode (OpenList /nd.bizassets.s/v1/get_assets with legacy fallback).
 func (g *Driver) GetQuota(ctx context.Context) (storage.QuotaInfo, error) {
 	if g.authMode != modeFull {
 		return storage.QuotaInfo{}, storage.ErrNotSupported
 	}
-	var resp struct {
-		Data struct {
-			TotalSpaceSize int64 `json:"totalSpaceSize"`
-			UsedSpaceSize  int64 `json:"usedSpaceSize"`
-		} `json:"data"`
-	}
-	if err := g.postAPI(ctx, "/nd.bizassets.s/v1/get_assets", map[string]any{}, &resp); err != nil || resp.Data.TotalSpaceSize <= 0 {
-		if err2 := g.postAPI(ctx, "/assets/v1/get_assets", map[string]any{}, &resp); err2 != nil {
+	var resp gyQuotaResp
+	err := g.postAPI(ctx, "/nd.bizassets.s/v1/get_assets", map[string]any{}, &resp)
+	if err != nil || resp.Data.TotalSpaceSize <= 0 {
+		var resp2 gyQuotaResp
+		err2 := g.postAPI(ctx, "/assets/v1/get_assets", map[string]any{}, &resp2)
+		if err2 != nil {
 			if err != nil {
 				return storage.QuotaInfo{}, err
 			}
 			return storage.QuotaInfo{}, err2
 		}
+		resp = resp2
+	}
+	if resp.Data.TotalSpaceSize <= 0 {
+		return storage.QuotaInfo{}, errors.New("光鸭云盘未返回有效空间配额")
 	}
 	free := resp.Data.TotalSpaceSize - resp.Data.UsedSpaceSize
 	if free < 0 {
