@@ -1,0 +1,207 @@
+package api
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+func isBlockedAIURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return true
+	}
+	if u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+		return true
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return true
+	}
+	lowHost := strings.ToLower(host)
+	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || lowHost == "metadata.google.internal" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return isPrivateOrReservedIP(ip)
+	}
+	return false
+}
+
+func isPrivateOrReservedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// CGNAT 100.64.0.0/10
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedOutboundKey(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
+		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url",
+		"host", "endpoint", "baseurl", "base_url", "url", "upstream":
+		return true
+	}
+	return false
+}
+
+func findPrevKeyCI(prev map[string]any, key string) (string, bool) {
+	if prev == nil {
+		return "", false
+	}
+	for pk, pv := range prev {
+		if strings.EqualFold(pk, key) {
+			if pv == nil {
+				return "", true
+			}
+			return strings.TrimSpace(fmt.Sprint(pv)), true
+		}
+	}
+	return "", false
+}
+
+func validateSafeExtraForAI(cur, prev map[string]any) error {
+	return validateSafeMapForAI(cur, prev, "云盘或插件地址")
+}
+
+func validateSafePluginMapForAI(cur, prev map[string]any) error {
+	return validateSafeMapForAI(cur, prev, "出站代理或端点")
+}
+
+func validateSafeMapForAI(cur, prev map[string]any, label string) error {
+	for k, v := range cur {
+		if sub, ok := v.(map[string]any); ok {
+			var prevSub map[string]any
+			if prev != nil {
+				for pk, pv := range prev {
+					if strings.EqualFold(pk, k) {
+						if pm, ok2 := pv.(map[string]any); ok2 {
+							prevSub = pm
+						}
+						break
+					}
+				}
+			}
+			if err := validateSafeMapForAI(sub, prevSub, label); err != nil {
+				return err
+			}
+			continue
+		}
+		if !isProtectedOutboundKey(k) {
+			continue
+		}
+		nextVal := ""
+		if v != nil {
+			nextVal = strings.TrimSpace(fmt.Sprint(v))
+		}
+		lowNext := strings.ToLower(nextVal)
+		if nextVal == "" || strings.Contains(lowNext, "<redacted>") || strings.HasPrefix(lowNext, "[redacted") {
+			continue
+		}
+		prevVal, _ := findPrevKeyCI(prev, k)
+		if prevVal != "" && (nextVal == prevVal || nextVal == store.SanitizeURLSecrets(prevVal)) {
+			continue
+		}
+		return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入%s（%s）", label, k)
+	}
+	return nil
+}
+
+func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pipeline, sys store.SystemSettings) error {
+	defaultPrev := func(plugID string) map[string]any {
+		out := map[string]any{}
+		if prev != nil && prev.PluginOverrides != nil {
+			for k, v := range prev.PluginOverrides[plugID] {
+				out[k] = v
+			}
+		}
+		if strings.EqualFold(plugID, "ext_scrape") && out["proxyUrl"] == nil && sys.ProxyURL != "" {
+			out["proxyUrl"] = sys.ProxyURL
+		}
+		if strings.EqualFold(plugID, "ext_zh") && out["aiBaseUrl"] == nil && sys.MetaAIBaseURL != "" {
+			out["aiBaseUrl"] = sys.MetaAIBaseURL
+		}
+		return out
+	}
+
+	for plugID, cfg := range in.PluginOverrides {
+		if err := validateSafePluginMapForAI(cfg, defaultPrev(plugID)); err != nil {
+			return err
+		}
+	}
+	prevModByID := make(map[string]map[string]any)
+	if prev != nil {
+		for _, m := range prev.Modules {
+			if m.ID != "" {
+				prevModByID[m.ID] = m.Config
+			}
+		}
+	}
+	for _, m := range in.Modules {
+		if len(m.Config) > 0 {
+			if err := validateSafePluginMapForAI(m.Config, prevModByID[m.ID]); err != nil {
+				return err
+			}
+		}
+	}
+	if in.Workflow != nil {
+		prevNodeByID := make(map[string]map[string]any)
+		prevModifierByID := make(map[string]map[string]any)
+		if prev != nil && prev.Workflow != nil {
+			for _, pn := range prev.Workflow.Nodes {
+				if pn.ID != "" {
+					prevNodeByID[pn.ID] = pn.Config
+				}
+				for _, pm := range pn.Modifiers {
+					if pm.ID != "" {
+						prevModifierByID[pm.ID] = pm.Config
+					}
+				}
+			}
+		}
+		for _, n := range in.Workflow.Nodes {
+			base := map[string]any{}
+			for k, v := range prevNodeByID[n.ID] {
+				base[k] = v
+			}
+			if n.Type == "metadata_scrape" && base["proxyUrl"] == nil && sys.ProxyURL != "" {
+				base["proxyUrl"] = sys.ProxyURL
+			}
+			if n.Type == "metadata_zh" && base["aiBaseUrl"] == nil && sys.MetaAIBaseURL != "" {
+				base["aiBaseUrl"] = sys.MetaAIBaseURL
+			}
+			if len(n.Config) > 0 {
+				if err := validateSafePluginMapForAI(n.Config, base); err != nil {
+					return err
+				}
+			}
+			for _, md := range n.Modifiers {
+				if len(md.Config) > 0 {
+					if err := validateSafePluginMapForAI(md.Config, prevModifierByID[md.ID]); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}

@@ -32,9 +32,10 @@ func TestQuietNotifierFormattingAndAllowlist(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{
-		WebhookURL: srv.URL + "/wh",
-		MuseURL:    srv.URL + "/muse",
-		MuseChatID: "chat_sub",
+		WebhookURL:    srv.URL + "/wh",
+		MuseURL:       srv.URL + "/muse",
+		MuseChatID:    "chat_sub",
+		AllowLoopback: true,
 	}
 
 	// Unknown/noisy event silently dropped
@@ -50,5 +51,22 @@ func TestQuietNotifierFormattingAndAllowlist(t *testing.T) {
 	})
 	if len(errs) != 0 || whCalls.Load() != 1 || museCalls.Load() != 1 {
 		t.Fatalf("expected both channels notified cleanly, wh=%d muse=%d errs=%v", whCalls.Load(), museCalls.Load(), errs)
+	}
+}
+
+func TestWaveENotifySSRFAndTokenValidation(t *testing.T) {
+	// Default config must reject loopback & cloud metadata endpoints.
+	if errs := Send(context.Background(), Config{WebhookURL: "http://127.0.0.1:9999/hook"}, Event{Type: "new_episodes", Title: "t"}); len(errs) == 0 {
+		t.Fatalf("expected loopback webhook rejected by default")
+	}
+	if errs := Send(context.Background(), Config{WebhookURL: "http://169.254.169.254/latest/meta-data/"}, Event{Type: "new_episodes", Title: "t"}); len(errs) == 0 {
+		t.Fatalf("expected metadata IP webhook rejected")
+	}
+	if errs := Send(context.Background(), Config{WebhookURL: "http://169.254.169.254/latest/meta-data/", AllowLoopback: true}, Event{Type: "new_episodes", Title: "t"}); len(errs) == 0 {
+		t.Fatalf("expected metadata IP rejected even when AllowLoopback=true")
+	}
+	// Malformed TG bot token must be rejected without dialing Telegram.
+	if errs := Send(context.Background(), Config{TGBotToken: "123:bad/../token?x=1", TGChatID: "12345"}, Event{Type: "new_episodes", Title: "t"}); len(errs) == 0 {
+		t.Fatalf("expected malformed TG bot token rejected")
 	}
 }

@@ -2,12 +2,16 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
@@ -66,12 +70,18 @@ type rpcStatusError struct {
 func (e *rpcStatusError) Error() string { return e.msg }
 
 func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []byte {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+		return out
+	}
+	_, hasID := probe["id"]
 	var req rpcReq
 	if err := json.Unmarshal(raw, &req); err != nil {
 		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 		return out
 	}
-	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+	if req.JSONRPC != "2.0" {
 		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "invalid jsonrpc version"}})
 		return out
 	}
@@ -79,8 +89,8 @@ func (s *Server) HandleRPC(ctx context.Context, p bus.Principal, raw []byte) []b
 		out, _ := json.Marshal(rpcResp{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "empty method"}})
 		return out
 	}
-	// JSON-RPC 2.0 notifications (no id) must not emit a response payload.
-	if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+	// JSON-RPC 2.0 notifications (absent "id" member) must not emit a response payload.
+	if !hasID {
 		return nil
 	}
 	res, err := s.dispatch(ctx, p, req)
@@ -119,6 +129,12 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			if !p.HasPerm(op.Perm) {
 				continue
 			}
+			if op.HumanOnly && p.Kind != "human" && p.Kind != "system" {
+				continue
+			}
+			if op.ID == "audit.undo" && !p.HasPerm(bus.PermRun) && !p.HasPerm(bus.PermConfig) && !p.HasPerm(bus.PermClean) {
+				continue
+			}
 			tools = append(tools, map[string]any{
 				"name":        strings.ReplaceAll(op.ID, ".", "_"),
 				"description": fmt.Sprintf("[%s] %s", op.Perm, op.Summary),
@@ -136,11 +152,16 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		}
 		opID := params.Name
 		if _, ok := s.bus.Get(opID); !ok {
+			found := false
 			for _, op := range s.bus.List() {
 				if strings.ReplaceAll(op.ID, ".", "_") == params.Name {
 					opID = op.ID
+					found = true
 					break
 				}
+			}
+			if !found {
+				return nil, &rpcStatusError{code: -32602, msg: fmt.Sprintf("unknown tool: %s", params.Name)}
 			}
 		}
 		data, err := s.bus.Call(ctx, p, opID, params.Arguments)
@@ -181,7 +202,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		}
 		payload, err := s.readResource(params.URI)
 		if err != nil {
-			return nil, err
+			return nil, &rpcStatusError{code: -32002, msg: err.Error()}
 		}
 		txt, _ := json.Marshal(payload)
 		return map[string]any{
@@ -362,24 +383,150 @@ func (s *Server) readResource(uri string) (any, error) {
 	}
 }
 
-// ServeStdio runs the MCP server over stdin/stdout JSON-RPC lines.
-func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+const maxMCPLineBytes = 4 * 1024 * 1024
+
+type stdioLineMsg struct {
+	line     []byte
+	tooLarge bool
+	err      error
+}
+
+func readBoundedLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
+	var buf bytes.Buffer
+	tooLarge := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if err == nil {
+			if !tooLarge {
+				if buf.Len()+len(frag) > limit {
+					return nil, true, nil
+				}
+				buf.Write(frag)
+			}
+			return buf.Bytes(), tooLarge, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if !tooLarge {
+				if buf.Len()+len(frag) > limit {
+					tooLarge = true
+					buf.Reset()
+				} else {
+					buf.Write(frag)
+				}
+			}
 			continue
 		}
-		resp := s.HandleRPC(ctx, bus.AdminPrincipal(), []byte(line))
-		if len(resp) == 0 {
-			continue
+		if !tooLarge && len(frag) > 0 {
+			if buf.Len()+len(frag) > limit {
+				tooLarge = true
+				buf.Reset()
+			} else {
+				buf.Write(frag)
+			}
 		}
-		if _, err := fmt.Fprintf(w, "%s\n", resp); err != nil {
-			return err
+		if buf.Len() > 0 || tooLarge {
+			if errors.Is(err, io.EOF) {
+				return buf.Bytes(), tooLarge, nil
+			}
+		}
+		return nil, false, err
+	}
+}
+
+func isAllowedMCPOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if extra := strings.TrimSpace(os.Getenv("CIRRO_CORS_ORIGINS")); extra != "" {
+		normO := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
+		for _, item := range strings.Split(extra, ",") {
+			if strings.TrimRight(strings.ToLower(strings.TrimSpace(item)), "/") == normO {
+				return true
+			}
 		}
 	}
-	return scanner.Err()
+	normHost := func(h, scheme string) string {
+		host, port, err := net.SplitHostPort(h)
+		if err != nil {
+			host = strings.Trim(h, "[]")
+			if scheme == "https" {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		return strings.ToLower(strings.Trim(host, "[]")) + ":" + port
+	}
+	return normHost(u.Host, u.Scheme) == normHost(reqHost, u.Scheme)
+}
+
+// ServeStdio runs the MCP server over stdin/stdout JSON-RPC lines.
+func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+	ch := make(chan stdioLineMsg, 1)
+	go func() {
+		defer close(ch)
+		br := bufio.NewReaderSize(r, 64*1024)
+		for {
+			line, tooLarge, err := readBoundedLine(br, maxMCPLineBytes)
+			if err != nil && len(line) == 0 && !tooLarge {
+				select {
+				case ch <- stdioLineMsg{err: err}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			select {
+			case ch <- stdioLineMsg{line: line, tooLarge: tooLarge, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if msg.err != nil && len(msg.line) == 0 && !msg.tooLarge {
+				if errors.Is(msg.err, io.EOF) {
+					return nil
+				}
+				return msg.err
+			}
+			if msg.tooLarge {
+				errResp, _ := json.Marshal(rpcResp{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "request line exceeds 4MB limit"}})
+				if _, werr := fmt.Fprintf(w, "%s\n", errResp); werr != nil {
+					return werr
+				}
+				continue
+			}
+			trimmed := bytes.TrimSpace(msg.line)
+			if len(trimmed) == 0 {
+				continue
+			}
+			resp := s.HandleRPC(ctx, bus.AdminPrincipal(), trimmed)
+			if len(resp) == 0 {
+				continue
+			}
+			if _, werr := fmt.Fprintf(w, "%s\n", resp); werr != nil {
+				return werr
+			}
+			if msg.err != nil {
+				if errors.Is(msg.err, io.EOF) {
+					return nil
+				}
+				return msg.err
+			}
+		}
+	}
 }
 
 // ServeHTTP exposes Streamable HTTP /mcp with Bearer token -> 4-level permission auth.
@@ -387,6 +534,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !isAllowedMCPOrigin(origin, r.Host) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
 	}
 	sys, err := s.db.GetSystemSettings()
 	if err != nil {

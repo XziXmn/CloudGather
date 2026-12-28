@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -134,6 +135,9 @@ type WebhookPayload struct {
 	Debounce      int    `json:"debounce"`
 	PipelineID    string `json:"pipelineId"`
 	Subpath       string `json:"subpath"`
+	Path          string `json:"path"`
+	StorageID     string `json:"storageId"`
+	Name          string `json:"name"`
 	DriveType     string `json:"drive_type"`
 
 	// Emby notification format
@@ -263,8 +267,14 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Second))
 	var p WebhookPayload
 	if err := readJSON(r, &p); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体超过 2MB 上限"})
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": "invalid webhook JSON"})
 		return
 	}
@@ -278,6 +288,12 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSettings, subEndpoint string, p WebhookPayload, dryRun bool) map[string]any {
+	if strings.TrimSpace(p.SavePath) == "" && strings.TrimSpace(p.Path) != "" {
+		p.SavePath = p.Path
+	}
+	if strings.TrimSpace(p.StrmTask) == "" && strings.TrimSpace(p.Name) != "" {
+		p.StrmTask = p.Name
+	}
 	event := strings.ToLower(strings.TrimSpace(p.Event))
 	if event == "" {
 		event = strings.ToLower(strings.TrimSpace(p.EventName))

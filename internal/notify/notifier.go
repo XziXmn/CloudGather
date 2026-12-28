@@ -6,12 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+var reTGBotToken = regexp.MustCompile(`^[0-9]{5,16}:[A-Za-z0-9_-]{20,128}$`)
 
 // Allowed silent-principle event types.
 var allowedEventTypes = map[string]bool{
@@ -25,12 +31,13 @@ var allowedEventTypes = map[string]bool{
 
 // Config configures the three outbound notification channels.
 type Config struct {
-	WebhookURL string
-	MuseURL    string
-	MuseChatID string
-	TGBotToken string
-	TGChatID   string
-	ProxyURL   string
+	WebhookURL    string
+	MuseURL       string
+	MuseChatID    string
+	TGBotToken    string
+	TGChatID      string
+	ProxyURL      string
+	AllowLoopback bool
 }
 
 // Event describes one outbound notification payload.
@@ -67,10 +74,45 @@ func redactURL(raw string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-func validateHTTPURL(raw string) error {
+func effectiveAllowLoopback(cfg Config) bool {
+	if cfg.AllowLoopback {
+		return true
+	}
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("CIRRO_ALLOW_LOOPBACK_NOTIFY")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func isDisallowedNotifyIP(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	// AWS/GCP/Alibaba cloud metadata IPv6 address (fd00:ec2::254)
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+		return true
+	}
+	if !allowLoopback && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func validateHTTPURL(raw string, allowLoopback bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("仅支持 http/https 协议的通知地址：%s", redactURL(raw))
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("通知地址缺少主机名：%s", redactURL(raw))
+	}
+	if !allowLoopback && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
+		return fmt.Errorf("出于安全限制禁止通知回环地址：%s", redactURL(raw))
+	}
+	if ip := net.ParseIP(host); ip != nil && isDisallowedNotifyIP(ip, allowLoopback) {
+		return fmt.Errorf("出于安全限制禁止通知目标地址：%s", redactURL(raw))
 	}
 	return nil
 }
@@ -86,20 +128,144 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(r[:maxRunes-1]) + "…"
 }
 
-func newClient(proxyURL string) (*http.Client, *http.Transport) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if pu := strings.TrimSpace(proxyURL); pu != "" {
-		if parsed, err := url.Parse(pu); err == nil {
-			tr.Proxy = http.ProxyURL(parsed)
+type cachedClientEntry struct {
+	client *http.Client
+	tr     *http.Transport
+}
+
+var (
+	notifyClientMu    sync.Mutex
+	notifyClientCache = make(map[string]cachedClientEntry)
+	notifyClientOrder []string
+	asyncSem          = make(chan struct{}, 16)
+)
+
+func getNotifyClient(proxyURL string, allowLoopback bool) (*http.Client, error) {
+	pu := strings.TrimSpace(proxyURL)
+	if pu != "" {
+		parsed, err := url.Parse(pu)
+		if err != nil || parsed.Host == "" {
+			return nil, fmt.Errorf("通知代理地址无效")
+		}
+		sc := strings.ToLower(parsed.Scheme)
+		if sc != "http" && sc != "https" && sc != "socks5" && sc != "socks5h" {
+			return nil, fmt.Errorf("不支持的通知代理协议：%s", sc)
 		}
 	}
-	return &http.Client{
+	cacheKey := fmt.Sprintf("%s|%t", pu, allowLoopback)
+	notifyClientMu.Lock()
+	if ent, ok := notifyClientCache[cacheKey]; ok {
+		notifyClientMu.Unlock()
+		return ent.client, nil
+	}
+	notifyClientMu.Unlock()
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if pu != "" {
+		parsed, _ := url.Parse(pu)
+		tr.Proxy = http.ProxyURL(parsed)
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isDisallowedNotifyIP(ip, allowLoopback) {
+				return nil, fmt.Errorf("出于安全限制禁止连接通知目标 IP：%s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("解析通知主机失败")
+		}
+		var allowed []net.IP
+		for _, ipAddr := range ips {
+			if isDisallowedNotifyIP(ipAddr.IP, allowLoopback) {
+				return nil, fmt.Errorf("出于安全限制禁止连接通知目标 IP")
+			}
+			allowed = append(allowed, ipAddr.IP)
+		}
+		var lastErr error
+		for _, ip := range allowed {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	client := &http.Client{
 		Transport: tr,
 		Timeout:   8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-	}, tr
+	}
+
+	notifyClientMu.Lock()
+	if ent, ok := notifyClientCache[cacheKey]; ok {
+		notifyClientMu.Unlock()
+		tr.CloseIdleConnections()
+		return ent.client, nil
+	}
+	if len(notifyClientOrder) >= 8 {
+		oldest := notifyClientOrder[0]
+		notifyClientOrder = notifyClientOrder[1:]
+		if oldEnt, ok := notifyClientCache[oldest]; ok {
+			oldEnt.tr.CloseIdleConnections()
+			delete(notifyClientCache, oldest)
+		}
+	}
+	notifyClientCache[cacheKey] = cachedClientEntry{client: client, tr: tr}
+	notifyClientOrder = append(notifyClientOrder, cacheKey)
+	notifyClientMu.Unlock()
+	return client, nil
+}
+
+func doJSONPostWithRetry(ctx context.Context, client *http.Client, endpoint string, body []byte, label string, showRedacted bool) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			t := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			if showRedacted {
+				return fmt.Errorf("%s请求构造失败：%s", label, redactURL(endpoint))
+			}
+			return fmt.Errorf("%s请求构造失败", label)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			if attempt == 0 && ctx.Err() == nil {
+				continue
+			}
+			if showRedacted {
+				return fmt.Errorf("%s发送失败：%s", label, redactURL(endpoint))
+			}
+			return fmt.Errorf("%s发送失败", label)
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt == 0 && ctx.Err() == nil {
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("%s响应异常（HTTP %d）", label, resp.StatusCode)
+		}
+		return nil
+	}
+	return nil
 }
 
 // Send dispatches ev to all configured channels concurrently in best-effort mode.
@@ -111,9 +277,12 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 	if ev.At.IsZero() {
 		ev.At = time.Now()
 	}
+	allowLoopback := effectiveAllowLoopback(cfg)
+	client, cerr := getNotifyClient(cfg.ProxyURL, allowLoopback)
+	if cerr != nil {
+		return []error{cerr}
+	}
 	text := FormatText(ev)
-	client, tr := newClient(cfg.ProxyURL)
-	defer tr.CloseIdleConnections()
 
 	type task struct {
 		name string
@@ -122,7 +291,7 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 	var tasks []task
 	if wh := strings.TrimSpace(cfg.WebhookURL); wh != "" {
 		tasks = append(tasks, task{name: "webhook", fn: func(c context.Context) error {
-			if err := validateHTTPURL(wh); err != nil {
+			if err := validateHTTPURL(wh, allowLoopback); err != nil {
 				return err
 			}
 			body, _ := json.Marshal(map[string]any{
@@ -132,26 +301,12 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 				"text":  text,
 				"at":    ev.At.Format(time.RFC3339),
 			})
-			req, err := http.NewRequestWithContext(c, http.MethodPost, wh, bytes.NewReader(body))
-			if err != nil {
-				return fmt.Errorf("webhook 请求构造失败：%s", redactURL(wh))
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("webhook 发送失败：%s", redactURL(wh))
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 400 {
-				return fmt.Errorf("webhook 响应异常（HTTP %d）", resp.StatusCode)
-			}
-			return nil
+			return doJSONPostWithRetry(c, client, wh, body, "webhook ", true)
 		}})
 	}
 	if mu := strings.TrimSpace(cfg.MuseURL); mu != "" {
 		tasks = append(tasks, task{name: "muse", fn: func(c context.Context) error {
-			if err := validateHTTPURL(mu); err != nil {
+			if err := validateHTTPURL(mu, allowLoopback); err != nil {
 				return err
 			}
 			payload := map[string]any{
@@ -164,47 +319,22 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 				payload["chatId"] = cid
 			}
 			body, _ := json.Marshal(payload)
-			req, err := http.NewRequestWithContext(c, http.MethodPost, mu, bytes.NewReader(body))
-			if err != nil {
-				return fmt.Errorf("muse 通知构造失败：%s", redactURL(mu))
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("muse 通知发送失败：%s", redactURL(mu))
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 400 {
-				return fmt.Errorf("muse 通知响应异常（HTTP %d）", resp.StatusCode)
-			}
-			return nil
+			return doJSONPostWithRetry(c, client, mu, body, "muse 通知", true)
 		}})
 	}
 	if tok := strings.TrimSpace(cfg.TGBotToken); tok != "" && strings.TrimSpace(cfg.TGChatID) != "" {
 		chatID := strings.TrimSpace(cfg.TGChatID)
 		tasks = append(tasks, task{name: "telegram", fn: func(c context.Context) error {
+			if !reTGBotToken.MatchString(tok) {
+				return fmt.Errorf("telegram Bot Token 格式非法")
+			}
 			endpoint := "https://api.telegram.org/bot" + tok + "/sendMessage"
 			body, _ := json.Marshal(map[string]any{
 				"chat_id":                  chatID,
 				"text":                     truncateRunes(text, 4000),
 				"disable_web_page_preview": true,
 			})
-			req, err := http.NewRequestWithContext(c, http.MethodPost, endpoint, bytes.NewReader(body))
-			if err != nil {
-				return fmt.Errorf("telegram 通知构造失败")
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := client.Do(req)
-			if err != nil {
-				return fmt.Errorf("telegram 通知发送失败")
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 400 {
-				return fmt.Errorf("telegram 通知响应异常（HTTP %d）", resp.StatusCode)
-			}
-			return nil
+			return doJSONPostWithRetry(c, client, endpoint, body, "telegram 通知", false)
 		}})
 	}
 	if len(tasks) == 0 {
@@ -229,4 +359,27 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 	}
 	wg.Wait()
 	return errs
+}
+
+// SendAsync dispatches ev asynchronously in a bounded worker pool without blocking callers
+// or tying delivery lifetime to a caller's request context.
+func SendAsync(cfg Config, ev Event) {
+	if !allowedEventTypes[strings.TrimSpace(ev.Type)] {
+		return
+	}
+	select {
+	case asyncSem <- struct{}{}:
+		go func() {
+			defer func() { <-asyncSem }()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if errs := Send(ctx, cfg, ev); len(errs) > 0 {
+				for _, err := range errs {
+					log.Printf("notify.SendAsync warning (%s): %v", ev.Type, err)
+				}
+			}
+		}()
+	default:
+		log.Printf("notify.SendAsync dropped (%s): queue full", ev.Type)
+	}
 }

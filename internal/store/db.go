@@ -43,11 +43,16 @@ const (
 
 // DB wraps the SQLite WAL connection and helper methods.
 type DB struct {
-	sql        *sql.DB
-	tx         *sql.Tx
-	path       string
-	mcpUsageMu sync.Mutex
-	mcpUsage   map[string]*mcpUsagePending
+	sql           *sql.DB
+	tx            *sql.Tx
+	path          string
+	mcpUsageMu    sync.Mutex
+	mcpUsage      map[string]*mcpUsagePending
+	sysCacheMu    sync.RWMutex
+	sysCache      SystemSettings
+	sysCacheValid bool
+	root          *DB
+	sysDirty      bool
 }
 
 func (d *DB) conn() sqlExecer {
@@ -66,11 +71,17 @@ func (d *DB) withTx(fn func(txd *DB) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	txd := &DB{sql: d.sql, tx: tx, path: d.path}
+	txd := &DB{sql: d.sql, tx: tx, path: d.path, root: d}
 	if err := fn(txd); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if txd.sysDirty {
+		d.InvalidateSystemSettingsCache()
+	}
+	return nil
 }
 
 func buildSQLiteDSN(dbPath string) string {
@@ -182,9 +193,13 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_sources_sub ON subscription_sources(subscription_id, status)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_status_updated ON subscription_candidates(status, updated_at)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_sub_updated ON subscription_offline_jobs(subscription_id, updated_at DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_filter_rule_groups_sort ON filter_rule_groups(sort_order, name)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)`)
 
 	// Idempotent column upgrades for MoviePilot-style subscription enhancements.
 	subNewCols := [][2]string{
@@ -542,7 +557,17 @@ func MaskExtra(extra map[string]any) map[string]any {
 			}
 			continue
 		}
-		if strings.Contains(strings.ToLower(k), "proxyurl") || strings.EqualFold(k, "proxy_url") {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "notifywebhookurl" || lk == "notify_webhook_url" || lk == "notifymuseurl" || lk == "notify_muse_url" {
+			if s, ok := v.(string); ok && s != "" {
+				out[k] = SanitizeEndpointURL(s)
+				continue
+			}
+		}
+		if strings.Contains(lk, "proxyurl") || lk == "proxy_url" ||
+			lk == "aibaseurl" || lk == "ai_base_url" ||
+			lk == "host" || lk == "endpoint" || lk == "baseurl" || lk == "base_url" ||
+			lk == "upstream" || lk == "tgbridgeurl" || lk == "tg_bridge_url" {
 			if s, ok := v.(string); ok && s != "" {
 				out[k] = SanitizeURLSecrets(s)
 				continue
@@ -645,7 +670,12 @@ func isRedactedPlaceholder(raw string) bool {
 func isURLSecretKey(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
 	return lk == "host" || lk == "public_url" || lk == "publicurl" ||
-		lk == "proxyurl" || lk == "proxy_url" || lk == "upstream"
+		lk == "proxyurl" || lk == "proxy_url" || lk == "upstream" ||
+		lk == "aibaseurl" || lk == "ai_base_url" ||
+		lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
+		lk == "notifywebhookurl" || lk == "notify_webhook_url" ||
+		lk == "notifymuseurl" || lk == "notify_muse_url" ||
+		lk == "endpoint" || lk == "baseurl" || lk == "base_url"
 }
 
 func shouldPreserveURL(prevVal, curVal string) bool {
@@ -655,7 +685,7 @@ func shouldPreserveURL(prevVal, curVal string) bool {
 	if strings.Contains(strings.ToLower(curVal), "<redacted>") || strings.Contains(strings.ToLower(curVal), "[redacted") {
 		return true
 	}
-	return curVal == SanitizeURLSecrets(prevVal)
+	return curVal == SanitizeURLSecrets(prevVal) || curVal == SanitizeEndpointURL(prevVal)
 }
 
 // MergeExtraSecrets preserves existing secret keys in Extra when incoming omits, blanks, or redacts them.
@@ -862,10 +892,36 @@ func (d *DB) SetKV(ns, key string, val any) error {
 		 ON CONFLICT(namespace,key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`,
 		ns, key, string(raw), nowISO(),
 	)
+	if err == nil && ns == "system" && key == "settings" {
+		if d.tx != nil {
+			d.sysDirty = true
+		} else {
+			d.InvalidateSystemSettingsCache()
+		}
+	}
 	return err
 }
 
+// InvalidateSystemSettingsCache clears the in-memory SystemSettings snapshot cache.
+func (d *DB) InvalidateSystemSettingsCache() {
+	if d == nil {
+		return
+	}
+	d.sysCacheMu.Lock()
+	d.sysCacheValid = false
+	d.sysCacheMu.Unlock()
+}
+
 func (d *DB) GetSystemSettings() (SystemSettings, error) {
+	if d.tx == nil {
+		d.sysCacheMu.RLock()
+		if d.sysCacheValid {
+			cached := d.sysCache
+			d.sysCacheMu.RUnlock()
+			return cloneSystemSettings(cached), nil
+		}
+		d.sysCacheMu.RUnlock()
+	}
 	out := DefaultSystemSettings()
 	raw, ok, err := d.GetKVRaw("system", "settings")
 	if err != nil || !ok {
@@ -892,7 +948,27 @@ func (d *DB) GetSystemSettings() (SystemSettings, error) {
 	if out.DefaultGraceRuns <= 0 {
 		out.DefaultGraceRuns = 3
 	}
+	if d.tx == nil {
+		d.sysCacheMu.Lock()
+		d.sysCache = cloneSystemSettings(out)
+		d.sysCacheValid = true
+		d.sysCacheMu.Unlock()
+	}
 	return out, nil
+}
+
+func cloneSystemSettings(s SystemSettings) SystemSettings {
+	if s.MediaExts != nil {
+		cp := make([]string, len(s.MediaExts))
+		copy(cp, s.MediaExts)
+		s.MediaExts = cp
+	}
+	if s.CopyExts != nil {
+		cp := make([]string, len(s.CopyExts))
+		copy(cp, s.CopyExts)
+		s.CopyExts = cp
+	}
+	return s
 }
 
 func (d *DB) SaveSystemSettings(s SystemSettings) error {
@@ -911,40 +987,61 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 	if s.MaxTasks < 1 {
 		s.MaxTasks = 1
 	}
-	// Preserve existing secrets if caller passes a masked/blank struct.
-	if prev, err := d.GetSystemSettings(); err == nil {
-		if strings.TrimSpace(s.AdminPassword) == "" && prev.AdminPassword != "" && s.AuthEnabled {
-			s.AdminPassword = prev.AdminPassword
+	err := d.withTx(func(txd *DB) error {
+		// Preserve existing secrets & redacted URLs if caller passes a masked/blank struct.
+		if prev, gerr := txd.GetSystemSettings(); gerr == nil {
+			if isRedactedPlaceholder(s.AdminPassword) && prev.AdminPassword != "" && s.AuthEnabled {
+				s.AdminPassword = prev.AdminPassword
+			}
+			if isRedactedPlaceholder(s.TmdbAPIKey) && prev.TmdbAPIKey != "" {
+				s.TmdbAPIKey = prev.TmdbAPIKey
+			}
+			if isRedactedPlaceholder(s.BangumiToken) && prev.BangumiToken != "" {
+				s.BangumiToken = prev.BangumiToken
+			}
+			if isRedactedPlaceholder(s.FanartAPIKey) && prev.FanartAPIKey != "" {
+				s.FanartAPIKey = prev.FanartAPIKey
+			}
+			if isRedactedPlaceholder(s.MetaAIAPIKey) && prev.MetaAIAPIKey != "" {
+				s.MetaAIAPIKey = prev.MetaAIAPIKey
+			}
+			if isRedactedPlaceholder(s.TgBridgeToken) && prev.TgBridgeToken != "" {
+				s.TgBridgeToken = prev.TgBridgeToken
+			}
+			if isRedactedPlaceholder(s.TgIngestSecret) && prev.TgIngestSecret != "" {
+				s.TgIngestSecret = prev.TgIngestSecret
+			}
+			if isRedactedPlaceholder(s.NotifyTGBotToken) && prev.NotifyTGBotToken != "" {
+				s.NotifyTGBotToken = prev.NotifyTGBotToken
+			}
+			if isRedactedPlaceholder(s.WebhookToken) && prev.WebhookToken != "" {
+				s.WebhookToken = prev.WebhookToken
+			}
+			if shouldPreserveURL(prev.ProxyURL, s.ProxyURL) {
+				s.ProxyURL = prev.ProxyURL
+			}
+			if shouldPreserveURL(prev.TgBridgeURL, s.TgBridgeURL) {
+				s.TgBridgeURL = prev.TgBridgeURL
+			}
+			if shouldPreserveURL(prev.MetaAIBaseURL, s.MetaAIBaseURL) {
+				s.MetaAIBaseURL = prev.MetaAIBaseURL
+			}
+			if shouldPreserveURL(prev.NotifyWebhookURL, s.NotifyWebhookURL) {
+				s.NotifyWebhookURL = prev.NotifyWebhookURL
+			}
+			if shouldPreserveURL(prev.NotifyMuseURL, s.NotifyMuseURL) {
+				s.NotifyMuseURL = prev.NotifyMuseURL
+			}
 		}
-		if strings.TrimSpace(s.TmdbAPIKey) == "" && prev.TmdbAPIKey != "" {
-			s.TmdbAPIKey = prev.TmdbAPIKey
+		if isRedactedPlaceholder(s.WebhookToken) {
+			s.WebhookToken = "wh_" + randomHex(8)
 		}
-		if strings.TrimSpace(s.BangumiToken) == "" && prev.BangumiToken != "" {
-			s.BangumiToken = prev.BangumiToken
-		}
-		if strings.TrimSpace(s.FanartAPIKey) == "" && prev.FanartAPIKey != "" {
-			s.FanartAPIKey = prev.FanartAPIKey
-		}
-		if strings.TrimSpace(s.MetaAIAPIKey) == "" && prev.MetaAIAPIKey != "" {
-			s.MetaAIAPIKey = prev.MetaAIAPIKey
-		}
-		if strings.TrimSpace(s.TgBridgeToken) == "" && prev.TgBridgeToken != "" {
-			s.TgBridgeToken = prev.TgBridgeToken
-		}
-		if strings.TrimSpace(s.TgIngestSecret) == "" && prev.TgIngestSecret != "" {
-			s.TgIngestSecret = prev.TgIngestSecret
-		}
-		if strings.TrimSpace(s.NotifyTGBotToken) == "" && prev.NotifyTGBotToken != "" {
-			s.NotifyTGBotToken = prev.NotifyTGBotToken
-		}
-		if strings.TrimSpace(s.WebhookToken) == "" && prev.WebhookToken != "" {
-			s.WebhookToken = prev.WebhookToken
-		}
+		return txd.SetKV("system", "settings", s)
+	})
+	if err == nil {
+		d.InvalidateSystemSettingsCache()
 	}
-	if strings.TrimSpace(s.WebhookToken) == "" {
-		s.WebhookToken = "wh_" + randomHex(8)
-	}
-	return d.SetKV("system", "settings", s)
+	return err
 }
 
 func (d *DB) GetMediaWarpSettings() (MediaWarpSettings, error) {
@@ -984,13 +1081,6 @@ func (d *DB) GetMediaWarpSettings() (MediaWarpSettings, error) {
 }
 
 func (d *DB) SaveMediaWarpSettings(s MediaWarpSettings) error {
-	if s.SignSecret == "" {
-		prev, _ := d.GetMediaWarpSettings()
-		s.SignSecret = prev.SignSecret
-	}
-	if s.SignSecret == "" {
-		s.SignSecret = "mw_" + randomHex(16)
-	}
 	if s.ProxyPort <= 0 || s.ProxyPort > 65535 {
 		s.ProxyPort = 8097
 	}
@@ -1015,7 +1105,16 @@ func (d *DB) SaveMediaWarpSettings(s MediaWarpSettings) error {
 	if len(s.SubtitleASSStyle) == 0 {
 		s.SubtitleASSStyle = DefaultSubtitleASSStyle()
 	}
-	return d.SetKV("mediawarp", "settings", s)
+	return d.withTx(func(txd *DB) error {
+		if s.SignSecret == "" {
+			prev, _ := txd.GetMediaWarpSettings()
+			s.SignSecret = prev.SignSecret
+		}
+		if s.SignSecret == "" {
+			s.SignSecret = "mw_" + randomHex(16)
+		}
+		return txd.SetKV("mediawarp", "settings", s)
+	})
 }
 
 func (d *DB) ListMediaServers() ([]MediaServer, error) {
@@ -1035,25 +1134,27 @@ func (d *DB) ListMediaServers() ([]MediaServer, error) {
 }
 
 func (d *DB) SaveMediaServers(list []MediaServer) error {
-	prev, _ := d.ListMediaServers()
 	normHost := func(h string) string {
 		return strings.TrimRight(strings.TrimSpace(strings.ToLower(h)), "/")
 	}
-	prevByID := make(map[string]MediaServer, len(prev))
-	for _, s := range prev {
-		if s.ID != "" {
-			prevByID[s.ID] = s
-		}
-	}
-	cleaned := make([]MediaServer, len(list))
-	for i, s := range list {
-		if s.APIKey == "" {
-			if old, ok := prevByID[s.ID]; ok && old.APIKey != "" && normHost(old.Host) == normHost(s.Host) {
-				s.APIKey = old.APIKey
+	return d.withTx(func(txd *DB) error {
+		prev, _ := txd.ListMediaServers()
+		prevByID := make(map[string]MediaServer, len(prev))
+		for _, s := range prev {
+			if s.ID != "" {
+				prevByID[s.ID] = s
 			}
 		}
-		s.HasAPIKey = false
-		cleaned[i] = s
-	}
-	return d.SetKV("media", "servers", cleaned)
+		cleaned := make([]MediaServer, len(list))
+		for i, s := range list {
+			if s.APIKey == "" {
+				if old, ok := prevByID[s.ID]; ok && old.APIKey != "" && normHost(old.Host) == normHost(s.Host) {
+					s.APIKey = old.APIKey
+				}
+			}
+			s.HasAPIKey = false
+			cleaned[i] = s
+		}
+		return txd.SetKV("media", "servers", cleaned)
+	})
 }

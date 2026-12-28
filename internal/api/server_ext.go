@@ -371,26 +371,31 @@ func (s *Server) registerExtendedBusOps() {
 					}
 				}
 			}
-			if p.Kind != "human" && in.Config.Extra != nil {
-				protectedBaseKeys := []string{"api_base", "account_base", "web_api_base", "login_api_base", "external_share_url"}
-				var prevExtra map[string]any
-				if prev != nil {
-					prevExtra = prev.Config.Extra
+			if p.Kind != "human" {
+				normOrigin := func(u string) string {
+					return strings.TrimRight(strings.TrimSpace(strings.ToLower(u)), "/")
 				}
-				for _, bk := range protectedBaseKeys {
-					nv, has := in.Config.Extra[bk]
-					if !has {
-						continue
-					}
-					ns := strings.TrimSpace(fmt.Sprint(nv))
-					ps := ""
-					if prevExtra != nil {
-						if pv, ok := prevExtra[bk]; ok {
-							ps = strings.TrimSpace(fmt.Sprint(pv))
+				if !strings.EqualFold(in.DriverType, "local") {
+					if prev != nil {
+						if strings.TrimSpace(in.Config.Host) != "" && !strings.Contains(strings.ToLower(in.Config.Host), "<redacted>") && normOrigin(in.Config.Host) != normOrigin(prev.Config.Host) {
+							return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储地址（host）")
+						}
+						if strings.TrimSpace(in.Config.PublicURL) != "" && !strings.Contains(strings.ToLower(in.Config.PublicURL), "<redacted>") && normOrigin(in.Config.PublicURL) != normOrigin(prev.Config.PublicURL) {
+							return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储外链地址（public_url）")
+						}
+					} else {
+						if isBlockedAIURL(in.Config.Host) || isBlockedAIURL(in.Config.PublicURL) {
+							return nil, fmt.Errorf("安全保护：禁止 AI 客户端创建指向回环、私网或元数据地址的远程存储")
 						}
 					}
-					if ns != ps {
-						return nil, fmt.Errorf("安全保护：禁止 AI 客户端篡改云盘接口地址（%s）", bk)
+				}
+				if in.Config.Extra != nil {
+					var prevExtra map[string]any
+					if prev != nil {
+						prevExtra = prev.Config.Extra
+					}
+					if err := validateSafeExtraForAI(in.Config.Extra, prevExtra); err != nil {
+						return nil, err
 					}
 				}
 			}
@@ -845,21 +850,25 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			if p.Kind != "human" && len(in.Config) > 0 {
 				sysCur, _ := s.DB.GetSystemSettings()
-				for k, v := range in.Config {
-					lk := strings.ToLower(strings.TrimSpace(k))
-					if lk == "proxyurl" || lk == "aibaseurl" {
-						nextVal := strings.TrimSpace(fmt.Sprintf("%v", v))
-						curVal := strings.TrimSpace(sysCur.ProxyURL)
-						if lk == "aibaseurl" {
-							curVal = strings.TrimSpace(sysCur.MetaAIBaseURL)
-						}
-						if v == nil {
-							nextVal = ""
-						}
-						if nextVal != curVal {
-							return nil, fmt.Errorf("AI 客户端不可修改出站代理或 AI 翻译端点（%s）", k)
+				var prevCfg map[string]any
+				if list, lerr := s.DB.ListPlugins(); lerr == nil {
+					for _, pl := range list {
+						if pl.ID == in.ID {
+							prevCfg = pl.Config
+							break
 						}
 					}
+				}
+				if prevCfg == nil {
+					prevCfg = map[string]any{}
+				}
+				if in.ID == "ext_scrape" {
+					prevCfg["proxyUrl"] = sysCur.ProxyURL
+				} else if in.ID == "ext_zh" {
+					prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
+				}
+				if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
+					return nil, err
 				}
 			}
 			if err := s.DB.SavePlugin(in.ID, in.Enabled, in.Config); err != nil {
@@ -983,7 +992,7 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "backup.restore", Domain: "backup", Summary: "从已校验快照安全恢复配置与任务（自动生成恢复前快照）", Perm: bus.PermConfig,
+		ID: "backup.restore", Domain: "backup", Summary: "从已校验快照安全恢复配置与任务（自动生成恢复前快照）", Perm: bus.PermConfig, HumanOnly: true,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
@@ -1050,10 +1059,24 @@ func (s *Server) registerExtendedBusOps() {
 						strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") || strings.EqualFold(k, "metaAiBaseUrl") || strings.EqualFold(k, "proxyUrl"))) {
 					continue
 				}
-				if strings.EqualFold(k, "proxyUrl") {
+				if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") ||
+					strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") {
 					var sv string
 					if err := json.Unmarshal(v, &sv); err == nil {
-						if strings.Contains(sv, "<redacted>") || strings.Contains(sv, "[REDACTED") || (prev.ProxyURL != "" && sv == store.SanitizeURLSecrets(prev.ProxyURL)) {
+						prevVal := prev.ProxyURL
+						switch {
+						case strings.EqualFold(k, "tgBridgeUrl"):
+							prevVal = prev.TgBridgeURL
+						case strings.EqualFold(k, "metaAiBaseUrl"):
+							prevVal = prev.MetaAIBaseURL
+						case strings.EqualFold(k, "notifyWebhookUrl"):
+							prevVal = prev.NotifyWebhookURL
+						case strings.EqualFold(k, "notifyMuseUrl"):
+							prevVal = prev.NotifyMuseURL
+						}
+						low := strings.ToLower(sv)
+						if strings.Contains(low, "<redacted>") || strings.Contains(low, "[redacted") ||
+							(prevVal != "" && (sv == store.SanitizeURLSecrets(prevVal) || sv == store.SanitizeEndpointURL(prevVal))) {
 							continue
 						}
 					}
@@ -1061,7 +1084,12 @@ func (s *Server) registerExtendedBusOps() {
 				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") || strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") ||
 					strings.EqualFold(k, "tgBridgeToken") || strings.EqualFold(k, "tgIngestSecret") || strings.EqualFold(k, "notifyTgBotToken") {
 					var sv string
-					if err := json.Unmarshal(v, &sv); err != nil || strings.TrimSpace(sv) == "" {
+					low := ""
+					if err := json.Unmarshal(v, &sv); err != nil {
+						continue
+					}
+					low = strings.ToLower(strings.TrimSpace(sv))
+					if low == "" || low == "<redacted>" || strings.HasPrefix(low, "[redacted") {
 						continue
 					}
 					for mk := range merged {
@@ -1100,7 +1128,7 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "media_servers.save", Domain: "media", Summary: "保存媒体服务器列表（留空 apiKey 保持原有密钥）", Perm: bus.PermConfig,
+		ID: "media_servers.save", Domain: "media", Summary: "保存媒体服务器列表（留空 apiKey 保持原有密钥）", Perm: bus.PermConfig, HumanOnly: true,
 		InputSchema: json.RawMessage(`{"type":"object","required":["servers"],"properties":{"servers":{"type":"array","items":{"type":"object","required":["type","host"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type":{"type":"string","enum":["emby","jellyfin","fnos","plex"]},"host":{"type":"string"},"apiKey":{"type":"string"},"autoRefresh":{"type":"boolean"}}}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {

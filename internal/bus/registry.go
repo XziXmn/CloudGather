@@ -54,6 +54,7 @@ type Operation struct {
 	Domain      string          `json:"domain"`
 	Summary     string          `json:"summary"`
 	Perm        string          `json:"perm"`
+	HumanOnly   bool            `json:"humanOnly,omitempty"`
 	Method      string          `json:"method"`
 	Path        string          `json:"path"`
 	InputSchema json.RawMessage `json:"inputSchema"`
@@ -127,6 +128,9 @@ func (r *Registry) Call(ctx context.Context, p Principal, id string, rawArgs jso
 	}
 	if !p.HasPerm(op.Perm) {
 		return nil, fmt.Errorf("当前密钥权限不足，操作「%s」需要「%s」权限", id, op.Perm)
+	}
+	if op.HumanOnly && p.Kind != "human" && p.Kind != "system" {
+		return nil, fmt.Errorf("安全保护：操作「%s」仅限人类管理员在 Web 端或 CLI 执行", id)
 	}
 	if len(rawArgs) == 0 || string(rawArgs) == "null" {
 		rawArgs = json.RawMessage(`{}`)

@@ -724,7 +724,23 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "local play target is not a file", http.StatusForbidden)
 			return
 		}
+		ext := strings.ToLower(filepath.Ext(safe))
+		switch ext {
+		case ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".js", ".mjs", ".css", ".swf":
+			http.Error(w, "disallowed active content type", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		switch ext {
+		case ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".iso",
+			".mp3", ".flac", ".aac", ".m4a", ".wav", ".ogg", ".opus",
+			".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup",
+			".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif":
+			// safe media/subtitle/raster image types
+		default:
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(safe)))
+		}
 		http.ServeFile(w, r, safe)
 		return
 	}
@@ -1601,6 +1617,11 @@ func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *Cache
 	}
 	if cacheHeader != "" {
 		w.Header().Set("X-Cirro-Cache", cacheHeader)
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	ct := strings.ToLower(w.Header().Get("Content-Type"))
+	if strings.Contains(ct, "svg") || strings.Contains(ct, "html") {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
 	w.WriteHeader(resp.StatusCode)

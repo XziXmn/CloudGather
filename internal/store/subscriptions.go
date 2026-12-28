@@ -999,61 +999,68 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 	if c.Enabled {
 		enInt = 1
 	}
-	if c.ID != "" {
-		res, uerr := d.sql.Exec(
-			`UPDATE tg_source_channels SET chat_ref=?, title=?, drive_tags_json=?, priority=?, enabled=?, last_error=?, updated_at=? WHERE id=?`,
-			c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt, c.LastError, c.UpdatedAt, c.ID,
-		)
-		if uerr != nil {
-			if strings.Contains(strings.ToLower(uerr.Error()), "unique") {
-				return TGSourceChannel{}, fmt.Errorf("频道 %s 已存在", c.ChatRef)
-			}
-			return c, uerr
-		}
-		if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
-			var out TGSourceChannel
-			var outTags string
-			var outEn int
-			if qerr := d.conn().QueryRow(
-				`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
-				 FROM tg_source_channels WHERE id=?`,
-				c.ID,
-			).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
-				return c, nil
-			}
-			_ = json.Unmarshal([]byte(outTags), &out.DriveTags)
-			out.Enabled = outEn != 0
-			return out, nil
-		}
-	}
-	_, err := d.sql.Exec(`INSERT INTO tg_source_channels(id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(chat_ref) DO UPDATE SET
-			title=excluded.title,
-			drive_tags_json=excluded.drive_tags_json,
-			priority=excluded.priority,
-			enabled=excluded.enabled,
-			last_cursor_iso=CASE WHEN excluded.last_cursor_iso!='' THEN excluded.last_cursor_iso ELSE tg_source_channels.last_cursor_iso END,
-			last_checked_at=CASE WHEN excluded.last_checked_at!='' THEN excluded.last_checked_at ELSE tg_source_channels.last_checked_at END,
-			last_error=excluded.last_error,
-			updated_at=excluded.updated_at`,
-		c.ID, c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt, c.LastCursorISO, c.LastCheckedAt, c.LastError, c.UpdatedAt,
-	)
-	if err != nil {
-		return c, err
-	}
 	var out TGSourceChannel
-	var outTags string
-	var outEn int
-	if qerr := d.conn().QueryRow(
-		`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
-		 FROM tg_source_channels WHERE chat_ref=?`,
-		c.ChatRef,
-	).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
-		return c, nil
+	err := d.withTx(func(txd *DB) error {
+		if c.ID != "" {
+			res, uerr := txd.conn().Exec(
+				`UPDATE tg_source_channels SET chat_ref=?, title=?, drive_tags_json=?, priority=?, enabled=?, last_error=?, updated_at=? WHERE id=?`,
+				c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt, c.LastError, c.UpdatedAt, c.ID,
+			)
+			if uerr != nil {
+				if strings.Contains(strings.ToLower(uerr.Error()), "unique") {
+					return fmt.Errorf("频道 %s 已存在", c.ChatRef)
+				}
+				return uerr
+			}
+			if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+				var outTags string
+				var outEn int
+				if qerr := txd.conn().QueryRow(
+					`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
+					 FROM tg_source_channels WHERE id=?`,
+					c.ID,
+				).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
+					out = c
+					return nil
+				}
+				_ = json.Unmarshal([]byte(outTags), &out.DriveTags)
+				out.Enabled = outEn != 0
+				return nil
+			}
+		}
+		_, ierr := txd.conn().Exec(`INSERT INTO tg_source_channels(id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(chat_ref) DO UPDATE SET
+				title=excluded.title,
+				drive_tags_json=excluded.drive_tags_json,
+				priority=excluded.priority,
+				enabled=excluded.enabled,
+				last_cursor_iso=CASE WHEN excluded.last_cursor_iso!='' THEN excluded.last_cursor_iso ELSE tg_source_channels.last_cursor_iso END,
+				last_checked_at=CASE WHEN excluded.last_checked_at!='' THEN excluded.last_checked_at ELSE tg_source_channels.last_checked_at END,
+				last_error=excluded.last_error,
+				updated_at=excluded.updated_at`,
+			c.ID, c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt, c.LastCursorISO, c.LastCheckedAt, c.LastError, c.UpdatedAt,
+		)
+		if ierr != nil {
+			return ierr
+		}
+		var outTags string
+		var outEn int
+		if qerr := txd.conn().QueryRow(
+			`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
+			 FROM tg_source_channels WHERE chat_ref=?`,
+			c.ChatRef,
+		).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
+			out = c
+			return nil
+		}
+		_ = json.Unmarshal([]byte(outTags), &out.DriveTags)
+		out.Enabled = outEn != 0
+		return nil
+	})
+	if err != nil {
+		return TGSourceChannel{}, err
 	}
-	_ = json.Unmarshal([]byte(outTags), &out.DriveTags)
-	out.Enabled = outEn != 0
 	return out, nil
 }
 
@@ -1080,23 +1087,25 @@ func (d *DB) EnqueueUpgradeDeletionItem(subID, subTitle, oldStorageID, oldPath, 
 	nowStr := now.Format(time.RFC3339)
 	srcRef := oldStorageID + ":" + oldPath
 	targetRef := newStorageID + ":" + newPath
-	var existingID int64
-	if err := d.sql.QueryRow(
-		`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') LIMIT 1`,
-		subID, srcRef,
-	).Scan(&existingID); err == nil && existingID > 0 {
-		_, err := d.sql.Exec(
-			`UPDATE deletion_queue SET target_ref=?, expected_size=?, due_at=?, reason=?, updated_at=? WHERE id=?`,
-			targetRef, expectedSize, due, reason, nowStr, existingID,
+	return d.withTx(func(txd *DB) error {
+		var existingID int64
+		if err := txd.conn().QueryRow(
+			`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') LIMIT 1`,
+			subID, srcRef,
+		).Scan(&existingID); err == nil && existingID > 0 {
+			_, err := txd.conn().Exec(
+				`UPDATE deletion_queue SET target_ref=?, expected_size=?, due_at=?, reason=?, updated_at=? WHERE id=?`,
+				targetRef, expectedSize, due, reason, nowStr, existingID,
+			)
+			return err
+		}
+		_, err := txd.conn().Exec(
+			`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
+			 VALUES(?,?,?,?,?,'',?,'ready',?,'sub_upgrade',?)`,
+			subID, subTitle, srcRef, targetRef, expectedSize, due, reason, nowStr,
 		)
 		return err
-	}
-	_, err := d.sql.Exec(
-		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
-		 VALUES(?,?,?,?,?,'',?,'ready',?,'sub_upgrade',?)`,
-		subID, subTitle, srcRef, targetRef, expectedSize, due, reason, nowStr,
-	)
-	return err
+	})
 }
 
 /* ---------------- Filter Rule Groups ---------------- */

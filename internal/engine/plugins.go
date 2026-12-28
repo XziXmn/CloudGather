@@ -748,7 +748,13 @@ var (
 // NotifyFnosRefresh calls fnOS media server refresh with optional per-(host,path) debounce
 // and surfaces token expiration explicitly.
 func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackServer store.MediaServer, targetPath string) error {
-	host := strings.TrimRight(cfgNonEmptyStr(fnosPlugin.Config, "host", fallbackServer.Host), "/")
+	cfgHost := strings.TrimRight(cfgNonEmptyStr(fnosPlugin.Config, "host", ""), "/")
+	fbHost := strings.TrimRight(strings.TrimSpace(fallbackServer.Host), "/")
+	hostChanged := cfgHost != "" && fbHost != "" && !strings.EqualFold(cfgHost, fbHost)
+	host := fbHost
+	if cfgHost != "" {
+		host = cfgHost
+	}
 	if host == "" {
 		return fmt.Errorf("未配置飞牛影视服务地址")
 	}
@@ -762,7 +768,10 @@ func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackS
 			return nil
 		}
 	}
-	token := cfgNonEmptyStr(fnosPlugin.Config, "token", fallbackServer.APIKey)
+	token := cfgNonEmptyStr(fnosPlugin.Config, "token", "")
+	if token == "" && !hostChanged {
+		token = fallbackServer.APIKey
+	}
 	endpoint := host + "/api/v1/library/refresh"
 	body := bytes.NewBufferString(fmt.Sprintf(`{"path":%q}`, targetPath))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)

@@ -481,10 +481,30 @@ func RunMetadataScrape(
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	tmdbKey := cfgNonEmptyStr(cfg, "tmdbApiKey", sys.TmdbAPIKey)
-	bgmTok := cfgNonEmptyStr(cfg, "bangumiToken", sys.BangumiToken)
-	fanartKey := cfgNonEmptyStr(cfg, "fanartApiKey", sys.FanartAPIKey)
-	proxyURL := cfgNonEmptyStr(cfg, "proxyUrl", sys.ProxyURL)
+	tmdbKey := cfgNonEmptyStr(cfg, "tmdbApiKey", "")
+	bgmTok := cfgNonEmptyStr(cfg, "bangumiToken", "")
+	fanartKey := cfgNonEmptyStr(cfg, "fanartApiKey", "")
+	rawProxyOverride, hasProxyOverride := cfg["proxyUrl"]
+	proxyOverride := strings.TrimSpace(fmt.Sprint(rawProxyOverride))
+	if !hasProxyOverride || rawProxyOverride == nil {
+		proxyOverride = ""
+	}
+	proxyChanged := proxyOverride != "" && proxyOverride != strings.TrimSpace(sys.ProxyURL)
+	proxyURL := sys.ProxyURL
+	if proxyOverride != "" {
+		proxyURL = proxyOverride
+	}
+	if !proxyChanged {
+		if tmdbKey == "" {
+			tmdbKey = sys.TmdbAPIKey
+		}
+		if bgmTok == "" {
+			bgmTok = sys.BangumiToken
+		}
+		if fanartKey == "" {
+			fanartKey = sys.FanartAPIKey
+		}
+	}
 	imgQuality := cfgNonEmptyStr(cfg, "imageQuality", "original")
 	writeNfo := cfgBool(cfg, "writeNfo", true)
 	dlPoster := cfgBool(cfg, "downloadPoster", true)
@@ -1277,8 +1297,16 @@ func RunMetadataZhWithDBFiltered(
 	onlyNonChinese := cfgBool(cfg, "onlyNonChinese", true)
 	fallbackBangumi := cfgBool(cfg, "fallbackBangumi", true)
 	aiFallback := cfgBool(cfg, "aiFallback", false)
-	aiBase := cfgNonEmptyStr(cfg, "aiBaseUrl", sys.MetaAIBaseURL)
-	aiKey := cfgNonEmptyStr(cfg, "aiApiKey", sys.MetaAIAPIKey)
+	aiBaseOverride := strings.TrimSpace(cfgNonEmptyStr(cfg, "aiBaseUrl", ""))
+	aiBaseChanged := aiBaseOverride != "" && strings.TrimRight(strings.ToLower(aiBaseOverride), "/") != strings.TrimRight(strings.ToLower(strings.TrimSpace(sys.MetaAIBaseURL)), "/")
+	aiBase := sys.MetaAIBaseURL
+	if aiBaseOverride != "" {
+		aiBase = aiBaseOverride
+	}
+	aiKey := cfgNonEmptyStr(cfg, "aiApiKey", "")
+	if aiKey == "" && !aiBaseChanged {
+		aiKey = sys.MetaAIAPIKey
+	}
 	aiModel := cfgNonEmptyStr(cfg, "aiModel", sys.MetaAIModel)
 
 	if !translateTitle && !translatePlot && !translateGenre && !translateTagline {

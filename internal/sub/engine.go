@@ -69,20 +69,16 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 			return storage.OpenDriverWithDB(db, st)
 		}
 	}
-	e.notifyFn = func(ctx context.Context, ev notify.Event) {
+	e.notifyFn = func(_ context.Context, ev notify.Event) {
 		sys, _ := db.GetSystemSettings()
-		if errs := notify.Send(ctx, notify.Config{
+		notify.SendAsync(notify.Config{
 			WebhookURL: sys.NotifyWebhookURL,
 			MuseURL:    sys.NotifyMuseURL,
 			MuseChatID: sys.NotifyMuseChatID,
 			TGBotToken: sys.NotifyTGBotToken,
 			TGChatID:   sys.NotifyTGChatID,
 			ProxyURL:   sys.ProxyURL,
-		}, ev); len(errs) > 0 {
-			for _, err := range errs {
-				log.Printf("notify.Send warning (%s): %v", ev.Type, err)
-			}
-		}
+		}, ev)
 	}
 	tgProv := NewTGSearchProvider(db)
 	hgProv := NewHgemeProvider(db, func(reason string, cooldown time.Duration) {
@@ -456,7 +452,7 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 				e.notifyFn(ctx, notify.Event{
 					Type:  "source_expired",
 					Title: fmt.Sprintf("《%s》老源已失效", s.Title),
-					Items: []string{src.SourceURL, err.Error()},
+					Items: []string{store.SanitizeURLSecrets(src.SourceURL), engine.SanitizeErrForLog(err)},
 				})
 			}
 			continue

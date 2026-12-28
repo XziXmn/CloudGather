@@ -231,9 +231,11 @@ func parseASSTimeToCS(hourPart, mmss, millis string) (csTotal int, formatted str
 func convertSubtitleTextToASS(text string) string {
 	// Protect genuine HTML/VTT styling tags BEFORE html.UnescapeString so escaped literals
 	// like &lt;b&gt;text&lt;/b&gt; are preserved as visible text instead of becoming ASS tags.
+	// Strip control delimiters first and decode/escape ONLY literal text segments so decoded
+	// entities like &#1;0&#2; can never collide with internal ASS tag placeholders.
 	text = strings.ReplaceAll(text, "\x00", "")
-	text = strings.ReplaceAll(text, "{", "｛")
-	text = strings.ReplaceAll(text, "}", "｝")
+	text = strings.ReplaceAll(text, "\x01", "")
+	text = strings.ReplaceAll(text, "\x02", "")
 	var tokens []string
 	stash := func(ass string) string {
 		ph := "\x01" + strconv.Itoa(len(tokens)) + "\x02"
@@ -270,19 +272,46 @@ func convertSubtitleTextToASS(text string) string {
 	text = reFontTagEnd.ReplaceAllStringFunc(text, func(string) string { return stash(`{\c}`) })
 	text = reResidualVTT.ReplaceAllString(text, "")
 
-	// Decode HTML entities safely, escape any decoded braces, and restore protected ASS tokens.
-	text = html.UnescapeString(text)
-	text = strings.ReplaceAll(text, "\u00a0", " ")
-	text = strings.ReplaceAll(text, "\x00", "")
-	text = strings.ReplaceAll(text, "{", "｛")
-	text = strings.ReplaceAll(text, "}", "｝")
-	text = strings.ReplaceAll(text, "\r\n", `\N`)
-	text = strings.ReplaceAll(text, "\n", `\N`)
-	text = strings.ReplaceAll(text, "\r", `\N`)
-	for i, ass := range tokens {
-		text = strings.ReplaceAll(text, "\x01"+strconv.Itoa(i)+"\x02", ass)
+	sanitizeLiteral := func(seg string) string {
+		seg = html.UnescapeString(seg)
+		seg = strings.ReplaceAll(seg, "\u00a0", " ")
+		seg = strings.ReplaceAll(seg, "\x00", "")
+		seg = strings.ReplaceAll(seg, "{", "｛")
+		seg = strings.ReplaceAll(seg, "}", "｝")
+		seg = strings.ReplaceAll(seg, "\r\n", `\N`)
+		seg = strings.ReplaceAll(seg, "\n", `\N`)
+		seg = strings.ReplaceAll(seg, "\r", `\N`)
+		return seg
 	}
-	return text
+
+	var out strings.Builder
+	out.Grow(len(text) + len(tokens)*4)
+	pos := 0
+	for pos < len(text) {
+		start := strings.IndexByte(text[pos:], '\x01')
+		if start < 0 {
+			out.WriteString(sanitizeLiteral(text[pos:]))
+			break
+		}
+		start += pos
+		end := strings.IndexByte(text[start+1:], '\x02')
+		if end < 0 {
+			out.WriteString(sanitizeLiteral(text[pos:]))
+			break
+		}
+		end += start + 1
+		if start > pos {
+			out.WriteString(sanitizeLiteral(text[pos:start]))
+		}
+		idxStr := text[start+1 : end]
+		if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 && idx < len(tokens) {
+			out.WriteString(tokens[idx])
+		} else {
+			out.WriteString(sanitizeLiteral(text[start : end+1]))
+		}
+		pos = end + 1
+	}
+	return out.String()
 }
 
 func sanitizeASSStyleLines(style []string) []string {

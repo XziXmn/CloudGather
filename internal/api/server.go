@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -222,11 +223,23 @@ func (s *Server) registerBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "pipeline.create", Domain: "pipeline", Summary: "创建或更新一条工作流任务（原生支持 Workflow v2 节点 I/O 与挂件）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["name"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"scheduleMode":{"type":"string","enum":["interval","cron","watch","webhook"]},"cronExpr":{"type":"string"},"srcStorage":{"type":"string"},"srcPath":{"type":"string"},"dstStorage":{"type":"string"},"dstPath":{"type":"string"},"workflow":{"type":"object","properties":{"version":{"type":"integer","enum":[2]},"nodes":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["file_sync","strm_gen","metadata_scrape","metadata_complete","metadata_zh","media_refresh"]},"enabled":{"type":"boolean"},"input":{"type":"object","properties":{"mode":{"type":"string","enum":["explicit","prev"]},"storageId":{"type":"string"},"path":{"type":"string"}}},"output":{"type":"object","properties":{"mode":{"type":"string","enum":["explicit","prev"]},"storageId":{"type":"string"},"path":{"type":"string"}}},"config":{"type":"object"},"modifiers":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["sidecar_sync","cover_extract","strm_rename","strm_rewrite","iso_compat","filename_fix","keyword_filter","rate_limit","source_cleanup"]},"enabled":{"type":"boolean"},"config":{"type":"object"}}}}}}}}}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["name"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"scheduleMode":{"type":"string","enum":["interval","cron","watch","webhook"]},"cronExpr":{"type":"string"},"srcStorage":{"type":"string"},"srcPath":{"type":"string"},"dstStorage":{"type":"string"},"dstPath":{"type":"string"},"steps":{"type":"array","items":{"type":"string"}},"modules":{"type":"array","items":{"type":"object"}},"backup":{"type":"object"},"strm":{"type":"object"},"metadata":{"type":"object"},"refresh":{"type":"object"},"filter":{"type":"object"},"safety":{"type":"object"},"pluginOverrides":{"type":"object"},"workflow":{"type":"object","properties":{"version":{"type":"integer","enum":[2]},"nodes":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["file_sync","strm_gen","metadata_scrape","metadata_complete","metadata_zh","media_refresh"]},"enabled":{"type":"boolean"},"input":{"type":"object","properties":{"mode":{"type":"string","enum":["explicit","prev"]},"storageId":{"type":"string"},"path":{"type":"string"}}},"output":{"type":"object","properties":{"mode":{"type":"string","enum":["explicit","prev"]},"storageId":{"type":"string"},"path":{"type":"string"}}},"config":{"type":"object"},"modifiers":{"type":"array","items":{"type":"object","required":["type"],"properties":{"id":{"type":"string"},"type":{"type":"string","enum":["sidecar_sync","cover_extract","strm_rename","strm_rewrite","iso_compat","filename_fix","keyword_filter","rate_limit","source_cleanup"]},"enabled":{"type":"boolean"},"config":{"type":"object"}}}}}}}}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in store.Pipeline
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if p.Kind != "human" {
+				var prev *store.Pipeline
+				if in.ID != "" {
+					if pv, gerr := s.DB.GetPipeline(in.ID); gerr == nil {
+						prev = &pv
+					}
+				}
+				sysCur, _ := s.DB.GetSystemSettings()
+				if err := s.validatePipelineOutboundForAI(in, prev, sysCur); err != nil {
+					return nil, err
+				}
 			}
 			engine.SyncLegacyFieldsFromWorkflow(&in)
 			saved, err := s.DB.SavePipeline(in)
@@ -608,24 +621,67 @@ func (s *Server) Handler() http.Handler {
 	return withCORS(withBodyLimit(s.withAuth(mux)))
 }
 
+func sameOriginHost(origin, reqHost string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	norm := func(h, scheme string) string {
+		host, port, err := net.SplitHostPort(h)
+		if err != nil {
+			host = strings.Trim(h, "[]")
+			if scheme == "https" {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		return strings.ToLower(strings.Trim(host, "[]")) + ":" + port
+	}
+	return norm(u.Host, u.Scheme) == norm(reqHost, u.Scheme)
+}
+
+func isAllowedOrigin(origin, reqHost string) bool {
+	if extra := strings.TrimSpace(os.Getenv("CIRRO_CORS_ORIGINS")); extra != "" {
+		normO := strings.TrimRight(strings.ToLower(strings.TrimSpace(origin)), "/")
+		for _, item := range strings.Split(extra, ",") {
+			if strings.TrimRight(strings.ToLower(strings.TrimSpace(item)), "/") == normO {
+				return true
+			}
+		}
+	}
+	return sameOriginHost(origin, reqHost)
+}
+
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/v2/")
+		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
 		if origin != "" && !strings.HasPrefix(r.URL.Path, "/mcp") && !strings.HasPrefix(r.URL.Path, "/webhook/") {
 			w.Header().Add("Vary", "Origin")
-			if u, err := url.Parse(origin); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-				h := strings.ToLower(u.Hostname())
-				if h == "127.0.0.1" || h == "localhost" {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-					w.Header().Set("Access-Control-Allow-Credentials", "true")
-					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				}
+			allowed := isAllowedOrigin(origin, r.Host)
+			if allowed {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			} else if isAPI && isMutating {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "禁止跨站请求"})
+				return
 			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		// Reject cross-site simple-request CSRF (e.g. text/plain form POST with Origin header).
+		if isAPI && isMutating && origin != "" && (r.ContentLength > 0 || r.Header.Get("Transfer-Encoding") != "") {
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if ct != "" && !strings.HasPrefix(ct, "application/json") && !strings.HasPrefix(ct, "multipart/form-data") {
+				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "仅支持 application/json 或 multipart/form-data 请求体"})
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -642,12 +698,20 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func withBodyLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/v2/") && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
-			if r.ContentLength > 4<<20 {
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体超过 4MB 上限"})
-				return
+		if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			var limit int64
+			if strings.HasPrefix(r.URL.Path, "/api/v2/") {
+				limit = 4 << 20
+			} else if strings.HasPrefix(r.URL.Path, "/webhook/") {
+				limit = 2 << 20
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+			if limit > 0 {
+				if r.ContentLength > limit {
+					writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": fmt.Sprintf("请求体超过 %dMB 上限", limit>>20)})
+					return
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -1871,6 +1935,10 @@ func maskPluginItem(item *store.PluginItem) {
 		k := strings.ToLower(item.Fields[i].Key)
 		if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
 			item.Fields[i].Val = ""
+		} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "host" {
+			if sv, ok := item.Fields[i].Val.(string); ok && sv != "" {
+				item.Fields[i].Val = store.SanitizeURLSecrets(sv)
+			}
 		}
 	}
 }

@@ -69,10 +69,32 @@ type Runner struct {
 	mu         sync.Mutex
 	wg         sync.WaitGroup
 	stopping   bool
+	restoring  bool
 	running    map[string]context.CancelFunc
 	queues     map[string][]queuedRun
 	execMu     sync.Mutex
 	activeExec int
+}
+
+// BeginMaintenance acquires an exclusive maintenance/restore gate if no pipeline is currently running.
+func (r *Runner) BeginMaintenance() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.restoring {
+		return fmt.Errorf("当前正在执行备份恢复，请稍后再试")
+	}
+	if len(r.running) > 0 {
+		return fmt.Errorf("当前有正在运行的任务，请等待完成后再恢复备份")
+	}
+	r.restoring = true
+	return nil
+}
+
+// EndMaintenance releases the maintenance/restore gate.
+func (r *Runner) EndMaintenance() {
+	r.mu.Lock()
+	r.restoring = false
+	r.mu.Unlock()
 }
 
 func (r *Runner) acquireGlobalSlot(ctx context.Context) (func(), bool) {
@@ -217,6 +239,10 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	if r.stopping {
 		r.mu.Unlock()
 		return store.RunRecord{}, fmt.Errorf("服务正在停止，已拒绝启动新任务「%s」", p.Name)
+	}
+	if r.restoring {
+		r.mu.Unlock()
+		return store.RunRecord{}, fmt.Errorf("系统正在恢复备份快照，已暂停启动新任务「%s」", p.Name)
 	}
 	if _, busy := r.running[pipelineID]; busy {
 		if syncMode {
@@ -2210,8 +2236,11 @@ func VerifyBackupInDir(db *store.DB, backupDir, id string) (bool, string, error)
 func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) (store.BackupSnapshot, error) {
 	restoreMu.Lock()
 	defer restoreMu.Unlock()
-	if runner != nil && runner.HasActiveRuns() {
-		return store.BackupSnapshot{}, fmt.Errorf("当前有正在运行的任务，请等待完成后再恢复备份")
+	if runner != nil {
+		if err := runner.BeginMaintenance(); err != nil {
+			return store.BackupSnapshot{}, err
+		}
+		defer runner.EndMaintenance()
 	}
 	ok, _, err := VerifyBackupInDir(db, backupDir, id)
 	if err != nil {
@@ -2252,7 +2281,7 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	tables := []string{
 		"kv_config", "storages", "pipelines", "plugins", "media_assets", "deletion_queue", "file_states",
 		"subscriptions", "subscription_sources", "subscription_episodes", "subscription_candidates", "subscription_offline_jobs", "tg_source_channels",
-		"filter_rule_groups", "subscription_history",
+		"filter_rule_groups", "subscription_history", "mcp_clients",
 	}
 	for _, tbl := range tables {
 		// Copy intersection of columns so older backups remain restorable across schema additions.
@@ -2299,9 +2328,15 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	if _, err := tx.ExecContext(ctx, `UPDATE main.pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`); err != nil {
 		return preSnap, err
 	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.ExecContext(ctx, `UPDATE main.undo_journal SET payload_json='{}', undone_at=CASE WHEN undone_at='' THEN ? ELSE undone_at END`, nowStr); err != nil {
+		return preSnap, err
+	}
 	if err := tx.Commit(); err != nil {
 		return preSnap, err
 	}
+	db.ResetMcpUsage()
+	db.InvalidateSystemSettingsCache()
 	return preSnap, nil
 }
 
@@ -2363,15 +2398,17 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	for i := range plugins {
 		if plugins[i].Config != nil {
 			plugins[i].Config = store.MaskExtra(plugins[i].Config)
-			if pURL, ok := plugins[i].Config["proxyUrl"].(string); ok && pURL != "" {
-				plugins[i].Config["proxyUrl"] = store.SanitizeURLSecrets(pURL)
+			for _, uk := range []string{"proxyUrl", "proxy_url", "aiBaseUrl", "ai_base_url", "host"} {
+				if pURL, ok := plugins[i].Config[uk].(string); ok && pURL != "" {
+					plugins[i].Config[uk] = store.SanitizeURLSecrets(pURL)
+				}
 			}
 		}
 		for j := range plugins[i].Fields {
 			k := strings.ToLower(plugins[i].Fields[j].Key)
 			if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
 				plugins[i].Fields[j].Val = ""
-			} else if k == "proxyurl" || k == "proxy_url" {
+			} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "host" {
 				if pURL, ok := plugins[i].Fields[j].Val.(string); ok && pURL != "" {
 					plugins[i].Fields[j].Val = store.SanitizeURLSecrets(pURL)
 				}
@@ -2380,6 +2417,7 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	}
 	servers, _ := db.ListMediaServers()
 	for i := range servers {
+		servers[i].Host = store.SanitizeURLSecrets(servers[i].Host)
 		if servers[i].APIKey != "" {
 			servers[i].APIKey = "[REDACTED]"
 		}

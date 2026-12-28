@@ -132,19 +132,38 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 				s.LastError = prev.LastError
 			}
 			if sameStorageFamily(prev.DriverType, s.DriverType) {
-				if isRedactedPlaceholder(s.Config.Password) {
-					s.Config.Password = prev.Config.Password
-				}
-				if isRedactedPlaceholder(s.Config.Token) {
-					s.Config.Token = prev.Config.Token
-				}
 				if shouldPreserveURL(prev.Config.Host, s.Config.Host) {
 					s.Config.Host = prev.Config.Host
 				}
 				if shouldPreserveURL(prev.Config.PublicURL, s.Config.PublicURL) {
 					s.Config.PublicURL = prev.Config.PublicURL
 				}
-				s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+				normOrigin := func(u string) string {
+					return strings.TrimRight(strings.TrimSpace(strings.ToLower(u)), "/")
+				}
+				hostChanged := normOrigin(prev.Config.Host) != normOrigin(s.Config.Host) ||
+					(normOrigin(prev.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != normOrigin(prev.Config.PublicURL)) ||
+					(normOrigin(prev.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) == "")
+				if !hostChanged {
+					if isRedactedPlaceholder(s.Config.Password) {
+						s.Config.Password = prev.Config.Password
+					}
+					if isRedactedPlaceholder(s.Config.Token) {
+						s.Config.Token = prev.Config.Token
+					}
+					s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+				} else {
+					// Security: when target host/publicURL changes, never carry over old credentials.
+					if isRedactedPlaceholder(s.Config.Password) {
+						s.Config.Password = ""
+					}
+					if isRedactedPlaceholder(s.Config.Token) {
+						s.Config.Token = ""
+					}
+					if s.Config.Extra != nil {
+						s.Config.Extra = MaskExtra(s.Config.Extra)
+					}
+				}
 			}
 		}
 		if s.Config.RootPath == "" {
@@ -233,12 +252,35 @@ func (d *DB) UpdateStorageQuota(id string, usedPct int, usedLabel string) error 
 
 func (d *DB) DeleteStorage(id string) error {
 	return d.withTx(func(txd *DB) error {
-		var pCnt, sCnt int
+		var pCnt, sCnt, oCnt int
 		if err := txd.conn().QueryRow(
 			`SELECT COUNT(*) FROM pipelines WHERE src_storage_id=? OR mid_storage_id=? OR dst_storage_id=?`,
 			id, id, id,
 		).Scan(&pCnt); err != nil {
 			return err
+		}
+		// Also check Workflow v2 node endpoints stored inside pipelines.options_json.
+		if pRows, perr := txd.conn().Query(`SELECT id, src_storage_id, mid_storage_id, dst_storage_id, options_json FROM pipelines`); perr == nil {
+			for pRows.Next() {
+				var pid, s1, s2, s3, optRaw string
+				if pRows.Scan(&pid, &s1, &s2, &s3, &optRaw) != nil {
+					continue
+				}
+				if s1 == id || s2 == id || s3 == id {
+					continue
+				}
+				var opts PipelineOptions
+				if json.Unmarshal([]byte(optRaw), &opts) != nil || opts.Workflow == nil {
+					continue
+				}
+				for _, n := range opts.Workflow.Nodes {
+					if (n.Input != nil && n.Input.StorageID == id) || (n.Output != nil && n.Output.StorageID == id) {
+						pCnt++
+						break
+					}
+				}
+			}
+			_ = pRows.Close()
 		}
 		if err := txd.conn().QueryRow(
 			`SELECT COUNT(*) FROM subscriptions WHERE primary_storage_id=? OR secondary_storage_id=?`,
@@ -246,8 +288,22 @@ func (d *DB) DeleteStorage(id string) error {
 		).Scan(&sCnt); err != nil {
 			return err
 		}
-		if pCnt > 0 || sCnt > 0 {
-			return fmt.Errorf("存储正在被 %d 个任务、%d 个订阅引用，请先解除关联或删除对应条目后再移除", pCnt, sCnt)
+		if err := txd.conn().QueryRow(
+			`SELECT COUNT(*) FROM subscription_offline_jobs WHERE storage_id=? AND status IN ('pending','running')`,
+			id,
+		).Scan(&oCnt); err != nil {
+			return err
+		}
+		mwCnt := 0
+		if mw, merr := txd.GetMediaWarpSettings(); merr == nil {
+			for _, pm := range mw.PathMappings {
+				if pm.StorageID == id {
+					mwCnt++
+				}
+			}
+		}
+		if pCnt > 0 || sCnt > 0 || oCnt > 0 || mwCnt > 0 {
+			return fmt.Errorf("存储正在被 %d 个任务、%d 个订阅、%d 个活跃离线任务、%d 条播放映射引用，请先解除关联或删除对应条目后再移除", pCnt, sCnt, oCnt, mwCnt)
 		}
 		_, err := txd.conn().Exec(`DELETE FROM storages WHERE id=?`, id)
 		return err
@@ -1373,6 +1429,16 @@ func (d *DB) recordMcpUse(id string) (pendingDelta int, lastUsed string) {
 	return pendingDelta, lastUsed
 }
 
+// ResetMcpUsage clears in-memory buffered MCP client usage counters (e.g. after backup restore).
+func (d *DB) ResetMcpUsage() {
+	if d == nil {
+		return
+	}
+	d.mcpUsageMu.Lock()
+	d.mcpUsage = make(map[string]*mcpUsagePending)
+	d.mcpUsageMu.Unlock()
+}
+
 // FlushMcpUsage persists buffered MCP client usage counters to SQLite.
 func (d *DB) FlushMcpUsage() {
 	type item struct {
@@ -1541,7 +1607,7 @@ func (d *DB) PruneOldRecords() {
 	_, _ = d.sql.Exec(`DELETE FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500)`, queueCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ?`, queueCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled') AND updated_at < ?`, queueCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ?`, queueCutoff)
 	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
@@ -1575,7 +1641,7 @@ func (d *DB) SetMetadataCache(key, provider, payload string, ttl time.Duration) 
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	exp := now.Add(ttl).Format(time.RFC3339)
 	_, err := d.conn().Exec(
 		`INSERT INTO metadata_cache(cache_key, provider, payload, expires_at, updated_at)
