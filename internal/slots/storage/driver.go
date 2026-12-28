@@ -108,6 +108,43 @@ func OpenDriverWithPersist(s store.Storage, onPersist TokenPersistFunc) (Driver,
 	return OpenDriverWithConfig(ConfigFromStorage(s, onPersist))
 }
 
+// OpenDriverWithDB instantiates a driver backed by automatic token refresh persistence into DB.
+func OpenDriverWithDB(db *store.DB, s store.Storage, afterPersist ...func(storageID string)) (Driver, error) {
+	if db == nil || s.ID == "" {
+		return OpenDriver(s)
+	}
+	sid := s.ID
+	return OpenDriverWithPersist(s, func(accessToken, refreshToken string, extraPatch map[string]any) error {
+		cur, err := db.GetStorage(sid, true)
+		if err != nil {
+			return err
+		}
+		if accessToken != "" {
+			cur.Config.Token = accessToken
+		}
+		if refreshToken != "" || len(extraPatch) > 0 {
+			if cur.Config.Extra == nil {
+				cur.Config.Extra = make(map[string]any)
+			}
+			if refreshToken != "" {
+				cur.Config.Extra["refresh_token"] = refreshToken
+			}
+			for k, v := range extraPatch {
+				cur.Config.Extra[k] = v
+			}
+		}
+		if _, err := db.SaveStorage(cur); err != nil {
+			return err
+		}
+		for _, fn := range afterPersist {
+			if fn != nil {
+				fn(sid)
+			}
+		}
+		return nil
+	})
+}
+
 // ValidateSafeFilename rejects empty names, dot segments, slashes, Windows illegal chars, and control characters.
 func ValidateSafeFilename(name string) error {
 	if name == "" || strings.TrimSpace(name) == "" || name == "." || name == ".." {

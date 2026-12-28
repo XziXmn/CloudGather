@@ -1098,6 +1098,27 @@ func TestNight2MediaWarpPerfAndHardening(t *testing.T) {
 
 	pbRec := httptest.NewRecorder()
 	h.ServeHTTP(pbRec, httptest.NewRequest(http.MethodGet, "/emby/Items/9/PlaybackInfo", nil))
+	if pbRec.Code != http.StatusOK {
+		t.Fatalf("playback info failed: %d", pbRec.Code)
+	}
+	// Fail-closed: 404/405 responses from upstream must NOT authenticate fake credentials.
+	badUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "PlaybackInfo") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"MediaSources": []map[string]any{{"Id": "ms9b", "Path": strmFile}}})
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer badUp.Close()
+	bu, _ := url.Parse(badUp.URL)
+	if svc.verifyUpstreamCred(context.Background(), bu, httptest.NewRequest(http.MethodGet, "/emby/Videos/9/stream?api_key=fake405", nil)) {
+		t.Fatalf("verifyUpstreamCred must fail-closed on HTTP 405")
+	}
 	for i := 0; i < 5; i++ {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/emby/Videos/9/stream?MediaSourceId=ms9&api_key=oktok", nil)

@@ -128,7 +128,12 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 				cur.Config.Extra[k] = v
 			}
 			_, _ = s.DB.SaveStorage(cur)
-			s.MediaWarp.InvalidateStorage(cur.ID)
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(cur.ID)
+			}
+			_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
+			_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过密码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
 		}
 	}
 	writeJSON(w, 200, res)
@@ -207,7 +212,12 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 				cur.Config.Extra[k] = v
 			}
 			_, _ = s.DB.SaveStorage(cur)
-			s.MediaWarp.InvalidateStorage(cur.ID)
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(cur.ID)
+			}
+			_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
+			_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过短信验证码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
 		}
 	}
 	writeJSON(w, 200, res)

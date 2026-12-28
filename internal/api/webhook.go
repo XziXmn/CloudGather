@@ -649,7 +649,11 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				failedTargets = append(failedTargets, "存储不存在")
 			} else if !storage.DriverCapabilities(st).CanWrite {
 				failedTargets = append(failedTargets, "源存储为只读驱动，跳过删除")
-			} else if drv, err := storage.OpenDriver(st); err != nil {
+			} else if drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
+				if s.MediaWarp != nil {
+					s.MediaWarp.InvalidateStorage(sid)
+				}
+			}); err != nil {
 				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))
 			} else if info, serr := drv.Stat(ctx, remoteTarget); serr != nil {
 				failedTargets = append(failedTargets, "无法确认远端目标存在或非目录："+engine.SanitizeErrForLog(serr))

@@ -160,7 +160,7 @@ func (r *Runner) executeWorkflowV2(
 				st.Config.MountFile = p.MountFile
 			}
 		}
-		drv, err := storage.OpenDriver(st)
+		drv, err := storage.OpenDriverWithDB(r.db, st)
 		if err != nil {
 			rec.Status = "offline"
 			rec.Fail++

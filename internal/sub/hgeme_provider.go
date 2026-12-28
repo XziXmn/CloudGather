@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -147,6 +148,14 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 	script := strings.TrimSpace(sys.HgemeScriptPath)
 	if script == "" {
 		return nil, nil
+	}
+	if strings.HasPrefix(script, "-") || strings.ContainsRune(script, 0) ||
+		(!filepath.IsAbs(script) && !strings.HasPrefix(script, "/")) ||
+		!strings.HasSuffix(strings.ToLower(script), ".py") {
+		return nil, fmt.Errorf("hgeme 脚本路径不合法（须为 .py 绝对路径）")
+	}
+	if strings.HasPrefix(strings.TrimSpace(q.Keyword), "-") || strings.ContainsRune(q.Keyword, 0) {
+		return nil, fmt.Errorf("hgeme 搜索关键词不能以 - 开头或包含非法空字符")
 	}
 
 	// Strictly serialize all hgeme calls (concurrency = 1) with circuit breaker and >=3s interval.

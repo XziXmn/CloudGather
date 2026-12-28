@@ -315,6 +315,31 @@ func (s *Server) registerExtendedBusOps() {
 					}
 				}
 			}
+			if p.Kind != "human" && in.Config.Extra != nil {
+				protectedBaseKeys := []string{"api_base", "account_base", "web_api_base", "login_api_base", "external_share_url"}
+				var prevExtra map[string]any
+				if in.ID != "" {
+					if prev, gerr := s.DB.GetStorage(in.ID, true); gerr == nil {
+						prevExtra = prev.Config.Extra
+					}
+				}
+				for _, bk := range protectedBaseKeys {
+					nv, has := in.Config.Extra[bk]
+					if !has {
+						continue
+					}
+					ns := strings.TrimSpace(fmt.Sprint(nv))
+					ps := ""
+					if prevExtra != nil {
+						if pv, ok := prevExtra[bk]; ok {
+							ps = strings.TrimSpace(fmt.Sprint(pv))
+						}
+					}
+					if ns != ps {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端篡改云盘接口地址（%s）", bk)
+					}
+				}
+			}
 			saved, err := s.DB.SaveStorage(in)
 			if err == nil {
 				s.MediaWarp.InvalidateStorage(saved.ID)
@@ -354,7 +379,11 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			drv, err := storage.OpenDriver(st)
+			drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
+				if s.MediaWarp != nil {
+					s.MediaWarp.InvalidateStorage(sid)
+				}
+			})
 			if err != nil {
 				return map[string]any{"status": "offline", "error": err.Error()}, nil
 			}
@@ -886,6 +915,7 @@ func (s *Server) registerExtendedBusOps() {
 			sys.TgBridgeToken = ""
 			sys.TgIngestSecret = ""
 			sys.NotifyTGBotToken = ""
+			sys.ProxyURL = store.SanitizeURLSecrets(sys.ProxyURL)
 			sys.WebhookToken = "[REDACTED]"
 			return sys, err
 		},
@@ -910,7 +940,9 @@ func (s *Server) registerExtendedBusOps() {
 			for k, v := range patch {
 				// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
 				if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "authEnabled") || strings.EqualFold(k, "webhookToken") ||
-					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") {
+					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") ||
+					(p.Kind != "human" && (strings.EqualFold(k, "hgemeScriptPath") || strings.EqualFold(k, "tgBridgeUrl") ||
+						strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") || strings.EqualFold(k, "metaAiBaseUrl"))) {
 					continue
 				}
 				if strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") || strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") ||
@@ -1141,7 +1173,11 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 	if err != nil {
 		return 0, err
 	}
-	drv, err := storage.OpenDriver(st)
+	drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
+		if s.MediaWarp != nil {
+			s.MediaWarp.InvalidateStorage(sid)
+		}
+	})
 	if err != nil {
 		return 0, err
 	}

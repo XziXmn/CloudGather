@@ -174,7 +174,14 @@ func (s *Server) registerBusOps() {
 	s.Bus.Register(bus.Operation{
 		ID: "pipeline.list", Domain: "pipeline", Summary: "列出全部积木组合任务", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return s.DB.ListPipelines()
+			list, err := s.DB.ListPipelines()
+			if err != nil {
+				return nil, err
+			}
+			for i := range list {
+				list[i] = store.MaskPipelineSecrets(list[i])
+			}
+			return list, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -213,7 +220,7 @@ func (s *Server) registerBusOps() {
 			}
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "保存了工作流「"+saved.Name+"」", "pipeline.create", nil)
-			return saved, nil
+			return store.MaskPipelineSecrets(saved), nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -267,7 +274,11 @@ func (s *Server) registerBusOps() {
 		if err != nil {
 			return err
 		}
-		drv, err := storage.OpenDriver(st)
+		drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
+			if s.MediaWarp != nil {
+				s.MediaWarp.InvalidateStorage(sid)
+			}
+		})
 		if err != nil {
 			return err
 		}
@@ -905,7 +916,7 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) refreshStorageQuota(ctx context.Context, storageID string) (int, string, bool) {
-	qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	drv, err := s.openDriverByID(storageID)
 	if err != nil {
@@ -952,6 +963,9 @@ func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc
 			}
 		}
 		_, err = s.DB.SaveStorage(cur)
+		if err == nil && s.MediaWarp != nil {
+			s.MediaWarp.InvalidateStorage(storageID)
+		}
 		return err
 	}
 }
@@ -1148,6 +1162,9 @@ func (s *Server) handlePipelines(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		list, err := s.DB.ListPipelines()
+		for i := range list {
+			list[i] = store.MaskPipelineSecrets(list[i])
+		}
 		writeResult(w, list, err)
 	case http.MethodPost, http.MethodPut:
 		var in store.Pipeline
@@ -1158,6 +1175,7 @@ func (s *Server) handlePipelines(w http.ResponseWriter, r *http.Request) {
 		engine.SyncLegacyFieldsFromWorkflow(&in)
 		saved, err := s.DB.SavePipeline(in)
 		if err == nil {
+			saved = store.MaskPipelineSecrets(saved)
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务调度", "保存了任务「"+saved.Name+"」", "pipeline.save", nil)
 			s.Broadcast("pipeline", saved)
@@ -1212,6 +1230,7 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			saved, err := s.DB.SavePipeline(p)
 			_ = s.Scheduler.Reload()
 			if err == nil {
+				saved = store.MaskPipelineSecrets(saved)
 				s.Broadcast("pipeline", saved)
 			}
 			writeResult(w, saved, err)
@@ -1652,13 +1671,26 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(baseRaw, &merged)
 	for k, v := range patch {
 		// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
-		if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") {
+		if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") ||
+			strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") ||
+			strings.EqualFold(k, "tgBridgeToken") || strings.EqualFold(k, "tgIngestSecret") || strings.EqualFold(k, "notifyTgBotToken") {
 			var strVal string
 			if err := json.Unmarshal(v, &strVal); err != nil || strings.TrimSpace(strVal) == "" {
 				continue
 			}
 			for mk := range merged {
 				if strings.EqualFold(mk, k) {
+					delete(merged, mk)
+				}
+			}
+		} else if strings.EqualFold(k, "proxyUrl") {
+			var strVal string
+			if err := json.Unmarshal(v, &strVal); err == nil && prev.ProxyURL != "" &&
+				(strVal == store.SanitizeURLSecrets(prev.ProxyURL) || strings.Contains(strVal, "<redacted>")) {
+				continue
+			}
+			for mk := range merged {
+				if strings.EqualFold(mk, k) && mk != k {
 					delete(merged, mk)
 				}
 			}
@@ -1795,7 +1827,11 @@ func (s *Server) handleFSStrmURL(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	drv, err := storage.OpenDriver(st)
+	drv, err := storage.OpenDriverWithDB(s.DB, st, func(sid string) {
+		if s.MediaWarp != nil {
+			s.MediaWarp.InvalidateStorage(sid)
+		}
+	})
 	if err != nil {
 		writeResult(w, nil, err)
 		return

@@ -1283,7 +1283,8 @@ func (s *Service) verifyUpstreamCred(ctx context.Context, target *url.URL, orig 
 		return false
 	}
 	_ = resp.Body.Close()
-	valid := resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode < 500
+	// Fail-closed: only accept explicit 2xx/3xx responses (never treat 400/404/405 as valid).
+	valid := resp.StatusCode >= 200 && resp.StatusCode < 400
 	ttl := credRejectTTL
 	if valid {
 		ttl = credValidTTL

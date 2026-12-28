@@ -192,7 +192,7 @@ func (s *Scheduler) reloadLocked() error {
 			if st.Status != "offline" {
 				continue
 			}
-			if drv, err := storage.OpenDriver(st); err == nil {
+			if drv, err := storage.OpenDriverWithDB(s.db, st); err == nil {
 				probeCtx, cancel := context.WithTimeout(runCtx, 8*time.Second)
 				ms, perr := drv.Ping(probeCtx)
 				cancel()

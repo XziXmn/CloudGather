@@ -416,7 +416,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				srcSt.Config.MountFile = p.MountFile
 			}
 		}
-		srcDrv, err = storage.OpenDriver(srcSt)
+		srcDrv, err = storage.OpenDriverWithDB(r.db, srcSt)
 		if err != nil {
 			rec.Status = "offline"
 			rec.ErrorMessage = SanitizeErrForLog(err)
@@ -673,7 +673,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		dstSt, dstErr := r.db.GetStorage(targetStID, true)
 		var dstDrv storage.Driver
 		if dstErr == nil {
-			dstDrv, dstErr = storage.OpenDriver(dstSt)
+			dstDrv, dstErr = storage.OpenDriverWithDB(r.db, dstSt)
 		}
 		if dstErr != nil {
 			rec.Fail++
@@ -890,7 +890,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			r.log(rec.ID, p.ID, p.Name, "err", label+"目标存储不存在")
 			return store.Storage{}, nil, false
 		}
-		dstDrv, err := storage.OpenDriver(dstSt)
+		dstDrv, err := storage.OpenDriverWithDB(r.db, dstSt)
 		if err != nil {
 			rec.Fail++
 			r.log(rec.ID, p.ID, p.Name, "err", label+"打开目标存储失败："+SanitizeErrForLog(err))
@@ -922,7 +922,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			strmScanRoot := scanRoot
 			if hasBackup && p.MidStorage != "" {
 				if midSt, err := r.db.GetStorage(p.MidStorage, true); err == nil {
-					if midDrv, err := storage.OpenDriver(midSt); err == nil {
+					if midDrv, err := storage.OpenDriverWithDB(r.db, midSt); err == nil {
 						if _, perr := midDrv.Ping(ctx); perr == nil {
 							strmSrcID = p.MidStorage
 							strmSrcDrv = midDrv
@@ -1318,7 +1318,7 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		if serr != nil || srcSt.DriverType != "local" || srcSt.Config.RootPath == "" {
 			continue
 		}
-		drv, derr := storage.OpenDriver(srcSt)
+		drv, derr := storage.OpenDriverWithDB(db, srcSt)
 		if derr != nil {
 			continue
 		}
@@ -1396,7 +1396,7 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			_ = db.UpdateCleanupStatus(id, "blocked", "目标存储不存在或已移除，已拦截删除")
 			return false, true
 		}
-		drv, err := storage.OpenDriver(dstSt)
+		drv, err := storage.OpenDriverWithDB(db, dstSt)
 		if err != nil {
 			_ = db.UpdateCleanupStatus(id, "blocked", "无法打开目标存储驱动，已拦截删除："+SanitizeErrForLog(err))
 			return false, true
