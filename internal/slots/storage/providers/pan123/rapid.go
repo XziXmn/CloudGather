@@ -15,13 +15,13 @@ import (
 // CheckRapidUpload checks instant-upload reuse via V2 /upload/v2/file/create ONLY.
 // When reuse is false, returns Matched=false without ever uploading file bytes.
 func (p *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUploadProbe) (storage.RapidUploadResult, error) {
-	if strings.TrimSpace(probe.Name) == "" || probe.SizeByte <= 0 {
+	if strings.TrimSpace(probe.Name) == "" || probe.SizeByte < 0 {
 		return storage.RapidUploadResult{}, errors.New("秒传探测需要有效的文件名与体积")
 	}
 	if p.authMode == "web" {
 		return p.webCheckRapidUpload(ctx, probe)
 	}
-	etag := strings.TrimSpace(probe.MD5)
+	etag := strings.ToLower(strings.TrimSpace(probe.MD5))
 	if etag == "" {
 		return storage.RapidUploadResult{Matched: false}, nil
 	}

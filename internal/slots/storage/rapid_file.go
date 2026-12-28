@@ -57,12 +57,10 @@ func CalculateFileHashes(r io.Reader, size int64) (md5Hex, gcidHex string, err e
 	chunkHasher := sha1.New()
 	buf := make([]byte, 256*1024)
 	var inChunk int64
-	hasData := false
 
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
-			hasData = true
 			data := buf[:n]
 			_, _ = md5Hasher.Write(data)
 			pos := 0
@@ -89,7 +87,7 @@ func CalculateFileHashes(r io.Reader, size int64) (md5Hex, gcidHex string, err e
 			return "", "", rerr
 		}
 	}
-	if inChunk > 0 || !hasData {
+	if inChunk > 0 {
 		_, _ = gcidOuter.Write(chunkHasher.Sum(nil))
 	}
 	return hex.EncodeToString(md5Hasher.Sum(nil)), strings.ToUpper(hex.EncodeToString(gcidOuter.Sum(nil))), nil
@@ -180,10 +178,17 @@ func tryParseRapidJSON(raw string) ([]RapidFileEntry, bool) {
 		return nil, false
 	}
 	if filesAny, ok := obj["files"].([]any); ok {
+		commonPath := strings.Trim(strings.ReplaceAll(fmt.Sprint(obj["commonPath"]), "\\", "/"), "/")
+		if obj["commonPath"] == nil || commonPath == "<nil>" {
+			commonPath = ""
+		}
 		out := make([]RapidFileEntry, 0, len(filesAny))
 		for _, it := range filesAny {
 			if fm, ok := it.(map[string]any); ok {
 				if e, ok := mapJSONObjToRapid(fm); ok {
+					if commonPath != "" && !strings.HasPrefix(strings.TrimPrefix(e.Path, "/"), commonPath+"/") {
+						e.Path = path.Clean(commonPath + "/" + strings.TrimPrefix(e.Path, "/"))
+					}
 					out = append(out, e)
 				}
 			}
@@ -196,8 +201,12 @@ func tryParseRapidJSON(raw string) ([]RapidFileEntry, bool) {
 	return nil, false
 }
 
-// ParseRapidManifest parses .cas JSON, 123FastLink, Base64 manifests, or multi-line rapid hash links.
+// ParseRapidManifest parses .cas JSON, 123FastLink, 123://name|size|md5, Base64 manifests, or multi-line rapid hash links.
 func ParseRapidManifest(raw string) ([]RapidFileEntry, error) {
+	return parseRapidManifestDepth(raw, 0)
+}
+
+func parseRapidManifestDepth(raw string, depth int) ([]RapidFileEntry, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, errors.New("秒传内容不能为空")
@@ -208,11 +217,11 @@ func ParseRapidManifest(raw string) ([]RapidFileEntry, error) {
 	if entries, ok := tryParseRapidJSON(trimmed); ok {
 		return entries, nil
 	}
-	// Try base64 decoding if single compact token.
-	if !strings.ContainsAny(trimmed, "\r\n#|$ ") && len(trimmed) >= 16 {
+	// Try base64 decoding if single compact token (supports both JSON and text-line manifests).
+	if depth == 0 && !strings.ContainsAny(trimmed, "\r\n#|$ ") && len(trimmed) >= 16 {
 		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 			if dec, err := enc.DecodeString(trimmed); err == nil && len(dec) > 0 {
-				if entries, ok := tryParseRapidJSON(string(dec)); ok {
+				if entries, err := parseRapidManifestDepth(string(dec), depth+1); err == nil && len(entries) > 0 {
 					return entries, nil
 				}
 			}
@@ -226,34 +235,73 @@ func ParseRapidManifest(raw string) ([]RapidFileEntry, error) {
 		if ln == "" || strings.HasPrefix(ln, "#") {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(ln), "pan123://") {
+		lowLn := strings.ToLower(ln)
+		is123Scheme := false
+		if strings.HasPrefix(lowLn, "123://") {
+			ln = ln[len("123://"):]
+			is123Scheme = true
+		} else if strings.HasPrefix(lowLn, "pan123://") {
 			ln = ln[len("pan123://"):]
-		} else if strings.HasPrefix(strings.ToLower(ln), "123fastlink://") {
+		} else if strings.HasPrefix(lowLn, "123fastlink://") {
 			ln = ln[len("123fastlink://"):]
 		}
+		// Strip trailing ?s3_key_flag query on 123://name|size|md5?flag links.
+		if is123Scheme {
+			if qidx := strings.IndexByte(ln, '?'); qidx > 0 {
+				ln = ln[:qidx]
+			}
+		}
+		// Handle p123client standard 123://{name}|{size}|{md5} (supports '|' inside filename).
+		if strings.Contains(ln, "|") {
+			if i2 := strings.LastIndexByte(ln, '|'); i2 > 0 {
+				candHash := strings.TrimSpace(ln[i2+1:])
+				left := ln[:i2]
+				if i1 := strings.LastIndexByte(left, '|'); i1 > 0 {
+					candSize := strings.TrimSpace(left[i1+1:])
+					candName := strings.TrimSpace(left[:i1])
+					if reMD5Hex.MatchString(candHash) && candName != "" {
+						if sz, err := strconv.ParseInt(candSize, 10, 64); err == nil && sz >= 0 {
+							out = append(out, normalizeRapidEntry(RapidFileEntry{
+								Name: candName,
+								Path: candName,
+								Size: sz,
+								MD5:  candHash,
+							}))
+							continue
+						}
+					}
+				}
+			}
+		}
+
 		sep := "#"
 		if !strings.Contains(ln, "#") && strings.Contains(ln, "|") {
 			sep = "|"
 		}
+		// First check 3-part format: hash<sep>size<sep>name (protects filenames containing '#' or '|').
+		if p3 := strings.SplitN(ln, sep, 3); len(p3) == 3 {
+			h := strings.TrimSpace(p3[0])
+			if sz, err := strconv.ParseInt(strings.TrimSpace(p3[1]), 10, 64); err == nil && sz > 0 {
+				nm := strings.TrimSpace(p3[2])
+				if nm != "" {
+					e := RapidFileEntry{Name: nm, Path: nm, Size: sz}
+					if reMD5Hex.MatchString(h) {
+						e.MD5 = h
+						out = append(out, normalizeRapidEntry(e))
+						continue
+					}
+					if reSHA1Hex.MatchString(h) {
+						e.GCID = h
+						e.SHA1 = h
+						out = append(out, normalizeRapidEntry(e))
+						continue
+					}
+				}
+			}
+		}
+		// Fallback to 4-part format: md5<sep>gcid<sep>size<sep>name
 		parts := strings.SplitN(ln, sep, 4)
-		switch len(parts) {
-		case 3:
-			h := strings.TrimSpace(parts[0])
-			sz, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-			nm := strings.TrimSpace(parts[2])
-			if err != nil || sz <= 0 || nm == "" {
-				continue
-			}
-			e := RapidFileEntry{Name: nm, Path: nm, Size: sz}
-			if reMD5Hex.MatchString(h) {
-				e.MD5 = h
-			} else if reSHA1Hex.MatchString(h) {
-				e.GCID = h
-			} else {
-				continue
-			}
-			out = append(out, normalizeRapidEntry(e))
-		case 4:
+		if len(parts) == 4 {
 			h1 := strings.TrimSpace(parts[0])
 			h2 := strings.TrimSpace(parts[1])
 			sz, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
@@ -267,6 +315,7 @@ func ParseRapidManifest(raw string) ([]RapidFileEntry, error) {
 			}
 			if reSHA1Hex.MatchString(h2) {
 				e.GCID = h2
+				e.SHA1 = h2
 			}
 			if e.MD5 == "" && e.GCID == "" {
 				continue
@@ -275,7 +324,7 @@ func ParseRapidManifest(raw string) ([]RapidFileEntry, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("未识别出有效的秒传条目（支持 .cas JSON、md5#size#name 或 gcid#size#name 格式）")
+		return nil, errors.New("未识别出有效的秒传条目（支持 .cas JSON、123://name|size|md5、md5#size#name 或 gcid#size#name 格式）")
 	}
 	return out, nil
 }

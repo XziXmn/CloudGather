@@ -14,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
@@ -25,10 +26,15 @@ type webUploadResp struct {
 		Key         string `json:"Key"`
 		FileID      int64  `json:"FileId"`
 		Reuse       bool   `json:"Reuse"`
+		SliceSize   int64  `json:"SliceSize"`
 		EndPoint    string `json:"EndPoint"`
 		StorageNode string `json:"StorageNode"`
 		UploadID    string `json:"UploadId"`
 	} `json:"data"`
+}
+
+func is123RapidHit(data *webUploadResp) bool {
+	return data.Data.Reuse || (data.Data.Key == "" && data.Data.FileID > 0)
 }
 
 func (p *Driver) webCheckRapidUpload(ctx context.Context, probe storage.RapidUploadProbe) (storage.RapidUploadResult, error) {
@@ -53,7 +59,7 @@ func (p *Driver) webCheckRapidUpload(ctx context.Context, probe storage.RapidUpl
 	}, &resp); err != nil {
 		return storage.RapidUploadResult{}, err
 	}
-	if !resp.Data.Reuse && resp.Data.Key != "" {
+	if !is123RapidHit(&resp) {
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
 	return storage.RapidUploadResult{
@@ -96,20 +102,35 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	}
 	parentID, _ := strconv.ParseInt(parentIDStr, 10, 64)
 
-	tmp, err := os.CreateTemp("", "cirro-p123-up-*")
-	if err != nil {
-		return storage.Entry{}, err
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}()
-
+	var file *os.File
+	var written int64
 	h := md5.New()
-	written, err := io.Copy(io.MultiWriter(tmp, h), r)
-	if err != nil {
-		return storage.Entry{}, err
+	if f, ok := r.(*os.File); ok {
+		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+			n, cerr := io.Copy(h, f)
+			if cerr != nil {
+				return storage.Entry{}, cerr
+			}
+			written = n
+			file = f
+		}
+	}
+	if file == nil {
+		tmp, err := os.CreateTemp("", "cirro-p123-up-*")
+		if err != nil {
+			return storage.Entry{}, err
+		}
+		tmpPath := tmp.Name()
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}()
+		n, err := io.Copy(io.MultiWriter(tmp, h), r)
+		if err != nil {
+			return storage.Entry{}, err
+		}
+		written = n
+		file = tmp
 	}
 	if size <= 0 {
 		size = written
@@ -131,7 +152,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	}, &upResp); err != nil {
 		return storage.Entry{}, err
 	}
-	if upResp.Data.Reuse || upResp.Data.Key == "" {
+	if is123RapidHit(&upResp) {
 		fid := strconv.FormatInt(upResp.Data.FileID, 10)
 		return storage.Entry{
 			ID:       "p123_" + fid,
@@ -146,11 +167,17 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			Mtime:    time.Now().Format(time.RFC3339),
 		}, nil
 	}
+	if upResp.Data.Key == "" {
+		return storage.Entry{}, errors.New("123 云盘上传请求未返回有效 Key 或秒传结果")
+	}
 	if !p.allowUpload {
 		return storage.Entry{}, errors.New("秒传未命中，当前存储已禁止实际上传（可在存储设置开启允许上传）")
 	}
 
-	const chunkSize int64 = 16 * 1024 * 1024
+	chunkSize := upResp.Data.SliceSize
+	if chunkSize <= 0 {
+		chunkSize = 16 * 1024 * 1024
+	}
 	chunkCount := 1
 	if written > chunkSize {
 		chunkCount = int((written + chunkSize - 1) / chunkSize)
@@ -162,6 +189,58 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		presignEndpoint = "/b/api/file/s3_repare_upload_parts_batch"
 	}
 
+	uploadPart := func(pctx context.Context, partNum int, initialURL string) error {
+		uploadURL := strings.TrimSpace(initialURL)
+		offset := int64(partNum-1) * chunkSize
+		curSize := chunkSize
+		if offset+curSize > written {
+			curSize = written - offset
+		}
+		refreshedURL := false
+		for attempt := 0; attempt < 3; attempt++ {
+			if uploadURL == "" {
+				return fmt.Errorf("123 云盘上传分片 %d 缺少预签名地址", partNum)
+			}
+			sr := io.NewSectionReader(file, offset, curSize)
+			req, err := http.NewRequestWithContext(pctx, http.MethodPut, uploadURL, sr)
+			if err != nil {
+				return storage.SanitizeNetErr(err)
+			}
+			req.ContentLength = curSize
+			resp, err := p.streamClient.Do(req)
+			if err != nil {
+				if attempt < 2 && pctx.Err() == nil {
+					if werr := waitCtx(pctx, time.Duration(500*(1<<attempt))*time.Millisecond); werr != nil {
+						return werr
+					}
+					continue
+				}
+				return storage.SanitizeNetErr(err)
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode < 300 {
+				return nil
+			}
+			if resp.StatusCode == http.StatusForbidden && !refreshedURL {
+				refreshedURL = true
+				urls, uerr := p.webGetPreSignedURLs(pctx, presignEndpoint, &upResp, partNum, partNum+1)
+				if uerr == nil && strings.TrimSpace(urls[strconv.Itoa(partNum)]) != "" {
+					uploadURL = strings.TrimSpace(urls[strconv.Itoa(partNum)])
+					continue
+				}
+			}
+			if attempt < 2 && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) {
+				if werr := waitCtx(pctx, time.Duration(500*(1<<attempt))*time.Millisecond); werr != nil {
+					return werr
+				}
+				continue
+			}
+			return fmt.Errorf("123 云盘分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
+		}
+		return fmt.Errorf("123 云盘分片 %d 上传重试耗尽", partNum)
+	}
+
 	for start := 1; start <= chunkCount; start += batchSize {
 		end := start + batchSize
 		if end > chunkCount+1 {
@@ -171,34 +250,54 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		if err != nil {
 			return storage.Entry{}, err
 		}
+		partCtx, cancel := context.WithCancel(ctx)
+		workers := 3
+		if end-start < workers {
+			workers = end - start
+		}
+		jobs := make(chan int, end-start)
 		for cur := start; cur < end; cur++ {
-			uploadURL := strings.TrimSpace(urls[strconv.Itoa(cur)])
-			if uploadURL == "" {
-				return storage.Entry{}, fmt.Errorf("123 云盘上传分片 %d 缺少预签名地址", cur)
-			}
-			offset := int64(cur-1) * chunkSize
-			curSize := chunkSize
-			if offset+curSize > written {
-				curSize = written - offset
-			}
-			sr := io.NewSectionReader(tmp, offset, curSize)
-			req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, sr)
-			if err != nil {
-				return storage.Entry{}, storage.SanitizeNetErr(err)
-			}
-			req.ContentLength = curSize
-			resp, err := p.streamClient.Do(req)
-			if err != nil {
-				return storage.Entry{}, storage.SanitizeNetErr(err)
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 300 {
-				return storage.Entry{}, fmt.Errorf("123 云盘分片 %d 上传失败（HTTP %d）", cur, resp.StatusCode)
-			}
+			jobs <- cur
+		}
+		close(jobs)
+		var firstErr error
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for cur := range jobs {
+					if partCtx.Err() != nil {
+						return
+					}
+					if uerr := uploadPart(partCtx, cur, urls[strconv.Itoa(cur)]); uerr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = uerr
+							cancel()
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		cancel()
+		if firstErr != nil {
+			return storage.Entry{}, firstErr
 		}
 	}
 
+	var compResp struct {
+		Data struct {
+			Completed bool `json:"completed"`
+			FileInfo  struct {
+				FileID int64 `json:"FileId"`
+			} `json:"file_info"`
+		} `json:"data"`
+	}
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/upload_complete/v2", map[string]any{
 		"StorageNode": upResp.Data.StorageNode,
 		"bucket":      upResp.Data.Bucket,
@@ -207,10 +306,14 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		"isMultipart": chunkCount > 1,
 		"key":         upResp.Data.Key,
 		"uploadId":    upResp.Data.UploadID,
-	}, nil); err != nil {
+	}, &compResp); err != nil {
 		return storage.Entry{}, err
 	}
-	fid := strconv.FormatInt(upResp.Data.FileID, 10)
+	finalFID := upResp.Data.FileID
+	if compResp.Data.FileInfo.FileID > 0 {
+		finalFID = compResp.Data.FileInfo.FileID
+	}
+	fid := strconv.FormatInt(finalFID, 10)
 	return storage.Entry{
 		ID:       "p123_" + fid,
 		FileID:   fid,

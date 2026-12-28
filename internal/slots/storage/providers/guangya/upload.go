@@ -9,6 +9,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -111,13 +112,23 @@ func signOSSHeaders(method, bucket, objectKey, ak, sk, secTok, contentType, cont
 }
 
 func (g *Driver) ossDo(ctx context.Context, method, baseURL string, tok uploadTokenInfo, body []byte, contentType, contentMD5 string, subRes map[string]string) (*http.Response, error) {
+	objectKey := strings.TrimLeft(tok.ObjectPath, "/")
 	u := baseURL
 	if len(subRes) > 0 {
-		q := url.Values{}
-		for k, v := range subRes {
-			q.Set(k, v)
+		keys := make([]string, 0, len(subRes))
+		for k := range subRes {
+			keys = append(keys, k)
 		}
-		u += "?" + q.Encode()
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if subRes[k] == "" {
+				parts = append(parts, url.QueryEscape(k))
+			} else {
+				parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(subRes[k]))
+			}
+		}
+		u += "?" + strings.Join(parts, "&")
 	}
 	var r io.Reader
 	if body != nil {
@@ -127,11 +138,38 @@ func (g *Driver) ossDo(ctx context.Context, method, baseURL string, tok uploadTo
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	req.Header = signOSSHeaders(method, tok.BucketName, tok.ObjectPath, tok.AccessKeyID, tok.SecretAccessKey, tok.SessionToken, contentType, contentMD5, subRes)
+	req.Header = signOSSHeaders(method, tok.BucketName, objectKey, tok.AccessKeyID, tok.SecretAccessKey, tok.SessionToken, contentType, contentMD5, subRes)
 	if body != nil {
 		req.ContentLength = int64(len(body))
 	}
 	return g.streamClient.Do(req)
+}
+
+func calcGuangyaPartSize(fileSize int64) int64 {
+	const (
+		minPart  int64 = 5 * 1024 * 1024
+		align    int64 = 1024 * 1024
+		maxParts int64 = 10000
+	)
+	if fileSize <= minPart*maxParts {
+		return minPart
+	}
+	part := (fileSize + maxParts - 1) / maxParts
+	if rem := part % align; rem != 0 {
+		part += align - rem
+	}
+	if part < minPart {
+		part = minPart
+	}
+	return part
+}
+
+func (g *Driver) deleteUploadTask(ctx context.Context, taskID string) {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return
+	}
+	_ = g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_upload_task", map[string]any{"taskId": tid}, nil)
 }
 
 func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, file *os.File, fileSize int64) error {
@@ -139,8 +177,29 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 	if tok.FullEndPoint == "" || tok.BucketName == "" || tok.ObjectPath == "" || tok.AccessKeyID == "" || tok.SecretAccessKey == "" {
 		return errors.New("光鸭上传 OSS 凭据不完整")
 	}
-	baseURL := strings.TrimRight(tok.FullEndPoint, "/") + "/" + strings.TrimLeft(tok.ObjectPath, "/")
-	initResp, err := g.ossDo(ctx, http.MethodPost, baseURL, tok, nil, "application/octet-stream", "", map[string]string{"uploads": ""})
+	objectKey := strings.TrimLeft(tok.ObjectPath, "/")
+	baseURL := strings.TrimRight(tok.FullEndPoint, "/") + "/" + objectKey
+
+	// 0-byte files must use a single PUT object (OSS rejects empty CompleteMultipartUpload).
+	if fileSize == 0 {
+		emptySum := md5.Sum(nil)
+		emptyMD5 := base64.StdEncoding.EncodeToString(emptySum[:])
+		resp, err := g.ossDo(ctx, http.MethodPut, baseURL, tok, []byte{}, "application/octet-stream", emptyMD5, nil)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("光鸭 OSS 空文件上传失败（HTTP %d）", resp.StatusCode)
+		}
+		return nil
+	}
+
+	initResp, err := g.ossDo(ctx, http.MethodPost, baseURL, tok, nil, "application/octet-stream", "", map[string]string{
+		"uploads":    "",
+		"sequential": "",
+	})
 	if err != nil {
 		return err
 	}
@@ -156,7 +215,19 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 		return errors.New("光鸭初始化 OSS 分片上传未返回 UploadId")
 	}
 
-	const chunkSize int64 = 5 * 1024 * 1024
+	completed := false
+	defer func() {
+		if !completed {
+			abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if ar, aerr := g.ossDo(abortCtx, http.MethodDelete, baseURL, tok, nil, "", "", map[string]string{"uploadId": initXML.UploadID}); aerr == nil && ar != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(ar.Body, 4096))
+				_ = ar.Body.Close()
+			}
+		}
+	}()
+
+	chunkSize := calcGuangyaPartSize(fileSize)
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -173,19 +244,45 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 			chunk := buf[:n]
 			sum := md5.Sum(chunk)
 			cMD5 := base64.StdEncoding.EncodeToString(sum[:])
-			resp, err := g.ossDo(ctx, http.MethodPut, baseURL, tok, chunk, "application/octet-stream", cMD5, map[string]string{
-				"partNumber": strconv.Itoa(partNum),
-				"uploadId":   initXML.UploadID,
-			})
-			if err != nil {
-				return err
+			localMD5Hex := hex.EncodeToString(sum[:])
+			var etag string
+			var lastErr error
+			for attempt := 0; attempt < 3; attempt++ {
+				resp, err := g.ossDo(ctx, http.MethodPut, baseURL, tok, chunk, "application/octet-stream", cMD5, map[string]string{
+					"partNumber": strconv.Itoa(partNum),
+					"uploadId":   initXML.UploadID,
+				})
+				if err != nil {
+					lastErr = err
+				} else {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+					_ = resp.Body.Close()
+					if resp.StatusCode >= 300 {
+						lastErr = fmt.Errorf("光鸭 OSS 分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
+					} else {
+						gotETag := strings.ToLower(strings.Trim(resp.Header.Get("ETag"), `"`))
+						if gotETag != "" && len(gotETag) == 32 && gotETag != localMD5Hex {
+							lastErr = fmt.Errorf("光鸭 OSS 分片 %d ETag 校验不一致", partNum)
+						} else {
+							etag = gotETag
+							lastErr = nil
+							break
+						}
+					}
+				}
+				if attempt < 2 && ctx.Err() == nil {
+					t := time.NewTimer(time.Duration(400*(1<<attempt)) * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return ctx.Err()
+					case <-t.C:
+					}
+				}
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 300 {
-				return fmt.Errorf("光鸭 OSS 分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
+			if lastErr != nil {
+				return lastErr
 			}
-			etag := strings.Trim(resp.Header.Get("ETag"), `"`)
 			parts = append(parts, partItem{num: partNum, etag: etag})
 			partNum++
 		}
@@ -194,9 +291,6 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 		}
 		if rerr != nil {
 			return rerr
-		}
-		if fileSize == 0 {
-			break
 		}
 	}
 
@@ -220,7 +314,17 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 	if compResp.StatusCode >= 300 {
 		return fmt.Errorf("光鸭完成 OSS 分片上传失败（HTTP %d）", compResp.StatusCode)
 	}
+	completed = true
 	return nil
+}
+
+func isUploadPollingCode(code int) bool {
+	switch code {
+	case 145, 146, 147, 155, 163:
+		return true
+	default:
+		return false
+	}
 }
 
 func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, error) {
@@ -228,9 +332,24 @@ func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, e
 		return "", nil
 	}
 	for i := 0; i < 60; i++ {
-		fid, err := g.lookupFileIDByTask(ctx, taskID)
-		if err == nil && fid != "" {
-			return fid, nil
+		var infoResp struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				FileID string `json:"fileId"`
+			} `json:"data"`
+		}
+		var code int
+		err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/file/get_info_by_task_id", map[string]any{"taskId": taskID}, &infoResp, &code, false)
+		if err != nil {
+			// Allow Guangya async processing codes (145/146/147/155/163) to continue polling.
+			if isUploadPollingCode(code) {
+				// continue polling
+			} else {
+				return "", err
+			}
+		} else if infoResp.Data.FileID != "" {
+			return infoResp.Data.FileID, nil
 		}
 		if i == 59 {
 			break
@@ -241,7 +360,7 @@ func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, e
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	return "", nil
+	return "", fmt.Errorf("等待光鸭上传任务完成超时（taskId=%s）", taskID)
 }
 
 // fullWriteStream always attempts zero-traffic instant upload (MD5/GCID) first.
@@ -341,12 +460,16 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		}
 	}
 	if !g.allowUpload {
+		g.deleteUploadTask(ctx, taskID)
 		return storage.Entry{}, errors.New("秒传未命中；为保护光鸭月度上传额度默认拒绝实传（可在存储设置开启允许实传）")
 	}
 	if err := g.multipartUploadOSS(ctx, tokResp.Data, tmp, written); err != nil {
 		return storage.Entry{}, err
 	}
-	fid, _ := g.waitUploadFileID(ctx, taskID)
+	fid, werr := g.waitUploadFileID(ctx, taskID)
+	if werr != nil {
+		return storage.Entry{}, werr
+	}
 	return storage.Entry{
 		ID:       "gy_" + fid,
 		FileID:   fid,

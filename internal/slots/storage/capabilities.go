@@ -185,6 +185,7 @@ type RapidUploadProbe struct {
 	SizeByte  int64  `json:"sizeBytes"`
 	MD5       string `json:"md5,omitempty"`
 	GCID      string `json:"gcid,omitempty"`
+	SHA1      string `json:"sha1,omitempty"`
 	CID       string `json:"cid,omitempty"`
 	DstDirRel string `json:"dstDirRel"`
 }

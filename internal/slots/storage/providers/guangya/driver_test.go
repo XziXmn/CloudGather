@@ -394,3 +394,70 @@ func TestGuangyaSMSQRAndOSSUpload(t *testing.T) {
 		t.Fatalf("OSS multipart upload failed: entry=%+v put=%d comp=%d err=%v", up, ossPutCalls.Load(), ossCompleteCalls.Load(), err)
 	}
 }
+
+func TestGuangyaRound3UploadAndRapidCleanup(t *testing.T) {
+	// 64 GiB must keep <= 10,000 parts (aligned to 1 MiB)
+	const gib64 int64 = 64 * 1024 * 1024 * 1024
+	ps := calcGuangyaPartSize(gib64)
+	if (gib64+ps-1)/ps > 10000 || ps%(1024*1024) != 0 {
+		t.Fatalf("calcGuangyaPartSize(64GiB)=%d exceeds 10000 parts or misaligned", ps)
+	}
+
+	var deletedTask atomic.Bool
+	var zeroPut atomic.Bool
+	var pollCount atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/nd.bizuserres.s/v1/get_res_center_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"taskId":       "tk_z",
+					"gcid":         "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709",
+					"objectPath":   "/obj/zero.txt",
+					"bucketName":   "gy-bkt",
+					"fullEndPoint": srvURL + "/oss",
+					"creds":        map[string]any{"accessKeyID": "ak", "secretAccessKey": "sk", "sessionToken": "st"},
+				},
+			})
+		case "/nd.bizuserres.s/v1/check_can_flash_upload":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"canFlashUpload": false}})
+		case "/nd.bizuserres.s/v1/file/delete_upload_task":
+			deletedTask.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success"})
+		case "/nd.bizuserres.s/v1/file/get_info_by_task_id":
+			if pollCount.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 145, "msg": "processing"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"fileId": "f_poll_ok"}})
+		case "/oss/obj/zero.txt":
+			if r.Method == http.MethodPut && r.URL.RawQuery == "" {
+				zeroPut.Store(true)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	d := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Host:       srv.URL,
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "allow_upload": true},
+	})
+	miss, err := d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "m.mkv", SizeByte: 100, MD5: "11111111111111111111111111111111", DstDirRel: "/"})
+	if err != nil || miss.Matched || !deletedTask.Load() {
+		t.Fatalf("expected rapid miss to cleanup zombie taskId, got %+v deleted=%v err=%v", miss, deletedTask.Load(), err)
+	}
+	zEnt, err := d.WriteStream(context.Background(), "/zero.txt", 0, strings.NewReader(""), true)
+	if err != nil || !zeroPut.Load() || zEnt.FileID != "f_poll_ok" {
+		t.Fatalf("expected 0-byte single PUT + code=145 poll success, got ent=%+v zeroPut=%v err=%v", zEnt, zeroPut.Load(), err)
+	}
+}

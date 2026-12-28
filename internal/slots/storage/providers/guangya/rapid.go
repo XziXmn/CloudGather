@@ -36,13 +36,14 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	}
 	resBody := map[string]any{"fileSize": probe.SizeByte}
 	if probe.MD5 != "" {
-		resBody["md5"] = strings.TrimSpace(probe.MD5)
+		resBody["md5"] = strings.ToLower(strings.TrimSpace(probe.MD5))
 	}
 	var tokResp struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data struct {
 			TaskID string `json:"taskId"`
+			GCID   string `json:"gcid"`
 		} `json:"data"`
 	}
 	var code int
@@ -57,10 +58,18 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	taskID := strings.TrimSpace(tokResp.Data.TaskID)
 	// code == 156 or instant-upload message indicates server-side completion.
 	if code == 156 || isRapidAlreadyDoneMsg(tokResp.Msg) {
-		fid, _ := g.lookupFileIDByTask(ctx, taskID)
+		fid, err := g.waitUploadFileID(ctx, taskID)
+		if err != nil {
+			fid, _ = g.lookupFileIDByTask(ctx, taskID)
+		}
 		return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 	}
-	if taskID == "" || strings.TrimSpace(probe.GCID) == "" {
+	gcid := strings.ToUpper(strings.TrimSpace(probe.GCID))
+	if gcid == "" {
+		gcid = strings.ToUpper(strings.TrimSpace(tokResp.Data.GCID))
+	}
+	if taskID == "" || gcid == "" {
+		g.deleteUploadTask(ctx, taskID)
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
 	var flashResp struct {
@@ -70,14 +79,19 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	}
 	if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/check_can_flash_upload", map[string]any{
 		"taskId": taskID,
-		"gcid":   strings.TrimSpace(probe.GCID),
+		"gcid":   gcid,
 	}, &flashResp); err != nil {
+		g.deleteUploadTask(ctx, taskID)
 		return storage.RapidUploadResult{}, err
 	}
 	if !flashResp.Data.CanFlashUpload {
+		g.deleteUploadTask(ctx, taskID)
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
-	fid, _ := g.lookupFileIDByTask(ctx, taskID)
+	fid, err := g.waitUploadFileID(ctx, taskID)
+	if err != nil {
+		fid, _ = g.lookupFileIDByTask(ctx, taskID)
+	}
 	return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 }
 

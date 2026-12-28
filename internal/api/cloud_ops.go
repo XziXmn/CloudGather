@@ -80,6 +80,9 @@ func (s *Server) registerCloudOpsBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if p.Kind != "human" {
+				in.AllowRealUpload = false
+			}
 			res, err := s.execStorageRapidUploadLocal(ctx, in)
 			if err == nil {
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "秒传上传", "从本地推送文件到「"+in.StorageID+"」", "storage.rapid_upload_local", nil)
@@ -308,6 +311,9 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 	if err != nil {
 		return nil, err
 	}
+	if len(entries) > 500 {
+		return nil, fmt.Errorf("单次秒传导入最多支持 500 条（当前 %d 条），请分批导入", len(entries))
+	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
 		return nil, err
@@ -335,16 +341,23 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 	matched := 0
 	missed := 0
 	for _, e := range entries {
+		safeName := path.Base(e.Name)
+		if verr := storage.ValidateSafeFilename(safeName); verr != nil {
+			results = append(results, itemResult{Name: e.Name, DstDir: baseDir, Error: verr.Error()})
+			missed++
+			continue
+		}
 		subDir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(e.Path, "\\", "/"), "/"))
 		dstDir := baseDir
 		if subDir != "." && subDir != "/" && subDir != "" && !hasDotDotSegment(subDir) {
 			dstDir = path.Clean("/" + strings.Trim(baseDir, "/") + "/" + subDir)
 		}
 		res, rerr := rd.CheckRapidUpload(ctx, storage.RapidUploadProbe{
-			Name:      path.Base(e.Name),
+			Name:      safeName,
 			SizeByte:  e.Size,
 			MD5:       e.MD5,
 			GCID:      e.GCID,
+			SHA1:      e.SHA1,
 			DstDirRel: dstDir,
 		})
 		ir := itemResult{Name: e.Name, DstDir: dstDir, Matched: res.Matched, FileID: res.FileID}
@@ -493,6 +506,13 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 	if hasDotDotSegment(req.SrcPath) || hasDotDotSegment(req.DstDirRel) {
 		return nil, fmt.Errorf("路径不能包含非法穿越段")
 	}
+	srcSt, err := s.DB.GetStorage(req.SrcStorageID, true)
+	if err != nil {
+		return nil, err
+	}
+	if srcSt.DriverType != "local" {
+		return nil, fmt.Errorf("秒传上传仅支持从本地存储读取源文件（当前来源：%s）", srcSt.DriverType)
+	}
 	srcDrv, err := s.openDriverByID(req.SrcStorageID)
 	if err != nil {
 		return nil, err
@@ -502,6 +522,11 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 		return nil, err
 	}
 	defer rc.Close()
+	if sz <= 0 {
+		if stInfo, serr := srcDrv.Stat(ctx, req.SrcPath); serr == nil && stInfo.SizeByte > 0 {
+			sz = stInfo.SizeByte
+		}
+	}
 
 	md5Hex, gcidHex, err := storage.CalculateFileHashes(rc, sz)
 	if err != nil {
@@ -544,11 +569,33 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 			"message":  "秒传未命中（未开启允许实传，已保护流量）",
 		}, nil
 	}
+	// One-shot real upload override without mutating persisted storage allow_upload config.
+	if dstSt, gerr := s.DB.GetStorage(req.StorageID, true); gerr == nil {
+		if dstSt.DriverType == "guangya" || dstSt.DriverType == "pan123" || dstSt.DriverType == "pan123_oauth" {
+			clone := dstSt
+			extraCopy := make(map[string]any, len(dstSt.Config.Extra)+1)
+			for k, v := range dstSt.Config.Extra {
+				extraCopy[k] = v
+			}
+			extraCopy["allow_upload"] = true
+			clone.Config.Extra = extraCopy
+			if ovDrv, oerr := storage.OpenDriverWithDB(s.DB, clone, func(sid string) {
+				if s.MediaWarp != nil {
+					s.MediaWarp.InvalidateStorage(sid)
+				}
+			}); oerr == nil {
+				dstDrv = ovDrv
+			}
+		}
+	}
 	rc2, sz2, err := srcDrv.OpenRead(ctx, req.SrcPath)
 	if err != nil {
 		return nil, err
 	}
 	defer rc2.Close()
+	if sz2 <= 0 {
+		sz2 = sz
+	}
 	ent, err := dstDrv.WriteStream(ctx, path.Clean(dstDir+"/"+fileName), sz2, rc2, true)
 	if err != nil {
 		return nil, err

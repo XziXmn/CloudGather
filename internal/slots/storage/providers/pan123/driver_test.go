@@ -607,3 +607,57 @@ func TestPan123Round2Alignment(t *testing.T) {
 		t.Fatalf("expected openapi ResolveOffline to reject magnet:")
 	}
 }
+
+func TestPan123Round3UploadHardening(t *testing.T) {
+	// False positive guard: Reuse=false, Key="", FileId=0 must NOT match rapid upload.
+	var upHits atomic.Int32
+	var s3Hits atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/b/api/file/upload_request":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["fileName"] == "fake.mkv" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"Reuse": false, "Key": "", "FileId": 0}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"FileId": 500, "Reuse": false, "Key": "k/u", "Bucket": "b", "UploadId": "u1", "StorageNode": "n1", "SliceSize": 1024},
+			})
+		case "/b/api/file/s3_upload_object/auth", "/b/api/file/s3_repare_upload_parts_batch":
+			n := upHits.Add(1)
+			u := srvURL + "/put-exp"
+			if n >= 2 {
+				u = srvURL + "/put-ok"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"presignedUrls": map[string]string{"1": u}}})
+		case "/put-exp":
+			w.WriteHeader(http.StatusForbidden)
+		case "/put-ok":
+			s3Hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/b/api/file/upload_complete/v2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"completed": true, "file_info": map[string]any{"FileId": 599}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	d := New(storage.DriverConfig{
+		DriverType: "pan123",
+		Host:       srv.URL,
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": "web", "web_api_base": srv.URL, "allow_upload": true},
+	})
+	if res, err := d.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{Name: "fake.mkv", SizeByte: 10, MD5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", DstDirRel: "/"}); err != nil || res.Matched {
+		t.Fatalf("expected false-positive guarded miss, got %+v err=%v", res, err)
+	}
+	ent, err := d.WriteStream(context.Background(), "/real.mkv", 12, strings.NewReader("hello-upload"), true)
+	if err != nil || ent.FileID != "599" || s3Hits.Load() != 1 || upHits.Load() < 2 {
+		t.Fatalf("expected 403 presign refresh & complete file_info id=599, got ent=%+v s3=%d upHits=%d err=%v", ent, s3Hits.Load(), upHits.Load(), err)
+	}
+}
