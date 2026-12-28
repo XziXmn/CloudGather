@@ -244,15 +244,16 @@ export function StorageModal() {
         }
       }
       const editing = storageModal.editing
+      const didReauth = !editing || p123LoggedIn || gyLoggedIn || Boolean(overrides?.token?.trim() || overrides?.webAuthToken?.trim())
       const payload = {
         id: editing?.id || '',
         name: finalName,
         type: driver,
         enabled: editing?.enabled ?? true,
-        status: editing?.status || 'online',
+        status: didReauth ? 'online' : (editing?.status || 'online'),
         usedPct: editing?.usedPct ?? 0,
         usedLabel: editing?.usedLabel ?? '',
-        lastError: editing?.lastError ?? '',
+        lastError: didReauth ? '' : (editing?.lastError ?? ''),
         mountGuard: driver === 'local' ? mountGuard : false,
         rootPath: safeRoot,
         host: effectiveHost,
@@ -273,6 +274,20 @@ export function StorageModal() {
         const caps = await api.getStorageCapabilities(saved.id)
         setStorageCapabilities(prev => ({ ...prev, [saved.id]: caps }))
       } catch { /* ignore */ }
+      if (isCloudAuto && saved.id) {
+        void api.testStorage(saved.id)
+          .then(res => {
+            setStorages(prev => prev.map(x => (x.id === saved.id ? {
+              ...x,
+              status: res.status === 'online' ? 'online' : 'offline',
+              latency: res.latency || x.latency,
+              lastError: res.status === 'online' ? '' : (res.error || '连接失败'),
+              ...(typeof res.usedPct === 'number' ? { usedPct: res.usedPct } : {}),
+              ...(res.usedLabel ? { usedLabel: res.usedLabel } : {}),
+            } : x)))
+          })
+          .catch(() => { /* silent background quota/health refresh */ })
+      }
       toast.success(editing ? '存储连接已更新' : `已登录并添加「${saved.name}」`)
       closeStorageModal()
     } catch (e: any) {

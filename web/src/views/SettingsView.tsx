@@ -181,6 +181,7 @@ export function SettingsView() {
     storages,
     setStorages,
     storageCapabilities,
+    setStorageCapabilities,
     tasks,
     openNewStorage,
     openEditStorage,
@@ -622,6 +623,11 @@ export function SettingsView() {
                       </div>
                       <KProgress value={s.usedPct} tone={s.status === 'offline' || s.usedPct > 70 ? 'warning' : 'primary'} />
                     </div>
+                    {s.status === 'offline' && s.lastError && (
+                      <div className="truncate rounded-md border border-[hsl(var(--destructive)/0.25)] bg-[hsl(var(--destructive-soft))] px-2 py-1 text-[11.5px] destructive-text" title={s.lastError}>
+                        {s.lastError}
+                      </div>
+                    )}
                     {(() => {
                       const caps = storageCapabilities[s.id]
                       if (!caps) return null
@@ -663,9 +669,13 @@ export function SettingsView() {
                                 ...x,
                                 status: res.status === 'online' ? 'online' : 'offline',
                                 latency: res.latency || '超时',
+                                lastError: res.status === 'online' ? '' : (res.error || '连接失败'),
                                 ...(typeof res.usedPct === 'number' ? { usedPct: res.usedPct } : {}),
                                 ...(res.usedLabel ? { usedLabel: res.usedLabel } : {}),
                               } : x)))
+                              void api.getStorageCapabilities(s.id)
+                                .then(caps => setStorageCapabilities(prev => ({ ...prev, [s.id]: caps })))
+                                .catch(() => { /* ignore */ })
                               if (res.status === 'online') toast.success(`「${s.name}」连通正常，延时 ${res.latency}`)
                               else toast.warning(`「${s.name}」连接失败：${res.error || '请检查配置'}`)
                             } else {
@@ -2174,7 +2184,7 @@ export function SettingsView() {
                             const url = URL.createObjectURL(blob)
                             const a = document.createElement('a')
                             a.href = url
-                            a.download = `cirro-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`
+                            a.download = `cirro-diagnostics-${new Date().toISOString().slice(0, 10)}.json`
                             document.body.appendChild(a)
                             a.click()
                             a.remove()

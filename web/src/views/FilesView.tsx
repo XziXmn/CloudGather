@@ -8,6 +8,7 @@ import {
   IconClose,
   IconCloudDownload,
   IconCornerDownRight,
+  IconEdit,
   IconFiles,
   IconLink,
   IconPlus,
@@ -21,7 +22,13 @@ import {
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
 import { useApp, type FileEntry } from '@/data/store'
-import { api, type MediaIdentifyResult } from '@/lib/api'
+import {
+  api,
+  type MediaIdentifyResult,
+  type RapidUploadLocalResult,
+  type StorageOfflineTask,
+  type StorageShareEntry,
+} from '@/lib/api'
 import { copyText } from '@/lib/utils'
 import {
   ConfirmModal,
@@ -86,35 +93,96 @@ export function FilesView() {
   const [offlineOpen, setOfflineOpen] = useState(false)
   const [offlineTab, setOfflineTab] = useState<'new' | 'list'>('new')
   const [offlineUrl, setOfflineUrl] = useState('')
+  const [offlineResolvedUrl, setOfflineResolvedUrl] = useState('')
   const [offlineName, setOfflineName] = useState('')
   const [offlineResolved, setOfflineResolved] = useState<Array<{ index: number; name: string; sizeBytes: number }>>([])
-  const [offlineTasks, setOfflineTasks] = useState<Array<{ taskId: string; name: string; status: string; progress: number; errorMsg?: string }>>([])
+  const [offlineSelectedIdx, setOfflineSelectedIdx] = useState<Set<number>>(new Set())
+  const [offlineTasks, setOfflineTasks] = useState<StorageOfflineTask[]>([])
+  const [offlinePage, setOfflinePage] = useState(1)
+  const [offlineHasMore, setOfflineHasMore] = useState(false)
+  const [offlineDeleteTarget, setOfflineDeleteTarget] = useState<StorageOfflineTask | null>(null)
+  const [offlineDeleteFiles, setOfflineDeleteFiles] = useState(false)
   const [offlineBusy, setOfflineBusy] = useState(false)
 
-  // Rapid Upload (.cas / Hash Link) Import & Export Dialog
+  // Cloud Share Transfer Dialog
+  const [shareOpen, setShareOpen] = useState(false)
+  const [shareUrl, setShareUrl] = useState('')
+  const [sharePassCode, setSharePassCode] = useState('')
+  const [shareEntries, setShareEntries] = useState<StorageShareEntry[]>([])
+  const [sharePathStack, setSharePathStack] = useState<Array<{ id: string; name: string }>>([])
+  const [shareSelected, setShareSelected] = useState<Set<string>>(new Set())
+  const [shareTruncated, setShareTruncated] = useState(false)
+  const [shareBusy, setShareBusy] = useState(false)
+
+  // Single-row quick delete confirm
+  const [singleDelTarget, setSingleDelTarget] = useState<FileEntry | null>(null)
+
+  // Rapid Upload (.cas / Hash Link / Local Upload) Dialog
   const [rapidOpen, setRapidOpen] = useState(false)
-  const [rapidTab, setRapidTab] = useState<'import' | 'export'>('import')
+  const [rapidTab, setRapidTab] = useState<'import' | 'export' | 'upload'>('import')
   const [rapidManifest, setRapidManifest] = useState('')
   const [rapidResults, setRapidResults] = useState<Array<{ name: string; dstDir: string; matched: boolean; fileId?: string; error?: string }>>([])
   const [rapidExportCas, setRapidExportCas] = useState('')
   const [rapidExportLines, setRapidExportLines] = useState('')
+  const [rapidSrcStorageId, setRapidSrcStorageId] = useState('')
+  const [rapidSrcPath, setRapidSrcPath] = useState('')
+  const [rapidAllowRealUpload, setRapidAllowRealUpload] = useState(false)
+  const [rapidUploadResult, setRapidUploadResult] = useState<RapidUploadLocalResult | null>(null)
   const [rapidBusy, setRapidBusy] = useState(false)
 
   const curStorageObj = storages.find(s => s.id === storageId)
   const curCaps = storageCapabilities[storageId]
+  const canShareCur = Boolean(curCaps?.canShare)
   const canOfflineCur = Boolean(curCaps?.canOffline)
   const canRapidCur = Boolean(curCaps?.canRapidUpload || curStorageObj?.type === 'local')
+  const localStorages = React.useMemo(() => storages.filter(s => s.type === 'local'), [storages])
 
-  const refreshOfflineTasks = async () => {
+  const isVideoName = (name: string) => /\.(mkv|mp4|mov|avi|ts|m2ts|iso|flv|wmv|webm|rmvb)$/i.test(name)
+
+  const refreshOfflineTasks = React.useCallback(async (page = 1, append = false, silent = false) => {
     if (!backendOnline || !canOfflineCur) return
-    setOfflineBusy(true)
+    if (!silent) setOfflineBusy(true)
     try {
-      const res = await api.listStorageOfflineTasks(storageId, 1, 50)
-      setOfflineTasks(res.tasks || [])
+      const pageSize = append ? 50 : Math.max(50, offlineTasks.length || 50)
+      const res = await api.listStorageOfflineTasks(storageId, page, pageSize)
+      const incoming = res.tasks || []
+      setOfflineTasks(prev => {
+        if (!append) return incoming
+        const seen = new Set(prev.map(x => x.taskId))
+        return [...prev, ...incoming.filter(x => !seen.has(x.taskId))]
+      })
+      setOfflinePage(res.page || page)
+      setOfflineHasMore(Boolean(res.hasMore))
     } catch (e: any) {
-      toast.error(`读取离线任务失败：${e.message}`)
+      if (!silent) toast.error(`读取离线任务失败：${e.message}`)
     } finally {
-      setOfflineBusy(false)
+      if (!silent) setOfflineBusy(false)
+    }
+  }, [backendOnline, canOfflineCur, storageId, offlineTasks.length])
+
+  const loadShareDir = async (parentId = '', nextStack?: Array<{ id: string; name: string }>) => {
+    const trimmedUrl = shareUrl.trim()
+    if (!trimmedUrl) {
+      toast.warning('请先填写分享链接')
+      return
+    }
+    setShareBusy(true)
+    try {
+      const res = await api.listStorageShare(storageId, {
+        url: trimmedUrl,
+        passCode: sharePassCode.trim() || undefined,
+        parentId: parentId || undefined,
+        maxDepth: 1,
+        maxItems: 200,
+      })
+      setShareEntries(res.entries || [])
+      setShareTruncated(Boolean(res.truncated))
+      setShareSelected(new Set())
+      if (nextStack !== undefined) setSharePathStack(nextStack)
+    } catch (e: any) {
+      toast.error(`解析分享失败：${e.message}`)
+    } finally {
+      setShareBusy(false)
     }
   }
   const listReqRef = React.useRef(0)
@@ -140,7 +208,44 @@ export function FilesView() {
 
   React.useEffect(() => {
     setMoveTargetStorage(storageId)
+    // Clear stale cloud modal state whenever switching storage.
+    setOfflineUrl('')
+    setOfflineResolvedUrl('')
+    setOfflineName('')
+    setOfflineResolved([])
+    setOfflineSelectedIdx(new Set())
+    setOfflineTasks([])
+    setOfflinePage(1)
+    setOfflineHasMore(false)
+    setShareUrl('')
+    setSharePassCode('')
+    setShareEntries([])
+    setSharePathStack([])
+    setShareSelected(new Set())
+    setShareTruncated(false)
+    setRapidManifest('')
+    setRapidResults([])
+    setRapidExportCas('')
+    setRapidExportLines('')
+    setRapidUploadResult(null)
   }, [storageId])
+
+  React.useEffect(() => {
+    if (localStorages.length > 0 && !localStorages.some(s => s.id === rapidSrcStorageId)) {
+      setRapidSrcStorageId(localStorages[0].id)
+    }
+  }, [localStorages, rapidSrcStorageId])
+
+  // Auto-poll active offline download jobs every 5s while viewing the list tab.
+  React.useEffect(() => {
+    if (!offlineOpen || offlineTab !== 'list' || !backendOnline || !canOfflineCur) return
+    const hasActive = offlineTasks.some(tk => tk.status === 'pending' || tk.status === 'running')
+    if (!hasActive) return
+    const timer = window.setInterval(() => {
+      void refreshOfflineTasks(1, false, true)
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [offlineOpen, offlineTab, backendOnline, canOfflineCur, offlineTasks, refreshOfflineTasks])
 
   const enterDir = React.useCallback((nextSegs: string[]) => {
     setPathSegs(nextSegs)
@@ -546,8 +651,8 @@ export function FilesView() {
                 {idResults.length > 0 && (
                   <div className="max-h-40 space-y-1.5 overflow-y-auto">
                     {idResults.map(r => {
-                      const itemKey = `${r.provider}_${r.tmdbId || r.title}`
-                      const isPicked = pickedMeta !== null && `${pickedMeta.provider}_${pickedMeta.tmdbId || pickedMeta.title}` === itemKey
+                      const itemKey = `${r.provider}_${r.tmdbId || r.bangumiId || r.title}`
+                      const isPicked = pickedMeta !== null && `${pickedMeta.provider}_${pickedMeta.tmdbId || pickedMeta.bangumiId || pickedMeta.title}` === itemKey
                       return (
                         <button
                           key={itemKey}
@@ -915,20 +1020,40 @@ export function FilesView() {
               </KButton>
             ) : null
           })()}
+          <KButton variant="outline" size="sm" disabled={dirLoading} onClick={reloadLiveDir}>
+            <IconRefresh className={cn('h-3.5 w-3.5', dirLoading && 'animate-spin')} /> 刷新
+          </KButton>
           <KButton variant="outline" size="sm" onClick={() => void copyText('/' + pathSegs.join('/'), '已复制当前路径')}>
             复制路径
           </KButton>
+          {canShareCur && (
+            <KButton
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setShareEntries([])
+                setSharePathStack([])
+                setShareSelected(new Set())
+                setShareTruncated(false)
+                setShareOpen(true)
+              }}
+            >
+              <IconShare className="h-3.5 w-3.5" /> 分享转存
+            </KButton>
+          )}
           {canOfflineCur && (
             <KButton
               variant="outline"
               size="sm"
               onClick={() => {
                 setOfflineUrl('')
+                setOfflineResolvedUrl('')
                 setOfflineName('')
                 setOfflineResolved([])
+                setOfflineSelectedIdx(new Set())
                 setOfflineTab('new')
                 setOfflineOpen(true)
-                void refreshOfflineTasks()
+                void refreshOfflineTasks(1, false, false)
               }}
             >
               <IconCloudDownload className="h-3.5 w-3.5" /> 离线下载
@@ -940,6 +1065,7 @@ export function FilesView() {
               size="sm"
               onClick={() => {
                 setRapidResults([])
+                setRapidUploadResult(null)
                 setRapidTab(curCaps?.canRapidUpload ? 'import' : 'export')
                 setRapidOpen(true)
               }}
@@ -1027,8 +1153,11 @@ export function FilesView() {
         ) : dirError ? (
           <div className="flex flex-col items-center gap-3 py-14 text-center">
             <div className="text-[13.5px] font-medium destructive-text">读取目录失败：{dirError}</div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap justify-center gap-2">
               <KButton variant="outline" size="sm" onClick={reloadLiveDir}>重新加载</KButton>
+              {pathSegs.length > 0 && (
+                <KButton variant="outline" size="sm" onClick={() => enterDir([])}>返回根目录</KButton>
+              )}
               <KButton
                 variant="ghost"
                 size="sm"
@@ -1053,7 +1182,7 @@ export function FilesView() {
           </div>
         ) : viewMode === 'list' ? (
           <div className="divide-y divide-border/75">
-            <div className="grid grid-cols-[24px_32px_minmax(0,1fr)_36px] items-center gap-3 bg-subtle/70 px-4 py-2 text-[11.5px] font-medium text-muted-foreground sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_36px]">
+            <div className="grid grid-cols-[24px_32px_minmax(0,1fr)_88px] items-center gap-3 bg-subtle/70 px-4 py-2 text-[11.5px] font-medium text-muted-foreground sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px]">
               <KCheckbox
                 checked={allVisibleSelected}
                 aria-label="全选或取消全选当前列表"
@@ -1080,7 +1209,7 @@ export function FilesView() {
                 <div
                   key={f.id}
                   className={cn(
-                    'grid grid-cols-[24px_32px_minmax(0,1fr)_36px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_36px]',
+                    'grid grid-cols-[24px_32px_minmax(0,1fr)_88px] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px]',
                     checked && 'bg-primary-soft/45',
                   )}
                 >
@@ -1124,7 +1253,7 @@ export function FilesView() {
                   </button>
                   <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.size}</span>
                   <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.mtime}</span>
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-end gap-0.5">
                     {!f.isDir && (
                       <KButton
                         variant="ghost"
@@ -1146,6 +1275,28 @@ export function FilesView() {
                         <IconLink className="h-3.5 w-3.5" />
                       </KButton>
                     )}
+                    <KButton
+                      variant="ghost"
+                      size="icon"
+                      title="重命名"
+                      aria-label={`重命名 ${f.name}`}
+                      onClick={() => {
+                        setSingleRenameTarget(f)
+                        setSingleRenameVal(f.name)
+                      }}
+                    >
+                      <IconEdit className="h-3.5 w-3.5" />
+                    </KButton>
+                    <KButton
+                      variant="ghost"
+                      size="icon"
+                      className="destructive-text"
+                      title="删除"
+                      aria-label={`删除 ${f.name}`}
+                      onClick={() => setSingleDelTarget(f)}
+                    >
+                      <IconTrash className="h-3.5 w-3.5" />
+                    </KButton>
                   </div>
                 </div>
               )
@@ -1229,7 +1380,16 @@ export function FilesView() {
               </KButton>
             )}
             <KButton variant="ghost" size="sm" onClick={openRenameWorkbench}>批量重命名</KButton>
-            <KButton variant="ghost" size="sm" onClick={() => setMoveOpen(true)}>移动到</KButton>
+            <KButton
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setMoveTargetPath('/' + pathSegs.join('/'))
+                setMoveOpen(true)
+              }}
+            >
+              移动到
+            </KButton>
             <KButton variant="dangerSoft" size="sm" onClick={() => setDelConfirm(true)}>删除</KButton>
             <KButton variant="ghost" size="icon" title="取消全部选择" aria-label="取消全部选择" onClick={() => setSelected(new Set())}>
               <IconClose className="h-3.5 w-3.5" />
@@ -1335,6 +1495,154 @@ export function FilesView() {
         </form>
       </KDialog>
 
+      {/* Cloud Share Transfer Modal */}
+      <KDialog
+        open={shareOpen}
+        onOpenChange={v => !v && setShareOpen(false)}
+        title={`分享转存 · ${curStorageObj?.name || ''}`}
+        className="!w-[min(680px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span className="text-[12px] text-muted-foreground">转存至当前目录：/{pathSegs.join('/')}</span>
+            <div className="flex items-center gap-2">
+              <KButton variant="outline" onClick={() => setShareOpen(false)}>关闭</KButton>
+              <KButton
+                variant="primary"
+                disabled={shareBusy || shareSelected.size === 0 || !shareUrl.trim()}
+                onClick={async () => {
+                  setShareBusy(true)
+                  try {
+                    const res = await api.saveStorageShare(storageId, {
+                      url: shareUrl.trim(),
+                      passCode: sharePassCode.trim() || undefined,
+                      fileIds: [...shareSelected],
+                      dstDirRel: '/' + pathSegs.join('/'),
+                    })
+                    toast.success(`已转存 ${res.savedCount ?? shareSelected.size} 项至当前目录`)
+                    setShareSelected(new Set())
+                    setShareOpen(false)
+                    reloadLiveDir()
+                  } catch (e: any) {
+                    toast.error(`转存失败：${e.message}`)
+                  } finally {
+                    setShareBusy(false)
+                  }
+                }}
+              >
+                {shareBusy ? '转存中...' : `转存已选 (${shareSelected.size})`}
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_120px_auto]">
+            <KInput
+              className="font-mono text-[12px]"
+              value={shareUrl}
+              onChange={e => setShareUrl(e.target.value)}
+              placeholder="粘贴网盘分享链接..."
+            />
+            <KInput
+              value={sharePassCode}
+              onChange={e => setSharePassCode(e.target.value)}
+              placeholder="提取码（可选）"
+            />
+            <KButton
+              variant="primary"
+              disabled={shareBusy || !shareUrl.trim()}
+              onClick={() => void loadShareDir('', [])}
+            >
+              {shareBusy ? '解析中...' : '解析分享'}
+            </KButton>
+          </div>
+          {sharePathStack.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 text-[12px] text-muted-foreground">
+              <button
+                type="button"
+                className="hover:text-foreground"
+                onClick={() => void loadShareDir('', [])}
+              >
+                分享根目录
+              </button>
+              {sharePathStack.map((seg, i) => (
+                <React.Fragment key={seg.id + i}>
+                  <span className="opacity-50">/</span>
+                  <button
+                    type="button"
+                    className={cn(i === sharePathStack.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground')}
+                    onClick={() => void loadShareDir(seg.id, sharePathStack.slice(0, i + 1))}
+                  >
+                    {seg.name}
+                  </button>
+                </React.Fragment>
+              ))}
+            </div>
+          )}
+          {shareEntries.length > 0 ? (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <span className="text-muted-foreground num">
+                  共 {shareEntries.length} 项 · 已选 {shareSelected.size} 项
+                  {shareTruncated ? '（已达单页上限）' : ''}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <KButton variant="ghost" size="sm" onClick={() => setShareSelected(new Set(shareEntries.map(e => e.fileId)))}>全选</KButton>
+                  <KButton variant="ghost" size="sm" onClick={() => setShareSelected(new Set(shareEntries.filter(e => !e.isDir && isVideoName(e.name)).map(e => e.fileId)))}>仅选视频</KButton>
+                  <KButton variant="ghost" size="sm" onClick={() => setShareSelected(new Set())}>清空</KButton>
+                </div>
+              </div>
+              <div className="max-h-72 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-subtle/35 text-[12.5px]">
+                {shareEntries.map(e => {
+                  const isChecked = shareSelected.has(e.fileId)
+                  return (
+                    <div key={e.fileId} className="flex items-center gap-2.5 px-3 py-2 hover:bg-subtle">
+                      <KCheckbox
+                        checked={isChecked}
+                        aria-label={`选择 ${e.name}`}
+                        onCheckedChange={() =>
+                          setShareSelected(prev => {
+                            const next = new Set(prev)
+                            if (next.has(e.fileId)) next.delete(e.fileId)
+                            else next.add(e.fileId)
+                            return next
+                          })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className={cn('min-w-0 flex-1 truncate text-left', e.isDir ? 'font-medium text-foreground hover:underline' : 'text-foreground')}
+                        onClick={() => {
+                          if (e.isDir) {
+                            void loadShareDir(e.fileId, [...sharePathStack, { id: e.fileId, name: e.name }])
+                          } else {
+                            setShareSelected(prev => {
+                              const next = new Set(prev)
+                              if (next.has(e.fileId)) next.delete(e.fileId)
+                              else next.add(e.fileId)
+                              return next
+                            })
+                          }
+                        }}
+                      >
+                        {e.name}
+                      </button>
+                      <span className="shrink-0 text-[11.5px] text-muted-foreground num">
+                        {e.isDir ? '目录' : `${(e.sizeBytes / 1024 / 1024).toFixed(1)} MB`}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-border bg-subtle/35 py-10 text-center text-[13px] text-muted-foreground">
+              输入分享链接后点击「解析分享」，选择要转存的文件或目录。
+            </div>
+          )}
+        </div>
+      </KDialog>
+
       {/* Cloud Offline Download Modal */}
       <KDialog
         open={offlineOpen}
@@ -1354,7 +1662,7 @@ export function FilesView() {
             onValueChange={v => {
               const nv = v as 'new' | 'list'
               setOfflineTab(nv)
-              if (nv === 'list') void refreshOfflineTasks()
+              if (nv === 'list') void refreshOfflineTasks(1, false, false)
             }}
             items={[
               { value: 'new', label: '新建离线' },
@@ -1368,7 +1676,12 @@ export function FilesView() {
                 <KInput
                   className="font-mono text-[12px]"
                   value={offlineUrl}
-                  onChange={e => setOfflineUrl(e.target.value)}
+                  onChange={e => {
+                    setOfflineUrl(e.target.value)
+                    setOfflineResolvedUrl('')
+                    setOfflineResolved([])
+                    setOfflineSelectedIdx(new Set())
+                  }}
                   placeholder="magnet:?xt=urn:btih:... 或 https://..."
                 />
               </div>
@@ -1385,9 +1698,15 @@ export function FilesView() {
                     setOfflineBusy(true)
                     try {
                       const res = await api.resolveStorageOffline(storageId, offlineUrl.trim())
-                      setOfflineResolved(res.files || [])
+                      const files = res.files || []
+                      setOfflineResolved(files)
+                      setOfflineResolvedUrl(res.resolvedUrl || '')
+                      const defaults = res.recommendIndexes && res.recommendIndexes.length > 0
+                        ? res.recommendIndexes
+                        : files.map(f => f.index)
+                      setOfflineSelectedIdx(new Set(defaults))
                       if (res.title && !offlineName) setOfflineName(res.title)
-                      toast.success(`解析完成：${res.files?.length || 0} 个文件`)
+                      toast.success(`解析完成：${files.length} 个文件`)
                     } catch (e: any) {
                       toast.error(`解析失败：${e.message}`)
                     } finally {
@@ -1402,19 +1721,26 @@ export function FilesView() {
                   size="sm"
                   disabled={offlineBusy || !offlineUrl.trim()}
                   onClick={async () => {
+                    if (offlineResolved.length > 0 && offlineSelectedIdx.size === 0) {
+                      toast.warning('请至少勾选 1 个要离线下载的文件')
+                      return
+                    }
                     setOfflineBusy(true)
                     try {
                       await api.addStorageOffline(storageId, {
-                        url: offlineUrl.trim(),
+                        url: offlineResolvedUrl || offlineUrl.trim(),
                         dstDirRel: '/' + pathSegs.join('/'),
                         newName: offlineName.trim() || undefined,
+                        fileIndexes: offlineResolved.length > 0 ? [...offlineSelectedIdx] : undefined,
                       })
                       toast.success('离线任务已提交')
                       setOfflineUrl('')
+                      setOfflineResolvedUrl('')
                       setOfflineName('')
                       setOfflineResolved([])
+                      setOfflineSelectedIdx(new Set())
                       setOfflineTab('list')
-                      await refreshOfflineTasks()
+                      await refreshOfflineTasks(1, false, false)
                     } catch (e: any) {
                       toast.error(`投递失败：${e.message}`)
                     } finally {
@@ -1426,20 +1752,48 @@ export function FilesView() {
                 </KButton>
               </div>
               {offlineResolved.length > 0 && (
-                <div className="max-h-48 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-subtle/40 text-[12px]">
-                  {offlineResolved.map(f => (
-                    <div key={f.index} className="flex items-center justify-between gap-2 px-3 py-2">
-                      <span className="truncate text-foreground">{f.name}</span>
-                      <span className="shrink-0 text-muted-foreground num">{(f.sizeBytes / 1024 / 1024).toFixed(1)} MB</span>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                    <span className="text-muted-foreground num">已选 {offlineSelectedIdx.size} / {offlineResolved.length} 个文件</span>
+                    <div className="flex items-center gap-1.5">
+                      <KButton variant="ghost" size="sm" onClick={() => setOfflineSelectedIdx(new Set(offlineResolved.map(f => f.index)))}>全选</KButton>
+                      <KButton variant="ghost" size="sm" onClick={() => setOfflineSelectedIdx(new Set(offlineResolved.filter(f => isVideoName(f.name)).map(f => f.index)))}>仅选视频</KButton>
+                      <KButton variant="ghost" size="sm" onClick={() => setOfflineSelectedIdx(new Set())}>清空</KButton>
                     </div>
-                  ))}
+                  </div>
+                  <div className="max-h-48 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-subtle/40 text-[12px]">
+                    {offlineResolved.map(f => {
+                      const isChecked = offlineSelectedIdx.has(f.index)
+                      return (
+                        <div key={f.index} className="flex items-center gap-2.5 px-3 py-2">
+                          <KCheckbox
+                            checked={isChecked}
+                            aria-label={`选择 ${f.name}`}
+                            onCheckedChange={() =>
+                              setOfflineSelectedIdx(prev => {
+                                const next = new Set(prev)
+                                if (next.has(f.index)) next.delete(f.index)
+                                else next.add(f.index)
+                                return next
+                              })
+                            }
+                          />
+                          <span className="min-w-0 flex-1 truncate text-foreground">{f.name}</span>
+                          <span className="shrink-0 text-muted-foreground num">{(f.sizeBytes / 1024 / 1024).toFixed(1)} MB</span>
+                        </div>
+                      )
+                    })}
+                  </div>
                 </div>
               )}
             </div>
           ) : (
             <div className="space-y-3">
-              <div className="flex justify-end">
-                <KButton variant="outline" size="sm" disabled={offlineBusy} onClick={() => void refreshOfflineTasks()}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] text-muted-foreground">
+                  {offlineTasks.some(tk => tk.status === 'pending' || tk.status === 'running') ? '存在进行中任务，每 5 秒自动刷新' : '已显示最新进度'}
+                </span>
+                <KButton variant="outline" size="sm" disabled={offlineBusy} onClick={() => void refreshOfflineTasks(1, false, false)}>
                   <IconRefresh className={cn('h-3.5 w-3.5', offlineBusy && 'animate-spin')} /> 刷新进度
                 </KButton>
               </div>
@@ -1452,24 +1806,44 @@ export function FilesView() {
                   {offlineTasks.map(tk => (
                     <div key={tk.taskId} className="space-y-1.5 rounded-xl border border-border bg-card p-3">
                       <div className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="truncate font-medium text-foreground">{tk.name || tk.taskId}</span>
-                        <div className="flex items-center gap-2">
+                        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{tk.name || tk.taskId}</span>
+                        <div className="flex shrink-0 items-center gap-1.5">
                           <StatusText tone={tk.status === 'completed' ? 'success' : tk.status === 'failed' ? 'danger' : 'primary'}>
                             {tk.status === 'completed' ? '已完成' : tk.status === 'failed' ? '失败' : `${tk.progress}%`}
                           </StatusText>
+                          {tk.status === 'failed' && tk.url && (
+                            <KButton
+                              variant="outline"
+                              size="sm"
+                              disabled={offlineBusy}
+                              onClick={async () => {
+                                setOfflineBusy(true)
+                                try {
+                                  await api.addStorageOffline(storageId, {
+                                    url: tk.url!,
+                                    dstDirRel: '/' + pathSegs.join('/'),
+                                    newName: tk.name || undefined,
+                                  })
+                                  toast.success('已重新提交离线任务')
+                                  await refreshOfflineTasks(1, false, false)
+                                } catch (e: any) {
+                                  toast.error(`重试失败：${e.message}`)
+                                } finally {
+                                  setOfflineBusy(false)
+                                }
+                              }}
+                            >
+                              重试
+                            </KButton>
+                          )}
                           <KButton
                             variant="ghost"
                             size="icon"
                             className="destructive-text"
                             aria-label="删除离线任务"
-                            onClick={async () => {
-                              try {
-                                await api.deleteStorageOfflineTasks(storageId, [tk.taskId], false)
-                                toast.success('已删除离线任务')
-                                await refreshOfflineTasks()
-                              } catch (e: any) {
-                                toast.error(e.message)
-                              }
+                            onClick={() => {
+                              setOfflineDeleteFiles(false)
+                              setOfflineDeleteTarget(tk)
                             }}
                           >
                             <IconTrash className="h-3.5 w-3.5" />
@@ -1477,8 +1851,23 @@ export function FilesView() {
                         </div>
                       </div>
                       <KProgress value={tk.progress} tone={tk.status === 'failed' ? 'danger' : tk.status === 'completed' ? 'success' : 'primary'} />
+                      {tk.errorMsg && (
+                        <div className="break-all text-[11.5px] destructive-text">{tk.errorMsg}</div>
+                      )}
                     </div>
                   ))}
+                  {offlineHasMore && (
+                    <div className="flex justify-center pt-1">
+                      <KButton
+                        variant="outline"
+                        size="sm"
+                        disabled={offlineBusy}
+                        onClick={() => void refreshOfflineTasks(offlinePage + 1, true, false)}
+                      >
+                        加载更多
+                      </KButton>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1486,7 +1875,55 @@ export function FilesView() {
         </div>
       </KDialog>
 
-      {/* Rapid Upload (.cas / Hash Link) Import & Export Modal */}
+      {/* Delete Offline Task Confirm */}
+      <KDialog
+        open={Boolean(offlineDeleteTarget)}
+        onOpenChange={v => { if (!v && !offlineBusy) setOfflineDeleteTarget(null) }}
+        title="删除离线任务"
+        className="!w-[min(420px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span />
+            <div className="flex gap-2">
+              <KButton variant="outline" disabled={offlineBusy} onClick={() => setOfflineDeleteTarget(null)}>取消</KButton>
+              <KButton
+                variant="dangerSoft"
+                disabled={offlineBusy}
+                onClick={async () => {
+                  if (!offlineDeleteTarget) return
+                  setOfflineBusy(true)
+                  try {
+                    await api.deleteStorageOfflineTasks(storageId, [offlineDeleteTarget.taskId], offlineDeleteFiles)
+                    toast.success('已删除离线任务')
+                    setOfflineDeleteTarget(null)
+                    await refreshOfflineTasks(1, false, false)
+                  } catch (e: any) {
+                    toast.error(e.message)
+                  } finally {
+                    setOfflineBusy(false)
+                  }
+                }}
+              >
+                确认删除
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3 p-5">
+          <div className="break-all text-[13px] text-foreground">
+            确定删除离线任务「{offlineDeleteTarget?.name || offlineDeleteTarget?.taskId}」？
+          </div>
+          <SwitchRow
+            title="同时删除云盘已下载文件"
+            desc="开启后将同步清理该任务关联的远端文件"
+            checked={offlineDeleteFiles}
+            onCheckedChange={setOfflineDeleteFiles}
+          />
+        </div>
+      </KDialog>
+
+      {/* Rapid Upload (.cas / Hash Link / Local Upload) Modal */}
       <KDialog
         open={rapidOpen}
         onOpenChange={v => !v && setRapidOpen(false)}
@@ -1494,7 +1931,7 @@ export function FilesView() {
         className="!w-[min(660px,calc(100vw-24px))]"
         footer={
           <>
-            <span className="text-[12px] text-muted-foreground">零流量哈希秒传，支持 .cas JSON 与 md5/gcid 文本清单</span>
+            <span className="text-[12px] text-muted-foreground">零流量哈希秒传，支持 .cas JSON、哈希清单与本地秒传上传</span>
             <KButton variant="primary" onClick={() => setRapidOpen(false)}>关闭</KButton>
           </>
         }
@@ -1502,10 +1939,11 @@ export function FilesView() {
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
           <KTabs
             value={rapidTab}
-            onValueChange={v => setRapidTab(v as 'import' | 'export')}
+            onValueChange={v => setRapidTab(v as 'import' | 'export' | 'upload')}
             items={[
               { value: 'import', label: '导入秒传 / .cas' },
               { value: 'export', label: '导出秒传清单' },
+              { value: 'upload', label: '本地秒传上传' },
             ]}
           />
           {rapidTab === 'import' ? (
@@ -1574,7 +2012,7 @@ export function FilesView() {
                 </div>
               )}
             </div>
-          ) : (
+          ) : rapidTab === 'export' ? (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[12.5px] text-muted-foreground">
@@ -1639,9 +2077,138 @@ export function FilesView() {
                 </div>
               )}
             </div>
+          ) : (
+            <div className="space-y-3">
+              {!curCaps?.canRapidUpload && (
+                <div className="rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3 py-2 text-[12px] warning-text">
+                  当前目标存储不支持秒传上传；请切换到已登录的 123 云盘或光鸭全能模式存储。
+                </div>
+              )}
+              {localStorages.length === 0 ? (
+                <div className="rounded-lg border border-border bg-subtle/40 px-3 py-4 text-center text-[12.5px] text-muted-foreground">
+                  暂无本地存储，请先在「设置 → 存储连接」中添加本地存储。
+                </div>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">本地来源存储</label>
+                    <KSelect
+                      value={rapidSrcStorageId || localStorages[0].id}
+                      onValueChange={setRapidSrcStorageId}
+                      options={localStorages.map(s => ({ value: s.id, label: s.name }))}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[12.5px] font-medium text-muted-foreground">本地文件相对路径</label>
+                    <KInput
+                      className="font-mono text-[12px]"
+                      value={rapidSrcPath}
+                      onChange={e => setRapidSrcPath(e.target.value)}
+                      placeholder="/电影/Demo.mkv"
+                    />
+                  </div>
+                  <SwitchRow
+                    title="未命中时允许实际上传"
+                    desc="关闭时仅计算 MD5/GCID 尝试零流量秒传，未命中不消耗上行带宽"
+                    checked={rapidAllowRealUpload}
+                    onCheckedChange={setRapidAllowRealUpload}
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
+                    <KButton
+                      variant="primary"
+                      size="sm"
+                      disabled={rapidBusy || !rapidSrcPath.trim() || !curCaps?.canRapidUpload}
+                      onClick={async () => {
+                        setRapidBusy(true)
+                        setRapidUploadResult(null)
+                        try {
+                          const res = await api.rapidUploadLocal(storageId, {
+                            srcStorageId: rapidSrcStorageId || localStorages[0].id,
+                            srcPath: rapidSrcPath.trim(),
+                            dstDirRel: '/' + pathSegs.join('/'),
+                            allowRealUpload: rapidAllowRealUpload,
+                          })
+                          setRapidUploadResult(res)
+                          if (res.rapidHit) {
+                            toast.success('秒传命中，已完成零流量入盘')
+                            reloadLiveDir()
+                          } else if (res.uploaded) {
+                            toast.success('已完成实传上传')
+                            reloadLiveDir()
+                          } else {
+                            toast.info(res.message || '秒传未命中（未开启允许实传）')
+                          }
+                        } catch (e: any) {
+                          toast.error(`上传失败：${e.message}`)
+                        } finally {
+                          setRapidBusy(false)
+                        }
+                      }}
+                    >
+                      {rapidBusy ? '处理中...' : rapidAllowRealUpload ? '秒传或实传上传' : '仅尝试秒传'}
+                    </KButton>
+                  </div>
+                  {rapidUploadResult && (
+                    <div className="space-y-1.5 rounded-lg border border-border bg-subtle/50 p-3 text-[12px]">
+                      <div className={cn('font-medium', rapidUploadResult.rapidHit || rapidUploadResult.uploaded ? 'success-text' : 'warning-text')}>
+                        {rapidUploadResult.rapidHit
+                          ? '秒传命中（零流量）'
+                          : rapidUploadResult.uploaded
+                            ? '实传上传完成'
+                            : rapidUploadResult.message || '秒传未命中，已保护流量'}
+                      </div>
+                      {rapidUploadResult.md5 && (
+                        <div className="break-all font-mono text-[11px] text-muted-foreground">MD5: {rapidUploadResult.md5}</div>
+                      )}
+                      {rapidUploadResult.gcid && (
+                        <div className="break-all font-mono text-[11px] text-muted-foreground">GCID: {rapidUploadResult.gcid}</div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           )}
         </div>
       </KDialog>
+
+      <ConfirmModal
+        open={Boolean(singleDelTarget)}
+        title="确认删除"
+        desc={`将删除「${singleDelTarget?.name || ''}」，请确认影响范围后再执行。`}
+        confirmText={fsBusy === 'delete' ? '删除中...' : '确认删除'}
+        danger
+        onCancel={() => { if (fsBusy !== 'delete') setSingleDelTarget(null) }}
+        onConfirm={async () => {
+          if (!singleDelTarget || fsBusy === 'delete') return
+          setFsBusy('delete')
+          try {
+            if (backendOnline) {
+              const targetPath = singleDelTarget.path || '/' + [...pathSegs, singleDelTarget.name].join('/')
+              await api.removeFiles(storageId, [targetPath])
+              reloadLiveDir()
+              setSelected(prev => {
+                const next = new Set(prev)
+                next.delete(singleDelTarget.id)
+                return next
+              })
+            } else {
+              setFilesTree(prev => ({
+                ...prev,
+                [dirKey]: (prev[dirKey] || rawItems).filter(f => f.id !== singleDelTarget.id),
+              }))
+              addAudit(`删除了「${singleDelTarget.name}」`, curStorageName)
+            }
+            toast.success(`已删除「${singleDelTarget.name}」`)
+            setSingleDelTarget(null)
+          } catch (e: any) {
+            toast.error(`删除失败：${e.message}`)
+          } finally {
+            setFsBusy('')
+          }
+        }}
+      />
 
       <ConfirmModal
         open={delConfirm}

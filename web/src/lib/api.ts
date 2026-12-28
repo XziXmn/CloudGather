@@ -113,6 +113,7 @@ export interface TaskModuleDescriptor {
 export interface MediaIdentifyResult {
   provider: string
   tmdbId?: number
+  bangumiId?: number
   mediaType: string
   title: string
   originalTitle: string
@@ -121,6 +122,50 @@ export interface MediaIdentifyResult {
   overview: string
   posterUrl: string
   backdropUrl?: string
+}
+
+export interface StorageShareEntry {
+  fileId: string
+  parentId?: string
+  name: string
+  relPath: string
+  isDir: boolean
+  sizeBytes: number
+  mtime?: string
+}
+
+export interface StorageShareListResult {
+  entries: StorageShareEntry[]
+  nextCursor?: string
+  truncated?: boolean
+}
+
+export interface StorageShareSaveResult {
+  taskId?: string
+  savedCount: number
+  renamedMap?: Record<string, string>
+  completed: boolean
+}
+
+export interface StorageOfflineTask {
+  taskId: string
+  name: string
+  url?: string
+  status: string
+  progress: number
+  fileId?: string
+  parentId?: string
+  errorMsg?: string
+  updatedAt?: string
+}
+
+export interface RapidUploadLocalResult {
+  rapidHit: boolean
+  uploaded?: boolean
+  fileId?: string
+  md5?: string
+  gcid?: string
+  message?: string
 }
 
 export interface MediaAssetRow {
@@ -347,13 +392,13 @@ export const api = {
   testStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${id}/test`, { method: 'POST' }),
   getStorageCapabilities: (id: string) => reqJSON<StorageCapabilities>(`/api/v2/storages/${encodeURIComponent(id)}/capabilities`),
   listStorageShare: (id: string, body: { url: string; passCode?: string; parentId?: string; maxDepth?: number; maxItems?: number }) =>
-    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', body: JSON.stringify(body) }),
+    reqJSON<StorageShareListResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', body: JSON.stringify(body) }),
   saveStorageShare: (id: string, body: { url: string; passCode?: string; fileIds: string[]; dstDirRel: string }) =>
-    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', body: JSON.stringify(body) }),
+    reqJSON<StorageShareSaveResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', body: JSON.stringify(body) }),
   addStorageOffline: (id: string, body: { url: string; dstDirRel: string; newName?: string; fileIndexes?: number[] }) =>
     reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', body: JSON.stringify(body) }),
   listStorageOfflineTasks: (id: string, page = 1, pageSize = 50) =>
-    reqJSON<{ tasks: any[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
+    reqJSON<{ tasks: StorageOfflineTask[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
   resolveStorageOffline: (id: string, url: string) =>
     reqJSON<{ resolvedUrl: string; resType?: string; title?: string; files?: Array<{ index: number; name: string; sizeBytes: number }>; recommendIndexes?: number[] }>(
       `/api/v2/storages/${encodeURIComponent(id)}/offline/resolve`,
@@ -372,6 +417,11 @@ export const api = {
   exportRapidFiles: (id: string, body: { dirPath: string; paths?: string[]; recursive?: boolean }) =>
     reqJSON<{ count: number; entries: any[]; casJson: string; lines: string }>(
       `/api/v2/storages/${encodeURIComponent(id)}/rapid/export`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  rapidUploadLocal: (id: string, body: { srcStorageId: string; srcPath: string; dstDirRel: string; allowRealUpload?: boolean }) =>
+    reqJSON<RapidUploadLocalResult>(
+      `/api/v2/storages/${encodeURIComponent(id)}/rapid/upload-local`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
   startStorageQR: (driverType: string, name: string, extra?: Record<string, string>) =>

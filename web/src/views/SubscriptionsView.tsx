@@ -567,16 +567,17 @@ export function SubscriptionsView() {
       .sort((a, b) => (a.nextCheckAt || '9999').localeCompare(b.nextCheckAt || '9999'))
   }, [subscriptions])
 
+  const NONE_SELECT = '__none__'
   const storageOpts = useMemo(
     () => storages.map(s => ({ value: s.id, label: `${s.name}（${s.typeLabel}）` })),
     [storages],
   )
   const optionalStorageOpts = useMemo(
-    () => [{ value: '', label: '不配置备选存储' }, ...storageOpts],
+    () => [{ value: NONE_SELECT, label: '不配置备选存储' }, ...storageOpts],
     [storageOpts],
   )
   const pipelineOpts = useMemo(
-    () => [{ value: '', label: '不自动级联任务' }, ...tasks.map(t => ({ value: t.id, label: t.name }))],
+    () => [{ value: NONE_SELECT, label: '不自动级联任务' }, ...tasks.map(t => ({ value: t.id, label: t.name }))],
     [tasks],
   )
 
@@ -1106,7 +1107,7 @@ export function SubscriptionsView() {
             <div className="max-h-40 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-subtle/60">
               {identifyResults.slice(0, 6).map((item, idx) => (
                 <button
-                  key={`${item.provider}_${item.tmdbId || idx}`}
+                  key={`${item.provider}_${item.tmdbId || item.bangumiId || idx}`}
                   type="button"
                   onClick={() => {
                     setForm(p => ({
@@ -1114,7 +1115,7 @@ export function SubscriptionsView() {
                       title: item.title || p.title,
                       year: item.year ? String(item.year) : p.year,
                       tmdbId: item.provider === 'tmdb' && item.tmdbId ? String(item.tmdbId) : p.tmdbId,
-                      bgmId: item.provider === 'bangumi' && item.tmdbId ? String(item.tmdbId) : p.bgmId,
+                      bgmId: item.provider === 'bangumi' && (item.bangumiId || item.tmdbId) ? String(item.bangumiId || item.tmdbId) : p.bgmId,
                     }))
                     setIdentifyResults([])
                     toast.success(`已填入「${item.title}」`)
@@ -1122,7 +1123,9 @@ export function SubscriptionsView() {
                   className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12.5px] hover:bg-muted/70"
                 >
                   <span className="truncate font-medium text-foreground">{item.title} {item.year ? `(${item.year})` : ''}</span>
-                  <span className="shrink-0 text-[11px] text-muted-foreground">{item.provider} #{item.tmdbId}</span>
+                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                    {item.provider === 'bangumi' ? 'Bangumi' : 'TMDB'} #{item.provider === 'bangumi' ? (item.bangumiId || item.tmdbId || '') : (item.tmdbId || '')}
+                  </span>
                 </button>
               ))}
             </div>
@@ -1178,7 +1181,11 @@ export function SubscriptionsView() {
             </div>
             <div className="space-y-1">
               <label className="text-[12px] font-medium text-muted-foreground">备选存储（可选）</label>
-              <KSelect value={form.secondaryStorageId} onValueChange={v => setForm(p => ({ ...p, secondaryStorageId: v }))} options={optionalStorageOpts} />
+              <KSelect
+                value={form.secondaryStorageId || NONE_SELECT}
+                onValueChange={v => setForm(p => ({ ...p, secondaryStorageId: v === NONE_SELECT ? '' : v }))}
+                options={optionalStorageOpts}
+              />
             </div>
             <div className="space-y-1">
               <label className="text-[12px] font-medium text-muted-foreground">备选目标目录</label>
@@ -1201,7 +1208,11 @@ export function SubscriptionsView() {
             </div>
             <div className="space-y-1">
               <label className="text-[12px] font-medium text-muted-foreground">级联下游任务（转存后自动触发）</label>
-              <KSelect value={form.linkedPipelineId} onValueChange={v => setForm(p => ({ ...p, linkedPipelineId: v }))} options={pipelineOpts} />
+              <KSelect
+                value={form.linkedPipelineId || NONE_SELECT}
+                onValueChange={v => setForm(p => ({ ...p, linkedPipelineId: v === NONE_SELECT ? '' : v }))}
+                options={pipelineOpts}
+              />
             </div>
           </div>
 
