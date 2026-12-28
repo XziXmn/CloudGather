@@ -329,8 +329,28 @@ func TestSevenStepEngineReconcileOldShareDiffSelfShareUpgradeAndOffline(t *testi
 		t.Fatal(err)
 	}
 	qItems, _ := db.ListCleanupQueue()
-	if len(qItems) != 1 || qItems[0].File != "/nas/测试剧/old_720p.mkv" {
-		t.Fatalf("expected old file in deletion_queue, got %+v", qItems)
+	if len(qItems) != 1 || qItems[0].File != stGY.ID+":/nas/测试剧/old_720p.mkv" || qItems[0].Origin != "sub_upgrade" {
+		t.Fatalf("expected old file in deletion_queue with sub_upgrade origin, got %+v", qItems)
+	}
+
+	// Verify offline failure resets episode from offline_pending back to missing
+	_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{SubscriptionID: subObj.ID, SeasonNum: 1, EpisodeNum: 6, AirDate: "2026-12-25", Status: "offline_pending"})
+	_, _ = db.CreateOfflineJob(store.SubscriptionOfflineJob{
+		SubscriptionID: subObj.ID, StorageID: stGY.ID, Provider: "guangya", RemoteTaskID: "off_fail",
+		MagnetURL: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TargetDir: "/nas/测试剧",
+		Episodes: []int{6}, Status: "running",
+	})
+	gyMock.offlineTk = storage.OfflineTask{TaskID: "off_fail", Status: "failed", ErrorMsg: "boom"}
+	eng.PollOfflineJobs(context.Background())
+	epsFail, _ := db.ListSubscriptionEpisodes(subObj.ID)
+	ep6Missing := false
+	for _, ep := range epsFail {
+		if ep.EpisodeNum == 6 && ep.Status == "missing" {
+			ep6Missing = true
+		}
+	}
+	if !ep6Missing {
+		t.Fatalf("expected failed offline job to revert ep6 to missing, got %+v", epsFail)
 	}
 
 	// Verify TG Bridge client HTTP roundtrip

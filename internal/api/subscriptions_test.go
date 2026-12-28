@@ -349,4 +349,29 @@ func TestM4SubscriptionsBusMCPAuthAndUndo(t *testing.T) {
 			t.Fatalf("storage %s caps mismatch: got %+v want share=%v off=%v", tc.id, caps, tc.wantShare, tc.wantOff)
 		}
 	}
+
+	// Verify Round 6: PermRun can call sub.pause / sub.resume / sub.reject_candidate & top-level REST routes exist
+	runAI := bus.Principal{ID: "ai_run", Name: "运行AI", Kind: "mcp", Perms: []string{bus.PermRead, bus.PermRun}}
+	sTmp, err := db.SaveSubscription(store.Subscription{Title: "R6Sub", MediaType: "tv", SeasonNum: 1, PrimaryStorageID: "local-default", PrimaryDstPath: "/r6", Status: "airing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Bus.Call(context.Background(), runAI, "sub.pause", json.RawMessage(`{"id":"`+sTmp.ID+`"}`)); err != nil {
+		t.Fatalf("PermRun must be allowed sub.pause: %v", err)
+	}
+	if _, err := srv.Bus.Call(context.Background(), runAI, "sub.resume", json.RawMessage(`{"id":"`+sTmp.ID+`"}`)); err != nil {
+		t.Fatalf("PermRun must be allowed sub.resume: %v", err)
+	}
+	offReq := httptest.NewRequest(http.MethodGet, "/api/v2/subscriptions/offline-jobs", nil)
+	offReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	offRec := httptest.NewRecorder()
+	h.ServeHTTP(offRec, offReq)
+	if offRec.Code != 200 {
+		t.Fatalf("GET /api/v2/subscriptions/offline-jobs failed: %d %s", offRec.Code, offRec.Body.String())
+	}
+	// Invalid traversal path rejected on sub.create
+	_, err = srv.Bus.Call(context.Background(), bus.Principal{ID: "h", Name: "我", Kind: "human", Perms: []string{bus.PermConfig}}, "sub.create", json.RawMessage(`{"title":"bad","primaryStorageId":"local-default","primaryDstPath":"/../escape"}`))
+	if err == nil {
+		t.Fatalf("expected sub.create to reject path traversal")
+	}
 }

@@ -699,16 +699,22 @@ func (d *DB) DeleteTGSourceChannel(id string) error {
 // EnqueueDeletionItem appends an old file (e.g. replaced during subscription quality upgrade)
 // into deletion_queue so it strictly goes through delayed grace-period verification.
 func (d *DB) EnqueueDeletionItem(pipelineID, pipelineName, storageID, sourcePath, reason string, expectedSize int64, graceHours int) error {
+	return d.EnqueueUpgradeDeletionItem(pipelineID, pipelineName, storageID, sourcePath, storageID, sourcePath, reason, expectedSize, graceHours)
+}
+
+// EnqueueUpgradeDeletionItem enqueues a replaced cloud episode file with explicit old/new storage references.
+func (d *DB) EnqueueUpgradeDeletionItem(subID, subTitle, oldStorageID, oldPath, newStorageID, newPath, reason string, expectedSize int64, graceHours int) error {
 	if graceHours <= 0 {
 		graceHours = 72
 	}
 	now := time.Now()
 	due := now.Add(time.Duration(graceHours) * time.Hour).Format(time.RFC3339)
-	targetRef := storageID + ":" + sourcePath
+	srcRef := oldStorageID + ":" + oldPath
+	targetRef := newStorageID + ":" + newPath
 	_, err := d.sql.Exec(
 		`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
-		 VALUES(?,?,?,?,?,'',?,'ready',?,'v2_verified',?)`,
-		pipelineID, pipelineName, sourcePath, targetRef, expectedSize, due, reason, now.Format(time.RFC3339),
+		 VALUES(?,?,?,?,?,'',?,'ready',?,'sub_upgrade',?)`,
+		subID, subTitle, srcRef, targetRef, expectedSize, due, reason, now.Format(time.RFC3339),
 	)
 	return err
 }

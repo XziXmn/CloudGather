@@ -1007,12 +1007,20 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	if hasDotDotSegment(in.Path) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目录路径不能包含非法穿越段（..）"})
+		return
+	}
 	drv, err := s.openDriverByID(in.StorageID)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	writeResult(w, map[string]bool{"ok": true}, drv.Mkdir(r.Context(), in.Path))
+	err = drv.Mkdir(r.Context(), in.Path)
+	if err == nil {
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", "新建目录 "+in.Path, "fs.mkdir", nil)
+	}
+	writeResult(w, map[string]bool{"ok": true}, err)
 }
 
 func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
@@ -1025,12 +1033,20 @@ func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	if hasDotDotSegment(in.Path) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "文件路径不能包含非法穿越段（..）"})
+		return
+	}
 	drv, err := s.openDriverByID(in.StorageID)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	writeResult(w, map[string]bool{"ok": true}, drv.Rename(r.Context(), in.Path, in.NewName))
+	err = drv.Rename(r.Context(), in.Path, in.NewName)
+	if err == nil {
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("重命名 %s → %s", in.Path, in.NewName), "fs.rename", nil)
+	}
+	writeResult(w, map[string]bool{"ok": true}, err)
 }
 
 func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {

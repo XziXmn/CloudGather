@@ -72,11 +72,11 @@ var (
 	reQuality1080P  = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
 	reQuality720P   = regexp.MustCompile(`(?i)(?:720p)`)
 	reJunkName      = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
-	reEpRange       = regexp.MustCompile(`(?i)(?:EP?|第)\s*0*(\d{1,3})\s*[-~至到]\s*0*(\d{1,3})\s*(?:[集话話期])?`)
-	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,3})(?:\s*[-~E]\s*0*(\d{1,3}))?`)
-	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,3})(?:[-~](\d{2,3}))?(?:$|[\s._\-\)\]])`)
-	reEpUpdateTo    = regexp.MustCompile(`(?:更新?至|更至|全)\s*0*(\d{1,3})\s*(?:[集话話期])?`)
-	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,3})\s*[集话話期]|(?:^|[\s._\-\(\[])E[Pp]?\s*0*(\d{1,3})(?:$|[\s._\-\)\]]))`)
+	reEpRange       = regexp.MustCompile(`(?i)(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*0*(\d{1,4})\s*(?:[集话話期])?`)
+	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~E]\s*0*(\d{1,4}))?`)
+	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
+	reEpUpdateTo    = regexp.MustCompile(`(?:更新?至|更至|全)\s*0*(\d{1,4})\s*(?:[集话話期])?`)
+	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]]))`)
 	reSeasonHint    = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
 	reVideoFileExts = map[string]bool{
 		".mkv": true, ".mp4": true, ".mov": true, ".avi": true, ".ts": true,

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1291,6 +1292,95 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 	if item.Origin == "v1_legacy_frozen" {
 		_ = db.UpdateCleanupStatus(id, "blocked", "来自旧版暂缓队列，需先人工确认")
 		return false, true
+	}
+	// Cloud subscription upgrade cleanup branch (fail-closed verification via storage drivers).
+	if item.Origin == "sub_upgrade" {
+		subObj, serr := db.GetSubscription(item.TaskID)
+		if serr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "所属订阅不存在或已删除，已拦截删除")
+			return false, true
+		}
+		if item.DueAtISO != "" {
+			if dueTime, derr := time.Parse(time.RFC3339, item.DueAtISO); derr == nil && now.Before(dueTime) {
+				_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
+				return false, true
+			}
+		}
+		srcParts := strings.SplitN(item.File, ":", 2)
+		dstParts := strings.SplitN(item.TargetRef, ":", 2)
+		if len(srcParts) != 2 || len(dstParts) != 2 || strings.TrimSpace(srcParts[0]) == "" || strings.TrimSpace(dstParts[0]) == "" {
+			_ = db.UpdateCleanupStatus(id, "blocked", "订阅洗版清理引用信息格式非法，已拦截删除")
+			return false, true
+		}
+		oldSID, oldPath := strings.TrimSpace(srcParts[0]), path.Clean("/"+strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(srcParts[1]), "\\", "/"), "/"))
+		newSID, newPath := strings.TrimSpace(dstParts[0]), path.Clean("/"+strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(dstParts[1]), "\\", "/"), "/"))
+		if oldPath == "/" || strings.Contains(oldPath, "..") || newPath == "/" || strings.Contains(newPath, "..") || (oldSID == newSID && oldPath == newPath) {
+			_ = db.UpdateCleanupStatus(id, "blocked", "待清理路径非法或与新文件相同，已拦截删除")
+			return false, true
+		}
+		allowedRoot := func(sid, p string) bool {
+			for _, pair := range [][2]string{{subObj.PrimaryStorageID, subObj.PrimaryDstPath}, {subObj.SecondaryStorageID, subObj.SecondaryDstPath}} {
+				if pair[0] == sid && strings.TrimSpace(pair[1]) != "" {
+					root := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(pair[1]), "\\", "/"), "/"))
+					if root == "/" || p == root || strings.HasPrefix(p, root+"/") {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if !allowedRoot(oldSID, oldPath) {
+			_ = db.UpdateCleanupStatus(id, "blocked", "旧文件路径超出订阅目标目录范围，已拦截删除")
+			return false, true
+		}
+		newSt, nerr := db.GetStorage(newSID, true)
+		if nerr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "新版本目标存储不存在，已拦截删除")
+			return false, true
+		}
+		newDrv, nerr := storage.OpenDriverWithDB(db, newSt)
+		if nerr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "无法打开新版本目标存储，已拦截删除："+SanitizeErrForLog(nerr))
+			return false, true
+		}
+		newInfo, nerr := newDrv.Stat(ctx, newPath)
+		if nerr != nil || newInfo.IsDir {
+			_ = db.UpdateCleanupStatus(id, "blocked", "无法确认新版本文件已落盘存在，已拦截删除")
+			return false, true
+		}
+		if item.ExpectedSize > 0 && newInfo.SizeByte < item.ExpectedSize {
+			_ = db.UpdateCleanupStatus(id, "blocked", "新版本文件体积小于预期，已拦截删除")
+			return false, true
+		}
+		oldSt, oerr := db.GetStorage(oldSID, true)
+		if oerr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "旧版本存储不存在，已拦截删除")
+			return false, true
+		}
+		oldDrv, oerr := storage.OpenDriverWithDB(db, oldSt)
+		if oerr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "无法打开旧版本存储，已拦截删除："+SanitizeErrForLog(oerr))
+			return false, true
+		}
+		oldInfo, oerr := oldDrv.Stat(ctx, oldPath)
+		if oerr != nil {
+			if errors.Is(oerr, os.ErrNotExist) {
+				_ = db.UpdateCleanupStatus(id, "deleted", "旧版本云盘文件已不存在")
+				return false, false
+			}
+			_ = db.UpdateCleanupStatus(id, "blocked", "无法确认旧版本文件状态，已拦截删除："+SanitizeErrForLog(oerr))
+			return false, true
+		}
+		if oldInfo.IsDir {
+			_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：拒绝将整个目录作为洗版旧文件删除")
+			return false, true
+		}
+		if rerr := oldDrv.Remove(ctx, []string{oldPath}); rerr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "移入回收站失败："+SanitizeErrForLog(rerr))
+			return false, true
+		}
+		_ = db.UpdateCleanupStatus(id, "deleted", "已安全核验新版本并移除旧版本文件")
+		return true, false
 	}
 	// Verify item.File is strictly contained inside its pipeline's local source storage root (FAIL-CLOSED).
 	pl, perr := db.GetPipeline(item.TaskID)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -41,8 +42,9 @@ type Engine struct {
 	driverOpener func(st store.Storage) (storage.Driver, error)
 	notifyFn     func(ctx context.Context, ev notify.Event)
 
-	lockMu   sync.Mutex
-	subLocks map[string]*sync.Mutex
+	lockMu    sync.Mutex
+	subLocks  map[string]*sync.Mutex
+	ingestSem chan struct{}
 }
 
 // NewEngine wires up a subscription Engine with default TG + hgeme providers and quiet notifier.
@@ -52,9 +54,12 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 		runner:       runner,
 		driverOpener: driverOpener,
 		subLocks:     make(map[string]*sync.Mutex),
+		ingestSem:    make(chan struct{}, 2),
 	}
 	if e.driverOpener == nil {
-		e.driverOpener = storage.OpenDriver
+		e.driverOpener = func(st store.Storage) (storage.Driver, error) {
+			return storage.OpenDriverWithDB(db, st)
+		}
 	}
 	e.notifyFn = func(ctx context.Context, ev notify.Event) {
 		sys, _ := db.GetSystemSettings()
@@ -377,6 +382,28 @@ func (e *Engine) persistCandidate(c Candidate, status, note string) (store.Subsc
 	return e.db.UpsertSubscriptionCandidate(sc)
 }
 
+func (e *Engine) computePipelineSubpath(pipelineID, targetDir string) string {
+	if e.db == nil || pipelineID == "" || strings.TrimSpace(targetDir) == "" {
+		return ""
+	}
+	pl, err := e.db.GetPipeline(pipelineID)
+	if err != nil || strings.TrimSpace(pl.SrcPath) == "" {
+		return ""
+	}
+	src := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(pl.SrcPath), "\\", "/"), "/"))
+	dst := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(targetDir), "\\", "/"), "/"))
+	if src == "/" {
+		return strings.TrimPrefix(dst, "/")
+	}
+	if dst == src {
+		return ""
+	}
+	if strings.HasPrefix(dst, src+"/") {
+		return strings.TrimPrefix(dst, src+"/")
+	}
+	return ""
+}
+
 func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c Candidate, prevEps map[int]store.SubscriptionEpisode) error {
 	st, drv, dstDir, err := e.resolveTargetStorage(s, c.Kind)
 	if err != nil {
@@ -435,10 +462,38 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		if lerr != nil {
 			return lerr
 		}
-		for _, ent := range listed.Entries {
-			if !ent.IsDir && IsVideoFileName(ent.Name) && !IsJunkMediaName(ent.Name) {
-				fileIDs = append(fileIDs, ent.FileID)
+		var allVideoIDs []string
+		var missingVideoIDs []string
+		missingSet := make(map[int]bool, len(c.Episodes))
+		for _, ep := range c.Episodes {
+			if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && !s.AllowUpgrade {
+				continue
 			}
+			missingSet[ep] = true
+		}
+		for _, ent := range listed.Entries {
+			if ent.IsDir || !IsVideoFileName(ent.Name) || IsJunkMediaName(ent.Name) {
+				continue
+			}
+			allVideoIDs = append(allVideoIDs, ent.FileID)
+			if len(missingSet) > 0 {
+				entEps := ExtractEpisodes(ent.Name)
+				matchedMissing := false
+				for _, ep := range entEps {
+					if missingSet[ep] {
+						matchedMissing = true
+						break
+					}
+				}
+				if matchedMissing {
+					missingVideoIDs = append(missingVideoIDs, ent.FileID)
+				}
+			}
+		}
+		if len(missingVideoIDs) > 0 {
+			fileIDs = missingVideoIDs
+		} else {
+			fileIDs = allVideoIDs
 		}
 	}
 	if len(fileIDs) == 0 {
@@ -464,19 +519,33 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		})
 	}
 
-	// Safe upgrade: if replacing an existing verified lower-quality episode, enqueue old path to deletion_queue.
+	// Reconcile disk/cloud to capture exact landed file paths (never record directory dstDir as LandedPath).
+	_, afterMap, _ := e.reconcileDisk(ctx, s)
+
+	// Safe upgrade: if replacing an existing verified lower-quality episode, enqueue old file to deletion_queue.
 	for _, ep := range c.Episodes {
-		if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" {
-			if c.QualityRank < prev.QualityRank || (c.HasChineseSub && !prev.HasZhSub) {
-				_ = e.db.EnqueueDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, "订阅洗版替换旧版本（延迟保护）", prev.LandedSize, 72)
+		newPath := ""
+		newFID := ""
+		newSize := c.SizeBytes
+		if afterEp, ok := afterMap[ep]; ok && afterEp.LandedPath != "" && afterEp.LandedPath != dstDir {
+			newPath = afterEp.LandedPath
+			newFID = afterEp.LandedFileID
+			if afterEp.LandedSize > 0 {
+				newSize = afterEp.LandedSize
 			}
 		}
-		_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, st.ID, dstDir, "", c.SizeBytes, c.QualityRank, c.HasChineseSub, c.Origin)
+		if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" && prev.LandedPath != dstDir && prev.LandedPath != newPath && newPath != "" {
+			if c.QualityRank < prev.QualityRank || (c.HasChineseSub && !prev.HasZhSub) {
+				_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, st.ID, newPath, "订阅洗版替换旧版本（延迟保护）", newSize, 72)
+			}
+		}
+		_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, st.ID, newPath, newFID, newSize, c.QualityRank, c.HasChineseSub, c.Origin)
 	}
 
-	// Cascade downstream pipeline (STRM / rename / scrape / media refresh).
+	// Cascade downstream pipeline with independent context & targeted subpath.
 	if s.LinkedPipelineID != "" && e.runner != nil {
-		_, _ = e.runner.Run(ctx, s.LinkedPipelineID, "subscription", "", false, false)
+		subpath := e.computePipelineSubpath(s.LinkedPipelineID, dstDir)
+		_, _ = e.runner.Run(context.Background(), s.LinkedPipelineID, "subscription", subpath, false, false)
 	}
 	e.notifyFn(ctx, notify.Event{
 		Type:  "new_episodes",
@@ -541,8 +610,20 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 
 	allCands := append([]Candidate(nil), oldCands...)
 
-	// Step 3b: Priority 2+3 — parallel discovery via TG + hgeme if old sources didn't hit.
-	if len(oldCands) == 0 {
+	// Step 3b: Priority 2+3 — parallel discovery via TG + hgeme for any episodes not covered by old sources.
+	coveredByOld := make(map[int]bool)
+	for _, oc := range oldCands {
+		for _, ep := range oc.Episodes {
+			coveredByOld[ep] = true
+		}
+	}
+	var stillMissing []int
+	for _, ep := range missing {
+		if !coveredByOld[ep] {
+			stillMissing = append(stillMissing, ep)
+		}
+	}
+	if len(stillMissing) > 0 {
 		q := SearchQuery{
 			SubscriptionID: s.ID,
 			Keyword:        s.Title,
@@ -707,17 +788,43 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 			continue
 		}
 		_ = e.db.UpdateOfflineJob(j.ID, tk.Status, tk.Progress, tk.ErrorMsg)
+		if tk.Status == "failed" {
+			s, serr := e.db.GetSubscription(j.SubscriptionID)
+			for _, ep := range j.Episodes {
+				_ = e.db.SetEpisodeStatus(j.SubscriptionID, s.SeasonNum, ep, "missing")
+			}
+			if serr == nil {
+				e.notifyFn(ctx, notify.Event{
+					Type:  "missing_alert",
+					Title: fmt.Sprintf("《%s》离线任务失败，已退回待追更", s.Title),
+					Items: []string{fmt.Sprintf("集数：%v · %s", j.Episodes, tk.ErrorMsg)},
+				})
+			}
+			continue
+		}
 		if tk.Status == "completed" {
 			s, serr := e.db.GetSubscription(j.SubscriptionID)
 			if serr != nil {
 				continue
 			}
+			_, afterMap, _ := e.reconcileDisk(ctx, s)
 			for _, ep := range j.Episodes {
-				_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, j.StorageID, j.TargetDir, tk.FileID, 0, 1, s.ZhOnly, "offline")
+				landedPath := ""
+				landedFID := tk.FileID
+				var landedSize int64
+				if afterEp, ok := afterMap[ep]; ok && afterEp.LandedPath != "" && afterEp.LandedPath != j.TargetDir {
+					landedPath = afterEp.LandedPath
+					if afterEp.LandedFileID != "" {
+						landedFID = afterEp.LandedFileID
+					}
+					landedSize = afterEp.LandedSize
+				}
+				_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, j.StorageID, landedPath, landedFID, landedSize, 1, s.ZhOnly, "offline")
 			}
 			_ = e.db.UpdateOfflineJob(j.ID, "archived", 100, "")
 			if s.LinkedPipelineID != "" && e.runner != nil {
-				_, _ = e.runner.Run(ctx, s.LinkedPipelineID, "subscription", "", false, false)
+				subpath := e.computePipelineSubpath(s.LinkedPipelineID, j.TargetDir)
+				_, _ = e.runner.Run(context.Background(), s.LinkedPipelineID, "subscription", subpath, false, false)
 			}
 			e.notifyFn(ctx, notify.Event{
 				Type:  "new_episodes",
@@ -759,6 +866,8 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 		matched = append(matched, s.ID)
 		sid := s.ID
 		go func() {
+			e.ingestSem <- struct{}{}
+			defer func() { <-e.ingestSem }()
 			bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			_, _ = e.CheckOne(bgCtx, sid, "tg_push")
@@ -805,7 +914,20 @@ func (e *Engine) SyncAllSchedules(ctx context.Context) {
 	}
 }
 
-// RunHealthAudit probes discovery providers and alerts on unhealthy channels.
+// HealthStatus returns live provider health (including the active hgeme circuit breaker state).
+func (e *Engine) HealthStatus(ctx context.Context) map[string]any {
+	out := make([]ProviderHealth, 0, len(e.providers))
+	res := map[string]any{}
+	for _, p := range e.providers {
+		h := p.Health(ctx)
+		out = append(out, h)
+		res[p.Name()] = h
+	}
+	res["providers"] = out
+	return res
+}
+
+// RunHealthAudit probes discovery providers and enabled cloud storages, alerting on unhealthy channels.
 func (e *Engine) RunHealthAudit(ctx context.Context) {
 	var warns []string
 	for _, p := range e.providers {
@@ -814,10 +936,28 @@ func (e *Engine) RunHealthAudit(ctx context.Context) {
 			warns = append(warns, fmt.Sprintf("%s：%s", h.Name, h.Detail))
 		}
 	}
+	if sts, err := e.db.ListStorages(true); err == nil {
+		for _, st := range sts {
+			if !st.Enabled || (st.DriverType != "guangya" && st.DriverType != "pan123" && st.DriverType != "pan123_oauth") {
+				continue
+			}
+			drv, oerr := e.driverOpener(st)
+			if oerr != nil {
+				warns = append(warns, fmt.Sprintf("存储「%s」：%s", st.Name, oerr.Error()))
+				continue
+			}
+			pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			_, perr := drv.Ping(pctx)
+			cancel()
+			if perr != nil {
+				warns = append(warns, fmt.Sprintf("存储「%s」：%s", st.Name, perr.Error()))
+			}
+		}
+	}
 	if len(warns) > 0 {
 		e.notifyFn(ctx, notify.Event{
 			Type:  "credential_warn",
-			Title: "订阅检索通道健康告警",
+			Title: "订阅与云盘通道健康告警",
 			Items: warns,
 		})
 	}

@@ -56,6 +56,14 @@ func (s *Server) registerSubscriptionBusOps() {
 					prevPtr = &cp
 				}
 			}
+			if hasDotDotSegment(in.PrimaryDstPath) || hasDotDotSegment(in.SecondaryDstPath) {
+				return nil, fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
+			}
+			if in.PrimaryStorageID != "" {
+				if _, gerr := s.DB.GetStorage(in.PrimaryStorageID, false); gerr != nil {
+					return nil, fmt.Errorf("主目标存储不存在：%s", in.PrimaryStorageID)
+				}
+			}
 			saved, err := s.DB.SaveSubscription(in.Subscription)
 			if err != nil {
 				return nil, err
@@ -150,7 +158,7 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.pause", Domain: "subscription", Summary: "暂停指定订阅的自动追更", Perm: bus.PermConfig,
+		ID: "sub.pause", Domain: "subscription", Summary: "暂停指定订阅的自动追更", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
@@ -162,7 +170,7 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.resume", Domain: "subscription", Summary: "恢复指定订阅的自动追更", Perm: bus.PermConfig,
+		ID: "sub.resume", Domain: "subscription", Summary: "恢复指定订阅的自动追更", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
@@ -303,7 +311,7 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.reject_candidate", Domain: "subscription", Summary: "拒绝指定候选资源", Perm: bus.PermConfig,
+		ID: "sub.reject_candidate", Domain: "subscription", Summary: "拒绝指定候选资源", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["candidateId"],"properties":{"candidateId":{"type":"string"},"note":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -561,6 +569,14 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 	}
 	next.ID = prev.ID
 	next.CreatedAt = prev.CreatedAt
+	if hasDotDotSegment(next.PrimaryDstPath) || hasDotDotSegment(next.SecondaryDstPath) {
+		return store.Subscription{}, "", fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
+	}
+	if next.PrimaryStorageID != "" {
+		if _, gerr := s.DB.GetStorage(next.PrimaryStorageID, false); gerr != nil {
+			return store.Subscription{}, "", fmt.Errorf("主目标存储不存在：%s", next.PrimaryStorageID)
+		}
+	}
 	saved, err := s.DB.SaveSubscription(next)
 	if err != nil {
 		return store.Subscription{}, "", err
@@ -825,6 +841,9 @@ func (s *Server) searchTGDirect(ctx context.Context, keyword, afterISO string, l
 }
 
 func (s *Server) discoveryHealth(ctx context.Context) map[string]any {
+	if s.SubEngine != nil {
+		return s.SubEngine.HealthStatus(ctx)
+	}
 	tg := sub.NewTGSearchProvider(s.DB).Health(ctx)
 	hg := sub.NewHgemeProvider(s.DB, nil).Health(ctx)
 	return map[string]any{
@@ -1047,6 +1066,59 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 	if len(parts) == 0 || parts[0] == "" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到订阅路径"})
 		return
+	}
+
+	// GET /api/v2/subscriptions/offline-jobs
+	if len(parts) == 1 && parts[0] == "offline-jobs" {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		res, err := s.listOfflineJobsFiltered(r.URL.Query().Get("subscriptionId"), 100)
+		writeResult(w, res, err)
+		return
+	}
+
+	// POST /api/v2/subscriptions/search
+	if len(parts) == 1 && parts[0] == "search" {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var in struct {
+			SubscriptionID string `json:"subscriptionId"`
+			Keyword        string `json:"keyword"`
+			Limit          int    `json:"limit"`
+		}
+		_ = readJSONOptional(r, &in)
+		res, err := s.searchSubscriptionSources(r.Context(), in.SubscriptionID, in.Keyword, in.Limit)
+		writeResult(w, res, err)
+		return
+	}
+
+	// POST /api/v2/subscriptions/candidates/{cid}/approve|reject
+	if len(parts) == 3 && parts[0] == "candidates" && r.Method == http.MethodPost {
+		candID := parts[1]
+		var in struct{ Note string `json:"note"` }
+		_ = readJSONOptional(r, &in)
+		switch parts[2] {
+		case "approve":
+			if err := s.SubEngine.ApproveCandidate(r.Context(), candID, in.Note); err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "连载订阅", "批准执行了候选「"+candID+"」", "sub.approve_candidate", nil)
+			writeJSON(w, 200, map[string]any{"ok": true, "candidateId": candID})
+			return
+		case "reject":
+			if err := s.SubEngine.RejectCandidate(candID, in.Note); err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "连载订阅", "拒绝了候选「"+candID+"」", "sub.reject_candidate", nil)
+			writeJSON(w, 200, map[string]any{"ok": true, "candidateId": candID})
+			return
+		}
 	}
 
 	// POST /api/v2/subscriptions/offline-jobs/{jobId}/retry
