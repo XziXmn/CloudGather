@@ -1047,7 +1047,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			if !ok {
 				continue
 			}
-			filled, skipped, failed := RunMetadataCompleteWithDB(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaCompleteMod.Config, nil)
+			filled, skipped, failed := RunMetadataCompleteWithFilter(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaCompleteMod.Config, p.Filter, effPlugins["ext_skip"], nil)
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed

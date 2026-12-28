@@ -2232,6 +2232,13 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 // SearchBangumiMultiStep tries deduplicated [chsTitle, engTitle, rawTitle] queries against Bangumi
 // and selects the best candidate using tiered matching.
 func SearchBangumiMultiStep(ctx context.Context, token, proxyURL, chsTitle, engTitle, rawTitle, year string) (MediaIdentifyResult, bool) {
+	best, ok, _ := SearchBangumiMultiStepErr(ctx, token, proxyURL, chsTitle, engTitle, rawTitle, year)
+	return best, ok
+}
+
+// SearchBangumiMultiStepErr distinguishes genuine empty misses from provider/network errors
+// so callers never poison negative caches during transient outages.
+func SearchBangumiMultiStepErr(ctx context.Context, token, proxyURL, chsTitle, engTitle, rawTitle, year string) (MediaIdentifyResult, bool, error) {
 	seen := make(map[string]bool)
 	var queries []string
 	add := func(q string) {
@@ -2250,19 +2257,29 @@ func SearchBangumiMultiStep(ctx context.Context, token, proxyURL, chsTitle, engT
 	add(engTitle)
 	add(rawTitle)
 
+	sawSuccess := false
+	var lastErr error
 	for _, q := range queries {
 		if ctx.Err() != nil {
-			return MediaIdentifyResult{}, false
+			return MediaIdentifyResult{}, false, ctx.Err()
 		}
 		res, err := IdentifyBangumi(ctx, token, proxyURL, q)
-		if err != nil || len(res) == 0 {
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sawSuccess = true
+		if len(res) == 0 {
 			continue
 		}
 		if best, ok := SelectBestCandidate(res, chsTitle, engTitle, year); ok {
-			return best, true
+			return best, true, nil
 		}
 	}
-	return MediaIdentifyResult{}, false
+	if !sawSuccess && lastErr != nil {
+		return MediaIdentifyResult{}, false, lastErr
+	}
+	return MediaIdentifyResult{}, false, nil
 }
 
 // IdentifyBangumiSmart queries Bangumi with raw query first, then splits mixed Chinese/English

@@ -843,23 +843,27 @@ func TranslateEnglishGenre(g string) (string, bool) {
 
 // PatchNFOFields safely updates/inserts direct-child text tags and optionally translates English <genre> tags
 // without regex backreference hazards, preserving comments, BOM, actors, and custom tags.
+// Refuses structural field patching on multi-episode NFOs (>1 <episodedetails> block) to avoid corrupting sibling blocks.
 func PatchNFOFields(raw []byte, patches map[string]string, translateGenres bool) ([]byte, bool) {
 	if reXXEGuard.Match(raw) {
 		return raw, false
 	}
+	isMultiEp := bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1
 	out := raw
 	changed := false
-	for tag, val := range patches {
-		if strings.TrimSpace(val) == "" {
-			continue
-		}
-		if next, c := replaceDirectXMLTag(out, tag, val); c {
-			out = next
-			changed = true
-		} else if !hasDirectXMLTag(out, tag) {
-			if next, c := insertDirectXMLTag(out, tag, val); c {
+	if !isMultiEp {
+		for tag, val := range patches {
+			if strings.TrimSpace(val) == "" {
+				continue
+			}
+			if next, c := replaceDirectXMLTag(out, tag, val); c {
 				out = next
 				changed = true
+			} else if !hasDirectXMLTag(out, tag) {
+				if next, c := insertDirectXMLTag(out, tag, val); c {
+					out = next
+					changed = true
+				}
 			}
 		}
 	}
@@ -948,30 +952,57 @@ func localizeGenresInXML(raw []byte) ([]byte, bool) {
 	if hasBOM {
 		src = raw[3:]
 	}
-	reGenre := regexp.MustCompile(`(?is)(<genre[^>]*>)([^<]+)(</genre>)`)
+	reGenre := regexp.MustCompile(`(?is)^(<genre(?:\s[^>]*)?>)([^<]+)(</genre>)`)
+	var out bytes.Buffer
+	out.Grow(len(src))
 	changed := false
-	replaced := reGenre.ReplaceAllFunc(src, func(match []byte) []byte {
-		sub := reGenre.FindSubmatch(match)
-		if len(sub) != 4 {
-			return match
+	i := 0
+	for i < len(src) {
+		// Preserve XML comments verbatim.
+		if bytes.HasPrefix(src[i:], []byte("<!--")) {
+			end := bytes.Index(src[i+4:], []byte("-->"))
+			if end < 0 {
+				out.Write(src[i:])
+				break
+			}
+			out.Write(src[i : i+4+end+3])
+			i += 4 + end + 3
+			continue
 		}
-		orig := strings.TrimSpace(string(sub[2]))
-		zh, ok := TranslateEnglishGenre(orig)
-		if !ok || zh == orig {
-			return match
+		// Preserve CDATA sections verbatim.
+		if bytes.HasPrefix(src[i:], []byte("<![CDATA[")) {
+			end := bytes.Index(src[i+9:], []byte("]]>"))
+			if end < 0 {
+				out.Write(src[i:])
+				break
+			}
+			out.Write(src[i : i+9+end+3])
+			i += 9 + end + 3
+			continue
 		}
-		changed = true
-		var b bytes.Buffer
-		b.Write(sub[1])
-		b.WriteString(escapeXMLText(zh))
-		b.Write(sub[3])
-		return b.Bytes()
-	})
+		if src[i] == '<' && len(src)-i >= 7 && strings.EqualFold(string(src[i:i+6]), "<genre") {
+			if sub := reGenre.FindSubmatch(src[i:]); len(sub) == 4 {
+				orig := strings.TrimSpace(string(sub[2]))
+				if zh, ok := TranslateEnglishGenre(orig); ok && zh != orig {
+					changed = true
+					out.Write(sub[1])
+					out.WriteString(escapeXMLText(zh))
+					out.Write(sub[3])
+				} else {
+					out.Write(sub[0])
+				}
+				i += len(sub[0])
+				continue
+			}
+		}
+		out.WriteByte(src[i])
+		i++
+	}
 	if !changed {
 		return raw, false
 	}
 	if hasBOM {
-		return append([]byte{0xEF, 0xBB, 0xBF}, replaced...), true
+		return append([]byte{0xEF, 0xBB, 0xBF}, out.Bytes()...), true
 	}
-	return replaced, true
+	return out.Bytes(), true
 }

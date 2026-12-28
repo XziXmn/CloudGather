@@ -762,7 +762,7 @@ func (r *Runner) executeWorkflowV2(
 			if strings.TrimSpace(cfgStr(mergedCfg, "source", "")) == "" {
 				mergedCfg["source"] = "tmdb"
 			}
-			filled, skipped, failed := RunMetadataCompleteWithDB(ctx, r.db, dstDrv, inPath, sys, mergedCfg, nil)
+			filled, skipped, failed := RunMetadataCompleteWithFilter(ctx, r.db, dstDrv, inPath, sys, mergedCfg, p.Filter, nodePlugins["ext_skip"], nil)
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed

@@ -266,6 +266,20 @@ func buildImageLangParam(prefLang, origLang string) string {
 	return strings.Join(parts, ",")
 }
 
+const maxCachedActors = 50
+
+func applyMaxActors(meta *RichMediaMeta, maxActors int) {
+	if maxActors == 0 {
+		meta.Actors = nil
+		return
+	}
+	if maxActors > 0 && len(meta.Actors) > maxActors {
+		cp := make([]RichActor, maxActors)
+		copy(cp, meta.Actors[:maxActors])
+		meta.Actors = cp
+	}
+}
+
 // FetchTMDBMovieFull retrieves complete movie metadata in ONE HTTP call using append_to_response + SQLite cache.
 func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, imgQuality string, tmdbID, maxActors int) (RichMediaMeta, error) {
 	if strings.TrimSpace(apiKey) == "" || tmdbID <= 0 {
@@ -274,13 +288,11 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	if maxActors < 0 {
-		maxActors = 0
-	}
 	cacheKey := fmt.Sprintf("tmdb:movie:%d:%s:%s", tmdbID, strings.ToLower(lang), strings.ToLower(imgQuality))
 	if cached, ok := db.GetMetadataCache(cacheKey); ok {
 		var m RichMediaMeta
 		if json.Unmarshal([]byte(cached), &m) == nil && m.TMDBID > 0 {
+			applyMaxActors(&m, maxActors)
 			return m, nil
 		}
 	}
@@ -411,7 +423,7 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 		}
 	}
 	for _, a := range p.Credits.Cast {
-		if maxActors > 0 && len(meta.Actors) >= maxActors {
+		if len(meta.Actors) >= maxCachedActors {
 			break
 		}
 		if a.Department != "" && !strings.EqualFold(a.Department, "Acting") {
@@ -469,6 +481,7 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	if raw, err := json.Marshal(meta); err == nil {
 		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), dynamicMetaTTL(meta.Premiered))
 	}
+	applyMaxActors(&meta, maxActors)
 	return meta, nil
 }
 
@@ -480,13 +493,11 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	if maxActors < 0 {
-		maxActors = 0
-	}
 	cacheKey := fmt.Sprintf("tmdb:tv:%d:%s:%s", tmdbID, strings.ToLower(lang), strings.ToLower(imgQuality))
 	if cached, ok := db.GetMetadataCache(cacheKey); ok {
 		var m RichMediaMeta
 		if json.Unmarshal([]byte(cached), &m) == nil && m.TMDBID > 0 {
+			applyMaxActors(&m, maxActors)
 			return m, nil
 		}
 	}
@@ -631,7 +642,7 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 		}
 	}
 	for _, a := range p.AggregateCredits.Cast {
-		if maxActors > 0 && len(meta.Actors) >= maxActors {
+		if len(meta.Actors) >= maxCachedActors {
 			break
 		}
 		role := ""
@@ -687,6 +698,7 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if raw, err := json.Marshal(meta); err == nil {
 		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), dynamicMetaTTL(meta.Premiered))
 	}
+	applyMaxActors(&meta, maxActors)
 	return meta, nil
 }
 
@@ -989,6 +1001,13 @@ func FindTMDBByIMDB(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, i
 
 // SearchTMDBMultiStep tries [chs+year, chs, eng+year, eng] and selects the best candidate by tiered scoring.
 func SearchTMDBMultiStep(ctx context.Context, apiKey, lang, proxyURL, mediaType, chsTitle, engTitle, year string) (MediaIdentifyResult, bool) {
+	best, ok, _ := SearchTMDBMultiStepErr(ctx, apiKey, lang, proxyURL, mediaType, chsTitle, engTitle, year)
+	return best, ok
+}
+
+// SearchTMDBMultiStepErr distinguishes genuine empty misses from network/provider errors
+// so callers never write negative cache entries during transient outages.
+func SearchTMDBMultiStepErr(ctx context.Context, apiKey, lang, proxyURL, mediaType, chsTitle, engTitle, year string) (MediaIdentifyResult, bool, error) {
 	type step struct{ q, y string }
 	var steps []step
 	add := func(q, y string) {
@@ -1012,19 +1031,29 @@ func SearchTMDBMultiStep(ctx context.Context, apiKey, lang, proxyURL, mediaType,
 	}
 	add(engTitle, "")
 
+	sawSuccess := false
+	var lastErr error
 	for _, st := range steps {
 		if ctx.Err() != nil {
-			return MediaIdentifyResult{}, false
+			return MediaIdentifyResult{}, false, ctx.Err()
 		}
 		res, err := IdentifyTMDB(ctx, apiKey, lang, proxyURL, mediaType, st.q, st.y)
-		if err != nil || len(res) == 0 {
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sawSuccess = true
+		if len(res) == 0 {
 			continue
 		}
 		if best, ok := SelectBestCandidate(res, chsTitle, engTitle, year); ok {
-			return best, true
+			return best, true, nil
 		}
 	}
-	return MediaIdentifyResult{}, false
+	if !sawSuccess && lastErr != nil {
+		return MediaIdentifyResult{}, false, lastErr
+	}
+	return MediaIdentifyResult{}, false, nil
 }
 
 /* ---------------- Fanart.tv Client ---------------- */
