@@ -76,6 +76,7 @@ type AuthSession struct {
 	ExpiresAt    time.Time         `json:"expiresAt"`
 	state        map[string]string
 	useProvider  bool
+	failCount    int
 }
 
 type AuthSessionManager struct {
@@ -242,10 +243,16 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 		return nil, false
 	}
 	if err != nil {
+		s.failCount++
+		if s.failCount < 5 {
+			s.Message = "网络波动，正在自动重试轮询..."
+			return cloneAuthSession(s), true
+		}
 		s.Status = "failed"
 		s.Message = err.Error()
 		return cloneAuthSession(s), true
 	}
+	s.failCount = 0
 	if res != nil {
 		if res.Status != "" {
 			s.Status = res.Status

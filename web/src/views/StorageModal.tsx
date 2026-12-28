@@ -59,12 +59,14 @@ export function StorageModal() {
   const [qrMessage, setQrMessage] = useState('')
   const [qrBusy, setQrBusy] = useState(false)
   const pollTimerRef = useRef<number | null>(null)
+  const pollGenRef = useRef(0)
 
   const [saving, setSaving] = useState(false)
 
   const stopQRPoll = () => {
+    pollGenRef.current += 1
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current)
+      window.clearTimeout(pollTimerRef.current)
       pollTimerRef.current = null
     }
   }
@@ -159,36 +161,58 @@ export function StorageModal() {
       setQrStatus(sess.status)
       setQrMessage(sess.message || '请使用手机 App 扫码')
 
-      pollTimerRef.current = window.setInterval(async () => {
-        try {
-          const p = await api.pollStorageQR(sess.id)
-          setQrStatus(p.status)
-          setQrMessage(p.message || '')
-          if (p.status === 'authorized') {
-            stopQRPoll()
-            if (targetDriver === 'guangya') {
-              if (p.token) setToken(p.token)
-              if (p.refreshToken) setGyRefreshToken(p.refreshToken)
-              if (p.extra?.device_id) setGyDeviceId(String(p.extra.device_id))
-              if (p.extra?.client_id) setGyClientId(String(p.extra.client_id))
-              setGyAuthMode('api_full')
-              setGyLoggedIn(true)
-              toast.success('光鸭云盘扫码登录成功，点击「保存连接」生效')
-            } else {
-              if (p.token) {
-                setToken(p.token)
-                setP123WebToken(p.token)
+      const gen = pollGenRef.current
+      let netRetries = 0
+      const scheduleNext = (delayMs: number) => {
+        if (pollGenRef.current !== gen) return
+        pollTimerRef.current = window.setTimeout(async () => {
+          if (pollGenRef.current !== gen) return
+          try {
+            const p = await api.pollStorageQR(sess.id)
+            if (pollGenRef.current !== gen) return
+            netRetries = 0
+            setQrStatus(p.status)
+            setQrMessage(p.message || '')
+            if (p.status === 'authorized') {
+              stopQRPoll()
+              if (targetDriver === 'guangya') {
+                if (p.token) setToken(p.token)
+                if (p.refreshToken) setGyRefreshToken(p.refreshToken)
+                if (p.extra?.device_id) setGyDeviceId(String(p.extra.device_id))
+                if (p.extra?.client_id) setGyClientId(String(p.extra.client_id))
+                setGyAuthMode('api_full')
+                setGyLoggedIn(true)
+                toast.success('光鸭云盘扫码登录成功，点击「保存连接」生效')
+              } else {
+                if (p.token) {
+                  setToken(p.token)
+                  setP123WebToken(p.token)
+                }
+                setP123LoggedIn(true)
+                toast.success('123 云盘扫码登录成功，点击「保存连接」生效')
               }
-              setP123LoggedIn(true)
-              toast.success('123 云盘扫码登录成功，点击「保存连接」生效')
+              return
             }
-          } else if (p.status === 'expired' || p.status === 'cancelled' || p.status === 'failed') {
+            if (p.status === 'expired' || p.status === 'cancelled' || p.status === 'failed') {
+              stopQRPoll()
+              return
+            }
+            scheduleNext(1500)
+          } catch {
+            if (pollGenRef.current !== gen) return
+            netRetries += 1
+            if (netRetries <= 5) {
+              setQrMessage(`网络波动，重试中 (${netRetries}/5)...`)
+              scheduleNext(2000)
+              return
+            }
             stopQRPoll()
+            setQrStatus('failed')
+            setQrMessage('网络持续异常，请点击「重新生成二维码」重试')
           }
-        } catch {
-          stopQRPoll()
-        }
-      }, 2000)
+        }, delayMs)
+      }
+      scheduleNext(1500)
     } catch (e: any) {
       setQrStatus('failed')
       setQrMessage(e.message || '生成二维码失败')
@@ -671,8 +695,20 @@ export function StorageModal() {
                         点击下方按钮生成二维码
                       </div>
                     )}
-                    <div className={cn('text-[12.5px]', qrStatus === 'authorized' ? 'font-medium success-text' : qrStatus === 'failed' || qrStatus === 'expired' ? 'destructive-text' : 'text-muted-foreground')}>
-                      {qrMessage || '支持使用 123 云盘 App 扫码快捷登录（自动开启全能 Web 模式）'}
+                    <div
+                      className={cn(
+                        'inline-flex items-center gap-1.5 text-[12.5px]',
+                        qrStatus === 'authorized'
+                          ? 'font-medium success-text'
+                          : qrStatus === 'scanned'
+                            ? 'font-medium primary-text'
+                            : qrStatus === 'failed' || qrStatus === 'expired' || qrStatus === 'cancelled'
+                              ? 'destructive-text'
+                              : 'text-muted-foreground',
+                      )}
+                    >
+                      {qrStatus === 'authorized' && <IconCheck className="h-4 w-4" />}
+                      <span>{qrMessage || '支持使用 123 云盘 App 或微信扫一扫登录（自动开启全能 Web 模式）'}</span>
                     </div>
                     <KButton variant="outline" size="sm" disabled={qrBusy} onClick={() => void startQR('pan123')}>
                       <IconRefresh className={cn('h-3.5 w-3.5', qrBusy && 'animate-spin')} />

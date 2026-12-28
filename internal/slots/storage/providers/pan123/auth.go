@@ -147,8 +147,90 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 		},
 		QRContent:    qrURL,
 		ExpiresInSec: 180,
-		Message:      "请使用 123 云盘 App 扫描二维码",
+		Message:      "请使用 123 云盘 App 或微信扫一扫",
 	}, nil
+}
+
+func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniID string) (tok string, notBound bool, emptyCode bool, err error) {
+	wxReqBody, _ := json.Marshal(map[string]string{"uniID": uniID})
+	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, loginBase+"/api/user/qr-code/wx_code", bytes.NewReader(wxReqBody))
+	if err != nil {
+		return "", false, false, storage.SanitizeNetErr(err)
+	}
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Origin", "https://user.123pan.cn")
+	req1.Header.Set("Referer", "https://user.123pan.cn/")
+	req1.Header.Set("Platform", "web")
+	req1.Header.Set("App-Version", "3")
+	req1.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
+
+	resp1, err := hc.Do(req1)
+	if err != nil {
+		return "", false, false, storage.SanitizeNetErr(err)
+	}
+	defer resp1.Body.Close()
+	var wxOut struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			WxCode string `json:"wxCode"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp1.Body, 1<<20)).Decode(&wxOut); err != nil {
+		return "", false, false, err
+	}
+	if wxOut.Code != 0 {
+		return "", false, false, fmt.Errorf("获取微信扫码凭证失败：%s (code=%d)", wxOut.Message, wxOut.Code)
+	}
+	wxCode := strings.TrimSpace(wxOut.Data.WxCode)
+	if wxCode == "" {
+		return "", false, true, nil
+	}
+
+	signReqBody, _ := json.Marshal(map[string]any{
+		"from":        "web",
+		"wechat_code": wxCode,
+		"type":        4,
+		"remember":    true,
+	})
+	req2, err := http.NewRequestWithContext(ctx, http.MethodPost, loginBase+"/api/user/sign_in", bytes.NewReader(signReqBody))
+	if err != nil {
+		return "", false, false, storage.SanitizeNetErr(err)
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Origin", "https://user.123pan.cn")
+	req2.Header.Set("Referer", "https://user.123pan.cn/")
+	req2.Header.Set("Platform", "web")
+	req2.Header.Set("App-Version", "3")
+	req2.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
+
+	resp2, err := hc.Do(req2)
+	if err != nil {
+		return "", false, false, storage.SanitizeNetErr(err)
+	}
+	defer resp2.Body.Close()
+	var signOut struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			Token string `json:"token"`
+			Bind  *bool  `json:"bind"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp2.Body, 1<<20)).Decode(&signOut); err != nil {
+		return "", false, false, err
+	}
+	if signOut.Data.Bind != nil && !*signOut.Data.Bind {
+		return "", true, false, nil
+	}
+	if signOut.Code != 200 || strings.TrimSpace(signOut.Data.Token) == "" {
+		msg := strings.TrimSpace(signOut.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("code=%d", signOut.Code)
+		}
+		return "", false, false, fmt.Errorf("微信扫码换取登录令牌失败：%s", msg)
+	}
+	return strings.TrimSpace(signOut.Data.Token), false, false, nil
 }
 
 func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string) (*storage.QRPollResult, error) {
@@ -160,17 +242,18 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if v := strings.TrimSpace(state["login_api_base"]); v != "" {
 		loginBase = strings.TrimRight(v, "/")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginBase+"/api/user/qr-code/result?uniID="+url.QueryEscape(uniID), nil)
+	hc := storage.NewHTTPClient(15)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginBase+"/api/user/qr-code/result?uniID="+url.QueryEscape(uniID)+"&remember=true", nil)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	req.Header.Set("Origin", "https://yun.123pan.com")
-	req.Header.Set("Referer", "https://yun.123pan.com/")
+	req.Header.Set("Origin", "https://user.123pan.cn")
+	req.Header.Set("Referer", "https://user.123pan.cn/")
 	req.Header.Set("Platform", "web")
 	req.Header.Set("App-Version", "3")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
 
-	resp, err := storage.NewHTTPClient(15).Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
@@ -179,13 +262,16 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
-			LoginStatus int    `json:"loginStatus"`
-			Token       string `json:"token"`
+			LoginStatus  int    `json:"loginStatus"`
+			ScanPlatform int    `json:"scanPlatform"`
+			LoginType    int    `json:"login_type"`
+			Token        string `json:"token"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return nil, err
 	}
+	// Branch 1: 123 App QR login directly returns token.
 	if (out.Code == 200 || out.Data.LoginStatus == 3) && strings.TrimSpace(out.Data.Token) != "" {
 		tok := strings.TrimSpace(out.Data.Token)
 		return &storage.QRPollResult{
@@ -197,6 +283,33 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 				"web_auth_token": tok,
 			},
 		}, nil
+	}
+	// Branch 2: WeChat QR login confirmed (loginStatus=3 without direct token) -> two-step wx_code + sign_in.
+	if out.Data.LoginStatus == 3 {
+		tok, notBound, emptyCode, err := exchangeWechatQRToken(ctx, hc, loginBase, uniID)
+		if err != nil {
+			return nil, err
+		}
+		if notBound {
+			return &storage.QRPollResult{
+				Status:  "failed",
+				Message: "该微信尚未绑定 123 云盘手机号，请改用 123 云盘 App 扫码或账号密码登录",
+			}, nil
+		}
+		if !emptyCode && tok != "" {
+			return &storage.QRPollResult{
+				Status:  "authorized",
+				Message: "微信扫码登录成功",
+				Token:   tok,
+				Extra: map[string]any{
+					"auth_mode":      "web",
+					"web_auth_token": tok,
+				},
+			}, nil
+		}
+		if out.Data.ScanPlatform == 4 || out.Data.LoginType == 4 {
+			return &storage.QRPollResult{Status: "pending", Message: "正在完成微信登录授权..."}, nil
+		}
 	}
 	switch out.Data.LoginStatus {
 	case 0:

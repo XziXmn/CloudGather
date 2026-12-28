@@ -393,3 +393,62 @@ func TestPan123WebAuth302OfflineRapidAndUpload(t *testing.T) {
 		t.Fatalf("expected LoginPassword + auto-relogin >= 2 calls, got %d", signInCalls.Load())
 	}
 }
+
+func TestPan123WechatQRTwoStepExchange(t *testing.T) {
+	var polls atomic.Int32
+	var boundFlag atomic.Bool
+	boundFlag.Store(true)
+	var sawRemember atomic.Bool
+	var sawWechatSignIn atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/qr-code/result":
+			if r.URL.Query().Get("remember") == "true" {
+				sawRemember.Store(true)
+			}
+			if polls.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"loginStatus": 1, "scanPlatform": 4}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"loginStatus": 3, "scanPlatform": 4, "login_type": 4}})
+		case "/api/user/qr-code/wx_code":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"wxCode": "wx_code_999"}})
+		case "/api/user/sign_in":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["from"] == "web" && body["wechat_code"] == "wx_code_999" && int(body["type"].(float64)) == 4 && body["remember"] == true {
+				sawWechatSignIn.Store(true)
+			}
+			if !boundFlag.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"bind": false}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"token": "wx_tok_123", "bind": true}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ap, ok := storage.GetAuthProvider("pan123")
+	if !ok {
+		t.Fatalf("pan123 auth provider missing")
+	}
+	state := map[string]string{"uniID": "wx-uni-1", "login_api_base": srv.URL}
+	r1, err := ap.PollQRLogin(context.Background(), state)
+	if err != nil || r1.Status != "scanned" || !sawRemember.Load() {
+		t.Fatalf("expected scanned with remember=true, got %+v remember=%v err=%v", r1, sawRemember.Load(), err)
+	}
+	r2, err := ap.PollQRLogin(context.Background(), state)
+	if err != nil || r2.Status != "authorized" || r2.Token != "wx_tok_123" || !sawWechatSignIn.Load() {
+		t.Fatalf("expected WeChat two-step authorized token wx_tok_123, got %+v sawSignIn=%v err=%v", r2, sawWechatSignIn.Load(), err)
+	}
+
+	// Unbound WeChat returns clear failed error
+	boundFlag.Store(false)
+	r3, err := ap.PollQRLogin(context.Background(), state)
+	if err != nil || r3.Status != "failed" || !strings.Contains(r3.Message, "绑定") {
+		t.Fatalf("expected unbound WeChat failed message, got %+v err=%v", r3, err)
+	}
+}
