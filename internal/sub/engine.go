@@ -56,6 +56,7 @@ type Engine struct {
 	cascadeDebounce    time.Duration
 	drainMu            sync.Mutex
 	drainGen           uint64
+	drainingDone       chan struct{}
 	stopMu             sync.RWMutex
 	stopped            bool
 	permanentlyStopped bool
@@ -198,10 +199,23 @@ func (e *Engine) StopWithContext(ctx context.Context) {
 	}
 }
 
-// DrainAndReset cancels pending cascade timers and waits for in-flight workers to drain
-// during backup restore, returning an error if workers do not exit within the deadline so
-// callers never overwrite SQLite while legacy workers are still writing.
-func (e *Engine) DrainAndReset() error {
+// ResetProviderStates clears in-memory provider cooldown budgets and anti-bot circuit breakers
+// (used after backup restore so rolled-back healthy configs are not stalled by stale failures).
+func (e *Engine) ResetProviderStates() {
+	if e.registry != nil && e.registry.budget != nil {
+		e.registry.budget.Reset()
+	}
+	for _, p := range e.providers {
+		if hp, ok := p.(*HgemeProvider); ok && hp != nil {
+			hp.ResetCircuit()
+		}
+	}
+}
+
+// PauseAndDrain stops accepting new async subscription work, cancels pending timers,
+// and waits up to 5s for in-flight workers on a single reused WaitGroup waiter channel.
+// On success, the engine stays paused (stopped=true) until Resume() is called.
+func (e *Engine) PauseAndDrain() error {
 	e.drainMu.Lock()
 	defer e.drainMu.Unlock()
 	e.drainGen++
@@ -226,23 +240,29 @@ func (e *Engine) DrainAndReset() error {
 	}
 	e.cascadeMu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(done)
-	}()
+	if e.drainingDone == nil {
+		ch := make(chan struct{})
+		e.drainingDone = ch
+		go func(c chan struct{}) {
+			e.wg.Wait()
+			close(c)
+		}(ch)
+	}
+	done := e.drainingDone
 	timer := time.NewTimer(5 * time.Second)
 	select {
 	case <-done:
 		timer.Stop()
+		e.drainingDone = nil
 	case <-timer.C:
 		go func(gen uint64, waitDone <-chan struct{}) {
 			<-waitDone
 			e.drainMu.Lock()
-			defer e.drainMu.Unlock()
 			if e.drainGen != gen {
+				e.drainMu.Unlock()
 				return
 			}
+			e.drainingDone = nil
 			e.ingestMu.Lock()
 			e.ingestSeeds = make(map[string][]Candidate)
 			e.ingestActive = make(map[string]uint64)
@@ -253,6 +273,7 @@ func (e *Engine) DrainAndReset() error {
 				e.stopped = false
 			}
 			e.stopMu.Unlock()
+			e.drainMu.Unlock()
 		}(myGen, done)
 		return errors.New("订阅引擎仍有在途任务未排空，已中止恢复以防并发写库")
 	}
@@ -261,15 +282,32 @@ func (e *Engine) DrainAndReset() error {
 	e.ingestSeeds = make(map[string][]Candidate)
 	e.ingestActive = make(map[string]uint64)
 	e.ingestMu.Unlock()
+	return nil
+}
 
-	e.stopMu.Lock()
-	if e.permanentlyStopped {
-		e.stopMu.Unlock()
-		return errors.New("订阅引擎已停止")
+// Resume restarts async subscription work after PauseAndDrain completes.
+func (e *Engine) Resume() {
+	e.drainMu.Lock()
+	defer e.drainMu.Unlock()
+	if e.drainingDone != nil {
+		return
 	}
-	e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
-	e.stopped = false
+	e.drainGen++
+	e.stopMu.Lock()
+	if !e.permanentlyStopped && e.stopped {
+		e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
+		e.stopped = false
+	}
 	e.stopMu.Unlock()
+}
+
+// DrainAndReset cancels pending cascade timers, waits for in-flight workers to drain,
+// and immediately resumes the engine (kept for standalone drain callers/tests).
+func (e *Engine) DrainAndReset() error {
+	if err := e.PauseAndDrain(); err != nil {
+		return err
+	}
+	e.Resume()
 	return nil
 }
 

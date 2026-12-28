@@ -46,6 +46,15 @@ func NewProviderBudget() *ProviderBudget {
 	}
 }
 
+// Reset clears all tracked rate-limit timestamps, failure counters, and cooldown windows.
+func (b *ProviderBudget) Reset() {
+	b.mu.Lock()
+	b.lastCall = make(map[string]time.Time)
+	b.cooldown = make(map[string]time.Time)
+	b.fails = make(map[string]int)
+	b.mu.Unlock()
+}
+
 // Reserve atomically books the next rate-limit slot for provider id without skipping concurrent callers.
 // When cooldown is active, allowed is false and cooldownUntil is non-empty.
 func (b *ProviderBudget) Reserve(id string, minInterval time.Duration, now time.Time) (bool, time.Duration, string) {

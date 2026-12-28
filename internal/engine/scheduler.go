@@ -35,9 +35,12 @@ type Scheduler struct {
 	runner      *Runner
 	reloadMu    sync.Mutex
 	mu          sync.Mutex
-	started     bool
-	stopped     bool
+	started          bool
+	stopped          bool
+	paused           bool
+	pauseGen         uint64
 	cron             *cron.Cron
+	cronCancel       context.CancelFunc
 	watchCancel      context.CancelFunc
 	watchWG          *sync.WaitGroup
 	drainingCronDone <-chan struct{}
@@ -65,10 +68,16 @@ func (s *Scheduler) Start(parent context.Context) error {
 	defer s.reloadMu.Unlock()
 
 	s.mu.Lock()
+	s.pauseGen++
+	s.paused = false
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
+	oldCronCancel := s.cronCancel
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCancel = nil
+	s.drainingCronDone = nil
+	s.drainingWG = nil
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -78,6 +87,9 @@ func (s *Scheduler) Start(parent context.Context) error {
 
 	if oldCancel != nil {
 		oldCancel()
+	}
+	if oldCronCancel != nil {
+		oldCronCancel()
 	}
 	if oldCron != nil {
 		<-oldCron.Stop().Done()
@@ -111,18 +123,25 @@ func (s *Scheduler) Pause() error {
 		s.mu.Unlock()
 		return nil
 	}
+	s.pauseGen++
+	s.paused = true
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
+	oldCronCancel := s.cronCancel
 	oldCron := s.cron
 	prevCronDone := s.drainingCronDone
 	prevWGDone := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCancel = nil
 	s.cron = nil
 	s.mu.Unlock()
 
 	if oldCancel != nil {
 		oldCancel()
+	}
+	if oldCronCancel != nil {
+		oldCronCancel()
 	}
 
 	var cronDone <-chan struct{}
@@ -178,16 +197,13 @@ func (s *Scheduler) Pause() error {
 }
 
 // ScheduleResumeAfterDrain waits asynchronously for draining jobs from a timed-out Pause
-// and then calls Reload once so the scheduler resumes cleanly without spawning a concurrent generation.
+// and resumes only if no newer Pause/Reload/Start/Stop superseded this generation.
 func (s *Scheduler) ScheduleResumeAfterDrain() {
 	s.mu.Lock()
 	cd := s.drainingCronDone
 	wd := s.drainingWG
+	gen := s.pauseGen
 	s.mu.Unlock()
-	if cd == nil && wd == nil {
-		go func() { _ = s.Reload() }()
-		return
-	}
 	go func() {
 		if cd != nil {
 			<-cd
@@ -195,7 +211,32 @@ func (s *Scheduler) ScheduleResumeAfterDrain() {
 		if wd != nil {
 			<-wd
 		}
-		_ = s.Reload()
+		s.reloadMu.Lock()
+		defer s.reloadMu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.pauseGen != gen || !s.paused || !s.started || s.stopped {
+			return
+		}
+		if s.drainingCronDone == cd {
+			s.drainingCronDone = nil
+		}
+		if s.drainingWG == wd {
+			s.drainingWG = nil
+		}
+		s.paused = false
+		s.pauseGen++
+		if s.ctx == nil {
+			s.ctx, s.cancel = context.WithCancel(context.Background())
+		}
+		if s.cron == nil {
+			s.cron = cron.New()
+			s.cron.Start()
+		}
+		for _, entry := range s.cron.Entries() {
+			s.cron.Remove(entry.ID)
+		}
+		_ = s.reloadLocked()
 	}()
 }
 
@@ -209,16 +250,22 @@ func (s *Scheduler) Reload() error {
 		s.mu.Unlock()
 		return nil
 	}
+	s.pauseGen++
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
+	oldCronCancel := s.cronCancel
 	drainCron := s.drainingCronDone
 	drainWG := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCancel = nil
 	s.mu.Unlock()
 
 	if oldCancel != nil {
 		oldCancel()
+	}
+	if oldCronCancel != nil {
+		oldCronCancel()
 	}
 	// Never start a second cron generation while a paused generation is still draining.
 	if drainCron != nil {
@@ -272,6 +319,7 @@ func (s *Scheduler) Reload() error {
 	if !s.started || s.stopped {
 		return nil
 	}
+	s.paused = false
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
@@ -303,9 +351,11 @@ func (s *Scheduler) reloadLocked() error {
 		return err
 	}
 	wCtx, wCancel := context.WithCancel(s.ctx)
-	runCtx := s.ctx
+	cronCtx, cronCancel := context.WithCancel(s.ctx)
+	runCtx := cronCtx
 	wg := &sync.WaitGroup{}
 	s.watchCancel = wCancel
+	s.cronCancel = cronCancel
 	s.watchWG = wg
 	for _, p := range pipelines {
 		if !p.Enabled {
@@ -455,10 +505,18 @@ func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	s.stopped = true
 	s.started = false
+	s.paused = false
+	s.pauseGen++
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
+	oldCronCancel := s.cronCancel
+	drainCron := s.drainingCronDone
+	drainWG := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCancel = nil
+	s.drainingCronDone = nil
+	s.drainingWG = nil
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
@@ -469,10 +527,18 @@ func (s *Scheduler) Stop() {
 	if oldCancel != nil {
 		oldCancel()
 	}
+	if oldCronCancel != nil {
+		oldCronCancel()
+	}
 	if c != nil {
 		done := c.Stop()
 		select {
 		case <-done.Done():
+		case <-time.After(3 * time.Second):
+		}
+	} else if drainCron != nil {
+		select {
+		case <-drainCron:
 		case <-time.After(3 * time.Second):
 		}
 	}
@@ -484,6 +550,11 @@ func (s *Scheduler) Stop() {
 		}()
 		select {
 		case <-wgDone:
+		case <-time.After(3 * time.Second):
+		}
+	} else if drainWG != nil {
+		select {
+		case <-drainWG:
 		case <-time.After(3 * time.Second):
 		}
 	}

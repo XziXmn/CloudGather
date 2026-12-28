@@ -217,9 +217,24 @@ func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 				if !strings.EqualFold(k, "webhookurls") {
 					return fmt.Errorf("安全保护：禁止 AI 客户端以数组类型覆写%s（%s）", label, k)
 				}
-				if len(arr) == 0 && len(prevArr) > 0 {
-					return fmt.Errorf("安全保护：禁止 AI 客户端清空%s（%s）", label, k)
+				if len(arr) != len(prevArr) {
+					return fmt.Errorf("安全保护：禁止 AI 客户端清空或增删%s（%s）", label, k)
 				}
+				for i, elem := range arr {
+					s, ok := elem.(string)
+					if !ok || strings.TrimSpace(s) == "" {
+						return fmt.Errorf("安全保护：禁止 AI 客户端破坏或置空%s（%s）", label, k)
+					}
+					ps, pok := prevArr[i].(string)
+					if !pok || strings.TrimSpace(ps) == "" {
+						return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入%s（%s）", label, k)
+					}
+					ns, nps := strings.TrimSpace(s), strings.TrimSpace(ps)
+					if ns != nps && ns != store.SanitizeURLSecrets(nps) && ns != store.SanitizeEndpointURL(nps) {
+						return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入%s（%s）", label, k)
+					}
+				}
+				continue
 			}
 			if err := validateSafeSliceForAI(arr, prevArr, label, k); err != nil {
 				return err

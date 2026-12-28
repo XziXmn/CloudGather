@@ -262,28 +262,35 @@ func (d *DB) DeleteStorage(id string) error {
 			return err
 		}
 		// Also check Workflow v2 node endpoints stored inside pipelines.options_json.
-		if pRows, perr := txd.conn().Query(`SELECT id, src_storage_id, mid_storage_id, dst_storage_id, options_json FROM pipelines`); perr == nil {
-			for pRows.Next() {
-				var pid, s1, s2, s3, optRaw string
-				if pRows.Scan(&pid, &s1, &s2, &s3, &optRaw) != nil {
-					continue
-				}
-				if s1 == id || s2 == id || s3 == id {
-					continue
-				}
-				var opts PipelineOptions
-				if json.Unmarshal([]byte(optRaw), &opts) != nil || opts.Workflow == nil {
-					continue
-				}
-				for _, n := range opts.Workflow.Nodes {
-					if (n.Input != nil && n.Input.StorageID == id) || (n.Output != nil && n.Output.StorageID == id) {
-						pCnt++
-						break
-					}
+		pRows, perr := txd.conn().Query(`SELECT id, src_storage_id, mid_storage_id, dst_storage_id, options_json FROM pipelines`)
+		if perr != nil {
+			return perr
+		}
+		for pRows.Next() {
+			var pid, s1, s2, s3, optRaw string
+			if serr := pRows.Scan(&pid, &s1, &s2, &s3, &optRaw); serr != nil {
+				_ = pRows.Close()
+				return serr
+			}
+			if s1 == id || s2 == id || s3 == id {
+				continue
+			}
+			var opts PipelineOptions
+			if json.Unmarshal([]byte(optRaw), &opts) != nil || opts.Workflow == nil {
+				continue
+			}
+			for _, n := range opts.Workflow.Nodes {
+				if (n.Input != nil && n.Input.StorageID == id) || (n.Output != nil && n.Output.StorageID == id) {
+					pCnt++
+					break
 				}
 			}
-			_ = pRows.Close()
 		}
+		if rerr := pRows.Err(); rerr != nil {
+			_ = pRows.Close()
+			return rerr
+		}
+		_ = pRows.Close()
 		if err := txd.conn().QueryRow(
 			`SELECT COUNT(*) FROM subscriptions WHERE primary_storage_id=? OR secondary_storage_id=?`,
 			id, id,
@@ -297,25 +304,29 @@ func (d *DB) DeleteStorage(id string) error {
 			return err
 		}
 		mwCnt := 0
-		if mw, merr := txd.GetMediaWarpSettings(); merr == nil {
-			for _, pm := range mw.PathMappings {
-				if pm.StorageID == id {
-					mwCnt++
-				}
+		mw, merr := txd.GetMediaWarpSettings()
+		if merr != nil {
+			return merr
+		}
+		for _, pm := range mw.PathMappings {
+			if pm.StorageID == id {
+				mwCnt++
 			}
 		}
 		defSubCnt := 0
-		if sys, serr := txd.GetSystemSettings(); serr == nil {
-			for _, cfg := range sys.DefaultSubscribeConfigs {
-				if cfg.PrimaryStorageID == id || cfg.SecondaryStorageID == id {
-					defSubCnt++
-				}
+		sys, serr := txd.GetSystemSettings()
+		if serr != nil {
+			return serr
+		}
+		for _, cfg := range sys.DefaultSubscribeConfigs {
+			if cfg.PrimaryStorageID == id || cfg.SecondaryStorageID == id {
+				defSubCnt++
 			}
 		}
 		var upDelCnt int
 		escID := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(id) + ":%"
 		if err := txd.conn().QueryRow(
-			`SELECT COUNT(*) FROM deletion_queue WHERE origin='sub_upgrade' AND status IN ('ready','blocked') AND (source_path LIKE ? ESCAPE '\' OR target_ref LIKE ? ESCAPE '\')`,
+			`SELECT COUNT(*) FROM deletion_queue WHERE status IN ('ready','blocked') AND (source_path LIKE ? ESCAPE '\' OR target_ref LIKE ? ESCAPE '\')`,
 			escID, escID,
 		).Scan(&upDelCnt); err != nil {
 			return err
@@ -594,6 +605,26 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 			Filter:          p.Filter,
 			Safety:          p.Safety,
 		}
+		// Protect live running/queued runtime state from being clobbered by stale config edits.
+		var prevStatus, prevStep, prevLast, prevNext string
+		if qerr := txd.conn().QueryRow(`SELECT status, active_step, last_run, next_run FROM pipelines WHERE id=?`, p.ID).Scan(&prevStatus, &prevStep, &prevLast, &prevNext); qerr == nil {
+			if prevLast != "" {
+				p.LastRun = prevLast
+			}
+			if prevNext != "" && p.NextRun == "" {
+				p.NextRun = prevNext
+			}
+			if prevStatus == "running" || prevStatus == "queued" {
+				p.Status = prevStatus
+				p.ActiveStep = prevStep
+			} else if !p.Enabled {
+				p.Status = "paused"
+				p.ActiveStep = ""
+			} else if p.Status == "running" || p.Status == "queued" || p.Status == "paused" || p.Status == "" {
+				p.Status = "idle"
+				p.ActiveStep = ""
+			}
+		}
 		optRaw, _ := json.Marshal(opts)
 		now := nowISO()
 		_, e := txd.conn().Exec(
@@ -656,31 +687,45 @@ func extractWorkflowNodeIDs(optionsJSON string) []string {
 }
 
 func (d *DB) DeletePipeline(id string) error {
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var optRaw string
-	_ = tx.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, id).Scan(&optRaw)
-	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR pipeline_id LIKE ? ESCAPE '\'`, id, escapeSQLLike(id)+"::%"); err != nil {
-		return err
-	}
-	for _, nid := range extractWorkflowNodeIDs(optRaw) {
-		if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, id+"_"+nid); err != nil {
+	return d.withTx(func(txd *DB) error {
+		tx := txd.conn()
+		var optRaw string
+		_ = tx.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, id).Scan(&optRaw)
+		if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR (pipeline_id>=? AND pipeline_id<?)`, id, id+"::", id+":;"); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`DELETE FROM deletion_queue WHERE pipeline_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE subscriptions SET linked_pipeline_id='' WHERE linked_pipeline_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM pipelines WHERE id=?`, id); err != nil {
-		return err
-	}
-	return tx.Commit()
+		for _, nid := range extractWorkflowNodeIDs(optRaw) {
+			if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, id+"_"+nid); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`DELETE FROM deletion_queue WHERE pipeline_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE subscriptions SET linked_pipeline_id='' WHERE linked_pipeline_id=?`, id); err != nil {
+			return err
+		}
+		// Clear dangling references inside SystemSettings.DefaultSubscribeConfigs as well.
+		if sys, serr := txd.GetSystemSettings(); serr == nil && len(sys.DefaultSubscribeConfigs) > 0 {
+			dirty := false
+			for mt, cfg := range sys.DefaultSubscribeConfigs {
+				if cfg.LinkedPipelineID == id {
+					cfg.LinkedPipelineID = ""
+					sys.DefaultSubscribeConfigs[mt] = cfg
+					dirty = true
+				}
+			}
+			if dirty {
+				if err := txd.SaveSystemSettings(sys); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := tx.Exec(`DELETE FROM pipelines WHERE id=?`, id); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 /* ---------------- Runs & Logs ---------------- */
@@ -711,6 +756,26 @@ func (d *DB) FinishRun(r RunRecord) error {
 	return err
 }
 
+// FormatRunRecordForDisplay populates derived display fields (Empty, Bytes, Start, Duration)
+// so SSE live events match SQLite ListRuns rows 1:1.
+func FormatRunRecordForDisplay(r RunRecord) RunRecord {
+	if r.Status != "running" && r.Status != "queued" {
+		r.Empty = r.OK == 0 && r.Fail == 0 && r.BytesTotal == 0
+	}
+	r.Bytes = FormatBytes(r.BytesTotal)
+	if strings.Contains(r.Start, "T") {
+		r.Start = shortTime(r.Start)
+	}
+	if r.Duration == "" {
+		if r.Status == "running" {
+			r.Duration = "进行中"
+		} else if r.Status == "queued" {
+			r.Duration = "排队中"
+		}
+	}
+	return r
+}
+
 func (d *DB) ListRuns(limit int) ([]RunRecord, error) {
 	if limit <= 0 {
 		limit = 100
@@ -729,11 +794,8 @@ func (d *DB) ListRuns(limit int) ([]RunRecord, error) {
 			return nil, err
 		}
 		r.Empty = empty != 0
-		r.Start = shortTime(started)
-		r.Bytes = FormatBytes(r.BytesTotal)
-		if r.Duration == "" && r.Status == "running" {
-			r.Duration = "进行中"
-		}
+		r.Start = started
+		r = FormatRunRecordForDisplay(r)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -868,7 +930,6 @@ func (d *DB) GetRemotePathForFileStateScoped(pipelineID, nodeID, relPath, remote
 			}
 		}
 	}
-	scopedLike := escapeSQLLike(pipelineID) + "::%"
 	var optRaw string
 	_ = d.sql.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, pipelineID).Scan(&optRaw)
 	var legacyKeys []string
@@ -902,7 +963,7 @@ func (d *DB) GetRemotePathForFileStateScoped(pipelineID, nodeID, relPath, remote
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
 		}
-		err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND rel_path=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, relPath).Scan(&rp)
+		err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id>=? AND pipeline_id<? AND rel_path=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, pipelineID+"::", pipelineID+":;", relPath).Scan(&rp)
 		if err2 == nil && rp != "" {
 			return rp, nil
 		}
@@ -921,7 +982,7 @@ func (d *DB) GetRemotePathForFileStateScoped(pipelineID, nodeID, relPath, remote
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
 		}
-		err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND remote_fid=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, remoteFID).Scan(&rp)
+		err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id>=? AND pipeline_id<? AND remote_fid=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, pipelineID+"::", pipelineID+":;", remoteFID).Scan(&rp)
 		if err2 == nil && rp != "" {
 			return rp, nil
 		}
@@ -997,8 +1058,20 @@ func (d *DB) MarkRunRunning(id string) error {
 }
 
 func (d *DB) ClearPipelineFileStates(pipelineID string) error {
-	_, err := d.sql.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, pipelineID)
-	return err
+	return d.withTx(func(txd *DB) error {
+		tx := txd.conn()
+		var optRaw string
+		_ = tx.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, pipelineID).Scan(&optRaw)
+		if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR (pipeline_id>=? AND pipeline_id<?)`, pipelineID, pipelineID+"::", pipelineID+":;"); err != nil {
+			return err
+		}
+		for _, nid := range extractWorkflowNodeIDs(optRaw) {
+			if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, pipelineID+"_"+nid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (d *DB) DeleteFileState(pipelineID, relPath string) error {
@@ -1842,14 +1915,14 @@ func (d *DB) PruneOldRecords() {
 
 	deleteBatched("run_logs_age", `DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE created_at < ? LIMIT 1000)`, logCutoff)
 	deleteBatched("run_logs_cap", `DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE id < (SELECT id FROM run_logs ORDER BY id DESC LIMIT 1 OFFSET 9999) LIMIT 1000)`)
-	deleteBatched("runs", `DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500) LIMIT 1000)`, queueCutoff)
-	execLogged("deletion_queue", `DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
-	execLogged("subscription_candidates", `DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ?`, queueCutoff)
-	execLogged("subscription_offline_jobs", `DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ?`, queueCutoff)
+	deleteBatched("runs", `DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE status NOT IN ('running','queued') AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500) LIMIT 1000)`, queueCutoff)
+	deleteBatched("deletion_queue", `DELETE FROM deletion_queue WHERE id IN (SELECT id FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ? LIMIT 1000)`, queueCutoff)
+	deleteBatched("subscription_candidates", `DELETE FROM subscription_candidates WHERE id IN (SELECT id FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ? LIMIT 1000)`, queueCutoff)
+	deleteBatched("subscription_offline_jobs", `DELETE FROM subscription_offline_jobs WHERE id IN (SELECT id FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ? LIMIT 1000)`, queueCutoff)
 	execLogged("subscription_history", `DELETE FROM subscription_history WHERE id NOT IN (SELECT id FROM subscription_history ORDER BY completed_at DESC, rowid DESC LIMIT 500)`)
 	execLogged("undo_journal_payload", `UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
-	execLogged("audit_logs", `DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
-	execLogged("undo_journal", `DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
+	deleteBatched("audit_logs", `DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT 1000)`, auditCutoff)
+	deleteBatched("undo_journal", `DELETE FROM undo_journal WHERE id IN (SELECT id FROM undo_journal WHERE created_at < ? LIMIT 1000)`, auditCutoff)
 	deleteBatched("metadata_cache", `DELETE FROM metadata_cache WHERE cache_key IN (SELECT cache_key FROM metadata_cache WHERE expires_at <= ? LIMIT 1000)`, now.Format(time.RFC3339))
 
 	d.pruneOldBackups(maxRetainedBackups)

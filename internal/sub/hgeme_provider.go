@@ -96,6 +96,16 @@ func NewHgemeProvider(db *store.DB, onTrip func(reason string, cooldown time.Dur
 
 func (h *HgemeProvider) Name() string { return "hgeme" }
 
+// ResetCircuit clears anti-bot breaker state (used after backup restore).
+func (h *HgemeProvider) ResetCircuit() {
+	h.stateMu.Lock()
+	h.tripCount = 0
+	h.openUntil = time.Time{}
+	h.lastTripMsg = ""
+	h.lastRunAt = time.Time{}
+	h.stateMu.Unlock()
+}
+
 func (h *HgemeProvider) Health(_ context.Context) ProviderHealth {
 	sys, _ := h.db.GetSystemSettings()
 	script := strings.TrimSpace(sys.HgemeScriptPath)

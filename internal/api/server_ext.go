@@ -83,6 +83,13 @@ func (s *Server) validSession(r *http.Request) bool {
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
+		if s.restoring.Load() && strings.HasPrefix(p, "/api/v2/") {
+			isWriteMethod := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+			if isWriteMethod || p == "/api/v2/subscriptions/ingest/tg" || strings.HasPrefix(p, "/api/v2/webhook") {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "系统正在恢复备份快照，请稍后重试"})
+				return
+			}
+		}
 		if !strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/v2/auth/") || p == "/api/v2/health" || p == "/api/v2/subscriptions/ingest/tg" {
 			next.ServeHTTP(w, r)
 			return
@@ -433,6 +440,20 @@ func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) rebuildRuntimeAfterRestore() {
 	s.clearSessions()
+	s.loginMu.Lock()
+	s.loginFails = make(map[string]loginFailState)
+	s.loginMu.Unlock()
+	if s.MCP != nil {
+		s.MCP.ResetAuthFails()
+	}
+	if s.AuthSess != nil {
+		s.AuthSess.Reset()
+	}
+	if s.SubEngine != nil {
+		s.SubEngine.ResetProviderStates()
+	}
+	engine.ResetCleanupInFlight()
+	engine.ResetFnosRefreshCache()
 	storage.InvalidateSharedDriver("")
 	s.posterCacheMu.Lock()
 	s.posterCache = nil
@@ -448,6 +469,7 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 	s.posterClientMu.Unlock()
 	if s.MediaWarp != nil {
 		s.MediaWarp.InvalidateStorage("")
+		_ = s.MediaWarp.ClearCache("all")
 		if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil {
 			s.MediaWarp.ConfigureCaches(mw)
 		}
@@ -463,6 +485,8 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupSnapshot, error) {
 	s.restoreMu.Lock()
 	defer s.restoreMu.Unlock()
+	s.restoring.Store(true)
+	defer s.restoring.Store(false)
 	if s.Scheduler != nil {
 		if err := s.Scheduler.Pause(); err != nil {
 			s.Scheduler.ScheduleResumeAfterDrain()
@@ -470,15 +494,17 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 		}
 	}
 	if s.WebhookDisp != nil {
-		s.WebhookDisp.ResetPending()
+		s.WebhookDisp.PauseAndReset()
+		defer s.WebhookDisp.Resume()
 	}
 	if s.SubEngine != nil {
-		if err := s.SubEngine.DrainAndReset(); err != nil {
+		if err := s.SubEngine.PauseAndDrain(); err != nil {
 			if s.Scheduler != nil {
 				_ = s.Scheduler.Reload()
 			}
 			return store.BackupSnapshot{}, err
 		}
+		defer s.SubEngine.Resume()
 	}
 	preSnap, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, id)
 	if err != nil {
@@ -1564,12 +1590,21 @@ func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID str
 				existing[low] = true
 			}
 		}
-		for _, idx := range info.rowIdxs {
-			if skip[rows[idx].ID] || rows[idx].OldName == rows[idx].NewName {
-				continue
+		for {
+			changed := false
+			for _, idx := range info.rowIdxs {
+				if rows[idx].Conflict || skip[rows[idx].ID] || rows[idx].OldName == rows[idx].NewName {
+					continue
+				}
+				if existing[strings.ToLower(rows[idx].NewName)] {
+					rows[idx].Conflict = true
+					// A conflicted row stays at its OldName, so upstream rows targeting that OldName now collide too.
+					existing[strings.ToLower(rows[idx].OldName)] = true
+					changed = true
+				}
 			}
-			if existing[strings.ToLower(rows[idx].NewName)] {
-				rows[idx].Conflict = true
+			if !changed {
+				break
 			}
 		}
 	}
@@ -1673,9 +1708,11 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	applied := make([]ch, 0, len(steps))
 	for _, stp := range steps {
 		if err := drv.Rename(ctx, path.Join(stp.Dir, stp.OldName), stp.NewName); err != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer rbCancel()
 			var rbErrs []string
 			for i := len(applied) - 1; i >= 0; i-- {
-				if rerr := drv.Rename(ctx, path.Join(applied[i].Dir, applied[i].NewName), applied[i].OldName); rerr != nil {
+				if rerr := drv.Rename(rbCtx, path.Join(applied[i].Dir, applied[i].NewName), applied[i].OldName); rerr != nil {
 					rbErrs = append(rbErrs, applied[i].NewName)
 				}
 			}

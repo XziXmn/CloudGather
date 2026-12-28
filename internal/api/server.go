@@ -85,6 +85,7 @@ type Server struct {
 	settingsMu      sync.Mutex
 	msMu            sync.Mutex
 	restoreMu       sync.Mutex
+	restoring       atomic.Bool
 	posterClientMu  sync.Mutex
 	posterProxyURL  string
 	posterClient    *http.Client
@@ -306,8 +307,10 @@ func (s *Server) registerBusOps() {
 				return nil, err
 			}
 			_ = s.Scheduler.Reload()
-			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "保存了工作流「"+saved.Name+"」", "pipeline.create", nil)
-			return store.MaskPipelineSecrets(saved), nil
+			masked := store.MaskPipelineSecrets(saved)
+			s.Broadcast("pipeline", masked)
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "保存了工作流「"+masked.Name+"」", "pipeline.create", nil)
+			return masked, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -343,7 +346,10 @@ func (s *Server) registerBusOps() {
 				return fmt.Errorf("安全保护：禁止 AI 客户端撤销复活包含受保护出站配置的任务：%w", err)
 			}
 		}
-		_, err := s.DB.SavePipeline(prev)
+		saved, err := s.DB.SavePipeline(prev)
+		if err == nil {
+			s.Broadcast("pipeline", store.MaskPipelineSecrets(saved))
+		}
 		_ = s.Scheduler.Reload()
 		return err
 	})
@@ -386,11 +392,13 @@ func (s *Server) registerBusOps() {
 			ch := payload.Changes[i]
 			rel := path.Clean(path.Join("/", ch.Dir, ch.NewName))
 			if rerr := drv.Rename(ctx, rel, ch.OldName); rerr != nil {
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer rbCancel()
 				var rbErrs []string
 				for j := len(undone) - 1; j >= 0; j-- {
 					u := undone[j]
 					origRel := path.Clean(path.Join("/", u.Dir, u.OldName))
-					if berr := drv.Rename(ctx, origRel, u.NewName); berr != nil {
+					if berr := drv.Rename(rbCtx, origRel, u.NewName); berr != nil {
 						rbErrs = append(rbErrs, fmt.Sprintf("%s→%s (%s)", u.OldName, u.NewName, engine.SanitizeErrForLog(berr)))
 					}
 				}

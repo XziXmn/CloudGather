@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -92,19 +93,27 @@ func (s *Server) recordAuthFailure(ip string, now time.Time) {
 			s.pruneAuthFailsLocked(k, now)
 		}
 		if len(s.authFails) >= defaultMCPAuthFailMaxIPs {
-			var oldestKey string
+			// Prefer evicting unbanned entries so attackers cannot flush banned IPs by rotating addresses.
+			var evictKey string
 			var oldestTS time.Time
+			var fallbackKey string
+			var fallbackTS time.Time
 			for k, arr := range s.authFails {
 				ts := time.Time{}
 				if len(arr) > 0 {
 					ts = arr[len(arr)-1]
 				}
-				if oldestKey == "" || ts.Before(oldestTS) {
-					oldestKey, oldestTS = k, ts
+				if fallbackKey == "" || ts.Before(fallbackTS) {
+					fallbackKey, fallbackTS = k, ts
+				}
+				if len(arr) < defaultMCPAuthFailMax && (evictKey == "" || ts.Before(oldestTS)) {
+					evictKey, oldestTS = k, ts
 				}
 			}
-			if oldestKey != "" {
-				delete(s.authFails, oldestKey)
+			if evictKey != "" {
+				delete(s.authFails, evictKey)
+			} else if fallbackKey != "" {
+				delete(s.authFails, fallbackKey)
 			}
 		}
 	}
@@ -116,6 +125,50 @@ func (s *Server) clearAuthFailure(ip string) {
 	s.authFailMu.Lock()
 	delete(s.authFails, ip)
 	s.authFailMu.Unlock()
+}
+
+// ResetAuthFails clears all tracked MCP authentication failure buckets (e.g. after backup restore).
+func (s *Server) ResetAuthFails() {
+	s.authFailMu.Lock()
+	s.authFails = make(map[string][]time.Time)
+	s.authFailMu.Unlock()
+}
+
+func normalizeMCPRateLimitIP(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), "[]")
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
+		if addr.Is6() {
+			if p, perr := addr.Prefix(64); perr == nil {
+				return p.String()
+			}
+		}
+		return addr.String()
+	}
+	return s
+}
+
+func mcpClientIP(r *http.Request) string {
+	remoteHost := r.RemoteAddr
+	if host, _, serr := net.SplitHostPort(r.RemoteAddr); serr == nil && host != "" {
+		remoteHost = host
+	}
+	trimmed := strings.Trim(remoteHost, "[]")
+	if isMCPTrustedProxyIP(net.ParseIP(trimmed)) {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
+				if cand == "" {
+					continue
+				}
+				if ip := net.ParseIP(cand); ip != nil && !isMCPTrustedProxyIP(ip) {
+					return normalizeMCPRateLimitIP(cand)
+				}
+			}
+		}
+	}
+	return normalizeMCPRateLimitIP(remoteHost)
 }
 
 // SetVersion injects the host application version reported in MCP initialize.
@@ -764,6 +817,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	clientIP := mcpClientIP(r)
+	now := time.Now()
+	if s.isAuthRateLimited(clientIP, now) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
+		return
+	}
+	sem := s.httpSem
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "too many concurrent MCP requests", http.StatusTooManyRequests)
+			return
+		}
+	}
 	sys, err := s.db.GetSystemSettings()
 	if err != nil {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
@@ -771,16 +841,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !sys.McpEnabled {
 		http.Error(w, "MCP service is disabled", http.StatusForbidden)
-		return
-	}
-	clientIP := r.RemoteAddr
-	if host, _, serr := net.SplitHostPort(r.RemoteAddr); serr == nil && host != "" {
-		clientIP = host
-	}
-	now := time.Now()
-	if s.isAuthRateLimited(clientIP, now) {
-		w.Header().Set("Retry-After", "60")
-		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
 		return
 	}
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -802,16 +862,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clearAuthFailure(clientIP)
-	sem := s.httpSem
-	if sem != nil {
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		default:
-			http.Error(w, "too many concurrent MCP requests", http.StatusTooManyRequests)
-			return
-		}
-	}
 	p := bus.Principal{ID: client.ID, Name: client.Name, Kind: "ai", Perms: client.Perms}
 	if r.ContentLength > 4<<20 {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)

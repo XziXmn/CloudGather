@@ -264,6 +264,7 @@ func (r *Runner) Cancel(pipelineID string) bool {
 		qr.rec.Status = "cancelled"
 		qr.rec.Detail = "任务已手动取消（未开始执行）"
 		_ = r.db.FinishRun(qr.rec)
+		r.emitRun(qr.rec)
 	}
 	if ok {
 		cancel()
@@ -363,7 +364,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 			subpath: subpath, forceOverwrite: forceOverwrite, overrides: overrides, rec: rec,
 		})
 		r.mu.Unlock()
-		r.emit("run", rec)
+		r.emitRun(rec)
 		return rec, nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -372,6 +373,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	r.wg.Add(1)
 	r.mu.Unlock()
 	_ = r.db.CreateRun(rec)
+	r.emitRun(rec)
 
 	cancelQueuedLocked := func(pid, reason string) []queuedRun {
 		rem := r.queues[pid]
@@ -388,6 +390,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 				rq.rec.Status = "cancelled"
 				rq.rec.Detail = "服务停止或维护中，排队任务已取消"
 				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
 			}
 			return
 		}
@@ -408,6 +411,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 			next.rec.Status = "error"
 			next.rec.Detail = "任务已不存在，排队项中止"
 			_ = r.db.FinishRun(next.rec)
+			r.emitRun(next.rec)
 			r.mu.Lock()
 			rem := cancelQueuedLocked(pipelineID, "任务已不存在")
 			r.mu.Unlock()
@@ -415,6 +419,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 				rq.rec.Status = "cancelled"
 				rq.rec.Detail = "任务已不存在"
 				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
 			}
 			nextCancel()
 			r.wg.Done()
@@ -422,6 +427,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		}
 		next.rec.Status = "running"
 		_ = r.db.MarkRunRunning(next.rec.ID)
+		r.emitRun(next.rec)
 		go func() {
 			defer r.wg.Done()
 			r.runLoop(nextCtx, nextCancel, nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides)
@@ -462,6 +468,7 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 				rq.rec.Status = "cancelled"
 				rq.rec.Detail = "服务停止或维护中，排队任务已取消"
 				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
 			}
 			return
 		}
@@ -481,6 +488,7 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 			next.rec.Status = "error"
 			next.rec.Detail = "任务已不存在，排队项中止"
 			_ = r.db.FinishRun(next.rec)
+			r.emitRun(next.rec)
 			r.mu.Lock()
 			rem := r.queues[p.ID]
 			delete(r.queues, p.ID)
@@ -490,6 +498,7 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 				rq.rec.Status = "cancelled"
 				rq.rec.Detail = "任务已不存在"
 				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
 			}
 			cancel()
 			return
@@ -497,7 +506,12 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 		p, rec, subpath, forceOverwrite, overrides = nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides
 		rec.Status = "running"
 		_ = r.db.MarkRunRunning(rec.ID)
+		r.emitRun(rec)
 	}
+}
+
+func (r *Runner) emitRun(rec store.RunRecord) {
+	r.emit("run", store.FormatRunRecordForDisplay(rec))
 }
 
 func (r *Runner) log(runID, taskID, taskName, lvl, msg string) {
@@ -515,7 +529,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 		rec.Detail = "等待全局并发槽位时已取消"
 		rec.Duration = time.Since(start).Round(time.Second).String()
 		_ = r.db.FinishRun(rec)
-		r.emit("run", rec)
+		r.emitRun(rec)
 		return rec
 	}
 	defer releaseSlot()
@@ -530,7 +544,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			_ = r.db.FinishRun(rec)
 			_ = r.db.UpdatePipelineStatus(p.ID, "error", "", "刚刚", "")
 			r.emit("pipeline", map[string]any{"id": p.ID, "status": "error", "activeStep": ""})
-			r.emit("run", rec)
+			r.emitRun(rec)
 			r.log(rec.ID, p.ID, p.Name, "err", errMsg)
 			retRec = rec
 		}
@@ -576,6 +590,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			rec.Duration = time.Since(start).Round(time.Second).String()
 			_ = r.db.FinishRun(rec)
 			_ = r.db.UpdatePipelineStatus(p.ID, "error", "", "刚刚", "")
+			r.emit("pipeline", map[string]any{"id": p.ID, "status": "error", "activeStep": ""})
+			r.emitRun(rec)
 			return rec
 		}
 		if p.MountCheck && srcSt.DriverType == "local" {
@@ -591,6 +607,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			rec.Detail = rec.ErrorMessage
 			_ = r.db.FinishRun(rec)
 			_ = r.db.UpdatePipelineStatus(p.ID, "offline", "", "刚刚", "等待存储恢复")
+			r.emit("pipeline", map[string]any{"id": p.ID, "status": "offline", "activeStep": ""})
+			r.emitRun(rec)
 			return rec
 		}
 		if _, err := srcDrv.Ping(ctx); err != nil {
@@ -600,6 +618,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			_ = r.db.UpdateStorageHealth(srcSt.ID, "offline", 0, SanitizeErrForLog(err))
 			_ = r.db.UpdatePipelineStatus(p.ID, "offline", "", "刚刚", "等待存储恢复")
 			_ = r.db.FinishRun(rec)
+			r.emit("pipeline", map[string]any{"id": p.ID, "status": "offline", "activeStep": ""})
+			r.emitRun(rec)
 			r.log(rec.ID, p.ID, p.Name, "warn", rec.ErrorMessage)
 			return rec
 		}
@@ -614,6 +634,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 				rec.Detail = rec.ErrorMessage
 				_ = r.db.FinishRun(rec)
 				_ = r.db.UpdatePipelineStatus(p.ID, "error", "", "刚刚", "")
+				r.emit("pipeline", map[string]any{"id": p.ID, "status": "error", "activeStep": ""})
+				r.emitRun(rec)
 				return rec
 			}
 		}
@@ -1339,7 +1361,7 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 	}
 	_ = r.db.UpdatePipelineStatus(p.ID, nextStatus, "", "刚刚", "")
 	r.emit("pipeline", map[string]any{"id": p.ID, "status": nextStatus, "activeStep": ""})
-	r.emit("run", rec)
+	r.emitRun(rec)
 	r.log(rec.ID, p.ID, p.Name, map[bool]string{true: "ok", false: "warn"}[rec.Fail == 0], rec.Detail)
 	return rec
 }
@@ -1954,14 +1976,24 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 
 var cleanupInFlight sync.Map
 
+// ResetCleanupInFlight clears the process-wide in-flight cleanup guard (e.g. after backup restore).
+func ResetCleanupInFlight() {
+	cleanupInFlight.Range(func(k, _ any) bool {
+		cleanupInFlight.Delete(k)
+		return true
+	})
+}
+
 func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int) {
 	now := time.Now()
 	for _, id := range ids {
 		if _, loaded := cleanupInFlight.LoadOrStore(id, struct{}{}); loaded {
 			continue
 		}
-		d, b := verifyOneCleanupItem(db, id, now)
-		cleanupInFlight.Delete(id)
+		d, b := func() (bool, bool) {
+			defer cleanupInFlight.Delete(id)
+			return verifyOneCleanupItem(db, id, now)
+		}()
 		if d {
 			deleted++
 		}
@@ -2788,37 +2820,66 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	for _, tbl := range tables {
 		// Copy intersection of columns so older backups remain restorable across schema additions.
 		mainCols := make(map[string]bool)
-		if rows, qerr := tx.QueryContext(ctx, "PRAGMA main.table_info("+tbl+")"); qerr == nil {
-			for rows.Next() {
-				var cid int
-				var name, ctype string
-				var notnull, pk int
-				var dflt sql.NullString
-				if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
-					mainCols[name] = true
-				}
-			}
-			_ = rows.Close()
+		rows, qerr := tx.QueryContext(ctx, "PRAGMA main.table_info("+tbl+")")
+		if qerr != nil {
+			return preSnap, fmt.Errorf("读取主库表结构 %s 失败: %w", tbl, qerr)
 		}
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt sql.NullString
+			if serr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); serr != nil {
+				_ = rows.Close()
+				return preSnap, fmt.Errorf("解析主库表结构 %s 失败: %w", tbl, serr)
+			}
+			mainCols[name] = true
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return preSnap, fmt.Errorf("遍历主库表结构 %s 失败: %w", tbl, rerr)
+		}
+		_ = rows.Close()
+
 		common := make([]string, 0, len(mainCols))
-		if rows, qerr := tx.QueryContext(ctx, "PRAGMA restore_src.table_info("+tbl+")"); qerr == nil {
-			for rows.Next() {
-				var cid int
-				var name, ctype string
-				var notnull, pk int
-				var dflt sql.NullString
-				if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && mainCols[name] {
-					common = append(common, name)
-				}
-			}
-			_ = rows.Close()
+		srcRows, sqerr := tx.QueryContext(ctx, "PRAGMA restore_src.table_info("+tbl+")")
+		if sqerr != nil {
+			return preSnap, fmt.Errorf("读取备份表结构 %s 失败: %w", tbl, sqerr)
 		}
-		// Always wipe target table even when older backup lacks the table, preventing mixed stale state.
+		for srcRows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt sql.NullString
+			if serr := srcRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); serr != nil {
+				_ = srcRows.Close()
+				return preSnap, fmt.Errorf("解析备份表结构 %s 失败: %w", tbl, serr)
+			}
+			if mainCols[name] {
+				common = append(common, name)
+			}
+		}
+		if rerr := srcRows.Err(); rerr != nil {
+			_ = srcRows.Close()
+			return preSnap, fmt.Errorf("遍历备份表结构 %s 失败: %w", tbl, rerr)
+		}
+		_ = srcRows.Close()
+
+		if len(common) == 0 {
+			var srcTblCnt int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM restore_src.sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&srcTblCnt); err != nil {
+				return preSnap, fmt.Errorf("检查备份表 %s 是否存在失败: %w", tbl, err)
+			}
+			if srcTblCnt > 0 {
+				return preSnap, fmt.Errorf("备份表 %s 存在但无兼容列，已中止恢复以防清空主表", tbl)
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM main."+tbl); err != nil {
+				return preSnap, fmt.Errorf("清空表 %s 失败: %w", tbl, err)
+			}
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+tbl); err != nil {
 			return preSnap, fmt.Errorf("清空表 %s 失败: %w", tbl, err)
-		}
-		if len(common) == 0 {
-			continue
 		}
 		colList := strings.Join(common, ",")
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO main.%s(%s) SELECT %s FROM restore_src.%s", tbl, colList, colList, tbl)); err != nil {

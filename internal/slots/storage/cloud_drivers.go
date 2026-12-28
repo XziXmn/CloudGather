@@ -93,6 +93,14 @@ func NewAuthSessionManager() *AuthSessionManager {
 	}
 }
 
+// Reset clears all pending QR/auth sessions (e.g. after backup restore).
+func (m *AuthSessionManager) Reset() {
+	m.mu.Lock()
+	m.sessions = make(map[string]*AuthSession)
+	m.inFlight = make(map[string]bool)
+	m.mu.Unlock()
+}
+
 func encodeQRDataURL(content string) string {
 	if strings.TrimSpace(content) == "" {
 		return ""

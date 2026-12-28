@@ -33,6 +33,7 @@ const (
 type WebhookDispatcher struct {
 	mu         sync.Mutex
 	stopped    bool
+	paused     bool
 	timers     map[string]*time.Timer
 	refreshSem chan struct{}
 	runner     *engine.Runner
@@ -65,7 +66,7 @@ func (d *WebhookDispatcher) SubmitRefresh(fn func(ctx context.Context)) bool {
 		return false
 	}
 	d.mu.Lock()
-	if d.stopped {
+	if d.stopped || d.paused {
 		d.mu.Unlock()
 		return false
 	}
@@ -88,14 +89,15 @@ func (d *WebhookDispatcher) SubmitRefresh(fn func(ctx context.Context)) bool {
 	return true
 }
 
-// ResetPending cancels all pending delayed/debounced timers and waits briefly for in-flight
-// refresh callbacks during backup restore without permanently stopping the dispatcher.
-func (d *WebhookDispatcher) ResetPending() {
+// PauseAndReset cancels pending timers, interrupts in-flight refresh callbacks,
+// and keeps paused=true until Resume() is called.
+func (d *WebhookDispatcher) PauseAndReset() {
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
 		return
 	}
+	d.paused = true
 	d.baseCancel()
 	for k, t := range d.timers {
 		t.Stop()
@@ -111,11 +113,22 @@ func (d *WebhookDispatcher) ResetPending() {
 	case <-done:
 	case <-time.After(2 * time.Second):
 	}
+}
+
+// Resume restarts webhook intake after PauseAndReset.
+func (d *WebhookDispatcher) Resume() {
 	d.mu.Lock()
 	if !d.stopped {
 		d.baseCtx, d.baseCancel = context.WithCancel(context.Background())
+		d.paused = false
 	}
 	d.mu.Unlock()
+}
+
+// ResetPending cancels all pending delayed/debounced timers and immediately resumes.
+func (d *WebhookDispatcher) ResetPending() {
+	d.PauseAndReset()
+	d.Resume()
 }
 
 // Stop cancels all pending debounced/delayed webhook triggers cleanly before DB shutdown.
@@ -153,7 +166,7 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 	}
 	if wait <= 0 {
 		d.mu.Lock()
-		if d.stopped {
+		if d.stopped || d.paused {
 			d.mu.Unlock()
 			return false
 		}
@@ -179,7 +192,7 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 	var timer *time.Timer
 	timer = time.AfterFunc(time.Duration(wait)*time.Second, func() {
 		d.mu.Lock()
-		if d.stopped || d.timers[key] != timer {
+		if d.stopped || d.paused || d.timers[key] != timer {
 			d.mu.Unlock()
 			return
 		}

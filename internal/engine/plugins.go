@@ -539,11 +539,16 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 	isISO := extNoDot == "iso"
 
 	sanitizeOut := func(raw string) string {
-		s := SanitizeFilenameText(strings.TrimSpace(raw), "_", true, false)
-		if s == "" || s == "." || s == ".." {
-			s = SanitizeFilenameText(stem, "_", true, false) + ".strm"
+		illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+		pre := strings.TrimSpace(illegal.ReplaceAllString(raw, "_"))
+		if pre == "" || pre == "." || pre == ".." {
+			pre = strings.TrimSpace(illegal.ReplaceAllString(stem, "_"))
+			if pre == "" || pre == "." || pre == ".." {
+				return "unnamed.strm"
+			}
+			return SanitizeFilenameText(pre+".strm", "_", true, false)
 		}
-		s = filepath.Base(s)
+		s := filepath.Base(SanitizeFilenameText(pre, "_", true, false))
 		if s == "" || s == "." || s == ".." {
 			return "unnamed.strm"
 		}
@@ -885,6 +890,13 @@ var (
 	fnosDebounceMu  sync.Mutex
 	fnosLastRefresh = make(map[string]time.Time)
 )
+
+// ResetFnosRefreshCache clears the per-(host,path) fnOS refresh debounce cache.
+func ResetFnosRefreshCache() {
+	fnosDebounceMu.Lock()
+	fnosLastRefresh = make(map[string]time.Time)
+	fnosDebounceMu.Unlock()
+}
 
 // NotifyFnosRefresh calls fnOS media server refresh with optional per-(host,path) debounce
 // and surfaces token expiration explicitly.

@@ -223,11 +223,21 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 	}
 	epPos := -1
 	// Tier 1: High-confidence explicit season/episode patterns (SxxExx, 1x02, 第x集, EPx).
-	if loc := strongEpRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
-		m := strongEpRe.FindStringSubmatch(stem)
-		epPos = loc[0]
+	for off := 0; off < len(stem); {
+		rel := strongEpRe.FindStringSubmatchIndex(stem[off:])
+		if rel == nil {
+			break
+		}
+		loc := []int{off + rel[0], off + rel[1]}
+		sub := stem[loc[0]:loc[1]]
+		m := strongEpRe.FindStringSubmatch(sub)
+		if len(m) == 0 {
+			off = loc[0] + 1
+			continue
+		}
 		switch {
 		case m[1] != "" && m[2] != "":
+			epPos = loc[0]
 			info.Season, _ = strconv.Atoi(m[1])
 			info.Episode, _ = strconv.Atoi(m[2])
 			info.HasExplicitSeason = true
@@ -266,6 +276,7 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 				tail = tail[cl[1]:]
 			}
 		case m[5] != "" && m[6] != "":
+			epPos = loc[0]
 			info.Season, _ = strconv.Atoi(m[5])
 			info.Episode, _ = strconv.Atoi(m[6])
 			info.HasExplicitSeason = true
@@ -275,23 +286,32 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 				}
 			}
 		case m[8] != "":
-			info.Season = 1
-			info.Episode, _ = strconv.Atoi(m[8])
-		case m[9] != "":
-			if n, err := strconv.Atoi(m[9]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
+			if n, err := strconv.Atoi(m[8]); err == nil && n > 0 {
+				epPos = loc[0]
 				info.Season = 1
 				info.Episode = n
-			} else {
-				epPos = -1
+			}
+		case m[9] != "":
+			if n, err := strconv.Atoi(m[9]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
+				epPos = loc[0]
+				info.Season = 1
+				info.Episode = n
 			}
 		case m[10] != "":
 			if n, err := strconv.Atoi(m[10]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
+				epPos = loc[0]
 				info.Season = 1
 				info.Episode = n
-			} else {
-				epPos = -1
 			}
 		}
+		if info.Episode > 0 {
+			break
+		}
+		nextOff := loc[1] - 1
+		if nextOff <= loc[0] {
+			nextOff = loc[0] + 1
+		}
+		off = nextOff
 	}
 	// Tier 2: Explicit specials (SP/OVA/OAD) and Chinese numeral episodes.
 	if info.Episode == 0 {

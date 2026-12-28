@@ -389,19 +389,15 @@ func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscr
 		}
 	}
 	s.settingsMu.Lock()
-	toSave := cfgs
-	if actorKind != "human" {
-		cur, _ := s.DB.GetDefaultSubscribeConfigs()
-		merged := make(map[string]store.DefaultSubscribeConfig, len(cur)+len(cfgs))
-		for k, v := range cur {
-			merged[k] = v
-		}
-		for k, v := range cfgs {
-			merged[k] = v
-		}
-		toSave = merged
+	cur, _ := s.DB.GetDefaultSubscribeConfigs()
+	merged := make(map[string]store.DefaultSubscribeConfig, len(cur)+len(cfgs))
+	for k, v := range cur {
+		merged[k] = v
 	}
-	err := s.DB.SaveDefaultSubscribeConfigs(toSave)
+	for k, v := range cfgs {
+		merged[k] = v
+	}
+	err := s.DB.SaveDefaultSubscribeConfigs(merged)
 	s.settingsMu.Unlock()
 	if err != nil {
 		return err

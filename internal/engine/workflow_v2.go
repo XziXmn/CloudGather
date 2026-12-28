@@ -941,7 +941,7 @@ func (r *Runner) executeWorkflowV2(
 	}
 	_ = r.db.UpdatePipelineStatus(p.ID, nextStatus, "", "刚刚", "")
 	r.emit("pipeline", map[string]any{"id": p.ID, "status": nextStatus, "activeStep": ""})
-	r.emit("run", rec)
+	r.emitRun(rec)
 	logLvl := "ok"
 	if rec.Status == "cancelled" || rec.Fail > 0 {
 		logLvl = "warn"
