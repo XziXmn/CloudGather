@@ -1271,7 +1271,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setStorageCapabilities(data.storageCapabilities as Record<string, StorageCapabilities>)
       }
       if (Array.isArray(data.subscriptions)) setSubscriptions(data.subscriptions)
-      if (Array.isArray(data.pipelines)) setTasks(data.pipelines.map(normalizePipeline))
+      if (Array.isArray(data.pipelines)) {
+        const nextTasks = data.pipelines.map(normalizePipeline)
+        const nextRuns = Array.isArray(data.runs) ? data.runs : []
+        setTasks(hydrateTasksFromRuns(nextTasks, nextRuns))
+      }
       if (Array.isArray(data.plugins)) setExtensions(data.plugins)
       if (Array.isArray(data.runs)) setRuns(data.runs)
       if (Array.isArray(data.logs)) setLiveLogs((data.logs as LiveLogLine[]).map(attachLogSeq))
@@ -1286,7 +1290,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSystemSettings((prev: Record<string, any>) => (JSON.stringify(prev) === nextSettingsJson ? prev : data.settings))
         if (typeof data.settings.schedulerRunning === 'boolean') setSchedulerRunning(data.settings.schedulerRunning)
         if (typeof data.settings.mcpEnabled === 'boolean') setMcpEnabled(data.settings.mcpEnabled)
-        if (data.settings.webhookToken) setWebhookToken(data.settings.webhookToken)
+      }
+      const rawWhTok = typeof data.webhookToken === 'string' ? data.webhookToken : data.settings?.webhookToken
+      if (rawWhTok && rawWhTok !== '[REDACTED]' && !String(rawWhTok).toLowerCase().includes('<redacted>')) {
+        setWebhookToken(String(rawWhTok))
       }
       if (data.mediawarp) {
         const nextMwJson = JSON.stringify(data.mediawarp)
@@ -1443,29 +1450,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               })
               if (r.taskId && r.status && r.status !== 'running' && r.status !== 'queued') {
                 setTasks(prev =>
-                  prev.map(t =>
-                    t.id === r.taskId
-                      ? {
-                          ...t,
-                          status:
-                            r.status === 'ok'
-                              ? (t.enabled ? 'idle' : 'paused')
-                              : r.status === 'error'
-                                ? 'error'
-                                : r.status === 'offline'
-                                  ? 'offline'
-                                  : r.status === 'cancelled'
-                                    ? (t.enabled ? 'idle' : 'paused')
-                                    : t.status,
-                          ok: r.ok ?? t.ok,
-                          skip: r.skip ?? t.skip,
-                          fail: r.fail ?? t.fail,
-                          lastRun: r.start || t.lastRun,
-                          currentFile: '',
-                          speed: '',
-                        }
-                      : t,
-                  ),
+                  prev.map(t => {
+                    if (t.id !== r.taskId) return t
+                    const ok = r.ok ?? t.ok
+                    const skip = r.skip ?? t.skip
+                    const fail = r.fail ?? t.fail
+                    const sum = ok + skip + fail
+                    return {
+                      ...t,
+                      status:
+                        r.status === 'ok'
+                          ? (t.enabled ? 'idle' : 'paused')
+                          : r.status === 'error'
+                            ? 'error'
+                            : r.status === 'offline'
+                              ? 'offline'
+                              : r.status === 'cancelled'
+                                ? (t.enabled ? 'idle' : 'paused')
+                                : t.status,
+                      ok,
+                      skip,
+                      fail,
+                      done: sum,
+                      total: sum,
+                      progress: sum > 0 ? 100 : (r.status === 'ok' ? 100 : t.progress),
+                      lastRun: r.start || t.lastRun,
+                      currentFile: '',
+                      speed: '',
+                    }
+                  }),
                 )
               }
             }
@@ -1857,6 +1870,36 @@ export function projectTaskFromWorkflow(base: TaskItem, wf: WorkflowSpec): TaskI
     refresh: nextRefresh,
     mediaServer: stepsSet.has('refresh') ? (nextRefresh.servers[0] || '') : '',
   }
+}
+
+export function hydrateTasksFromRuns(tasks: TaskItem[], runs: RunRecord[]): TaskItem[] {
+  if (!runs.length) return tasks
+  const latestByTask = new Map<string, RunRecord>()
+  for (const r of runs) {
+    if (!r?.taskId || r.status === 'running' || r.status === 'queued') continue
+    if (!latestByTask.has(r.taskId)) {
+      latestByTask.set(r.taskId, r)
+    }
+  }
+  return tasks.map(t => {
+    if (t.status === 'running' || t.status === 'queued') return t
+    if (t.done !== 0 || t.total !== 0) return t
+    const latest = latestByTask.get(t.id)
+    if (!latest) return t
+    const ok = latest.ok ?? 0
+    const skip = latest.skip ?? 0
+    const fail = latest.fail ?? 0
+    const sum = ok + skip + fail
+    return {
+      ...t,
+      ok,
+      skip,
+      fail,
+      done: sum,
+      total: sum,
+      progress: sum > 0 ? 100 : (t.status === 'idle' ? 100 : t.progress),
+    }
+  })
 }
 
 export function normalizePipeline(raw: any): TaskItem {

@@ -341,6 +341,62 @@ export function SettingsView() {
   const [notifyTgBotTokenDraft, setNotifyTgBotTokenDraft] = useState('')
   const [notifyTgChatId, setNotifyTgChatId] = useState(String(systemSettings.notifyTgChatId ?? ''))
 
+  const lastSyncedSysRef = React.useRef<Record<string, any> | null>(null)
+  const mediaServersRef = React.useRef(mediaServers)
+  mediaServersRef.current = mediaServers
+  const msQueueRef = React.useRef<Promise<unknown>>(Promise.resolve())
+
+  const enqueueMediaServersMutation = (
+    updater: (cur: typeof mediaServers) => typeof mediaServers,
+    opts?: { syncMediaWarp?: boolean },
+  ): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      const next = updater(mediaServersRef.current)
+      if (!backendOnline) {
+        mediaServersRef.current = next
+        setMediaServers(next)
+        return true
+      }
+      try {
+        const saved = await api.saveMediaServers(next)
+        mediaServersRef.current = saved
+        setMediaServers(saved)
+        if (opts?.syncMediaWarp) {
+          api.getMediaWarp().then(r => { if (r?.settings) setMediaWarp(r.settings); if (r?.stats) setMediaWarpStats(r.stats) }).catch(() => {})
+        }
+        return true
+      } catch (e: any) {
+        try {
+          const fresh = await api.listMediaServers()
+          if (Array.isArray(fresh)) {
+            mediaServersRef.current = fresh
+            setMediaServers(fresh)
+          }
+        } catch { /* keep existing */ }
+        toast.error(e?.message || '保存媒体服务器失败')
+        return false
+      }
+    }
+    const chained = msQueueRef.current.then(run, run)
+    msQueueRef.current = chained.then(() => undefined, () => undefined)
+    return chained
+  }
+
+  const generalDraftRef = React.useRef({ maxRetries, maxStorages, maxTasks })
+  generalDraftRef.current = { maxRetries, maxStorages, maxTasks }
+  const policyDraftRef = React.useRef({
+    strmRootDir, mediaExtsText, mediaMinSizeMb, copyExtsText, urlEncodeGlobal,
+    defScanConc, defSubConc, defDelayMs, defJitter, defIgnoreRegex,
+    defBlockOnError, defBlockFlatConflict, defMaxDeletePct, defMinFileCount, defGraceRuns,
+  })
+  policyDraftRef.current = {
+    strmRootDir, mediaExtsText, mediaMinSizeMb, copyExtsText, urlEncodeGlobal,
+    defScanConc, defSubConc, defDelayMs, defJitter, defIgnoreRegex,
+    defBlockOnError, defBlockFlatConflict, defMaxDeletePct, defMinFileCount, defGraceRuns,
+  }
+  const subNotifyDraftRef = React.useRef({ tgBridgeUrl, hgemeScriptPath, notifyWebhookUrl, notifyMuseUrl, notifyMuseChatId, notifyTgChatId })
+  subNotifyDraftRef.current = { tgBridgeUrl, hgemeScriptPath, notifyWebhookUrl, notifyMuseUrl, notifyMuseChatId, notifyTgChatId }
+
   // Gracefully redirect legacy 'metadata' settings tab now moved to Plugins
   React.useEffect(() => {
     if (settingsTab === 'metadata') {
@@ -349,33 +405,71 @@ export function SettingsView() {
   }, [settingsTab, setSettingsTab])
 
   React.useEffect(() => {
-    setMaxRetries(String(systemSettings.maxRetries ?? 3))
-    setMaxStorages(String(systemSettings.maxStorages ?? 2))
-    setMaxTasks(String(systemSettings.maxTasks ?? 4))
-    setStrmRootDir(String(systemSettings.strmRootDir ?? '/strm'))
-    if (Array.isArray(systemSettings.mediaExts)) setMediaExtsText(systemSettings.mediaExts.join(', '))
-    setMediaMinSizeMb(String(systemSettings.mediaMinSizeMb ?? 0))
-    if (Array.isArray(systemSettings.copyExts)) setCopyExtsText(systemSettings.copyExts.join(', '))
-    setUrlEncodeGlobal(Boolean(systemSettings.urlEncode ?? true))
+    const prev = lastSyncedSysRef.current
+    const generalClean = !prev || (
+      generalDraftRef.current.maxRetries === String(prev.maxRetries ?? 3) &&
+      generalDraftRef.current.maxStorages === String(prev.maxStorages ?? 2) &&
+      generalDraftRef.current.maxTasks === String(prev.maxTasks ?? 4)
+    )
+    const policyClean = !prev || (
+      policyDraftRef.current.strmRootDir === String(prev.strmRootDir ?? '/strm') &&
+      policyDraftRef.current.mediaExtsText === (Array.isArray(prev.mediaExts) ? prev.mediaExts.join(', ') : policyDraftRef.current.mediaExtsText) &&
+      policyDraftRef.current.mediaMinSizeMb === String(prev.mediaMinSizeMb ?? 0) &&
+      policyDraftRef.current.copyExtsText === (Array.isArray(prev.copyExts) ? prev.copyExts.join(', ') : policyDraftRef.current.copyExtsText) &&
+      policyDraftRef.current.urlEncodeGlobal === Boolean(prev.urlEncode ?? true) &&
+      policyDraftRef.current.defScanConc === String(prev.defaultScanConc ?? 3) &&
+      policyDraftRef.current.defSubConc === String(prev.defaultSubConc ?? 2) &&
+      policyDraftRef.current.defDelayMs === String(prev.defaultDelayMs ?? 300) &&
+      policyDraftRef.current.defJitter === Boolean(prev.defaultJitter ?? true) &&
+      policyDraftRef.current.defIgnoreRegex === String(prev.defaultIgnoreRegex ?? '(^|/)@eaDir($|/)') &&
+      policyDraftRef.current.defBlockOnError === Boolean(prev.defaultBlockOnError ?? true) &&
+      policyDraftRef.current.defBlockFlatConflict === Boolean(prev.defaultBlockFlatConflict ?? true) &&
+      policyDraftRef.current.defMaxDeletePct === String(prev.defaultMaxDeletePct ?? 30) &&
+      policyDraftRef.current.defMinFileCount === String(prev.defaultMinFileCount ?? 100) &&
+      policyDraftRef.current.defGraceRuns === String(prev.defaultGraceRuns ?? 3)
+    )
+    const subNotifyClean = !prev || (
+      subNotifyDraftRef.current.tgBridgeUrl === String(prev.tgBridgeUrl ?? '') &&
+      subNotifyDraftRef.current.hgemeScriptPath === String(prev.hgemeScriptPath ?? '') &&
+      subNotifyDraftRef.current.notifyWebhookUrl === String(prev.notifyWebhookUrl ?? '') &&
+      subNotifyDraftRef.current.notifyMuseUrl === String(prev.notifyMuseUrl ?? '') &&
+      subNotifyDraftRef.current.notifyMuseChatId === String(prev.notifyMuseChatId ?? '') &&
+      subNotifyDraftRef.current.notifyTgChatId === String(prev.notifyTgChatId ?? '')
+    )
+
+    if (generalClean) {
+      setMaxRetries(String(systemSettings.maxRetries ?? 3))
+      setMaxStorages(String(systemSettings.maxStorages ?? 2))
+      setMaxTasks(String(systemSettings.maxTasks ?? 4))
+    }
+    if (policyClean) {
+      setStrmRootDir(String(systemSettings.strmRootDir ?? '/strm'))
+      if (Array.isArray(systemSettings.mediaExts)) setMediaExtsText(systemSettings.mediaExts.join(', '))
+      setMediaMinSizeMb(String(systemSettings.mediaMinSizeMb ?? 0))
+      if (Array.isArray(systemSettings.copyExts)) setCopyExtsText(systemSettings.copyExts.join(', '))
+      setUrlEncodeGlobal(Boolean(systemSettings.urlEncode ?? true))
+      setDefScanConc(String(systemSettings.defaultScanConc ?? 3))
+      setDefSubConc(String(systemSettings.defaultSubConc ?? 2))
+      setDefDelayMs(String(systemSettings.defaultDelayMs ?? 300))
+      setDefJitter(Boolean(systemSettings.defaultJitter ?? true))
+      setDefIgnoreRegex(String(systemSettings.defaultIgnoreRegex ?? '(^|/)@eaDir($|/)'))
+      setDefBlockOnError(Boolean(systemSettings.defaultBlockOnError ?? true))
+      setDefBlockFlatConflict(Boolean(systemSettings.defaultBlockFlatConflict ?? true))
+      setDefMaxDeletePct(String(systemSettings.defaultMaxDeletePct ?? 30))
+      setDefMinFileCount(String(systemSettings.defaultMinFileCount ?? 100))
+      setDefGraceRuns(String(systemSettings.defaultGraceRuns ?? 3))
+    }
+    if (subNotifyClean) {
+      setTgBridgeUrl(String(systemSettings.tgBridgeUrl ?? ''))
+      setHgemeScriptPath(String(systemSettings.hgemeScriptPath ?? ''))
+      setNotifyWebhookUrl(String(systemSettings.notifyWebhookUrl ?? ''))
+      setNotifyMuseUrl(String(systemSettings.notifyMuseUrl ?? ''))
+      setNotifyMuseChatId(String(systemSettings.notifyMuseChatId ?? ''))
+      setNotifyTgChatId(String(systemSettings.notifyTgChatId ?? ''))
+    }
     setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
     setAuthEnabled(Boolean(systemSettings.authEnabled ?? false))
-    // Sync all 10 default policy fields (fixes R3-01 silent DB overwrite bug)
-    setDefScanConc(String(systemSettings.defaultScanConc ?? 3))
-    setDefSubConc(String(systemSettings.defaultSubConc ?? 2))
-    setDefDelayMs(String(systemSettings.defaultDelayMs ?? 300))
-    setDefJitter(Boolean(systemSettings.defaultJitter ?? true))
-    setDefIgnoreRegex(String(systemSettings.defaultIgnoreRegex ?? '(^|/)@eaDir($|/)'))
-    setDefBlockOnError(Boolean(systemSettings.defaultBlockOnError ?? true))
-    setDefBlockFlatConflict(Boolean(systemSettings.defaultBlockFlatConflict ?? true))
-    setDefMaxDeletePct(String(systemSettings.defaultMaxDeletePct ?? 30))
-    setDefMinFileCount(String(systemSettings.defaultMinFileCount ?? 100))
-    setDefGraceRuns(String(systemSettings.defaultGraceRuns ?? 3))
-    setTgBridgeUrl(String(systemSettings.tgBridgeUrl ?? ''))
-    setHgemeScriptPath(String(systemSettings.hgemeScriptPath ?? ''))
-    setNotifyWebhookUrl(String(systemSettings.notifyWebhookUrl ?? ''))
-    setNotifyMuseUrl(String(systemSettings.notifyMuseUrl ?? ''))
-    setNotifyMuseChatId(String(systemSettings.notifyMuseChatId ?? ''))
-    setNotifyTgChatId(String(systemSettings.notifyTgChatId ?? ''))
+    lastSyncedSysRef.current = systemSettings
   }, [systemSettings])
 
   const gatewayDirty =
@@ -577,26 +671,29 @@ export function SettingsView() {
           }
         }
       }
-      const validStorageIds = new Set(storages.map(s => s.id))
-      for (const pm of mwDraft.pathMappings || []) {
-        if (!String(pm.serverPrefix || '').trim()) {
-          toast.error('路径映射的「服务器路径前缀」不能为空')
-          return
-        }
-        if (!pm.storageId || !validStorageIds.has(pm.storageId)) {
-          toast.error(`路径映射「${pm.serverPrefix}」请选择有效的目标存储`)
-          return
-        }
-      }
+      const anyEnabled = instances.some(pi => pi.enabled)
       const cleanedFilterList = clientFilterText.split(/[,，]/).map(s => s.trim()).filter(Boolean)
-      if (mwDraft.clientFilterMode === 'whitelist' && cleanedFilterList.length === 0) {
-        toast.error('「仅白名单」模式下请至少填写 1 个允许的播放器标识')
-        return
+      if (anyEnabled) {
+        const validStorageIds = new Set(storages.map(s => s.id))
+        for (const pm of mwDraft.pathMappings || []) {
+          if (!String(pm.serverPrefix || '').trim()) {
+            toast.error('路径映射的「服务器路径前缀」不能为空')
+            return
+          }
+          if (!pm.storageId || !validStorageIds.has(pm.storageId)) {
+            toast.error(`路径映射「${pm.serverPrefix}」请选择有效的目标存储`)
+            return
+          }
+        }
+        if (mwDraft.clientFilterMode === 'whitelist' && cleanedFilterList.length === 0) {
+          toast.error('「仅白名单」模式下请至少填写 1 个允许的播放器标识')
+          return
+        }
       }
       const firstActive = instances.find(pi => pi.enabled) || instances[0]
       patch = {
         proxyInstances: instances,
-        proxyEnabled: instances.some(pi => pi.enabled),
+        proxyEnabled: anyEnabled,
         proxyBind: firstActive?.bind || '0.0.0.0',
         proxyPort: firstActive?.port || 8097,
         proxyUpstream: firstActive?.upstream || '',
@@ -1011,9 +1108,13 @@ export function SettingsView() {
                       setSavingSection('strm')
                       try {
                         if (backendOnline) {
-                          setSystemSettings(await api.saveSettings(patch))
+                          const saved = await api.saveSettings(patch)
+                          lastSyncedSysRef.current = null
+                          setSystemSettings(saved)
                         } else {
-                          setSystemSettings({ ...systemSettings, ...patch })
+                          const merged = { ...systemSettings, ...patch }
+                          lastSyncedSysRef.current = null
+                          setSystemSettings(merged)
                         }
                         toast.success('全局默认策略已保存')
                       } catch (e: any) {
@@ -1666,18 +1767,13 @@ export function SettingsView() {
                       >
                         {refreshingMsId === ms.id ? '刷新中...' : '刷新'}
                       </KButton>
-                      <KButton variant="ghost" size="sm" className="destructive-text" onClick={() => setConfirmState({
+                      <KButton variant="ghost" size="sm" className="destructive-text" disabled={savingSection === 'ms'} onClick={() => setConfirmState({
                         title: `移除媒体服务器「${ms.name}」`,
                         desc: '移除后关联任务将不再自动刷新该媒体服务器，确定继续吗？',
                         confirmText: '确认移除',
                         action: async () => {
-                          const next = mediaServers.filter(x => x.id !== ms.id)
-                          if (backendOnline) {
-                            try {
-                              setMediaServers(await api.saveMediaServers(next))
-                              api.getMediaWarp().then(r => { if (r?.settings) setMediaWarp(r.settings); if (r?.stats) setMediaWarpStats(r.stats) }).catch(() => {})
-                            } catch (e: any) { toast.error(e.message); return false }
-                          } else setMediaServers(next)
+                          const ok = await enqueueMediaServersMutation(cur => cur.filter(x => x.id !== ms.id), { syncMediaWarp: true })
+                          if (!ok) return false
                           toast.success(`已移除「${ms.name}」`)
                         },
                       })}>移除</KButton>
@@ -1689,13 +1785,8 @@ export function SettingsView() {
                           aria-label={`任务完成后自动刷新 ${ms.name}`}
                           onCheckedChange={async v => {
                           if (togglingMsIds.includes(ms.id) || savingSection === 'ms') return
-                          const prev = mediaServers
-                          const next = mediaServers.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x))
                           setTogglingMsIds(ids => [...ids, ms.id])
-                          setMediaServers(next)
-                          if (backendOnline) {
-                            try { setMediaServers(await api.saveMediaServers(next)) } catch (e: any) { setMediaServers(prev); toast.error(e.message) }
-                          }
+                          await enqueueMediaServersMutation(cur => cur.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x)))
                           setTogglingMsIds(ids => ids.filter(id => id !== ms.id))
                         }} />
                       </div>
@@ -1970,9 +2061,13 @@ export function SettingsView() {
                       setSavingSection('general')
                       try {
                         if (backendOnline) {
-                          setSystemSettings(await api.saveSettings(patch))
+                          const saved = await api.saveSettings(patch)
+                          lastSyncedSysRef.current = null
+                          setSystemSettings(saved)
                         } else {
-                          setSystemSettings({ ...systemSettings, ...patch })
+                          const merged = { ...systemSettings, ...patch }
+                          lastSyncedSysRef.current = null
+                          setSystemSettings(merged)
                         }
                         toast.success('常规设置已保存')
                       } catch (e: any) {
@@ -2087,9 +2182,13 @@ export function SettingsView() {
                       setSavingSection('sub_notify')
                       try {
                         if (backendOnline) {
-                          setSystemSettings(await api.saveSettings(patch))
+                          const saved = await api.saveSettings(patch)
+                          lastSyncedSysRef.current = null
+                          setSystemSettings(saved)
                         } else {
-                          setSystemSettings({ ...systemSettings, ...patch })
+                          const merged = { ...systemSettings, ...patch }
+                          lastSyncedSysRef.current = null
+                          setSystemSettings(merged)
                         }
                         if (tgBridgeTokenDraft.trim()) setHasTgBridgeToken(true)
                         if (tgIngestSecretDraft.trim()) setHasTgIngestSecret(true)
@@ -2532,21 +2631,15 @@ export function SettingsView() {
                     autoRefresh: msDraft.autoRefresh,
                     status: prevItem ? prevItem.status : ('idle' as const),
                   }
-                  const next = msEditingId
-                    ? mediaServers.map(x => (x.id === msEditingId ? item : x))
-                    : [...mediaServers, item]
                   setSavingSection('ms')
                   try {
-                    if (backendOnline) {
-                      setMediaServers(await api.saveMediaServers(next))
-                      api.getMediaWarp().then(r => { if (r?.settings) setMediaWarp(r.settings); if (r?.stats) setMediaWarpStats(r.stats) }).catch(() => {})
-                    } else {
-                      setMediaServers(next.map(x => ({ ...x, hasApiKey: Boolean(x.apiKey || (prevItem && x.id === prevItem.id ? prevItem.hasApiKey : (x as any).hasApiKey)), apiKey: '' })))
-                    }
+                    const ok = await enqueueMediaServersMutation(
+                      cur => (msEditingId ? cur.map(x => (x.id === msEditingId ? item : x)) : [...cur, item]),
+                      { syncMediaWarp: true },
+                    )
+                    if (!ok) return
                     setMsAddOpen(false)
                     toast.success(msEditingId ? `已保存媒体服务器「${item.name}」` : `已添加媒体服务器「${item.name}」`)
-                  } catch (e: any) {
-                    toast.error(e.message)
                   } finally {
                     setSavingSection(null)
                   }

@@ -932,6 +932,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	hasTgIngestSecret := sys.TgIngestSecret != ""
 	hasNotifyTgToken := sys.NotifyTGBotToken != ""
 	hasAdminPass := sys.AdminPassword != ""
+	realWebhookToken := sys.WebhookToken
 	sys = store.SanitizeSystemSettings(sys, "")
 	mw, _ := s.DB.GetMediaWarpSettings()
 	mwPublic := sanitizeMediaWarpPublic(mw)
@@ -968,6 +969,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"backups":         backups,
 		"mediaServers":    servers,
 		"settings":        sys,
+		"webhookToken":    realWebhookToken,
 		"hasTmdbKey":         hasTmdbKey,
 		"hasBangumiToken":    hasBangumiToken,
 		"hasFanartKey":       hasFanartKey,
@@ -2057,6 +2059,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 					delete(merged, mk)
 				}
 			}
+		} else if strings.EqualFold(k, "webhookToken") {
+			var strVal string
+			if err := json.Unmarshal(v, &strVal); err != nil || strings.TrimSpace(strVal) == "" || strVal == "[REDACTED]" || strings.Contains(strings.ToLower(strVal), "<redacted>") {
+				continue
+			}
+			for mk := range merged {
+				if strings.EqualFold(mk, k) && mk != k {
+					delete(merged, mk)
+				}
+			}
 		} else if strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") {
 			var strVal string
 			prevVal := prev.NotifyWebhookURL
@@ -2115,15 +2127,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	_ = s.Scheduler.Reload()
-	in.AdminPassword = ""
-	in.TmdbAPIKey = ""
-	in.BangumiToken = ""
-	in.FanartAPIKey = ""
-	in.MetaAIAPIKey = ""
-	in.TgBridgeToken = ""
-	in.TgIngestSecret = ""
-	in.NotifyTGBotToken = ""
-	in.ProxyURL = store.SanitizeURLSecrets(in.ProxyURL)
+	in = store.SanitizeSystemSettings(in, "")
 	writeJSON(w, 200, in)
 }
 

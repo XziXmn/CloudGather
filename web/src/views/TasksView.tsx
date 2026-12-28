@@ -447,6 +447,27 @@ export function TasksView() {
     )
   }
 
+  const applyRunTriggerResult = (taskId: string, rec: any, runningLabel: string, setActiveStep = false) => {
+    const isQueued = rec?.status === 'queued'
+    setTasks(prev =>
+      prev.map(t => {
+        if (t.id !== taskId) return t
+        if (isQueued && t.status === 'running') return t
+        return {
+          ...t,
+          status: isQueued ? 'queued' : 'running',
+          ...(setActiveStep ? { activeStep: isQueued ? undefined : t.steps[0] } : {}),
+          progress: 0,
+          done: 0,
+          total: 0,
+          speed: '',
+          currentFile: isQueued ? '正在排队等待运行槽位...' : runningLabel,
+        }
+      }),
+    )
+    return isQueued
+  }
+
   const toggleRun = async (id: string) => {
     const target = tasks.find(t => t.id === id)
     if (!target) return
@@ -466,23 +487,7 @@ export function TasksView() {
           setStartingIds(prev => [...prev, id])
           try {
             const rec = await api.runPipeline(id)
-            const isQueued = rec?.status === 'queued'
-            setTasks(prev =>
-              prev.map(t =>
-                t.id === id
-                  ? {
-                      ...t,
-                      status: isQueued ? 'queued' : 'running',
-                      activeStep: isQueued ? undefined : t.steps[0],
-                      progress: 0,
-                      done: 0,
-                      total: 0,
-                      speed: '',
-                      currentFile: isQueued ? '正在排队等待运行槽位...' : '正在初始化扫描...',
-                    }
-                  : t,
-              ),
-            )
+            const isQueued = applyRunTriggerResult(id, rec, '正在初始化扫描...', true)
             toast.success(isQueued ? `已加入运行队列「${target.name}」（等待并发槽位）` : `已开始运行「${target.name}」`)
           } finally {
             setStartingIds(prev => prev.filter(x => x !== id))
@@ -1048,11 +1053,12 @@ export function TasksView() {
                           if (backendOnline) {
                             try {
                               const rec = await api.runPipeline(detailTask.id, { forceOverwrite: true })
-                              const isQueued = rec?.status === 'queued'
-                              setTasks(prev => prev.map(t => (t.id === detailTask.id ? { ...t, status: isQueued ? 'queued' : 'running', progress: 0, done: 0, total: 0, speed: '', currentFile: isQueued ? '正在排队等待运行槽位...' : '正在强制覆盖扫描...' } : t)))
+                              const isQueued = applyRunTriggerResult(detailTask.id, rec, '正在强制覆盖扫描...')
+                              toast.success(isQueued ? `已加入排队队列「${detailTask.name}」（强制覆盖）` : `已触发「${detailTask.name}」强制覆盖重新运行`)
                             } catch (e: any) { toast.error(e.message); return false }
+                          } else {
+                            toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
                           }
-                          toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
                         },
                       })
                     }
@@ -1174,10 +1180,11 @@ export function TasksView() {
                         try {
                           if (backendOnline) {
                             const rec = await api.runPipeline(detailTask.id, { subpath: sub })
-                            const isQueued = rec?.status === 'queued'
-                            setTasks(prev => prev.map(t => (t.id === detailTask.id ? { ...t, status: isQueued ? 'queued' : 'running', progress: 0, done: 0, total: 0, speed: '', currentFile: isQueued ? '正在排队等待运行槽位...' : `正在扫描子目录 ${sub}...` } : t)))
+                            const isQueued = applyRunTriggerResult(detailTask.id, rec, `正在扫描子目录 ${sub}...`)
+                            toast.success(isQueued ? `已加入排队队列（子目录「${sub}」）` : `已针对子目录「${sub}」启动增量运行`)
+                          } else {
+                            toast.success(`已针对子目录「${sub}」启动增量运行`)
                           }
-                          toast.success(`已针对子目录「${sub}」启动增量运行`)
                           setInlineTool(null)
                         } catch (e: any) { toast.error(e.message) }
                         finally { setMaintBusy('') }

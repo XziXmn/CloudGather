@@ -149,15 +149,36 @@ export function PluginsView() {
     setAuditSubDir(auditDefaultDir)
   }, [auditDefaultDir])
 
+  const lastSyncedWhRef = React.useRef<Record<string, any> | null>(null)
+  const whDraftsRef = React.useRef({ whDebounce, whDelay, cd2Mappings, mpMappings, embyPrefix })
+  whDraftsRef.current = { whDebounce, whDelay, cd2Mappings, mpMappings, embyPrefix }
+
   React.useEffect(() => {
+    const prev = lastSyncedWhRef.current
+    const timingClean = !prev || (
+      whDraftsRef.current.whDebounce === String(prev.webhookDebounceSec ?? 2) &&
+      whDraftsRef.current.whDelay === String(prev.webhookDelaySec ?? 0)
+    )
+    const cd2Clean = !prev || (
+      JSON.stringify(whDraftsRef.current.cd2Mappings) === JSON.stringify(Array.isArray(prev.cd2Mappings) ? prev.cd2Mappings : [])
+    )
+    const mpClean = !prev || (
+      JSON.stringify(whDraftsRef.current.mpMappings) === JSON.stringify(Array.isArray(prev.mpMappings) ? prev.mpMappings : [])
+    )
+    const embyPrefixClean = !prev || (
+      whDraftsRef.current.embyPrefix === String(prev.embyStrmPrefix || '/strm')
+    )
     setCd2On(Boolean(systemSettings.cd2Enabled ?? false))
-    if (Array.isArray(systemSettings.cd2Mappings)) setCd2Mappings(systemSettings.cd2Mappings)
     setMpOn(Boolean(systemSettings.mpEnabled ?? false))
-    if (Array.isArray(systemSettings.mpMappings)) setMpMappings(systemSettings.mpMappings)
     setEmbyDelOn(Boolean(systemSettings.embyDeleteSync ?? false))
-    if (systemSettings.embyStrmPrefix) setEmbyPrefix(String(systemSettings.embyStrmPrefix))
-    setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
-    setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
+    if (cd2Clean && Array.isArray(systemSettings.cd2Mappings)) setCd2Mappings(systemSettings.cd2Mappings)
+    if (mpClean && Array.isArray(systemSettings.mpMappings)) setMpMappings(systemSettings.mpMappings)
+    if (embyPrefixClean && systemSettings.embyStrmPrefix) setEmbyPrefix(String(systemSettings.embyStrmPrefix))
+    if (timingClean) {
+      setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
+      setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
+    }
+    lastSyncedWhRef.current = systemSettings
   }, [systemSettings])
 
   // Auto-open a plugin config modal when navigated from Files / Settings deep link
@@ -180,32 +201,27 @@ export function PluginsView() {
   const rulePlugins = extensions.filter(e => !MEDIA_PLUGIN_IDS.has(e.id))
 
   const saveWebhookPatch = async (patch: Record<string, any>) => {
-    const touchingEmby = 'embyDeleteSync' in patch || 'embyStrmPrefix' in patch
-    const targetPrefix = String(patch.embyStrmPrefix ?? embyPrefix).trim()
-    if (touchingEmby && (patch.embyDeleteSync || embyDelOn)) {
+    const nextPatch: Record<string, any> = { ...patch }
+    const shouldValidatePrefix = patch.embyDeleteSync === true || ('embyStrmPrefix' in patch && embyDelOn)
+    if (shouldValidatePrefix) {
+      const targetPrefix = String(patch.embyStrmPrefix ?? embyPrefix).trim()
       if (!targetPrefix || targetPrefix === '/' || !targetPrefix.startsWith('/') || targetPrefix.includes('..')) {
         toast.error('Emby STRM 根路径必须以 / 开头，且不能为根目录 / 或包含 ..')
         return false
       }
-    }
-    const nextPatch = {
-      webhookDebounceSec: Math.max(0, Math.min(3600, Number(whDebounce) || 0)),
-      webhookDelaySec: Math.max(0, Math.min(3600, Number(whDelay) || 0)),
-      embyDeleteSync: embyDelOn,
-      embyStrmPrefix: targetPrefix || '/strm',
-      cd2Enabled: cd2On,
-      cd2Mappings,
-      mpEnabled: mpOn,
-      mpMappings,
-      ...patch,
+      if (patch.embyDeleteSync === true) {
+        nextPatch.embyStrmPrefix = targetPrefix
+      }
     }
     setSavingWh(true)
     try {
-      if (backendOnline) {
-        setSystemSettings(await api.saveSettings(nextPatch))
-      } else {
-        setSystemSettings({ ...systemSettings, ...nextPatch })
+      const saved = backendOnline
+        ? await api.saveSettings(nextPatch)
+        : { ...systemSettings, ...nextPatch }
+      if (lastSyncedWhRef.current) {
+        lastSyncedWhRef.current = { ...lastSyncedWhRef.current, ...nextPatch }
       }
+      setSystemSettings(saved)
       toast.success('Webhook 设置已保存')
       return true
     } catch (e: any) {
@@ -628,7 +644,10 @@ export function PluginsView() {
                 <label className="text-[12px] font-medium text-muted-foreground">延迟执行（秒）</label>
                 <KInput type="number" min={0} max={3600} className="num" value={whDelay} onChange={e => setWhDelay(e.target.value)} />
               </div>
-              <KButton variant="primary" size="sm" disabled={savingWh} onClick={() => void saveWebhookPatch({})}>
+              <KButton variant="primary" size="sm" disabled={savingWh} onClick={() => void saveWebhookPatch({
+                webhookDebounceSec: Math.max(0, Math.min(3600, Number(whDebounce) || 0)),
+                webhookDelaySec: Math.max(0, Math.min(3600, Number(whDelay) || 0)),
+              })}>
                 {savingWh ? '保存中...' : '保存 Webhook 设置'}
               </KButton>
             </div>

@@ -727,6 +727,7 @@ export const api = {
   resetWebhook: () => reqJSON<{ webhookToken: string }>('/api/v2/webhook/reset', { method: 'POST' }),
   testWebhook: (payload: any) => reqJSON<any>('/api/v2/webhook/test', { method: 'POST', body: JSON.stringify(payload) }),
   saveSettings: (s: any) => reqJSON<any>('/api/v2/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  listMediaServers: () => reqJSON<any[]>('/api/v2/media-servers'),
   saveMediaServers: (list: any[]) => reqJSON<any[]>('/api/v2/media-servers', { method: 'POST', body: JSON.stringify(list) }),
   testMediaServer: (id: string) => reqJSON<{ ok: boolean; latency?: string; error?: string }>('/api/v2/media-servers/test', { method: 'POST', body: JSON.stringify({ id }) }),
   refreshMediaServer: (id: string, path = '') => reqJSON<any>('/api/v2/media-servers/refresh', { method: 'POST', body: JSON.stringify({ id, path }) }),

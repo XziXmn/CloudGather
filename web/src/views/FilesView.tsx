@@ -2142,7 +2142,7 @@ export function FilesView() {
                     const seq = storageSeqRef.current
                     setRapidBusy(true)
                     try {
-                      const chosenPaths = items.filter(f => selected.has(f.id) && !f.isDir).map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
+                      const chosenPaths = items.filter(f => selected.has(f.id)).map(f => f.path || '/' + [...pathSegs, f.name].join('/'))
                       const res = await api.exportRapidFiles(storageId, {
                         dirPath: '/' + pathSegs.join('/'),
                         paths: chosenPaths.length > 0 ? chosenPaths : undefined,

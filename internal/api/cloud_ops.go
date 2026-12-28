@@ -468,7 +468,22 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 			return nil, fmt.Errorf("单次秒传导出最多支持 500 个文件路径（当前 %d 个），请分批导出", len(req.Paths))
 		}
 		seenPaths := make(map[string]bool, len(req.Paths))
+		seenTargetPaths := make(map[string]bool, len(req.Paths))
+		addTarget := func(ent storage.Entry) {
+			if ent.IsDir || len(targets) >= 500 {
+				return
+			}
+			tp := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ent.Path), "\\", "/"), "/"))
+			if seenTargetPaths[tp] {
+				return
+			}
+			seenTargetPaths[tp] = true
+			targets = append(targets, ent)
+		}
 		for _, p := range req.Paths {
+			if len(targets) >= 500 {
+				break
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -481,8 +496,40 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 			}
 			seenPaths[normP] = true
 			ent, serr := drv.Stat(ctx, normP)
-			if serr == nil && !ent.IsDir {
-				targets = append(targets, ent)
+			if serr != nil {
+				continue
+			}
+			if !ent.IsDir {
+				addTarget(ent)
+				continue
+			}
+			type walkNode struct {
+				p     string
+				depth int
+			}
+			queue := []walkNode{{p: normP, depth: 0}}
+			for len(queue) > 0 && len(targets) < 500 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				cur := queue[0]
+				queue = queue[1:]
+				list, lerr := drv.List(ctx, cur.p)
+				if lerr != nil {
+					continue
+				}
+				for _, it := range list {
+					if it.IsDir {
+						if req.Recursive && cur.depth < 4 {
+							queue = append(queue, walkNode{p: it.Path, depth: cur.depth + 1})
+						}
+						continue
+					}
+					addTarget(it)
+					if len(targets) >= 500 {
+						break
+					}
+				}
 			}
 		}
 	} else {
