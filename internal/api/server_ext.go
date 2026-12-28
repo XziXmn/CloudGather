@@ -82,7 +82,7 @@ func (s *Server) validSession(r *http.Request) bool {
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if !strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/v2/auth/") || p == "/api/v2/health" {
+		if !strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/v2/auth/") || p == "/api/v2/health" || p == "/api/v2/subscriptions/ingest/tg" {
 			next.ServeHTTP(w, r)
 			return
 		}

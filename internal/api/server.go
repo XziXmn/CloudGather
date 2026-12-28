@@ -28,6 +28,7 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 	_ "github.com/XziXmn/CloudGather/v2/internal/slots/storage/providers/all"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
+	"github.com/XziXmn/CloudGather/v2/internal/sub"
 )
 
 const AppVersion = "v2.0.0-beta.5"
@@ -43,6 +44,7 @@ type Server struct {
 	Bus         *bus.Registry
 	Runner      *engine.Runner
 	Scheduler   *engine.Scheduler
+	SubEngine   *sub.Engine
 	MediaWarp   *mediawarp.Service
 	MCP         *mcp.Server
 	WebhookDisp *WebhookDispatcher
@@ -90,6 +92,15 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 	}
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
+	s.SubEngine = sub.NewEngine(db, s.Runner, func(st store.Storage) (storage.Driver, error) {
+		return storage.OpenDriverWithPersist(st, s.makeTokenPersistFunc(st.ID))
+	})
+	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
+		CheckDue:      s.SubEngine.RunDueChecks,
+		PollOffline:   s.SubEngine.PollOfflineJobs,
+		SyncSchedules: s.SubEngine.SyncAllSchedules,
+		HealthAudit:   s.SubEngine.RunHealthAudit,
+	})
 	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
 	s.MCP = mcp.NewServer(s.Bus, db)
 	s.MCP.SetVersion(AppVersion)
@@ -397,6 +408,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.registerExtendedBusOps()
+	s.registerSubscriptionBusOps()
 }
 
 // Handler builds the complete HTTP router for Cirro V2.
@@ -457,6 +469,14 @@ func (s *Server) Handler() http.Handler {
 	// Pipelines
 	mux.HandleFunc("/api/v2/pipelines", s.handlePipelines)
 	mux.HandleFunc("/api/v2/pipelines/", s.handlePipelineByID)
+
+	// AI-native subscriptions & TG discovery pool
+	mux.HandleFunc("/api/v2/subscriptions", s.handleSubscriptions)
+	mux.HandleFunc("/api/v2/subscriptions/", s.handleSubscriptionByID)
+	mux.HandleFunc("/api/v2/tg/channels", s.handleTGChannels)
+	mux.HandleFunc("/api/v2/tg/channels/", s.handleTGChannelByID)
+	mux.HandleFunc("/api/v2/tg/search", s.handleTGSearch)
+	mux.HandleFunc("/api/v2/tg/health", s.handleTGHealth)
 
 	// Runs & Logs & Cleanup & Audit
 	mux.HandleFunc("/api/v2/runs", func(w http.ResponseWriter, r *http.Request) {
@@ -710,10 +730,18 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		maskPluginItem(&plugins[i])
 	}
 
+	storagesFull, _ := s.DB.ListStorages(true)
+	storageCaps := make(map[string]storage.Capabilities, len(storagesFull))
+	for _, st := range storagesFull {
+		storageCaps[st.ID] = storage.DriverCapabilities(st)
+	}
+	subscriptions, _ := s.DB.ListSubscriptions()
 	writeJSON(w, 200, map[string]any{
 		"version":         AppVersion,
 		"configPath":      s.DataDir,
 		"storages":        storages,
+		"storageCapabilities": storageCaps,
+		"subscriptions":   subscriptions,
 		"pipelines":       pipelines,
 		"plugins":         plugins,
 		"runs":            runs,
@@ -783,6 +811,22 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, storage.DriverCapabilities(st))
+		return
+	}
+	if len(parts) == 3 && parts[1] == "share" && parts[2] == "list" {
+		s.handleStorageShareList(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "share" && parts[2] == "save" {
+		s.handleStorageShareSave(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "add" {
+		s.handleStorageOfflineAdd(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "tasks" {
+		s.handleStorageOfflineTasks(w, r, id)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "test" && r.Method == http.MethodPost {
