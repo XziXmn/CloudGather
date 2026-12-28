@@ -571,9 +571,14 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		normItPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(it.Path), "\\", "/"), "/"))
 		relName := it.Name
-		if baseTrim != "" && strings.HasPrefix(it.Path, baseTrim+"/") {
-			relName = strings.TrimPrefix(it.Path, baseTrim+"/")
+		if baseTrim != "" && strings.HasPrefix(normItPath, baseTrim+"/") {
+			relName = strings.TrimPrefix(normItPath, baseTrim+"/")
+		} else if baseTrim == "" {
+			if trimmed := strings.TrimPrefix(normItPath, "/"); trimmed != "" {
+				relName = trimmed
+			}
 		}
 		md5Hex := strings.ToLower(strings.TrimSpace(it.Hash))
 		gcidHex := ""

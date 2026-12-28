@@ -55,7 +55,7 @@ var (
 	reFontColor6    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#?([\da-f]{2})([\da-f]{2})([\da-f]{2})["']?[^>]*>`)
 	reFontColor3    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#([\da-f])([\da-f])([\da-f])["']?[^>]*>`)
 	reFontColorName = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?([a-z]+)["']?[^>]*>`)
-	reFontTagEnd    = regexp.MustCompile(`(?i)</font>`)
+	reFontAnyTag    = regexp.MustCompile(`(?i)<font\b[^>]*>|</font\s*>`)
 	reBRTag         = regexp.MustCompile(`(?i)<br\s*/?>`)
 	reResidualVTT   = regexp.MustCompile(`(?i)</?(?:c(?:\.[^>\s]+)?|v(?:\.[^>\s]+)*(?:\s+[^>]*)?|lang(?:\s+[^>]*)?|ruby|rt|rp|font[^>]*)>|<\d{2}:\d{2}(?::\d{2})?\.\d{1,3}>`)
 )
@@ -246,7 +246,7 @@ func scoreDecodedSubtitle(text string, kind string) int {
 	case "gb18030":
 		score += simp*5 - trad*3 - kana*2
 	case "win1252":
-		if kana == 0 && simp == 0 && trad == 0 {
+		if kana == 0 && simp == 0 && trad == 0 && (winLatin > 0 || winPunct > 0) {
 			score += 4 + winLatin*4 + winPunct*3 - winJunk*5 - adjNonASCII*6
 			if winLatin == 0 && winPunct > 0 && ((lSQuote >= 2 && rSQuote == 0) || (lDQuote >= 2 && rDQuote == 0)) {
 				score -= winPunct * 4
@@ -258,7 +258,20 @@ func scoreDecodedSubtitle(text string, kind string) int {
 
 func decodeLegacySubtitleBytes(raw []byte) []byte {
 	sample := raw
-	if len(sample) > 16384 {
+	firstNonASCII := -1
+	for i, b := range raw {
+		if b >= 0x80 {
+			firstNonASCII = i
+			break
+		}
+	}
+	if firstNonASCII > 0 {
+		end := firstNonASCII + 16384
+		if end > len(raw) {
+			end = len(raw)
+		}
+		sample = raw[firstNonASCII:end]
+	} else if len(sample) > 16384 {
 		sample = sample[:16384]
 	}
 	type candidate struct {
@@ -501,57 +514,59 @@ func convertSubtitleTextToASS(text string) string {
 		}
 		return stash(`{\` + strings.ToLower(m[2:3]) + `0}`)
 	})
-	fontColorDepth := 0
-	text = reFontColor8.ReplaceAllStringFunc(text, func(m string) string {
-		sm := reFontColor8.FindStringSubmatch(m)
-		if len(sm) == 5 {
-			fontColorDepth++
+	type fontFrame struct {
+		hasColor bool
+		hasAlpha bool
+	}
+	var fontStack []fontFrame
+	text = reFontAnyTag.ReplaceAllStringFunc(text, func(m string) string {
+		if strings.HasPrefix(strings.ToLower(m), "</font") {
+			if len(fontStack) == 0 {
+				return ""
+			}
+			top := fontStack[len(fontStack)-1]
+			fontStack = fontStack[:len(fontStack)-1]
+			if top.hasColor && top.hasAlpha {
+				return stash(`{\c}{\alpha}`)
+			}
+			if top.hasColor {
+				return stash(`{\c}`)
+			}
+			return ""
+		}
+		if sm := reFontColor8.FindStringSubmatch(m); len(sm) == 5 {
 			tag := `{\c&H` + strings.ToUpper(sm[3]+sm[2]+sm[1]) + `&}`
+			hasAlpha := false
 			if aa, err := strconv.ParseUint(sm[4], 16, 8); err == nil && aa < 0xFF {
 				assAlpha := 0xFF - byte(aa)
-				tag += `{\alpha&H` + strings.ToUpper(strconv.FormatUint(uint64(assAlpha), 16)) + `&}`
-				if assAlpha < 0x10 {
-					tag = `{\c&H` + strings.ToUpper(sm[3]+sm[2]+sm[1]) + `&}{\alpha&H0` + strings.ToUpper(strconv.FormatUint(uint64(assAlpha), 16)) + `&}`
+				hexAlpha := strings.ToUpper(strconv.FormatUint(uint64(assAlpha), 16))
+				if len(hexAlpha) == 1 {
+					hexAlpha = "0" + hexAlpha
 				}
+				tag += `{\alpha&H` + hexAlpha + `&}`
+				hasAlpha = true
 			}
+			fontStack = append(fontStack, fontFrame{hasColor: true, hasAlpha: hasAlpha})
 			return stash(tag)
 		}
-		return m
-	})
-	text = reFontColor6.ReplaceAllStringFunc(text, func(m string) string {
-		sm := reFontColor6.FindStringSubmatch(m)
-		if len(sm) == 4 {
-			fontColorDepth++
+		if sm := reFontColor6.FindStringSubmatch(m); len(sm) == 4 {
+			fontStack = append(fontStack, fontFrame{hasColor: true})
 			return stash(`{\c&H` + strings.ToUpper(sm[3]+sm[2]+sm[1]) + `&}`)
 		}
-		return m
-	})
-	text = reFontColor3.ReplaceAllStringFunc(text, func(m string) string {
-		sm := reFontColor3.FindStringSubmatch(m)
-		if len(sm) == 4 {
-			fontColorDepth++
+		if sm := reFontColor3.FindStringSubmatch(m); len(sm) == 4 {
 			rr := strings.ToUpper(sm[1] + sm[1])
 			gg := strings.ToUpper(sm[2] + sm[2])
 			bb := strings.ToUpper(sm[3] + sm[3])
+			fontStack = append(fontStack, fontFrame{hasColor: true})
 			return stash(`{\c&H` + bb + gg + rr + `&}`)
 		}
-		return m
-	})
-	text = reFontColorName.ReplaceAllStringFunc(text, func(m string) string {
-		sm := reFontColorName.FindStringSubmatch(m)
-		if len(sm) == 2 {
+		if sm := reFontColorName.FindStringSubmatch(m); len(sm) == 2 {
 			if bgr, ok := cssNamedColorsBGR[strings.ToLower(sm[1])]; ok {
-				fontColorDepth++
+				fontStack = append(fontStack, fontFrame{hasColor: true})
 				return stash(`{\c&H` + bgr + `&}`)
 			}
 		}
-		return m
-	})
-	text = reFontTagEnd.ReplaceAllStringFunc(text, func(string) string {
-		if fontColorDepth > 0 {
-			fontColorDepth--
-			return stash(`{\c}`)
-		}
+		fontStack = append(fontStack, fontFrame{})
 		return ""
 	})
 	text = reResidualVTT.ReplaceAllString(text, "")
@@ -883,6 +898,16 @@ func TranscodeSubtitleToASSWithHint(raw []byte, mw store.MediaWarpSettings, srcE
 			return raw, "", false
 		}
 		return out, "srt2ass", true
+	}
+	if hint == "vtt" {
+		if !mw.SubtitleVTT2ASS {
+			return raw, "", false
+		}
+		out, n := vtt2ASSFromNorm(norm, mw.SubtitleASSStyle)
+		if n == 0 {
+			return raw, "", false
+		}
+		return out, "vtt2ass", true
 	}
 	if mw.SubtitleSRT2ASS && !hasWebVTTHead && reSRTDetect.MatchString(norm) && !strings.Contains(norm, "WEBVTT") {
 		if !mw.SubtitleVTT2ASS || strings.Contains(norm, ",") || hint == "srt" {

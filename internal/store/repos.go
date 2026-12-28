@@ -423,6 +423,9 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 	if p.ID == "" {
 		p.ID = "t_" + randomHex(5)
 	}
+	if strings.Contains(p.ID, "::") {
+		return p, fmt.Errorf("任务 ID 不能包含保留分隔符 ::")
+	}
 	if strings.TrimSpace(p.Name) == "" {
 		p.Name = "未命名任务"
 	}
@@ -622,14 +625,42 @@ func escapeSQLLike(s string) string {
 	return r
 }
 
+func extractWorkflowNodeIDs(optionsJSON string) []string {
+	if strings.TrimSpace(optionsJSON) == "" {
+		return nil
+	}
+	var opts PipelineOptions
+	if err := json.Unmarshal([]byte(optionsJSON), &opts); err != nil || opts.Workflow == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(opts.Workflow.Nodes))
+	out := make([]string, 0, len(opts.Workflow.Nodes))
+	for _, n := range opts.Workflow.Nodes {
+		nid := strings.TrimSpace(n.ID)
+		if nid == "" || seen[nid] {
+			continue
+		}
+		seen[nid] = true
+		out = append(out, nid)
+	}
+	return out
+}
+
 func (d *DB) DeletePipeline(id string) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR pipeline_id LIKE ? ESCAPE '\'`, id, escapeSQLLike(id)+`\_%`); err != nil {
+	var optRaw string
+	_ = tx.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, id).Scan(&optRaw)
+	if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR pipeline_id LIKE ? ESCAPE '\'`, id, escapeSQLLike(id)+"::%"); err != nil {
 		return err
+	}
+	for _, nid := range extractWorkflowNodeIDs(optRaw) {
+		if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=?`, id+"_"+nid); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM deletion_queue WHERE pipeline_id=?`, id); err != nil {
 		return err
@@ -796,7 +827,32 @@ func (d *DB) GetFileStateErr(pipelineID, relPath string) (size, mtimeNs int64, e
 // GetRemotePathForFileState looks up the original remote video path persisted when a .strm was generated.
 func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (string, error) {
 	var rp string
-	scopedLike := escapeSQLLike(pipelineID) + `\_%`
+	scopedLike := escapeSQLLike(pipelineID) + "::%"
+	var optRaw string
+	_ = d.sql.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, pipelineID).Scan(&optRaw)
+	var legacyKeys []string
+	for _, nid := range extractWorkflowNodeIDs(optRaw) {
+		legacyKeys = append(legacyKeys, pipelineID+"_"+nid)
+	}
+	queryLegacy := func(col, val string) (string, error) {
+		if len(legacyKeys) == 0 {
+			return "", nil
+		}
+		placeholders := strings.Repeat("?,", len(legacyKeys))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(legacyKeys)+1)
+		for _, k := range legacyKeys {
+			args = append(args, k)
+		}
+		args = append(args, val)
+		var out string
+		q := fmt.Sprintf(`SELECT remote_path FROM file_states WHERE pipeline_id IN (%s) AND %s=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, placeholders, col)
+		err := d.sql.QueryRow(q, args...).Scan(&out)
+		if err == sql.ErrNoRows {
+			return "", nil
+		}
+		return out, err
+	}
 	if relPath != "" {
 		err := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id=? AND rel_path=?`, pipelineID, relPath).Scan(&rp)
 		if err == nil && rp != "" {
@@ -805,14 +861,15 @@ func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (s
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
 		}
-		if err == sql.ErrNoRows {
-			err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND rel_path=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, relPath).Scan(&rp)
-			if err2 == nil && rp != "" {
-				return rp, nil
-			}
-			if err2 != nil && err2 != sql.ErrNoRows {
-				return "", err2
-			}
+		err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND rel_path=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, relPath).Scan(&rp)
+		if err2 == nil && rp != "" {
+			return rp, nil
+		}
+		if err2 != nil && err2 != sql.ErrNoRows {
+			return "", err2
+		}
+		if lrp, lerr := queryLegacy("rel_path", relPath); lerr != nil || lrp != "" {
+			return lrp, lerr
 		}
 	}
 	if remoteFID != "" {
@@ -823,14 +880,15 @@ func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (s
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
 		}
-		if err == sql.ErrNoRows {
-			err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND remote_fid=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, remoteFID).Scan(&rp)
-			if err2 == nil && rp != "" {
-				return rp, nil
-			}
-			if err2 != nil && err2 != sql.ErrNoRows {
-				return "", err2
-			}
+		err2 := d.sql.QueryRow(`SELECT remote_path FROM file_states WHERE pipeline_id LIKE ? ESCAPE '\' AND remote_fid=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, scopedLike, remoteFID).Scan(&rp)
+		if err2 == nil && rp != "" {
+			return rp, nil
+		}
+		if err2 != nil && err2 != sql.ErrNoRows {
+			return "", err2
+		}
+		if lrp, lerr := queryLegacy("remote_fid", remoteFID); lerr != nil || lrp != "" {
+			return lrp, lerr
 		}
 	}
 	return "", nil

@@ -2071,7 +2071,7 @@ func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
 		localTargets++
 		targetScopeKey := p.ID
 		if enabledStrmNodes > 1 && strings.TrimSpace(tgt.NodeID) != "" {
-			targetScopeKey = p.ID + "_" + strings.TrimSpace(tgt.NodeID)
+			targetScopeKey = p.ID + "::" + strings.TrimSpace(tgt.NodeID)
 		}
 		localDir, err := storage.SafeJoin(dstSt.Config.RootPath, tgt.Path)
 		if err != nil {

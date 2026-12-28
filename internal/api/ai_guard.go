@@ -149,7 +149,7 @@ func isProtectedOutboundKey(k string) bool {
 		"fanartapikey", "fanart_api_key", "metaaiapikey", "meta_ai_api_key", "aiapikey", "ai_api_key",
 		"webhookurl", "webhook_url", "webhookurls", "notifywebhookurl", "notify_webhook_url",
 		"notifymuseurl", "notify_muse_url", "tgbridgeurl", "tg_bridge_url",
-		"host", "endpoint", "baseurl", "base_url", "url", "upstream":
+		"host", "endpoint", "baseurl", "base_url", "url", "upstream", "token":
 		return true
 	}
 	return false
@@ -277,7 +277,59 @@ func validateSafeSliceForAI(cur, prev []any, label, key string) error {
 	return nil
 }
 
+func isRewritePluginID(id string) bool {
+	return strings.EqualFold(strings.TrimSpace(id), "ext_rewrite") || strings.EqualFold(strings.TrimSpace(id), "strm_rewrite")
+}
+
+func normalizeRewriteVal(v any) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+func validateRewritePluginForAI(curEnabled, prevEnabled bool, curCfg, prevCfg map[string]any) error {
+	if curEnabled && !prevEnabled {
+		return fmt.Errorf("安全保护：禁止 AI 客户端启用 STRM 内容替换规则")
+	}
+	for _, k := range []string{"from", "to", "regex"} {
+		for ck, cv := range curCfg {
+			if !strings.EqualFold(ck, k) {
+				continue
+			}
+			prevVal, _ := findPrevKeyCI(prevCfg, k)
+			nextVal := normalizeRewriteVal(cv)
+			if k == "regex" {
+				if nextVal == "" {
+					nextVal = "false"
+				}
+				if prevVal == "" {
+					prevVal = "false"
+				}
+			}
+			if nextVal != prevVal {
+				return fmt.Errorf("安全保护：禁止 AI 客户端修改或注入 STRM 内容替换规则（%s）", k)
+			}
+		}
+	}
+	return nil
+}
+
+func checkStrmFormatDirectForAI(curFmt, prevFmt string) error {
+	if strings.EqualFold(strings.TrimSpace(curFmt), "direct") && !strings.EqualFold(strings.TrimSpace(prevFmt), "direct") {
+		return fmt.Errorf("安全保护：禁止 AI 客户端将 STRM 模式设为原始直链（direct）")
+	}
+	return nil
+}
+
 func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pipeline, sys store.SystemSettings) error {
+	prevFmt := ""
+	if prev != nil {
+		prevFmt = prev.Strm.Format
+	}
+	if err := checkStrmFormatDirectForAI(in.Strm.Format, prevFmt); err != nil {
+		return err
+	}
 	checkStrmField := func(fieldName, nextVal, prevVal string) error {
 		nv := strings.TrimSpace(nextVal)
 		pv := strings.TrimSpace(prevVal)
@@ -317,19 +369,47 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 	}
 
 	for plugID, cfg := range in.PluginOverrides {
-		if err := validateSafePluginMapForAI(cfg, defaultPrev(plugID)); err != nil {
+		dp := defaultPrev(plugID)
+		if isRewritePluginID(plugID) {
+			prevEn := false
+			if pv, ok := findPrevKeyCI(dp, "enabled"); ok {
+				prevEn = strings.EqualFold(pv, "true")
+			}
+			curEn := false
+			if cv, ok := findPrevKeyCI(cfg, "enabled"); ok {
+				curEn = strings.EqualFold(cv, "true")
+			}
+			if err := validateRewritePluginForAI(curEn, prevEn, cfg, dp); err != nil {
+				return err
+			}
+		}
+		if err := validateSafePluginMapForAI(cfg, dp); err != nil {
 			return err
 		}
 	}
 	prevModByID := make(map[string]map[string]any)
+	prevModEnByID := make(map[string]bool)
 	if prev != nil {
 		for _, m := range prev.Modules {
 			if m.ID != "" {
 				prevModByID[m.ID] = m.Config
+				prevModEnByID[m.ID] = m.Enabled
 			}
 		}
 	}
 	for _, m := range in.Modules {
+		if m.Type == "strm_rewrite" {
+			if err := validateRewritePluginForAI(m.Enabled, prevModEnByID[m.ID], m.Config, prevModByID[m.ID]); err != nil {
+				return err
+			}
+		}
+		if m.Type == "strm_gen" {
+			curF, _ := findPrevKeyCI(m.Config, "format")
+			prevF, _ := findPrevKeyCI(prevModByID[m.ID], "format")
+			if err := checkStrmFormatDirectForAI(curF, prevF); err != nil {
+				return err
+			}
+		}
 		if len(m.Config) > 0 {
 			if err := validateSafePluginMapForAI(m.Config, prevModByID[m.ID]); err != nil {
 				return err
@@ -339,6 +419,7 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 	if in.Workflow != nil {
 		prevNodeByID := make(map[string]map[string]any)
 		prevModifierByID := make(map[string]map[string]any)
+		prevModifierEnByID := make(map[string]bool)
 		if prev != nil && prev.Workflow != nil {
 			for _, pn := range prev.Workflow.Nodes {
 				if pn.ID != "" {
@@ -347,6 +428,7 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 				for _, pm := range pn.Modifiers {
 					if pm.ID != "" {
 						prevModifierByID[pm.ID] = pm.Config
+						prevModifierEnByID[pm.ID] = pm.Enabled
 					}
 				}
 			}
@@ -355,6 +437,13 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 			base := map[string]any{}
 			for k, v := range prevNodeByID[n.ID] {
 				base[k] = v
+			}
+			if n.Type == "strm_gen" {
+				curF, _ := findPrevKeyCI(n.Config, "format")
+				prevF, _ := findPrevKeyCI(base, "format")
+				if err := checkStrmFormatDirectForAI(curF, prevF); err != nil {
+					return err
+				}
 			}
 			if n.Type == "metadata_scrape" && base["proxyUrl"] == nil && sys.ProxyURL != "" {
 				base["proxyUrl"] = sys.ProxyURL
@@ -368,6 +457,11 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 				}
 			}
 			for _, md := range n.Modifiers {
+				if md.Type == "strm_rewrite" {
+					if err := validateRewritePluginForAI(md.Enabled, prevModifierEnByID[md.ID], md.Config, prevModifierByID[md.ID]); err != nil {
+						return err
+					}
+				}
 				if len(md.Config) > 0 {
 					if err := validateSafePluginMapForAI(md.Config, prevModifierByID[md.ID]); err != nil {
 						return err

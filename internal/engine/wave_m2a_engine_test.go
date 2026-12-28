@@ -118,8 +118,8 @@ func TestWaveM2A_MultiStrmNodeFileStatesIsolationAndDeleteCascade(t *testing.T) 
 		t.Fatalf("multi strm run failed: rec=%+v err=%v", rec, err)
 	}
 
-	scopeA := p.ID + "_n_a"
-	scopeB := p.ID + "_n_b"
+	scopeA := p.ID + "::n_a"
+	scopeB := p.ID + "::n_b"
 	if _, _, exA, err := db.GetFileStateErr(scopeA, "/out/Same.strm"); err != nil || !exA {
 		t.Fatalf("expected scopeA file_state, got exists=%v err=%v", exA, err)
 	}
@@ -155,10 +155,10 @@ func TestWaveM2A_MultiStrmNodeFileStatesIsolationAndDeleteCascade(t *testing.T) 
 	if err != nil || cnt != 2 {
 		t.Fatalf("ReconstructStrmCache expected 2, got %d err=%v", cnt, err)
 	}
-	if _, _, exA, _ := db.GetFileStateErr(p2.ID+"_n_a", "/out/Same.strm"); !exA {
+	if _, _, exA, _ := db.GetFileStateErr(p2.ID+"::n_a", "/out/Same.strm"); !exA {
 		t.Fatal("expected ReconstructStrmCache to write scoped key for n_a")
 	}
-	if _, _, exB, _ := db.GetFileStateErr(p2.ID+"_n_b", "/out/Same.strm"); !exB {
+	if _, _, exB, _ := db.GetFileStateErr(p2.ID+"::n_b", "/out/Same.strm"); !exB {
 		t.Fatal("expected ReconstructStrmCache to write scoped key for n_b")
 	}
 }

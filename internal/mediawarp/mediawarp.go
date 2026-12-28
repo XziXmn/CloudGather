@@ -133,12 +133,43 @@ type Service struct {
 	proxyLifeMu    sync.Mutex
 	proxyMu        sync.Mutex
 	proxyServers   map[string]*http.Server
+	proxyTrackers  map[string]*proxyConnTracker
 	proxyAddrs     map[string]string
 	proxyStatus    map[string]ProxyInstanceStatus
 	proxyConfigSig map[string]string
 	redirectClient *http.Client
 	subTransSem    chan struct{}
 	prewarmSem     chan struct{}
+}
+
+type proxyConnTracker struct {
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+}
+
+func (t *proxyConnTracker) closeAll() {
+	if t == nil {
+		return
+	}
+	if t.cancel != nil {
+		t.cancel()
+	}
+	t.mu.Lock()
+	list := make([]net.Conn, 0, len(t.conns))
+	for c := range t.conns {
+		list = append(list, c)
+	}
+	t.conns = make(map[net.Conn]struct{})
+	t.mu.Unlock()
+	for _, c := range list {
+		_ = c.Close()
+	}
+}
+
+type serverStopPair struct {
+	srv     *http.Server
+	tracker *proxyConnTracker
 }
 
 var (
@@ -276,6 +307,7 @@ func NewService(db *store.DB) *Service {
 		msPaths:        make(map[string]msPathEntry),
 		subPathMap:     make(map[string]string),
 		proxyServers:   make(map[string]*http.Server),
+		proxyTrackers:  make(map[string]*proxyConnTracker),
 		proxyAddrs:     make(map[string]string),
 		proxyStatus:    make(map[string]ProxyInstanceStatus),
 		proxyConfigSig: make(map[string]string),
@@ -1024,24 +1056,27 @@ func proxyInstanceSig(inst store.ProxyInstance, mw store.MediaWarpSettings) stri
 	return base64.RawURLEncoding.EncodeToString(sum[:12])
 }
 
-func shutdownServersParallel(servers []*http.Server) {
-	if len(servers) == 0 {
+func shutdownServersParallel(pairs []serverStopPair) {
+	if len(pairs) == 0 {
 		return
 	}
 	var wg sync.WaitGroup
-	for _, oldSrv := range servers {
-		if oldSrv == nil {
+	for _, pair := range pairs {
+		if pair.srv == nil && pair.tracker == nil {
 			continue
 		}
 		wg.Add(1)
-		go func(srv *http.Server) {
+		go func(p serverStopPair) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if err := srv.Shutdown(ctx); err != nil {
-				_ = srv.Close()
+			if p.srv != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if err := p.srv.Shutdown(ctx); err != nil {
+					_ = p.srv.Close()
+				}
+				cancel()
 			}
-			cancel()
-		}(oldSrv)
+			p.tracker.closeAll()
+		}(pair)
 	}
 	wg.Wait()
 }
@@ -1069,6 +1104,9 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 	if s.proxyServers == nil {
 		s.proxyServers = make(map[string]*http.Server)
 	}
+	if s.proxyTrackers == nil {
+		s.proxyTrackers = make(map[string]*proxyConnTracker)
+	}
 	if s.proxyAddrs == nil {
 		s.proxyAddrs = make(map[string]string)
 	}
@@ -1078,13 +1116,14 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 	if s.proxyConfigSig == nil {
 		s.proxyConfigSig = make(map[string]string)
 	}
-	var toStop []*http.Server
+	var toStop []serverStopPair
 	keepIDs := make(map[string]bool)
 	for id, srv := range s.proxyServers {
 		dInst, stillExists := desired[id]
 		if !stillExists || !dInst.Enabled || s.proxyConfigSig[id] != desiredSigs[id] {
-			toStop = append(toStop, srv)
+			toStop = append(toStop, serverStopPair{srv: srv, tracker: s.proxyTrackers[id]})
 			delete(s.proxyServers, id)
+			delete(s.proxyTrackers, id)
 			delete(s.proxyAddrs, id)
 			delete(s.proxyConfigSig, id)
 		} else {
@@ -1186,17 +1225,34 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			continue
 		}
 		usedBindPorts[inst.Port] = append(usedBindPorts[inst.Port], bindPortEntry{bind: strings.TrimSpace(inst.Bind), name: inst.Name})
+		instCtx, instCancel := context.WithCancel(context.Background())
+		tracker := &proxyConnTracker{
+			cancel: instCancel,
+			conns:  make(map[net.Conn]struct{}),
+		}
 		srv := &http.Server{
 			Handler:           s.NewProxyHandler(target, mw),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    1 << 20,
+			BaseContext:       func(net.Listener) context.Context { return instCtx },
+			ConnState: func(c net.Conn, state http.ConnState) {
+				tracker.mu.Lock()
+				switch state {
+				case http.StateNew, http.StateActive, http.StateHijacked:
+					tracker.conns[c] = struct{}{}
+				case http.StateClosed:
+					delete(tracker.conns, c)
+				}
+				tracker.mu.Unlock()
+			},
 		}
 		actualAddr := ln.Addr().String()
 		st.ListenAddr = actualAddr
 		st.Running = true
 		s.proxyMu.Lock()
 		s.proxyServers[inst.ID] = srv
+		s.proxyTrackers[inst.ID] = tracker
 		s.proxyAddrs[inst.ID] = actualAddr
 		s.proxyStatus[inst.ID] = st
 		s.proxyConfigSig[inst.ID] = desiredSigs[inst.ID]
@@ -1207,6 +1263,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			s.proxyMu.Lock()
 			if s.proxyServers[instID] == srv {
 				delete(s.proxyServers, instID)
+				delete(s.proxyTrackers, instID)
 				delete(s.proxyAddrs, instID)
 				delete(s.proxyConfigSig, instID)
 				if cur, ok := s.proxyStatus[instID]; ok {
@@ -1218,6 +1275,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 				}
 			}
 			s.proxyMu.Unlock()
+			tracker.closeAll()
 		}()
 	}
 	if len(errs) > 0 {
@@ -1234,16 +1292,17 @@ func (s *Service) StopProxy() {
 
 func (s *Service) stopProxyLocked() {
 	s.proxyMu.Lock()
-	oldServers := make([]*http.Server, 0, len(s.proxyServers))
-	for _, srv := range s.proxyServers {
-		oldServers = append(oldServers, srv)
+	oldPairs := make([]serverStopPair, 0, len(s.proxyServers))
+	for id, srv := range s.proxyServers {
+		oldPairs = append(oldPairs, serverStopPair{srv: srv, tracker: s.proxyTrackers[id]})
 	}
 	s.proxyServers = make(map[string]*http.Server)
+	s.proxyTrackers = make(map[string]*proxyConnTracker)
 	s.proxyAddrs = make(map[string]string)
 	s.proxyStatus = make(map[string]ProxyInstanceStatus)
 	s.proxyConfigSig = make(map[string]string)
 	s.proxyMu.Unlock()
-	shutdownServersParallel(oldServers)
+	shutdownServersParallel(oldPairs)
 	if s.upstreamClient != nil {
 		s.upstreamClient.CloseIdleConnections()
 	}
@@ -1563,7 +1622,7 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		reqPath := stripTargetPath(resp.Request.URL.Path, target.Path)
 		// 1. Rewrite Emby/Jellyfin PlaybackInfo JSON (direct play, disable transcode, optional subtitle ASS rewrite)
 		if strings.Contains(ct, "application/json") && reEmbyPlaybackInfo.MatchString(reqPath) {
-			return s.rewritePlaybackInfo(resp, mw, ns)
+			return s.rewritePlaybackInfo(resp, mw, ns, reqPath)
 		}
 		// 1b. Read-only detail/episodes peek to populate msPaths & trigger prewarm earlier
 		if strings.Contains(ct, "application/json") && (reEmbyUserItemDetail.MatchString(reqPath) || reEmbyEpisodesList.MatchString(reqPath)) {
@@ -1799,6 +1858,24 @@ func stripImageResizeQuery(rawQuery string) string {
 	return q.Encode()
 }
 
+var reEmbyPrivateUserImage = regexp.MustCompile(`(?i)^(/emby)?/Users/[^/]+/Images(/.*)?$`)
+
+func isPrivateImagePath(reqPath string) bool {
+	return reEmbyPrivateUserImage.MatchString(reqPath) || reFNTVImage.MatchString(reqPath)
+}
+
+func hasAuthVaryHeader(h http.Header) bool {
+	for _, raw := range h.Values("Vary") {
+		for _, tok := range strings.Split(raw, ",") {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "authorization", "cookie", "x-emby-token", "x-emby-authorization":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
 	rawQuery := r.URL.RawQuery
 	if mw.ImageOriginal {
@@ -1812,11 +1889,22 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 	}
 	cacheKey := BuildMediaCacheKey(&normURL, mediaWarpNamespace(target)+"|"+webpTag)
 	if hit, status := s.imageCache.Get(cacheKey); hit != nil {
+		if hit.RequireAuth {
+			trustedLAN, _ := r.Context().Value(directLANCtxKey{}).(bool)
+			lanOK := mw.LanBypass && trustedLAN
+			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCredFor(r.Context(), target, r, r.URL.Path, rawQuery)) {
+				r.Host = target.Host
+				rp.ServeHTTP(w, r)
+				return
+			}
+		}
 		writeCachedHTTPResponse(w, r, hit, status)
 		return
 	}
 	ttl := ParseCacheDuration(mw.ImageCacheTTL, 72*time.Hour)
 	credTag := credCacheTag(r)
+	reqPath := stripTargetPath(r.URL.Path, target.Path)
+	reqHasCred := hasMediaServerCredential(r)
 	val, err, _ := s.cacheSF.Do("img|"+credTag+"|"+cacheKey, func() (any, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -1826,10 +1914,11 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 			return nil, ferr
 		}
 		item := &CachedResponse{
-			StatusCode: upResp.StatusCode,
-			Header:     cloneCleanHeader(upResp.Header),
-			ETag:       strings.TrimSpace(upResp.Header.Get("ETag")),
-			Body:       body,
+			StatusCode:  upResp.StatusCode,
+			Header:      cloneCleanHeader(upResp.Header),
+			ETag:        strings.TrimSpace(upResp.Header.Get("ETag")),
+			Body:        body,
+			RequireAuth: hasAuthVaryHeader(upResp.Header) || (reqHasCred && isPrivateImagePath(reqPath)),
 		}
 		enc := strings.ToLower(strings.TrimSpace(item.Header.Get("Content-Encoding")))
 		cc := strings.ToLower(item.Header.Get("Cache-Control"))
@@ -1891,7 +1980,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			lanOK := mw.LanBypass && trustedLAN
 			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCredFor(r.Context(), target, r, upPath, upQuery)) {
 				// Do not leak cached private subtitles to unauthenticated callers; forward real upstream subtitle path for auth.
-				r.URL.Path = upPath
+				r.URL.Path = stripTargetPath(upPath, target.Path)
 				r.URL.RawQuery = upQuery
 				r.Host = target.Host
 				rp.ServeHTTP(w, r)
@@ -2000,7 +2089,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			return
 		}
 		if err == errUpstreamTooLarge {
-			r.URL.Path = upPath
+			r.URL.Path = stripTargetPath(upPath, target.Path)
 			r.URL.RawQuery = upQuery
 			r.Host = target.Host
 			rp.ServeHTTP(w, r)
@@ -2604,7 +2693,7 @@ func (s *Service) inspectItemsForPrewarm(resp *http.Response, mw store.MediaWarp
 }
 
 func (s *Service) fetchMediaSourceFromUpstream(ctx context.Context, target *url.URL, orig *http.Request, ns, itemID, msID string) string {
-	sfKey := "mslookup|" + ns + "|" + itemID + "|" + msID
+	sfKey := "mslookup|" + credCacheTag(orig) + "|" + ns + "|" + itemID + "|" + msID
 	val, _, _ := s.cacheSF.Do(sfKey, func() (any, error) {
 		embyPrefix := ""
 		if strings.HasPrefix(strings.ToLower(stripTargetPath(orig.URL.Path, target.Path)), "/emby/") {
@@ -2618,9 +2707,12 @@ func (s *Service) fetchMediaSourceFromUpstream(ctx context.Context, target *url.
 		if ak := queryParamFold(orig.URL.Query(), "api_key"); ak != "" {
 			q.Set("api_key", ak)
 		}
+		if xt := queryParamFold(orig.URL.Query(), "X-Emby-Token"); xt != "" {
+			q.Set("X-Emby-Token", xt)
+		}
 		pbURL.RawQuery = q.Encode()
 
-		cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		cctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, pbURL.String(), nil)
 		if err != nil {
@@ -2629,16 +2721,6 @@ func (s *Service) fetchMediaSourceFromUpstream(ctx context.Context, target *url.
 		for _, h := range []string{"X-Emby-Token", "X-Emby-Authorization", "Authorization", "X-Plex-Token", "Cookie"} {
 			for _, v := range orig.Header.Values(h) {
 				req.Header.Add(h, v)
-			}
-		}
-		if req.Header.Get("X-Emby-Token") == "" && q.Get("api_key") == "" && s.db != nil {
-			if servers, serr := s.db.ListMediaServers(); serr == nil {
-				for _, ms := range servers {
-					if su, perr := url.Parse(strings.TrimSpace(ms.Host)); perr == nil && strings.EqualFold(su.Host, target.Host) && ms.APIKey != "" {
-						req.Header.Set("X-Emby-Token", ms.APIKey)
-						break
-					}
-				}
 			}
 		}
 		resp, err := s.upstreamClient.Do(req)
@@ -2742,7 +2824,7 @@ func writeBody(resp *http.Response, body []byte) {
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 }
 
-func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings, ns string) error {
+func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSettings, ns, reqPath string) error {
 	raw, modifiable, err := readBody(resp)
 	if err != nil {
 		return err
@@ -2755,11 +2837,15 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 		writeBody(resp, raw)
 		return nil
 	}
-	itemID := extractVideoItemID(resp.Request.URL.Path)
+	pathForPrefix := reqPath
+	if pathForPrefix == "" {
+		pathForPrefix = resp.Request.URL.Path
+	}
+	itemID := extractVideoItemID(pathForPrefix)
 	embyPrefix := ""
-	lowReqPath := strings.ToLower(resp.Request.URL.Path)
+	lowReqPath := strings.ToLower(pathForPrefix)
 	if idx := strings.Index(lowReqPath, "/items/"); idx > 0 {
-		embyPrefix = strings.TrimRight(resp.Request.URL.Path[:idx], "/")
+		embyPrefix = strings.TrimRight(pathForPrefix[:idx], "/")
 	} else if strings.HasPrefix(lowReqPath, "/emby/") {
 		embyPrefix = "/emby"
 	}

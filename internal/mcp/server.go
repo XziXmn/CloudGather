@@ -535,8 +535,13 @@ func isMCPRequestHTTPS(r *http.Request) bool {
 	if xfp == "" {
 		return false
 	}
-	first, _, _ := strings.Cut(xfp, ",")
-	return strings.EqualFold(strings.TrimSpace(first), "https")
+	parts := strings.Split(xfp, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if tok := strings.TrimSpace(parts[i]); tok != "" {
+			return strings.EqualFold(tok, "https")
+		}
+	}
+	return false
 }
 
 func isAllowedMCPOrigin(origin, reqHost string, reqIsHTTPS bool) bool {

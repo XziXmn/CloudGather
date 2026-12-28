@@ -152,8 +152,13 @@ func isRequestHTTPS(r *http.Request) bool {
 	if xfp == "" {
 		return false
 	}
-	first, _, _ := strings.Cut(xfp, ",")
-	return strings.EqualFold(strings.TrimSpace(first), "https")
+	parts := strings.Split(xfp, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if tok := strings.TrimSpace(parts[i]); tok != "" {
+			return strings.EqualFold(tok, "https")
+		}
+	}
+	return false
 }
 
 func resolveLoginClientIP(r *http.Request) string {
@@ -317,7 +322,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			Value:    sid,
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+			Secure:   isRequestHTTPS(r),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   7 * 24 * 3600,
 		})
@@ -365,7 +370,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isRequestHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -1040,13 +1045,14 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if p.Kind != "human" && len(in.Config) > 0 {
-				sysCur, _ := s.DB.GetSystemSettings()
+			if p.Kind != "human" {
 				var prevCfg map[string]any
+				prevEnabled := false
 				if list, lerr := s.DB.ListPlugins(); lerr == nil {
 					for _, pl := range list {
 						if pl.ID == in.ID {
 							prevCfg = pl.Config
+							prevEnabled = pl.Enabled
 							break
 						}
 					}
@@ -1054,18 +1060,26 @@ func (s *Server) registerExtendedBusOps() {
 				if prevCfg == nil {
 					prevCfg = map[string]any{}
 				}
-				if in.ID == "ext_scrape" {
-					prevCfg["proxyUrl"] = sysCur.ProxyURL
-					prevCfg["tmdbApiKey"] = sysCur.TmdbAPIKey
-					prevCfg["bangumiToken"] = sysCur.BangumiToken
-					prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
-				} else if in.ID == "ext_zh" {
-					prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
-					prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
-					prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
+				if isRewritePluginID(in.ID) {
+					if err := validateRewritePluginForAI(in.Enabled, prevEnabled, in.Config, prevCfg); err != nil {
+						return nil, err
+					}
 				}
-				if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
-					return nil, err
+				if len(in.Config) > 0 {
+					sysCur, _ := s.DB.GetSystemSettings()
+					if in.ID == "ext_scrape" {
+						prevCfg["proxyUrl"] = sysCur.ProxyURL
+						prevCfg["tmdbApiKey"] = sysCur.TmdbAPIKey
+						prevCfg["bangumiToken"] = sysCur.BangumiToken
+						prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
+					} else if in.ID == "ext_zh" {
+						prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
+						prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
+						prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
+					}
+					if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
+						return nil, err
+					}
 				}
 			}
 			if err := s.DB.SavePlugin(in.ID, in.Enabled, in.Config); err != nil {
@@ -1535,6 +1549,17 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	return map[string]any{"applied": fileCount, "auditId": aid}, nil
 }
 
+func isSafeMediaWarpKeyForAI(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "disabletranscode", "forcedirectplay", "prewarm", "infuseisofix",
+		"imagecacheenabled", "imagecachettl", "imagememmaxmb", "imagediskenabled", "imagediskmaxmb", "imageoriginal",
+		"subtitlecacheenabled", "subtitlecachettl", "subtitlememmaxmb", "subtitlediskenabled", "subtitlediskmaxmb",
+		"subtitletranscodeenabled", "subtitlesrt2ass", "subtitlevtt2ass", "subtitlerewriteplaybackinfo", "subtitleassstyle":
+		return true
+	}
+	return false
+}
+
 func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, allowPrivileged bool) (store.MediaWarpSettings, error) {
 	baseJSON, err := json.Marshal(cur)
 	if err != nil {
@@ -1553,15 +1578,8 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 		if strings.EqualFold(k, "signSecret") {
 			continue
 		}
-		if !allowPrivileged {
-			if strings.EqualFold(k, "proxyBind") || strings.EqualFold(k, "proxyPort") ||
-				strings.EqualFold(k, "proxyUpstream") || strings.EqualFold(k, "proxyInstances") ||
-				strings.EqualFold(k, "cacheDir") || strings.EqualFold(k, "signEnabled") ||
-				strings.EqualFold(k, "lanBypass") || strings.EqualFold(k, "baseUrl") ||
-				strings.EqualFold(k, "proxyEnabled") || strings.EqualFold(k, "pathMappings") ||
-				strings.EqualFold(k, "strmFinalUrl") {
-				return cur, fmt.Errorf("安全保护：禁止 AI 客户端修改 MediaWarp 特权字段（%s）", k)
-			}
+		if !allowPrivileged && !isSafeMediaWarpKeyForAI(k) {
+			return cur, fmt.Errorf("安全保护：禁止 AI 客户端修改 MediaWarp 特权字段（%s）", k)
 		}
 		for mk := range merged {
 			if strings.EqualFold(mk, k) && mk != k {

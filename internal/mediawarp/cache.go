@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -98,6 +99,13 @@ func BuildMediaCacheKey(u *url.URL, variant string) string {
 	}
 	encoded := filtered.Encode()
 	base := u.Path
+	if base != "" {
+		normPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(base, "\\", "/"), "/"))
+		if !strings.HasPrefix(strings.ToLower(normPath), "/v/api/") {
+			normPath = strings.ToLower(normPath)
+		}
+		base = normPath
+	}
 	if encoded != "" {
 		base += "?" + encoded
 	}
@@ -109,29 +117,32 @@ func BuildMediaCacheKey(u *url.URL, variant string) string {
 
 // CachedResponse stores an HTTP response payload ready for memory and binary disk persistence.
 type CachedResponse struct {
-	StatusCode int
-	Header     http.Header
-	ETag       string
-	Body       []byte
-	StoredAt   time.Time
-	ExpiresAt  time.Time
+	StatusCode  int
+	Header      http.Header
+	ETag        string
+	Body        []byte
+	RequireAuth bool
+	StoredAt    time.Time
+	ExpiresAt   time.Time
 }
 
 type diskCacheMeta struct {
-	StatusCode int         `json:"statusCode"`
-	Header     http.Header `json:"header"`
-	ETag       string      `json:"etag"`
-	StoredAt   int64       `json:"storedAt"`
-	ExpiresAt  int64       `json:"expiresAt"`
+	StatusCode  int         `json:"statusCode"`
+	Header      http.Header `json:"header"`
+	ETag        string      `json:"etag"`
+	RequireAuth bool        `json:"requireAuth,omitempty"`
+	StoredAt    int64       `json:"storedAt"`
+	ExpiresAt   int64       `json:"expiresAt"`
 }
 
 func encodeDiskCache(resp *CachedResponse) ([]byte, error) {
 	meta := diskCacheMeta{
-		StatusCode: resp.StatusCode,
-		Header:     resp.Header,
-		ETag:       resp.ETag,
-		StoredAt:   resp.StoredAt.UnixNano(),
-		ExpiresAt:  resp.ExpiresAt.UnixNano(),
+		StatusCode:  resp.StatusCode,
+		Header:      resp.Header,
+		ETag:        resp.ETag,
+		RequireAuth: resp.RequireAuth,
+		StoredAt:    resp.StoredAt.UnixNano(),
+		ExpiresAt:   resp.ExpiresAt.UnixNano(),
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
@@ -172,12 +183,13 @@ func decodeDiskCache(raw []byte) (*CachedResponse, error) {
 	body := make([]byte, len(raw)-int(8+metaLen))
 	copy(body, raw[8+metaLen:])
 	return &CachedResponse{
-		StatusCode: meta.StatusCode,
-		Header:     meta.Header,
-		ETag:       meta.ETag,
-		Body:       body,
-		StoredAt:   time.Unix(0, meta.StoredAt),
-		ExpiresAt:  time.Unix(0, meta.ExpiresAt),
+		StatusCode:  meta.StatusCode,
+		Header:      meta.Header,
+		ETag:        meta.ETag,
+		Body:        body,
+		RequireAuth: meta.RequireAuth,
+		StoredAt:    time.Unix(0, meta.StoredAt),
+		ExpiresAt:   time.Unix(0, meta.ExpiresAt),
 	}, nil
 }
 
@@ -389,12 +401,13 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 		if now.Before(ent.resp.ExpiresAt) {
 			c.lru.MoveToFront(el)
 			res := &CachedResponse{
-				StatusCode: ent.resp.StatusCode,
-				Header:     cloneCleanHeader(ent.resp.Header),
-				ETag:       ent.resp.ETag,
-				Body:       ent.resp.Body,
-				StoredAt:   ent.resp.StoredAt,
-				ExpiresAt:  ent.resp.ExpiresAt,
+				StatusCode:  ent.resp.StatusCode,
+				Header:      cloneCleanHeader(ent.resp.Header),
+				ETag:        ent.resp.ETag,
+				Body:        ent.resp.Body,
+				RequireAuth: ent.resp.RequireAuth,
+				StoredAt:    ent.resp.StoredAt,
+				ExpiresAt:   ent.resp.ExpiresAt,
 			}
 			c.mu.Unlock()
 			c.memHits.Add(1)
@@ -433,17 +446,20 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 				_ = os.Chtimes(fp, now, now)
 				c.mu.Lock()
 				if c.epoch.Load() == startEpoch {
-					c.putMemLocked(key, resp)
+					if curEl, exists := c.items[key]; !exists || !curEl.Value.(*lruEntry).resp.StoredAt.After(resp.StoredAt) {
+						c.putMemLocked(key, resp)
+					}
 				}
 				c.mu.Unlock()
 				c.diskHits.Add(1)
 				return &CachedResponse{
-					StatusCode: resp.StatusCode,
-					Header:     cloneCleanHeader(resp.Header),
-					ETag:       resp.ETag,
-					Body:       resp.Body,
-					StoredAt:   resp.StoredAt,
-					ExpiresAt:  resp.ExpiresAt,
+					StatusCode:  resp.StatusCode,
+					Header:      cloneCleanHeader(resp.Header),
+					ETag:        resp.ETag,
+					Body:        resp.Body,
+					RequireAuth: resp.RequireAuth,
+					StoredAt:    resp.StoredAt,
+					ExpiresAt:   resp.ExpiresAt,
 				}, "HIT-DISK"
 			}
 		}
@@ -476,12 +492,13 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	}
 	now := time.Now()
 	clean := &CachedResponse{
-		StatusCode: resp.StatusCode,
-		Header:     cloneCleanHeader(resp.Header),
-		ETag:       strings.TrimSpace(resp.ETag),
-		Body:       make([]byte, len(resp.Body)),
-		StoredAt:   now,
-		ExpiresAt:  now.Add(ttl),
+		StatusCode:  resp.StatusCode,
+		Header:      cloneCleanHeader(resp.Header),
+		ETag:        strings.TrimSpace(resp.ETag),
+		Body:        make([]byte, len(resp.Body)),
+		RequireAuth: resp.RequireAuth,
+		StoredAt:    now,
+		ExpiresAt:   now.Add(ttl),
 	}
 	copy(clean.Body, resp.Body)
 	if clean.ETag == "" {
@@ -541,16 +558,32 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 		existed = true
 	}
 	if err := os.Rename(tmpPath, fp); err != nil {
-		// Windows fallback when destination already exists.
-		if rerr := os.Remove(fp); rerr == nil {
-			c.addDiskDelta(-oldSize, -1)
-			existed = false
-			oldSize = 0
+		// Windows fallback: retry briefly before swapping via backup so an active reader never loses the good file.
+		renamed := false
+		for _, delay := range []time.Duration{2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond} {
+			time.Sleep(delay)
+			if rerr := os.Rename(tmpPath, fp); rerr == nil {
+				renamed = true
+				break
+			}
 		}
-		if rerr := os.Rename(tmpPath, fp); rerr != nil {
-			c.diskMu.Unlock()
-			_ = os.Remove(tmpPath)
-			return
+		if !renamed {
+			backupPath := fp + ".old"
+			_ = os.Remove(backupPath)
+			if berr := os.Rename(fp, backupPath); berr == nil {
+				if rerr := os.Rename(tmpPath, fp); rerr != nil {
+					// Restore the previous intact cache file without mutating disk counters.
+					_ = os.Rename(backupPath, fp)
+					c.diskMu.Unlock()
+					_ = os.Remove(tmpPath)
+					return
+				}
+				_ = os.Remove(backupPath)
+			} else {
+				c.diskMu.Unlock()
+				_ = os.Remove(tmpPath)
+				return
+			}
 		}
 	}
 	if existed {
@@ -719,26 +752,29 @@ func (c *TieredCache) evictDiskIfNeeded() {
 	if c.epoch.Load() != startEpoch {
 		return
 	}
-	removeIfUnchanged := func(f fileMeta, isExpired bool) bool {
+	removeIfUnchanged := func(f fileMeta, isExpired bool) (int64, bool) {
 		info, err := os.Stat(f.path)
 		if err != nil {
-			return false
+			return 0, false
 		}
 		if isExpired {
 			// Re-check metadata under diskMu so a concurrent rewrite of the same key is never deleted.
 			if meta, ok := readDiskCacheMetaOnly(f.path); ok && time.Now().Before(time.Unix(0, meta.ExpiresAt)) {
-				return false
+				return 0, false
 			}
 		} else if info.Size() != f.size || info.ModTime().After(f.modTime) {
 			// Skip files rewritten or refreshed after the lock-free scan phase.
-			return false
+			return 0, false
 		}
-		return os.Remove(f.path) == nil
+		if os.Remove(f.path) == nil {
+			return info.Size(), true
+		}
+		return 0, false
 	}
 	var removedBytes, removedCount int64
 	for _, f := range expired {
-		if removeIfUnchanged(f, true) {
-			removedBytes += f.size
+		if actualSize, ok := removeIfUnchanged(f, true); ok {
+			removedBytes += actualSize
 			removedCount++
 		}
 	}
@@ -747,9 +783,9 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		if curBytes <= target {
 			break
 		}
-		if removeIfUnchanged(f, false) {
-			curBytes -= f.size
-			removedBytes += f.size
+		if actualSize, ok := removeIfUnchanged(f, false); ok {
+			curBytes -= actualSize
+			removedBytes += actualSize
 			removedCount++
 		}
 	}

@@ -116,11 +116,11 @@ func TestRound11SecurityAndIsolation(t *testing.T) {
 	if _, err := srv.Bus.Call(context.Background(), aiCfg, "mediawarp.update", json.RawMessage(aiMwPatch)); err == nil || !strings.Contains(err.Error(), "安全保护") {
 		t.Fatalf("expected AI privileged mediawarp.update rejected explicitly, got err=%v", err)
 	}
-	if _, err := srv.Bus.Call(context.Background(), aiCfg, "mediawarp.update", json.RawMessage(`{"ttl":"2h"}`)); err != nil {
-		t.Fatalf("expected safe mediawarp.update(ttl) allowed for AI, got err=%v", err)
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "mediawarp.update", json.RawMessage(`{"prewarm":true}`)); err != nil {
+		t.Fatalf("expected safe mediawarp.update(prewarm) allowed for AI, got err=%v", err)
 	}
 	mwAfter, _ := db.GetMediaWarpSettings()
-	if mwAfter.ProxyPort != 8097 || mwAfter.ProxyUpstream != mw.ProxyUpstream || mwAfter.TTL != "2h" {
+	if mwAfter.ProxyPort != 8097 || mwAfter.ProxyUpstream != mw.ProxyUpstream || mwAfter.TTL != mw.TTL || !mwAfter.Prewarm {
 		t.Fatalf("mediawarp.update privilege enforcement mismatch: %+v", mwAfter)
 	}
 

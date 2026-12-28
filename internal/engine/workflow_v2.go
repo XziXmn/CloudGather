@@ -662,7 +662,7 @@ func (r *Runner) executeWorkflowV2(
 			}
 			scopeKey := p.ID
 			if strmNodeCount > 1 && strings.TrimSpace(node.ID) != "" {
-				scopeKey = p.ID + "_" + strings.TrimSpace(node.ID)
+				scopeKey = p.ID + "::" + strings.TrimSpace(node.ID)
 			}
 			stateBaseDir := ""
 			if scopePrefix != "" && dstSt.DriverType == "local" && dstSt.Config.RootPath != "" {

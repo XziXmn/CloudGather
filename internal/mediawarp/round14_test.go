@@ -108,13 +108,13 @@ func TestRound14MediaWarpDeepFixes(t *testing.T) {
 		t.Fatalf("expected subpath image cached (1 upstream hit), got %d", imgHits.Load())
 	}
 
-	// PlaybackInfo retains /emby prefix in DirectStreamUrl
+	// PlaybackInfo strips upstream base path (/emby) so client-side DirectStreamUrl does not double-prefix on reverse proxy return.
 	pbReq := httptest.NewRequest(http.MethodGet, "/Items/101/PlaybackInfo", nil)
 	pbReq.RemoteAddr = "127.0.0.1:1234"
 	pbRec := httptest.NewRecorder()
 	h.ServeHTTP(pbRec, pbReq)
-	if !strings.Contains(pbRec.Body.String(), "/emby/Videos/101/stream") {
-		t.Fatalf("expected /emby prefix preserved in DirectStreamUrl, got %s", pbRec.Body.String())
+	if !strings.Contains(pbRec.Body.String(), "/Videos/101/stream") || strings.Contains(pbRec.Body.String(), "/emby/Videos/101/stream") {
+		t.Fatalf("expected stripped client-side DirectStreamUrl without duplicated /emby prefix, got %s", pbRec.Body.String())
 	}
 
 	// HEAD video stream passes through (no 302 hijack); GET triggers 302.
