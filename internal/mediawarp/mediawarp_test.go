@@ -1521,3 +1521,130 @@ func TestNASRound7SubtitleNamespaceFallbackDiskCacheAndPathSign(t *testing.T) {
 		t.Fatalf("expected 403 when X-Forwarded-For present even on loopback, got %d", recXFF.Code)
 	}
 }
+
+func TestRound5MediaWarpUpstreamAlignment(t *testing.T) {
+	dir := t.TempDir()
+	strmFile := filepath.Join(dir, "R5.strm")
+	isoStrm := filepath.Join(dir, "Disc.iso.strm")
+	_ = os.WriteFile(strmFile, []byte("https://cdn.example/r5.mkv"), 0o644)
+	_ = os.WriteFile(isoStrm, []byte("https://cdn.example/disc.iso"), 0o644)
+
+	var sawIfNoneMatch atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "PlaybackInfo"):
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "/Items/iso1/") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"MediaSources": []map[string]any{
+						{"Id": "mediasource_iso", "Path": isoStrm, "SupportsTranscoding": true},
+						{"Id": "live1", "Path": "http://iptv.local/live.m3u8", "IsInfiniteStream": true, "SupportsTranscoding": true},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{
+					{
+						"Id": "mediasource_77", "Path": strmFile,
+						"MediaStreams": []map[string]any{
+							{"Type": "Subtitle", "IsExternal": false, "DeliveryMethod": "External", "Codec": "srt", "DeliveryUrl": "/Videos/77/ms77/Subtitles/1/0/Stream.srt"},
+						},
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/Users/u1/Items/88"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": "88", "MediaSources": []map[string]any{{"Id": "ms88", "Path": strmFile}}})
+		case strings.HasSuffix(r.URL.Path, "/plugin.js"):
+			if r.Header.Get("If-None-Match") != "" {
+				sawIfNoneMatch.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("/* emby plugin.js */"))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer up.Close()
+
+	db, _ := store.Open(filepath.Join(dir, "r5.db"))
+	defer db.Close()
+	svc := NewService(db)
+	mw := store.DefaultMediaWarpSettings()
+	mw.LanBypass = true
+	mw.ForceDirectPlay = true
+	mw.DisableTranscode = true
+	mw.InfuseIsoFix = true
+	mw.SubtitleTranscodeEnabled = true
+	mw.SubtitleRewritePlaybackInfo = true
+	mw.SubtitleSRT2ASS = true
+	mw.Prewarm = false
+	u, _ := url.Parse(up.URL)
+	h := svc.NewProxyHandler(u, mw)
+
+	// 1. plugin.js clears If-None-Match and appends CORS prototype patch
+	jsReq := httptest.NewRequest(http.MethodGet, "/emby/web/modules/htmlvideoplayer/plugin.js", nil)
+	jsReq.Header.Set("If-None-Match", `"etag-1"`)
+	jsRec := httptest.NewRecorder()
+	h.ServeHTTP(jsRec, jsReq)
+	if jsRec.Code != 200 || sawIfNoneMatch.Load() || !strings.Contains(jsRec.Body.String(), "getCrossOriginValue") {
+		t.Fatalf("plugin.js patch failed: code=%d inm=%v body=%s", jsRec.Code, sawIfNoneMatch.Load(), jsRec.Body.String())
+	}
+
+	// 2. Cache-miss upstream lookup + lowercase mediasourceid + /universal route
+	uniReq := httptest.NewRequest(http.MethodGet, "/emby/Videos/77/universal?mediasourceid=77", nil)
+	uniReq.RemoteAddr = "127.0.0.1:1234"
+	uniRec := httptest.NewRecorder()
+	h.ServeHTTP(uniRec, uniReq)
+	if uniRec.Code != http.StatusFound || uniRec.Header().Get("Location") != "https://cdn.example/r5.mkv" {
+		t.Fatalf("expected 302 via upstream fallback lookup on /universal, got %d loc=%q", uniRec.Code, uniRec.Header().Get("Location"))
+	}
+
+	// 3. PlaybackInfo skips IsInfiniteStream, keeps .iso suffix, rewrites extracted internal subtitle
+	pbRec := httptest.NewRecorder()
+	h.ServeHTTP(pbRec, httptest.NewRequest(http.MethodGet, "/emby/Items/iso1/PlaybackInfo", nil))
+	var pb map[string]any
+	_ = json.Unmarshal(pbRec.Body.Bytes(), &pb)
+	srcs := pb["MediaSources"].([]any)
+	isoMS := srcs[0].(map[string]any)
+	liveMS := srcs[1].(map[string]any)
+	if dsu, _ := isoMS["DirectStreamUrl"].(string); !strings.Contains(dsu, "/stream.iso?") {
+		t.Fatalf("expected ISO DirectStreamUrl to preserve .iso suffix, got %q", dsu)
+	}
+	if liveMS["SupportsTranscoding"] != true {
+		t.Fatalf("IsInfiniteStream live source must NOT have transcoding disabled: %+v", liveMS)
+	}
+	pbSubRec := httptest.NewRecorder()
+	h.ServeHTTP(pbSubRec, httptest.NewRequest(http.MethodGet, "/emby/Items/77/PlaybackInfo", nil))
+	if !strings.Contains(pbSubRec.Body.String(), "Stream.ass") {
+		t.Fatalf("expected DeliveryMethod=External subtitle rewritten to Stream.ass, got %s", pbSubRec.Body.String())
+	}
+
+	// 4. Detail endpoint populates msPaths
+	detRec := httptest.NewRecorder()
+	h.ServeHTTP(detRec, httptest.NewRequest(http.MethodGet, "/emby/Users/u1/Items/88", nil))
+	ns := mediaWarpNamespace(u)
+	if got := svc.lookupMediaSource(ns+"|88|ms88", ns+"|ms88"); got != strmFile {
+		t.Fatalf("expected detail endpoint to populate msPaths, got %q", got)
+	}
+
+	// 5. proxyInstanceSig reflects BaseURL/TTL/SignSecret changes; InvalidateStorage clears redirCache
+	inst := store.ProxyInstance{ID: "p1", Bind: "0.0.0.0", Port: 8097, Upstream: up.URL, Enabled: true}
+	sig1 := proxyInstanceSig(inst, mw)
+	mw2 := mw
+	mw2.BaseURL = "https://other.example"
+	if proxyInstanceSig(inst, mw2) == sig1 {
+		t.Fatalf("proxyInstanceSig must change when BaseURL changes")
+	}
+	svc.redirMu.Lock()
+	svc.redirCache["k"] = cacheItem{url: "https://x", expiresAt: time.Now().Add(time.Minute)}
+	svc.redirMu.Unlock()
+	svc.InvalidateStorage("any")
+	svc.redirMu.RLock()
+	left := len(svc.redirCache)
+	svc.redirMu.RUnlock()
+	if left != 0 {
+		t.Fatalf("expected InvalidateStorage to clear redirCache, left=%d", left)
+	}
+}
