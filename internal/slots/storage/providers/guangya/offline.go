@@ -202,7 +202,14 @@ func (g *Driver) queryOfflineTasks(ctx context.Context, taskIDs []string, page, 
 			UpdatedAt: ut,
 		})
 	}
-	hasMore := len(resp.Data.List) > 0 && (resp.Data.Cursor != "" || (resp.Data.Total > 0 && (page+1)*pageSize < resp.Data.Total))
+	hasMore := false
+	if len(resp.Data.List) > 0 {
+		if resp.Data.Total > 0 {
+			hasMore = (page+1)*pageSize < resp.Data.Total
+		} else {
+			hasMore = len(resp.Data.List) >= pageSize
+		}
+	}
 	return out, hasMore, nil
 }
 

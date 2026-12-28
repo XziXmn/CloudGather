@@ -488,10 +488,11 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 					TaskID string `json:"taskId"`
 				} `json:"data"`
 			}
-			if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+			var delCode int
+			if err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
 				"fileIds": []string{oldFileID},
-			}, &delOut); err != nil {
-				if ctx.Err() == nil {
+			}, &delOut, &delCode, false); err != nil {
+				if ctx.Err() == nil && delCode != 0 {
 					cleanupTempFile()
 				}
 				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
@@ -586,7 +587,11 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/check_can_flash_upload", map[string]any{
 			"taskId": taskID,
 			"gcid":   gcidHex,
-		}, &flashResp); err == nil && flashResp.Data.CanFlashUpload {
+		}, &flashResp); err != nil {
+			cleanupZombie()
+			return storage.Entry{}, fmt.Errorf("光鸭 GCID 秒传探测失败（已中止上传避免消耗实传额度）：%w", err)
+		}
+		if flashResp.Data.CanFlashUpload {
 			fid, werr := g.waitUploadFileID(ctx, taskID)
 			if werr != nil || strings.TrimSpace(fid) == "" {
 				cleanupZombie()

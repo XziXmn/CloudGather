@@ -256,8 +256,10 @@ func parseRapidManifestDepth(raw string, depth int) ([]RapidFileEntry, error) {
 			is123Scheme = true
 		} else if strings.HasPrefix(lowLn, "pan123://") {
 			ln = ln[len("pan123://"):]
+			is123Scheme = true
 		} else if strings.HasPrefix(lowLn, "123fastlink://") {
 			ln = ln[len("123fastlink://"):]
+			is123Scheme = true
 		}
 		// Strip trailing ?s3_key_flag query on 123://name|size|md5?flag links ONLY after the last '|' segment.
 		if is123Scheme {

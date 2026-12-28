@@ -54,7 +54,10 @@ func (p *Driver) readWebTokenLocked() string {
 	if tok := strings.TrimSpace(p.webAuthToken); tok != "" {
 		return tok
 	}
-	return strings.TrimSpace(p.token)
+	if p.authMode == "web" {
+		return strings.TrimSpace(p.token)
+	}
+	return ""
 }
 
 func (p *Driver) webOrigin() string {
@@ -525,6 +528,9 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 			if lu, lerr := url.Parse(loc); lerr == nil && res.Request != nil && res.Request.URL != nil {
 				loc = res.Request.URL.ResolveReference(lu).String()
 			}
+			if lu, lerr := url.Parse(loc); lerr != nil || (lu.Scheme != "http" && lu.Scheme != "https") {
+				return "", 0, fmt.Errorf("123 云盘直链重定向协议非法：%s", loc)
+			}
 			return loc, computeSignedURLTTL(loc, 20*time.Minute), nil
 		}
 	} else if res.StatusCode < 300 && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "json") {
@@ -535,22 +541,23 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 			} `json:"data"`
 		}
 		if json.Unmarshal(rawBody, &redirResp) == nil && redirResp.Data.RedirectURL != "" {
-			return redirResp.Data.RedirectURL, computeSignedURLTTL(redirResp.Data.RedirectURL, 20*time.Minute), nil
+			rurl := strings.TrimSpace(redirResp.Data.RedirectURL)
+			if ru, rerr := url.Parse(rurl); rerr != nil || (ru.Scheme != "http" && ru.Scheme != "https") {
+				return "", 0, fmt.Errorf("123 云盘直链返回协议非法：%s", rurl)
+			}
+			return rurl, computeSignedURLTTL(rurl, 20*time.Minute), nil
 		}
 	}
 	return target, computeSignedURLTTL(target, 15*time.Minute), nil
 }
 
 // computeSignedURLTTL inspects common CDN expiration parameters (t/e/expires/X-Amz-Expires/auth_key)
-// and subtracts a 60s safety margin, bounded to [30s, 20m].
+// and subtracts a 60s safety margin, returning 0 if already expired/imminent or clamped to max 20m.
 func computeSignedURLTTL(rawURL string, fallback time.Duration) time.Duration {
-	const (
-		minTTL = 30 * time.Second
-		maxTTL = 20 * time.Minute
-	)
+	const maxTTL = 20 * time.Minute
 	clamp := func(d time.Duration) time.Duration {
-		if d < minTTL {
-			return minTTL
+		if d <= 0 {
+			return 0
 		}
 		if d > maxTTL {
 			return maxTTL

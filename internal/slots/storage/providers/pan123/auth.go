@@ -333,7 +333,7 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if out.Data.LoginStatus == 3 {
 		tok, notBound, emptyCode, err := exchangeWechatQRToken(ctx, hc, loginBase, uniID)
 		if err != nil {
-			return &storage.QRPollResult{Status: "failed", Message: err.Error()}, nil
+			return nil, err
 		}
 		if notBound {
 			return &storage.QRPollResult{

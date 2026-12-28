@@ -88,10 +88,15 @@ func isIdempotentPan123Endpoint(method, endpoint string) bool {
 		return true
 	}
 	low := strings.ToLower(endpoint)
+	if strings.Contains(low, "copy/async/result") {
+		return true
+	}
 	for _, nonIdemp := range []string{
 		"mkdir", "offline/download", "offline_download/task/submit",
+		"offline_download/task/delete",
 		"copy/async", "upload_request", "upload_complete",
 		"file/delete", "file/trash", "file/create",
+		"file/rename", "file/name", "file/move", "file/mod_pid",
 	} {
 		if strings.Contains(low, nonIdemp) {
 			return false
@@ -289,6 +294,9 @@ func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 	expTime := time.Now().Add(2 * time.Hour)
 	if ns := storage.ParseAnyTimeNs(out.Data.ExpiredAt); ns > 0 {
 		expTime = time.Unix(0, ns).Add(-5 * time.Minute)
+		if minExp := time.Now().Add(10 * time.Second); expTime.Before(minExp) {
+			expTime = minExp
+		}
 	}
 	p.mu.Lock()
 	p.token = out.Data.AccessToken
@@ -887,10 +895,10 @@ func (p *Driver) WriteStream(ctx context.Context, relPath string, size int64, r 
 }
 
 func (p *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	fileID = strings.TrimPrefix(strings.TrimSpace(fileID), "p123_")
 	if p.authMode == "web" {
 		return p.webResolveDirectURL(ctx, relPath, fileID)
 	}
-	fileID = strings.TrimPrefix(strings.TrimSpace(fileID), "p123_")
 	if fileID == "" && relPath != "" {
 		st, err := p.Stat(ctx, relPath)
 		if err != nil {

@@ -365,7 +365,7 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 				}
 			}
 			nxt := strings.TrimSpace(string(resp.Data.Next))
-			if len(resp.Data.InfoList) == 0 || nxt == "" || nxt == "-1" || seenNext[nxt] {
+			if len(resp.Data.InfoList) == 0 || nxt == "" || nxt == "0" || nxt == "-1" || seenNext[nxt] {
 				if opts.MaxDepth == 0 {
 					out.NextCursor = ""
 				}
@@ -453,7 +453,7 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		}
 		var out storage.ShareSaveResult
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-			return storage.ShareSaveResult{SavedCount: len(fileIDs), Completed: true}, nil
+			return storage.ShareSaveResult{}, fmt.Errorf("外部 123 转存适配器返回非 JSON 响应（HTTP %d）：%w", resp.StatusCode, err)
 		}
 		return out, nil
 	}

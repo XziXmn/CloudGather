@@ -201,6 +201,9 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	case "access_denied":
 		return &storage.QRPollResult{Status: "cancelled", Message: "已取消登录授权"}, nil
 	default:
+		if strings.TrimSpace(out.Error) == "" && (code == http.StatusTooManyRequests || code >= 500) {
+			return nil, fmt.Errorf("光鸭扫码轮询暂时失败（HTTP %d）", code)
+		}
 		msg := strings.TrimSpace(out.ErrorDesc)
 		if msg == "" {
 			msg = strings.TrimSpace(out.Error)
