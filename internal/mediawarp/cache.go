@@ -407,9 +407,8 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 
 	if diskEnabled && diskDir != "" {
 		fp := c.diskPathFor(diskDir, key)
-		c.diskMu.Lock()
+		// L2 files are written via atomic rename, so ReadFile runs lock-free.
 		raw, err := os.ReadFile(fp)
-		c.diskMu.Unlock()
 		if err == nil {
 			resp, derr := decodeDiskCache(raw)
 			if derr != nil || !now.Before(resp.ExpiresAt) {
@@ -429,9 +428,7 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 				}
 				c.diskMu.Unlock()
 			} else if c.epoch.Load() == startEpoch {
-				c.diskMu.Lock()
 				_ = os.Chtimes(fp, now, now)
-				c.diskMu.Unlock()
 				c.mu.Lock()
 				if c.epoch.Load() == startEpoch {
 					c.putMemLocked(key, resp)
@@ -513,9 +510,26 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return
 	}
+	// Create and write temp file outside diskMu to avoid stalling concurrent L2 commits.
+	tmp, err := os.CreateTemp(parent, ".mw-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+
 	c.diskMu.Lock()
 	if c.epoch.Load() != startEpoch {
 		c.diskMu.Unlock()
+		_ = os.Remove(tmpPath)
 		return
 	}
 	var oldSize int64
@@ -523,23 +537,6 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	if info, serr := os.Stat(fp); serr == nil {
 		oldSize = info.Size()
 		existed = true
-	}
-	tmp, err := os.CreateTemp(parent, ".mw-*.tmp")
-	if err != nil {
-		c.diskMu.Unlock()
-		return
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		c.diskMu.Unlock()
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		c.diskMu.Unlock()
-		return
 	}
 	if err := os.Rename(tmpPath, fp); err != nil {
 		// Windows fallback when destination already exists.
@@ -549,8 +546,8 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 			oldSize = 0
 		}
 		if rerr := os.Rename(tmpPath, fp); rerr != nil {
-			_ = os.Remove(tmpPath)
 			c.diskMu.Unlock()
+			_ = os.Remove(tmpPath)
 			return
 		}
 	}
@@ -683,7 +680,7 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		}
 	}
 
-	// Phase 2: brief diskMu hold only to remove unchanged expired/LRU entries and update counters.
+	// Phase 2: brief diskMu hold only to remove unchanged expired/LRU entries and apply delta.
 	c.diskMu.Lock()
 	defer c.diskMu.Unlock()
 	if c.epoch.Load() != startEpoch {
@@ -696,26 +693,27 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		}
 		return os.Remove(f.path) == nil
 	}
+	var removedBytes, removedCount int64
 	for _, f := range expired {
-		_ = removeIfUnchanged(f)
+		if removeIfUnchanged(f) {
+			removedBytes += f.size
+			removedCount++
+		}
 	}
+	curBytes := totalBytes
 	for _, f := range toEvict {
-		if totalBytes <= target {
+		if curBytes <= target {
 			break
 		}
 		if removeIfUnchanged(f) {
-			totalBytes -= f.size
-			totalCount--
+			curBytes -= f.size
+			removedBytes += f.size
+			removedCount++
 		}
 	}
-	if totalBytes < 0 {
-		totalBytes = 0
+	if removedBytes > 0 || removedCount > 0 {
+		c.addDiskDelta(-removedBytes, -removedCount)
 	}
-	if totalCount < 0 {
-		totalCount = 0
-	}
-	c.diskBytes.Store(totalBytes)
-	c.diskEntries.Store(totalCount)
 }
 
 // Clear wipes both L1 memory and L2 disk entries (including orphaned .mw-*.tmp files).

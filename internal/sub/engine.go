@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"sort"
 	"strings"
@@ -63,22 +64,30 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 	}
 	e.notifyFn = func(ctx context.Context, ev notify.Event) {
 		sys, _ := db.GetSystemSettings()
-		_ = notify.Send(ctx, notify.Config{
+		if errs := notify.Send(ctx, notify.Config{
 			WebhookURL: sys.NotifyWebhookURL,
 			MuseURL:    sys.NotifyMuseURL,
 			MuseChatID: sys.NotifyMuseChatID,
 			TGBotToken: sys.NotifyTGBotToken,
 			TGChatID:   sys.NotifyTGChatID,
 			ProxyURL:   sys.ProxyURL,
-		}, ev)
+		}, ev); len(errs) > 0 {
+			for _, err := range errs {
+				log.Printf("notify.Send warning (%s): %v", ev.Type, err)
+			}
+		}
 	}
 	tgProv := NewTGSearchProvider(db)
 	hgProv := NewHgemeProvider(db, func(reason string, cooldown time.Duration) {
-		e.notifyFn(context.Background(), notify.Event{
-			Type:  "anti_bot_trip",
-			Title: "hgeme 触发反爬保护已熔断",
-			Items: []string{reason, fmt.Sprintf("冷却时间：%s", cooldown)},
-		})
+		go func() {
+			nctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			e.notifyFn(nctx, notify.Event{
+				Type:  "anti_bot_trip",
+				Title: "hgeme 触发反爬保护已熔断",
+				Items: []string{reason, fmt.Sprintf("冷却时间：%s", cooldown)},
+			})
+		}()
 	})
 	e.providers = []SearchProvider{tgProv, hgProv}
 	return e

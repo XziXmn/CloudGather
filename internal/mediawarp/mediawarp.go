@@ -713,7 +713,15 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 	}
 	finalTarget := parsedTarget.String()
 	if mw.StrmFinalURL {
-		followed, _ := s.followFinalRedirectWithUA(r.Context(), finalTarget, strings.TrimSpace(r.UserAgent()))
+		followed, stale := s.followFinalRedirectWithUA(r.Context(), finalTarget, strings.TrimSpace(r.UserAgent()))
+		if stale {
+			s.cacheMu.Lock()
+			delete(s.cache, directLinkCacheKey(storageID, relPath, fileID))
+			s.cacheMu.Unlock()
+			if u2, err2 := s.resolveCachedURL(r.Context(), storageID, relPath, fileID); err2 == nil && u2 != "" {
+				followed, _ = s.followFinalRedirectWithUA(r.Context(), u2, strings.TrimSpace(r.UserAgent()))
+			}
+		}
 		if fu, ferr := url.Parse(followed); ferr == nil && (fu.Scheme == "http" || fu.Scheme == "https") && fu.Host != "" && !strings.ContainsAny(followed, "\r\n") {
 			finalTarget = fu.String()
 		}
@@ -740,27 +748,12 @@ func (s *Service) InvalidateStorage(storageID string) {
 // makeTokenPersistFunc persists refreshed cloud tokens back to SQLite during 302 playback.
 func (s *Service) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
 	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
-		cur, err := s.db.GetStorage(storageID, true)
-		if err != nil {
-			return err
-		}
-		if accessToken != "" {
-			cur.Config.Token = accessToken
-		}
-		if refreshToken != "" || len(extraPatch) > 0 {
-			if cur.Config.Extra == nil {
-				cur.Config.Extra = make(map[string]any)
-			}
-			if refreshToken != "" {
-				cur.Config.Extra["refresh_token"] = refreshToken
-			}
-			for k, v := range extraPatch {
-				cur.Config.Extra[k] = v
-			}
-		}
-		_, err = s.db.SaveStorage(cur)
-		return err
+		return s.db.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch)
 	}
+}
+
+func directLinkCacheKey(storageID, relPath, fileID string) string {
+	return storageID + "\x00" + fileID + "\x00" + path.Clean("/"+strings.TrimPrefix(relPath, "/"))
 }
 
 func (s *Service) resolveCachedURLWithMeta(ctx context.Context, storageID, relPath, fileID string) (string, string, string, error) {
@@ -773,7 +766,7 @@ func (s *Service) resolveCachedURLWithMeta(ctx context.Context, storageID, relPa
 }
 
 func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, fileID string) (string, error) {
-	key := storageID + "\x00" + fileID + "\x00" + path.Clean("/"+strings.TrimPrefix(relPath, "/"))
+	key := directLinkCacheKey(storageID, relPath, fileID)
 	s.cacheMu.RLock()
 	if item, ok := s.cache[key]; ok && time.Now().Before(item.expiresAt) {
 		s.cacheMu.RUnlock()
@@ -845,11 +838,11 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 /* ---------------- MediaWarp Reverse Proxy ---------------- */
 
 // SyncProxy starts, stops, or restarts all configured playback reverse-proxy instances.
-// Reads the latest DB configuration while holding proxyLifeMu so concurrent reloads never race.
+// Holds proxyLifeMu across DB read and lifecycle transition so concurrent reloads never TOCTOU race.
 func (s *Service) SyncProxy() error {
 	s.proxyLifeMu.Lock()
+	defer s.proxyLifeMu.Unlock()
 	mw, err := s.db.GetMediaWarpSettings()
-	s.proxyLifeMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -862,16 +855,16 @@ func (s *Service) SyncProxy() error {
 			}
 		}
 		if !anyEnabled {
-			s.StopProxy()
+			s.stopProxyLocked()
 			return nil
 		}
-		return s.StartProxy(mw)
+		return s.startProxyLocked(mw)
 	}
 	if !mw.ProxyEnabled {
-		s.StopProxy()
+		s.stopProxyLocked()
 		return nil
 	}
-	return s.StartProxy(mw)
+	return s.startProxyLocked(mw)
 }
 
 func (s *Service) resolveProxyInstances(mw store.MediaWarpSettings) []store.ProxyInstance {
@@ -938,6 +931,7 @@ func proxyInstanceSig(inst store.ProxyInstance, mw store.MediaWarpSettings) stri
 		Upstream         string
 		ServerType       string
 		Enabled          bool
+		MWEnabled        bool
 		BaseURL          string
 		TTL              string
 		LinkMode         string
@@ -963,7 +957,7 @@ func proxyInstanceSig(inst store.ProxyInstance, mw store.MediaWarpSettings) stri
 		SubStyle         []string
 		Mappings         []store.PathMapping
 	}{
-		inst.Bind, inst.Port, strings.TrimSpace(inst.Upstream), inst.ServerType, inst.Enabled,
+		inst.Bind, inst.Port, strings.TrimSpace(inst.Upstream), inst.ServerType, inst.Enabled, mw.Enabled,
 		strings.TrimSpace(mw.BaseURL), strings.TrimSpace(mw.TTL), strings.TrimSpace(mw.LinkMode),
 		base64.RawURLEncoding.EncodeToString(secretSum[:8]),
 		mw.LanBypass, mw.SignEnabled, mw.StrmFinalURL, mw.DisableTranscode, mw.ForceDirectPlay,
@@ -999,13 +993,14 @@ func shutdownServersParallel(servers []*http.Server) {
 }
 
 func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
-	s.ConfigureCaches(mw)
-	instances := s.resolveProxyInstances(mw)
-
-	// Serialize proxy lifecycle transitions cleanly without blocking Stats().
-	// Perform incremental diff reload: unchanged running instances stay online with zero downtime.
 	s.proxyLifeMu.Lock()
 	defer s.proxyLifeMu.Unlock()
+	return s.startProxyLocked(mw)
+}
+
+func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
+	s.ConfigureCaches(mw)
+	instances := s.resolveProxyInstances(mw)
 
 	desired := make(map[string]store.ProxyInstance, len(instances))
 	desiredSigs := make(map[string]string, len(instances))
@@ -1140,6 +1135,8 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 		srv := &http.Server{
 			Handler:           s.NewProxyHandler(target, mw),
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       90 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		}
 		actualAddr := ln.Addr().String()
 		st.ListenAddr = actualAddr
@@ -1178,6 +1175,10 @@ func (s *Service) StartProxy(mw store.MediaWarpSettings) error {
 func (s *Service) StopProxy() {
 	s.proxyLifeMu.Lock()
 	defer s.proxyLifeMu.Unlock()
+	s.stopProxyLocked()
+}
+
+func (s *Service) stopProxyLocked() {
 	s.proxyMu.Lock()
 	oldServers := make([]*http.Server, 0, len(s.proxyServers))
 	for _, srv := range s.proxyServers {
@@ -1448,21 +1449,22 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			return
 		}
 		isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
+		reqPath := stripTargetPath(r.URL.Path, target.Path)
 		// 1. Poster / image L1+L2 cache (Emby, Jellyfin, FNTV)
-		if isReadMethod && mw.ImageCacheEnabled && !hasDotDotSegment(r.URL.Path) && (reEmbyImage.MatchString(r.URL.Path) || reFNTVImage.MatchString(r.URL.Path)) {
+		if isReadMethod && mw.ImageCacheEnabled && !hasDotDotSegment(reqPath) && (reEmbyImage.MatchString(reqPath) || reFNTVImage.MatchString(reqPath)) {
 			s.handleCachedImage(w, r, target, rp, mw)
 			return
 		}
 		// 2. Subtitle cache & dynamic SRT/VTT -> ASS transcoding (Emby, Jellyfin, FNTV)
 		// Note: subtitle listing endpoint (/subtitles) is NOT cached so newly added subtitles appear immediately.
-		if isReadMethod && (reEmbySubtitle.MatchString(r.URL.Path) || reFNTVSubtitle.MatchString(r.URL.Path)) {
+		if isReadMethod && (reEmbySubtitle.MatchString(reqPath) || reFNTVSubtitle.MatchString(reqPath)) {
 			if mw.SubtitleCacheEnabled || mw.SubtitleTranscodeEnabled {
 				s.handleSubtitle(w, r, target, rp, mw)
 				return
 			}
 		}
-		// 3. 302 hijack ONLY for GET/HEAD with verified media server credentials or trusted direct LAN bypass.
-		isStreamReq := isReadMethod && (reEmbyStream.MatchString(r.URL.Path) || reEmbyDownload.MatchString(r.URL.Path) || strings.Contains(strings.ToLower(r.URL.Path), "/library/parts/"))
+		// 3. 302 hijack ONLY for GET (never HEAD) with verified media server credentials or trusted direct LAN bypass.
+		isStreamReq := r.Method == http.MethodGet && (reEmbyStream.MatchString(reqPath) || reEmbyDownload.MatchString(reqPath) || strings.Contains(strings.ToLower(reqPath), "/library/parts/"))
 		lanOK := mw.LanBypass && directLAN
 		credOK := false
 		if isStreamReq && !lanOK && hasMediaServerCredential(r) {
@@ -1470,7 +1472,7 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		}
 		if isStreamReq && (lanOK || credOK) {
 			msID := queryParamFold(r.URL.Query(), "MediaSourceId")
-			itemID := extractVideoItemID(r.URL.Path)
+			itemID := extractVideoItemID(reqPath)
 			var candidate string
 			if msID != "" {
 				candidate = s.lookupMediaSource(ns+"|"+itemID+"|"+msID, ns+"|"+msID)
@@ -1661,10 +1663,7 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 		return
 	}
 	ttl := ParseCacheDuration(mw.ImageCacheTTL, 72*time.Hour)
-	credTag := "anon"
-	if hasMediaServerCredential(r) {
-		credTag = "auth"
-	}
+	credTag := credCacheTag(r)
 	val, err, _ := s.cacheSF.Do("img|"+credTag+"|"+cacheKey, func() (any, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -1740,11 +1739,9 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	}
 
 	ttl := ParseCacheDuration(mw.SubtitleCacheTTL, 2*time.Hour)
-	credTag := "anon"
-	if hasMediaServerCredential(r) {
-		credTag = "auth"
-	}
+	credTag := credCacheTag(r)
 	sfKey := "sub|" + credTag + "|" + cacheKey
+	wantASS := strings.HasSuffix(strings.ToLower(r.URL.Path), ".ass")
 
 	load := func() (*CachedResponse, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1785,6 +1782,9 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 				hdr.Set("X-Cirro-Cache", "BYPASS")
 			}
 		}
+		if transcodeSkipped && wantASS {
+			return nil, errSubtitleTranscodeBusy
+		}
 		item := &CachedResponse{
 			StatusCode: upResp.StatusCode,
 			Header:     hdr,
@@ -1813,6 +1813,12 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		item, err = load()
 	}
 	if err != nil {
+		if err == errSubtitleTranscodeBusy {
+			w.Header().Set("X-Cirro-Cache", "BYPASS")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "subtitle transcoder busy, retry shortly", http.StatusServiceUnavailable)
+			return
+		}
 		if err == errUpstreamTooLarge {
 			r.URL.Path = upPath
 			r.URL.RawQuery = upQuery
@@ -1824,10 +1830,29 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		return
 	}
 	hdrState := "BYPASS"
-	if mw.SubtitleCacheEnabled {
+	if item.Header.Get("X-Cirro-Cache") == "BYPASS" {
+		hdrState = "BYPASS"
+	} else if mw.SubtitleCacheEnabled {
 		hdrState = "MISS"
 	}
 	writeCachedHTTPResponse(w, r, item, hdrState)
+}
+
+var errSubtitleTranscodeBusy = errors.New("subtitle transcode busy")
+
+func credCacheTag(r *http.Request) string {
+	if !hasMediaServerCredential(r) {
+		return "anon"
+	}
+	raw := strings.Join([]string{
+		r.Header.Get("X-Emby-Token"),
+		r.Header.Get("X-MediaBrowser-Token"),
+		r.Header.Get("Authorization"),
+		queryParamFold(r.URL.Query(), "api_key"),
+		queryParamFold(r.URL.Query(), "X-Plex-Token"),
+	}, "\x00")
+	sum := sha256.Sum256([]byte(raw))
+	return "u_" + base64.RawURLEncoding.EncodeToString(sum[:8])
 }
 
 func hasDotDotSegment(urlPath string) bool {
@@ -1977,6 +2002,47 @@ func extractVideoItemID(urlPath string) string {
 	return ""
 }
 
+// InvalidateOwnPlayURLCache clears cached direct-link and redirect entries corresponding to a local /play/ URL.
+func (s *Service) InvalidateOwnPlayURLCache(rawURL string, mw store.MediaWarpSettings) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	effPath := u.Path
+	if idx := strings.Index(effPath, "/play/"); idx >= 0 {
+		effPath = effPath[idx:]
+	}
+	if strings.HasPrefix(effPath, "/play/s/") {
+		segs := strings.SplitN(strings.TrimPrefix(effPath, "/play/s/"), "/", 4)
+		if len(segs) == 4 && (segs[2] == "id" || segs[2] == "path") {
+			effPath = "/play/" + segs[2] + "/" + segs[3]
+			if segs[2] == "id" {
+				if parts := strings.SplitN(segs[3], "/", 3); len(parts) >= 2 {
+					effPath = "/play/id/" + parts[0] + "/" + parts[1]
+				}
+			}
+		}
+	}
+	effPath = path.Clean(effPath)
+	var key string
+	if strings.HasPrefix(effPath, "/play/id/") {
+		parts := strings.SplitN(strings.TrimPrefix(effPath, "/play/id/"), "/", 3)
+		if len(parts) >= 2 {
+			key = directLinkCacheKey(parts[0], "", parts[1])
+		}
+	} else if strings.HasPrefix(effPath, "/play/path/") {
+		parts := strings.SplitN(strings.TrimPrefix(effPath, "/play/path/"), "/", 2)
+		if len(parts) == 2 {
+			key = directLinkCacheKey(parts[0], "/"+parts[1], "")
+		}
+	}
+	if key != "" {
+		s.cacheMu.Lock()
+		delete(s.cache, key)
+		s.cacheMu.Unlock()
+	}
+}
+
 func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store.MediaWarpSettings) (string, bool) {
 	if !mw.Enabled {
 		return "", false
@@ -2077,6 +2143,11 @@ func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string
 	return u
 }
 
+type finalRedirectResult struct {
+	url   string
+	stale bool
+}
+
 func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientUA string) (string, bool) {
 	uaKey := strings.TrimSpace(clientUA)
 	if len(uaKey) > 120 {
@@ -2091,8 +2162,8 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 	}
 	s.redirMu.RUnlock()
 
-	stale := false
 	val, _, _ := s.redirSF.Do(cacheKey, func() (any, error) {
+		localStale := false
 		lastSafe := rawURL
 		cur := rawURL
 		visited := map[string]bool{cur: true}
@@ -2120,7 +2191,7 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 			}
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
-				stale = true
+				localStale = true
 				break
 			}
 			lastSafe = cur
@@ -2150,7 +2221,7 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 			}
 			break
 		}
-		if lastSafe != rawURL && !stale {
+		if lastSafe != rawURL && !localStale {
 			s.redirMu.Lock()
 			if len(s.redirCache) >= 2048 {
 				s.redirCache = make(map[string]cacheItem)
@@ -2158,12 +2229,12 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 			s.redirCache[cacheKey] = cacheItem{url: lastSafe, expiresAt: time.Now().Add(finalRedirectTTL)}
 			s.redirMu.Unlock()
 		}
-		return lastSafe, nil
+		return finalRedirectResult{url: lastSafe, stale: localStale}, nil
 	})
-	if str, ok := val.(string); ok {
-		return str, stale
+	if res, ok := val.(finalRedirectResult); ok {
+		return res.url, res.stale
 	}
-	return rawURL, stale
+	return rawURL, false
 }
 
 func readSafeStrmFirstLine(mediaPath string) (string, bool) {
@@ -2205,7 +2276,13 @@ func (s *Service) resolveStreamRedirectWithUA(ctx context.Context, mediaPath str
 				if strings.Contains(line, "/play/") {
 					if target, ok := s.resolveOwnPlayURL(ctx, line, mw); ok {
 						if mw.StrmFinalURL {
-							u, _ := s.followFinalRedirectWithUA(ctx, target, clientUA)
+							u, stale := s.followFinalRedirectWithUA(ctx, target, clientUA)
+							if stale {
+								s.InvalidateOwnPlayURLCache(line, mw)
+								if t2, ok2 := s.resolveOwnPlayURL(ctx, line, mw); ok2 {
+									u, _ = s.followFinalRedirectWithUA(ctx, t2, clientUA)
+								}
+							}
 							return u, true
 						}
 						return target, true
@@ -2255,7 +2332,7 @@ func (s *Service) resolveStreamRedirectWithUA(ctx context.Context, mediaPath str
 				finalU, stale := s.followFinalRedirectWithUA(ctx, u, clientUA)
 				if stale {
 					s.cacheMu.Lock()
-					delete(s.cache, best.StorageID+"\x00"+rel+"\x00")
+					delete(s.cache, directLinkCacheKey(best.StorageID, rel, ""))
 					s.cacheMu.Unlock()
 					if u2, err2 := s.resolveCachedURL(ctx, best.StorageID, rel, ""); err2 == nil && u2 != "" {
 						finalU, _ = s.followFinalRedirectWithUA(ctx, u2, clientUA)
@@ -2503,7 +2580,10 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 	}
 	itemID := extractVideoItemID(resp.Request.URL.Path)
 	embyPrefix := ""
-	if strings.HasPrefix(strings.ToLower(resp.Request.URL.Path), "/emby/") {
+	lowReqPath := strings.ToLower(resp.Request.URL.Path)
+	if idx := strings.Index(lowReqPath, "/items/"); idx > 0 {
+		embyPrefix = strings.TrimRight(resp.Request.URL.Path[:idx], "/")
+	} else if strings.HasPrefix(lowReqPath, "/emby/") {
 		embyPrefix = "/emby"
 	}
 	if sources, ok := payload["MediaSources"].([]any); ok {

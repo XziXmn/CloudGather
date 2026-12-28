@@ -58,25 +58,48 @@ func FormatText(ev Event) string {
 
 func redactURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "<invalid-url>"
 	}
-	u.User = nil
-	if u.RawQuery != "" {
-		u.RawQuery = "redacted"
+	if u.Path != "" && u.Path != "/" {
+		return u.Scheme + "://" + u.Host + "/<redacted>"
 	}
-	u.Fragment = ""
-	return u.String()
+	return u.Scheme + "://" + u.Host
 }
 
-func newClient(proxyURL string) *http.Client {
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("仅支持 http/https 协议的通知地址：%s", redactURL(raw))
+	}
+	return nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func newClient(proxyURL string) (*http.Client, *http.Transport) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if pu := strings.TrimSpace(proxyURL); pu != "" {
 		if parsed, err := url.Parse(pu); err == nil {
 			tr.Proxy = http.ProxyURL(parsed)
 		}
 	}
-	return &http.Client{Transport: tr, Timeout: 8 * time.Second}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, tr
 }
 
 // Send dispatches ev to all configured channels concurrently in best-effort mode.
@@ -89,7 +112,8 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 		ev.At = time.Now()
 	}
 	text := FormatText(ev)
-	client := newClient(cfg.ProxyURL)
+	client, tr := newClient(cfg.ProxyURL)
+	defer tr.CloseIdleConnections()
 
 	type task struct {
 		name string
@@ -98,6 +122,9 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 	var tasks []task
 	if wh := strings.TrimSpace(cfg.WebhookURL); wh != "" {
 		tasks = append(tasks, task{name: "webhook", fn: func(c context.Context) error {
+			if err := validateHTTPURL(wh); err != nil {
+				return err
+			}
 			body, _ := json.Marshal(map[string]any{
 				"type":  ev.Type,
 				"title": ev.Title,
@@ -124,6 +151,9 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 	}
 	if mu := strings.TrimSpace(cfg.MuseURL); mu != "" {
 		tasks = append(tasks, task{name: "muse", fn: func(c context.Context) error {
+			if err := validateHTTPURL(mu); err != nil {
+				return err
+			}
 			payload := map[string]any{
 				"type":    ev.Type,
 				"title":   ev.Title,
@@ -157,7 +187,7 @@ func Send(ctx context.Context, cfg Config, ev Event) []error {
 			endpoint := "https://api.telegram.org/bot" + tok + "/sendMessage"
 			body, _ := json.Marshal(map[string]any{
 				"chat_id":                  chatID,
-				"text":                     text,
+				"text":                     truncateRunes(text, 4000),
 				"disable_web_page_preview": true,
 			})
 			req, err := http.NewRequestWithContext(c, http.MethodPost, endpoint, bytes.NewReader(body))
