@@ -64,10 +64,11 @@ type queuedRun struct {
 
 // Runner orchestrates composable multi-module pipelines with per-task FIFO queueing.
 type Runner struct {
-	db      *store.DB
-	emit    EventFunc
-	mu      sync.Mutex
-	wg      sync.WaitGroup
+	db         *store.DB
+	emit       EventFunc
+	mu         sync.Mutex
+	wg         sync.WaitGroup
+	stopping   bool
 	running    map[string]context.CancelFunc
 	queues     map[string][]queuedRun
 	execMu     sync.Mutex
@@ -153,6 +154,7 @@ func (r *Runner) Cancel(pipelineID string) bool {
 // Shutdown cancels all running and queued pipelines and waits until active runs persist their final state.
 func (r *Runner) Shutdown(ctx context.Context) {
 	r.mu.Lock()
+	r.stopping = true
 	var dropped []queuedRun
 	for pid, q := range r.queues {
 		dropped = append(dropped, q...)
@@ -212,6 +214,10 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 	}
 
 	r.mu.Lock()
+	if r.stopping {
+		r.mu.Unlock()
+		return store.RunRecord{}, fmt.Errorf("服务正在停止，已拒绝启动新任务「%s」", p.Name)
+	}
 	if _, busy := r.running[pipelineID]; busy {
 		if syncMode {
 			r.mu.Unlock()
@@ -223,22 +229,34 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		}
 		rec.Status = "queued"
 		rec.Detail = "任务运行中，已自动加入串行队列"
+		if err := r.db.CreateRun(rec); err != nil {
+			r.mu.Unlock()
+			return store.RunRecord{}, err
+		}
 		r.queues[pipelineID] = append(r.queues[pipelineID], queuedRun{
 			ctx: ctx, pipelineID: pipelineID, triggerSource: triggerSource,
 			subpath: subpath, forceOverwrite: forceOverwrite, overrides: overrides, rec: rec,
 		})
 		r.mu.Unlock()
-		_ = r.db.CreateRun(rec)
 		r.emit("run", rec)
 		return rec, nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.running[pipelineID] = cancel
+	if !syncMode {
+		// Increment wg under r.mu BEFORE releasing lock so Shutdown's wg.Wait() never races Add.
+		r.wg.Add(1)
+	}
 	r.mu.Unlock()
 	_ = r.db.CreateRun(rec)
 
 	drainNext := func() {
 		r.mu.Lock()
+		if r.stopping {
+			delete(r.running, pipelineID)
+			r.mu.Unlock()
+			return
+		}
 		q := r.queues[pipelineID]
 		if len(q) == 0 {
 			delete(r.running, pipelineID)
@@ -249,6 +267,7 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		r.queues[pipelineID] = q[1:]
 		nextCtx, nextCancel := context.WithCancel(next.ctx)
 		r.running[pipelineID] = nextCancel
+		r.wg.Add(1)
 		r.mu.Unlock()
 		nextP, err := r.db.GetPipeline(pipelineID)
 		if err != nil {
@@ -266,11 +285,11 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 				_ = r.db.FinishRun(rq.rec)
 			}
 			nextCancel()
+			r.wg.Done()
 			return
 		}
 		next.rec.Status = "running"
 		_ = r.db.MarkRunRunning(next.rec.ID)
-		r.wg.Add(1)
 		go func() {
 			defer r.wg.Done()
 			r.runLoop(nextCtx, nextCancel, nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides)
@@ -283,7 +302,6 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		drainNext()
 		return res, nil
 	}
-	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		_ = r.execute(runCtx, p, rec, subpath, forceOverwrite, overrides)
@@ -1492,12 +1510,14 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		_ = db.UpdateCleanupStatus(id, "blocked", "本地文件大小已变化，疑似被替换，已拦截删除")
 		return false, true
 	}
-	if item.ExpectedHash != "" {
-		h, err := fileSHA256(item.File)
-		if err != nil || h != item.ExpectedHash {
-			_ = db.UpdateCleanupStatus(id, "blocked", "本地文件校验失败或哈希不符，已拦截删除")
-			return false, true
-		}
+	if strings.TrimSpace(item.ExpectedHash) == "" {
+		_ = db.UpdateCleanupStatus(id, "blocked", "缺少源文件哈希校验（fail-closed），已拦截删除")
+		return false, true
+	}
+	h, err := fileSHA256(item.File)
+	if err != nil || h != item.ExpectedHash {
+		_ = db.UpdateCleanupStatus(id, "blocked", "本地文件校验失败或哈希不符，已拦截删除")
+		return false, true
 	}
 	// Verify remote target exists and matches size — FAIL CLOSED on any error or malformed TargetRef.
 	if parts := strings.SplitN(item.TargetRef, ":", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
@@ -1662,6 +1682,35 @@ func readYearFromAdjacentNFO(mediaPath string) int {
 
 // AuditLocalLibrary scans a local directory for movies/episodes, duplicates, dead STRM links and unmatched items.
 func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[string]int, error) {
+	return AuditLocalLibraryContext(context.Background(), db, rootDir)
+}
+
+func resolveLocalStrmTargetPath(target string) (string, bool) {
+	t := strings.TrimSpace(target)
+	if strings.HasPrefix(strings.ToLower(t), "file://") {
+		u, err := url.Parse(t)
+		if err == nil {
+			p := u.Path
+			if unesc, uerr := url.PathUnescape(p); uerr == nil {
+				p = unesc
+			}
+			// Windows file:///C:/... -> C:\...
+			if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+				p = p[1:]
+			}
+			return filepath.FromSlash(p), true
+		}
+		return filepath.FromSlash(strings.TrimPrefix(t, "file://")), true
+	}
+	if strings.HasPrefix(t, "/") || (len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')) {
+		return filepath.FromSlash(t), true
+	}
+	return "", false
+}
+
+// AuditLocalLibraryContext scans a local media library with cancellation, partial-error tolerance,
+// directory context parsing, URL-decoded file:// / absolute path checks, and bounded gap detection.
+func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string) ([]store.MediaAsset, map[string]int, error) {
 	stats := map[string]int{"total": 0, "ok": 0, "duplicate": 0, "deadLink": 0, "unmatched": 0, "missing": 0}
 	if rootDir == "" {
 		return []store.MediaAsset{}, stats, nil
@@ -1669,23 +1718,85 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 	if _, err := os.Stat(rootDir); err != nil {
 		return nil, stats, fmt.Errorf("媒体库目录不可访问: %w", err)
 	}
+	allowedExts := map[string]bool{".strm": true, ".mkv": true, ".mp4": true, ".iso": true}
+	if sys, serr := db.GetSystemSettings(); serr == nil && len(sys.MediaExts) > 0 {
+		for _, ext := range sys.MediaExts {
+			ne := strings.ToLower(strings.TrimSpace(ext))
+			if ne == "" {
+				continue
+			}
+			if !strings.HasPrefix(ne, ".") {
+				ne = "." + ne
+			}
+			allowedExts[ne] = true
+		}
+	}
 	assets := make([]store.MediaAsset, 0)
 	byTitleKey := make(map[string][]int)
 	epTracker := make(map[string][]int)
+	skipDirs := map[string]bool{
+		"@eadir": true, "#recycle": true, ".git": true,
+		"$recycle.bin": true, "system volume information": true,
+	}
 
 	walkErr := filepath.WalkDir(rootDir, func(p string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			return err
+			// Skip transient/unreadable subtrees instead of aborting the whole library audit.
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if d.IsDir() {
+			if skipDirs[strings.ToLower(d.Name())] {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if ext != ".strm" && ext != ".mkv" && ext != ".mp4" && ext != ".iso" {
+		if !allowedExts[ext] {
 			return nil
 		}
 		normName := normalizeMediaFilenameForParse(d.Name())
 		info := ParseMediaInfoFull(normName)
+		// Enrich title/year/season from parent/grandparent directory context when filename alone is minimal (e.g. "S01E01.strm").
+		relFromRoot, _ := filepath.Rel(rootDir, p)
+		parentDirName := filepath.Base(filepath.Dir(p))
+		isMinimalTitle := strings.TrimSpace(info.Title) == "" ||
+			pureEpTitleRe.MatchString(strings.TrimSpace(info.Title)) ||
+			strings.EqualFold(info.Title, normName) ||
+			strings.EqualFold(info.Title, strings.TrimSuffix(d.Name(), ext))
+		if parentDirName != "." && parentDirName != "" && filepath.Clean(filepath.Dir(p)) != filepath.Clean(rootDir) {
+			if seasonDirRe.MatchString(parentDirName) {
+				if info.Season == 0 {
+					if sm := ParseMediaInfoFull(parentDirName + " E01.mkv"); sm.Season > 0 {
+						info.Season = sm.Season
+					}
+				}
+				gpPath := filepath.Dir(filepath.Dir(p))
+				gpDir := filepath.Base(gpPath)
+				if gpDir != "." && gpDir != "" && filepath.Clean(gpPath) != filepath.Clean(rootDir) {
+					gpInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(gpDir + ".mkv"))
+					if isMinimalTitle && gpInfo.Title != "" {
+						info.Title = gpInfo.Title
+					}
+					if info.Year == "" && gpInfo.Year != "" {
+						info.Year = gpInfo.Year
+					}
+				}
+			} else {
+				parentInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(parentDirName + ".mkv"))
+				if isMinimalTitle && parentInfo.Title != "" {
+					info.Title = parentInfo.Title
+				}
+				if info.Year == "" && parentInfo.Year != "" {
+					info.Year = parentInfo.Year
+				}
+			}
+		}
 		title := info.Title
 		year, _ := strconv.Atoi(info.Year)
 		if year == 0 {
@@ -1698,12 +1809,12 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 		detail := "正常"
 		target := ""
 		mtype := "movie"
-		if ep > 0 {
+		if ep > 0 && ep <= 2000 {
 			mtype = "episode"
 			if season > 0 {
 				tk := fmt.Sprintf("%s|%d|S%02d", strings.ToLower(title), year, season)
 				endEp := ep
-				if info.EpisodeEnd > ep {
+				if info.EpisodeEnd > ep && info.EpisodeEnd <= 2000 {
 					endEp = info.EpisodeEnd
 				}
 				for e := ep; e <= endEp; e++ {
@@ -1714,15 +1825,17 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 		if ext == ".strm" {
 			raw, rerr := readFileLimited(p, 64<<10)
 			target = strings.TrimSpace(string(raw))
-			if rerr != nil || target == "" || (!strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") && !strings.HasPrefix(target, "file://")) {
-				state = "DEAD_LINK"
-				detail = "STRM 目标地址为空或格式无效"
-			} else if strings.HasPrefix(target, "file://") {
-				lp := strings.TrimPrefix(target, "file://")
-				if _, serr := os.Stat(lp); serr != nil {
+			if localTarget, isLocal := resolveLocalStrmTargetPath(target); isLocal {
+				if rerr != nil {
+					state = "DEAD_LINK"
+					detail = "STRM 文件读取失败"
+				} else if _, serr := os.Stat(localTarget); serr != nil {
 					state = "DEAD_LINK"
 					detail = "本地目标文件已不存在"
 				}
+			} else if rerr != nil || target == "" || (!strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://")) {
+				state = "DEAD_LINK"
+				detail = "STRM 目标地址为空或格式无效"
 			}
 		}
 		if year == 0 && ep == 0 && state == "OK" {
@@ -1742,7 +1855,12 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 			State:      state,
 			Detail:     detail,
 		})
-		key := fmt.Sprintf("%s|%d|%d|%d|%s", strings.ToLower(title), year, season, ep, strings.ToLower(info.PartTag))
+		// Scope duplicate key by parent series/movie directory when year is missing to prevent false cross-show collisions.
+		dirCtx := strings.ToLower(filepath.ToSlash(filepath.Dir(relFromRoot)))
+		if year > 0 {
+			dirCtx = ""
+		}
+		key := fmt.Sprintf("%s|%s|%d|%d|%d|%s", dirCtx, strings.ToLower(title), year, season, ep, strings.ToLower(info.PartTag))
 		byTitleKey[key] = append(byTitleKey[key], idx)
 		return nil
 	})
@@ -1762,10 +1880,10 @@ func AuditLocalLibrary(db *store.DB, rootDir string) ([]store.MediaAsset, map[st
 		}
 	}
 
-	// Detect missing episodes
+	// Detect missing episodes (bounded span to avoid false-positive storms from misparsed years)
 	for tk, eps := range epTracker {
 		sort.Ints(eps)
-		if len(eps) < 2 {
+		if len(eps) < 2 || eps[len(eps)-1]-eps[0] > 200 {
 			continue
 		}
 		seen := make(map[int]bool)

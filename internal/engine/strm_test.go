@@ -1595,8 +1595,10 @@ func TestNight1EngineConcurrencyAndPriorities(t *testing.T) {
 		Name: "ForceClean", Enabled: true, SrcStorage: stSrc.ID, SrcPath: "/", DstStorage: stDst.ID, DstPath: "/",
 		Backup: store.BackupOptions{RemoveEmptyParent: true, MaxParentDepth: 1, ForceRemoveNonEmpty: true},
 	})
-	id1, _ := db.EnqueueCleanup(store.CleanupItem{TaskID: pl.ID, Task: pl.Name, File: sideVid, TargetRef: stDst.ID + ":/a.mkv", ExpectedSize: 5, Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready"})
-	id2, _ := db.EnqueueCleanup(store.CleanupItem{TaskID: pl.ID, Task: pl.Name, File: seriesVid1, TargetRef: stDst.ID + ":/ep1.mkv", ExpectedSize: 5, Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready"})
+	h1, _ := fileSHA256(sideVid)
+	h2, _ := fileSHA256(seriesVid1)
+	id1, _ := db.EnqueueCleanup(store.CleanupItem{TaskID: pl.ID, Task: pl.Name, File: sideVid, TargetRef: stDst.ID + ":/a.mkv", ExpectedSize: 5, ExpectedHash: h1, Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready"})
+	id2, _ := db.EnqueueCleanup(store.CleanupItem{TaskID: pl.ID, Task: pl.Name, File: seriesVid1, TargetRef: stDst.ID + ":/ep1.mkv", ExpectedSize: 5, ExpectedHash: h2, Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready"})
 	del, blk := VerifyAndDeleteCleanup(db, []int64{id1, id2})
 	if del != 2 || blk != 0 {
 		t.Fatalf("expected 2 cleaned 0 blocked, got del=%d blk=%d", del, blk)

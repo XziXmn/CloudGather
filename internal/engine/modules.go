@@ -58,6 +58,8 @@ func ModuleCatalog() []ModuleDescriptor {
 				"urlEncode":      true,
 				"bdmvMerge":      true,
 				"overwrite":      false,
+				"compareContent": false,
+				"preserveMtime":  false,
 				"keepLocalAsset": true,
 				"overrideServer": "",
 				"customBase":     "",
@@ -250,8 +252,9 @@ func ModuleCatalog() []ModuleDescriptor {
 			Desc:          "完成后通知飞牛影视 / Emby / Jellyfin / Plex 刷新",
 			Icon:          "ArrowsClockwise",
 			DefaultConfig: map[string]any{
-				"mode":    "targeted",
-				"servers": []string{"飞牛影视"},
+				"mode":         "targeted",
+				"onlyOnChange": true,
+				"servers":      []string{"飞牛影视"},
 			},
 		},
 		{
@@ -648,6 +651,12 @@ func SyncLegacyFieldsFromWorkflow(p *store.Pipeline) {
 				if _, ok := n.Config["overwrite"]; ok {
 					p.Strm.Overwrite = cfgBool(n.Config, "overwrite", p.Strm.Overwrite)
 				}
+				if _, ok := n.Config["compareContent"]; ok {
+					p.Strm.CompareContent = cfgBool(n.Config, "compareContent", p.Strm.CompareContent)
+				}
+				if _, ok := n.Config["preserveMtime"]; ok {
+					p.Strm.PreserveMtime = cfgBool(n.Config, "preserveMtime", p.Strm.PreserveMtime)
+				}
 				if _, ok := n.Config["keepLocalAsset"]; ok {
 					p.Strm.KeepLocalAsset = cfgBool(n.Config, "keepLocalAsset", p.Strm.KeepLocalAsset)
 					p.Strm.KeepLocal = p.Strm.KeepLocalAsset
@@ -699,6 +708,9 @@ func SyncLegacyFieldsFromWorkflow(p *store.Pipeline) {
 				}
 				if m := cfgStr(n.Config, "mode", ""); m != "" {
 					p.Refresh.Mode = m
+				}
+				if _, ok := n.Config["onlyOnChange"]; ok {
+					// Preserved on node.Config & Modules[].Config for runtime execution.
 				}
 			}
 		}

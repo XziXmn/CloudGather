@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"fmt"
+	"log"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,8 +32,10 @@ type Scheduler struct {
 	db          *store.DB
 	runner      *Runner
 	mu          sync.Mutex
+	stopped     bool
 	cron        *cron.Cron
 	watchCancel context.CancelFunc
+	watchWG     sync.WaitGroup
 	ctx         context.Context
 	cancel      context.CancelFunc
 	subHooks    *SubscriptionHooks
@@ -63,6 +67,7 @@ func (s *Scheduler) Start(parent context.Context) error {
 	if s.cron != nil {
 		s.cron.Stop()
 	}
+	s.stopped = false
 	s.ctx, s.cancel = context.WithCancel(parent)
 	s.cron = cron.New()
 	if err := s.reloadLocked(); err != nil {
@@ -76,6 +81,9 @@ func (s *Scheduler) Start(parent context.Context) error {
 func (s *Scheduler) Reload() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped {
+		return nil
+	}
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
@@ -123,11 +131,31 @@ func (s *Scheduler) reloadLocked() error {
 				if dir, serr := storage.SafeJoin(st.Config.RootPath, p.SrcPath); serr == nil {
 					pid := p.ID
 					pName := p.Name
+					s.watchWG.Add(1)
 					go func() {
-						if err := StartWatchPath(wCtx, dir, func() {
-							_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
-						}); err != nil {
-							_, _ = s.db.AppendLog("", pid, pName, "warn", "启动实时目录监听失败："+err.Error())
+						defer s.watchWG.Done()
+						warned := false
+						for {
+							if wCtx.Err() != nil {
+								return
+							}
+							if err := StartWatchPath(wCtx, dir, func() {
+								_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
+							}); err != nil {
+								if !warned {
+									warned = true
+									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听暂不可用，将每 15 秒重试："+err.Error())
+								}
+								t := time.NewTimer(15 * time.Second)
+								select {
+								case <-wCtx.Done():
+									t.Stop()
+									return
+								case <-t.C:
+								}
+								continue
+							}
+							return
 						}
 					}()
 				}
@@ -208,6 +236,7 @@ func (s *Scheduler) reloadLocked() error {
 // Stop halts cron jobs and watchers cleanly and waits for in-flight cron callbacks.
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
+	s.stopped = true
 	if s.watchCancel != nil {
 		s.watchCancel()
 		s.watchCancel = nil
@@ -226,6 +255,15 @@ func (s *Scheduler) Stop() {
 		case <-time.After(3 * time.Second):
 		}
 	}
+	wgDone := make(chan struct{})
+	go func() {
+		s.watchWG.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(3 * time.Second):
+	}
 }
 
 // RandomOffPeakCron returns a randomized 01:00-04:59 daily cron expression and display text.
@@ -233,6 +271,27 @@ func RandomOffPeakCron() (expr, text string) {
 	h := 1 + rand.Intn(4)
 	m := rand.Intn(60)
 	return fmt.Sprintf("%d %d * * *", m, h), fmt.Sprintf("每天 %02d:%02d", h, m)
+}
+
+func shouldIgnoreWatchDir(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case ".git", "@eadir", "#recycle", "$recycle.bin", "system volume information":
+		return true
+	}
+	return false
+}
+
+func shouldIgnoreWatchEvent(ev fsnotify.Event) bool {
+	if ev.Op == fsnotify.Chmod {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(ev.Name))
+	if strings.HasPrefix(base, ".cirro-") || strings.HasSuffix(base, ".tmp") ||
+		strings.HasSuffix(base, ".part") || strings.HasSuffix(base, ".db-wal") ||
+		strings.HasSuffix(base, ".db-shm") || strings.HasSuffix(base, ".strm_state") {
+		return true
+	}
+	return false
 }
 
 // StartWatchPath watches dir recursively with a 5-second debounce and dynamically watches new subdirs.
@@ -243,7 +302,13 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 	}
 	addTree := func(root string) {
 		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err == nil && d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if shouldIgnoreWatchDir(d.Name()) {
+					return filepath.SkipDir
+				}
 				_ = w.Add(p)
 			}
 			return nil
@@ -268,8 +333,11 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 				if !ok {
 					return
 				}
+				if shouldIgnoreWatchEvent(ev) {
+					continue
+				}
 				if ev.Has(fsnotify.Create) {
-					if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() {
+					if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() && !shouldIgnoreWatchDir(info.Name()) {
 						addTree(ev.Name)
 					}
 				}
@@ -282,7 +350,11 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 					}
 					onChange()
 				})
-			case <-w.Errors:
+			case werr, ok := <-w.Errors:
+				if !ok {
+					return
+				}
+				log.Printf("fsnotify watch error (%s): %v", dir, werr)
 			}
 		}
 	}()

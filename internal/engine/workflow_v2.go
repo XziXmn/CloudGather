@@ -491,17 +491,21 @@ func (r *Runner) executeWorkflowV2(
 								}
 								dueAt := baseTime.Add(time.Duration(max(0, cleanDays)) * 24 * time.Hour)
 								if srcFull, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-									_, _ = r.db.EnqueueCleanup(store.CleanupItem{
-										TaskID:       p.ID,
-										Task:         p.Name,
-										File:         srcFull,
-										TargetRef:    outID + ":" + dstRel,
-										ExpectedSize: sz,
-										ExpectedHash: localHash,
-										Due:          dueAt.Format(time.RFC3339),
-										Status:       "ready",
-										Reason:       "远端落盘完成，到期并双校验后安全清理",
-									})
+									if strings.TrimSpace(localHash) == "" {
+										r.log(rec.ID, p.ID, p.Name, "warn", "缺少源文件哈希校验，已跳过延迟清理入队："+f.Name)
+									} else {
+										_, _ = r.db.EnqueueCleanup(store.CleanupItem{
+											TaskID:       p.ID,
+											Task:         p.Name,
+											File:         srcFull,
+											TargetRef:    outID + ":" + dstRel,
+											ExpectedSize: sz,
+											ExpectedHash: localHash,
+											Due:          dueAt.Format(time.RFC3339),
+											Status:       "ready",
+											Reason:       "远端落盘完成，到期并双校验后安全清理",
+										})
+									}
 								}
 							}
 						}
@@ -765,7 +769,7 @@ func (r *Runner) executeWorkflowV2(
 			anyUpstreamExecuted = true
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 刮削补全] %s：补齐 %d · 跳过 %d · 失败 %d", idx+1, inPath, filled, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
-			prevFailed = false
+			prevFailed = ctx.Err() != nil || (failed > 0 && filled == 0 && skipped == 0)
 
 		case "metadata_zh":
 			updateStep("metadata")
@@ -795,7 +799,7 @@ func (r *Runner) executeWorkflowV2(
 			anyUpstreamExecuted = true
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("[节点 %d · 元数据汉化] %s：更新 %d · 跳过 %d · 失败 %d", idx+1, inPath, updated, skipped, failed))
 			prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: inID, Path: inPath}
-			prevFailed = false
+			prevFailed = ctx.Err() != nil || (failed > 0 && updated == 0 && skipped == 0)
 
 		case "media_refresh":
 			updateStep("refresh")

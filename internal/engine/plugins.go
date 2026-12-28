@@ -54,6 +54,24 @@ func EffectivePlugins(global []store.PluginItem, overrides map[string]map[string
 		}
 		out[p.ID] = ResolvedPlugin{ID: p.ID, Enabled: enabled, Config: cfg}
 	}
+	// Preserve task-level overrides for plugin IDs missing from global table.
+	for pid, ov := range overrides {
+		if _, exists := out[pid]; exists {
+			continue
+		}
+		cfg := make(map[string]any, len(ov))
+		enabled := true
+		if en, ok := ov["enabled"].(bool); ok {
+			enabled = en
+		}
+		for k, v := range ov {
+			if k == "enabled" {
+				continue
+			}
+			cfg[k] = v
+		}
+		out[pid] = ResolvedPlugin{ID: pid, Enabled: enabled, Config: cfg}
+	}
 	return out
 }
 
@@ -477,10 +495,11 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 	isISO := extNoDot == "iso"
 
 	sanitizeOut := func(raw string) string {
-		s := strings.ReplaceAll(strings.ReplaceAll(raw, "\\", "_"), "/", "_")
+		illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+		s := illegal.ReplaceAllString(raw, "_")
 		s = strings.TrimSpace(s)
 		if s == "" || s == "." || s == ".." {
-			return stem + ".strm"
+			return illegal.ReplaceAllString(stem, "_") + ".strm"
 		}
 		return filepath.Base(s)
 	}
@@ -694,13 +713,31 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 		args = append(args, "-user_agent", ua)
 	}
 	args = append(args, "-i", srcURL, "-vframes", "1", "-vf", fmt.Sprintf("scale=%d:-1", widthInt), coverPath)
-	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	ffCtx, ffCancel := context.WithTimeout(ctx, 25*time.Second)
+	defer ffCancel()
+	cmd := exec.CommandContext(ffCtx, ffmpegBin, args...)
+	cmd.Stderr = &limitedWriter{max: 8 << 10}
 	if err := cmd.Run(); err != nil {
 		return "", false, fmt.Errorf("ffmpeg 提取封面失败: %w", err)
 	}
 	return coverPath, true, nil
+}
+
+type limitedWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	rem := lw.max - lw.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = lw.buf.Write(p[:rem])
+		} else {
+			_, _ = lw.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 var (

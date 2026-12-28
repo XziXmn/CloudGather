@@ -484,6 +484,11 @@ func isLeafLocalDir(dir string) bool {
 		return false
 	}
 	for _, e := range entries {
+		name := e.Name()
+		// Never prune BDMV disc directories because STREAM/*.m2ts updates may not bump root mtime.
+		if strings.EqualFold(name, "BDMV") || strings.EqualFold(name, "index.bdmv") {
+			return false
+		}
 		if e.IsDir() {
 			return false
 		}
@@ -703,17 +708,32 @@ func isExactSidecarOfStem(name, stem string) bool {
 		}
 	}
 	if strings.HasPrefix(rest, ".") {
-		// Allow single ext (.nfo/.srt), 2-part language tag (.zh.srt/.zh-hans.ass),
-		// or 3-part subtitle modifier (.zh-hans.forced.srt/.en.sdh.ass); reject year like .2024.nfo.
+		// Allow single ext (.nfo/.srt), up to 4-part subtitle modifier chains (.zh-hans.forced.sdh.ass),
+		// with each tag segment <= 16 chars; reject year-based sibling movies like .2024.nfo or .2024-poster.jpg.
 		parts := strings.Split(rest[1:], ".")
 		if len(parts) == 1 {
 			return true
 		}
-		if len(parts) == 2 && !isFourDigitYear(parts[0]) && len(parts[0]) <= 8 {
-			return true
+		startsWithYear := func(seg string) bool {
+			if len(seg) < 4 {
+				return false
+			}
+			if !isFourDigitYear(seg[:4]) {
+				return false
+			}
+			return len(seg) == 4 || seg[4] == '-' || seg[4] == '_'
 		}
-		if len(parts) == 3 && !isFourDigitYear(parts[0]) && len(parts[0]) <= 8 && sidecarSubModTags[parts[1]] {
-			return true
+		if len(parts) >= 2 && len(parts) <= 4 && !startsWithYear(parts[0]) && len(parts[0]) <= 16 {
+			allValid := true
+			for _, mid := range parts[1 : len(parts)-1] {
+				if len(mid) == 0 || len(mid) > 16 || !sidecarSubModTags[mid] {
+					allValid = false
+					break
+				}
+			}
+			if allValid {
+				return true
+			}
 		}
 	}
 	return false
@@ -995,6 +1015,49 @@ func (r *Runner) ExecuteStrmModule(
 	)
 }
 
+// normalizeStrmContentForCompare strips volatile HMAC exp/sig from Cirro /play/ URLs
+// only when the existing signature still has >10 minutes of remaining validity (otherwise forces refresh).
+func normalizeStrmContentForCompare(raw string, checkExpiry bool) string {
+	s := strings.TrimSpace(raw)
+	if !strings.Contains(s, "/play/") {
+		return s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	const refreshMargin = 10 * time.Minute
+	if idx := strings.Index(u.Path, "/play/s/"); idx >= 0 {
+		prefix := u.Path[:idx]
+		segs := strings.SplitN(strings.TrimPrefix(u.Path[idx:], "/play/s/"), "/", 4)
+		if len(segs) == 4 && (segs[2] == "id" || segs[2] == "path") {
+			if checkExpiry {
+				exp, perr := strconv.ParseInt(segs[0], 10, 64)
+				if perr != nil || time.Until(time.Unix(exp, 0)) <= refreshMargin {
+					return s
+				}
+			}
+			u.Path = prefix + "/play/" + segs[2] + "/" + segs[3]
+			return u.String()
+		}
+	}
+	q := u.Query()
+	expStr := q.Get("exp")
+	if expStr != "" && q.Get("sig") != "" {
+		if checkExpiry {
+			exp, perr := strconv.ParseInt(expStr, 10, 64)
+			if perr != nil || time.Until(time.Unix(exp, 0)) <= refreshMargin {
+				return s
+			}
+		}
+		q.Del("exp")
+		q.Del("sig")
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return s
+}
+
 // ExecuteStrmModuleWithScope runs the full SmartStrm + V1 STRM generation pipeline with explicit
 // protection state scoping (scopeKey isolates multi strm_gen nodes; scopePrefix isolates subpath syncs).
 func (r *Runner) ExecuteStrmModuleWithScope(
@@ -1242,7 +1305,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				copy(merged[len(dirEntries):], extraVids)
 				dirEntries = merged
 			}
-			extraOK, extraFail := r.syncDirSidecars(
+			extraOK, extraFail := r.syncDirSidecarsWithConc(
 				ctx, rec.ID, p.ID, p.Name,
 				srcDrv, dstDrv, dirEntries, dstDirRel,
 				copyExts, mediaExts, p.Strm.Structure == "flat",
@@ -1250,6 +1313,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType}, scanRoot,
 				videoOutNameByPath,
 				sidecarOverwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
+				p.Filter.SubConc,
 			)
 			stats.ExtraSynced += extraOK
 			stats.ExtraFailed += extraFail
@@ -1274,7 +1338,8 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 						srcStorageID, f, rel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
 					)
 					hasPrebuilt = true
-					if existingRaw, rerr := os.ReadFile(localStrmPath); rerr == nil && strings.TrimSpace(string(existingRaw)) == strings.TrimSpace(prebuiltContent) {
+					if existingRaw, rerr := os.ReadFile(localStrmPath); rerr == nil &&
+						normalizeStrmContentForCompare(string(existingRaw), true) == normalizeStrmContentForCompare(prebuiltContent, false) {
 						stats.Skipped++
 						_ = r.db.UpsertFileStateWithRemote(p.ID, strmRel, f.FileID, f.Path, int64(len(existingRaw)), f.MtimeNs, "", "STRM_SYNCED")
 						continue
@@ -1497,6 +1562,33 @@ func (r *Runner) syncDirSidecars(
 	fallbackDelayMs int,
 	jitter bool,
 ) (okCount, failCount int) {
+	return r.syncDirSidecarsWithConc(ctx, runID, taskID, taskName, srcDrv, dstDrv, entries, dstDirRel,
+		copyExts, mediaExts, flatMode, skipPlugin, taskKeywords, namePlugin, isoPlugin, cleanPlugin,
+		srcCtxBase, scanRoot, videoOutNameByPath, overwrite, delayPlugin, fallbackDelayMs, jitter, 1)
+}
+
+func (r *Runner) syncDirSidecarsWithConc(
+	ctx context.Context,
+	runID, taskID, taskName string,
+	srcDrv, dstDrv storage.Driver,
+	entries []storage.Entry,
+	dstDirRel string,
+	copyExts, mediaExts []string,
+	flatMode bool,
+	skipPlugin ResolvedPlugin,
+	taskKeywords []string,
+	namePlugin ResolvedPlugin,
+	isoPlugin ResolvedPlugin,
+	cleanPlugin ResolvedPlugin,
+	srcCtxBase StrmNameContext,
+	scanRoot string,
+	videoOutNameByPath map[string]string,
+	overwrite bool,
+	delayPlugin ResolvedPlugin,
+	fallbackDelayMs int,
+	jitter bool,
+	subConc int,
+) (okCount, failCount int) {
 	if len(entries) == 0 {
 		return 0, 0
 	}
@@ -1526,10 +1618,22 @@ func (r *Runner) syncDirSidecars(
 		"poster.jpg": true, "poster.png": true, "fanart.jpg": true, "fanart.png": true,
 		"banner.jpg": true, "clearlogo.png": true, "folder.jpg": true, "landscape.jpg": true,
 	}
+	if subConc < 1 {
+		subConc = 1
+	}
+	if subConc > 8 {
+		subConc = 8
+	}
 	backoffs := []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
 	const maxLoggedFailures = 10
+	var statMu sync.Mutex
 	loggedFailures := 0
 	suppressedFailures := 0
+	type sidecarJob struct {
+		it     storage.Entry
+		dstRel string
+	}
+	var jobs []sidecarJob
 	for _, it := range entries {
 		if ctx.Err() != nil {
 			break
@@ -1598,9 +1702,16 @@ func (r *Runner) syncDirSidecars(
 			)
 		}
 		dstRel := filepath.ToSlash(filepath.Join(dstDirRel, targetName))
+		jobs = append(jobs, sidecarJob{it: it, dstRel: dstRel})
+	}
+	runJob := func(jb sidecarJob) {
+		it, dstRel := jb.it, jb.dstRel
+		if ctx.Err() != nil {
+			return
+		}
 		if !overwrite {
 			if _, err := dstDrv.Stat(ctx, dstRel); err == nil {
-				continue
+				return
 			}
 		}
 		var lastErr error
@@ -1639,17 +1750,53 @@ func (r *Runner) syncDirSidecars(
 			break
 		}
 		ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
+		statMu.Lock()
 		if !succeeded {
 			failCount++
 			if loggedFailures < maxLoggedFailures {
 				loggedFailures++
+				statMu.Unlock()
 				r.log(runID, taskID, taskName, "warn", fmt.Sprintf("附属文件下载失败：%s (%s)", it.Name, SanitizeErrForLog(lastErr)))
-			} else {
-				suppressedFailures++
+				return
 			}
-			continue
+			suppressedFailures++
+			statMu.Unlock()
+			return
 		}
 		okCount++
+		statMu.Unlock()
+	}
+	if subConc <= 1 || len(jobs) <= 1 {
+		for _, jb := range jobs {
+			if ctx.Err() != nil {
+				break
+			}
+			runJob(jb)
+		}
+	} else {
+		ch := make(chan sidecarJob, len(jobs))
+		for _, jb := range jobs {
+			ch <- jb
+		}
+		close(ch)
+		workers := subConc
+		if len(jobs) < workers {
+			workers = len(jobs)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for jb := range ch {
+					if ctx.Err() != nil {
+						return
+					}
+					runJob(jb)
+				}
+			}()
+		}
+		wg.Wait()
 	}
 	if suppressedFailures > 0 {
 		r.log(runID, taskID, taskName, "warn", fmt.Sprintf("其余 %d 个附属文件下载失败", suppressedFailures))
