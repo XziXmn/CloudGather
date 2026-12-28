@@ -1196,14 +1196,22 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			anyUpstreamExecuted = true
 
 		case "metadata_complete":
+			if plug, ok := effPlugins["ext_complete"]; ok && !plug.Enabled {
+				r.log(rec.ID, p.ID, p.Name, "info", "全局插件 [刮削补全] 已停用，跳过该模块")
+				continue
+			}
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "刮削补全")
+			completeCfg := cloneMap(effPlugins["ext_complete"].Config)
+			for k, v := range metaCompleteMod.Config {
+				completeCfg[k] = v
+			}
 			r.log(rec.ID, p.ID, p.Name, "info", "开始模块 [刮削补全]")
 			_, dstDrv, ok := openVerifiedDst("刮削补全")
 			if !ok {
 				continue
 			}
-			filled, skipped, failed := RunMetadataCompleteWithFilter(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaCompleteMod.Config, p.Filter, effPlugins["ext_skip"], nil)
+			filled, skipped, failed := RunMetadataCompleteWithFilter(ctx, r.db, dstDrv, effectiveTargetRoot, sys, completeCfg, p.Filter, effPlugins["ext_skip"], nil)
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed
@@ -1211,14 +1219,22 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("刮削补全完成：补齐 %d · 已有跳过 %d · 失败 %d", filled, skipped, failed))
 
 		case "metadata_zh":
+			if plug, ok := effPlugins["ext_zh"]; ok && !plug.Enabled {
+				r.log(rec.ID, p.ID, p.Name, "info", "全局插件 [元数据汉化] 已停用，跳过该模块")
+				continue
+			}
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "元数据汉化")
+			zhCfg := cloneMap(effPlugins["ext_zh"].Config)
+			for k, v := range metaZhMod.Config {
+				zhCfg[k] = v
+			}
 			r.log(rec.ID, p.ID, p.Name, "info", "开始模块 [元数据汉化]")
 			_, dstDrv, ok := openVerifiedDst("元数据汉化")
 			if !ok {
 				continue
 			}
-			updated, skipped, failed := RunMetadataZhWithDBFiltered(ctx, r.db, dstDrv, effectiveTargetRoot, sys, metaZhMod.Config, p.Filter, effPlugins["ext_skip"], nil)
+			updated, skipped, failed := RunMetadataZhWithDBFiltered(ctx, r.db, dstDrv, effectiveTargetRoot, sys, zhCfg, p.Filter, effPlugins["ext_skip"], nil)
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed
@@ -1692,6 +1708,32 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		if oldInfo.IsDir {
 			_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：拒绝将整个目录作为洗版旧文件删除")
 			return false, true
+		}
+		if eps, eerr := db.ListSubscriptionEpisodes(item.TaskID); eerr == nil {
+			for _, ep := range eps {
+				if ep.Status != "verified" || strings.TrimSpace(ep.LandedPath) == "" {
+					continue
+				}
+				epPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep.LandedPath), "\\", "/"), "/"))
+				if strings.TrimSpace(ep.TargetStorageID) == oldSID && epPath == oldPath {
+					_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：旧版本文件仍被其他已入库集数引用，已拦截删除")
+					return false, true
+				}
+			}
+		}
+		if subObj, serr := db.GetSubscription(item.TaskID); serr == nil && subObj.MediaType != "movie" {
+			oldParsed := ParseMediaInfoFull(path.Base(oldPath))
+			newParsed := ParseMediaInfoFull(path.Base(newPath))
+			if oldParsed.Episode > 0 && oldParsed.EpisodeEnd > oldParsed.Episode {
+				newEnd := newParsed.EpisodeEnd
+				if newEnd < newParsed.Episode {
+					newEnd = newParsed.Episode
+				}
+				if newParsed.Episode <= 0 || newParsed.Episode > oldParsed.Episode || newEnd < oldParsed.EpisodeEnd {
+					_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：旧版本为多集合集文件而新版本未覆盖全部集数，已拦截删除")
+					return false, true
+				}
+			}
 		}
 		if rerr := oldDrv.Remove(ctx, []string{oldPath}); rerr != nil {
 			_ = db.UpdateCleanupStatus(id, "blocked", "移入回收站失败："+SanitizeErrForLog(rerr))

@@ -244,14 +244,14 @@ func (e *Engine) scheduleCascade(pipelineID, subpath string) {
 	e.stopMu.RUnlock()
 }
 
-func seasonHintWithPath(name, fullPath string) int {
-	if sh := ExtractSeasonHint(name); sh > 0 {
-		return sh
+func seasonHintWithPath(name, fullPath string) (int, bool) {
+	if sh, ok := ExtractSeasonHintExplicit(name); ok {
+		return sh, true
 	}
 	if fullPath != "" {
-		return ExtractSeasonHint(fullPath)
+		return ExtractSeasonHintExplicit(fullPath)
 	}
-	return 0
+	return 0, false
 }
 
 func extractEntryEpisodes(s store.Subscription, name string) []int {
@@ -261,7 +261,126 @@ func extractEntryEpisodes(s store.Subscription, name string) []int {
 		}
 		return nil
 	}
+	if strings.TrimSpace(s.CustomWords) != "" {
+		cleaned, epOff := ApplyCustomWords(name, s.CustomWords)
+		target := name
+		if strings.TrimSpace(cleaned) != "" {
+			target = cleaned
+		}
+		eps := ExtractEpisodes(target)
+		if epOff == 0 || len(eps) == 0 {
+			return eps
+		}
+		seen := make(map[int]bool, len(eps))
+		out := make([]int, 0, len(eps))
+		for _, ep := range eps {
+			if ne := ep + epOff; ne > 0 && ne <= 2000 && !seen[ne] {
+				seen[ne] = true
+				out = append(out, ne)
+			}
+		}
+		sort.Ints(out)
+		return out
+	}
 	return ExtractEpisodes(name)
+}
+
+func isSharedOldFile(prevEps map[int]store.SubscriptionEpisode, upgradedEpSet map[int]bool, oldSID, oldPath string) bool {
+	if oldPath == "" {
+		return false
+	}
+	for epNum, ep := range prevEps {
+		if upgradedEpSet[epNum] || ep.Status != "verified" {
+			continue
+		}
+		if ep.TargetStorageID == oldSID && ep.LandedPath == oldPath {
+			return true
+		}
+	}
+	return false
+}
+
+func matchNewlyLandedEp(s store.Subscription, season, ep int, newlyLanded []storage.Entry, prevPath string, hasPrev, sameStorage bool) (string, string, int64) {
+	for _, it := range newlyLanded {
+		if !IsVideoFileName(it.Name) || IsJunkMediaName(it.Name) {
+			continue
+		}
+		if s.MediaType != "movie" {
+			if sh, ok := seasonHintWithPath(it.Name, it.Path); ok && sh != season {
+				continue
+			}
+		}
+		if hasPrev && sameStorage && it.Path == prevPath {
+			continue
+		}
+		for _, matchedEp := range extractEntryEpisodes(s, it.Name) {
+			if matchedEp == ep {
+				return it.Path, it.FileID, it.SizeByte
+			}
+		}
+	}
+	return "", "", 0
+}
+
+func (e *Engine) scanStorageDirForEpisodes(ctx context.Context, s store.Subscription, sid, dst string) []storage.Entry {
+	if sid == "" || dst == "" {
+		return nil
+	}
+	_, drv, err := e.openStorage(sid)
+	if err != nil {
+		return nil
+	}
+	type dirNode struct {
+		p     string
+		depth int
+	}
+	queue := []dirNode{{p: dst, depth: 0}}
+	visited := make(map[string]bool)
+	var out []storage.Entry
+	for len(queue) > 0 && len(out) < 2000 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur.p] {
+			continue
+		}
+		visited[cur.p] = true
+		items, lerr := drv.List(ctx, cur.p)
+		if lerr != nil {
+			continue
+		}
+		for _, it := range items {
+			if it.IsDir {
+				low := strings.ToLower(it.Name)
+				if cur.depth < 3 && low != "@eadir" && low != "#recycle" && low != ".git" {
+					queue = append(queue, dirNode{p: it.Path, depth: cur.depth + 1})
+				}
+				continue
+			}
+			if IsVideoFileName(it.Name) && !IsJunkMediaName(it.Name) {
+				out = append(out, it)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) hasOtherActiveOrSucceededSiblingOfflineJob(subID, jobID, candID string) bool {
+	if candID == "" {
+		return false
+	}
+	jobs, err := e.db.ListOfflineJobsBySubscription(subID, 100)
+	if err != nil {
+		return false
+	}
+	for _, other := range jobs {
+		if other.ID == jobID || other.CandidateID != candID {
+			continue
+		}
+		if other.Status != "failed" {
+			return true
+		}
+	}
+	return false
 }
 
 const maxDirSnapshotEntries = 2000
@@ -552,7 +671,7 @@ func (e *Engine) reconcileDisk(ctx context.Context, s store.Subscription) (int, 
 				continue
 			}
 			if s.MediaType != "movie" {
-				if sh := seasonHintWithPath(it.Name, it.Path); sh > 0 && sh != season {
+				if sh, ok := seasonHintWithPath(it.Name, it.Path); ok && sh != season {
 					continue
 				}
 			}
@@ -694,7 +813,7 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 				continue
 			}
 			if s.MediaType != "movie" {
-				if sh := seasonHintWithPath(ent.Name, ent.RelPath); sh > 0 && sh != season {
+				if sh, ok := seasonHintWithPath(ent.Name, ent.RelPath); ok && sh != season {
 					continue
 				}
 			}
@@ -945,8 +1064,14 @@ func (e *Engine) computeLackAndPriority(s store.Subscription, epMap map[int]stor
 			lackCount++
 		}
 	}
-	if s.TotalEpisode >= startEp && !sawTargetEp {
-		lackCount = s.TotalEpisode - startEp + 1
+	if s.TotalEpisode >= startEp {
+		for epNum := startEp; epNum <= s.TotalEpisode; epNum++ {
+			if _, exists := epMap[epNum]; !exists {
+				minEpPrio = 0
+				lackCount++
+				sawTargetEp = true
+			}
+		}
 	}
 	if s.AllowUpgrade && s.BestVersionFull {
 		curPriority = s.CurrentPriority
@@ -994,8 +1119,17 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		if perr != nil || len(entries) == 0 {
 			return fmt.Errorf("秒传链接解析失败：%v", perr)
 		}
+		var beforeFiles map[string]bool
+		var beforeTrunc bool
+		if s.AllowUpgrade {
+			beforeFiles, beforeTrunc = e.snapshotDirEntries(ctx, drv, dstDir, 2)
+		}
 		hits := 0
 		hitEpSet := make(map[int]bool)
+		hitEntryByEp := make(map[int]struct {
+			ent    storage.Entry
+			fileID string
+		})
 		for _, ent := range entries {
 			res, rerr := rd.CheckRapidUpload(ctx, storage.RapidUploadProbe{
 				Name:      ent.Name,
@@ -1007,7 +1141,7 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			})
 			if rerr == nil && res.Matched {
 				hits++
-				entEps := ExtractEpisodes(ent.Name)
+				entEps := extractEntryEpisodes(s, ent.Name)
 				if len(entEps) == 0 && len(entries) == 1 {
 					entEps = normalizeCandidateEpisodes(s, c.Episodes)
 				} else if len(entEps) == 0 && s.MediaType == "movie" {
@@ -1015,6 +1149,13 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 				}
 				for _, ep := range entEps {
 					hitEpSet[ep] = true
+					hitEntryByEp[ep] = struct {
+						ent    storage.Entry
+						fileID string
+					}{
+						ent:    storage.Entry{Name: ent.Name, Path: path.Clean(path.Join(dstDir, path.Base(ent.Name))), FileID: res.FileID, SizeByte: ent.Size},
+						fileID: res.FileID,
+					}
 				}
 			}
 		}
@@ -1032,6 +1173,12 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 				}
 			}
 		}
+		var newlyLanded []storage.Entry
+		if s.AllowUpgrade && beforeFiles != nil && !beforeTrunc {
+			if list, afterTrunc := e.listNewDirEntries(ctx, drv, dstDir, 2, beforeFiles); !afterTrunc {
+				newlyLanded = list
+			}
+		}
 		_, afterMap, _ := e.reconcileDisk(ctx, s)
 		season := effectiveSeasonNum(s)
 		targetEps := make([]int, 0, len(hitEpSet))
@@ -1039,26 +1186,69 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			targetEps = append(targetEps, ep)
 		}
 		sort.Ints(targetEps)
+		type landedEpInfo struct {
+			ep     int
+			path   string
+			fid    string
+			size   int64
+			prev   store.SubscriptionEpisode
+			hasPrv bool
+		}
+		var verifiedList []landedEpInfo
+		upgradedEpSet := make(map[int]bool)
+		var verifiedTargetEps []int
 		for _, ep := range targetEps {
+			prev, hasPrev := prevEps[ep]
 			newPath, newFID := "", ""
 			var newSize int64
-			if afterEp, ok := afterMap[ep]; ok && afterEp.LandedPath != "" && afterEp.LandedPath != dstDir {
+			if afterEp, ok := afterMap[ep]; ok && afterEp.TargetStorageID == st.ID && afterEp.LandedPath != "" && afterEp.LandedPath != dstDir {
 				newPath = afterEp.LandedPath
 				newFID = afterEp.LandedFileID
 				newSize = afterEp.LandedSize
 			}
-			if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" && prev.LandedPath != dstDir && prev.LandedPath != newPath && newPath != "" {
-				prevPrio := prev.Priority
-				if prevPrio <= 0 {
-					prevPrio = FallbackPriority(prev.QualityRank, prev.HasZhSub)
-				}
-				if candPrio > prevPrio || isStrictUpgrade(c.QualityRank, c.HasChineseSub, prev.QualityRank, prev.HasZhSub) {
-					_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, st.ID, newPath, "订阅秒传洗版替换旧版本（延迟保护）", newSize, 72)
+			if len(newlyLanded) > 0 && (newPath == "" || (hasPrev && prev.TargetStorageID == st.ID && newPath == prev.LandedPath)) {
+				if lp, lfid, lsz := matchNewlyLandedEp(s, season, ep, newlyLanded, prev.LandedPath, hasPrev, prev.TargetStorageID == st.ID); lp != "" {
+					newPath, newFID = lp, lfid
+					if lsz > 0 {
+						newSize = lsz
+					}
 				}
 			}
-			_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, ep, st.ID, newPath, newFID, newSize, c.QualityRank, c.HasChineseSub, candPrio, "rapid")
+			if newPath == "" && (!hasPrev || prev.Status != "verified") {
+				if meta, ok := hitEntryByEp[ep]; ok && meta.fileID != "" && storage.ValidateSafeFilename(path.Base(meta.ent.Name)) == nil {
+					newPath = meta.ent.Path
+					newFID = meta.fileID
+					newSize = meta.ent.SizeByte
+				}
+			}
+			if newPath == "" || (hasPrev && prev.Status == "verified" && s.AllowUpgrade && prev.TargetStorageID == st.ID && newPath == prev.LandedPath) {
+				if !hasPrev || prev.Status != "verified" {
+					_ = e.db.SetEpisodeStatus(s.ID, season, ep, "saved")
+				}
+				continue
+			}
+			upgradedEpSet[ep] = true
+			verifiedTargetEps = append(verifiedTargetEps, ep)
+			verifiedList = append(verifiedList, landedEpInfo{ep: ep, path: newPath, fid: newFID, size: newSize, prev: prev, hasPrv: hasPrev})
 		}
-		if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, targetEps) && candPrio > s.CurrentPriority {
+		queuedOld := make(map[string]bool)
+		for _, item := range verifiedList {
+			if item.hasPrv && item.prev.Status == "verified" && s.AllowUpgrade && item.prev.LandedPath != "" && item.prev.LandedPath != dstDir && (item.prev.TargetStorageID != st.ID || item.prev.LandedPath != item.path) {
+				oldKey := item.prev.TargetStorageID + "|" + item.prev.LandedPath
+				if !queuedOld[oldKey] && !isSharedOldFile(prevEps, upgradedEpSet, item.prev.TargetStorageID, item.prev.LandedPath) {
+					prevPrio := item.prev.Priority
+					if prevPrio <= 0 {
+						prevPrio = FallbackPriority(item.prev.QualityRank, item.prev.HasZhSub)
+					}
+					if candPrio > prevPrio || isStrictUpgrade(c.QualityRank, c.HasChineseSub, item.prev.QualityRank, item.prev.HasZhSub) {
+						queuedOld[oldKey] = true
+						_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, item.prev.TargetStorageID, item.prev.LandedPath, st.ID, item.path, "订阅秒传洗版替换旧版本（延迟保护）", item.size, 72)
+					}
+				}
+			}
+			_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, st.ID, item.path, item.fid, item.size, c.QualityRank, c.HasChineseSub, candPrio, "rapid")
+		}
+		if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, verifiedTargetEps) && candPrio > s.CurrentPriority {
 			_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
 		}
 		if s.LinkedPipelineID != "" && e.runner != nil {
@@ -1162,7 +1352,7 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 				continue
 			}
 			if s.MediaType != "movie" {
-				if sh := seasonHintWithPath(ent.Name, ent.RelPath); sh > 0 && sh != season {
+				if sh, ok := seasonHintWithPath(ent.Name, ent.RelPath); ok && sh != season {
 					continue
 				}
 			}
@@ -1246,15 +1436,27 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 	}
 	_, afterMap, _ := e.reconcileDisk(ctx, s)
 
-	// Safe upgrade: strict non-downgrade partial order & never pass whole-pack size as single-episode expected size.
+	// Safe upgrade: strict non-downgrade partial order, cross-storage check & shared multi-episode protection.
+	type shareLandedInfo struct {
+		ep     int
+		path   string
+		fid    string
+		size   int64
+		prev   store.SubscriptionEpisode
+		hasPrv bool
+	}
+	var shareVerified []shareLandedInfo
+	shareUpgradedSet := make(map[int]bool)
+	var shareVerifiedEps []int
 	for _, ep := range targetShareEps {
+		prev, hasPrev := prevEps[ep]
 		newPath := ""
 		newFID := ""
 		var newSize int64
 		if len(targetShareEps) == 1 {
 			newSize = c.SizeBytes
 		}
-		if afterEp, ok := afterMap[ep]; ok && afterEp.LandedPath != "" && afterEp.LandedPath != dstDir {
+		if afterEp, ok := afterMap[ep]; ok && afterEp.TargetStorageID == st.ID && afterEp.LandedPath != "" && afterEp.LandedPath != dstDir {
 			newPath = afterEp.LandedPath
 			newFID = afterEp.LandedFileID
 			if afterEp.LandedSize > 0 {
@@ -1262,48 +1464,47 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			}
 		}
 		// Fallback for upgrade rounds where reconcileDisk kept the old path due to identical rule tier/priority.
-		if prev, ok := prevEps[ep]; ok && len(newlyLanded) > 0 && (newPath == "" || newPath == prev.LandedPath) {
-			for _, it := range newlyLanded {
-				if !IsVideoFileName(it.Name) || IsJunkMediaName(it.Name) {
-					continue
-				}
-				if s.MediaType != "movie" {
-					if sh := seasonHintWithPath(it.Name, it.Path); sh > 0 && sh != season {
-						continue
-					}
-				}
-				for _, matchedEp := range extractEntryEpisodes(s, it.Name) {
-					if matchedEp == ep {
-						newPath = it.Path
-						newFID = it.FileID
-						if it.SizeByte > 0 {
-							newSize = it.SizeByte
-						}
-						break
-					}
-				}
-				if newPath != "" && newPath != prev.LandedPath {
-					break
+		if len(newlyLanded) > 0 && (newPath == "" || (hasPrev && prev.TargetStorageID == st.ID && newPath == prev.LandedPath)) {
+			if lp, lfid, lsz := matchNewlyLandedEp(s, season, ep, newlyLanded, prev.LandedPath, hasPrev, prev.TargetStorageID == st.ID); lp != "" {
+				newPath = lp
+				newFID = lfid
+				if lsz > 0 {
+					newSize = lsz
 				}
 			}
 		}
-		if !saveRes.Completed && newPath == "" {
-			// Async share copy not yet confirmed landed: mark 'saved' instead of falsely marking 'verified'.
-			_ = e.db.SetEpisodeStatus(s.ID, season, ep, "saved")
+		if newPath == "" {
+			// Share copy not yet confirmed landed on target storage: mark 'saved' instead of falsely marking 'verified'.
+			if !hasPrev || prev.Status != "verified" {
+				_ = e.db.SetEpisodeStatus(s.ID, season, ep, "saved")
+			}
 			continue
 		}
-		if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" && prev.LandedPath != dstDir && prev.LandedPath != newPath && newPath != "" {
-			prevPrio := prev.Priority
-			if prevPrio <= 0 {
-				prevPrio = FallbackPriority(prev.QualityRank, prev.HasZhSub)
-			}
-			if candPrio > prevPrio || isStrictUpgrade(c.QualityRank, c.HasChineseSub, prev.QualityRank, prev.HasZhSub) {
-				_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, st.ID, newPath, "订阅洗版替换旧版本（延迟保护）", newSize, 72)
+		if !saveRes.Completed && hasPrev && prev.Status == "verified" && prev.TargetStorageID == st.ID && newPath == prev.LandedPath {
+			continue
+		}
+		shareUpgradedSet[ep] = true
+		shareVerifiedEps = append(shareVerifiedEps, ep)
+		shareVerified = append(shareVerified, shareLandedInfo{ep: ep, path: newPath, fid: newFID, size: newSize, prev: prev, hasPrv: hasPrev})
+	}
+	queuedShareOld := make(map[string]bool)
+	for _, item := range shareVerified {
+		if item.hasPrv && item.prev.Status == "verified" && s.AllowUpgrade && item.prev.LandedPath != "" && item.prev.LandedPath != dstDir && (item.prev.TargetStorageID != st.ID || item.prev.LandedPath != item.path) {
+			oldKey := item.prev.TargetStorageID + "|" + item.prev.LandedPath
+			if !queuedShareOld[oldKey] && !isSharedOldFile(prevEps, shareUpgradedSet, item.prev.TargetStorageID, item.prev.LandedPath) {
+				prevPrio := item.prev.Priority
+				if prevPrio <= 0 {
+					prevPrio = FallbackPriority(item.prev.QualityRank, item.prev.HasZhSub)
+				}
+				if candPrio > prevPrio || isStrictUpgrade(c.QualityRank, c.HasChineseSub, item.prev.QualityRank, item.prev.HasZhSub) {
+					queuedShareOld[oldKey] = true
+					_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, item.prev.TargetStorageID, item.prev.LandedPath, st.ID, item.path, "订阅洗版替换旧版本（延迟保护）", item.size, 72)
+				}
 			}
 		}
-		_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, ep, st.ID, newPath, newFID, newSize, c.QualityRank, c.HasChineseSub, candPrio, c.Origin)
+		_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, st.ID, item.path, item.fid, item.size, c.QualityRank, c.HasChineseSub, candPrio, c.Origin)
 	}
-	if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, targetShareEps) && candPrio > s.CurrentPriority {
+	if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, shareVerifiedEps) && candPrio > s.CurrentPriority {
 		_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
 	}
 
@@ -1359,17 +1560,20 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 	s.LackEpisode = lackCount
 	s.CurrentPriority = curPrio
 
-	// Upgrade completion check: every target episode (or full pack) reached rule priority 100.
+	// Upgrade completion check: every target episode (or full pack) must be verified and reach rule priority 100.
 	if len(missing) == 0 && s.AllowUpgrade && curPrio >= 100 && lackCount == 0 {
-		_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
-		sum.WindowState = "COMPLETED"
-		sum.NextCheckAt = ""
-		e.notifyFn(ctx, notify.Event{
-			Type:  "new_episodes",
-			Title: fmt.Sprintf("《%s》洗版已达标并归档", s.Title),
-			Items: []string{fmt.Sprintf("最终优先级：%d", curPrio)},
-		})
-		return sum, nil
+		epsCheck, _ := e.db.ListSubscriptionEpisodes(s.ID)
+		if allTargetEpisodesVerified(s, epsCheck) {
+			_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
+			sum.WindowState = "COMPLETED"
+			sum.NextCheckAt = ""
+			e.notifyFn(ctx, notify.Event{
+				Type:  "new_episodes",
+				Title: fmt.Sprintf("《%s》洗版已达标并归档", s.Title),
+				Items: []string{fmt.Sprintf("最终优先级：%d", curPrio)},
+			})
+			return sum, nil
+		}
 	}
 
 	if len(missing) == 0 {
@@ -1662,7 +1866,13 @@ func (e *Engine) ApproveCandidate(ctx context.Context, candID, note string) erro
 		SizeBytes:      sc.SizeBytes,
 		RulePriority:   int(sc.Score / 2), // refined below if rules exist
 	}
-	c.RulePriority = e.resolveEpisodePriority(s, c.Title, c.QualityRank, c.HasChineseSub)
+	evalTitle := c.Title
+	if strings.TrimSpace(s.CustomWords) != "" {
+		if cleaned, _ := ApplyCustomWords(c.Title, s.CustomWords); strings.TrimSpace(cleaned) != "" {
+			evalTitle = cleaned
+		}
+	}
+	c.RulePriority = e.resolveEpisodePriority(s, evalTitle, c.QualityRank, c.HasChineseSub)
 	if err := e.executeCandidate(ctx, s, c, epMap); err != nil {
 		_ = e.db.UpdateCandidateDecision(sc.ID, "failed", err.Error())
 		return err
@@ -1678,38 +1888,132 @@ func (e *Engine) RejectCandidate(candID, note string) error {
 	return e.db.UpdateCandidateDecision(candID, "rejected", note)
 }
 
+// RetryOfflineJob validates, locks, re-submits a failed offline job, and resets unverified episodes to offline_pending.
+func (e *Engine) RetryOfflineJob(ctx context.Context, jobID string) (store.SubscriptionOfflineJob, error) {
+	initial, err := e.db.GetOfflineJob(jobID)
+	if err != nil {
+		return store.SubscriptionOfflineJob{}, err
+	}
+	unlock := e.acquireSubLock(initial.SubscriptionID)
+	defer unlock()
+	job, err := e.db.GetOfflineJob(jobID)
+	if err != nil {
+		return store.SubscriptionOfflineJob{}, err
+	}
+	if job.Status != "failed" {
+		return store.SubscriptionOfflineJob{}, fmt.Errorf("仅失败状态的离线任务允许重试（当前状态：%s）", job.Status)
+	}
+	_, drv, err := e.openStorage(job.StorageID)
+	if err != nil {
+		return store.SubscriptionOfflineJob{}, err
+	}
+	od, ok := drv.(storage.OfflineDriver)
+	if !ok {
+		return store.SubscriptionOfflineJob{}, storage.ErrNotSupported
+	}
+	tk, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
+		URL:       job.MagnetURL,
+		DstDirRel: job.TargetDir,
+	})
+	if err != nil {
+		_ = e.db.UpdateOfflineJob(job.ID, "failed", job.Progress, engine.SanitizeErrForLog(err))
+		return store.SubscriptionOfflineJob{}, err
+	}
+	created, err := e.db.CreateOfflineJob(store.SubscriptionOfflineJob{
+		SubscriptionID: job.SubscriptionID,
+		CandidateID:    job.CandidateID,
+		StorageID:      job.StorageID,
+		Provider:       job.Provider,
+		RemoteTaskID:   tk.TaskID,
+		MagnetURL:      job.MagnetURL,
+		TargetDir:      job.TargetDir,
+		Episodes:       job.Episodes,
+		Status:         "running",
+		Progress:       tk.Progress,
+	})
+	if err == nil {
+		_ = e.db.UpdateOfflineJob(job.ID, "archived", job.Progress, "已重新投递为 "+created.ID)
+		if s, serr := e.db.GetSubscription(job.SubscriptionID); serr == nil {
+			season := effectiveSeasonNum(s)
+			eps, _ := e.db.ListSubscriptionEpisodes(s.ID)
+			verifiedSet := make(map[int]bool, len(eps))
+			for _, ep := range eps {
+				if (ep.SeasonNum == 0 || ep.SeasonNum == season) && ep.Status == "verified" {
+					verifiedSet[ep.EpisodeNum] = true
+				}
+			}
+			for _, epNum := range normalizeCandidateEpisodes(s, job.Episodes) {
+				if !verifiedSet[epNum] {
+					_ = e.db.SetEpisodeStatus(s.ID, season, epNum, "offline_pending")
+				}
+			}
+		}
+	}
+	return created, err
+}
+
 // PollOfflineJobs refreshes active offline download tasks and triggers downstream pipeline on completion.
 func (e *Engine) PollOfflineJobs(ctx context.Context) {
 	jobs, err := e.db.ListActiveOfflineJobs()
 	if err != nil {
 		return
 	}
-	for _, j := range jobs {
+	for _, snapshot := range jobs {
 		if ctx.Err() != nil {
 			return
 		}
 		pendingNotify := func() []notify.Event {
 			var pendingNotify []notify.Event
-			unlock := e.acquireSubLock(j.SubscriptionID)
+			unlock := e.acquireSubLock(snapshot.SubscriptionID)
 			defer unlock()
-			// Timeout self-healing: offline jobs stuck for >48h are marked failed and rolled back to missing.
-			if createdT, perr := time.Parse(time.RFC3339, j.CreatedAt); perr == nil && time.Since(createdT) > 48*time.Hour {
-				_ = e.db.UpdateOfflineJob(j.ID, "failed", j.Progress, "离线任务超过 48 小时未完成，已超时回退待追更")
-				if j.CandidateID != "" {
-					_ = e.db.UpdateCandidateDecision(j.CandidateID, "failed", "离线任务超过 48 小时超时")
+			j, gerr := e.db.GetOfflineJob(snapshot.ID)
+			if gerr != nil || (j.Status != "pending" && j.Status != "running") {
+				return nil
+			}
+			handleOfflineFail := func(reason string, notifyTitle string) []notify.Event {
+				var evs []notify.Event
+				_ = e.db.UpdateOfflineJob(j.ID, "failed", j.Progress, reason)
+				s, serr := e.db.GetSubscription(j.SubscriptionID)
+				season := 1
+				if serr == nil {
+					season = effectiveSeasonNum(s)
 				}
-				if s, serr := e.db.GetSubscription(j.SubscriptionID); serr == nil {
-					season := effectiveSeasonNum(s)
-					for _, ep := range normalizeCandidateEpisodes(s, j.Episodes) {
+				epsCur, _ := e.db.ListSubscriptionEpisodes(j.SubscriptionID)
+				verifiedSet := make(map[int]bool, len(epsCur))
+				for _, ep := range epsCur {
+					if (ep.SeasonNum == 0 || ep.SeasonNum == season) && ep.Status == "verified" {
+						verifiedSet[ep.EpisodeNum] = true
+					}
+				}
+				targetEps := j.Episodes
+				if serr == nil {
+					targetEps = normalizeCandidateEpisodes(s, j.Episodes)
+				}
+				allAlreadyVerified := len(targetEps) > 0
+				for _, ep := range targetEps {
+					if !verifiedSet[ep] {
+						allAlreadyVerified = false
 						_ = e.db.SetEpisodeStatus(j.SubscriptionID, season, ep, "missing")
 					}
-					pendingNotify = append(pendingNotify, notify.Event{
-						Type:  "missing_alert",
-						Title: fmt.Sprintf("《%s》离线任务超时，已退回待追更", s.Title),
-						Items: []string{fmt.Sprintf("集数：%v", j.Episodes)},
-					})
 				}
-				return pendingNotify
+				hasSibling := e.hasOtherActiveOrSucceededSiblingOfflineJob(j.SubscriptionID, j.ID, j.CandidateID)
+				if !hasSibling && !allAlreadyVerified {
+					if j.CandidateID != "" {
+						_ = e.db.UpdateCandidateDecision(j.CandidateID, "failed", reason)
+					}
+					if serr == nil {
+						evs = append(evs, notify.Event{
+							Type:  "missing_alert",
+							Title: fmt.Sprintf(notifyTitle, s.Title),
+							Items: []string{fmt.Sprintf("集数：%v · %s", j.Episodes, reason)},
+						})
+					}
+				}
+				return evs
+			}
+			// Timeout self-healing: offline jobs stuck for >48h are marked failed and rolled back to missing.
+			if createdT, perr := time.Parse(time.RFC3339, j.CreatedAt); perr == nil && time.Since(createdT) > 48*time.Hour {
+				return handleOfflineFail("离线任务超过 48 小时未完成，已超时回退待追更", "《%s》离线任务超时，已退回待追更")
 			}
 			_, drv, err := e.openStorage(j.StorageID)
 			if err != nil {
@@ -1726,107 +2030,185 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 				_ = e.db.UpdateOfflineJob(j.ID, j.Status, j.Progress, err.Error())
 				return nil
 			}
-			_ = e.db.UpdateOfflineJob(j.ID, tk.Status, tk.Progress, tk.ErrorMsg)
 			if tk.Status == "failed" {
-				if j.CandidateID != "" {
-					_ = e.db.UpdateCandidateDecision(j.CandidateID, "failed", tk.ErrorMsg)
-				}
-				s, serr := e.db.GetSubscription(j.SubscriptionID)
-				season := effectiveSeasonNum(s)
-				for _, ep := range normalizeCandidateEpisodes(s, j.Episodes) {
-					_ = e.db.SetEpisodeStatus(j.SubscriptionID, season, ep, "missing")
-				}
-				if serr == nil {
-					pendingNotify = append(pendingNotify, notify.Event{
-						Type:  "missing_alert",
-						Title: fmt.Sprintf("《%s》离线任务失败，已退回待追更", s.Title),
-						Items: []string{fmt.Sprintf("集数：%v · %s", j.Episodes, tk.ErrorMsg)},
-					})
-				}
-				return pendingNotify
+				return handleOfflineFail(tk.ErrorMsg, "《%s》离线任务失败，已退回待追更")
 			}
-			if tk.Status == "completed" {
-				s, serr := e.db.GetSubscription(j.SubscriptionID)
-				if serr != nil {
+			if tk.Status != "completed" {
+				_ = e.db.UpdateOfflineJob(j.ID, tk.Status, tk.Progress, tk.ErrorMsg)
+				return nil
+			}
+			s, serr := e.db.GetSubscription(j.SubscriptionID)
+			if serr != nil {
+				return nil
+			}
+			season := effectiveSeasonNum(s)
+			// Snapshot previous episode state BEFORE reconcileDisk so upgrades enqueue the old file safely.
+			prevEpList, _ := e.db.ListSubscriptionEpisodes(s.ID)
+			prevEps := make(map[int]store.SubscriptionEpisode, len(prevEpList))
+			for _, ep := range prevEpList {
+				if ep.SeasonNum > 0 && ep.SeasonNum != season {
+					continue
+				}
+				prevEps[ep.EpisodeNum] = ep
+			}
+			// Preserve real qualityRank, hasZhSub & rule priority from the originating candidate.
+			qr := 1
+			hasZh := s.ZhOnly
+			candPrio := 0
+			if j.CandidateID != "" {
+				if cand, cerr := e.db.GetSubscriptionCandidate(j.CandidateID); cerr == nil {
+					qr = cand.QualityRank
+					hasZh = cand.HasZhSub
+					evalTitle := cand.Title
+					if strings.TrimSpace(s.CustomWords) != "" {
+						if cleaned, _ := ApplyCustomWords(cand.Title, s.CustomWords); strings.TrimSpace(cleaned) != "" {
+							evalTitle = cleaned
+						}
+					}
+					candPrio = e.resolveEpisodePriority(s, evalTitle, qr, hasZh)
+				}
+			}
+			if candPrio <= 0 {
+				candPrio = FallbackPriority(qr, hasZh)
+			}
+			// Scan ONLY the job's own target storage/directory to avoid cross-storage path mixups.
+			dirEntries := e.scanStorageDirForEpisodes(ctx, s, j.StorageID, j.TargetDir)
+			targetEps := normalizeCandidateEpisodes(s, j.Episodes)
+			type offLandedInfo struct {
+				ep     int
+				path   string
+				fid    string
+				size   int64
+				prev   store.SubscriptionEpisode
+				hasPrv bool
+			}
+			var offVerified []offLandedInfo
+			offUpgradedSet := make(map[int]bool)
+			var offVerifiedEps []int
+			for _, ep := range targetEps {
+				prev, hasPrev := prevEps[ep]
+				landedPath := ""
+				landedFID := tk.FileID
+				var landedSize int64
+				// Priority 1: exact FileID match inside target directory for this episode.
+				if tk.FileID != "" {
+					for _, it := range dirEntries {
+						if it.FileID != tk.FileID {
+							continue
+						}
+						if s.MediaType != "movie" {
+							if sh, ok := seasonHintWithPath(it.Name, it.Path); ok && sh != season {
+								continue
+							}
+						}
+						for _, matchedEp := range extractEntryEpisodes(s, it.Name) {
+							if matchedEp == ep {
+								landedPath = it.Path
+								landedFID = it.FileID
+								landedSize = it.SizeByte
+								break
+							}
+						}
+						if landedPath != "" {
+							break
+						}
+					}
+				}
+				// Priority 2: any matching video in target directory, preferring non-old path on upgrades.
+				if landedPath == "" {
+					for _, it := range dirEntries {
+						if s.MediaType != "movie" {
+							if sh, ok := seasonHintWithPath(it.Name, it.Path); ok && sh != season {
+								continue
+							}
+						}
+						hitEp := false
+						for _, matchedEp := range extractEntryEpisodes(s, it.Name) {
+							if matchedEp == ep {
+								hitEp = true
+								break
+							}
+						}
+						if !hitEp {
+							continue
+						}
+						if hasPrev && prev.TargetStorageID == j.StorageID && it.Path == prev.LandedPath {
+							if landedPath == "" && !s.AllowUpgrade {
+								landedPath = it.Path
+								landedFID = it.FileID
+								landedSize = it.SizeByte
+							}
+							continue
+						}
+						landedPath = it.Path
+						landedFID = it.FileID
+						landedSize = it.SizeByte
+						break
+					}
+				}
+				if landedPath == "" || landedPath == j.TargetDir {
+					continue
+				}
+				offUpgradedSet[ep] = true
+				offVerifiedEps = append(offVerifiedEps, ep)
+				offVerified = append(offVerified, offLandedInfo{ep: ep, path: landedPath, fid: landedFID, size: landedSize, prev: prev, hasPrv: hasPrev})
+			}
+			if len(offVerified) == 0 {
+				const gracePrefix = "等待目录对账|"
+				if strings.HasPrefix(j.LastError, gracePrefix) {
+					if sinceT, perr := time.Parse(time.RFC3339, strings.TrimPrefix(j.LastError, gracePrefix)); perr == nil && time.Since(sinceT) > 10*time.Minute {
+						return handleOfflineFail("离线完成但超过 10 分钟未在目标目录发现匹配视频文件", "《%s》离线完成但未找到视频文件，已退回待追更")
+					}
 					return nil
 				}
-				season := effectiveSeasonNum(s)
-				// Snapshot previous episode state BEFORE reconcileDisk so upgrades enqueue the old file safely.
-				prevEpList, _ := e.db.ListSubscriptionEpisodes(s.ID)
-				prevEps := make(map[int]store.SubscriptionEpisode, len(prevEpList))
-				for _, ep := range prevEpList {
-					if ep.SeasonNum > 0 && ep.SeasonNum != season {
-						continue
-					}
-					prevEps[ep.EpisodeNum] = ep
-				}
-				// Preserve real qualityRank, hasZhSub & rule priority from the originating candidate.
-				qr := 1
-				hasZh := s.ZhOnly
-				candPrio := 0
-				if j.CandidateID != "" {
-					if cand, cerr := e.db.GetSubscriptionCandidate(j.CandidateID); cerr == nil {
-						qr = cand.QualityRank
-						hasZh = cand.HasZhSub
-						candPrio = e.resolveEpisodePriority(s, cand.Title, qr, hasZh)
-					}
-				}
-				if candPrio <= 0 {
-					candPrio = FallbackPriority(qr, hasZh)
-				}
-				_, afterMap, _ := e.reconcileDisk(ctx, s)
-				targetEps := normalizeCandidateEpisodes(s, j.Episodes)
-				for _, ep := range targetEps {
-					landedPath := ""
-					landedFID := tk.FileID
-					var landedSize int64
-					if afterEp, ok := afterMap[ep]; ok && afterEp.LandedPath != "" && afterEp.LandedPath != j.TargetDir {
-						landedPath = afterEp.LandedPath
-						if afterEp.LandedFileID != "" {
-							landedFID = afterEp.LandedFileID
-						}
-						landedSize = afterEp.LandedSize
-					}
-					if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" && prev.LandedPath != j.TargetDir && prev.LandedPath != landedPath && landedPath != "" {
-						prevPrio := prev.Priority
-						if prevPrio <= 0 {
-							prevPrio = FallbackPriority(prev.QualityRank, prev.HasZhSub)
-						}
-						if candPrio > prevPrio || isStrictUpgrade(qr, hasZh, prev.QualityRank, prev.HasZhSub) {
-							_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, j.StorageID, landedPath, "订阅离线洗版替换旧版本（延迟保护）", landedSize, 72)
-						}
-					}
-					_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, ep, j.StorageID, landedPath, landedFID, landedSize, qr, hasZh, candPrio, "offline")
-				}
-				if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, targetEps) && candPrio > s.CurrentPriority {
-					_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
-					s.CurrentPriority = candPrio
-				}
-				_ = e.db.UpdateOfflineJob(j.ID, "archived", 100, "")
-				epsAfter, _ := e.db.ListSubscriptionEpisodes(s.ID)
-				ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
-				now := time.Now().UTC()
-				ws, nr, nt, _ := ComputeNextCheck(s, epsAfter, now, ov.ShowEnded)
-				nextCheckStr := ""
-				if !nt.IsZero() {
-					nextCheckStr = nt.UTC().Format(time.RFC3339)
-				}
-				nextStatus := ""
-				if ws == "COMPLETED" {
-					nextStatus = "completed"
-					_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
-				}
-				_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, now.Format(time.RFC3339), nextCheckStr, "")
-				if s.LinkedPipelineID != "" && e.runner != nil {
-					subpath := e.computePipelineSubpath(s.LinkedPipelineID, j.TargetDir)
-					e.scheduleCascade(s.LinkedPipelineID, subpath)
-				}
-				pendingNotify = append(pendingNotify, notify.Event{
-					Type:  "new_episodes",
-					Title: fmt.Sprintf("《%s》离线任务已完成", s.Title),
-					Items: []string{fmt.Sprintf("集数：%v", targetEps)},
-				})
+				_ = e.db.UpdateOfflineJob(j.ID, "running", 99, gracePrefix+time.Now().UTC().Format(time.RFC3339))
+				return nil
 			}
+			queuedOffOld := make(map[string]bool)
+			for _, item := range offVerified {
+				if item.hasPrv && item.prev.Status == "verified" && s.AllowUpgrade && item.prev.LandedPath != "" && item.prev.LandedPath != j.TargetDir && (item.prev.TargetStorageID != j.StorageID || item.prev.LandedPath != item.path) {
+					oldKey := item.prev.TargetStorageID + "|" + item.prev.LandedPath
+					if !queuedOffOld[oldKey] && !isSharedOldFile(prevEps, offUpgradedSet, item.prev.TargetStorageID, item.prev.LandedPath) {
+						prevPrio := item.prev.Priority
+						if prevPrio <= 0 {
+							prevPrio = FallbackPriority(item.prev.QualityRank, item.prev.HasZhSub)
+						}
+						if candPrio > prevPrio || isStrictUpgrade(qr, hasZh, item.prev.QualityRank, item.prev.HasZhSub) {
+							queuedOffOld[oldKey] = true
+							_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, item.prev.TargetStorageID, item.prev.LandedPath, j.StorageID, item.path, "订阅离线洗版替换旧版本（延迟保护）", item.size, 72)
+						}
+					}
+				}
+				_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, j.StorageID, item.path, item.fid, item.size, qr, hasZh, candPrio, "offline")
+			}
+			if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, offVerifiedEps) && candPrio > s.CurrentPriority {
+				_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
+				s.CurrentPriority = candPrio
+			}
+			_ = e.db.UpdateOfflineJob(j.ID, "archived", 100, "")
+			epsAfter, _ := e.db.ListSubscriptionEpisodes(s.ID)
+			ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
+			now := time.Now().UTC()
+			ws, nr, nt, _ := ComputeNextCheck(s, epsAfter, now, ov.ShowEnded)
+			nextCheckStr := ""
+			if !nt.IsZero() {
+				nextCheckStr = nt.UTC().Format(time.RFC3339)
+			}
+			nextStatus := ""
+			if ws == "COMPLETED" {
+				nextStatus = "completed"
+				_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
+			}
+			_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, now.Format(time.RFC3339), nextCheckStr, "")
+			if s.LinkedPipelineID != "" && e.runner != nil {
+				subpath := e.computePipelineSubpath(s.LinkedPipelineID, j.TargetDir)
+				e.scheduleCascade(s.LinkedPipelineID, subpath)
+			}
+			pendingNotify = append(pendingNotify, notify.Event{
+				Type:  "new_episodes",
+				Title: fmt.Sprintf("《%s》离线任务已完成", s.Title),
+				Items: []string{fmt.Sprintf("集数：%v", offVerifiedEps)},
+			})
 			return pendingNotify
 		}()
 		for _, ev := range pendingNotify {

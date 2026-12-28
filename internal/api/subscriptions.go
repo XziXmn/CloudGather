@@ -903,40 +903,8 @@ func (s *Server) listOfflineJobsFiltered(subID string, limit int) ([]store.Subsc
 }
 
 func (s *Server) retryOfflineJob(ctx context.Context, actor, actorKind, jobID string) (store.SubscriptionOfflineJob, error) {
-	job, err := s.DB.GetOfflineJob(jobID)
-	if err != nil {
-		return store.SubscriptionOfflineJob{}, err
-	}
-	drv, err := s.openDriverByID(job.StorageID)
-	if err != nil {
-		return store.SubscriptionOfflineJob{}, err
-	}
-	od, ok := drv.(storage.OfflineDriver)
-	if !ok {
-		return store.SubscriptionOfflineJob{}, storage.ErrNotSupported
-	}
-	tk, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
-		URL:       job.MagnetURL,
-		DstDirRel: job.TargetDir,
-	})
-	if err != nil {
-		_ = s.DB.UpdateOfflineJob(job.ID, "failed", job.Progress, engine.SanitizeErrForLog(err))
-		return store.SubscriptionOfflineJob{}, err
-	}
-	created, err := s.DB.CreateOfflineJob(store.SubscriptionOfflineJob{
-		SubscriptionID: job.SubscriptionID,
-		CandidateID:    job.CandidateID,
-		StorageID:      job.StorageID,
-		Provider:       job.Provider,
-		RemoteTaskID:   tk.TaskID,
-		MagnetURL:      job.MagnetURL,
-		TargetDir:      job.TargetDir,
-		Episodes:       job.Episodes,
-		Status:         "running",
-		Progress:       tk.Progress,
-	})
+	created, err := s.SubEngine.RetryOfflineJob(ctx, jobID)
 	if err == nil {
-		_ = s.DB.UpdateOfflineJob(job.ID, "archived", job.Progress, "已重新投递为 "+created.ID)
 		_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "云盘离线", "重试了离线任务「"+jobID+"」", "sub.retry_offline", nil)
 	}
 	return created, err

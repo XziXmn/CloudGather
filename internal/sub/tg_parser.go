@@ -59,7 +59,7 @@ func ParseTGMessage(chatRef, msgID, text string) []Candidate {
 		return nil
 	}
 	eps := ExtractEpisodes(text)
-	seasonHint := ExtractSeasonHint(text)
+	seasonHint, hasSeasonHint := ExtractSeasonHintExplicit(text)
 	hasZh := DetectChineseSub(text)
 	qr := DetectQualityRank(text)
 	title := firstNonEmptyLine(text)
@@ -94,6 +94,7 @@ func ParseTGMessage(chatRef, msgID, text string) []Candidate {
 				InfoHash:      infoHash,
 				Episodes:      eps,
 				SeasonHint:    seasonHint,
+				HasSeasonHint: hasSeasonHint,
 				HasChineseSub: hasZh,
 				QualityRank:   qr,
 				Seeds:         -1,
@@ -125,6 +126,7 @@ func ParseTGMessage(chatRef, msgID, text string) []Candidate {
 			URL:           raw,
 			Episodes:      eps,
 			SeasonHint:    seasonHint,
+			HasSeasonHint: hasSeasonHint,
 			HasChineseSub: hasZh,
 			QualityRank:   qr,
 			Seeds:         -1,

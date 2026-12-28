@@ -879,6 +879,7 @@ func RunMetadataScrape(
 		}
 
 		seasonsSeen := make(map[int]bool)
+		seasonFetchFailed := make(map[int]bool)
 		for _, ep := range eps {
 			sNum := ep.mctx.Season
 			if seasonsSeen[sNum] {
@@ -886,9 +887,15 @@ func RunMetadataScrape(
 			}
 			seasonsSeen[sNum] = true
 			var sm RichSeasonMeta
+			tmdbSeasonErr := false
 			if showMeta.TMDBID > 0 && tmdbKey != "" {
 				if fetched, ferr := FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, imgQuality, showMeta.TMDBID, sNum); ferr == nil {
 					sm = fetched
+				} else {
+					tmdbSeasonErr = true
+					if logFn != nil {
+						logFn("warn", fmt.Sprintf("拉取 TMDB 剧集季元数据失败：%s S%02d：%v", showMeta.Title, sNum, ferr))
+					}
 				}
 			}
 			if sm.Episodes == nil {
@@ -929,12 +936,15 @@ func RunMetadataScrape(
 					}
 				}
 			}
+			if tmdbSeasonErr && len(sm.Episodes) == 0 {
+				seasonFetchFailed[sNum] = true
+			}
 			seasonCache[sNum] = sm
 
 			// Write season.nfo + seasonXX-poster at show root + poster inside season dir (skip shared root when flat).
 			if !isFlat {
 				sDirRel := seasonDirs[sNum]
-				if sDirRel != "" && writeNfo {
+				if sDirRel != "" && writeNfo && !seasonFetchFailed[sNum] {
 					sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
 					sNFOPath := cleanSlashPath(path.Join(sOutDir, "season.nfo"))
 					existingSeason, hasSeasonNFO := readExistingNFO(ctx, dstDrv, sNFOPath)
@@ -1071,6 +1081,10 @@ func RunMetadataScrape(
 						}
 					}
 					if !found {
+						if seasonFetchFailed[ep.mctx.Season] {
+							atomic.AddInt64(&failA, 1)
+							continue
+						}
 						if logFn != nil {
 							logFn("warn", fmt.Sprintf("未命中剧集单集元数据：%s S%02dE%02d（%s）", showMeta.Title, ep.mctx.Season, ep.mctx.Episode, path.Base(ep.rel)))
 						}
@@ -1303,7 +1317,7 @@ func RunMetadataCompleteWithFilter(
 						raw, _ := io.ReadAll(io.LimitReader(rc, 2<<20))
 						_ = rc.Close()
 						parsed := ParseNFOExtended(raw)
-						if parsed.UnsafeXML || parsed.Locked || parsed.RootTag != "episodedetails" || parsed.Episode <= 0 {
+						if parsed.UnsafeXML || parsed.Locked || parsed.RootTag != "episodedetails" || parsed.Episode <= 0 || !parsed.HasSeason {
 							continue
 						}
 						lockTitle := isFieldLocked(parsed.LockedFields, "title")
@@ -1330,15 +1344,12 @@ func RunMetadataCompleteWithFilter(
 								}
 							}
 						}
-						if !found {
+						if !found && parsed.Season <= 1 {
 							if bgmID := getAncBGM(f.Path); bgmID > 0 {
 								if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr == nil {
 									mp := norm
 									if parsed.Season == 0 {
 										mp = spec
-										if len(mp) == 0 {
-											mp = norm
-										}
 									}
 									if cand, ok := mp[parsed.Episode]; ok {
 										em, found = cand, true
@@ -1505,7 +1516,10 @@ func RunMetadataZhWithDBFiltered(
 			}
 			return 0
 		}
-		policyFP := fmt.Sprintf("t%d_p%d_l%d_g%d_b%d_a%d_o%d_m%s", b2i(translateTitle), b2i(translatePlot), b2i(translateTagline), b2i(translateGenre), b2i(fallbackBangumi), b2i(aiFallback), b2i(onlyNonChinese), aiModel)
+		hasTMDB := strings.TrimSpace(sys.TmdbAPIKey) != ""
+		hasAI := aiFallback && aiBase != "" && aiKey != ""
+		hasAnyProvider := hasTMDB || fallbackBangumi || hasAI
+		policyFP := fmt.Sprintf("t%d_p%d_l%d_g%d_b%d_a%d_o%d_tk%d_ak%d_m%s", b2i(translateTitle), b2i(translatePlot), b2i(translateTagline), b2i(translateGenre), b2i(fallbackBangumi), b2i(aiFallback), b2i(onlyNonChinese), b2i(hasTMDB), b2i(hasAI), aiModel)
 		zhSkipKey := ""
 		if parsed.TMDBID > 0 {
 			zhSkipKey = fmt.Sprintf("neg:zh:%s:tmdb:%d:s%d:e%d:%s:%s", parsed.RootTag, parsed.TMDBID, parsed.Season, parsed.Episode, lang, policyFP)
@@ -1634,8 +1648,11 @@ func RunMetadataZhWithDBFiltered(
 		if fallbackBangumi && (needTitle || needPlot) && (parsed.RootTag == "tvshow" || parsed.RootTag == "movie" || parsed.RootTag == "episodedetails") {
 			bgmID := 0
 			if parsed.RootTag == "episodedetails" {
-				// Episode NFO's own uniqueid[bangumi] is BangumiEpID, NOT the show SubjectID.
-				bgmID = getAncBGM(f.Path)
+				// Episode NFO's own uniqueid[bangumi] is BangumiEpID, NOT the show SubjectID;
+				// ancestor tvshow.nfo Bangumi ID applies only to Season 1 / specials.
+				if parsed.HasSeason && parsed.Season <= 1 {
+					bgmID = getAncBGM(f.Path)
+				}
 			} else {
 				bgmID = parsed.BangumiID
 				if bgmID == 0 && query != "" {
@@ -1727,7 +1744,7 @@ func RunMetadataZhWithDBFiltered(
 		}
 		outBytes, changed := PatchNFOFields(raw, patches, doGenre)
 		if !changed {
-			if zhSkipKey != "" && !isMultiEp && !hadProviderErr && !aiTripped && ctx.Err() == nil && (needTitle || needPlot || needTagline) {
+			if zhSkipKey != "" && hasAnyProvider && !isMultiEp && !hadProviderErr && !aiTripped && ctx.Err() == nil && (needTitle || needPlot || needTagline) {
 				setNegCache(db, zhSkipKey, "zh", 24*time.Hour)
 			}
 			skipped++

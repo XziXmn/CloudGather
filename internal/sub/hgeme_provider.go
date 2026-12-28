@@ -285,6 +285,7 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 			if pass == "" {
 				pass = strings.TrimSpace(pi.Pwd)
 			}
+			sh, hasSH := ExtractSeasonHintExplicit(title + " " + r.Title)
 			out = append(out, Candidate{
 				SubscriptionID: q.SubscriptionID,
 				Fingerprint:    "hgeme:" + ShortHash8(r.URL+"|"+u),
@@ -295,7 +296,8 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 				URL:            u,
 				PassCode:       pass,
 				Episodes:       ExtractEpisodes(title + " " + r.Title),
-				SeasonHint:     ExtractSeasonHint(title + " " + r.Title),
+				SeasonHint:     sh,
+				HasSeasonHint:  hasSH,
 				HasChineseSub:  DetectChineseSub(title + " " + r.Title),
 				QualityRank:    DetectQualityRank(title),
 				Seeds:          -1,
@@ -317,6 +319,7 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 			if fpKey == "" {
 				fpKey = ShortHash8(mag)
 			}
+			sh, hasSH := ExtractSeasonHintExplicit(title + " " + r.Title)
 			out = append(out, Candidate{
 				SubscriptionID: q.SubscriptionID,
 				Fingerprint:    "mag:" + fpKey,
@@ -327,7 +330,8 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 				URL:            mag,
 				InfoHash:       ih,
 				Episodes:       ExtractEpisodes(title + " " + r.Title),
-				SeasonHint:     ExtractSeasonHint(title + " " + r.Title),
+				SeasonHint:     sh,
+				HasSeasonHint:  hasSH,
 				HasChineseSub:  DetectChineseSub(title + " " + r.Title),
 				QualityRank:    DetectQualityRank(title),
 				Seeds:          seeds,

@@ -285,6 +285,37 @@ var windowBackoffs = []time.Duration{
 	48 * time.Hour,
 }
 
+// allTargetEpisodesVerified reports whether every episode in the subscription's target range is verified
+// and no in-flight (saved / offline_pending) or uncreated row remains.
+func allTargetEpisodesVerified(s store.Subscription, eps []store.SubscriptionEpisode) bool {
+	startEp := s.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	byNum := make(map[int]store.SubscriptionEpisode, len(eps))
+	targetCount := 0
+	for _, e := range eps {
+		if !inSubTargetRange(s, e.EpisodeNum) {
+			continue
+		}
+		targetCount++
+		if e.Status != "verified" {
+			return false
+		}
+		byNum[e.EpisodeNum] = e
+	}
+	if s.TotalEpisode >= startEp {
+		for ep := startEp; ep <= s.TotalEpisode; ep++ {
+			row, ok := byNum[ep]
+			if !ok || row.Status != "verified" {
+				return false
+			}
+		}
+		return true
+	}
+	return targetCount > 0
+}
+
 // ComputeNextCheck advances the subscription window state machine based on current episode ledger
 // or fixed searchIntervalHours when explicitly configured (1..8760).
 func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now time.Time, showEnded bool) (windowState string, nextRetry int, nextCheck time.Time, shouldAlertMissing bool) {
@@ -293,24 +324,11 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 		if hrs > 8760 {
 			hrs = 8760
 		}
-		if s.AllowUpgrade && s.CurrentPriority >= 100 {
+		if s.AllowUpgrade && s.CurrentPriority >= 100 && allTargetEpisodesVerified(s, eps) {
 			return "COMPLETED", 0, time.Time{}, false
 		}
-		if !s.AllowUpgrade && showEnded {
-			allDone := false
-			for _, e := range eps {
-				if !inSubTargetRange(s, e.EpisodeNum) {
-					continue
-				}
-				if e.Status != "verified" {
-					allDone = false
-					break
-				}
-				allDone = true
-			}
-			if allDone {
-				return "COMPLETED", 0, time.Time{}, false
-			}
+		if !s.AllowUpgrade && showEnded && allTargetEpisodesVerified(s, eps) {
+			return "COMPLETED", 0, time.Time{}, false
 		}
 		return "WINDOW_ACTIVE", 0, now.Add(time.Duration(hrs) * time.Hour), false
 	}
@@ -379,7 +397,7 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 		return "WINDOW_ACTIVE", 0, now.Add(30 * time.Minute), false
 	}
 
-	if allVerified && (showEnded || (hasOv && ov.MaxEpisode > 0 && targetCount >= ov.MaxEpisode)) {
+	if allVerified && allTargetEpisodesVerified(s, eps) && (showEnded || (hasOv && ov.MaxEpisode > 0 && targetCount >= ov.MaxEpisode)) {
 		if s.AllowUpgrade && s.CurrentPriority < 100 {
 			return "CAUGHT_UP", 0, now.Add(6 * time.Hour), false
 		}

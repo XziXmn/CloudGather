@@ -281,7 +281,10 @@ func TestSevenStepEngineReconcileOldShareDiffSelfShareUpgradeAndOffline(t *testi
 		t.Fatalf("expected source marked disabled_self_share on code=204, got %s", srcs[0].Status)
 	}
 
-	// Offline job polling completes EP04 & archives job
+	// Offline job polling completes EP04 & archives job (simulate landed video file in target dir)
+	gyMock.diskItems = append(gyMock.diskItems, storage.Entry{
+		Name: "测试剧 S01E04 1080p 中字.mkv", Path: "/nas/测试剧/测试剧 S01E04 1080p 中字.mkv", FileID: "off_f1", SizeByte: 1500,
+	})
 	_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{SubscriptionID: subObj.ID, SeasonNum: 1, EpisodeNum: 4, AirDate: "2026-12-23", Status: "offline_pending"})
 	_, _ = db.CreateOfflineJob(store.SubscriptionOfflineJob{
 		SubscriptionID: subObj.ID, StorageID: stGY.ID, Provider: "guangya", RemoteTaskID: "off_m1",

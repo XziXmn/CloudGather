@@ -28,6 +28,7 @@ type Candidate struct {
 	ShareFileIDs   []string       `json:"shareFileIds,omitempty"`
 	Episodes       []int          `json:"episodes,omitempty"`
 	SeasonHint     int            `json:"seasonHint,omitempty"`
+	HasSeasonHint  bool           `json:"hasSeasonHint,omitempty"`
 	HasChineseSub  bool           `json:"hasChineseSub"`
 	QualityRank    int            `json:"qualityRank"` // 0=4K 1=1080P/高码/蓝光 2=720P 3=其他
 	SizeBytes      int64          `json:"sizeBytes,omitempty"`
@@ -75,12 +76,13 @@ var (
 	reQuality1080P  = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
 	reQuality720P   = regexp.MustCompile(`(?i)(?:720p)`)
 	reJunkName      = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
-	reEpRange       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（])(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*0*(\d{1,4})\s*(?:[集话話期])?`)
-	reEpSE          = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*[-~E]\s*0*(\d{1,4}))?`)
-	reEpX           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
-	reEpUpdateTo    = regexp.MustCompile(`(?i)(?:更新?至|更至|全)\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|kb|tb|k|p|d|x)\b|(秒|分|分钟|小时|时|天|年|月|日|周|版|声道|帧|位|兆|倍)|([集话話期]?))`)
-	reEpSingle      = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[【（])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]】）]))`)
-	reSeasonHint    = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
+	reEpRange           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（])(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*(?:EP?|第)?\s*0*(\d{1,4})\s*(?:[集话話期])?`)
+	reEpSE              = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*(?:[-~]\s*(?:E[Pp]?)?|E[Pp]?)\s*0*(\d{1,4}))?`)
+	reEpX               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
+	reEpUpdateTo        = regexp.MustCompile(`(?i)(?:更新?至|更至|全)\s*(?:第|E[Pp]?)?\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|kb|tb|k|p|d|x)\b|(秒|分|分钟|小时|时|天|年|月|日|周|版|声道|帧|位|兆|倍)|([集话話期]?))`)
+	reEpSingle          = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[【（])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]】）]))`)
+	reSeasonHint        = regexp.MustCompile(`(?i)(?:S(\d{1,2})(?:E\d|$|[\s._\-\)\]])|第\s*([一二三四五六七八九十\d]+)\s*[季部]|Season\s*0*(\d{1,2}))`)
+	reSpecialSeasonHint = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/\\])(?:Specials?|OVA|OAD|SP\d*)(?:$|[\s._\-\)\]】/\\])`)
 	reFileSizeGB    = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*gb\b`)
 	reAudioChannels = regexp.MustCompile(`(?i)(?:dts|ac3|eac3|ddp|truehd|atmos|aac|flac)[.\s_-]*[57]\.[01]`)
 	reVideoFileExts = map[string]bool{
@@ -191,26 +193,41 @@ func parseCNSeason(s string) int {
 	}
 }
 
+// ExtractSeasonHintExplicit parses a season number from text, distinguishing explicit S00/Specials (0, true)
+// from unspecified season (0, false).
+func ExtractSeasonHintExplicit(text string) (int, bool) {
+	m := reSeasonHint.FindStringSubmatch(text)
+	if len(m) > 0 {
+		if m[1] != "" {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+				return n, true
+			}
+		}
+		if m[2] != "" {
+			if n := parseCNSeason(m[2]); n >= 0 {
+				if n == 0 && !strings.Contains(m[2], "0") {
+					// Unknown CN numeral
+				} else {
+					return n, true
+				}
+			}
+		}
+		if m[3] != "" {
+			if n, err := strconv.Atoi(m[3]); err == nil && n >= 0 && n <= 99 {
+				return n, true
+			}
+		}
+	}
+	if reSpecialSeasonHint.MatchString(text) {
+		return 0, true
+	}
+	return 0, false
+}
+
 // ExtractSeasonHint parses a season number from a post or filename, returning 0 when unspecified.
 func ExtractSeasonHint(text string) int {
-	m := reSeasonHint.FindStringSubmatch(text)
-	if len(m) == 0 {
-		return 0
-	}
-	if m[1] != "" {
-		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
-			return n
-		}
-	}
-	if m[2] != "" {
-		return parseCNSeason(m[2])
-	}
-	if m[3] != "" {
-		if n, err := strconv.Atoi(m[3]); err == nil && n >= 0 && n <= 99 {
-			return n
-		}
-	}
-	return 0
+	n, _ := ExtractSeasonHintExplicit(text)
+	return n
 }
 
 // ExtractEpisodes extracts deduplicated ascending episode numbers from filenames or TG post text.
@@ -334,7 +351,7 @@ func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) fl
 		return 0.25
 	}
 	conf := 0.72
-	if sub.SeasonNum > 0 && c.SeasonHint > 0 {
+	if sub.SeasonNum > 0 && (c.HasSeasonHint || c.SeasonHint > 0) {
 		if c.SeasonHint == sub.SeasonNum {
 			conf += 0.12
 		} else {
@@ -434,8 +451,9 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 				matchTitle = cleaned
 				c.QualityRank = DetectQualityRank(matchTitle)
 				c.HasChineseSub = DetectChineseSub(matchTitle)
-				if sh := ExtractSeasonHint(cleaned); sh > 0 {
+				if sh, ok := ExtractSeasonHintExplicit(cleaned); ok {
 					c.SeasonHint = sh
+					c.HasSeasonHint = true
 				}
 				if parsed := ExtractEpisodes(cleaned); len(parsed) > 0 {
 					c.Episodes = parsed

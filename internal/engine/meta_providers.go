@@ -749,6 +749,7 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 		return RichSeasonMeta{}, err
 	}
 	// Multi-region Chinese fallback for missing/generic episode titles or missing overviews.
+	fallbackErr := false
 	if strings.HasPrefix(strings.ToLower(lang), "zh") {
 		needsFallback := false
 		for _, ep := range season.Episodes {
@@ -764,6 +765,7 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 				}
 				fb, ferr := fetchTMDBSeasonRaw(ctx, apiKey, fbLang, proxyURL, imgQuality, showID, seasonNum)
 				if ferr != nil {
+					fallbackErr = true
 					continue
 				}
 				if !containsHan(season.Title) && containsHan(fb.Title) {
@@ -794,7 +796,11 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 		}
 	}
 	if raw, err := json.Marshal(season); err == nil {
-		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), dynamicMetaTTL(season.Premiered))
+		ttl := dynamicMetaTTL(season.Premiered)
+		if fallbackErr && ttl > 30*time.Minute {
+			ttl = 30 * time.Minute
+		}
+		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), ttl)
 	}
 	return season, nil
 }
@@ -1356,6 +1362,7 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 	}
 
 	// Best-effort characters (CV -> actor)
+	partialErr := false
 	if cr, cerr := bgmRequest(ctx, http.MethodGet, fmt.Sprintf("%s/v0/subjects/%d/characters", base, subjectID), token, proxyURL, nil); cerr == nil {
 		var chars []struct {
 			Name     string `json:"name"`
@@ -1402,8 +1409,12 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 					})
 				}
 			}
+		} else {
+			partialErr = true
 		}
 		_ = cr.Body.Close()
+	} else {
+		partialErr = true
 	}
 
 	// Best-effort persons (director / writer / studio)
@@ -1424,8 +1435,12 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 					meta.Studios = append(meta.Studios, pn.Name)
 				}
 			}
+		} else {
+			partialErr = true
 		}
 		_ = pr.Body.Close()
+	} else {
+		partialErr = true
 	}
 	// Infobox fallback for Studios ("动画制作")
 	for _, info := range s.Infobox {
@@ -1461,7 +1476,11 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 	}
 
 	if raw, err := json.Marshal(meta); err == nil {
-		_ = db.SetMetadataCache(cacheKey, "bangumi", string(raw), dynamicMetaTTL(meta.Premiered))
+		ttl := dynamicMetaTTL(meta.Premiered)
+		if partialErr && ttl > 30*time.Minute {
+			ttl = 30 * time.Minute
+		}
+		_ = db.SetMetadataCache(cacheKey, "bangumi", string(raw), ttl)
 	}
 	return meta, nil
 }
@@ -1483,6 +1502,18 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 			return pack.Normal, pack.Special, nil
 		}
 	}
+	normal, special, err := fetchBangumiEpisodesRaw(ctx, token, proxyURL, subjectID)
+	if err != nil {
+		return normal, special, err
+	}
+	raw, _ := json.Marshal(map[string]any{"normal": normal, "special": special})
+	_ = db.SetMetadataCache(cacheKey, "bangumi", string(raw), 7*24*time.Hour)
+	return normal, special, nil
+}
+
+func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjectID int) (map[int]RichEpisodeMeta, map[int]RichEpisodeMeta, error) {
+	normal := make(map[int]RichEpisodeMeta)
+	special := make(map[int]RichEpisodeMeta)
 	base := strings.TrimRight(bgmAPIBase, "/")
 	for offset := 0; offset < 5000; {
 		resp, err := bgmRequest(ctx, http.MethodGet, fmt.Sprintf("%s/v0/episodes?subject_id=%d&limit=50&offset=%d", base, subjectID, offset), token, proxyURL, nil)
@@ -1568,8 +1599,6 @@ func FetchBangumiEpisodes(ctx context.Context, db *store.DB, token, proxyURL str
 			break
 		}
 	}
-	raw, _ := json.Marshal(map[string]any{"normal": normal, "special": special})
-	_ = db.SetMetadataCache(cacheKey, "bangumi", string(raw), 7*24*time.Hour)
 	return normal, special, nil
 }
 
@@ -1923,7 +1952,8 @@ func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, la
 	return info, nil
 }
 
-// FetchTMDBShowSchedule retrieves TV status and season episode air dates via existing cached clients.
+// FetchTMDBShowSchedule retrieves TV status and season episode air dates with a short schedule cache
+// (6h for ongoing shows, 24h for ended/canceled shows) so airing updates aren't pinned by 30-day metadata TTLs.
 func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, proxyURL string, tmdbID, seasonNum int) (ShowScheduleInfo, error) {
 	if strings.TrimSpace(apiKey) == "" || tmdbID <= 0 {
 		return ShowScheduleInfo{}, fmt.Errorf("missing TMDB key or id")
@@ -1931,30 +1961,51 @@ func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, prox
 	if seasonNum < 0 {
 		seasonNum = 1
 	}
-	tv, err := FetchTMDBTVFull(ctx, db, apiKey, lang, proxyURL, "balanced", tmdbID, 0)
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	schedKey := fmt.Sprintf("schedule:tmdb:%d:s%d:%s", tmdbID, seasonNum, strings.ToLower(lang))
+	if cached, ok := db.GetMetadataCache(schedKey); ok {
+		var info ShowScheduleInfo
+		if json.Unmarshal([]byte(cached), &info) == nil {
+			return info, nil
+		}
+	}
+	var tvBrief struct {
+		Status       string  `json:"status"`
+		Overview     string  `json:"overview"`
+		PosterPath   string  `json:"poster_path"`
+		BackdropPath string  `json:"backdrop_path"`
+		VoteAverage  float64 `json:"vote_average"`
+		OriginalLang string  `json:"original_language"`
+	}
+	if err := tmdbFetchCachedJSON(ctx, db, apiKey, proxyURL, fmt.Sprintf("/tv/%d", tmdbID), map[string]string{"language": lang}, &tvBrief, 6*time.Hour); err != nil {
+		return ShowScheduleInfo{}, err
+	}
+	sm, err := fetchTMDBSeasonRaw(ctx, apiKey, lang, proxyURL, "balanced", tmdbID, seasonNum)
 	if err != nil {
 		return ShowScheduleInfo{}, err
 	}
-	sm, err := FetchTMDBSeasonFull(ctx, db, apiKey, lang, proxyURL, "balanced", tmdbID, seasonNum)
-	if err != nil {
-		return ShowScheduleInfo{}, err
+	imgRoot := strings.TrimRight(tmdbImgBase, "/")
+	posterURL := ""
+	if tvBrief.PosterPath != "" {
+		posterURL = imgRoot + "/" + tmdbImageSize("poster", "balanced") + tvBrief.PosterPath
 	}
-	var voteAvg float64
-	if tv.Rating != "" {
-		_, _ = fmt.Sscanf(tv.Rating, "%f", &voteAvg)
-	}
-	posterURL := tv.PosterURL
 	if sm.PosterURL != "" {
 		posterURL = sm.PosterURL
 	}
+	backdropURL := ""
+	if tvBrief.BackdropPath != "" {
+		backdropURL = imgRoot + "/" + tmdbImageSize("backdrop", "balanced") + tvBrief.BackdropPath
+	}
 	info := ShowScheduleInfo{
-		Status:        tv.Status,
+		Status:        tvBrief.Status,
 		TotalEpisodes: len(sm.Episodes),
 		PosterURL:     posterURL,
-		BackdropURL:   tv.FanartURL,
-		VoteAverage:   voteAvg,
-		Overview:      tv.Plot,
-		OriginalLang:  tv.OriginalLang,
+		BackdropURL:   backdropURL,
+		VoteAverage:   tvBrief.VoteAverage,
+		Overview:      tvBrief.Overview,
+		OriginalLang:  tvBrief.OriginalLang,
 		Episodes:      make([]ScheduleEpisodeItem, 0, len(sm.Episodes)),
 	}
 	epNums := make([]int, 0, len(sm.Episodes))
@@ -1977,15 +2028,30 @@ func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, prox
 			info.NextEpisode = ep.Episode
 		}
 	}
+	ttl := 6 * time.Hour
+	lowStatus := strings.ToLower(strings.TrimSpace(tvBrief.Status))
+	if lowStatus == "ended" || lowStatus == "canceled" || lowStatus == "cancelled" {
+		ttl = 24 * time.Hour
+	}
+	if raw, merr := json.Marshal(info); merr == nil {
+		_ = db.SetMetadataCache(schedKey, "tmdb", string(raw), ttl)
+	}
 	return info, nil
 }
 
-// FetchBangumiShowSchedule retrieves anime episode air dates via Bangumi v0 episodes API.
+// FetchBangumiShowSchedule retrieves anime episode air dates via Bangumi v0 episodes API with a 6h schedule cache.
 func FetchBangumiShowSchedule(ctx context.Context, db *store.DB, token, proxyURL string, subjectID int) (ShowScheduleInfo, error) {
 	if subjectID <= 0 {
 		return ShowScheduleInfo{}, fmt.Errorf("invalid bangumi subject id")
 	}
-	norm, _, err := FetchBangumiEpisodes(ctx, db, token, proxyURL, subjectID)
+	schedKey := fmt.Sprintf("schedule:bgm:%d", subjectID)
+	if cached, ok := db.GetMetadataCache(schedKey); ok {
+		var info ShowScheduleInfo
+		if json.Unmarshal([]byte(cached), &info) == nil {
+			return info, nil
+		}
+	}
+	norm, _, err := fetchBangumiEpisodesRaw(ctx, token, proxyURL, subjectID)
 	if err != nil {
 		return ShowScheduleInfo{}, err
 	}
@@ -2013,6 +2079,9 @@ func FetchBangumiShowSchedule(ctx context.Context, db *store.DB, token, proxyURL
 			info.NextSeason = ep.Season
 			info.NextEpisode = ep.Episode
 		}
+	}
+	if raw, merr := json.Marshal(info); merr == nil {
+		_ = db.SetMetadataCache(schedKey, "bangumi", string(raw), 6*time.Hour)
 	}
 	return info, nil
 }
