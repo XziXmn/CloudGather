@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,13 @@ var reservedSubIDs = map[string]bool{
 	"offline-jobs": true,
 	"search":       true,
 	"ingest":       true,
+	"batch":        true,
+	"history":      true,
+	"defaults":     true,
+	"rule-groups":  true,
+	"providers":    true,
+	"tmdb":         true,
+	"poster-proxy": true,
 }
 
 func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
@@ -34,6 +42,28 @@ func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 	}
 	if in.SeasonNum <= 0 {
 		in.SeasonNum = 1
+	}
+	if in.StartEpisode <= 0 {
+		in.StartEpisode = 1
+	}
+	if in.TotalEpisode < 0 {
+		return fmt.Errorf("总集数不能为负数")
+	}
+	if in.SearchIntervalHours < 0 || in.SearchIntervalHours > 8760 {
+		return fmt.Errorf("自定义检查周期须为 0（动态日历）或 1–8760 小时")
+	}
+	for _, rx := range []struct{ label, pat string }{
+		{"质量正则", in.Quality},
+		{"分辨率正则", in.Resolution},
+		{"特效正则", in.Effect},
+		{"包含正则", in.IncludeRegex},
+		{"排除正则", in.ExcludeRegex},
+	} {
+		if p := strings.TrimSpace(rx.pat); p != "" {
+			if _, err := regexp.Compile("(?i)" + p); err != nil {
+				return fmt.Errorf("%s语法无效：%v", rx.label, err)
+			}
+		}
 	}
 	if hasDotDotSegment(in.PrimaryDstPath) || hasDotDotSegment(in.SecondaryDstPath) {
 		return fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
@@ -87,6 +117,7 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := s.validateSubscriptionInput(&in.Subscription); err != nil {
 				return nil, err
 			}
+			s.applyDefaultSubscribeConfig(&in.Subscription, raw)
 			var prevPtr *store.Subscription
 			if in.ID != "" {
 				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
@@ -548,6 +579,8 @@ func (s *Server) registerSubscriptionBusOps() {
 			return s.execStorageOfflineTasks(ctx, in.StorageID, in.Page, in.PageSize)
 		},
 	})
+
+	s.registerSubscriptionMPBusOps()
 }
 
 /* ---------------- Shared Helpers ---------------- */
@@ -589,6 +622,12 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 	allowedPatchFields := map[string]bool{
 		"title": true, "aliases": true, "mediaType": true, "year": true, "seasonNum": true,
 		"tmdbId": true, "bgmId": true, "imdbId": true,
+		"posterUrl": true, "backdropUrl": true, "voteAverage": true, "overview": true,
+		"keyword": true, "quality": true, "resolution": true, "effect": true,
+		"includeRegex": true, "excludeRegex": true, "filterGroupIds": true,
+		"customWords": true, "sourceSites": true,
+		"startEpisode": true, "totalEpisode": true, "manualTotalEpisode": true,
+		"episodeGroup": true, "searchIntervalHours": true, "bestVersionFull": true,
 		"primaryStorageId": true, "primaryDstPath": true,
 		"secondaryStorageId": true, "secondaryDstPath": true,
 		"routingPolicy": true, "linkedPipelineId": true,
@@ -626,6 +665,10 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 	next.LastError = prev.LastError
 	if err := s.validateSubscriptionInput(&next); err != nil {
 		return store.Subscription{}, "", err
+	}
+	// Reset full-season upgrade baseline when the target episode range expands.
+	if next.BestVersionFull && (next.StartEpisode < prev.StartEpisode || (next.TotalEpisode > prev.TotalEpisode && prev.TotalEpisode > 0)) {
+		next.CurrentPriority = 0
 	}
 	saved, err := s.DB.SaveSubscription(next)
 	if err != nil {
@@ -765,7 +808,11 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 	}
 	kw := strings.TrimSpace(keyword)
 	if kw == "" {
-		kw = item.Title
+		if strings.TrimSpace(item.Keyword) != "" {
+			kw = strings.TrimSpace(item.Keyword)
+		} else {
+			kw = item.Title
+		}
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 15
@@ -783,7 +830,12 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 	if strings.TrimSpace(keyword) != "" && !strings.EqualFold(kw, item.Title) {
 		rankSub.Aliases = append(append([]string(nil), item.Aliases...), kw)
 	}
-	ranked := sub.ScoreAndRankCandidates(rankSub, nil, all)
+	var ruleSet *sub.CompiledRuleSet
+	if groups, gerr := s.DB.ListFilterRuleGroups(); gerr == nil && len(groups) > 0 {
+		picked := sub.ResolveEffectiveRuleGroups(groups, rankSub)
+		ruleSet, _ = sub.CompileRuleLayers(picked)
+	}
+	ranked := sub.ScoreAndRankCandidatesWithRules(rankSub, nil, all, ruleSet, "")
 	return map[string]any{
 		"candidates": ranked,
 		"rawCount":   len(all),
@@ -1127,6 +1179,10 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if s.handleSubscriptionMPRoute(w, r, parts) {
+		return
+	}
+
 	// GET /api/v2/subscriptions/offline-jobs
 	if len(parts) == 1 && parts[0] == "offline-jobs" {
 		if r.Method != http.MethodGet {
@@ -1299,6 +1355,24 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			res, err := s.listOfflineJobsFiltered(id, 100)
+			writeResult(w, res, err)
+		case "reset":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			res, err := s.resetSubscription(id, "我", "human")
+			writeResult(w, res, err)
+		case "complete":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var in struct {
+				ArchiveRemove bool `json:"archiveRemove"`
+			}
+			_ = readJSONOptional(r, &in)
+			res, err := s.completeSubscription(id, in.ArchiveRemove, "我", "human")
 			writeResult(w, res, err)
 		default:
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未知订阅接口"})

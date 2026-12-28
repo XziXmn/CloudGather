@@ -39,6 +39,7 @@ type CheckSummary struct {
 type Engine struct {
 	db           *store.DB
 	runner       *engine.Runner
+	registry     *ProviderRegistry
 	providers    []SearchProvider
 	driverOpener func(st store.Storage) (storage.Driver, error)
 	notifyFn     func(ctx context.Context, ev notify.Event)
@@ -90,11 +91,38 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 		}()
 	})
 	e.providers = []SearchProvider{tgProv, hgProv}
+	e.registry = NewProviderRegistry()
+	e.registry.Register(ProviderDescriptor{ID: "tg", Name: "Telegram 频道池", Kinds: []string{"share_guangya", "share_123", "rapid", "magnet"}, SupportsSubs: true, MinIntervalS: 1}, tgProv)
+	e.registry.Register(ProviderDescriptor{ID: "hgeme", Name: "hgeme 磁力站", Kinds: []string{"share_guangya", "share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 3}, hgProv)
 	return e
 }
 
+// RegisterProvider adds a pluggable discovery site to the engine registry (for future extensions).
+func (e *Engine) RegisterProvider(desc ProviderDescriptor, p SearchProvider) {
+	if e.registry == nil {
+		e.registry = NewProviderRegistry()
+	}
+	e.registry.Register(desc, p)
+	e.providers = e.registry.Providers()
+}
+
+// ListProviders returns all registered discovery sites with live health and cooldown status.
+func (e *Engine) ListProviders(ctx context.Context) []ProviderStatus {
+	if e.registry == nil {
+		return nil
+	}
+	return e.registry.Statuses(ctx)
+}
+
 // SetProviders overrides discovery providers (primarily for unit tests or custom plugins).
-func (e *Engine) SetProviders(ps ...SearchProvider) { e.providers = ps }
+func (e *Engine) SetProviders(ps ...SearchProvider) {
+	e.providers = ps
+	reg := NewProviderRegistry()
+	for _, p := range ps {
+		reg.Register(ProviderDescriptor{ID: p.Name(), Name: p.Name(), Kinds: []string{"share_guangya", "share_123", "rapid", "magnet"}}, p)
+	}
+	e.registry = reg
+}
 
 // SetNotifier overrides outbound notification delivery (for tests).
 func (e *Engine) SetNotifier(fn func(context.Context, notify.Event)) { e.notifyFn = fn }
@@ -162,6 +190,12 @@ func (e *Engine) resolveTargetStorage(s store.Subscription, candKind string) (st
 		caps := storage.CapabilitiesOf(drv)
 		if candKind == "magnet" {
 			if caps.CanOffline {
+				return st, drv, opt.dst, nil
+			}
+			continue
+		}
+		if candKind == "rapid" {
+			if caps.CanRapidUpload {
 				return st, drv, opt.dst, nil
 			}
 			continue
@@ -469,12 +503,224 @@ func episodesOverlap(a, b []int) bool {
 	return false
 }
 
+func (e *Engine) effectiveRuleSet(s store.Subscription) *CompiledRuleSet {
+	all, err := e.db.ListFilterRuleGroups()
+	if err != nil || len(all) == 0 {
+		return nil
+	}
+	picked := ResolveEffectiveRuleGroups(all, s)
+	if len(picked) == 0 {
+		return nil
+	}
+	cs, err := CompileRuleLayers(picked)
+	if err != nil {
+		log.Printf("effectiveRuleSet warning (%s): %v", s.ID, err)
+		return nil
+	}
+	return cs
+}
+
+func (e *Engine) resolveEpisodePriority(s store.Subscription, title string, qr int, hasZh bool) int {
+	if cs := e.effectiveRuleSet(s); cs != nil && !cs.Empty() {
+		if matched, _, _, prio := cs.Evaluate(title, ""); matched {
+			return prio
+		}
+	}
+	return FallbackPriority(qr, hasZh)
+}
+
+func inSubTargetRange(s store.Subscription, epNum int) bool {
+	startEp := s.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	if epNum < startEp {
+		return false
+	}
+	if s.TotalEpisode > 0 && epNum > s.TotalEpisode {
+		return false
+	}
+	return true
+}
+
+func coversFullTargetRange(s store.Subscription, candEps []int) bool {
+	if s.TotalEpisode <= 0 {
+		return len(candEps) > 0
+	}
+	startEp := s.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	if s.TotalEpisode < startEp {
+		return false
+	}
+	set := make(map[int]bool, len(candEps))
+	for _, ep := range candEps {
+		set[ep] = true
+	}
+	for ep := startEp; ep <= s.TotalEpisode; ep++ {
+		if !set[ep] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) computeLackAndPriority(s store.Subscription, epMap map[int]store.SubscriptionEpisode, now time.Time, ov ScheduleOverride) (lackCount int, curPriority int, missing []int, upgradeTargets []int) {
+	delay := time.Duration(ov.DelayMin) * time.Minute
+	startEp := s.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	minEpPrio := 100
+	sawTargetEp := false
+	for _, ep := range epMap {
+		if !inSubTargetRange(s, ep.EpisodeNum) {
+			continue
+		}
+		sawTargetEp = true
+		if ep.Status == "verified" {
+			epPrio := ep.Priority
+			if epPrio <= 0 {
+				epPrio = FallbackPriority(ep.QualityRank, ep.HasZhSub)
+			}
+			if epPrio < minEpPrio {
+				minEpPrio = epPrio
+			}
+			if s.AllowUpgrade && !s.BestVersionFull && epPrio < 100 {
+				upgradeTargets = append(upgradeTargets, ep.EpisodeNum)
+			}
+			continue
+		}
+		minEpPrio = 0
+		if ep.Status == "offline_pending" || ep.Status == "saved" {
+			continue
+		}
+		if ep.Status == "missing" {
+			missing = append(missing, ep.EpisodeNum)
+			lackCount++
+			continue
+		}
+		if airT, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !now.Before(airT.Add(delay)) {
+			missing = append(missing, ep.EpisodeNum)
+			lackCount++
+		}
+	}
+	if s.TotalEpisode >= startEp && !sawTargetEp {
+		lackCount = s.TotalEpisode - startEp + 1
+	}
+	if s.AllowUpgrade && s.BestVersionFull {
+		curPriority = s.CurrentPriority
+		if curPriority < 100 && s.TotalEpisode >= startEp {
+			for ep := startEp; ep <= s.TotalEpisode; ep++ {
+				upgradeTargets = append(upgradeTargets, ep)
+			}
+		}
+	} else if s.AllowUpgrade {
+		if sawTargetEp {
+			curPriority = minEpPrio
+		} else {
+			curPriority = 0
+		}
+	} else {
+		curPriority = s.CurrentPriority
+	}
+	sort.Ints(missing)
+	sort.Ints(upgradeTargets)
+	return lackCount, curPriority, missing, upgradeTargets
+}
+
+// CompleteSubscription atomically writes a completion snapshot into subscription_history.
+func (e *Engine) CompleteSubscription(subID, reason string, removeActive bool) (store.SubscriptionHistory, error) {
+	return e.db.ArchiveSubscription(subID, reason, removeActive)
+}
+
 func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c Candidate, prevEps map[int]store.SubscriptionEpisode) error {
 	st, drv, dstDir, err := e.resolveTargetStorage(s, c.Kind)
 	if err != nil {
 		return err
 	}
+	candPrio := c.RulePriority
+	if candPrio <= 0 {
+		candPrio = e.resolveEpisodePriority(s, c.Title, c.QualityRank, c.HasChineseSub)
+	}
 	caps := storage.CapabilitiesOf(drv)
+	if c.Kind == "rapid" {
+		// Zero-traffic rapid upload channel ONLY (strictly never uploads real file bytes on miss).
+		rd, ok := drv.(storage.RapidUploadDriver)
+		if !ok || !caps.CanRapidUpload {
+			return storage.ErrNotSupported
+		}
+		entries, perr := storage.ParseRapidManifest(c.URL)
+		if perr != nil || len(entries) == 0 {
+			return fmt.Errorf("秒传链接解析失败：%v", perr)
+		}
+		hits := 0
+		for _, ent := range entries {
+			res, rerr := rd.CheckRapidUpload(ctx, storage.RapidUploadProbe{
+				Name:      ent.Name,
+				SizeByte:  ent.Size,
+				MD5:       ent.MD5,
+				GCID:      ent.GCID,
+				CID:       ent.SHA1,
+				DstDirRel: dstDir,
+			})
+			if rerr == nil && res.Matched {
+				hits++
+			}
+		}
+		if hits == 0 {
+			return errors.New("秒传未命中（严格遵循零实传红线，已放弃）")
+		}
+		if s.RoutingPolicy == "mirror_both" && s.SecondaryStorageID != "" && s.SecondaryStorageID != st.ID && s.SecondaryDstPath != "" {
+			if _, secDrv, serr := e.openStorage(s.SecondaryStorageID); serr == nil && storage.CapabilitiesOf(secDrv).CanRapidUpload {
+				if secRD, ok := secDrv.(storage.RapidUploadDriver); ok {
+					for _, ent := range entries {
+						_, _ = secRD.CheckRapidUpload(ctx, storage.RapidUploadProbe{
+							Name: ent.Name, SizeByte: ent.Size, MD5: ent.MD5, GCID: ent.GCID, CID: ent.SHA1, DstDirRel: s.SecondaryDstPath,
+						})
+					}
+				}
+			}
+		}
+		_, afterMap, _ := e.reconcileDisk(ctx, s)
+		targetEps := c.Episodes
+		if len(targetEps) == 0 && s.MediaType == "movie" {
+			targetEps = []int{1}
+		}
+		for _, ep := range targetEps {
+			newPath, newFID := "", ""
+			var newSize int64
+			if afterEp, ok := afterMap[ep]; ok && afterEp.LandedPath != "" && afterEp.LandedPath != dstDir {
+				newPath = afterEp.LandedPath
+				newFID = afterEp.LandedFileID
+				newSize = afterEp.LandedSize
+			}
+			if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" && prev.LandedPath != dstDir && prev.LandedPath != newPath && newPath != "" {
+				prevPrio := prev.Priority
+				if prevPrio <= 0 {
+					prevPrio = FallbackPriority(prev.QualityRank, prev.HasZhSub)
+				}
+				if candPrio > prevPrio || isStrictUpgrade(c.QualityRank, c.HasChineseSub, prev.QualityRank, prev.HasZhSub) {
+					_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, st.ID, newPath, "订阅秒传洗版替换旧版本（延迟保护）", newSize, 72)
+				}
+			}
+			_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, s.SeasonNum, ep, st.ID, newPath, newFID, newSize, c.QualityRank, c.HasChineseSub, candPrio, "rapid")
+		}
+		if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, targetEps) && candPrio > s.CurrentPriority {
+			_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
+		}
+		if s.LinkedPipelineID != "" && e.runner != nil {
+			subpath := e.computePipelineSubpath(s.LinkedPipelineID, dstDir)
+			_, _ = e.runner.Run(context.Background(), s.LinkedPipelineID, "subscription", subpath, false, false)
+		}
+		e.notifyFn(ctx, notify.Event{
+			Type:  "new_episodes",
+			Title: fmt.Sprintf("《%s》已零流量秒传入盘", s.Title),
+			Items: []string{fmt.Sprintf("命中 %d 个文件 · 集数：%v · %s", hits, targetEps, c.Title)},
+		})
+		return nil
+	}
 	if c.Kind == "magnet" {
 		od, ok := drv.(storage.OfflineDriver)
 		if !ok || !caps.CanOffline {
@@ -637,11 +883,18 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			continue
 		}
 		if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && s.AllowUpgrade && prev.LandedPath != "" && prev.LandedPath != dstDir && prev.LandedPath != newPath && newPath != "" {
-			if isStrictUpgrade(c.QualityRank, c.HasChineseSub, prev.QualityRank, prev.HasZhSub) {
+			prevPrio := prev.Priority
+			if prevPrio <= 0 {
+				prevPrio = FallbackPriority(prev.QualityRank, prev.HasZhSub)
+			}
+			if candPrio > prevPrio || isStrictUpgrade(c.QualityRank, c.HasChineseSub, prev.QualityRank, prev.HasZhSub) {
 				_ = e.db.EnqueueUpgradeDeletionItem(s.ID, s.Title, prev.TargetStorageID, prev.LandedPath, st.ID, newPath, "订阅洗版替换旧版本（延迟保护）", newSize, 72)
 			}
 		}
-		_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, st.ID, newPath, newFID, newSize, c.QualityRank, c.HasChineseSub, c.Origin)
+		_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, s.SeasonNum, ep, st.ID, newPath, newFID, newSize, c.QualityRank, c.HasChineseSub, candPrio, c.Origin)
+	}
+	if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, c.Episodes) && candPrio > s.CurrentPriority {
+		_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
 	}
 
 	// Cascade downstream pipeline with independent context & targeted subpath.
@@ -675,35 +928,32 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 	reconciled, epMap, _ := e.reconcileDisk(ctx, s)
 	sum.Reconciled = reconciled
 
-	// Step 2: Determine due missing episodes (and eligible upgrade episodes when AllowUpgrade=true).
+	// Step 2: Determine target range [startEpisode, totalEpisode], lack_episode, and upgrade targets.
 	ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
-	delay := time.Duration(ov.DelayMin) * time.Minute
-	maxDesiredQR := minQualityMaxRank(s.MinQuality)
-	var missing []int
-	var upgradeTargets []int
-	for _, ep := range epMap {
-		if ep.Status == "verified" {
-			if s.AllowUpgrade && (ep.QualityRank > maxDesiredQR || (s.ZhOnly && !ep.HasZhSub)) {
-				upgradeTargets = append(upgradeTargets, ep.EpisodeNum)
-			}
-			continue
-		}
-		if ep.Status == "offline_pending" || ep.Status == "saved" {
-			continue
-		}
-		if ep.Status == "missing" {
-			missing = append(missing, ep.EpisodeNum)
-			continue
-		}
-		if airT, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !now.Before(airT.Add(delay)) {
-			missing = append(missing, ep.EpisodeNum)
-		}
-	}
+	lackCount, curPrio, missing, upgradeTargets := e.computeLackAndPriority(s, epMap, now, ov)
+	isUpgradeRound := false
 	if len(missing) == 0 && len(upgradeTargets) > 0 {
 		missing = upgradeTargets
+		isUpgradeRound = true
 	}
 	sort.Ints(missing)
 	sum.MissingEps = missing
+	_ = e.db.UpdateSubscriptionProgress(s.ID, lackCount, curPrio, s.TotalEpisode, false)
+	s.LackEpisode = lackCount
+	s.CurrentPriority = curPrio
+
+	// Upgrade completion check: every target episode (or full pack) reached rule priority 100.
+	if len(missing) == 0 && s.AllowUpgrade && curPrio >= 100 && lackCount == 0 {
+		_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
+		sum.WindowState = "COMPLETED"
+		sum.NextCheckAt = ""
+		e.notifyFn(ctx, notify.Event{
+			Type:  "new_episodes",
+			Title: fmt.Sprintf("《%s》洗版已达标并归档", s.Title),
+			Items: []string{fmt.Sprintf("最终优先级：%d", curPrio)},
+		})
+		return sum, nil
+	}
 
 	if len(missing) == 0 {
 		eps, _ := e.db.ListSubscriptionEpisodes(s.ID)
@@ -715,6 +965,7 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 		nextStatus := ""
 		if ws == "COMPLETED" {
 			nextStatus = "completed"
+			_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
 		}
 		_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, nowStr, sum.NextCheckAt, "")
 		return sum, nil
@@ -741,9 +992,13 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 		}
 	}
 	if len(stillMissing) > 0 {
+		kw := strings.TrimSpace(s.Keyword)
+		if kw == "" {
+			kw = s.Title
+		}
 		q := SearchQuery{
 			SubscriptionID: s.ID,
-			Keyword:        s.Title,
+			Keyword:        kw,
 			Aliases:        s.Aliases,
 			MediaType:      s.MediaType,
 			SeasonNum:      s.SeasonNum,
@@ -754,10 +1009,20 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 		var wg sync.WaitGroup
 		var cmu sync.Mutex
 		for _, prov := range e.providers {
+			if !AllowProvider(s.SourceSites, prov.Name()) {
+				continue
+			}
 			wg.Add(1)
 			go func(p SearchProvider) {
 				defer wg.Done()
 				res, perr := p.Search(ctx, q)
+				if e.registry != nil && e.registry.budget != nil {
+					if perr != nil {
+						e.registry.budget.RecordFailure(p.Name(), time.Now().UTC())
+					} else {
+						e.registry.budget.RecordSuccess(p.Name())
+					}
+				}
 				cmu.Lock()
 				if perr != nil {
 					sum.Errors = append(sum.Errors, p.Name()+": "+perr.Error())
@@ -769,8 +1034,9 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 		wg.Wait()
 	}
 
-	// Step 4: Unified filter, confidence scoring & ranking (excluding previously rejected/failed fingerprints).
-	rankedRaw := ScoreAndRankCandidates(s, missing, allCands)
+	// Step 4: Unified filter, custom_words, source_sites & FilterRuleGroup scoring.
+	ruleSet := e.effectiveRuleSet(s)
+	rankedRaw := ScoreAndRankCandidatesWithRules(s, missing, allCands, ruleSet, "")
 	skipFP := make(map[string]bool)
 	if hist, herr := e.db.ListSubscriptionCandidates(s.ID, ""); herr == nil {
 		for _, hc := range hist {
@@ -783,6 +1049,30 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 	for _, rc := range rankedRaw {
 		if skipFP[rc.Fingerprint] {
 			continue
+		}
+		// Full-season upgrade gate: must cover [startEpisode, totalEpisode] and strictly beat currentPriority.
+		if s.AllowUpgrade && s.BestVersionFull {
+			if !coversFullTargetRange(s, rc.Episodes) || rc.RulePriority <= s.CurrentPriority {
+				continue
+			}
+		} else if isUpgradeRound && s.AllowUpgrade {
+			// Per-episode upgrade gate: must strictly improve at least one target episode's priority.
+			improves := false
+			for _, epNum := range rc.Episodes {
+				if prev, ok := epMap[epNum]; ok && prev.Status == "verified" {
+					prevPrio := prev.Priority
+					if prevPrio <= 0 {
+						prevPrio = FallbackPriority(prev.QualityRank, prev.HasZhSub)
+					}
+					if rc.RulePriority > prevPrio {
+						improves = true
+						break
+					}
+				}
+			}
+			if !improves {
+				continue
+			}
 		}
 		ranked = append(ranked, rc)
 	}
@@ -830,8 +1120,16 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 		}
 	}
 
-	// Step 7: Advance window state machine & persist runtime status.
+	// Step 7: Advance window state machine & persist runtime progress.
 	epsAfter, _ := e.db.ListSubscriptionEpisodes(s.ID)
+	afterMap := make(map[int]store.SubscriptionEpisode, len(epsAfter))
+	for _, epa := range epsAfter {
+		afterMap[epa.EpisodeNum] = epa
+	}
+	lackAfter, prioAfter, _, _ := e.computeLackAndPriority(s, afterMap, now, ov)
+	_ = e.db.UpdateSubscriptionProgress(s.ID, lackAfter, prioAfter, s.TotalEpisode, false)
+	s.LackEpisode = lackAfter
+	s.CurrentPriority = prioAfter
 	ws, nr, nt, alertMissing := ComputeNextCheck(s, epsAfter, now, ov.ShowEnded)
 	sum.WindowState = ws
 	if !nt.IsZero() {
@@ -840,6 +1138,7 @@ func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSumm
 	nextStatus := ""
 	if ws == "COMPLETED" {
 		nextStatus = "completed"
+		_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
 	}
 	lastErr := strings.Join(sum.Errors, "；")
 	_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, nowStr, sum.NextCheckAt, lastErr)
@@ -890,7 +1189,9 @@ func (e *Engine) ApproveCandidate(ctx context.Context, candID, note string) erro
 		HasChineseSub:  sc.HasZhSub,
 		QualityRank:    sc.QualityRank,
 		SizeBytes:      sc.SizeBytes,
+		RulePriority:   int(sc.Score / 2), // refined below if rules exist
 	}
+	c.RulePriority = e.resolveEpisodePriority(s, c.Title, c.QualityRank, c.HasChineseSub)
 	if err := e.executeCandidate(ctx, s, c, epMap); err != nil {
 		_ = e.db.UpdateCandidateDecision(sc.ID, "failed", err.Error())
 		return err
@@ -972,14 +1273,19 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 				lock.Unlock()
 				continue
 			}
-			// Preserve real qualityRank & hasZhSub from the originating candidate instead of hardcoding 1/s.ZhOnly.
+			// Preserve real qualityRank, hasZhSub & rule priority from the originating candidate.
 			qr := 1
 			hasZh := s.ZhOnly
+			candPrio := 0
 			if j.CandidateID != "" {
 				if cand, cerr := e.db.GetSubscriptionCandidate(j.CandidateID); cerr == nil {
 					qr = cand.QualityRank
 					hasZh = cand.HasZhSub
+					candPrio = e.resolveEpisodePriority(s, cand.Title, qr, hasZh)
 				}
+			}
+			if candPrio <= 0 {
+				candPrio = FallbackPriority(qr, hasZh)
 			}
 			_, afterMap, _ := e.reconcileDisk(ctx, s)
 			for _, ep := range j.Episodes {
@@ -993,7 +1299,11 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 					}
 					landedSize = afterEp.LandedSize
 				}
-				_ = e.db.MarkEpisodeVerified(s.ID, s.SeasonNum, ep, j.StorageID, landedPath, landedFID, landedSize, qr, hasZh, "offline")
+				_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, s.SeasonNum, ep, j.StorageID, landedPath, landedFID, landedSize, qr, hasZh, candPrio, "offline")
+			}
+			if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, j.Episodes) && candPrio > s.CurrentPriority {
+				_ = e.db.UpdateSubscriptionProgress(s.ID, 0, candPrio, s.TotalEpisode, false)
+				s.CurrentPriority = candPrio
 			}
 			_ = e.db.UpdateOfflineJob(j.ID, "archived", 100, "")
 			epsAfter, _ := e.db.ListSubscriptionEpisodes(s.ID)
@@ -1007,6 +1317,7 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 			nextStatus := ""
 			if ws == "COMPLETED" {
 				nextStatus = "completed"
+				_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
 			}
 			_ = e.db.UpdateSubscriptionRuntime(s.ID, nextStatus, ws, nr, now.Format(time.RFC3339), nextCheckStr, "")
 			if s.LinkedPipelineID != "" && e.runner != nil {

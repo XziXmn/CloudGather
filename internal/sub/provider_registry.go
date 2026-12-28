@@ -1,0 +1,179 @@
+package sub
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ProviderDescriptor describes one pluggable resource discovery site (e.g. tg, hgeme, future sites).
+type ProviderDescriptor struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Kinds        []string `json:"kinds"` // share_guangya|share_123|rapid|magnet
+	SupportsSubs bool     `json:"supportsSubs"`
+	MinIntervalS int      `json:"minIntervalS"`
+}
+
+// ProviderStatus reports runtime descriptor + health + budget cooldown for one provider.
+type ProviderStatus struct {
+	Descriptor    ProviderDescriptor `json:"descriptor"`
+	Healthy       bool               `json:"healthy"`
+	Detail        string             `json:"detail,omitempty"`
+	CooldownUntil string             `json:"cooldownUntil,omitempty"`
+}
+
+type providerEntry struct {
+	desc     ProviderDescriptor
+	provider SearchProvider
+}
+
+// ProviderBudget enforces per-site rate limiting and failure cooldowns so one flaky site never stalls others.
+type ProviderBudget struct {
+	mu       sync.Mutex
+	lastCall map[string]time.Time
+	cooldown map[string]time.Time
+	fails    map[string]int
+}
+
+func NewProviderBudget() *ProviderBudget {
+	return &ProviderBudget{
+		lastCall: make(map[string]time.Time),
+		cooldown: make(map[string]time.Time),
+		fails:    make(map[string]int),
+	}
+}
+
+// Allow reports whether provider id may be queried right now and records lastCall when allowed.
+func (b *ProviderBudget) Allow(id string, minInterval time.Duration, now time.Time) (bool, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until, ok := b.cooldown[id]; ok && now.Before(until) {
+		return false, until.UTC().Format(time.RFC3339)
+	}
+	if minInterval > 0 {
+		if last, ok := b.lastCall[id]; ok && now.Sub(last) < minInterval {
+			return false, ""
+		}
+	}
+	b.lastCall[id] = now
+	return true, ""
+}
+
+func (b *ProviderBudget) RecordSuccess(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.fails[id] = 0
+	delete(b.cooldown, id)
+}
+
+func (b *ProviderBudget) RecordFailure(id string, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := b.fails[id] + 1
+	b.fails[id] = n
+	if n >= 3 {
+		cool := 5 * time.Minute
+		if n >= 5 {
+			cool = 30 * time.Minute
+		}
+		b.cooldown[id] = now.Add(cool)
+	}
+}
+
+func (b *ProviderBudget) CooldownUntil(id string, now time.Time) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if until, ok := b.cooldown[id]; ok && now.Before(until) {
+		return until.UTC().Format(time.RFC3339)
+	}
+	return ""
+}
+
+// ProviderRegistry stores pluggable discovery sites with independent budgets.
+type ProviderRegistry struct {
+	mu      sync.RWMutex
+	entries map[string]providerEntry
+	budget  *ProviderBudget
+}
+
+func NewProviderRegistry() *ProviderRegistry {
+	return &ProviderRegistry{
+		entries: make(map[string]providerEntry),
+		budget:  NewProviderBudget(),
+	}
+}
+
+func (r *ProviderRegistry) Register(desc ProviderDescriptor, p SearchProvider) {
+	if p == nil {
+		return
+	}
+	id := strings.ToLower(strings.TrimSpace(desc.ID))
+	if id == "" {
+		id = strings.ToLower(strings.TrimSpace(p.Name()))
+	}
+	desc.ID = id
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entries[id] = providerEntry{desc: desc, provider: p}
+}
+
+func (r *ProviderRegistry) List() []ProviderDescriptor {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]ProviderDescriptor, 0, len(r.entries))
+	for _, e := range r.entries {
+		out = append(out, e.desc)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (r *ProviderRegistry) Providers() []SearchProvider {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]SearchProvider, 0, len(r.entries))
+	for _, e := range r.entries {
+		out = append(out, e.provider)
+	}
+	return out
+}
+
+func (r *ProviderRegistry) Statuses(ctx context.Context) []ProviderStatus {
+	r.mu.RLock()
+	list := make([]providerEntry, 0, len(r.entries))
+	for _, e := range r.entries {
+		list = append(list, e)
+	}
+	r.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].desc.ID < list[j].desc.ID })
+	now := time.Now().UTC()
+	out := make([]ProviderStatus, 0, len(list))
+	for _, e := range list {
+		h := e.provider.Health(ctx)
+		out = append(out, ProviderStatus{
+			Descriptor:    e.desc,
+			Healthy:       h.Healthy,
+			Detail:        h.Detail,
+			CooldownUntil: r.budget.CooldownUntil(e.desc.ID, now),
+		})
+	}
+	return out
+}
+
+// AllowProvider checks whether provider id should run for this subscription's sourceSites whitelist.
+func AllowProvider(sourceSites []string, providerID string) bool {
+	if len(sourceSites) == 0 {
+		return true
+	}
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	for _, raw := range sourceSites {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == pid || strings.HasPrefix(tok, pid+":") {
+			return true
+		}
+	}
+	return false
+}

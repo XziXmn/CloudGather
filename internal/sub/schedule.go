@@ -123,7 +123,11 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 	var info engine.ShowScheduleInfo
 	var err error
 	if s.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
-		info, err = engine.FetchTMDBShowSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, s.SeasonNum)
+		if strings.TrimSpace(s.EpisodeGroup) != "" {
+			info, err = engine.FetchTMDBEpisodeGroupSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, strings.TrimSpace(s.EpisodeGroup), s.SeasonNum)
+		} else {
+			info, err = engine.FetchTMDBShowSchedule(ctx, db, sys.TmdbAPIKey, sys.TmdbLang, sys.ProxyURL, s.TMDBID, s.SeasonNum)
+		}
 	} else if s.BangumiID > 0 {
 		info, err = engine.FetchBangumiShowSchedule(ctx, db, sys.BangumiToken, sys.ProxyURL, s.BangumiID)
 	}
@@ -199,6 +203,13 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 			}
 		}
 	}
+	if info.PosterURL != "" || info.BackdropURL != "" || info.VoteAverage > 0 || info.Overview != "" || info.TotalEpisodes > 0 {
+		updateTotal := !s.ManualTotalEpisode && info.TotalEpisodes > s.TotalEpisode
+		_ = db.UpdateSubscriptionMetadata(s.ID, info.PosterURL, info.BackdropURL, info.VoteAverage, info.Overview, info.TotalEpisodes, updateTotal)
+		if updateTotal {
+			s.TotalEpisode = info.TotalEpisodes
+		}
+	}
 	if IsShowEndedStatus(info.Status) && !ov.ShowEnded {
 		ov.ShowEnded = true
 		if raw, merr := json.Marshal(ov); merr == nil {
@@ -219,8 +230,19 @@ var windowBackoffs = []time.Duration{
 	48 * time.Hour,
 }
 
-// ComputeNextCheck advances the subscription window state machine based on current episode ledger.
+// ComputeNextCheck advances the subscription window state machine based on current episode ledger
+// or fixed searchIntervalHours when explicitly configured (1..8760).
 func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now time.Time, showEnded bool) (windowState string, nextRetry int, nextCheck time.Time, shouldAlertMissing bool) {
+	if s.SearchIntervalHours > 0 {
+		hrs := s.SearchIntervalHours
+		if hrs > 8760 {
+			hrs = 8760
+		}
+		if s.AllowUpgrade && s.CurrentPriority >= 100 {
+			return "COMPLETED", 0, time.Time{}, false
+		}
+		return "WINDOW_ACTIVE", 0, now.Add(time.Duration(hrs) * time.Hour), false
+	}
 	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
 	delay := time.Duration(ov.DelayMin) * time.Minute
 	if delay < 0 {

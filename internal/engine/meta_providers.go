@@ -1661,14 +1661,183 @@ type ScheduleEpisodeItem struct {
 	AirDate string `json:"airDate"`
 }
 
-// ShowScheduleInfo summarizes a show's airing status and episode release calendar.
+// ShowScheduleInfo summarizes a show's airing status, metadata artwork, and episode release calendar.
 type ShowScheduleInfo struct {
 	Status        string                `json:"status"` // Returning Series|Ended|Canceled|airing|completed
 	TotalEpisodes int                   `json:"totalEpisodes"`
+	PosterURL     string                `json:"posterUrl,omitempty"`
+	BackdropURL   string                `json:"backdropUrl,omitempty"`
+	VoteAverage   float64               `json:"voteAverage,omitempty"`
+	Overview      string                `json:"overview,omitempty"`
+	OriginalLang  string                `json:"originalLang,omitempty"`
 	NextAirDate   string                `json:"nextAirDate,omitempty"`
 	NextSeason    int                   `json:"nextSeason,omitempty"`
 	NextEpisode   int                   `json:"nextEpisode,omitempty"`
 	Episodes      []ScheduleEpisodeItem `json:"episodes"`
+}
+
+// TMDBEpisodeGroup describes one alternate ordering (e.g. DVD / absolute order) from TMDB.
+type TMDBEpisodeGroup struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	Type         int    `json:"type"`
+	EpisodeCount int    `json:"episodeCount"`
+	GroupCount   int    `json:"groupCount"`
+}
+
+func tmdbFetchCachedJSON(ctx context.Context, db *store.DB, apiKey, proxyURL, apiPath string, params map[string]string, out any, ttl time.Duration) error {
+	q := url.Values{}
+	q.Set("api_key", apiKey)
+	for k, v := range params {
+		if strings.TrimSpace(v) != "" {
+			q.Set(k, v)
+		}
+	}
+	cacheKey := "tmdb_eg:" + apiPath + ":" + params["language"]
+	if db != nil {
+		if raw, ok := db.GetMetadataCache(cacheKey); ok && json.Unmarshal([]byte(raw), out) == nil {
+			return nil
+		}
+	}
+	if err := tmdbLimiter.wait(ctx); err != nil {
+		return err
+	}
+	u := fmt.Sprintf("%s/3%s?%s", strings.TrimRight(tmdbAPIBase, "/"), apiPath, q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := doMetadataHTTPWithRetry(ctx, metadataHTTPClient(proxyURL), req)
+	if err != nil {
+		return fmt.Errorf("%s", SanitizeErrForLog(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("TMDB 请求失败（HTTP %d）", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return err
+	}
+	if db != nil && ttl > 0 {
+		db.SetMetadataCache(cacheKey, "tmdb", string(body), ttl)
+	}
+	return nil
+}
+
+// FetchTMDBEpisodeGroups lists available episode groups for a TMDB TV series.
+func FetchTMDBEpisodeGroups(ctx context.Context, db *store.DB, apiKey, lang, proxyURL string, tmdbID int) ([]TMDBEpisodeGroup, error) {
+	if strings.TrimSpace(apiKey) == "" || tmdbID <= 0 {
+		return nil, fmt.Errorf("missing TMDB key or id")
+	}
+	var resp struct {
+		Results []struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Description  string `json:"description"`
+			Type         int    `json:"type"`
+			EpisodeCount int    `json:"episode_count"`
+			GroupCount   int    `json:"group_count"`
+		} `json:"results"`
+	}
+	path := fmt.Sprintf("/tv/%d/episode_groups", tmdbID)
+	if err := tmdbFetchCachedJSON(ctx, db, apiKey, proxyURL, path, map[string]string{"language": lang}, &resp, 24*time.Hour); err != nil {
+		return nil, err
+	}
+	out := make([]TMDBEpisodeGroup, 0, len(resp.Results))
+	for _, r := range resp.Results {
+		if r.ID == "" {
+			continue
+		}
+		out = append(out, TMDBEpisodeGroup{
+			ID:           r.ID,
+			Name:         r.Name,
+			Description:  r.Description,
+			Type:         r.Type,
+			EpisodeCount: r.EpisodeCount,
+			GroupCount:   r.GroupCount,
+		})
+	}
+	return out, nil
+}
+
+// FetchTMDBEpisodeGroupSchedule pulls episode air dates mapped via a TMDB episode group.
+func FetchTMDBEpisodeGroupSchedule(ctx context.Context, db *store.DB, apiKey, lang, proxyURL string, tmdbID int, groupID string, seasonOrder int) (ShowScheduleInfo, error) {
+	if strings.TrimSpace(apiKey) == "" || strings.TrimSpace(groupID) == "" {
+		return ShowScheduleInfo{}, fmt.Errorf("missing TMDB key or episode group id")
+	}
+	var tvStatus, posterURL, backdropURL, overview string
+	var voteAvg float64
+	if tmdbID > 0 {
+		if tv, err := FetchTMDBTVFull(ctx, db, apiKey, lang, proxyURL, "balanced", tmdbID, 0); err == nil {
+			tvStatus = tv.Status
+			posterURL = tv.PosterURL
+			backdropURL = tv.FanartURL
+			overview = tv.Plot
+			if tv.Rating != "" {
+				_, _ = fmt.Sscanf(tv.Rating, "%f", &voteAvg)
+			}
+		}
+	}
+	var grp struct {
+		Groups []struct {
+			Order    int    `json:"order"`
+			Name     string `json:"name"`
+			Episodes []struct {
+				Order         int    `json:"order"`
+				EpisodeNumber int    `json:"episode_number"`
+				Name          string `json:"name"`
+				AirDate       string `json:"air_date"`
+			} `json:"episodes"`
+		} `json:"groups"`
+	}
+	path := fmt.Sprintf("/tv/episode_group/%s", groupID)
+	if err := tmdbFetchCachedJSON(ctx, db, apiKey, proxyURL, path, map[string]string{"language": lang}, &grp, 6*time.Hour); err != nil {
+		return ShowScheduleInfo{}, err
+	}
+	if seasonOrder <= 0 {
+		seasonOrder = 1
+	}
+	info := ShowScheduleInfo{
+		Status:      tvStatus,
+		PosterURL:   posterURL,
+		BackdropURL: backdropURL,
+		VoteAverage: voteAvg,
+		Overview:    overview,
+		Episodes:    make([]ScheduleEpisodeItem, 0),
+	}
+	today := time.Now().Format("2006-01-02")
+	for _, g := range grp.Groups {
+		if g.Order != seasonOrder && len(grp.Groups) > 1 {
+			continue
+		}
+		for i, ep := range g.Episodes {
+			epNum := ep.Order + 1
+			if epNum <= 0 {
+				epNum = ep.EpisodeNumber
+			}
+			if epNum <= 0 {
+				epNum = i + 1
+			}
+			info.Episodes = append(info.Episodes, ScheduleEpisodeItem{
+				Season:  seasonOrder,
+				Episode: epNum,
+				Title:   ep.Name,
+				AirDate: ep.AirDate,
+			})
+			if info.NextAirDate == "" && ep.AirDate != "" && ep.AirDate >= today {
+				info.NextAirDate = ep.AirDate
+				info.NextSeason = seasonOrder
+				info.NextEpisode = epNum
+			}
+		}
+	}
+	info.TotalEpisodes = len(info.Episodes)
+	return info, nil
 }
 
 // FetchTMDBShowSchedule retrieves TV status and season episode air dates via existing cached clients.
@@ -1687,9 +1856,21 @@ func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, prox
 	if err != nil {
 		return ShowScheduleInfo{}, err
 	}
+	var voteAvg float64
+	if tv.Rating != "" {
+		_, _ = fmt.Sscanf(tv.Rating, "%f", &voteAvg)
+	}
+	posterURL := tv.PosterURL
+	if sm.PosterURL != "" {
+		posterURL = sm.PosterURL
+	}
 	info := ShowScheduleInfo{
 		Status:        tv.Status,
 		TotalEpisodes: len(sm.Episodes),
+		PosterURL:     posterURL,
+		BackdropURL:   tv.FanartURL,
+		VoteAverage:   voteAvg,
+		Overview:      tv.Plot,
 		Episodes:      make([]ScheduleEpisodeItem, 0, len(sm.Episodes)),
 	}
 	epNums := make([]int, 0, len(sm.Episodes))
