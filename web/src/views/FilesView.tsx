@@ -153,7 +153,22 @@ export function FilesView() {
   offlinePageRef.current = offlinePage
   const offlineOpenGenRef = React.useRef(0)
   const offlineActionReqRef = React.useRef(0)
+  const offlineWriteCountRef = React.useRef(0)
   const rapidReqRef = React.useRef(0)
+
+  const beginOfflineWrite = React.useCallback(() => {
+    offlineWriteCountRef.current += 1
+    setOfflineWriting(true)
+    setOfflineBusy(true)
+  }, [])
+
+  const endOfflineWrite = React.useCallback(() => {
+    offlineWriteCountRef.current = Math.max(0, offlineWriteCountRef.current - 1)
+    if (offlineWriteCountRef.current === 0) {
+      setOfflineWriting(false)
+      setOfflineBusy(false)
+    }
+  }, [])
 
   const refreshOfflineTasks = React.useCallback(async (page = 1, append = false, silent = false) => {
     if (!backendOnline || !canOfflineCur) return
@@ -186,7 +201,9 @@ export function FilesView() {
     } catch (e: any) {
       if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && !silent) toast.error(`读取离线任务失败：${e.message}`)
     } finally {
-      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && !silent) setOfflineBusy(false)
+      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && !silent && offlineWriteCountRef.current === 0) {
+        setOfflineBusy(false)
+      }
     }
   }, [backendOnline, canOfflineCur, storageId])
 
@@ -194,6 +211,7 @@ export function FilesView() {
     if (!force && offlineWriting) return
     offlineOpenGenRef.current += 1
     offlineActionReqRef.current += 1
+    offlineWriteCountRef.current = 0
     setOfflineBusy(false)
     setOfflineWriting(false)
     setOfflineDeleteTarget(null)
@@ -654,6 +672,9 @@ export function FilesView() {
           toast.success(`已重命名 ${res?.applied ?? applyList.length} 个文件`, {
             action: res?.auditId ? { label: '一键撤销', onClick: () => void undo() } : undefined,
           })
+          if (res?.auditWarning) {
+            toast.warning(res.auditWarning)
+          }
         } catch (e: any) {
           toast.error(`重命名失败：${e.message}`)
         } finally {
@@ -1004,7 +1025,7 @@ export function FilesView() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-3">
               <span className="text-[12px] text-muted-foreground">失败自动回滚 · 执行后支持一键撤销</span>
               <div className="flex items-center gap-2">
-                <KButton variant="outline" onClick={() => setRenameOpen(false)}>取消</KButton>
+                <KButton variant="outline" disabled={applyingRename} onClick={() => { renameSessionRef.current += 1; setRenameOpen(false) }}>取消</KButton>
                 <KButton variant="primary" disabled={applyList.length === 0 || Boolean(regexError) || previewPending || Boolean(previewError) || applyingRename} onClick={applyRename}>
                   {applyingRename ? '应用中...' : `应用重命名 (${applyList.length})`}
                 </KButton>
@@ -1923,7 +1944,7 @@ export function FilesView() {
                 <KButton
                   variant="outline"
                   size="sm"
-                  disabled={offlineBusy || !offlineUrl.trim()}
+                  disabled={offlineBusy || offlineWriting || !offlineUrl.trim()}
                   onClick={async () => {
                     const seq = storageSeqRef.current
                     const openGen = offlineOpenGenRef.current
@@ -1953,7 +1974,7 @@ export function FilesView() {
                 <KButton
                   variant="primary"
                   size="sm"
-                  disabled={offlineBusy || !offlineUrl.trim()}
+                  disabled={offlineBusy || offlineWriting || !offlineUrl.trim()}
                   onClick={async () => {
                     if (offlineResolved.length > 0 && offlineSelectedIdx.size === 0) {
                       toast.warning('请至少勾选 1 个要离线下载的文件')
@@ -1962,8 +1983,7 @@ export function FilesView() {
                     const seq = storageSeqRef.current
                     const openGen = offlineOpenGenRef.current
                     const reqId = ++offlineActionReqRef.current
-                    setOfflineBusy(true)
-                    setOfflineWriting(true)
+                    beginOfflineWrite()
                     try {
                       await api.addStorageOffline(storageId, {
                         url: offlineResolvedUrl || offlineUrl.trim(),
@@ -1983,10 +2003,7 @@ export function FilesView() {
                     } catch (e: any) {
                       if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
                     } finally {
-                      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) {
-                        setOfflineBusy(false)
-                        setOfflineWriting(false)
-                      }
+                      endOfflineWrite()
                     }
                   }}
                 >
@@ -2057,7 +2074,7 @@ export function FilesView() {
                             <KButton
                               variant="outline"
                               size="sm"
-                              disabled={offlineBusy}
+                              disabled={offlineBusy || offlineWriting}
                               onClick={async () => {
                                 const seq = storageSeqRef.current
                                 const openGen = offlineOpenGenRef.current
@@ -2067,8 +2084,7 @@ export function FilesView() {
                                   rawRetryName && rawRetryName !== '.' && rawRetryName !== '..' && rawRetryName.length <= 200 && !/[<>:"/\\|?*\x00-\x1f]/.test(rawRetryName)
                                     ? rawRetryName
                                     : undefined
-                                setOfflineBusy(true)
-                                setOfflineWriting(true)
+                                beginOfflineWrite()
                                 try {
                                   await api.addStorageOffline(storageId, {
                                     url: tk.url!,
@@ -2081,10 +2097,7 @@ export function FilesView() {
                                 } catch (e: any) {
                                   if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) toast.error(`重试失败：${e.message}`)
                                 } finally {
-                                  if (offlineActionReqRef.current === reqId) {
-                                    setOfflineBusy(false)
-                                    setOfflineWriting(false)
-                                  }
+                                  endOfflineWrite()
                                 }
                               }}
                             >
@@ -2096,6 +2109,7 @@ export function FilesView() {
                             size="icon"
                             className="destructive-text"
                             aria-label="删除离线任务"
+                            disabled={offlineBusy || offlineWriting}
                             onClick={() => {
                               setOfflineDeleteFiles(false)
                               setOfflineDeleteTarget(tk)
@@ -2133,25 +2147,24 @@ export function FilesView() {
       {/* Delete Offline Task Confirm */}
       <KDialog
         open={Boolean(offlineDeleteTarget)}
-        onOpenChange={v => { if (!v && !offlineBusy) setOfflineDeleteTarget(null) }}
+        onOpenChange={v => { if (!v && !offlineBusy && !offlineWriting) setOfflineDeleteTarget(null) }}
         title="删除离线任务"
         className="!w-[min(420px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" disabled={offlineBusy} onClick={() => setOfflineDeleteTarget(null)}>取消</KButton>
+              <KButton variant="outline" disabled={offlineBusy || offlineWriting} onClick={() => setOfflineDeleteTarget(null)}>取消</KButton>
               <KButton
                 variant="dangerSoft"
-                disabled={offlineBusy}
+                disabled={offlineBusy || offlineWriting}
                 onClick={async () => {
                   if (!offlineDeleteTarget) return
                   const targetId = offlineDeleteTarget.taskId
                   const seq = storageSeqRef.current
                   const openGen = offlineOpenGenRef.current
                   const reqId = ++offlineActionReqRef.current
-                  setOfflineBusy(true)
-                  setOfflineWriting(true)
+                  beginOfflineWrite()
                   try {
                     await api.deleteStorageOfflineTasks(storageId, [targetId], offlineDeleteFiles)
                     if (storageSeqRef.current !== seq || offlineOpenGenRef.current !== openGen || offlineActionReqRef.current !== reqId) return
@@ -2162,10 +2175,7 @@ export function FilesView() {
                   } catch (e: any) {
                     if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) toast.error(e.message)
                   } finally {
-                    if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && offlineActionReqRef.current === reqId) {
-                      setOfflineBusy(false)
-                      setOfflineWriting(false)
-                    }
+                    endOfflineWrite()
                   }
                 }}
               >

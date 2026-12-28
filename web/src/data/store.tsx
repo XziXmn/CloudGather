@@ -1259,6 +1259,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let retryTimer: number | null = null
     let retryAttempt = 0
     const RETRY_DELAYS_MS = [2000, 5000, 10000]
+    let sseReconnectTimer: number | null = null
+    let sseRetryAttempt = 0
+    let sseErrCount = 0
+    const SSE_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000]
 
     const applyBootstrapSnapshot = (data: Record<string, any>) => {
       if (data.version) setAppVersion(String(data.version))
@@ -1359,30 +1363,70 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     const ensureSSE = () => {
-      if (!active || es) return
+      if (!active || es || unauthStopped) return
       let sawReadyOnce = false
       try {
-        es = new EventSource('/api/v2/events')
+        const curEs = new EventSource('/api/v2/events')
+        es = curEs
+        if (onUnauth) window.removeEventListener('cirro:unauthorized', onUnauth)
         onUnauth = () => {
           unauthStopped = true
           if (retryTimer != null) {
             window.clearTimeout(retryTimer)
             retryTimer = null
           }
+          if (sseReconnectTimer != null) {
+            window.clearTimeout(sseReconnectTimer)
+            sseReconnectTimer = null
+          }
           es?.close()
           es = null
         }
         window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
-        es.addEventListener('ready', () => {
+        const scheduleSSEReconnect = () => {
+          if (!active || unauthStopped || sseReconnectTimer != null) return
+          const delay = SSE_RETRY_DELAYS_MS[Math.min(sseRetryAttempt++, SSE_RETRY_DELAYS_MS.length - 1)]
+          sseReconnectTimer = window.setTimeout(() => {
+            sseReconnectTimer = null
+            if (!active || unauthStopped) return
+            ensureSSE()
+            scheduleReconnectSync()
+          }, delay)
+        }
+        curEs.onerror = () => {
+          if (!active || unauthStopped || es !== curEs) return
+          sseErrCount += 1
+          if (curEs.readyState === EventSource.CLOSED || sseErrCount >= 2) {
+            curEs.close()
+            es = null
+            if (sseReconnectTimer != null) return
+            void api.authMe()
+              .then(me => {
+                if (!active || unauthStopped) return
+                if (me?.authEnabled && !me?.authenticated) {
+                  window.dispatchEvent(new CustomEvent('cirro:unauthorized'))
+                  return
+                }
+                scheduleSSEReconnect()
+              })
+              .catch(() => {
+                if (!active || unauthStopped) return
+                scheduleSSEReconnect()
+              })
+          }
+        }
+        curEs.addEventListener('ready', () => {
+          sseRetryAttempt = 0
+          sseErrCount = 0
           if (sawReadyOnce) {
             scheduleReconnectSync()
           }
           sawReadyOnce = true
         })
-        es.addEventListener('resync', () => {
+        curEs.addEventListener('resync', () => {
           scheduleReconnectSync()
         })
-        es.addEventListener('log', evt => {
+        curEs.addEventListener('log', evt => {
           try {
             const parsed = JSON.parse((evt as MessageEvent).data)
             const line = parsed?.data as LiveLogLine | undefined
@@ -1395,7 +1439,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           } catch { /* ignore */ }
         })
-        es.addEventListener('subscription', evt => {
+        curEs.addEventListener('subscription', evt => {
           try {
             const parsed = JSON.parse((evt as MessageEvent).data)
             const subItem = parsed?.data
@@ -1411,7 +1455,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           } catch { /* ignore */ }
         })
-        es.addEventListener('pipeline', evt => {
+        curEs.addEventListener('pipeline', evt => {
           try {
             const parsed = JSON.parse((evt as MessageEvent).data)
             const p = parsed?.data
@@ -1449,7 +1493,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           } catch { /* ignore */ }
         })
-        es.addEventListener('run', evt => {
+        curEs.addEventListener('run', evt => {
           try {
             const parsed = JSON.parse((evt as MessageEvent).data)
             const r = parsed?.data
@@ -1530,6 +1574,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false
       if (retryTimer != null) window.clearTimeout(retryTimer)
+      if (sseReconnectTimer != null) {
+        window.clearTimeout(sseReconnectTimer)
+        sseReconnectTimer = null
+      }
       if (resyncTimerRef.current != null) {
         window.clearTimeout(resyncTimerRef.current)
         resyncTimerRef.current = null

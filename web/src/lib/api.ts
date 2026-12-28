@@ -460,7 +460,11 @@ export interface SubscriptionDetailResponse {
 
 type ApiRequestInit = RequestInit & { timeoutMs?: number }
 
-async function reqRaw(url: string, init?: ApiRequestInit): Promise<Response> {
+async function reqWithBody<T>(
+  url: string,
+  init: ApiRequestInit | undefined,
+  parseBody: (resp: Response) => Promise<T>,
+): Promise<T> {
   const { timeoutMs = 30000, signal: extSignal, ...fetchInit } = init || {}
   const controller = new AbortController()
   let timedOut = false
@@ -480,75 +484,90 @@ async function reqRaw(url: string, init?: ApiRequestInit): Promise<Response> {
           controller.abort()
         }, timeoutMs)
       : null
-  let resp: Response
   try {
-    resp = await fetch(url, {
-      ...fetchInit,
-      signal: controller.signal,
-    })
-  } catch (e: any) {
-    if (timedOut) {
-      throw new Error('请求超时，请检查网络连接或稍后重试')
+    let resp: Response
+    try {
+      resp = await fetch(url, {
+        ...fetchInit,
+        signal: controller.signal,
+      })
+    } catch (e: any) {
+      if (timedOut) {
+        throw new Error('请求超时，请检查网络连接或稍后重试')
+      }
+      if (extSignal?.aborted) {
+        throw e
+      }
+      throw new Error('无法连接到 Cirro 后台服务，请确认程序是否正在运行')
     }
-    if (extSignal?.aborted) {
+    if (resp.status === 401 && !url.includes('/api/v2/auth/')) {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cirro:unauthorized'))
+      }
+    }
+    if (!resp.ok) {
+      let msg =
+        resp.status === 401
+          ? '登录状态已过期，请重新登录'
+          : resp.status === 403
+            ? '权限不足，拒绝执行该操作'
+            : resp.status >= 500
+              ? `服务处理异常（HTTP ${resp.status}），请查看日志或稍后重试`
+              : `请求失败（HTTP ${resp.status}）`
+      try {
+        const rawText = await resp.text()
+        if (rawText.trim()) {
+          try {
+            const err = JSON.parse(rawText)
+            if (err?.error) msg = String(err.error)
+          } catch {
+            const low = rawText.trim().toLowerCase()
+            if (!low.startsWith('<!doctype') && !low.startsWith('<html')) {
+              msg = rawText.trim().slice(0, 200)
+            }
+          }
+        }
+      } catch {
+        if (timedOut) {
+          throw new Error('请求超时，请检查网络连接或稍后重试')
+        }
+      }
+      throw Object.assign(new Error(msg), { status: resp.status })
+    }
+    try {
+      return await parseBody(resp)
+    } catch (e: any) {
+      if (timedOut) {
+        throw new Error('请求超时，请检查网络连接或稍后重试')
+      }
+      if (extSignal?.aborted) {
+        throw e
+      }
       throw e
     }
-    throw new Error('无法连接到 Cirro 后台服务，请确认程序是否正在运行')
   } finally {
     if (timer) clearTimeout(timer)
     if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort)
   }
-  if (resp.status === 401 && !url.includes('/api/v2/auth/')) {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('cirro:unauthorized'))
-    }
-  }
-  if (!resp.ok) {
-    let msg =
-      resp.status === 401
-        ? '登录状态已过期，请重新登录'
-        : resp.status === 403
-          ? '权限不足，拒绝执行该操作'
-          : resp.status >= 500
-            ? `服务处理异常（HTTP ${resp.status}），请查看日志或稍后重试`
-            : `请求失败（HTTP ${resp.status}）`
-    try {
-      const rawText = await resp.text()
-      if (rawText.trim()) {
-        try {
-          const err = JSON.parse(rawText)
-          if (err?.error) msg = String(err.error)
-        } catch {
-          const low = rawText.trim().toLowerCase()
-          if (!low.startsWith('<!doctype') && !low.startsWith('<html')) {
-            msg = rawText.trim().slice(0, 200)
-          }
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    throw Object.assign(new Error(msg), { status: resp.status })
-  }
-  return resp
 }
 
 async function reqJSON<T>(url: string, init?: ApiRequestInit): Promise<T> {
-  const resp = await reqRaw(url, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-  })
-  return resp.json() as Promise<T>
+  return reqWithBody<T>(
+    url,
+    {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    },
+    resp => resp.json() as Promise<T>,
+  )
 }
 
 export async function fetchBlob(url: string, init?: ApiRequestInit): Promise<Blob> {
-  const resp = await reqRaw(url, init)
-  return resp.blob()
+  return reqWithBody<Blob>(url, init, resp => resp.blob())
 }
 
 export async function fetchText(url: string, init?: ApiRequestInit): Promise<string> {
-  const resp = await reqRaw(url, init)
-  return resp.text()
+  return reqWithBody<string>(url, init, resp => resp.text())
 }
 
 export const api = {
@@ -780,5 +799,10 @@ export const api = {
   listCleanup: () => reqJSON<any[]>('/api/v2/cleanup'),
   listAudit: () => reqJSON<any[]>('/api/v2/audit'),
   renamePreview: (req: any) => reqJSON<any[]>('/api/v2/fs/rename-preview', { method: 'POST', body: JSON.stringify(req) }),
-  renameApply: (req: any) => reqJSON<any>('/api/v2/fs/rename-apply', { method: 'POST', timeoutMs: 120000, body: JSON.stringify(req) }),
+  renameApply: (req: any) =>
+    reqJSON<{ applied: number; auditId?: string; auditWarning?: string }>('/api/v2/fs/rename-apply', {
+      method: 'POST',
+      timeoutMs: 120000,
+      body: JSON.stringify(req),
+    }),
 }

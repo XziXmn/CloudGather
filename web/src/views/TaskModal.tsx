@@ -828,7 +828,8 @@ export function TaskModal() {
     setSaving(true)
     try {
       if (backendOnline) {
-        const saved = normalizePipeline(await api.savePipeline(projected))
+        const { activeStep: _as, currentFile: _cf, speed: _sp, lastRun: _lr, ...savePayload } = projected
+        const saved = normalizePipeline(await api.savePipeline(savePayload))
         setTasks(prev => (prev.some(x => x.id === saved.id) ? prev.map(x => (x.id === saved.id ? mergeRuntimeTaskStats(saved, x) : x)) : [saved, ...prev]))
         toast.success(taskModal.editing ? `已保存工作流「${saved.name}」` : `已创建工作流「${saved.name}」`)
       } else {
@@ -1839,7 +1840,7 @@ export function TaskModal() {
   }
 
   return (
-    <DialogPrimitive.Root open={taskModal.open} onOpenChange={v => { if (!v && !savingRef.current) closeTaskModal() }}>
+    <DialogPrimitive.Root open={taskModal.open} onOpenChange={v => { if (!v && !savingRef.current) requestCloseTaskModal() }}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-[90] bg-slate-950/30 backdrop-blur-[2px] dark:bg-black/60" />
         <DialogPrimitive.Content
@@ -1872,6 +1873,11 @@ export function TaskModal() {
             if (mobileInspectorOpen) {
               e.preventDefault()
               setMobileInspectorOpen(false)
+              return
+            }
+            if (isDirty) {
+              e.preventDefault()
+              requestCloseTaskModal()
             }
           }}
           className="fixed inset-0 z-[91] flex items-center justify-center p-2 focus:outline-none sm:p-5"
@@ -2315,6 +2321,10 @@ export function TaskModal() {
                   try {
                     const obj = JSON.parse(jsonText)
                     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('顶层必须是 JSON 对象')
+                    if (obj.scheduleMode !== undefined && !['interval', 'cron', 'watch', 'webhook'].includes(obj.scheduleMode)) {
+                      throw new Error(`不支持的 scheduleMode：${String(obj.scheduleMode)}`)
+                    }
+                    let nextWfNodes: WorkflowNode[] | null = null
                     const rawWf = obj.workflow ?? (obj.nodes !== undefined ? { version: 2, nodes: obj.nodes } : undefined)
                     if (rawWf !== undefined) {
                       if (!rawWf || typeof rawWf !== 'object' || Array.isArray(rawWf)) throw new Error('workflow 字段必须是对象')
@@ -2344,6 +2354,9 @@ export function TaskModal() {
                             } else if (m !== 'explicit' && m !== 'prev') {
                               throw new Error(`节点 #${i + 1} 的 ${key}.mode 非法：${String(m)}`)
                             }
+                            if (key === 'output' && (n.type === 'file_sync' || n.type === 'strm_gen') && n[key].mode === 'prev') {
+                              throw new Error(`节点 #${i + 1}（${n.type}）的 output.mode 不能为 prev`)
+                            }
                           }
                         }
                         if (n.config !== undefined && !isPlainObject(n.config)) {
@@ -2367,12 +2380,7 @@ export function TaskModal() {
                           }
                         }
                       }
-                      const { nodes: nextWf } = normalizeHeadNode(normalizeWorkflowFromTask({ workflow: { version: 2, nodes: rawWf.nodes } }).nodes)
-                      setWf({ version: 2, nodes: nextWf })
-                      setSel(nextWf[0] ? { kind: 'node', nodeId: nextWf[0].id } : { kind: 'trigger' })
-                    }
-                    if (obj.scheduleMode !== undefined && !['interval', 'cron', 'watch', 'webhook'].includes(obj.scheduleMode)) {
-                      throw new Error(`不支持的 scheduleMode：${String(obj.scheduleMode)}`)
+                      nextWfNodes = normalizeHeadNode(normalizeWorkflowFromTask({ workflow: { version: 2, nodes: rawWf.nodes } }).nodes).nodes
                     }
                     const nextMode = (obj.scheduleMode || draft.scheduleMode) as ScheduleMode
                     const nextCron = nextMode === 'watch' || nextMode === 'webhook'
@@ -2393,6 +2401,10 @@ export function TaskModal() {
                       : null
                     const safeSafety = isPlainObject(obj.safety) ? obj.safety : null
                     const safePluginOverrides = isPlainObject(obj.pluginOverrides) ? obj.pluginOverrides : null
+                    if (nextWfNodes !== null) {
+                      setWf({ version: 2, nodes: nextWfNodes })
+                      setSel(nextWfNodes[0] ? { kind: 'node', nodeId: nextWfNodes[0].id } : { kind: 'trigger' })
+                    }
                     setDraft(d => ({
                       ...d,
                       ...(typeof obj.name === 'string' ? { name: obj.name } : {}),

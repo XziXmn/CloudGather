@@ -112,6 +112,7 @@ export function SubscriptionsView() {
   const [submittingCandKey, setSubmittingCandKey] = useState<string | null>(null)
   const [unbindingSrcId, setUnbindingSrcId] = useState<string | null>(null)
   const detailReqRef = useRef(0)
+  const defaultsLoadingRef = useRef(false)
   const subTitleMap = useMemo(() => new Map(subscriptions.map(s => [s.id, s.title])), [subscriptions])
   const defaultStorageId = useMemo(
     () => storages.find(x => x.type === 'pan123' || x.type === 'guangya')?.id || storages[0]?.id || 'local-default',
@@ -374,10 +375,27 @@ export function SubscriptionsView() {
     setFormOpen(true)
   }
 
-  const openDefaults = () => {
-    setEditMode('default')
-    setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
-    setFormOpen(true)
+  const openDefaults = async () => {
+    if (!backendOnline) {
+      setEditMode('default')
+      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
+      setFormOpen(true)
+      return
+    }
+    if (defaultsLoadingRef.current) return
+    defaultsLoadingRef.current = true
+    try {
+      const latest = await api.getDefaultSubscribeConfigs()
+      const merged = latest || {}
+      setDefaultConfigs(merged)
+      setEditMode('default')
+      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), merged['tv'], 'tv'))
+      setFormOpen(true)
+    } catch (e: any) {
+      toast.error(`加载默认规则失败：${e.message}`)
+    } finally {
+      defaultsLoadingRef.current = false
+    }
   }
 
   const resetTgForm = () => {
@@ -488,14 +506,14 @@ export function SubscriptionsView() {
   }
 
   const handleSaveDefaults = async (mt: string, cfg: DefaultSubscribeConfig) => {
-    const next = { ...defaultConfigs, [mt]: cfg }
     if (!backendOnline) {
+      const next = { ...defaultConfigs, [mt]: cfg }
       setDefaultConfigs(next)
       toast.success('已更新默认规则（离线演示）')
       return
     }
     try {
-      const saved = await api.saveDefaultSubscribeConfigs(next)
+      const saved = await api.saveDefaultSubscribeConfigs({ [mt]: cfg })
       setDefaultConfigs(saved)
       toast.success(`已保存${MEDIA_TYPE_LABEL[mt] || mt}默认规则`)
     } catch (e: any) {
@@ -1496,14 +1514,19 @@ export function SubscriptionsView() {
                                   const subId = detailData.subscription.id
                                   setSubmittingCandKey(actionKey)
                                   try {
+                                    const safeName = (c.title || '')
+                                      .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
+                                      .replace(/\s+/g, ' ')
+                                      .trim()
+                                      .slice(0, 180)
                                     await api.addStorageOffline(detailData.subscription.primaryStorageId, {
                                       url: c.url,
                                       dstDirRel: detailData.subscription.primaryDstPath || '/',
-                                      newName: c.title,
+                                      newName: !safeName || safeName === '.' || safeName === '..' ? undefined : safeName,
                                     })
                                     if (detailReqRef.current !== reqId) return
                                     setExecutedLiveKeys(prev => new Set(prev).add(actionKey))
-                                    toast.success('已投递至云盘离线队列')
+                                    toast.success('已投递至云盘离线队列，可在「文件 → 离线下载」查看进度')
                                     await refreshDetail(subId, { keepLive: true })
                                   } catch (e: any) {
                                     if (detailReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
@@ -1569,8 +1592,6 @@ export function SubscriptionsView() {
                       options={[
                         { value: 'share_123', label: '123 分享' },
                         { value: 'share_guangya', label: '光鸭分享' },
-                        { value: 'hgeme_detail', label: '磁力详情页' },
-                        { value: 'magnet_set', label: '磁链集合' },
                       ]}
                     />
                     <KInput className="font-mono text-[12px]" value={bindUrl} onChange={e => setBindUrl(e.target.value)} placeholder="https://www.123pan.cn/s/..." />
@@ -1584,7 +1605,7 @@ export function SubscriptionsView() {
                       disabled={bindingSrc}
                       onClick={async () => {
                         if (!backendOnline) { toast.info('离线演示模式下跳过绑定老源'); return }
-                        if (!bindUrl.trim()) { toast.error('请填写分享或详情页链接'); return }
+                        if (!bindUrl.trim()) { toast.error('请填写分享链接'); return }
                         const reqId = detailReqRef.current
                         const subId = detailData.subscription.id
                         setBindingSrc(true)
