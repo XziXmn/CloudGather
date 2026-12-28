@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { IconClose, IconRefresh, IconSearch, IconUndo } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
-import { normalizePipeline, useApp } from '@/data/store'
+import { hydrateTasksFromRuns, normalizePipeline, useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   ConfirmModal,
@@ -262,9 +262,13 @@ export function LogsView() {
                               if (backendOnline) {
                                 const res = await api.stopPipeline(r.taskId)
                                 const fresh = await api.listRuns().catch(() => null)
-                                if (Array.isArray(fresh)) setRuns(fresh)
                                 const boot = await api.bootstrap().catch(() => null)
-                                if (boot && Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
+                                const nextRuns = Array.isArray(fresh) ? fresh : (Array.isArray(boot?.runs) ? boot.runs : runs)
+                                if (Array.isArray(fresh)) setRuns(fresh)
+                                else if (Array.isArray(boot?.runs)) setRuns(boot.runs)
+                                if (boot && Array.isArray(boot.pipelines)) {
+                                  setTasks(hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns))
+                                }
                                 if (res?.stopped) toast.success('已请求终止该任务及排队运行')
                                 else toast.info('该运行已结束，已刷新最新状态')
                               } else {

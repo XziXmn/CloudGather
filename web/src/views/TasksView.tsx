@@ -33,7 +33,7 @@ import {
 } from '@/components/icons/AppIcons'
 import { AnimatePresence, motion } from 'framer-motion'
 import { toast } from 'sonner'
-import { MODULE_CATALOG, TASK_STEPS, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep, type WorkflowNode } from '@/data/store'
+import { MODULE_CATALOG, TASK_STEPS, hydrateTasksFromRuns, mergeRuntimeTaskStats, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep, type WorkflowNode } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   ConfirmModal,
@@ -335,6 +335,8 @@ export function TasksView() {
     storageName,
     flowText,
     liveLogs,
+    runs,
+    setRuns,
     openNewTask,
     openEditTask,
     openNewStorage,
@@ -366,6 +368,8 @@ export function TasksView() {
     danger?: boolean
     action: () => void | boolean | Promise<void | boolean>
   }>(null)
+  const runsRef = React.useRef(runs)
+  runsRef.current = runs
 
   const detailTask = tasks.find(t => t.id === detailTaskId) || null
   const offlineStorage = storages.find(s => s.status === 'offline')
@@ -431,7 +435,7 @@ export function TasksView() {
           await api.stopPipeline(id).catch(() => {})
         }
         const saved = normalizePipeline(await api.togglePipeline(id))
-        setTasks(prev => prev.map(t => (t.id === id ? saved : t)))
+        setTasks(prev => prev.map(t => (t.id === id ? mergeRuntimeTaskStats(saved, t) : t)))
         toast.success(saved.enabled ? `已启用「${saved.name}」` : `已暂停「${saved.name}」`)
       } catch (e: any) { toast.error(`切换失败：${e.message}`) }
       finally { setTogglingIds(prev => prev.filter(x => x !== id)) }
@@ -448,6 +452,15 @@ export function TasksView() {
   }
 
   const applyRunTriggerResult = (taskId: string, rec: any, runningLabel: string, setActiveStep = false) => {
+    if (rec?.status && rec.status !== 'running' && rec.status !== 'queued') {
+      return false
+    }
+    if (rec?.id) {
+      const existing = runsRef.current.find(x => x.id === rec.id)
+      if (existing && existing.status !== 'running' && existing.status !== 'queued') {
+        return false
+      }
+    }
     const isQueued = rec?.status === 'queued'
     setTasks(prev =>
       prev.map(t => {
@@ -460,6 +473,9 @@ export function TasksView() {
           progress: 0,
           done: 0,
           total: 0,
+          ok: 0,
+          skip: 0,
+          fail: 0,
           speed: '',
           currentFile: isQueued ? '正在排队等待运行槽位...' : runningLabel,
         }
@@ -1142,7 +1158,11 @@ export function TasksView() {
                                       try {
                                         await api.undoAudit(auditId)
                                         const boot = await api.bootstrap().catch(() => null)
-                                        if (boot && Array.isArray(boot.pipelines)) setTasks(boot.pipelines.map(normalizePipeline))
+                                        if (boot && Array.isArray(boot.runs)) setRuns(boot.runs)
+                                        if (boot && Array.isArray(boot.pipelines)) {
+                                          const nextRuns = Array.isArray(boot.runs) ? boot.runs : runsRef.current
+                                          setTasks(hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns))
+                                        }
                                         if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
                                         toast.success('已撤销任务删除')
                                       } catch (e: any) { toast.error(`撤销失败：${e.message}`) }

@@ -132,7 +132,9 @@ export function SubscriptionsView() {
   const [refreshingSchedule, setRefreshingSchedule] = useState(false)
   const [searchingSources, setSearchingSources] = useState(false)
   const [liveCandidates, setLiveCandidates] = useState<SubscriptionCandidateItem[]>([])
+  const [executedLiveKeys, setExecutedLiveKeys] = useState<Set<string>>(new Set())
   const [busyCandId, setBusyCandId] = useState<string | null>(null)
+  const prevSubIdsRef = useRef<Set<string>>(new Set())
 
   // Bind source mini-form inside detail modal
   const [bindType, setBindType] = useState('share_123')
@@ -159,7 +161,7 @@ export function SubscriptionsView() {
     title: string
     desc: string
     confirmText: string
-    action: () => void | Promise<void>
+    action: () => void | boolean | Promise<void | boolean>
   }>(null)
 
   useEffect(() => {
@@ -250,7 +252,7 @@ export function SubscriptionsView() {
     setUnbindingSrcId(null)
   }, [])
 
-  const refreshDetail = useCallback(async (subId: string) => {
+  const refreshDetail = useCallback(async (subId: string, opts?: { keepLive?: boolean }) => {
     if (!backendOnline) return
     const reqId = ++detailReqRef.current
     setDetailLoading(true)
@@ -258,7 +260,10 @@ export function SubscriptionsView() {
       const res = await api.getSubscription(subId)
       if (detailReqRef.current !== reqId) return
       setDetailData(res)
-      setLiveCandidates([])
+      if (!opts?.keepLive) {
+        setLiveCandidates([])
+        setExecutedLiveKeys(new Set())
+      }
     } catch (e: any) {
       if (detailReqRef.current !== reqId) return
       toast.error(`加载订阅详情失败：${e.message}`)
@@ -266,6 +271,78 @@ export function SubscriptionsView() {
       if (detailReqRef.current === reqId) setDetailLoading(false)
     }
   }, [backendOnline])
+
+  const hasActiveAllOffline = useMemo(
+    () => allOfflineJobs.some(j => j.status !== 'completed' && j.status !== 'archived' && j.status !== 'failed'),
+    [allOfflineJobs],
+  )
+  useEffect(() => {
+    if (!backendOnline || subTab !== 'offline' || !hasActiveAllOffline) return
+    let alive = true
+    const timer = window.setInterval(() => {
+      void api.listAllSubscriptionOfflineJobs()
+        .then(jobs => {
+          if (!alive) return
+          const merged = (jobs || []).map(j => ({ ...j, subTitle: j.subscriptionId }))
+          merged.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))
+          setAllOfflineJobs(merged)
+        })
+        .catch(() => {})
+    }, 5000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [backendOnline, subTab, hasActiveAllOffline])
+
+  const detailSubId = detailData?.subscription?.id || ''
+  const hasActiveDetailOffline = useMemo(
+    () => Boolean(detailData?.offlineJobs?.some(j => j.status !== 'completed' && j.status !== 'archived' && j.status !== 'failed')),
+    [detailData],
+  )
+  useEffect(() => {
+    if (!backendOnline || !detailOpen || detailTab !== 'offline' || !detailSubId || !hasActiveDetailOffline) return
+    let alive = true
+    const timer = window.setInterval(() => {
+      const reqId = detailReqRef.current
+      void api.getSubscription(detailSubId)
+        .then(res => {
+          if (!alive || detailReqRef.current !== reqId) return
+          setDetailData(res)
+        })
+        .catch(() => {})
+    }, 5000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [backendOnline, detailOpen, detailTab, detailSubId, hasActiveDetailOffline])
+
+  useEffect(() => {
+    const curIds = new Set(subscriptions.map(s => s.id))
+    if (detailOpen && detailSubId) {
+      const found = subscriptions.find(s => s.id === detailSubId)
+      if (found) {
+        setDetailData(prev => {
+          if (!prev || prev.subscription.id !== found.id) return prev
+          const cur = prev.subscription
+          if (
+            found.updatedAt === cur.updatedAt &&
+            found.status === cur.status &&
+            found.title === cur.title &&
+            found.lastError === cur.lastError
+          ) {
+            return prev
+          }
+          return { ...prev, subscription: found }
+        })
+      } else if (prevSubIdsRef.current.has(detailSubId)) {
+        closeDetail()
+        toast.info('该订阅已移除')
+      }
+    }
+    prevSubIdsRef.current = curIds
+  }, [subscriptions, detailOpen, detailSubId, closeDetail])
 
   const openDetail = (s: SubscriptionItem, tab: 'episodes' | 'candidates' | 'sources' | 'offline' = 'episodes') => {
     setSearchingSources(false)
@@ -278,6 +355,7 @@ export function SubscriptionsView() {
     setDetailOpen(true)
     setDetailData({ subscription: s, sources: [], episodes: [], candidates: [], offlineJobs: [] })
     setLiveCandidates([])
+    setExecutedLiveKeys(new Set())
     setBindUrl('')
     setBindPass('')
     setBindLabel('')
@@ -319,6 +397,14 @@ export function SubscriptionsView() {
     if (!form.primaryStorageId || !form.primaryDstPath.trim()) {
       toast.error('请选择主目标云盘并填写目标目录')
       return
+    }
+    const incRx = form.includeRegex.trim()
+    const excRx = form.excludeRegex.trim()
+    if (incRx) {
+      try { new RegExp(incRx) } catch { toast.error('包含正则表达式语法有误'); return }
+    }
+    if (excRx) {
+      try { new RegExp(excRx) } catch { toast.error('排除正则表达式语法有误'); return }
     }
     const payload: Partial<SubscriptionItem> & { syncSchedule?: boolean } = {
       ...(form.id ? { id: form.id } : {}),
@@ -518,7 +604,7 @@ export function SubscriptionsView() {
       toast.info('离线演示模式跳过批量操作')
       return
     }
-    const exec = async () => {
+    const exec = async (): Promise<boolean> => {
       setBatchBusy(true)
       try {
         const res = await api.batchSubscriptions(ids, action)
@@ -526,8 +612,10 @@ export function SubscriptionsView() {
         setSelectedIds(new Set())
         setBatchMode(false)
         toast.success(`批量操作完成：成功 ${res.ok}${res.failed > 0 ? ` · 失败 ${res.failed}` : ''}`)
+        return true
       } catch (e: any) {
         toast.error(e.message)
+        return false
       } finally {
         setBatchBusy(false)
       }
@@ -872,7 +960,7 @@ export function SubscriptionsView() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[14px] text-foreground">{subTitleMap.get(j.subscriptionId) || j.subTitle}</span>
+                        <span className="font-medium text-[14px] text-foreground">{subTitleMap.get(j.subscriptionId) || (j.subTitle && j.subTitle !== j.subscriptionId ? j.subTitle : '已归档/已删除订阅')}</span>
                         <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{PROVIDER_LABEL[j.provider] || j.provider}</span>
                         {j.status === 'completed' || j.status === 'archived' ? (
                           <StatusText tone="success">{j.status === 'archived' ? '已归档' : '已完成'}</StatusText>
@@ -1288,10 +1376,12 @@ export function SubscriptionsView() {
                       const reqId = detailReqRef.current
                       const subId = detailData.subscription.id
                       setSearchingSources(true)
+                      setExecutedLiveKeys(new Set())
                       try {
                         const res = await api.searchSubscriptionSources(subId, '', 15)
                         if (detailReqRef.current !== reqId) return
                         setLiveCandidates(res.candidates || [])
+                        setExecutedLiveKeys(new Set())
                         toast.success(`检索完成，命中 ${res.candidates.length} 条符合规则的候选`)
                         if (res.errors && res.errors.length > 0) toast.warning(res.errors.join('；'))
                       } catch (e: any) {
@@ -1399,7 +1489,7 @@ export function SubscriptionsView() {
                               <KButton
                                 variant="primary"
                                 size="sm"
-                                disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey}
+                                disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey || executedLiveKeys.has(actionKey)}
                                 onClick={async () => {
                                   if (!backendOnline) return
                                   const reqId = detailReqRef.current
@@ -1412,8 +1502,9 @@ export function SubscriptionsView() {
                                       newName: c.title,
                                     })
                                     if (detailReqRef.current !== reqId) return
+                                    setExecutedLiveKeys(prev => new Set(prev).add(actionKey))
                                     toast.success('已投递至云盘离线队列')
-                                    await refreshDetail(subId)
+                                    await refreshDetail(subId, { keepLive: true })
                                   } catch (e: any) {
                                     if (detailReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
                                   } finally {
@@ -1421,14 +1512,14 @@ export function SubscriptionsView() {
                                   }
                                 }}
                               >
-                                <IconCloudDownload className="h-3.5 w-3.5" /> {submittingCandKey === actionKey ? '投递中...' : '投递离线'}
+                                <IconCloudDownload className="h-3.5 w-3.5" /> {executedLiveKeys.has(actionKey) ? '已投递' : submittingCandKey === actionKey ? '投递中...' : '投递离线'}
                               </KButton>
                             )}
                             {isLive && isRapid && (
                               <KButton
                                 variant="primary"
                                 size="sm"
-                                disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey}
+                                disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey || executedLiveKeys.has(actionKey)}
                                 onClick={async () => {
                                   if (!backendOnline) return
                                   const reqId = detailReqRef.current
@@ -1439,6 +1530,7 @@ export function SubscriptionsView() {
                                       manifest: c.url,
                                     })
                                     if (detailReqRef.current !== reqId) return
+                                    setExecutedLiveKeys(prev => new Set(prev).add(actionKey))
                                     toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
                                   } catch (e: any) {
                                     if (detailReqRef.current === reqId) toast.error(`秒传失败：${e.message}`)
@@ -1447,7 +1539,7 @@ export function SubscriptionsView() {
                                   }
                                 }}
                               >
-                                <IconBolt className="h-3.5 w-3.5" /> {submittingCandKey === actionKey ? '秒传中...' : '一键秒传'}
+                                <IconBolt className="h-3.5 w-3.5" /> {executedLiveKeys.has(actionKey) ? '已秒传' : submittingCandKey === actionKey ? '秒传中...' : '一键秒传'}
                               </KButton>
                             )}
                             {isLive && isShare && (
@@ -1605,7 +1697,13 @@ export function SubscriptionsView() {
         onConfirm={async () => {
           const fn = confirmState?.action
           if (fn) {
-            try { await fn() } catch (e: any) { toast.error(e.message) }
+            try {
+              const res = await fn()
+              if (res === false) return
+            } catch (e: any) {
+              toast.error(e.message)
+              return
+            }
           }
           setConfirmState(null)
         }}

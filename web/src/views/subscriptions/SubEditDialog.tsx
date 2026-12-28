@@ -66,21 +66,33 @@ export function SubEditDialog({
   const [defType, setDefType] = useState<'tv' | 'anime' | 'variety' | 'movie'>('tv')
   const [savingDef, setSavingDef] = useState(false)
   const identifyReqRef = useRef(0)
+  const defaultInitKeyRef = useRef('')
+  const prevTemplateRef = useRef<SubFormState | null>(null)
 
   useEffect(() => {
     if (!open) {
       identifyReqRef.current += 1
+      defaultInitKeyRef.current = ''
+      prevTemplateRef.current = null
       setIdentifyBusy(false)
       return
     }
     setTab('basic')
     setIdentifyResults([])
-  }, [open])
+    if (mode === 'default') {
+      setDefType('tv')
+    } else if (!form.id) {
+      const mt = form.mediaType || 'tv'
+      prevTemplateRef.current = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[mt], mt)
+    }
+  }, [open, mode])
 
   useEffect(() => {
-    if (open && mode === 'default') {
-      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType))
-    }
+    if (!open || mode !== 'default') return
+    const key = `${mode}:${defType}`
+    if (defaultInitKeyRef.current === key) return
+    defaultInitKeyRef.current = key
+    setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType))
   }, [open, mode, defType, defaultConfigs, defaultStorageId, setForm])
 
   useEffect(() => {
@@ -161,6 +173,14 @@ export function SubEditDialog({
   }
 
   const handleConfirmDefault = async () => {
+    const inc = form.includeRegex.trim()
+    const exc = form.excludeRegex.trim()
+    if (inc) {
+      try { new RegExp(inc) } catch { toast.error('包含正则表达式语法有误'); return }
+    }
+    if (exc) {
+      try { new RegExp(exc) } catch { toast.error('排除正则表达式语法有误'); return }
+    }
     setSavingDef(true)
     try {
       await onSaveDefaults(defType, {
@@ -199,7 +219,10 @@ export function SubEditDialog({
   return (
     <KDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={v => {
+        if (!v && (saving || savingDef)) return
+        onOpenChange(v)
+      }}
       title={isDefault ? '默认订阅规则模板' : form.id ? '编辑连载订阅' : '新建连载订阅'}
       className="!w-[min(700px,calc(100vw-24px))] sm:h-[min(720px,calc(100vh-44px))]"
       footer={
@@ -208,7 +231,7 @@ export function SubEditDialog({
             <IconSliders className="h-3.5 w-3.5" /> 管理规则组
           </KButton>
           <div className="flex gap-2">
-            <KButton variant="outline" onClick={() => onOpenChange(false)}>取消</KButton>
+            <KButton variant="outline" disabled={saving || savingDef} onClick={() => onOpenChange(false)}>取消</KButton>
             {isDefault ? (
               <KButton variant="primary" disabled={savingDef} onClick={() => void handleConfirmDefault()}>
                 {savingDef ? '保存中...' : `保存${MEDIA_TYPE_LABEL[defType]}默认规则`}
@@ -303,27 +326,39 @@ export function SubEditDialog({
                       onValueChange={v => {
                         if (mode === 'subscription' && !form.id) {
                           setForm(f => {
-                            const next = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[v], v)
-                            return {
-                              ...next,
-                              title: f.title,
-                              aliasesText: f.aliasesText,
-                              year: f.year,
-                              seasonNum: f.seasonNum,
-                              tmdbId: f.tmdbId,
-                              bgmId: f.bgmId,
-                              posterUrl: f.posterUrl,
-                              backdropUrl: f.backdropUrl,
-                              voteAverage: f.voteAverage,
-                              overview: f.overview,
-                              keyword: f.keyword,
-                              startEpisode: f.startEpisode,
-                              totalEpisode: f.totalEpisode,
-                              manualTotalEpisode: f.manualTotalEpisode,
-                              episodeGroup: f.episodeGroup,
-                              scheduleOverrideJson: f.scheduleOverrideJson,
-                              syncSchedule: f.syncSchedule,
+                            const prevTpl = prevTemplateRef.current || applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[f.mediaType], f.mediaType)
+                            const nextTpl = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[v], v)
+                            const tplKeys: Array<keyof SubFormState> = [
+                              'primaryStorageId',
+                              'primaryDstPath',
+                              'secondaryStorageId',
+                              'secondaryDstPath',
+                              'routingPolicy',
+                              'linkedPipelineId',
+                              'autoMode',
+                              'zhOnly',
+                              'minQuality',
+                              'minSeeds',
+                              'quality',
+                              'resolution',
+                              'effect',
+                              'includeRegex',
+                              'excludeRegex',
+                              'filterGroupIds',
+                              'customWords',
+                              'sourceSites',
+                              'searchIntervalHours',
+                              'allowUpgrade',
+                              'bestVersionFull',
+                            ]
+                            const patched: SubFormState = { ...f, mediaType: v }
+                            for (const k of tplKeys) {
+                              if (JSON.stringify(f[k]) === JSON.stringify(prevTpl[k])) {
+                                ;(patched as any)[k] = nextTpl[k]
+                              }
                             }
+                            prevTemplateRef.current = nextTpl
+                            return patched
                           })
                         } else {
                           setForm(f => ({ ...f, mediaType: v }))

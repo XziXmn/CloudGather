@@ -342,6 +342,9 @@ export function SettingsView() {
   const [notifyTgChatId, setNotifyTgChatId] = useState(String(systemSettings.notifyTgChatId ?? ''))
 
   const lastSyncedSysRef = React.useRef<Record<string, any> | null>(null)
+  const forceSyncSysSegRef = React.useRef<'general' | 'policy' | 'sub_notify' | 'auth' | null>(null)
+  const authDraftRef = React.useRef({ authEnabled, globalCleanup })
+  authDraftRef.current = { authEnabled, globalCleanup }
   const mediaServersRef = React.useRef(mediaServers)
   mediaServersRef.current = mediaServers
   const msQueueRef = React.useRef<Promise<unknown>>(Promise.resolve())
@@ -406,12 +409,15 @@ export function SettingsView() {
 
   React.useEffect(() => {
     const prev = lastSyncedSysRef.current
-    const generalClean = !prev || (
+    const forceSeg = forceSyncSysSegRef.current
+    forceSyncSysSegRef.current = null
+    const generalClean = forceSeg === 'general' || !prev || (
       generalDraftRef.current.maxRetries === String(prev.maxRetries ?? 3) &&
       generalDraftRef.current.maxStorages === String(prev.maxStorages ?? 2) &&
-      generalDraftRef.current.maxTasks === String(prev.maxTasks ?? 4)
+      generalDraftRef.current.maxTasks === String(prev.maxTasks ?? 4) &&
+      authDraftRef.current.globalCleanup === Boolean(prev.globalCleanup ?? true)
     )
-    const policyClean = !prev || (
+    const policyClean = forceSeg === 'policy' || !prev || (
       policyDraftRef.current.strmRootDir === String(prev.strmRootDir ?? '/strm') &&
       policyDraftRef.current.mediaExtsText === (Array.isArray(prev.mediaExts) ? prev.mediaExts.join(', ') : policyDraftRef.current.mediaExtsText) &&
       policyDraftRef.current.mediaMinSizeMb === String(prev.mediaMinSizeMb ?? 0) &&
@@ -428,7 +434,7 @@ export function SettingsView() {
       policyDraftRef.current.defMinFileCount === String(prev.defaultMinFileCount ?? 100) &&
       policyDraftRef.current.defGraceRuns === String(prev.defaultGraceRuns ?? 3)
     )
-    const subNotifyClean = !prev || (
+    const subNotifyClean = forceSeg === 'sub_notify' || !prev || (
       subNotifyDraftRef.current.tgBridgeUrl === String(prev.tgBridgeUrl ?? '') &&
       subNotifyDraftRef.current.hgemeScriptPath === String(prev.hgemeScriptPath ?? '') &&
       subNotifyDraftRef.current.notifyWebhookUrl === String(prev.notifyWebhookUrl ?? '') &&
@@ -436,11 +442,15 @@ export function SettingsView() {
       subNotifyDraftRef.current.notifyMuseChatId === String(prev.notifyMuseChatId ?? '') &&
       subNotifyDraftRef.current.notifyTgChatId === String(prev.notifyTgChatId ?? '')
     )
+    const authClean = forceSeg === 'auth' || !prev || (
+      authDraftRef.current.authEnabled === Boolean(prev.authEnabled ?? false)
+    )
 
     if (generalClean) {
       setMaxRetries(String(systemSettings.maxRetries ?? 3))
       setMaxStorages(String(systemSettings.maxStorages ?? 2))
       setMaxTasks(String(systemSettings.maxTasks ?? 4))
+      setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
     }
     if (policyClean) {
       setStrmRootDir(String(systemSettings.strmRootDir ?? '/strm'))
@@ -467,9 +477,45 @@ export function SettingsView() {
       setNotifyMuseChatId(String(systemSettings.notifyMuseChatId ?? ''))
       setNotifyTgChatId(String(systemSettings.notifyTgChatId ?? ''))
     }
-    setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
-    setAuthEnabled(Boolean(systemSettings.authEnabled ?? false))
-    lastSyncedSysRef.current = systemSettings
+    if (authClean) {
+      setAuthEnabled(Boolean(systemSettings.authEnabled ?? false))
+    }
+    const mergedPrev: Record<string, any> = prev ? { ...prev } : { ...systemSettings }
+    if (generalClean) {
+      mergedPrev.maxRetries = systemSettings.maxRetries
+      mergedPrev.maxStorages = systemSettings.maxStorages
+      mergedPrev.maxTasks = systemSettings.maxTasks
+      mergedPrev.globalCleanup = systemSettings.globalCleanup
+    }
+    if (policyClean) {
+      mergedPrev.strmRootDir = systemSettings.strmRootDir
+      mergedPrev.mediaExts = systemSettings.mediaExts
+      mergedPrev.mediaMinSizeMb = systemSettings.mediaMinSizeMb
+      mergedPrev.copyExts = systemSettings.copyExts
+      mergedPrev.urlEncode = systemSettings.urlEncode
+      mergedPrev.defaultScanConc = systemSettings.defaultScanConc
+      mergedPrev.defaultSubConc = systemSettings.defaultSubConc
+      mergedPrev.defaultDelayMs = systemSettings.defaultDelayMs
+      mergedPrev.defaultJitter = systemSettings.defaultJitter
+      mergedPrev.defaultIgnoreRegex = systemSettings.defaultIgnoreRegex
+      mergedPrev.defaultBlockOnError = systemSettings.defaultBlockOnError
+      mergedPrev.defaultBlockFlatConflict = systemSettings.defaultBlockFlatConflict
+      mergedPrev.defaultMaxDeletePct = systemSettings.defaultMaxDeletePct
+      mergedPrev.defaultMinFileCount = systemSettings.defaultMinFileCount
+      mergedPrev.defaultGraceRuns = systemSettings.defaultGraceRuns
+    }
+    if (subNotifyClean) {
+      mergedPrev.tgBridgeUrl = systemSettings.tgBridgeUrl
+      mergedPrev.hgemeScriptPath = systemSettings.hgemeScriptPath
+      mergedPrev.notifyWebhookUrl = systemSettings.notifyWebhookUrl
+      mergedPrev.notifyMuseUrl = systemSettings.notifyMuseUrl
+      mergedPrev.notifyMuseChatId = systemSettings.notifyMuseChatId
+      mergedPrev.notifyTgChatId = systemSettings.notifyTgChatId
+    }
+    if (authClean) {
+      mergedPrev.authEnabled = systemSettings.authEnabled
+    }
+    lastSyncedSysRef.current = mergedPrev
   }, [systemSettings])
 
   const gatewayDirty =
@@ -1109,11 +1155,11 @@ export function SettingsView() {
                       try {
                         if (backendOnline) {
                           const saved = await api.saveSettings(patch)
-                          lastSyncedSysRef.current = null
+                          forceSyncSysSegRef.current = 'policy'
                           setSystemSettings(saved)
                         } else {
                           const merged = { ...systemSettings, ...patch }
-                          lastSyncedSysRef.current = null
+                          forceSyncSysSegRef.current = 'policy'
                           setSystemSettings(merged)
                         }
                         toast.success('全局默认策略已保存')
@@ -2062,11 +2108,11 @@ export function SettingsView() {
                       try {
                         if (backendOnline) {
                           const saved = await api.saveSettings(patch)
-                          lastSyncedSysRef.current = null
+                          forceSyncSysSegRef.current = 'general'
                           setSystemSettings(saved)
                         } else {
                           const merged = { ...systemSettings, ...patch }
-                          lastSyncedSysRef.current = null
+                          forceSyncSysSegRef.current = 'general'
                           setSystemSettings(merged)
                         }
                         toast.success('常规设置已保存')
@@ -2183,11 +2229,11 @@ export function SettingsView() {
                       try {
                         if (backendOnline) {
                           const saved = await api.saveSettings(patch)
-                          lastSyncedSysRef.current = null
+                          forceSyncSysSegRef.current = 'sub_notify'
                           setSystemSettings(saved)
                         } else {
                           const merged = { ...systemSettings, ...patch }
-                          lastSyncedSysRef.current = null
+                          forceSyncSysSegRef.current = 'sub_notify'
                           setSystemSettings(merged)
                         }
                         if (tgBridgeTokenDraft.trim()) setHasTgBridgeToken(true)
@@ -2347,8 +2393,11 @@ export function SettingsView() {
                         setSavingSection('auth')
                         try {
                           if (backendOnline) {
-                            setSystemSettings(await api.saveSettings(patch))
+                            const saved = await api.saveSettings(patch)
+                            forceSyncSysSegRef.current = 'auth'
+                            setSystemSettings(saved)
                           } else {
+                            forceSyncSysSegRef.current = 'auth'
                             setSystemSettings({ ...systemSettings, ...patch })
                           }
                           if (pw) setHasAdminPass(true)
@@ -2375,8 +2424,11 @@ export function SettingsView() {
                         setSavingSection('auth')
                         try {
                           if (backendOnline) {
-                            setSystemSettings(await api.saveSettings({ authEnabled: false }))
+                            const saved = await api.saveSettings({ authEnabled: false })
+                            forceSyncSysSegRef.current = 'auth'
+                            setSystemSettings(saved)
                           } else {
+                            forceSyncSysSegRef.current = 'auth'
                             setSystemSettings({ ...systemSettings, authEnabled: false })
                           }
                           toast.success('已关闭管理端登录保护')

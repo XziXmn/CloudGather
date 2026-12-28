@@ -39,6 +39,7 @@ import {
   STRM_MODE_INFO,
   STRM_RENAME_PRESETS,
   makeDefaultTask,
+  mergeRuntimeTaskStats,
   normalizePipeline,
   normalizeWorkflowFromTask,
   previewStrmRename,
@@ -265,27 +266,32 @@ export function TaskModal() {
   const savingRef = React.useRef(false)
   const initialSnapRef = React.useRef('')
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false)
+  const [pendingNavRoute, setPendingNavRoute] = useState<'settings' | null>(null)
   const mobileDrawerRef = React.useRef<HTMLDivElement | null>(null)
   const [jsonOpen, setJsonOpen] = useState(false)
   const [jsonText, setJsonText] = useState('')
   const [customRenameSample, setCustomRenameSample] = useState('')
 
-  const buildTaskDirtySig = (d: TaskItem, w: WorkflowSpec, day: string, time: string, adv: boolean) =>
-    JSON.stringify({
+  const buildTaskDirtySig = (d: TaskItem, w: WorkflowSpec, day: string, time: string, adv: boolean) => {
+    let effectiveCron = d.cronExpr
+    if (d.scheduleMode === 'cron' && !adv) {
+      const built = buildCronFromSimple(day, time)
+      effectiveCron = built.ok ? built.cronExpr : `${day}|${time}`
+    }
+    return JSON.stringify({
       name: d.name,
       enabled: d.enabled,
       scheduleMode: d.scheduleMode,
       scheduleText: d.scheduleText,
-      cronExpr: d.cronExpr,
+      effectiveCron,
       mountCheck: d.mountCheck,
       mountFile: d.mountFile,
       filter: d.filter,
       safety: d.safety,
+      pluginOverrides: d.pluginOverrides || {},
       nodes: w.nodes,
-      day,
-      time,
-      adv,
     })
+  }
 
   useEffect(() => {
     if (mobileInspectorOpen) {
@@ -296,7 +302,12 @@ export function TaskModal() {
   const defStorageId = storages[0]?.id || 'local-default'
 
   useEffect(() => {
-    if (!taskModal.open) return
+    if (!taskModal.open) {
+      initialSnapRef.current = ''
+      setPendingNavRoute(null)
+      setDiscardConfirmOpen(false)
+      return
+    }
     setPicker(null)
     setPickerError('')
     setInsertAt(null)
@@ -307,6 +318,7 @@ export function TaskModal() {
     setJsonText('')
     setNewDirName('')
     setDiscardConfirmOpen(false)
+    setPendingNavRoute(null)
 
     if (taskModal.editing) {
       const next = normalizePipeline(JSON.parse(JSON.stringify(taskModal.editing)))
@@ -363,6 +375,39 @@ export function TaskModal() {
     }
   }, [taskModal.open, taskModal.editing, taskModal.preset])
 
+  const prevStoragesLenRef = React.useRef(storages.length)
+
+  useEffect(() => {
+    const prevLen = prevStoragesLenRef.current
+    prevStoragesLenRef.current = storages.length
+    if (prevLen !== 0 || storages.length === 0 || !taskModal.open || taskModal.editing) return
+    const firstId = storages[0].id
+    const hasPlaceholder =
+      draft.srcStorage === 'local-default' ||
+      draft.dstStorage === 'local-default' ||
+      wf.nodes.some(n => n.input?.storageId === 'local-default' || n.output?.storageId === 'local-default')
+    if (!hasPlaceholder) return
+    const wasClean = initialSnapRef.current !== '' && buildTaskDirtySig(draft, wf, cronDay, cronTime, advCron) === initialSnapRef.current
+    const nextDraft: TaskItem = {
+      ...draft,
+      srcStorage: draft.srcStorage === 'local-default' ? firstId : draft.srcStorage,
+      dstStorage: draft.dstStorage === 'local-default' ? firstId : draft.dstStorage,
+    }
+    const nextWf: WorkflowSpec = {
+      ...wf,
+      nodes: wf.nodes.map(n => ({
+        ...n,
+        ...(n.input?.storageId === 'local-default' ? { input: { ...n.input, storageId: firstId } } : {}),
+        ...(n.output?.storageId === 'local-default' ? { output: { ...n.output, storageId: firstId } } : {}),
+      })),
+    }
+    setDraft(nextDraft)
+    setWf(nextWf)
+    if (wasClean) {
+      initialSnapRef.current = buildTaskDirtySig(nextDraft, nextWf, cronDay, cronTime, advCron)
+    }
+  }, [storages])
+
   useEffect(() => {
     if (!picker || !backendOnline) return
     let alive = true
@@ -389,7 +434,8 @@ export function TaskModal() {
 
   const isDirty = initialSnapRef.current !== '' && buildTaskDirtySig(draft, wf, cronDay, cronTime, advCron) !== initialSnapRef.current
   const requestCloseTaskModal = () => {
-    if (isDirty && !savingRef.current) {
+    if (savingRef.current) return
+    if (isDirty) {
       setDiscardConfirmOpen(true)
       return
     }
@@ -783,7 +829,7 @@ export function TaskModal() {
     try {
       if (backendOnline) {
         const saved = normalizePipeline(await api.savePipeline(projected))
-        setTasks(prev => (prev.some(x => x.id === saved.id) ? prev.map(x => (x.id === saved.id ? saved : x)) : [saved, ...prev]))
+        setTasks(prev => (prev.some(x => x.id === saved.id) ? prev.map(x => (x.id === saved.id ? mergeRuntimeTaskStats(saved, x) : x)) : [saved, ...prev]))
         toast.success(taskModal.editing ? `已保存工作流「${saved.name}」` : `已创建工作流「${saved.name}」`)
       } else {
         setTasks(prev => {
@@ -858,7 +904,19 @@ export function TaskModal() {
               value={ep.storageId || defStorageId}
               onValueChange={v => setEp({ mode: 'explicit', storageId: v, path: ep.path || '/' })}
               options={storageOpts}
-              footerAction={{ label: '+ 管理存储...', onClick: () => { closeTaskModal(); setRoute('settings') } }}
+              footerAction={{
+                label: '+ 管理存储...',
+                onClick: () => {
+                  if (savingRef.current) return
+                  if (isDirty) {
+                    setPendingNavRoute('settings')
+                    setDiscardConfirmOpen(true)
+                    return
+                  }
+                  closeTaskModal()
+                  setRoute('settings')
+                },
+              }}
             />
             <KInput
               className="font-mono text-[12px]"
@@ -1781,13 +1839,23 @@ export function TaskModal() {
   }
 
   return (
-    <DialogPrimitive.Root open={taskModal.open} onOpenChange={v => { if (!v) closeTaskModal() }}>
+    <DialogPrimitive.Root open={taskModal.open} onOpenChange={v => { if (!v && !savingRef.current) closeTaskModal() }}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-[90] bg-slate-950/30 backdrop-blur-[2px] dark:bg-black/60" />
         <DialogPrimitive.Content
           aria-describedby={undefined}
           onPointerDownOutside={e => e.preventDefault()}
           onEscapeKeyDown={e => {
+            if (savingRef.current) {
+              e.preventDefault()
+              return
+            }
+            if (discardConfirmOpen) {
+              e.preventDefault()
+              setDiscardConfirmOpen(false)
+              setPendingNavRoute(null)
+              return
+            }
             if (document.querySelector('[data-state="open"][role="listbox"], [data-radix-popper-content-wrapper]')) {
               e.preventDefault()
               return
@@ -2381,10 +2449,13 @@ export function TaskModal() {
         desc="当前工作流存在未保存的更改，确定放弃并关闭吗？"
         confirmText="放弃并关闭"
         danger
-        onCancel={() => setDiscardConfirmOpen(false)}
+        onCancel={() => { setDiscardConfirmOpen(false); setPendingNavRoute(null) }}
         onConfirm={() => {
+          const nextRoute = pendingNavRoute
           setDiscardConfirmOpen(false)
+          setPendingNavRoute(null)
           closeTaskModal()
+          if (nextRoute) setRoute(nextRoute)
         }}
       />
         </DialogPrimitive.Content>

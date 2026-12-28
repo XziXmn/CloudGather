@@ -115,8 +115,15 @@ export function KProgress({
         : tone === 'danger'
           ? 'bg-destructive'
           : 'bg-primary'
+  const clamped = Math.round(Math.max(0, Math.min(100, value)))
   return (
-    <div className={cn('relative h-[5px] w-full overflow-hidden rounded-full bg-border/80', className)}>
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={indeterminate ? undefined : clamped}
+      className={cn('relative h-[5px] w-full overflow-hidden rounded-full bg-border/80', className)}
+    >
       {indeterminate ? (
         <div
           className={cn('h-full w-2/5 animate-[pulse_1.4s_ease-in-out_infinite] rounded-full opacity-85', barColor)}
@@ -225,15 +232,21 @@ export function ConfirmModal({
   onConfirm: () => void | boolean | Promise<void | boolean>
 }) {
   const [busy, setBusy] = React.useState(false)
+  const busyRef = React.useRef(false)
   React.useEffect(() => {
-    if (!open) setBusy(false)
+    if (!open) {
+      busyRef.current = false
+      setBusy(false)
+    }
   }, [open])
   const handleConfirm = async () => {
-    if (busy) return
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     try {
       await onConfirm()
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }

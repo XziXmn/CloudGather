@@ -66,6 +66,7 @@ export function StorageModal() {
   const pollGenRef = useRef(0)
   const smsTimerRef = useRef<number | null>(null)
   const savingRef = useRef(false)
+  const saveGenRef = useRef(0)
 
   const [saving, setSaving] = useState(false)
 
@@ -112,6 +113,9 @@ export function StorageModal() {
     if (!storageModal.open) {
       stopQRPoll()
       stopSmsTimer()
+      saveGenRef.current += 1
+      savingRef.current = false
+      setSaving(false)
       setP123LoginBusy(false)
       setGySmsBusy(false)
       setStep('pick')
@@ -173,7 +177,9 @@ export function StorageModal() {
           ? storageModal.editing.name.trim()
           : autoCloudStorageName(defaultCloudBase, storages))
       : (name.trim() || drv.name)
-    const safeRoot = isCloudAuto ? '/' : (rootPath.trim() || '/')
+    const safeRoot = isCloudAuto
+      ? (isEditing ? (storageModal.editing?.config?.root_path || storageModal.editing?.rootPath || '/') : '/')
+      : (rootPath.trim() || '/')
     const effectiveToken = overrides?.token ?? token
     const effectiveWebTok = overrides?.webAuthToken ?? p123WebToken
     const effectiveRef = overrides?.refreshToken ?? gyRefreshToken
@@ -225,6 +231,7 @@ export function StorageModal() {
       return
     }
 
+    const myGen = ++saveGenRef.current
     savingRef.current = true
     setSaving(true)
     try {
@@ -293,12 +300,14 @@ export function StorageModal() {
           .catch(() => { /* silent background quota/health refresh */ })
       }
       toast.success(editing ? '存储连接已更新' : `已登录并添加「${saved.name}」`)
-      closeStorageModal()
+      if (saveGenRef.current === myGen) closeStorageModal()
     } catch (e: any) {
       toast.error(`保存失败：${e.message}`)
     } finally {
-      savingRef.current = false
-      setSaving(false)
+      if (saveGenRef.current === myGen) {
+        savingRef.current = false
+        setSaving(false)
+      }
     }
   }
 

@@ -151,22 +151,25 @@ export function PluginsView() {
   }, [auditDefaultDir])
 
   const lastSyncedWhRef = React.useRef<Record<string, any> | null>(null)
+  const forceSyncWhKeysRef = React.useRef<Set<string>>(new Set())
   const whDraftsRef = React.useRef({ whDebounce, whDelay, cd2Mappings, mpMappings, embyPrefix })
   whDraftsRef.current = { whDebounce, whDelay, cd2Mappings, mpMappings, embyPrefix }
 
   React.useEffect(() => {
     const prev = lastSyncedWhRef.current
-    const timingClean = !prev || (
+    const forced = forceSyncWhKeysRef.current
+    forceSyncWhKeysRef.current = new Set()
+    const timingClean = forced.has('webhookDebounceSec') || forced.has('webhookDelaySec') || !prev || (
       whDraftsRef.current.whDebounce === String(prev.webhookDebounceSec ?? 2) &&
       whDraftsRef.current.whDelay === String(prev.webhookDelaySec ?? 0)
     )
-    const cd2Clean = !prev || (
+    const cd2Clean = forced.has('cd2Mappings') || !prev || (
       JSON.stringify(whDraftsRef.current.cd2Mappings) === JSON.stringify(Array.isArray(prev.cd2Mappings) ? prev.cd2Mappings : [])
     )
-    const mpClean = !prev || (
+    const mpClean = forced.has('mpMappings') || !prev || (
       JSON.stringify(whDraftsRef.current.mpMappings) === JSON.stringify(Array.isArray(prev.mpMappings) ? prev.mpMappings : [])
     )
-    const embyPrefixClean = !prev || (
+    const embyPrefixClean = forced.has('embyStrmPrefix') || !prev || (
       whDraftsRef.current.embyPrefix === String(prev.embyStrmPrefix || '/strm')
     )
     setCd2On(Boolean(systemSettings.cd2Enabled ?? false))
@@ -174,12 +177,23 @@ export function PluginsView() {
     setEmbyDelOn(Boolean(systemSettings.embyDeleteSync ?? false))
     if (cd2Clean && Array.isArray(systemSettings.cd2Mappings)) setCd2Mappings(systemSettings.cd2Mappings)
     if (mpClean && Array.isArray(systemSettings.mpMappings)) setMpMappings(systemSettings.mpMappings)
-    if (embyPrefixClean && systemSettings.embyStrmPrefix) setEmbyPrefix(String(systemSettings.embyStrmPrefix))
+    if (embyPrefixClean && systemSettings.embyStrmPrefix !== undefined) setEmbyPrefix(String(systemSettings.embyStrmPrefix || '/strm'))
     if (timingClean) {
       setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
       setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
     }
-    lastSyncedWhRef.current = systemSettings
+    const mergedPrev: Record<string, any> = prev ? { ...prev } : { ...systemSettings }
+    mergedPrev.cd2Enabled = systemSettings.cd2Enabled
+    mergedPrev.mpEnabled = systemSettings.mpEnabled
+    mergedPrev.embyDeleteSync = systemSettings.embyDeleteSync
+    if (cd2Clean) mergedPrev.cd2Mappings = systemSettings.cd2Mappings
+    if (mpClean) mergedPrev.mpMappings = systemSettings.mpMappings
+    if (embyPrefixClean) mergedPrev.embyStrmPrefix = systemSettings.embyStrmPrefix
+    if (timingClean) {
+      mergedPrev.webhookDebounceSec = systemSettings.webhookDebounceSec
+      mergedPrev.webhookDelaySec = systemSettings.webhookDelaySec
+    }
+    lastSyncedWhRef.current = mergedPrev
   }, [systemSettings])
 
   // Auto-open a plugin config modal when navigated from Files / Settings deep link
@@ -219,9 +233,7 @@ export function PluginsView() {
       const saved = backendOnline
         ? await api.saveSettings(nextPatch)
         : { ...systemSettings, ...nextPatch }
-      if (lastSyncedWhRef.current) {
-        lastSyncedWhRef.current = { ...lastSyncedWhRef.current, ...nextPatch }
-      }
+      for (const k of Object.keys(nextPatch)) forceSyncWhKeysRef.current.add(k)
       setSystemSettings(saved)
       toast.success('Webhook 设置已保存')
       return true
@@ -1015,9 +1027,16 @@ body = '''
                       const aKey = String(cfg.aiApiKey || '').trim()
                       if (aKey) setHasMetaAiKey(true)
                     }
+                    const redactUrlCreds = (s: string) => s.replace(/(\/\/)[^/@\s]+@/g, '$1<redacted>@')
                     const cleaned = {
                       ...activeExtDraft,
-                      fields: activeExtDraft.fields.map(fd => (isSensitiveKey(fd.k) ? { ...fd, val: '' } : fd)),
+                      fields: activeExtDraft.fields.map(fd => {
+                        if (isSensitiveKey(fd.k)) return { ...fd, val: '' }
+                        if ((fd.k === 'proxyUrl' || fd.k === 'aiBaseUrl' || fd.k === 'host') && typeof fd.val === 'string') {
+                          return { ...fd, val: redactUrlCreds(fd.val.trim()) }
+                        }
+                        return fd
+                      }),
                     }
                     setExtensions(prev => prev.map(x => (x.id === activeExtDraft.id ? cleaned : x)))
                     setActiveExtDraft(null)

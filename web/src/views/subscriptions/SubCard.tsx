@@ -213,7 +213,7 @@ export function SubCard({
             <KButton variant="ghost" size="icon" className="h-7 w-7" title="归档到历史" aria-label={`归档 ${item.title}`} onClick={onArchive}>
               <IconArchive className="h-3.5 w-3.5" />
             </KButton>
-            <KButton variant="ghost" size="icon" className="h-7 w-7 destructive-text" title="删除订阅" aria-label="删除订阅" onClick={onDelete}>
+            <KButton variant="ghost" size="icon" className="h-7 w-7 destructive-text" title="删除订阅" aria-label={`删除订阅 ${item.title}`} onClick={onDelete}>
               <IconTrash className="h-3.5 w-3.5" />
             </KButton>
           </div>

@@ -1274,7 +1274,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (Array.isArray(data.pipelines)) {
         const nextTasks = data.pipelines.map(normalizePipeline)
         const nextRuns = Array.isArray(data.runs) ? data.runs : []
-        setTasks(hydrateTasksFromRuns(nextTasks, nextRuns))
+        setTasks(prev => {
+          const hydrated = hydrateTasksFromRuns(nextTasks, nextRuns)
+          const prevMap = new Map(prev.map(t => [t.id, t]))
+          return hydrated.map(t => mergeRuntimeTaskStats(t, prevMap.get(t.id)))
+        })
       }
       if (Array.isArray(data.plugins)) setExtensions(data.plugins)
       if (Array.isArray(data.runs)) setRuns(data.runs)
@@ -1427,7 +1431,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   return normalizePipeline({
                     ...t,
                     ...p,
-                    ...(becameRunning ? { progress: p.progress ?? 0, done: p.done ?? 0, total: p.total ?? 0, speed: p.speed ?? '' } : {}),
+                    ...(becameRunning
+                      ? {
+                          progress: p.progress ?? 0,
+                          done: p.done ?? 0,
+                          total: p.total ?? 0,
+                          ok: p.ok ?? 0,
+                          skip: p.skip ?? 0,
+                          fail: p.fail ?? 0,
+                          speed: p.speed ?? '',
+                          currentFile: p.currentFile ?? '',
+                        }
+                      : {}),
                   })
                 })
               })
@@ -1473,10 +1488,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                       fail,
                       done: sum,
                       total: sum,
-                      progress: sum > 0 ? 100 : (r.status === 'ok' ? 100 : t.progress),
+                      progress: sum > 0 ? 100 : (r.status === 'ok' ? 100 : 0),
                       lastRun: r.start || t.lastRun,
                       currentFile: '',
                       speed: '',
+                      activeStep: undefined,
                     }
                   }),
                 )
@@ -1900,6 +1916,53 @@ export function hydrateTasksFromRuns(tasks: TaskItem[], runs: RunRecord[]): Task
       progress: sum > 0 ? 100 : (t.status === 'idle' ? 100 : t.progress),
     }
   })
+}
+
+export function mergeRuntimeTaskStats(fresh: TaskItem, prev?: TaskItem): TaskItem {
+  if (!prev) return fresh
+  if (
+    fresh.status === 'running' &&
+    prev.status === 'running' &&
+    fresh.done === 0 &&
+    fresh.total === 0 &&
+    fresh.ok === 0 &&
+    fresh.skip === 0 &&
+    fresh.fail === 0
+  ) {
+    return {
+      ...fresh,
+      progress: prev.progress,
+      done: prev.done,
+      total: prev.total,
+      ok: prev.ok,
+      skip: prev.skip,
+      fail: prev.fail,
+      speed: prev.speed,
+      currentFile: prev.currentFile,
+      activeStep: prev.activeStep,
+    }
+  }
+  if (
+    fresh.status !== 'running' &&
+    fresh.ok === 0 &&
+    fresh.skip === 0 &&
+    fresh.fail === 0 &&
+    (prev.ok > 0 || prev.skip > 0 || prev.fail > 0) &&
+    (!fresh.lastRun || fresh.lastRun === prev.lastRun)
+  ) {
+    const sum = prev.ok + prev.skip + prev.fail
+    return {
+      ...fresh,
+      ok: prev.ok,
+      skip: prev.skip,
+      fail: prev.fail,
+      done: sum,
+      total: sum,
+      lastRun: fresh.lastRun || prev.lastRun,
+      ...(fresh.enabled === false ? { activeStep: undefined, speed: '' } : {}),
+    }
+  }
+  return fresh.enabled === false ? { ...fresh, activeStep: undefined, speed: '' } : fresh
 }
 
 export function normalizePipeline(raw: any): TaskItem {
