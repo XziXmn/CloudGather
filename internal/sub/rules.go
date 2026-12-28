@@ -1,0 +1,511 @@
+package sub
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+// BuiltinRuleSpec describes one MoviePilot-compatible media filter rule token.
+type BuiltinRuleSpec struct {
+	Name        string `json:"name"`
+	Label       string `json:"label"`
+	Category    string `json:"category"` // resolution|source|codec|effect|subtitle|audio
+	Description string `json:"description"`
+	include     *regexp.Regexp
+	exclude     *regexp.Regexp
+	checkZhLang bool
+}
+
+// BuiltinRuleSpecs holds the 21 film/TV rule tokens (excluding PT-only FREE/GZ).
+var BuiltinRuleSpecs = []BuiltinRuleSpec{
+	{Name: "4K", Label: "4K", Category: "resolution", Description: "4K / 2160P / x260 / UHD", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:4k|2160p|x2160|uhd)(?:$|[^A-Za-z0-9])`)},
+	{Name: "1080P", Label: "1080P", Category: "resolution", Description: "1080P / 1080i / x1080", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:1080[pi]|x1080)(?:$|[^A-Za-z0-9])`)},
+	{Name: "720P", Label: "720P", Category: "resolution", Description: "720P / 720i / x720", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:720[pi]|x720)(?:$|[^A-Za-z0-9])`)},
+	{
+		Name: "BLU", Label: "蓝光原盘", Category: "source", Description: "BluRay 原盘 / BDMV / BD25-100（排除 REMUX/WEB/ENCODE）",
+		include: regexp.MustCompile(`(?i)(\bBlu-?Ray\b.*\b(?:VC-?1|AVC|MPEG-?2)\b|\b(?:UHD|4K|2160p)\b(?:.*Blu-?Ray)?.*\b(?:HEVC|H\.?265)\b|\bBlu-?Ray\b.*\b(?:UHD|4K|2160p)\b.*\b(?:HEVC|H\.?265)\b|\b(?:COMPLETE|FULL)\b.*\b(?:(?:UHD|4K|2160p)\b.*)?Blu-?Ray\b|\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b)`),
+		exclude: regexp.MustCompile(`(?i)(?:\b[XH]\.?264\b|\b[XH]\.?265\b|\bWEB-?DL\b|\bWEB-?RIP\b|\bHDTV(?:RIP)?\b|\bREMUX\b|\bBDRip\b|\bBRRip\b|\bHDRip\b|\bENCODE\b)`),
+	},
+	{Name: "REMUX", Label: "REMUX", Category: "source", Description: "无损封装 REMUX", include: regexp.MustCompile(`(?i)\bREMUX\b`)},
+	{Name: "BLURAY", Label: "BluRay", Category: "source", Description: "BluRay / Blu-Ray 压制或原盘", include: regexp.MustCompile(`(?i)Blu-?Ray`)},
+	{Name: "UHD", Label: "UHD", Category: "source", Description: "UHD / UltraHD", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:UHD|UltraHD)(?:$|[^A-Za-z0-9])`)},
+	{Name: "WEBDL", Label: "WEB-DL", Category: "source", Description: "WEB-DL / WEB-RIP", include: regexp.MustCompile(`(?i)WEB-?DL|WEB-?RIP`)},
+	{Name: "HDTV", Label: "HDTV", Category: "source", Description: "HDTV 电视录制", include: regexp.MustCompile(`(?i)\bHDTV\b`)},
+	{Name: "H265", Label: "H.265", Category: "codec", Description: "H.265 / x265 / HEVC", include: regexp.MustCompile(`(?i)(?:[Hx]\.?265|HEVC)`)},
+	{Name: "H264", Label: "H.264", Category: "codec", Description: "H.264 / x264 / AVC", include: regexp.MustCompile(`(?i)(?:[Hx]\.?264|AVC)`)},
+	{Name: "DOLBY", Label: "杜比视界", Category: "effect", Description: "Dolby Vision / DoVi / DV / 杜比视界", include: regexp.MustCompile(`(?i)(?:Dolby[\s._-]+Vision|DOVI|(?:^|[\s._\-\(\[【])DV(?:$|[\s._\-\)\]】])|杜比视界)`)},
+	{Name: "ATMOS", Label: "全景声", Category: "effect", Description: "Dolby Atmos / 杜比全景声", include: regexp.MustCompile(`(?i)(?:Dolby[\s._+-]+Atmos|\bAtmos\b|杜比全景[声聲])`)},
+	{Name: "HDR", Label: "HDR", Category: "effect", Description: "HDR / HDR10 / HDR10+ / HDRVivid", include: regexp.MustCompile(`(?i)(?:(?:^|[\s._\-\(\[【])HDR(?:$|[\s._\-\)\]】])|HDR10\+?|HDRVivid)`)},
+	{Name: "SDR", Label: "SDR", Category: "effect", Description: "标准动态范围 SDR", include: regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])SDR(?:$|[\s._\-\)\]】])`)},
+	{Name: "60FPS", Label: "60FPS", Category: "effect", Description: "60fps / 60帧", include: regexp.MustCompile(`(?i)(?:60\s*fps|60\s*帧)`)},
+	{Name: "3D", Label: "3D", Category: "effect", Description: "3D 立体片源", include: regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])3D(?:$|[\s._\-\)\]】])`)},
+	{Name: "CNSUB", Label: "中字", Category: "subtitle", Description: "中字 / 简繁 / 双语 / CHS / CHT（排除 2.4GB 误伤）", checkZhLang: true},
+	{Name: "SPECSUB", Label: "特效字幕", Category: "subtitle", Description: "特效字幕 / 特效", include: regexp.MustCompile(`特效`)},
+	{Name: "CNVOI", Label: "国语", Category: "audio", Description: "国语 / 国配 / 国粤", include: regexp.MustCompile(`(?:[国國][语語](?:配音)?|[国國]配|国粤)`)},
+	{Name: "HKVOI", Label: "粤语", Category: "audio", Description: "粤语 / 粤配", include: regexp.MustCompile(`(?:粤语配音|粤语|粤配|国粤)`)},
+}
+
+var builtinRuleMap = func() map[string]BuiltinRuleSpec {
+	m := make(map[string]BuiltinRuleSpec, len(BuiltinRuleSpecs))
+	for _, s := range BuiltinRuleSpecs {
+		m[strings.ToUpper(s.Name)] = s
+	}
+	return m
+}()
+
+func matchBuiltin(spec BuiltinRuleSpec, title, origLang string) bool {
+	if spec.checkZhLang {
+		if DetectChineseSub(title) {
+			return true
+		}
+		ol := strings.ToLower(strings.TrimSpace(origLang))
+		return ol == "zh" || ol == "cn" || strings.HasPrefix(ol, "zh-")
+	}
+	if spec.include != nil && !spec.include.MatchString(title) {
+		return false
+	}
+	if spec.exclude != nil && spec.exclude.MatchString(title) {
+		return false
+	}
+	return true
+}
+
+// FallbackPriority computes a deterministic 0..100 baseline priority when no rule group applies.
+func FallbackPriority(qr int, hasZh bool) int {
+	switch qr {
+	case 0:
+		if hasZh {
+			return 100
+		}
+		return 80
+	case 1:
+		if hasZh {
+			return 70
+		}
+		return 55
+	case 2:
+		if hasZh {
+			return 40
+		}
+		return 30
+	default:
+		if hasZh {
+			return 20
+		}
+		return 15
+	}
+}
+
+/* ---------------- Recursive-descent Boolean Rule Parser ---------------- */
+
+type ruleExpr interface {
+	eval(title, origLang string) bool
+}
+
+type ruleAtom struct {
+	spec BuiltinRuleSpec
+	re   *regexp.Regexp
+}
+
+func (a ruleAtom) eval(title, origLang string) bool {
+	if a.re != nil {
+		return a.re.MatchString(title)
+	}
+	return matchBuiltin(a.spec, title, origLang)
+}
+
+type ruleNot struct{ x ruleExpr }
+
+func (n ruleNot) eval(title, origLang string) bool { return !n.x.eval(title, origLang) }
+
+type ruleAnd struct{ l, r ruleExpr }
+
+func (a ruleAnd) eval(title, origLang string) bool {
+	return a.l.eval(title, origLang) && a.r.eval(title, origLang)
+}
+
+type ruleOr struct{ l, r ruleExpr }
+
+func (o ruleOr) eval(title, origLang string) bool {
+	return o.l.eval(title, origLang) || o.r.eval(title, origLang)
+}
+
+type ruleToken struct {
+	kind string // ATOM|AND|OR|NOT|LP|RP|EOF
+	val  string
+}
+
+func tokenizeRuleLayer(src string) ([]ruleToken, error) {
+	var toks []ruleToken
+	i := 0
+	for i < len(src) {
+		ch := src[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		switch ch {
+		case '&':
+			toks = append(toks, ruleToken{kind: "AND", val: "&"})
+			i++
+		case '|':
+			toks = append(toks, ruleToken{kind: "OR", val: "|"})
+			i++
+		case '!':
+			toks = append(toks, ruleToken{kind: "NOT", val: "!"})
+			i++
+		case '(':
+			toks = append(toks, ruleToken{kind: "LP", val: "("})
+			i++
+		case ')':
+			toks = append(toks, ruleToken{kind: "RP", val: ")"})
+			i++
+		default:
+			start := i
+			if strings.HasPrefix(strings.ToLower(src[i:]), "re:") {
+				i += 3
+				depth := 0
+				for i < len(src) {
+					c := src[i]
+					if c == '(' {
+						depth++
+					} else if c == ')' {
+						if depth == 0 {
+							break
+						}
+						depth--
+					} else if depth == 0 && (c == '&' || c == '|') {
+						break
+					}
+					i++
+				}
+				raw := strings.TrimSpace(src[start:i])
+				if len(raw) <= 3 {
+					return nil, fmt.Errorf("自定义正则原子不能为空")
+				}
+				toks = append(toks, ruleToken{kind: "ATOM", val: raw})
+				continue
+			}
+			for i < len(src) && !strings.ContainsRune(" \t\r\n&|!()", rune(src[i])) {
+				i++
+			}
+			toks = append(toks, ruleToken{kind: "ATOM", val: src[start:i]})
+		}
+	}
+	toks = append(toks, ruleToken{kind: "EOF"})
+	return toks, nil
+}
+
+type ruleParser struct {
+	toks []ruleToken
+	pos  int
+}
+
+func (p *ruleParser) peek() ruleToken { return p.toks[p.pos] }
+func (p *ruleParser) next() ruleToken { t := p.toks[p.pos]; p.pos++; return t }
+
+func (p *ruleParser) parseOr() (ruleExpr, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == "OR" {
+		p.next()
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		left = ruleOr{l: left, r: right}
+	}
+	return left, nil
+}
+
+func (p *ruleParser) parseAnd() (ruleExpr, error) {
+	left, err := p.parseNot()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == "AND" {
+		p.next()
+		right, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		left = ruleAnd{l: left, r: right}
+	}
+	return left, nil
+}
+
+func (p *ruleParser) parseNot() (ruleExpr, error) {
+	if p.peek().kind == "NOT" {
+		p.next()
+		inner, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		return ruleNot{x: inner}, nil
+	}
+	return p.parsePrimary()
+}
+
+func (p *ruleParser) parsePrimary() (ruleExpr, error) {
+	t := p.peek()
+	if t.kind == "LP" {
+		p.next()
+		inner, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != "RP" {
+			return nil, fmt.Errorf("规则括号未闭合")
+		}
+		p.next()
+		return inner, nil
+	}
+	if t.kind == "ATOM" {
+		p.next()
+		if strings.HasPrefix(strings.ToLower(t.val), "re:") {
+			pat := strings.TrimSpace(t.val[3:])
+			re, err := regexp.Compile("(?i)" + pat)
+			if err != nil {
+				return nil, fmt.Errorf("自定义正则「%s」无效: %w", pat, err)
+			}
+			return ruleAtom{re: re}, nil
+		}
+		spec, ok := builtinRuleMap[strings.ToUpper(t.val)]
+		if !ok {
+			return nil, fmt.Errorf("未知内置规则「%s」", t.val)
+		}
+		return ruleAtom{spec: spec}, nil
+	}
+	return nil, fmt.Errorf("规则表达式语法错误，意外符号：%s", t.val)
+}
+
+func compileLayer(raw string) (ruleExpr, error) {
+	toks, err := tokenizeRuleLayer(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(toks) == 1 && toks[0].kind == "EOF" {
+		return nil, fmt.Errorf("存在空的规则优先级层级")
+	}
+	p := &ruleParser{toks: toks}
+	expr, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().kind != "EOF" {
+		return nil, fmt.Errorf("规则表达式多余符号：%s", p.peek().val)
+	}
+	return expr, nil
+}
+
+// CompiledRuleSet represents an ordered sequence of priority tiers (index 0 = highest = 100).
+type CompiledRuleSet struct {
+	layers    []ruleExpr
+	rawLayers []string
+}
+
+// ValidateRuleString checks whether a MoviePilot-style rule expression compiles cleanly.
+func ValidateRuleString(ruleStr string) error {
+	trimmed := strings.TrimSpace(ruleStr)
+	if trimmed == "" {
+		return fmt.Errorf("规则串不能为空")
+	}
+	parts := strings.Split(trimmed, ">")
+	for idx, raw := range parts {
+		if _, err := compileLayer(raw); err != nil {
+			return fmt.Errorf("第 %d 层（%s）：%w", idx+1, strings.TrimSpace(raw), err)
+		}
+	}
+	return nil
+}
+
+// CompileRuleString compiles a single rule expression string.
+func CompileRuleString(ruleStr string) (*CompiledRuleSet, error) {
+	trimmed := strings.TrimSpace(ruleStr)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ">")
+	cs := &CompiledRuleSet{}
+	for idx, raw := range parts {
+		r := strings.TrimSpace(raw)
+		expr, err := compileLayer(r)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 层（%s）：%w", idx+1, r, err)
+		}
+		cs.layers = append(cs.layers, expr)
+		cs.rawLayers = append(cs.rawLayers, r)
+	}
+	return cs, nil
+}
+
+// CompileRuleLayers concatenates multiple rule groups in order into one priority ladder.
+func CompileRuleLayers(groups []store.FilterRuleGroup) (*CompiledRuleSet, error) {
+	cs := &CompiledRuleSet{}
+	for _, g := range groups {
+		trimmed := strings.TrimSpace(g.RuleString)
+		if trimmed == "" {
+			continue
+		}
+		parts := strings.Split(trimmed, ">")
+		for idx, raw := range parts {
+			r := strings.TrimSpace(raw)
+			expr, err := compileLayer(r)
+			if err != nil {
+				return nil, fmt.Errorf("规则组「%s」第 %d 层无效: %w", g.Name, idx+1, err)
+			}
+			cs.layers = append(cs.layers, expr)
+			cs.rawLayers = append(cs.rawLayers, r)
+		}
+	}
+	if len(cs.layers) == 0 {
+		return nil, nil
+	}
+	return cs, nil
+}
+
+// Empty reports whether this rule set contains any compiled tiers.
+func (c *CompiledRuleSet) Empty() bool { return c == nil || len(c.layers) == 0 }
+
+// Evaluate tests title against ordered tiers, returning matched, 1-based tierIndex, totalTiers, and 0..100 priority.
+func (c *CompiledRuleSet) Evaluate(title, origLang string) (matched bool, tierIndex int, totalTiers int, priority int) {
+	if c == nil || len(c.layers) == 0 {
+		return true, 0, 0, 0
+	}
+	k := len(c.layers)
+	for i, expr := range c.layers {
+		if expr.eval(title, origLang) {
+			if k == 1 || i == 0 {
+				return true, 1, k, 100
+			}
+			p := 100 - ((i * 90) / (k - 1))
+			if p < 1 {
+				p = 1
+			}
+			return true, i + 1, k, p
+		}
+	}
+	return false, 0, k, 0
+}
+
+// LayerStrings returns normalized raw layer expressions.
+func (c *CompiledRuleSet) LayerStrings() []string {
+	if c == nil {
+		return nil
+	}
+	return append([]string(nil), c.rawLayers...)
+}
+
+/* ---------------- Custom Recognition Words & Hard Filters ---------------- */
+
+var reEpOffset = regexp.MustCompile(`(?i)^EP([+-]\d+)$`)
+
+// ApplyCustomWords applies MoviePilot-compatible per-line rules to normalize noisy titles before episode parsing:
+//   - "屏蔽词"              -> remove literal substring
+//   - "原词 => 替换词"      -> literal replacement
+//   - "正则 <> EP+N / EP-N" -> episode offset applied when regex matches
+func ApplyCustomWords(rawTitle, customWords string) (cleanedTitle string, epOffset int) {
+	out := rawTitle
+	if strings.TrimSpace(customWords) == "" {
+		return out, 0
+	}
+	for _, line := range strings.Split(customWords, "\n") {
+		ln := strings.TrimSpace(line)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		if parts := strings.SplitN(ln, "<>", 2); len(parts) == 2 {
+			pat := strings.TrimSpace(parts[0])
+			act := strings.TrimSpace(parts[1])
+			if m := reEpOffset.FindStringSubmatch(act); len(m) == 2 {
+				if re, err := regexp.Compile("(?i)" + pat); err == nil && re.MatchString(out) {
+					if n, err := strconv.Atoi(m[1]); err == nil {
+						epOffset += n
+					}
+				}
+			}
+			continue
+		}
+		if parts := strings.SplitN(ln, "=>", 2); len(parts) == 2 {
+			src := strings.TrimSpace(parts[0])
+			dst := strings.TrimSpace(parts[1])
+			if src != "" {
+				out = strings.ReplaceAll(out, src, dst)
+			}
+			continue
+		}
+		out = strings.ReplaceAll(out, ln, " ")
+	}
+	return strings.TrimSpace(out), epOffset
+}
+
+func safeRegexMatch(pattern, text string) bool {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return true
+	}
+	re, err := regexp.Compile("(?i)" + p)
+	if err != nil {
+		return true
+	}
+	return re.MatchString(text)
+}
+
+// MatchHardFilters enforces quality, resolution, effect, includeRegex, and excludeRegex on candidate titles.
+func MatchHardFilters(s store.Subscription, title string) bool {
+	if s.Quality != "" && !safeRegexMatch(s.Quality, title) {
+		return false
+	}
+	if s.Resolution != "" && !safeRegexMatch(s.Resolution, title) {
+		return false
+	}
+	if s.Effect != "" && !safeRegexMatch(s.Effect, title) {
+		return false
+	}
+	if strings.TrimSpace(s.IncludeRegex) != "" && !safeRegexMatch(s.IncludeRegex, title) {
+		return false
+	}
+	if strings.TrimSpace(s.ExcludeRegex) != "" {
+		if re, err := regexp.Compile("(?i)" + strings.TrimSpace(s.ExcludeRegex)); err == nil && re.MatchString(title) {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveEffectiveRuleGroups picks subscription-bound groups, or falls back to global default sub/upgrade groups.
+func ResolveEffectiveRuleGroups(all []store.FilterRuleGroup, s store.Subscription) []store.FilterRuleGroup {
+	if len(s.FilterGroupIDs) > 0 {
+		byID := make(map[string]store.FilterRuleGroup, len(all))
+		for _, g := range all {
+			byID[g.ID] = g
+		}
+		var out []store.FilterRuleGroup
+		for _, id := range s.FilterGroupIDs {
+			if g, ok := byID[id]; ok {
+				out = append(out, g)
+			}
+		}
+		return out
+	}
+	var out []store.FilterRuleGroup
+	for _, g := range all {
+		if g.MediaType != "" && !strings.EqualFold(g.MediaType, s.MediaType) {
+			continue
+		}
+		if s.AllowUpgrade {
+			if g.IsDefaultUpgrade {
+				out = append(out, g)
+			}
+		} else if g.IsDefaultSub {
+			out = append(out, g)
+		}
+	}
+	return out
+}

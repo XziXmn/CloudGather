@@ -225,6 +225,27 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   min_seeds              INTEGER NOT NULL DEFAULT 5,
   allow_upgrade          INTEGER NOT NULL DEFAULT 0,
   schedule_override_json TEXT NOT NULL DEFAULT '{}',
+  poster_url             TEXT NOT NULL DEFAULT '',
+  backdrop_url           TEXT NOT NULL DEFAULT '',
+  vote_average           REAL NOT NULL DEFAULT 0,
+  overview               TEXT NOT NULL DEFAULT '',
+  keyword                TEXT NOT NULL DEFAULT '',
+  quality                TEXT NOT NULL DEFAULT '',
+  resolution             TEXT NOT NULL DEFAULT '',
+  effect                 TEXT NOT NULL DEFAULT '',
+  include_regex          TEXT NOT NULL DEFAULT '',
+  exclude_regex          TEXT NOT NULL DEFAULT '',
+  filter_group_ids_json  TEXT NOT NULL DEFAULT '[]',
+  custom_words           TEXT NOT NULL DEFAULT '',
+  source_sites_json      TEXT NOT NULL DEFAULT '[]',
+  start_episode          INTEGER NOT NULL DEFAULT 1,
+  total_episode          INTEGER NOT NULL DEFAULT 0,
+  manual_total_episode   INTEGER NOT NULL DEFAULT 0,
+  lack_episode           INTEGER NOT NULL DEFAULT 0,
+  episode_group          TEXT NOT NULL DEFAULT '',
+  search_interval_hours  INTEGER NOT NULL DEFAULT 0,
+  best_version_full      INTEGER NOT NULL DEFAULT 0,
+  current_priority       INTEGER NOT NULL DEFAULT 0,
   status                 TEXT NOT NULL DEFAULT 'airing',         -- airing|completed|paused
   window_state           TEXT NOT NULL DEFAULT 'UPCOMING',       -- UPCOMING|WINDOW_ACTIVE|CAUGHT_UP|MISSING_ALERT|COMPLETED
   window_retry_count     INTEGER NOT NULL DEFAULT 0,
@@ -270,6 +291,7 @@ CREATE TABLE IF NOT EXISTS subscription_episodes (
   landed_size          INTEGER NOT NULL DEFAULT 0,
   quality_rank         INTEGER NOT NULL DEFAULT 9,       -- 0=4K 1=1080P 2=720P 3=其他 9=未知
   has_zh_sub           INTEGER NOT NULL DEFAULT 0,
+  priority             INTEGER NOT NULL DEFAULT 0,       -- 0..100 规则组优先级（100 达顶）
   source_origin        TEXT NOT NULL DEFAULT '',
   updated_at           TEXT NOT NULL,
   UNIQUE(subscription_id, season_num, episode_num),
@@ -338,3 +360,50 @@ CREATE TABLE IF NOT EXISTS tg_source_channels (
   last_error      TEXT NOT NULL DEFAULT '',
   updated_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS filter_rule_groups (
+  id                 TEXT PRIMARY KEY,
+  name               TEXT NOT NULL UNIQUE,
+  media_type         TEXT NOT NULL DEFAULT '',     -- ''(全部)|movie|tv|anime|variety
+  category           TEXT NOT NULL DEFAULT '',
+  rule_string        TEXT NOT NULL DEFAULT '',
+  is_default_sub     INTEGER NOT NULL DEFAULT 0,
+  is_default_upgrade INTEGER NOT NULL DEFAULT 0,
+  sort_order         INTEGER NOT NULL DEFAULT 100,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_filter_rule_groups_sort ON filter_rule_groups(sort_order, name);
+
+CREATE TABLE IF NOT EXISTS subscription_history (
+  id                   TEXT PRIMARY KEY,
+  original_sub_id      TEXT NOT NULL DEFAULT '',
+  title                TEXT NOT NULL,
+  aliases_json         TEXT NOT NULL DEFAULT '[]',
+  media_type           TEXT NOT NULL DEFAULT 'tv',
+  year                 INTEGER NOT NULL DEFAULT 0,
+  season_num           INTEGER NOT NULL DEFAULT 1,
+  tmdb_id              INTEGER NOT NULL DEFAULT 0,
+  bgm_id               INTEGER NOT NULL DEFAULT 0,
+  imdb_id              TEXT NOT NULL DEFAULT '',
+  poster_url           TEXT NOT NULL DEFAULT '',
+  backdrop_url         TEXT NOT NULL DEFAULT '',
+  vote_average         REAL NOT NULL DEFAULT 0,
+  overview             TEXT NOT NULL DEFAULT '',
+  episode_group        TEXT NOT NULL DEFAULT '',
+  start_episode        INTEGER NOT NULL DEFAULT 1,
+  total_episode        INTEGER NOT NULL DEFAULT 0,
+  primary_storage_id   TEXT NOT NULL DEFAULT '',
+  primary_dst_path     TEXT NOT NULL DEFAULT '',
+  secondary_storage_id TEXT NOT NULL DEFAULT '',
+  secondary_dst_path   TEXT NOT NULL DEFAULT '',
+  routing_policy       TEXT NOT NULL DEFAULT 'prefer_primary',
+  linked_pipeline_id   TEXT NOT NULL DEFAULT '',
+  allow_upgrade        INTEGER NOT NULL DEFAULT 0,
+  best_version_full    INTEGER NOT NULL DEFAULT 0,
+  final_priority       INTEGER NOT NULL DEFAULT 0,
+  filter_snapshot_json TEXT NOT NULL DEFAULT '{}',
+  archive_reason       TEXT NOT NULL DEFAULT 'completed', -- completed|manual
+  completed_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC);

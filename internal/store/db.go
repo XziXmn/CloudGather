@@ -183,6 +183,44 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_filter_rule_groups_sort ON filter_rule_groups(sort_order, name)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC)`)
+
+	// Idempotent column upgrades for MoviePilot-style subscription enhancements.
+	subNewCols := [][2]string{
+		{"poster_url", "TEXT NOT NULL DEFAULT ''"},
+		{"backdrop_url", "TEXT NOT NULL DEFAULT ''"},
+		{"vote_average", "REAL NOT NULL DEFAULT 0"},
+		{"overview", "TEXT NOT NULL DEFAULT ''"},
+		{"keyword", "TEXT NOT NULL DEFAULT ''"},
+		{"quality", "TEXT NOT NULL DEFAULT ''"},
+		{"resolution", "TEXT NOT NULL DEFAULT ''"},
+		{"effect", "TEXT NOT NULL DEFAULT ''"},
+		{"include_regex", "TEXT NOT NULL DEFAULT ''"},
+		{"exclude_regex", "TEXT NOT NULL DEFAULT ''"},
+		{"filter_group_ids_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"custom_words", "TEXT NOT NULL DEFAULT ''"},
+		{"source_sites_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"start_episode", "INTEGER NOT NULL DEFAULT 1"},
+		{"total_episode", "INTEGER NOT NULL DEFAULT 0"},
+		{"manual_total_episode", "INTEGER NOT NULL DEFAULT 0"},
+		{"lack_episode", "INTEGER NOT NULL DEFAULT 0"},
+		{"episode_group", "TEXT NOT NULL DEFAULT ''"},
+		{"search_interval_hours", "INTEGER NOT NULL DEFAULT 0"},
+		{"best_version_full", "INTEGER NOT NULL DEFAULT 0"},
+		{"current_priority", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, col := range subNewCols {
+		if err := d.ensureColumn("subscriptions", col[0], col[1]); err != nil {
+			return err
+		}
+	}
+	if err := d.ensureColumn("subscription_episodes", "priority", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := d.seedDefaultFilterRuleGroups(); err != nil {
+		return err
+	}
 
 	// Migrate legacy subscription_candidates with global UNIQUE(fingerprint) to UNIQUE(subscription_id, fingerprint).
 	var candDDL string
@@ -240,6 +278,72 @@ func (d *DB) runIncrementalMigrations() error {
 
 	// Recover stale running/queued rows only via explicit db.RecoverStaleRuns() called by runServe
 	// so read-only commands (doctor/cli/mcp) never clobber an active cirro serve instance.
+	return nil
+}
+
+func (d *DB) ensureColumn(table, colName, ddlDef string) error {
+	rows, err := d.sql.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	exists := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if serr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); serr == nil && strings.EqualFold(name, colName) {
+			exists = true
+		}
+	}
+	_ = rows.Close()
+	if exists {
+		return nil
+	}
+	_, err = d.sql.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + colName + ` ` + ddlDef)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return nil
+	}
+	return err
+}
+
+func (d *DB) seedDefaultFilterRuleGroups() error {
+	var cnt int
+	if err := d.sql.QueryRow(`SELECT COUNT(1) FROM filter_rule_groups`).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return nil
+	}
+	now := nowISO()
+	presets := []struct {
+		id, name, mediaType, category, rule string
+		defSub, defUpg, order               int
+	}{
+		{
+			id: "rg_1080p_balanced", name: "1080P 中字均衡", mediaType: "", category: "通用",
+			rule:   "1080P & CNSUB & !BLU > 4K & CNSUB & !BLU > 1080P & !BLU > 720P & CNSUB",
+			defSub: 1, defUpg: 0, order: 10,
+		},
+		{
+			id: "rg_4k_zh", name: "4K 中字优先", mediaType: "", category: "画质",
+			rule:   "4K & CNSUB & !BLU > 4K & !BLU > 1080P & CNSUB > 1080P",
+			defSub: 0, defUpg: 1, order: 20,
+		},
+		{
+			id: "rg_dolby_remux", name: "高码杜比原盘", mediaType: "", category: "发烧",
+			rule:   "4K & REMUX & CNSUB > 4K & DOLBY & CNSUB > 4K & HDR & CNSUB > 1080P & REMUX & CNSUB",
+			defSub: 0, defUpg: 0, order: 30,
+		},
+	}
+	for _, p := range presets {
+		if _, err := d.sql.Exec(
+			`INSERT OR IGNORE INTO filter_rule_groups(id,name,media_type,category,rule_string,is_default_sub,is_default_upgrade,sort_order,created_at,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			p.id, p.name, p.mediaType, p.category, p.rule, p.defSub, p.defUpg, p.order, now, now,
+		); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

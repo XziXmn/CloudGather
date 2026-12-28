@@ -489,8 +489,9 @@ type SystemSettings struct {
 	NotifyWebhookURL string `json:"notifyWebhookUrl,omitempty"`
 	NotifyMuseURL    string `json:"notifyMuseUrl,omitempty"`
 	NotifyMuseChatID string `json:"notifyMuseChatId,omitempty"`
-	NotifyTGBotToken string `json:"notifyTgBotToken,omitempty"`
-	NotifyTGChatID   string `json:"notifyTgChatId,omitempty"`
+	NotifyTGBotToken        string                            `json:"notifyTgBotToken,omitempty"`
+	NotifyTGChatID          string                            `json:"notifyTgChatId,omitempty"`
+	DefaultSubscribeConfigs map[string]DefaultSubscribeConfig `json:"defaultSubscribeConfigs,omitempty"`
 }
 
 // DefaultMediaWarpSettings returns sane defaults for MediaWarp.

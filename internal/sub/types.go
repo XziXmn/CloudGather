@@ -35,6 +35,8 @@ type Candidate struct {
 	ActivityLabel  string         `json:"activityLabel,omitempty"`
 	Confidence     float64        `json:"confidence"`
 	Score          float64        `json:"score"`
+	RulePriority   int            `json:"rulePriority,omitempty"`
+	MatchedTier    int            `json:"matchedTier,omitempty"`
 	RawMeta        map[string]any `json:"rawMeta,omitempty"`
 	DiscoveredAt   string         `json:"discoveredAt,omitempty"`
 }
@@ -375,8 +377,44 @@ func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) fl
 	return conf
 }
 
+// MatchSourceSiteFilter checks whether a candidate satisfies subscription-level source_sites whitelist.
+// Empty whitelist allows all sources; already-bound old shares are always exempted.
+func MatchSourceSiteFilter(sourceSites []string, c Candidate) bool {
+	if len(sourceSites) == 0 || c.Origin == "old_share" || c.Origin == "old_detail" {
+		return true
+	}
+	originLow := strings.ToLower(strings.TrimSpace(c.Origin))
+	refLow := strings.ToLower(strings.TrimSpace(c.OriginRef))
+	for _, raw := range sourceSites {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		if tok == originLow {
+			return true
+		}
+		// Match TG channel whitelist entries like "tg:@duck_pan" or "tg:duck_pan".
+		if strings.HasPrefix(tok, "tg:") && originLow == "tg" {
+			ch := strings.TrimPrefix(strings.TrimPrefix(tok, "tg:"), "@")
+			refNorm := strings.TrimPrefix(refLow, "tg:")
+			if strings.HasPrefix(refNorm, "@") {
+				refNorm = strings.TrimPrefix(refNorm, "@")
+			}
+			if ch != "" && (strings.HasPrefix(refNorm, ch+":") || refNorm == ch) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ScoreAndRankCandidates filters candidates against subscription preferences and sorts deterministically.
 func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Candidate) []Candidate {
+	return ScoreAndRankCandidatesWithRules(sub, missingEps, cands, nil, "")
+}
+
+// ScoreAndRankCandidatesWithRules applies custom_words, source_sites, hard filters, and optional FilterRuleGroup scoring.
+func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, cands []Candidate, rules *CompiledRuleSet, origLang string) []Candidate {
 	maxQR := minQualityMaxRank(sub.MinQuality)
 	missSet := make(map[int]bool, len(missingEps))
 	for _, e := range missingEps {
@@ -387,8 +425,36 @@ func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Ca
 		if IsJunkMediaName(c.Title) {
 			continue
 		}
-		if c.QualityRank == 0 && !reQuality4K.MatchString(c.Title) {
-			c.QualityRank = DetectQualityRank(c.Title)
+		if !MatchSourceSiteFilter(sub.SourceSites, c) {
+			continue
+		}
+		matchTitle := c.Title
+		if strings.TrimSpace(sub.CustomWords) != "" {
+			cleaned, epOff := ApplyCustomWords(c.Title, sub.CustomWords)
+			if cleaned != "" {
+				matchTitle = cleaned
+				if sh := ExtractSeasonHint(cleaned); sh > 0 {
+					c.SeasonHint = sh
+				}
+				if parsed := ExtractEpisodes(cleaned); len(parsed) > 0 {
+					c.Episodes = parsed
+				}
+			}
+			if epOff != 0 && len(c.Episodes) > 0 {
+				adj := make([]int, 0, len(c.Episodes))
+				for _, ep := range c.Episodes {
+					if ne := ep + epOff; ne > 0 && ne <= 2000 {
+						adj = append(adj, ne)
+					}
+				}
+				c.Episodes = adj
+			}
+		}
+		if !MatchHardFilters(sub, matchTitle) {
+			continue
+		}
+		if c.QualityRank == 0 && !reQuality4K.MatchString(matchTitle) {
+			c.QualityRank = DetectQualityRank(matchTitle)
 		}
 		if c.ActivityLabel == "" {
 			c.ActivityLabel = ActivityLabel(c.Seeds)
@@ -402,15 +468,29 @@ func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Ca
 		if c.Kind == "magnet" && sub.MinSeeds > 0 && c.Seeds >= 0 && c.Seeds < sub.MinSeeds {
 			continue
 		}
-		c.Confidence = ComputeConfidence(sub, missingEps, c)
+		evalCand := c
+		evalCand.Title = matchTitle
+		c.Confidence = ComputeConfidence(sub, missingEps, evalCand)
 		if c.Confidence < 0.45 {
 			continue
 		}
-		// Channel cost bonus: old share > new cloud share > magnet offline
+		if rules != nil && !rules.Empty() {
+			matched, tierIdx, _, prio := rules.Evaluate(matchTitle, origLang)
+			if !matched {
+				continue
+			}
+			c.RulePriority = prio
+			c.MatchedTier = tierIdx
+		} else {
+			c.RulePriority = FallbackPriority(c.QualityRank, c.HasChineseSub)
+		}
+		// Channel cost bonus: old share > zero-traffic rapid > new cloud share > cloud magnet offline
 		originScore := 0.0
 		switch {
 		case c.Origin == "old_share":
 			originScore = 40.0
+		case c.Kind == "rapid":
+			originScore = 32.0
 		case c.Kind == "share_guangya" || c.Kind == "share_123":
 			originScore = 25.0
 		default:
@@ -426,7 +506,6 @@ func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Ca
 		if c.HasChineseSub {
 			zhBonus = 20.0
 		}
-		qualityScore := float64(3-c.QualityRank) * 8.0
 		seedScore := 0.0
 		if c.Seeds > 0 {
 			if c.Seeds > 100 {
@@ -435,12 +514,15 @@ func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Ca
 				seedScore = float64(c.Seeds) / 10.0
 			}
 		}
-		c.Score = originScore + zhBonus + qualityScore + seedScore + float64(epHitCount)*5.0 + c.Confidence*10.0
+		c.Score = float64(c.RulePriority)*2.0 + originScore + zhBonus + seedScore + float64(epHitCount)*5.0 + c.Confidence*10.0
 		out = append(out, c)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
+		}
+		if out[i].RulePriority != out[j].RulePriority {
+			return out[i].RulePriority > out[j].RulePriority
 		}
 		return out[i].QualityRank < out[j].QualityRank
 	})

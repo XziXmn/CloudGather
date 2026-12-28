@@ -4,12 +4,16 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
 var (
 	reTGGuangyaURL = regexp.MustCompile(`https?://(?:www\.)?guangyapan\.com/s/[A-Za-z0-9_-]+(?:\?[^\s"'<>]*)?`)
 	reTG123URL     = regexp.MustCompile(`https?://(?:[a-z0-9-]+\.)?(?:123pan\.(?:com|cn)|123684\.com|123865\.com|123912\.com)/s/[A-Za-z0-9_-]+(?:\?[^\s"'<>]*)?`)
 	reTGMagnetURL  = regexp.MustCompile(`magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s"'<>]*`)
+	reTGRapidURL   = regexp.MustCompile(`(?i)(?:123fastlink://[^\s"'<>]+|(?:123|pan123)://[^\s"'<>]+\|\d+\|[0-9a-f]{32}(?:\?[^\s"'<>]*)?)`)
+	reTGRapidLine  = regexp.MustCompile(`(?m)^([0-9a-fA-F]{32}#\d+#[^\r\n]+)$`)
 	reTGPassCode   = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
 )
 
@@ -94,6 +98,42 @@ func ParseTGMessage(chatRef, msgID, text string) []Candidate {
 	addMatches(reTGGuangyaURL, "share_guangya")
 	addMatches(reTG123URL, "share_123")
 	addMatches(reTGMagnetURL, "magnet")
+	addRapid := func(raw string) {
+		raw = strings.TrimRight(strings.TrimSpace(raw), ".,;)>]】）")
+		if raw == "" || seenURL[raw] {
+			return
+		}
+		entries, err := storage.ParseRapidManifest(raw)
+		if err != nil || len(entries) == 0 {
+			return
+		}
+		seenURL[raw] = true
+		fp := "tg:" + chatRef + ":" + msgID + ":" + ShortHash8(raw)
+		rawMeta := map[string]any{"rapidCount": len(entries)}
+		out = append(out, Candidate{
+			Fingerprint:   fp,
+			Origin:        "tg",
+			OriginRef:     originRef,
+			Kind:          "rapid",
+			Title:         title,
+			URL:           raw,
+			Episodes:      eps,
+			SeasonHint:    seasonHint,
+			HasChineseSub: hasZh,
+			QualityRank:   qr,
+			Seeds:         -1,
+			ActivityLabel: "秒传直落盘",
+			RawMeta:       rawMeta,
+		})
+	}
+	for _, loc := range reTGRapidURL.FindAllStringIndex(text, -1) {
+		addRapid(text[loc[0]:loc[1]])
+	}
+	for _, m := range reTGRapidLine.FindAllStringSubmatch(text, -1) {
+		if len(m) == 2 {
+			addRapid(m[1])
+		}
+	}
 	return out
 }
 
