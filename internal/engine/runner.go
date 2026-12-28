@@ -2505,7 +2505,7 @@ func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targe
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("「%s」刷新失败（HTTP %d），请检查地址与 API 密钥", srv.Name, resp.StatusCode)
 	}
@@ -2608,7 +2608,7 @@ func TestMediaServer(ctx context.Context, srv store.MediaServer) (int64, error) 
 	if err != nil {
 		return 0, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return 0, fmt.Errorf("鉴权失败（HTTP %d），请检查 API 密钥或令牌", resp.StatusCode)
 	}
@@ -2993,4 +2993,12 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 		"recentRuns":   runs,
 	}
 	return json.MarshalIndent(payload, "", "  ")
+}
+
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+	_ = rc.Close()
 }

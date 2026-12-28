@@ -1501,7 +1501,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 						srcStorageID, f, realRel, srcDrv, mw, urlEncode, rewritePlugin, isoPlugin,
 					)
 					hasPrebuilt = true
-					if existingRaw, rerr := os.ReadFile(localStrmPath); rerr == nil &&
+					if existingRaw, rerr := readLocalRegularFileLimited(localStrmPath, 64<<10); rerr == nil &&
 						normalizeStrmContentForCompare(string(existingRaw), true) == normalizeStrmContentForCompare(prebuiltContent, false) {
 						stats.Skipped++
 						markDirSynced()
@@ -2599,4 +2599,20 @@ func FormatStandardNFO(meta MediaIdentifyResult, season, episode int) string {
 		return string(raw)
 	}
 	return ""
+}
+
+func readLocalRegularFileLimited(p string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, fmt.Errorf("file is not regular or exceeds limit")
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }

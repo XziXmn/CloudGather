@@ -190,7 +190,7 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 		}
 		if cand[0] == '[' {
 			var rows []map[string]any
-			if err := decodeJSONUseNumberStrict(cand, &rows); err == nil {
+			if err := decodeJSONAllowTrailingLog(cand, &rows); err == nil {
 				if rows == nil {
 					rows = []map[string]any{}
 				}
@@ -199,7 +199,7 @@ func parseTGCLIList(raw []byte) ([]map[string]any, error) {
 		}
 		if cand[0] == '{' {
 			var obj map[string]any
-			if err := decodeJSONUseNumberStrict(cand, &obj); err == nil {
+			if err := decodeJSONAllowTrailingLog(cand, &obj); err == nil {
 				if okVal, hasOK := obj["ok"].(bool); hasOK && !okVal {
 					msg := "tgcli returned ok=false"
 					for _, ek := range []string{"error", "err", "message"} {
@@ -276,25 +276,42 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if idx := bytes.IndexByte(trimmed, '{'); idx > 0 {
-		trimmed = bytes.TrimSpace(trimmed[idx:])
+	var healthJSON []byte
+	okVal := false
+	parsedOK := false
+	for i := 0; i < len(trimmed); {
+		j := i
+		for j < len(trimmed) && (trimmed[j] == ' ' || trimmed[j] == '\t' || trimmed[j] == '\r') {
+			j++
+		}
+		if j < len(trimmed) && trimmed[j] == '{' {
+			cand := bytes.TrimSpace(trimmed[j:])
+			var obj map[string]any
+			if err := decodeJSONAllowTrailingLog(cand, &obj); err == nil {
+				parsedOK = true
+				okVal = true
+				if b, exists := obj["ok"].(bool); exists {
+					okVal = b
+				}
+				healthJSON, _ = json.Marshal(obj)
+				break
+			}
+		}
+		nl := bytes.IndexByte(trimmed[i:], '\n')
+		if nl < 0 {
+			break
+		}
+		i += nl + 1
 	}
-	if !json.Valid(trimmed) {
+	if !parsedOK {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "detail": "tgcli returned non-JSON output"})
 		return
-	}
-	okVal := true
-	var obj map[string]any
-	if decodeJSONUseNumberStrict(trimmed, &obj) == nil {
-		if b, exists := obj["ok"].(bool); exists {
-			okVal = b
-		}
 	}
 	detail := "tgcli ready"
 	if !okVal {
 		detail = "tgcli doctor reported unhealthy"
 	}
-	payload, _ := json.Marshal(map[string]any{"ok": okVal, "detail": detail, "raw": json.RawMessage(trimmed)})
+	payload, _ := json.Marshal(map[string]any{"ok": okVal, "detail": detail, "raw": json.RawMessage(healthJSON)})
 	healthMu.Lock()
 	healthCached = payload
 	healthExpires = time.Now().Add(healthCacheTTL)
@@ -621,4 +638,24 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+func decodeJSONAllowTrailingLog(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	rest := raw[dec.InputOffset():]
+	if len(bytes.TrimSpace(rest)) == 0 {
+		return nil
+	}
+	// Accept trailing non-JSON log lines separated by newline, reject truncated/garbage JSON fragments.
+	if rest[0] == '\n' || (rest[0] == '\r' && len(rest) > 1 && rest[1] == '\n') {
+		tr := bytes.TrimSpace(rest)
+		if len(tr) > 0 && tr[0] != ',' && tr[0] != ':' && tr[0] != '}' && tr[0] != ']' {
+			return nil
+		}
+	}
+	return errors.New("unexpected trailing tokens")
 }

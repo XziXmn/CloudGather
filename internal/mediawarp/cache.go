@@ -595,7 +595,11 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	c.diskMu.Unlock()
 
 	if needEvict {
-		go c.evictDiskIfNeeded()
+		if c.evicting.Load() {
+			c.needReEvict.Store(true)
+		} else {
+			go c.evictDiskIfNeeded()
+		}
 	}
 }
 

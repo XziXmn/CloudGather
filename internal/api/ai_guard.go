@@ -427,13 +427,21 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 				}
 				for _, pm := range pn.Modifiers {
 					if pm.ID != "" {
-						prevModifierByID[pm.ID] = pm.Config
-						prevModifierEnByID[pm.ID] = pm.Enabled
+						mk := pn.ID + "\x00" + pm.ID
+						prevModifierByID[mk] = pm.Config
+						prevModifierEnByID[mk] = pm.Enabled
 					}
 				}
 			}
 		}
+		seenNodeIDs := make(map[string]bool, len(in.Workflow.Nodes))
 		for _, n := range in.Workflow.Nodes {
+			if n.ID != "" {
+				if seenNodeIDs[n.ID] {
+					return fmt.Errorf("AI 安全限制：工作流包含重复节点 ID %q", n.ID)
+				}
+				seenNodeIDs[n.ID] = true
+			}
 			base := map[string]any{}
 			for k, v := range prevNodeByID[n.ID] {
 				base[k] = v
@@ -456,14 +464,22 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 					return err
 				}
 			}
+			seenModIDs := make(map[string]bool, len(n.Modifiers))
 			for _, md := range n.Modifiers {
+				if md.ID != "" {
+					if seenModIDs[md.ID] {
+						return fmt.Errorf("AI 安全限制：节点 %q 包含重复挂件 ID %q", n.ID, md.ID)
+					}
+					seenModIDs[md.ID] = true
+				}
+				mk := n.ID + "\x00" + md.ID
 				if md.Type == "strm_rewrite" {
-					if err := validateRewritePluginForAI(md.Enabled, prevModifierEnByID[md.ID], md.Config, prevModifierByID[md.ID]); err != nil {
+					if err := validateRewritePluginForAI(md.Enabled, prevModifierEnByID[mk], md.Config, prevModifierByID[mk]); err != nil {
 						return err
 					}
 				}
 				if len(md.Config) > 0 {
-					if err := validateSafePluginMapForAI(md.Config, prevModifierByID[md.ID]); err != nil {
+					if err := validateSafePluginMapForAI(md.Config, prevModifierByID[mk]); err != nil {
 						return err
 					}
 				}

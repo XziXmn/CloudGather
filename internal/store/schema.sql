@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS backups (
   verified   INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_backups_created_at ON backups(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS metadata_cache (
   cache_key  TEXT PRIMARY KEY,

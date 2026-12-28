@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -79,16 +80,22 @@ type Server struct {
 	loginFails     map[string]loginFailState
 	loginVerifySem chan struct{}
 
-	mwMu           sync.Mutex
-	settingsMu     sync.Mutex
-	msMu           sync.Mutex
-	posterClientMu sync.Mutex
-	posterProxyURL string
-	posterClient   *http.Client
-	posterCacheMu  sync.Mutex
-	posterCache    map[string]posterCacheEntry
-	posterCacheOrd []string
-	posterCacheSz  int
+	mwMu            sync.Mutex
+	settingsMu      sync.Mutex
+	msMu            sync.Mutex
+	restoreMu       sync.Mutex
+	posterClientMu  sync.Mutex
+	posterProxyURL  string
+	posterClient    *http.Client
+	posterCacheMu   sync.Mutex
+	posterCache     map[string]*list.Element
+	posterCacheList *list.List
+	posterCacheSz   int
+}
+
+type posterCacheNode struct {
+	key   string
+	entry posterCacheEntry
 }
 
 type posterCacheEntry struct {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -96,8 +97,9 @@ func (s *Scheduler) Start(parent context.Context) error {
 	return nil
 }
 
-// Pause temporarily clears active Cron jobs and stops watchers during maintenance/restore
-// without marking the Scheduler permanently stopped, so Reload() resumes scheduling cleanly.
+// Pause temporarily stops active Cron jobs (waiting up to 3s for in-flight callbacks)
+// and stops watchers during maintenance/restore without marking the Scheduler permanently stopped,
+// so Reload() rebuilds and resumes scheduling cleanly.
 func (s *Scheduler) Pause() {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
@@ -109,20 +111,36 @@ func (s *Scheduler) Pause() {
 	}
 	oldCancel := s.watchCancel
 	oldWG := s.watchWG
+	oldCron := s.cron
 	s.watchCancel = nil
 	s.watchWG = nil
-	if s.cron != nil {
-		for _, entry := range s.cron.Entries() {
-			s.cron.Remove(entry.ID)
-		}
-	}
+	s.cron = nil
 	s.mu.Unlock()
 
 	if oldCancel != nil {
 		oldCancel()
 	}
+	if oldCron != nil {
+		done := oldCron.Stop()
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-done.Done():
+		case <-t.C:
+		}
+		t.Stop()
+	}
 	if oldWG != nil {
-		oldWG.Wait()
+		wgDone := make(chan struct{})
+		go func() {
+			oldWG.Wait()
+			close(wgDone)
+		}()
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-wgDone:
+		case <-t.C:
+		}
+		t.Stop()
 	}
 }
 
@@ -145,9 +163,20 @@ func (s *Scheduler) Reload() error {
 	if oldCancel != nil {
 		oldCancel()
 	}
-	// Wait for the previous watcher generation outside s.mu using its own WaitGroup (no reuse race).
+	// Wait for the previous watcher generation outside s.mu with a bounded timeout
+	// so hung SMB/NFS/FUSE mounts never stall HTTP mutations forever.
 	if oldWG != nil {
-		oldWG.Wait()
+		wgDone := make(chan struct{})
+		go func() {
+			oldWG.Wait()
+			close(wgDone)
+		}()
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-wgDone:
+		case <-t.C:
+		}
+		t.Stop()
 	}
 
 	s.mu.Lock()
@@ -173,6 +202,10 @@ func (s *Scheduler) reloadLocked() error {
 		s.watchCancel()
 		s.watchCancel = nil
 	}
+	// Daily SQLite table pruning always stays active even when user task scheduling is paused.
+	_, _ = s.cron.AddFunc("17 4 * * *", func() {
+		s.db.PruneOldRecords()
+	})
 	sys, err := s.db.GetSystemSettings()
 	if err != nil || !sys.SchedulerRunning {
 		return err
@@ -282,11 +315,6 @@ func (s *Scheduler) reloadLocked() error {
 			}
 		})
 	}
-
-	// Daily SQLite table pruning to keep DB & hot backups bounded.
-	_, _ = s.cron.AddFunc("17 4 * * *", func() {
-		s.db.PruneOldRecords()
-	})
 
 	// Subscription engine periodic hooks (respects global SchedulerRunning toggle)
 	if h := s.subHooks; h != nil {
@@ -445,6 +473,15 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 	}
 	opCtx, opCancel := context.WithCancel(ctx)
 	opCh := make(chan watchOp, 256)
+	rescanCh := make(chan struct{}, 1)
+	var needRescan atomic.Bool
+	triggerRescan := func() {
+		needRescan.Store(true)
+		select {
+		case rescanCh <- struct{}{}:
+		default:
+		}
+	}
 	opDone := make(chan struct{})
 	go func() {
 		defer close(opDone)
@@ -457,6 +494,10 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 					addTree(opCtx, op.path)
 				} else {
 					_ = w.Remove(op.path)
+				}
+			case <-rescanCh:
+				if needRescan.Swap(false) {
+					addTree(opCtx, dir)
 				}
 			}
 		}
@@ -510,6 +551,7 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 				select {
 				case opCh <- watchOp{add: false, path: ev.Name}:
 				default:
+					triggerRescan()
 				}
 			}
 			if shouldIgnoreWatchEvent(ev) {
@@ -520,6 +562,7 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 					select {
 					case opCh <- watchOp{add: true, path: ev.Name}:
 					default:
+						triggerRescan()
 					}
 				}
 			}

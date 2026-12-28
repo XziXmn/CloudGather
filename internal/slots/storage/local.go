@@ -33,7 +33,8 @@ func NewLocalDriver(root string, mountGuard bool, mountFile string) *LocalDriver
 	return &LocalDriver{root: root, mountGuard: mountGuard, mountFile: mountFile}
 }
 
-func (l *LocalDriver) Type() string { return "local" }
+func (l *LocalDriver) Type() string    { return "local" }
+func (l *LocalDriver) RootDir() string { return l.root }
 
 func (l *LocalDriver) checkMount() error {
 	info, err := os.Stat(l.root)
@@ -424,6 +425,7 @@ func (l *LocalDriver) ResolveDirectURL(ctx context.Context, relPath, fileID stri
 }
 
 // ParseLocalFileURL decodes an RFC 8089 file:///... (or legacy file://...) URL to a native OS file path.
+// It rejects credentials, query/fragment components, NUL bytes, and remote hosts (preventing Windows UNC paths).
 func ParseLocalFileURL(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(strings.ToLower(trimmed), "file://") {
@@ -433,15 +435,23 @@ func ParseLocalFileURL(raw string) (string, bool) {
 	if err != nil || !strings.EqualFold(u.Scheme, "file") {
 		return "", false
 	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
 	p := u.Path
 	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-		if len(u.Host) == 2 && u.Host[1] == ':' {
-			p = u.Host + p
-		} else {
-			p = "//" + u.Host + p
+		isWinDriveHost := runtime.GOOS == "windows" && len(u.Host) == 2 && u.Host[1] == ':' &&
+			((u.Host[0] >= 'a' && u.Host[0] <= 'z') || (u.Host[0] >= 'A' && u.Host[0] <= 'Z'))
+		if !isWinDriveHost {
+			return "", false
 		}
+		p = u.Host + p
 	}
-	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+	if strings.ContainsRune(p, '\x00') {
+		return "", false
+	}
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' &&
+		((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && p[2] == ':' {
 		p = p[1:]
 	}
 	if p == "" {

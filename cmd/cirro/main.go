@@ -258,11 +258,14 @@ func runServe(args []string) {
 		log.Printf("mediawarp proxy start warning: %v", err)
 	}
 
+	cleanStaleUploadTempFiles(os.TempDir(), time.Hour)
+
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -492,5 +495,27 @@ func runDoctor(args []string) {
 	fmt.Println(string(raw))
 	if ok, _ := report["ok"].(bool); !ok {
 		os.Exit(1)
+	}
+}
+
+func cleanStaleUploadTempFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, "cirro-gy-up-") && !strings.HasPrefix(name, "cirro-p123-up-") {
+			continue
+		}
+		info, ierr := ent.Info()
+		if ierr != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
 	}
 }

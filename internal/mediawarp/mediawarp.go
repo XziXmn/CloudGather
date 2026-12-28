@@ -1590,7 +1590,14 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 			}
 		}
 		if len(s.credCache) >= 2048 {
-			s.credCache = make(map[string]credCacheItem)
+			evicted := 0
+			for k := range s.credCache {
+				delete(s.credCache, k)
+				evicted++
+				if evicted >= 256 {
+					break
+				}
+			}
 		}
 	}
 	s.credCache[cacheKey] = credCacheItem{valid: valid, expiresAt: now.Add(ttl)}
@@ -2467,7 +2474,7 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 				// Target blocked by SSRF dialer or unreachable — return last verified safe URL, NOT cur.
 				break
 			}
-			_ = resp.Body.Close()
+			drainAndCloseBody(resp.Body)
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
 				localStale = true
 				break
@@ -2500,11 +2507,26 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 			break
 		}
 		if lastSafe != rawURL && !localStale {
+			nowRedir := time.Now()
 			s.redirMu.Lock()
 			if len(s.redirCache) >= 2048 {
-				s.redirCache = make(map[string]cacheItem)
+				for k, v := range s.redirCache {
+					if nowRedir.After(v.expiresAt) {
+						delete(s.redirCache, k)
+					}
+				}
+				if len(s.redirCache) >= 2048 {
+					evicted := 0
+					for k := range s.redirCache {
+						delete(s.redirCache, k)
+						evicted++
+						if evicted >= 256 {
+							break
+						}
+					}
+				}
 			}
-			s.redirCache[cacheKey] = cacheItem{url: lastSafe, expiresAt: time.Now().Add(finalRedirectTTL)}
+			s.redirCache[cacheKey] = cacheItem{url: lastSafe, expiresAt: nowRedir.Add(finalRedirectTTL)}
 			s.redirMu.Unlock()
 		}
 		return finalRedirectResult{url: lastSafe, stale: localStale}, nil
@@ -2786,7 +2808,7 @@ func readBody(resp *http.Response) ([]byte, bool, error) {
 	if enc == "gzip" {
 		rawAll, err := io.ReadAll(io.LimitReader(resp.Body, maxBuf+1))
 		if err != nil {
-			_ = resp.Body.Close()
+			drainAndCloseBody(resp.Body)
 			return nil, false, err
 		}
 		if len(rawAll) > maxBuf {
@@ -2962,4 +2984,12 @@ func (s *Service) rewriteSubtitleStreamsForASS(ms map[string]any, mw store.Media
 		m["Codec"] = "ass"
 		m["DeliveryUrl"] = u.String()
 	}
+}
+
+func drainAndCloseBody(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+	_ = rc.Close()
 }

@@ -89,6 +89,7 @@ var (
 	notifyPrefixLinkLocal4 = netip.MustParsePrefix("169.254.0.0/16")
 	notifyPrefixLinkLocal6 = netip.MustParsePrefix("fe80::/10")
 	notifyPrefixNAT64      = netip.MustParsePrefix("64:ff9b::/96")
+	notifyPrefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
 	notifyAWSMetaV6        = netip.MustParseAddr("fd00:ec2::254")
 )
 
@@ -185,8 +186,9 @@ func isBlockedProxyIP(ip net.IP) bool {
 	}
 	addr = addr.Unmap()
 	return addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		notifyPrefixZeroNet.Contains(addr) || notifyPrefixLinkLocal4.Contains(addr) ||
-		notifyPrefixLinkLocal6.Contains(addr) || notifyPrefixNAT64.Contains(addr) ||
+		notifyPrefixZeroNet.Contains(addr) || notifyPrefixCGNAT.Contains(addr) ||
+		notifyPrefixLinkLocal4.Contains(addr) || notifyPrefixLinkLocal6.Contains(addr) ||
+		notifyPrefixNAT64.Contains(addr) || notifyPrefixNAT64Local.Contains(addr) ||
 		addr == notifyAWSMetaV6
 }
 

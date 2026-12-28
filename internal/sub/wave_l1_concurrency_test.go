@@ -269,7 +269,7 @@ func TestWaveL1IngestTGMessageBuffersSecondSeedWhileBusy(t *testing.T) {
 		e.ingestMu.Lock()
 		active := e.ingestActive["sub_tg_1"]
 		e.ingestMu.Unlock()
-		if !active {
+		if active == 0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

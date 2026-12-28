@@ -435,8 +435,8 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 	s.clearSessions()
 	storage.InvalidateSharedDriver("")
 	s.posterCacheMu.Lock()
-	s.posterCache = make(map[string]posterCacheEntry)
-	s.posterCacheOrd = nil
+	s.posterCache = nil
+	s.posterCacheList = nil
 	s.posterCacheSz = 0
 	s.posterCacheMu.Unlock()
 	s.posterClientMu.Lock()
@@ -461,6 +461,8 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 }
 
 func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupSnapshot, error) {
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
 	if s.Scheduler != nil {
 		s.Scheduler.Pause()
 	}
@@ -468,7 +470,12 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 		s.WebhookDisp.ResetPending()
 	}
 	if s.SubEngine != nil {
-		s.SubEngine.DrainAndReset()
+		if err := s.SubEngine.DrainAndReset(); err != nil {
+			if s.Scheduler != nil {
+				_ = s.Scheduler.Reload()
+			}
+			return store.BackupSnapshot{}, err
+		}
 	}
 	preSnap, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, id)
 	if err != nil {

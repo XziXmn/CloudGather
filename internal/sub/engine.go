@@ -44,20 +44,23 @@ type Engine struct {
 	driverOpener func(st store.Storage) (storage.Driver, error)
 	notifyFn     func(ctx context.Context, ev notify.Event)
 
-	lockMu          sync.Mutex
-	subLocks        map[string]*subLockEntry
-	ingestSem       chan struct{}
-	ingestMu        sync.Mutex
-	ingestActive    map[string]bool
-	ingestSeeds     map[string][]Candidate
-	cascadeMu       sync.Mutex
-	cascadeTimers   map[string]*time.Timer
-	cascadeDebounce time.Duration
-	stopMu          sync.RWMutex
-	stopped         bool
-	baseCtx         context.Context
-	baseCancel      context.CancelFunc
-	wg              sync.WaitGroup
+	lockMu             sync.Mutex
+	subLocks           map[string]*subLockEntry
+	ingestSem          chan struct{}
+	ingestMu           sync.Mutex
+	ingestGen          uint64
+	ingestActive       map[string]uint64
+	ingestSeeds        map[string][]Candidate
+	cascadeMu          sync.Mutex
+	cascadeTimers      map[string]*time.Timer
+	cascadeDebounce    time.Duration
+	drainMu            sync.Mutex
+	stopMu             sync.RWMutex
+	stopped            bool
+	permanentlyStopped bool
+	baseCtx            context.Context
+	baseCancel         context.CancelFunc
+	wg                 sync.WaitGroup
 }
 
 // NewEngine wires up a subscription Engine with default TG + hgeme providers and quiet notifier.
@@ -69,7 +72,7 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 		driverOpener:    driverOpener,
 		subLocks:        make(map[string]*subLockEntry),
 		ingestSem:       make(chan struct{}, 2),
-		ingestActive:    make(map[string]bool),
+		ingestActive:    make(map[string]uint64),
 		ingestSeeds:     make(map[string][]Candidate),
 		cascadeTimers:   make(map[string]*time.Timer),
 		cascadeDebounce: 3 * time.Second,
@@ -94,8 +97,20 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 	}
 	tgProv := NewTGSearchProvider(db)
 	hgProv := NewHgemeProvider(db, func(reason string, cooldown time.Duration) {
+		e.stopMu.RLock()
+		if e.stopped || e.permanentlyStopped {
+			e.stopMu.RUnlock()
+			return
+		}
+		bCtx := e.baseCtx
+		e.wg.Add(1)
+		e.stopMu.RUnlock()
 		go func() {
-			nctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer e.wg.Done()
+			if bCtx == nil {
+				bCtx = context.Background()
+			}
+			nctx, cancel := context.WithTimeout(bCtx, 10*time.Second)
 			defer cancel()
 			e.notifyFn(nctx, notify.Event{
 				Type:  "anti_bot_trip",
@@ -159,6 +174,7 @@ func (e *Engine) Stop() {
 func (e *Engine) StopWithContext(ctx context.Context) {
 	e.stopMu.Lock()
 	e.stopped = true
+	e.permanentlyStopped = true
 	cancel := e.baseCancel
 	e.stopMu.Unlock()
 	if cancel != nil {
@@ -181,19 +197,24 @@ func (e *Engine) StopWithContext(ctx context.Context) {
 	}
 }
 
-// DrainAndReset cancels pending cascade timers and in-flight workers during backup restore,
-// then restores a fresh context if the engine has not been permanently stopped.
-func (e *Engine) DrainAndReset() {
+// DrainAndReset cancels pending cascade timers and waits for in-flight workers to drain
+// during backup restore, returning an error if workers do not exit within the deadline so
+// callers never overwrite SQLite while legacy workers are still writing.
+func (e *Engine) DrainAndReset() error {
+	e.drainMu.Lock()
+	defer e.drainMu.Unlock()
+
 	e.stopMu.Lock()
-	if e.stopped {
+	if e.permanentlyStopped {
 		e.stopMu.Unlock()
-		return
+		return errors.New("订阅引擎已永久停止")
 	}
 	e.stopped = true
-	if e.baseCancel != nil {
-		e.baseCancel()
-	}
+	cancel := e.baseCancel
 	e.stopMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	e.cascadeMu.Lock()
 	for k, t := range e.cascadeTimers {
@@ -202,25 +223,33 @@ func (e *Engine) DrainAndReset() {
 	}
 	e.cascadeMu.Unlock()
 
-	e.ingestMu.Lock()
-	e.ingestSeeds = make(map[string][]Candidate)
-	e.ingestActive = make(map[string]bool)
-	e.ingestMu.Unlock()
-
 	done := make(chan struct{})
 	go func() {
 		e.wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(5 * time.Second)
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+		timer.Stop()
+	case <-timer.C:
+		return errors.New("订阅引擎仍有在途任务未排空，已中止恢复以防并发写库")
 	}
 
+	e.ingestMu.Lock()
+	e.ingestSeeds = make(map[string][]Candidate)
+	e.ingestActive = make(map[string]uint64)
+	e.ingestMu.Unlock()
+
 	e.stopMu.Lock()
+	if e.permanentlyStopped {
+		e.stopMu.Unlock()
+		return errors.New("订阅引擎已停止")
+	}
 	e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
 	e.stopped = false
 	e.stopMu.Unlock()
+	return nil
 }
 
 func (e *Engine) scheduleCascade(pipelineID, subpath string) {
@@ -2321,7 +2350,7 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 		}
 		e.ingestMu.Lock()
 		if e.ingestActive == nil {
-			e.ingestActive = make(map[string]bool)
+			e.ingestActive = make(map[string]uint64)
 		}
 		if e.ingestSeeds == nil {
 			e.ingestSeeds = make(map[string][]Candidate)
@@ -2333,8 +2362,10 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 			}
 			e.ingestSeeds[sid] = buf
 		}
-		if !e.ingestActive[sid] {
-			e.ingestActive[sid] = true
+		if e.ingestActive[sid] == 0 {
+			e.ingestGen++
+			gen := e.ingestGen
+			e.ingestActive[sid] = gen
 			e.wg.Add(1)
 			bCtx := e.baseCtx
 			e.ingestMu.Unlock()
@@ -2348,8 +2379,10 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 				case e.ingestSem <- struct{}{}:
 				case <-bCtx.Done():
 					e.ingestMu.Lock()
-					delete(e.ingestActive, sid)
-					delete(e.ingestSeeds, sid)
+					if e.ingestActive[sid] == gen {
+						delete(e.ingestActive, sid)
+						delete(e.ingestSeeds, sid)
+					}
 					e.ingestMu.Unlock()
 					return
 				}
@@ -2366,8 +2399,10 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 
 					e.ingestMu.Lock()
 					if len(e.ingestSeeds[sid]) == 0 || bCtx.Err() != nil {
-						delete(e.ingestActive, sid)
-						delete(e.ingestSeeds, sid)
+						if e.ingestActive[sid] == gen {
+							delete(e.ingestActive, sid)
+							delete(e.ingestSeeds, sid)
+						}
 						e.ingestMu.Unlock()
 						return
 					}
@@ -2390,11 +2425,13 @@ func (e *Engine) RunDueChecks(ctx context.Context) {
 	}
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
+loop:
 	for _, s := range due {
-		if ctx.Err() != nil {
-			break
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
 		}
-		sem <- struct{}{}
 		wg.Add(1)
 		go func(id string) {
 			defer func() { <-sem; wg.Done() }()

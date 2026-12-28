@@ -762,6 +762,18 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 		if !ok {
 			return "", false, fmt.Errorf("无效的本地 file:// 源地址")
 		}
+		if rooted, okRoot := drv.(interface{ RootDir() string }); okRoot {
+			absRoot, err1 := filepath.Abs(rooted.RootDir())
+			absLP, err2 := filepath.Abs(lp)
+			if err1 != nil || err2 != nil {
+				return "", false, fmt.Errorf("安全保护：无法校验本地封面源路径边界")
+			}
+			rel, rerr := filepath.Rel(absRoot, absLP)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return "", false, fmt.Errorf("安全保护：本地封面源路径越出存储根目录")
+			}
+			lp = absLP
+		}
 		srcURL = lp
 		protoWhitelist = "file"
 	} else if !strings.HasPrefix(srcURL, "http://") && !strings.HasPrefix(srcURL, "https://") {
@@ -802,7 +814,16 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if err := cmd.Run(); err != nil {
 		return "", false, fmt.Errorf("ffmpeg 提取封面失败: %w", err)
 	}
-	data, rerr := os.ReadFile(tmpPath)
+	info, serr := os.Lstat(tmpPath)
+	if serr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 8<<20 {
+		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
+	}
+	tf, oerr := os.Open(tmpPath)
+	if oerr != nil {
+		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
+	}
+	data, rerr := io.ReadAll(io.LimitReader(tf, 8<<20))
+	_ = tf.Close()
 	if rerr != nil || len(data) == 0 || detectArtworkExt(data, "", tmpPath) == "" {
 		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
 	}

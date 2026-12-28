@@ -1,6 +1,7 @@
 package api
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -712,37 +713,60 @@ func (s *Server) getCachedPoster(key string) (posterCacheEntry, bool) {
 	now := time.Now()
 	s.posterCacheMu.Lock()
 	defer s.posterCacheMu.Unlock()
-	ent, ok := s.posterCache[key]
-	if !ok || now.After(ent.expiresAt) {
-		if ok {
-			s.posterCacheSz -= len(ent.data)
-			delete(s.posterCache, key)
-		}
+	if s.posterCache == nil || s.posterCacheList == nil {
 		return posterCacheEntry{}, false
 	}
-	return ent, true
+	el, ok := s.posterCache[key]
+	if !ok {
+		return posterCacheEntry{}, false
+	}
+	node := el.Value.(*posterCacheNode)
+	if now.After(node.entry.expiresAt) {
+		s.posterCacheList.Remove(el)
+		delete(s.posterCache, key)
+		s.posterCacheSz -= len(node.entry.data)
+		return posterCacheEntry{}, false
+	}
+	s.posterCacheList.MoveToFront(el)
+	return node.entry, true
 }
 
 func (s *Server) putCachedPoster(key string, ent posterCacheEntry) {
+	now := time.Now()
 	s.posterCacheMu.Lock()
 	defer s.posterCacheMu.Unlock()
 	if s.posterCache == nil {
-		s.posterCache = make(map[string]posterCacheEntry)
+		s.posterCache = make(map[string]*list.Element)
 	}
-	if old, ok := s.posterCache[key]; ok {
-		s.posterCacheSz -= len(old.data)
+	if s.posterCacheList == nil {
+		s.posterCacheList = list.New()
+	}
+	if oldEl, ok := s.posterCache[key]; ok {
+		oldNode := oldEl.Value.(*posterCacheNode)
+		s.posterCacheSz -= len(oldNode.entry.data)
+		s.posterCacheList.Remove(oldEl)
 		delete(s.posterCache, key)
 	}
-	for (len(s.posterCache) >= maxPosterCacheItems || s.posterCacheSz+len(ent.data) > maxPosterCacheBytes) && len(s.posterCacheOrd) > 0 {
-		evictKey := s.posterCacheOrd[0]
-		s.posterCacheOrd = s.posterCacheOrd[1:]
-		if old, ok := s.posterCache[evictKey]; ok {
-			s.posterCacheSz -= len(old.data)
-			delete(s.posterCache, evictKey)
+	// First sweep expired entries from the tail to avoid unnecessary evictions.
+	for el := s.posterCacheList.Back(); el != nil; {
+		prev := el.Prev()
+		node := el.Value.(*posterCacheNode)
+		if now.After(node.entry.expiresAt) {
+			s.posterCacheSz -= len(node.entry.data)
+			s.posterCacheList.Remove(el)
+			delete(s.posterCache, node.key)
 		}
+		el = prev
 	}
-	s.posterCache[key] = ent
-	s.posterCacheOrd = append(s.posterCacheOrd, key)
+	for (len(s.posterCache) >= maxPosterCacheItems || s.posterCacheSz+len(ent.data) > maxPosterCacheBytes) && s.posterCacheList.Len() > 0 {
+		back := s.posterCacheList.Back()
+		node := back.Value.(*posterCacheNode)
+		s.posterCacheSz -= len(node.entry.data)
+		s.posterCacheList.Remove(back)
+		delete(s.posterCache, node.key)
+	}
+	el := s.posterCacheList.PushFront(&posterCacheNode{key: key, entry: ent})
+	s.posterCache[key] = el
 	s.posterCacheSz += len(ent.data)
 }
 

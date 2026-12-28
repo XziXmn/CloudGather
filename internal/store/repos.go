@@ -426,6 +426,13 @@ func (d *DB) SavePipeline(p Pipeline) (Pipeline, error) {
 	if strings.Contains(p.ID, "::") {
 		return p, fmt.Errorf("任务 ID 不能包含保留分隔符 ::")
 	}
+	if p.Workflow != nil {
+		for _, n := range p.Workflow.Nodes {
+			if strings.Contains(n.ID, "::") {
+				return p, fmt.Errorf("工作流节点 ID 不能包含保留分隔符 ::")
+			}
+		}
+	}
 	if strings.TrimSpace(p.Name) == "" {
 		p.Name = "未命名任务"
 	}
@@ -826,7 +833,39 @@ func (d *DB) GetFileStateErr(pipelineID, relPath string) (size, mtimeNs int64, e
 
 // GetRemotePathForFileState looks up the original remote video path persisted when a .strm was generated.
 func (d *DB) GetRemotePathForFileState(pipelineID, relPath, remoteFID string) (string, error) {
+	return d.GetRemotePathForFileStateScoped(pipelineID, "", relPath, remoteFID)
+}
+
+// GetRemotePathForFileStateScoped prefers the exact workflow node scope when nodeID is provided.
+func (d *DB) GetRemotePathForFileStateScoped(pipelineID, nodeID, relPath, remoteFID string) (string, error) {
 	var rp string
+	queryExact := func(key, col, val string) (string, error) {
+		var out string
+		q := fmt.Sprintf(`SELECT remote_path FROM file_states WHERE pipeline_id=? AND %s=? AND remote_path != '' ORDER BY updated_at DESC LIMIT 1`, col)
+		err := d.sql.QueryRow(q, key, val).Scan(&out)
+		if err == sql.ErrNoRows {
+			return "", nil
+		}
+		return out, err
+	}
+	if nodeID != "" {
+		if relPath != "" {
+			if out, err := queryExact(pipelineID+"::"+nodeID, "rel_path", relPath); err != nil || out != "" {
+				return out, err
+			}
+			if out, err := queryExact(pipelineID+"_"+nodeID, "rel_path", relPath); err != nil || out != "" {
+				return out, err
+			}
+		}
+		if remoteFID != "" {
+			if out, err := queryExact(pipelineID+"::"+nodeID, "remote_fid", remoteFID); err != nil || out != "" {
+				return out, err
+			}
+			if out, err := queryExact(pipelineID+"_"+nodeID, "remote_fid", remoteFID); err != nil || out != "" {
+				return out, err
+			}
+		}
+	}
 	scopedLike := escapeSQLLike(pipelineID) + "::%"
 	var optRaw string
 	_ = d.sql.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, pipelineID).Scan(&optRaw)
@@ -1759,19 +1798,32 @@ func (d *DB) PruneOldRecords() {
 	auditCutoff := now.AddDate(0, 0, -90).Format(time.RFC3339)
 	undoPayloadCutoff := now.AddDate(0, 0, -7).Format(time.RFC3339)
 
-	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE created_at < ?`, logCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM run_logs WHERE id < (SELECT id FROM run_logs ORDER BY id DESC LIMIT 1 OFFSET 9999)`)
-	_, _ = d.sql.Exec(`DELETE FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500)`, queueCutoff)
+	deleteBatched := func(query string, args ...any) {
+		for i := 0; i < 20; i++ {
+			res, err := d.sql.Exec(query, args...)
+			if err != nil {
+				return
+			}
+			if n, _ := res.RowsAffected(); n < 1000 {
+				return
+			}
+		}
+	}
+
+	deleteBatched(`DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE created_at < ? LIMIT 1000)`, logCutoff)
+	deleteBatched(`DELETE FROM run_logs WHERE id IN (SELECT id FROM run_logs WHERE id < (SELECT id FROM run_logs ORDER BY id DESC LIMIT 1 OFFSET 9999) LIMIT 1000)`)
+	deleteBatched(`DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE status != 'running' AND started_at < ? AND id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 500) LIMIT 1000)`, queueCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ?`, queueCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ?`, queueCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM subscription_candidates WHERE status IN ('executed','rejected','failed','pending_approval','needs_ai_review') AND updated_at < ?`, queueCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ?`, queueCutoff)
+	_, _ = d.sql.Exec(`DELETE FROM subscription_history WHERE id NOT IN (SELECT id FROM subscription_history ORDER BY archived_at DESC LIMIT 500)`)
 	_, _ = d.sql.Exec(`UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, auditCutoff)
 	_, _ = d.sql.Exec(`DELETE FROM undo_journal WHERE created_at < ?`, auditCutoff)
-	_, _ = d.sql.Exec(`DELETE FROM metadata_cache WHERE expires_at <= ?`, now.Format(time.RFC3339))
+	deleteBatched(`DELETE FROM metadata_cache WHERE cache_key IN (SELECT cache_key FROM metadata_cache WHERE expires_at <= ? LIMIT 1000)`, now.Format(time.RFC3339))
 
 	d.pruneOldBackups(maxRetainedBackups)
-	_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
 }
 
 /* ---------------- Persistent Metadata Cache ---------------- */

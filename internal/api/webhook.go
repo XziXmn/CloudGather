@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -776,8 +777,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		if localStrmRoot != "" {
 			if joined, jerr := storage.SafeJoin(localStrmRoot, relFromStrm); jerr == nil {
 				localStrmPath = joined
-				if raw, err := os.ReadFile(localStrmPath); err == nil {
-					line := strings.TrimSpace(string(raw))
+				if line, ok := readSafeFirstLineLimited(localStrmPath, 64<<10); ok {
+					line = stripSignedPlayPrefix(line)
 					if strings.Contains(line, "/play/path/") {
 						parts := strings.SplitN(line[strings.Index(line, "/play/path/")+len("/play/path/"):], "/", 2)
 						if len(parts) == 2 {
@@ -801,11 +802,16 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 								fid = unesc
 							}
 							// Prefer persisted remote_path (accurate even under fileid mode + strm_rename + disambiguation).
-							if rp, rerr := s.DB.GetRemotePathForFileState(best.ID, "", fid); rerr == nil && rp != "" {
+							if rp, rerr := s.DB.GetRemotePathForFileStateScoped(best.ID, bestTarget.NodeID, "", fid); rerr == nil && rp != "" {
 								remoteTarget = rp
 							} else {
 								var foundRel string
-								_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? LIMIT 1`, best.ID, fid).Scan(&foundRel)
+								if bestTarget.NodeID != "" {
+									_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id IN (?,?) AND remote_fid=? ORDER BY updated_at DESC LIMIT 1`, best.ID+"::"+bestTarget.NodeID, best.ID+"_"+bestTarget.NodeID, fid).Scan(&foundRel)
+								}
+								if foundRel == "" {
+									_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE (pipeline_id=? OR pipeline_id LIKE ? ESCAPE '\') AND remote_fid=? ORDER BY updated_at DESC LIMIT 1`, best.ID, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(best.ID)+"::%", fid).Scan(&foundRel)
+								}
 								if foundRel != "" {
 									cleanDst := strings.TrimRight(strings.ReplaceAll(bestTarget.Path, "\\", "/"), "/")
 									trimmedRel := strings.TrimPrefix(foundRel, cleanDst)
@@ -826,7 +832,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			}
 		}
 		if remoteTarget == "" {
-			if rp, rerr := s.DB.GetRemotePathForFileState(best.ID, relFromStrm, ""); rerr == nil && rp != "" {
+			if rp, rerr := s.DB.GetRemotePathForFileStateScoped(best.ID, bestTarget.NodeID, relFromStrm, ""); rerr == nil && rp != "" {
 				remoteTarget = rp
 			}
 		}
@@ -1108,4 +1114,47 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="cirro-autosave-helper.user.js"`)
 	_, _ = w.Write([]byte(script))
+}
+
+func readSafeFirstLineLimited(p string, maxBytes int64) (string, bool) {
+	if strings.Contains(p, "..") {
+		return "", false
+	}
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
+		return "", false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", false
+	}
+	for _, ln := range strings.Split(string(raw), "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			return t, true
+		}
+	}
+	return "", false
+}
+
+// stripSignedPlayPrefix normalizes /play/s/{exp}/{sig}/{path|id}/... into /play/{path|id}/...
+func stripSignedPlayPrefix(line string) string {
+	const marker = "/play/s/"
+	idx := strings.Index(line, marker)
+	if idx < 0 {
+		return line
+	}
+	rest := line[idx+len(marker):]
+	parts := strings.SplitN(rest, "/", 4)
+	if len(parts) < 4 {
+		return line
+	}
+	if parts[2] != "path" && parts[2] != "id" {
+		return line
+	}
+	return line[:idx] + "/play/" + parts[2] + "/" + parts[3]
 }
