@@ -7,21 +7,28 @@ import {
   IconChevronRight,
   IconClose,
   IconCloudDownload,
+  IconCopy,
   IconCornerDownRight,
   IconEdit,
   IconFiles,
+  IconFileText,
+  IconFolderFilled,
+  IconHomeFilled,
+  IconLayoutGrid,
   IconLink,
+  IconList,
   IconPlus,
   IconRefresh,
   IconRename,
   IconSearch,
+  IconSettings,
   IconShare,
   IconSubtitle,
   IconTrash,
   IconVideoFile,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
-import { useApp, type FileEntry } from '@/data/store'
+import { useApp, type FileEntry, type StorageConn } from '@/data/store'
 import {
   api,
   type MediaIdentifyResult,
@@ -46,6 +53,36 @@ import {
 import { posterProxyUrl } from './subscriptions/constants'
 import { cn } from '@/lib/utils'
 
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function fmtDateObj(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
+function formatFileTime(raw?: string, mtimeNs?: number): string {
+  const s = (raw || '').trim()
+  if (s && /^\d{4}-\d{2}-\d{2}[T ]/.test(s)) {
+    const d = new Date(s)
+    if (!Number.isNaN(d.getTime())) return fmtDateObj(d)
+  }
+  if (mtimeNs && mtimeNs > 0) {
+    const d = new Date(Math.floor(mtimeNs / 1e6))
+    if (!Number.isNaN(d.getTime())) return fmtDateObj(d)
+  }
+  return s || '-'
+}
+
+function formatEntrySize(f: FileEntry): string {
+  if (f.isDir && (!f.sizeBytes || f.sizeBytes === 0) && (!f.size || f.size === '0 B' || f.size === '0 项')) {
+    return '-'
+  }
+  return f.size || '-'
+}
+
+function hasQuotaBar(s: StorageConn): boolean {
+  return Boolean(s.usedLabel && s.usedLabel.includes('/'))
+}
+
 export function FilesView() {
   const {
     storages,
@@ -56,6 +93,7 @@ export function FilesView() {
     addAudit,
     openNewTask,
     openEditStorage,
+    refreshBootstrap,
     mediaWarp,
     backendOnline,
     setRoute,
@@ -68,16 +106,20 @@ export function FilesView() {
     try { return JSON.parse(localStorage.getItem('cirro_browser_state') || '{}') } catch { return {} }
   })()
 
-  const [storageId, setStorageId] = useState<string>(savedBrowse.storageId || 'st_123')
-  const [pathSegs, setPathSegs] = useState<string[]>(Array.isArray(savedBrowse.pathSegs) ? savedBrowse.pathSegs : ['追番', '2026冬季'])
+  const initStorageId = savedBrowse.v === 2 && typeof savedBrowse.storageId === 'string' ? savedBrowse.storageId : ''
+  const initPathSegs = savedBrowse.v === 2 && Array.isArray(savedBrowse.pathSegs) ? savedBrowse.pathSegs : []
+
+  const [storageId, setStorageId] = useState<string>(initStorageId)
+  const [pathSegs, setPathSegs] = useState<string[]>(initPathSegs)
   const [liveEntries, setLiveEntries] = useState<FileEntry[] | null>(null)
   const [dirLoading, setDirLoading] = useState(false)
   const [dirError, setDirError] = useState('')
+  const [homeRefreshing, setHomeRefreshing] = useState(false)
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<string>(savedBrowse.sortBy || 'name')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [typeFilter, setTypeFilter] = useState('all')
-  const [viewMode, setViewMode] = useState('list')
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>(savedBrowse.viewMode === 'grid' ? 'grid' : 'list')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set())
   const [mkdirOpen, setMkdirOpen] = useState(false)
@@ -85,7 +127,7 @@ export function FilesView() {
   const [singleRenameTarget, setSingleRenameTarget] = useState<FileEntry | null>(null)
   const [singleRenameVal, setSingleRenameVal] = useState('')
   const [moveOpen, setMoveOpen] = useState(false)
-  const [moveTargetStorage, setMoveTargetStorage] = useState(savedBrowse.storageId || 'st_123')
+  const [moveTargetStorage, setMoveTargetStorage] = useState(initStorageId)
   const [moveTargetPath, setMoveTargetPath] = useState('/影视库/新归档')
   const [delConfirm, setDelConfirm] = useState(false)
   const [fsBusy, setFsBusy] = useState<'' | 'mkdir' | 'rename' | 'move' | 'delete'>('')
@@ -137,6 +179,7 @@ export function FilesView() {
   const [rapidBusy, setRapidBusy] = useState(false)
   const [rapidWriting, setRapidWriting] = useState(false)
 
+  const isHome = !storageId
   const curStorageObj = storages.find(s => s.id === storageId)
   const curCaps = storageCapabilities[storageId]
   const canShareCur = Boolean(curCaps?.canShare)
@@ -281,20 +324,20 @@ export function FilesView() {
   const identifyReqRef = React.useRef(0)
   const shareReqRef = React.useRef(0)
 
-  // Persist browser state across refreshes (SmartStrm v0.5.2)
+  // Persist browser state across refreshes (OpenList virtual root v2)
   React.useEffect(() => {
     try {
-      localStorage.setItem('cirro_browser_state', JSON.stringify({ storageId, pathSegs, sortBy }))
+      localStorage.setItem('cirro_browser_state', JSON.stringify({ v: 2, storageId, pathSegs, sortBy, viewMode }))
     } catch { /* ignore */ }
-  }, [storageId, pathSegs, sortBy])
+  }, [storageId, pathSegs, sortBy, viewMode])
 
-  // Keep storageId valid when connected to real backend
+  // Return to Home if the active storage was removed
   React.useEffect(() => {
-    if (storages.length > 0 && !storages.some(s => s.id === storageId)) {
-      setStorageId(storages[0].id)
+    if (storageId && storages.length > 0 && !storages.some(s => s.id === storageId)) {
+      setStorageId('')
       setPathSegs([])
       setSelected(new Set())
-      setMoveTargetStorage(storages[0].id)
+      setMoveTargetStorage('')
     }
   }, [storages, storageId])
 
@@ -365,8 +408,33 @@ export function FilesView() {
     setSelected(new Set())
   }, [])
 
+  const enterStorage = React.useCallback((id: string) => {
+    setStorageId(id)
+    setPathSegs([])
+    setSearch('')
+    setTypeFilter('all')
+    setSelected(new Set())
+    setDirError('')
+  }, [])
+
+  const goHome = React.useCallback(() => {
+    setStorageId('')
+    setPathSegs([])
+    setSearch('')
+    setTypeFilter('all')
+    setSelected(new Set())
+    setDirError('')
+  }, [])
+
   const reloadLiveDir = React.useCallback((): Promise<void> => {
-    if (!backendOnline || !storageId || !storages.some(s => s.id === storageId)) return Promise.resolve()
+    if (!storageId) {
+      listReqRef.current += 1
+      setLiveEntries(null)
+      setDirLoading(false)
+      setDirError('')
+      return Promise.resolve()
+    }
+    if (!backendOnline || !storages.some(s => s.id === storageId)) return Promise.resolve()
     const reqId = ++listReqRef.current
     const p = '/' + pathSegs.join('/')
     setDirLoading(true)
@@ -1187,198 +1255,415 @@ export function FilesView() {
     }
   }
 
+  const handleRefreshHome = async () => {
+    if (homeRefreshing) return
+    if (!backendOnline) {
+      toast.success('已刷新存储列表')
+      return
+    }
+    setHomeRefreshing(true)
+    try {
+      const ok = await refreshBootstrap()
+      if (ok) toast.success('已刷新存储状态')
+      else toast.error('刷新存储状态失败，请稍后重试')
+    } finally {
+      setHomeRefreshing(false)
+    }
+  }
+
+  const sortedStorages = [...storages].sort((a, b) => {
+    if (sortBy === 'size') {
+      const ap = hasQuotaBar(a) ? a.usedPct : -1
+      const bp = hasQuotaBar(b) ? b.usedPct : -1
+      if (ap !== bp) return (ap - bp) * dirMul
+      return a.name.localeCompare(b.name) * dirMul
+    }
+    if (sortBy === 'mtime') {
+      const at = a.updatedAt ? new Date(a.updatedAt).getTime() : 0
+      const bt = b.updatedAt ? new Date(b.updatedAt).getTime() : 0
+      const av = Number.isNaN(at) ? 0 : at
+      const bv = Number.isNaN(bt) ? 0 : bt
+      if (av !== bv) return (av - bv) * dirMul
+      return a.name.localeCompare(b.name) * dirMul
+    }
+    return a.name.localeCompare(b.name) * dirMul
+  })
+
+  const toggleViewMode = () => setViewMode(v => (v === 'list' ? 'grid' : 'list'))
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3 pt-2">
-        <div className="min-w-0 flex-1">
-          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">文件</h1>
-          <div className="mt-1 flex flex-wrap items-center gap-1 text-[13px] text-muted-foreground">
-            <button
-              type="button"
-              onClick={() => { setPathSegs([]); setSelected(new Set()) }}
-              className="hover:text-foreground"
-            >
-              根目录
-            </button>
-            {pathSegs.map((seg, i) => (
-              <React.Fragment key={seg + i}>
-                <span className="opacity-50">/</span>
-                <button
-                  type="button"
-                  onClick={() => { setPathSegs(pathSegs.slice(0, i + 1)); setSelected(new Set()) }}
-                  className={cn('min-w-0 break-all text-left', i === pathSegs.length - 1 ? 'font-medium text-foreground' : 'hover:text-foreground')}
-                >
-                  {seg}
-                </button>
-              </React.Fragment>
-            ))}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {(() => {
-            const curPath = '/' + pathSegs.join('/')
-            const matchedTask = tasks.find(t => {
-              if (t.srcStorage !== storageId) return false
-              const base = (t.srcPath || '/').replace(/\/+$/, '') || '/'
-              return base === '/' || curPath === base || curPath.startsWith(base + '/')
-            })
-            return matchedTask ? (
-              <KButton
-                variant="outline"
-                size="sm"
-                disabled={runningDirBusy}
-                onClick={async () => {
-                  if (runningDirBusy) return
-                  const sub = curPath.replace((matchedTask.srcPath || '').replace(/\/+$/, ''), '').replace(/^\//, '')
-                  if (backendOnline) {
-                    setRunningDirBusy(true)
-                    try { await api.runPipeline(matchedTask.id, { subpath: sub }) }
-                    catch (e: any) { toast.error(e.message); return }
-                    finally { setRunningDirBusy(false) }
-                  }
-                  toast.success(`已运行「${matchedTask.name}」当前目录`)
-                }}
-              >
-                {runningDirBusy ? '启动中...' : '运行当前目录'}
-              </KButton>
-            ) : null
-          })()}
-          <KButton variant="outline" size="sm" disabled={dirLoading} onClick={reloadLiveDir}>
-            <IconRefresh className={cn('h-3.5 w-3.5', dirLoading && 'animate-spin')} /> 刷新
-          </KButton>
-          <KButton variant="outline" size="sm" onClick={() => void copyText('/' + pathSegs.join('/'), '已复制当前路径')}>
-            复制路径
-          </KButton>
-          {canShareCur && (
-            <KButton
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setShareUrl('')
-                setSharePassCode('')
-                setShareParsedUrl('')
-                setShareParsedPassCode('')
-                setShareEntries([])
-                setSharePathStack([])
-                setShareSelected(new Set())
-                setShareTruncated(false)
-                setShareOpen(true)
-              }}
-            >
-              <IconShare className="h-3.5 w-3.5" /> 分享转存
-            </KButton>
-          )}
-          {canOfflineCur && (
-            <KButton
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setOfflineUrl('')
-                setOfflineResolvedUrl('')
-                setOfflineName('')
-                setOfflineResolved([])
-                setOfflineSelectedIdx(new Set())
-                setOfflineTasks([])
-                setOfflinePage(1)
-                setOfflineHasMore(false)
-                setOfflineTab('new')
-                setOfflineOpen(true)
-                void refreshOfflineTasks(1, false, false)
-              }}
-            >
-              <IconCloudDownload className="h-3.5 w-3.5" /> 离线下载
-            </KButton>
-          )}
-          {canRapidCur && (
-            <KButton
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setRapidResults([])
-                setRapidUploadResult(null)
-                setRapidTab(curCaps?.canRapidUpload ? 'import' : 'export')
-                setRapidOpen(true)
-              }}
-            >
-              <IconShare className="h-3.5 w-3.5" /> 秒传
-            </KButton>
-          )}
-          <KButton variant="outline" size="sm" onClick={() => { setMkdirName(''); setMkdirOpen(true) }}>
-            <IconPlus className="h-3.5 w-3.5" /> 新建目录
-          </KButton>
-          <KButton variant="outline" size="sm" disabled={dirLoading || Boolean(dirError)} onClick={openRenameWorkbench}>
-            <IconRename className="h-3.5 w-3.5" /> 批量重命名
-          </KButton>
-          <KButton
-            variant="primary"
-            size="sm"
-            onClick={() =>
-              openNewTask({
-                name: `${pathSegs[pathSegs.length - 1] || '目录'} 入库`,
-                srcStorage: storageId,
-                srcPath: '/' + pathSegs.join('/'),
-              })
-            }
+      {/* OpenList-style Header & Breadcrumb */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+        <nav aria-label="文件路径" className="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-[15px]">
+          <button
+            type="button"
+            onClick={goHome}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-subtle',
+              isHome ? 'font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground',
+            )}
           >
-            以此新建任务
-          </KButton>
+            <IconHomeFilled className="h-[18px] w-[18px] shrink-0 text-[#3B9DF8] dark:text-[#55B7F5]" />
+            <span>首页</span>
+          </button>
+          {!isHome && (
+            <>
+              <span className="select-none px-0.5 text-muted-foreground/45">/</span>
+              <button
+                type="button"
+                onClick={() => enterDir([])}
+                className={cn(
+                  'rounded-lg px-2 py-1 transition-colors hover:bg-subtle',
+                  pathSegs.length === 0 ? 'font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {curStorageName}
+              </button>
+              {pathSegs.map((seg, i) => (
+                <React.Fragment key={seg + i}>
+                  <span className="select-none px-0.5 text-muted-foreground/45">/</span>
+                  <button
+                    type="button"
+                    onClick={() => enterDir(pathSegs.slice(0, i + 1))}
+                    className={cn(
+                      'min-w-0 break-all rounded-lg px-2 py-1 text-left transition-colors hover:bg-subtle',
+                      i === pathSegs.length - 1 ? 'font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {seg}
+                  </button>
+                </React.Fragment>
+              ))}
+            </>
+          )}
+        </nav>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {isHome ? (
+            <>
+              <KButton
+                variant="ghost"
+                size="icon"
+                disabled={homeRefreshing}
+                title="刷新存储状态"
+                aria-label="刷新存储状态"
+                onClick={() => void handleRefreshHome()}
+              >
+                <IconRefresh className={cn('h-4 w-4', homeRefreshing && 'animate-spin')} />
+              </KButton>
+              <KButton
+                variant="ghost"
+                size="sm"
+                onClick={() => { setRoute('settings'); setSettingsTab('storage') }}
+              >
+                <IconSettings className="h-3.5 w-3.5" /> 管理存储
+              </KButton>
+            </>
+          ) : (
+            <>
+              {(() => {
+                const curPath = '/' + pathSegs.join('/')
+                const matchedTask = tasks.find(t => {
+                  if (t.srcStorage !== storageId) return false
+                  const base = (t.srcPath || '/').replace(/\/+$/, '') || '/'
+                  return base === '/' || curPath === base || curPath.startsWith(base + '/')
+                })
+                return matchedTask ? (
+                  <KButton
+                    variant="outline"
+                    size="sm"
+                    disabled={runningDirBusy}
+                    onClick={async () => {
+                      if (runningDirBusy) return
+                      const sub = curPath.replace((matchedTask.srcPath || '').replace(/\/+$/, ''), '').replace(/^\//, '')
+                      if (backendOnline) {
+                        setRunningDirBusy(true)
+                        try { await api.runPipeline(matchedTask.id, { subpath: sub }) }
+                        catch (e: any) { toast.error(e.message); return }
+                        finally { setRunningDirBusy(false) }
+                      }
+                      toast.success(`已运行「${matchedTask.name}」当前目录`)
+                    }}
+                  >
+                    {runningDirBusy ? '启动中...' : '运行当前目录'}
+                  </KButton>
+                ) : null
+              })()}
+              {canShareCur && (
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setShareUrl('')
+                    setSharePassCode('')
+                    setShareParsedUrl('')
+                    setShareParsedPassCode('')
+                    setShareEntries([])
+                    setSharePathStack([])
+                    setShareSelected(new Set())
+                    setShareTruncated(false)
+                    setShareOpen(true)
+                  }}
+                >
+                  <IconShare className="h-3.5 w-3.5" /> 分享转存
+                </KButton>
+              )}
+              {canOfflineCur && (
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setOfflineUrl('')
+                    setOfflineResolvedUrl('')
+                    setOfflineName('')
+                    setOfflineResolved([])
+                    setOfflineSelectedIdx(new Set())
+                    setOfflineTasks([])
+                    setOfflinePage(1)
+                    setOfflineHasMore(false)
+                    setOfflineTab('new')
+                    setOfflineOpen(true)
+                    void refreshOfflineTasks(1, false, false)
+                  }}
+                >
+                  <IconCloudDownload className="h-3.5 w-3.5" /> 离线下载
+                </KButton>
+              )}
+              {canRapidCur && (
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setRapidResults([])
+                    setRapidUploadResult(null)
+                    setRapidTab(curCaps?.canRapidUpload ? 'import' : 'export')
+                    setRapidOpen(true)
+                  }}
+                >
+                  <IconShare className="h-3.5 w-3.5" /> 秒传
+                </KButton>
+              )}
+              <KButton variant="outline" size="sm" onClick={() => { setMkdirName(''); setMkdirOpen(true) }}>
+                <IconPlus className="h-3.5 w-3.5" /> 新建目录
+              </KButton>
+              <KButton variant="outline" size="sm" disabled={dirLoading || Boolean(dirError)} onClick={openRenameWorkbench}>
+                <IconRename className="h-3.5 w-3.5" /> 批量重命名
+              </KButton>
+              <KButton
+                variant="primary"
+                size="sm"
+                onClick={() =>
+                  openNewTask({
+                    name: `${pathSegs[pathSegs.length - 1] || curStorageName || '目录'} 入库`,
+                    srcStorage: storageId,
+                    srcPath: '/' + pathSegs.join('/'),
+                  })
+                }
+              >
+                以此新建任务
+              </KButton>
+              <KButton variant="ghost" size="icon" disabled={dirLoading} title="刷新" aria-label="刷新" onClick={reloadLiveDir}>
+                <IconRefresh className={cn('h-4 w-4', dirLoading && 'animate-spin')} />
+              </KButton>
+              <KButton
+                variant="ghost"
+                size="icon"
+                title="复制路径"
+                aria-label="复制路径"
+                onClick={() => void copyText('/' + pathSegs.join('/'), '已复制当前路径')}
+              >
+                <IconCopy className="h-4 w-4" />
+              </KButton>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={toggleViewMode}
+            title={viewMode === 'list' ? '切换到网格视图' : '切换到列表视图'}
+            aria-label={viewMode === 'list' ? '切换到网格视图' : '切换到列表视图'}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary-soft primary-text transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+          >
+            {viewMode === 'list' ? <IconList className="h-[18px] w-[18px]" /> : <IconLayoutGrid className="h-[18px] w-[18px]" />}
+          </button>
         </div>
       </div>
 
-      {/* Controls */}
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="w-40">
-          <KSelect
-            value={storageId}
-            onValueChange={v => { setStorageId(v); setPathSegs([]); setSelected(new Set()) }}
-            options={storages.map(s => ({ value: s.id, label: s.name }))}
-            footerAction={{ label: '管理存储连接...', onClick: () => { setRoute('settings'); setSettingsTab('storage') } }}
-          />
+      {/* Directory Filter Bar (shown only inside a storage) */}
+      {!isHome && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[180px] flex-1 max-w-md">
+            <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
+            <KInput value={search} onChange={e => setSearch(e.target.value)} placeholder="筛选文件..." className="pl-9" />
+          </div>
+          <div className="w-24">
+            <KSelect
+              value={typeFilter}
+              onValueChange={setTypeFilter}
+              options={[
+                { value: 'all', label: '全部' },
+                { value: 'folder', label: '文件夹' },
+                { value: 'video', label: '视频' },
+                { value: 'sub', label: '字幕' },
+              ]}
+            />
+          </div>
+          <span className="ml-auto text-[12.5px] text-muted-foreground num">
+            共 {rawItems.length} 项{items.length !== rawItems.length ? ` · 筛选 ${items.length} 项` : ''}
+          </span>
         </div>
-        <div className="relative min-w-[180px] flex-1">
-          <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
-          <KInput value={search} onChange={e => setSearch(e.target.value)} placeholder="筛选文件..." className="pl-9" />
-        </div>
-        <div className="w-24">
-          <KSelect
-            value={sortBy}
-            onValueChange={setSortBy}
-            options={[
-              { value: 'name', label: '名称' },
-              { value: 'size', label: '大小' },
-              { value: 'mtime', label: '时间' },
-            ]}
-          />
-        </div>
-        <div className="w-24">
-          <KSelect
-            value={typeFilter}
-            onValueChange={setTypeFilter}
-            options={[
-              { value: 'all', label: '全部' },
-              { value: 'folder', label: '文件夹' },
-              { value: 'video', label: '视频' },
-              { value: 'sub', label: '字幕' },
-            ]}
-          />
-        </div>
-        <span className="text-[12px] text-muted-foreground num">
-          共 {rawItems.length} 项{items.length !== rawItems.length ? ` · 筛选 ${items.length} 项` : ''}
-        </span>
-        <KTabs
-          value={viewMode}
-          onValueChange={setViewMode}
-          items={[
-            { value: 'list', label: '列表' },
-            { value: 'grid', label: '封面' },
-          ]}
-          className="ml-auto"
-        />
-      </div>
+      )}
 
-      {/* File List / Grid */}
-      <div className="soft-card overflow-hidden">
-        {dirLoading ? (
+      {/* Main Card: OpenList Home Storages or Storage Directory */}
+      <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-[0_2px_14px_rgba(15,23,42,0.04)] dark:shadow-none">
+        {isHome ? (
+          sortedStorages.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 py-16 text-center text-[13.5px] text-muted-foreground">
+              <IconFolderFilled className="h-11 w-11 text-[#2684FF]/45 dark:text-[#55B7F5]/45" />
+              <span>暂未添加任何存储连接</span>
+              <KButton variant="primary" size="sm" onClick={() => { setRoute('settings'); setSettingsTab('storage') }}>
+                <IconPlus className="h-3.5 w-3.5" /> 添加存储连接
+              </KButton>
+            </div>
+          ) : viewMode === 'list' ? (
+            <div>
+              <div className="grid grid-cols-[minmax(0,1fr)_130px] items-center gap-3 border-b border-border/60 px-5 py-3 text-[13px] font-medium text-muted-foreground sm:grid-cols-[minmax(0,1fr)_220px_190px_36px]">
+                <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 justify-self-start text-left transition-colors hover:text-foreground">
+                  名称 {sortBy === 'name' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
+                </button>
+                <button type="button" onClick={() => toggleSort('size')} className="inline-flex items-center justify-end gap-1 justify-self-end text-right transition-colors hover:text-foreground">
+                  大小 {sortBy === 'size' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
+                </button>
+                <button type="button" onClick={() => toggleSort('mtime')} className="hidden items-center justify-end gap-1 justify-self-end text-right transition-colors hover:text-foreground sm:inline-flex">
+                  修改时间 {sortBy === 'mtime' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
+                </button>
+                <span className="hidden sm:block" />
+              </div>
+              <div className="divide-y divide-border/45">
+                {sortedStorages.map(s => {
+                  const pct = Math.max(s.usedPct > 0 ? 4 : 0, Math.min(100, s.usedPct || 0))
+                  const showBar = hasQuotaBar(s)
+                  return (
+                    <div
+                      key={s.id}
+                      className="group relative grid grid-cols-[minmax(0,1fr)_130px] items-center gap-3 px-5 py-3.5 transition-colors hover:bg-primary-soft/35 sm:grid-cols-[minmax(0,1fr)_220px_190px_36px]"
+                    >
+                      <button
+                        type="button"
+                        aria-label={`打开存储 ${s.name}`}
+                        onClick={() => enterStorage(s.id)}
+                        className="absolute inset-0 z-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
+                      />
+                      <div className="pointer-events-none relative z-[1] flex min-w-0 items-center gap-3">
+                        <IconFolderFilled className="h-[24px] w-[24px] shrink-0 text-[#2684FF] dark:text-[#55B7F5]" />
+                        <span className="truncate text-[14.5px] font-medium text-foreground">{s.name}</span>
+                        {s.status === 'offline' && (
+                          <span className="shrink-0 rounded-full bg-destructive/10 px-1.5 py-0.5 text-[11px] font-medium destructive-text">离线</span>
+                        )}
+                        {s.status === 'limited' && (
+                          <span className="shrink-0 rounded-full bg-warning/15 px-1.5 py-0.5 text-[11px] font-medium warning-text">限速</span>
+                        )}
+                      </div>
+                      <div className="pointer-events-none relative z-[1] flex justify-end">
+                        {showBar ? (
+                          <div
+                            className="relative h-[22px] w-full max-w-[196px] overflow-hidden rounded-full bg-[#E8F3FE] dark:bg-sky-950/60"
+                            title={s.usedLabel}
+                          >
+                            <div
+                              className={cn(
+                                'h-full rounded-full transition-all duration-300',
+                                s.usedPct >= 90
+                                  ? 'bg-rose-300/85 dark:bg-rose-500/45'
+                                  : s.usedPct >= 80
+                                    ? 'bg-amber-300/85 dark:bg-amber-500/45'
+                                    : 'bg-[#A8D5FC] dark:bg-sky-500/45',
+                              )}
+                              style={{ width: `${pct}%` }}
+                            />
+                            <span className="absolute inset-0 flex items-center justify-center truncate px-2 text-[11.5px] font-semibold tracking-tight text-slate-800 dark:text-slate-100 num">
+                              {s.usedLabel}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="whitespace-nowrap text-[12.5px] text-muted-foreground num">{s.usedLabel || '-'}</span>
+                        )}
+                      </div>
+                      <span className="pointer-events-none relative z-[1] hidden whitespace-nowrap text-right text-[13.5px] text-foreground/80 num sm:block">
+                        {formatFileTime(s.updatedAt)}
+                      </span>
+                      <div className="relative z-10 hidden justify-end sm:flex">
+                        <KButton
+                          variant="ghost"
+                          size="icon"
+                          title={`编辑 ${s.name}`}
+                          aria-label={`编辑存储 ${s.name}`}
+                          className="h-7 w-7 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                          onClick={e => {
+                            e.stopPropagation()
+                            openEditStorage(s)
+                          }}
+                        >
+                          <IconSettings className="h-3.5 w-3.5" />
+                        </KButton>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3.5 p-5 sm:grid-cols-3 md:grid-cols-4">
+              {sortedStorages.map(s => {
+                const pct = Math.max(s.usedPct > 0 ? 4 : 0, Math.min(100, s.usedPct || 0))
+                const showBar = hasQuotaBar(s)
+                return (
+                  <div
+                    key={s.id}
+                    className="group relative flex flex-col items-center gap-2 rounded-2xl border border-transparent p-4 text-center transition-colors hover:border-border/70 hover:bg-primary-soft/35"
+                  >
+                    <button
+                      type="button"
+                      aria-label={`打开存储 ${s.name}`}
+                      onClick={() => enterStorage(s.id)}
+                      className="absolute inset-0 z-0 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                    />
+                    <IconFolderFilled className="pointer-events-none relative z-[1] h-12 w-12 text-[#2684FF] dark:text-[#55B7F5]" />
+                    <div className="pointer-events-none relative z-[1] flex max-w-full items-center gap-1.5">
+                      <span className="truncate text-[14px] font-medium text-foreground">{s.name}</span>
+                      {s.status === 'offline' && (
+                        <span className="shrink-0 rounded-full bg-destructive/10 px-1.5 py-0.5 text-[10.5px] font-medium destructive-text">离线</span>
+                      )}
+                    </div>
+                    {showBar ? (
+                      <div className="pointer-events-none relative z-[1] h-[20px] w-full overflow-hidden rounded-full bg-[#E8F3FE] dark:bg-sky-950/60" title={s.usedLabel}>
+                        <div
+                          className={cn(
+                            'h-full rounded-full transition-all duration-300',
+                            s.usedPct >= 90
+                              ? 'bg-rose-300/85 dark:bg-rose-500/45'
+                              : s.usedPct >= 80
+                                ? 'bg-amber-300/85 dark:bg-amber-500/45'
+                                : 'bg-[#A8D5FC] dark:bg-sky-500/45',
+                          )}
+                          style={{ width: `${pct}%` }}
+                        />
+                        <span className="absolute inset-0 flex items-center justify-center truncate px-2 text-[11px] font-semibold text-slate-800 dark:text-slate-100 num">
+                          {s.usedLabel}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="pointer-events-none relative z-[1] text-[12px] text-muted-foreground num">{s.usedLabel || '-'}</span>
+                    )}
+                    <span className="pointer-events-none relative z-[1] whitespace-nowrap text-[11.5px] text-muted-foreground num">
+                      {formatFileTime(s.updatedAt)}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          )
+        ) : dirLoading ? (
           <div className="py-14 text-center text-[13px] text-muted-foreground">正在读取目录...</div>
         ) : dirError ? (
           <div className="flex flex-col items-center gap-3 py-14 text-center">
@@ -1402,7 +1687,7 @@ export function FilesView() {
           </div>
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center gap-2 py-14 text-center text-[13px] text-muted-foreground">
-            <IconFiles className="h-8 w-8 text-muted-foreground/50" />
+            <IconFolderFilled className="h-9 w-9 text-[#2684FF]/45 dark:text-[#55B7F5]/45" />
             <span>{search.trim() || typeFilter !== 'all' ? '未找到匹配的文件或目录' : '该目录下暂无文件'}</span>
             {search.trim() || typeFilter !== 'all' ? (
               <KButton variant="outline" size="sm" onClick={() => { setSearch(''); setTypeFilter('all') }}>清空筛选</KButton>
@@ -1411,8 +1696,8 @@ export function FilesView() {
             )}
           </div>
         ) : viewMode === 'list' ? (
-          <div className="divide-y divide-border/75">
-            <div className="grid grid-cols-[24px_32px_minmax(0,1fr)_104px] items-center gap-2 bg-subtle/70 px-3 py-2 text-[11.5px] font-medium text-muted-foreground sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px] sm:gap-3 sm:px-4">
+          <div>
+            <div className="grid grid-cols-[24px_30px_minmax(0,1fr)_96px] items-center gap-2.5 border-b border-border/60 bg-subtle/40 px-4 py-2.5 text-[12.5px] font-medium text-muted-foreground sm:grid-cols-[24px_30px_minmax(0,1fr)_96px_172px_104px] sm:gap-3 sm:px-5">
               <KCheckbox
                 checked={allVisibleSelected}
                 aria-label="全选或取消全选当前列表"
@@ -1422,141 +1707,157 @@ export function FilesView() {
                 }}
               />
               <span />
-              <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-0.5 text-left hover:text-foreground">
+              <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 justify-self-start text-left transition-colors hover:text-foreground">
                 名称 {sortBy === 'name' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
               </button>
-              <button type="button" onClick={() => toggleSort('size')} className="hidden items-center justify-end gap-0.5 text-right hover:text-foreground sm:inline-flex">
+              <button type="button" onClick={() => toggleSort('size')} className="hidden items-center justify-end gap-1 justify-self-end text-right transition-colors hover:text-foreground sm:inline-flex">
                 大小 {sortBy === 'size' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
               </button>
-              <button type="button" onClick={() => toggleSort('mtime')} className="hidden items-center justify-end gap-0.5 text-right hover:text-foreground sm:inline-flex">
-                时间 {sortBy === 'mtime' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
+              <button type="button" onClick={() => toggleSort('mtime')} className="hidden items-center justify-end gap-1 justify-self-end text-right transition-colors hover:text-foreground sm:inline-flex">
+                修改时间 {sortBy === 'mtime' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
               </button>
               <span />
             </div>
-            {items.map(f => {
-              const checked = selected.has(f.id)
-              return (
-                <div
-                  key={f.id}
-                  className={cn(
-                    'grid grid-cols-[24px_32px_minmax(0,1fr)_104px] items-center gap-2 px-3 py-2.5 transition-colors hover:bg-subtle sm:grid-cols-[24px_32px_minmax(0,1fr)_84px_110px_108px] sm:gap-3 sm:px-4',
-                    checked && 'bg-primary-soft/45',
-                  )}
-                >
-                  <KCheckbox
-                    checked={checked}
-                    aria-label={`选择 ${f.name}`}
-                    onCheckedChange={() =>
-                      setSelected(prev => {
-                        const n = new Set(prev)
-                        if (n.has(f.id)) n.delete(f.id)
-                        else n.add(f.id)
-                        return n
-                      })
-                    }
-                  />
-                  <div className="grid h-8 w-8 place-items-center text-muted-foreground">
-                    {f.isDir ? <IconFiles className="h-[18px] w-[18px] text-foreground/75" /> : f.kind === 'video' ? <IconVideoFile className="h-[17px] w-[17px] text-muted-foreground" /> : <IconSubtitle className="h-[17px] w-[17px] text-muted-foreground" />}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (f.isDir) {
-                        enterDir([...pathSegs, f.name])
-                      } else {
-                        setSelected(prev => {
-                          const n = new Set(prev)
-                          if (n.has(f.id)) n.delete(f.id)
-                          else n.add(f.id)
-                          return n
-                        })
-                      }
-                    }}
-                    className="min-w-0 text-left"
+            <div className="divide-y divide-border/45">
+              {items.map(f => {
+                const checked = selected.has(f.id)
+                const sizeText = formatEntrySize(f)
+                const timeText = formatFileTime(f.mtime, f.mtimeNs)
+                return (
+                  <div
+                    key={f.id}
+                    className={cn(
+                      'group grid grid-cols-[24px_30px_minmax(0,1fr)_96px] items-center gap-2.5 px-4 py-3 transition-colors hover:bg-primary-soft/35 sm:grid-cols-[24px_30px_minmax(0,1fr)_96px_172px_104px] sm:gap-3 sm:px-5',
+                      checked && 'bg-primary-soft/50',
+                    )}
                   >
-                    <div className={cn('truncate text-[13.5px] text-foreground', f.isDir ? 'font-medium hover:underline' : 'hover:text-[var(--primary-text)]')}>
-                      {f.name}
+                    <div className={cn('transition-opacity', !checked && 'opacity-55 group-hover:opacity-100 focus-within:opacity-100')}>
+                      <KCheckbox
+                        checked={checked}
+                        aria-label={`选择 ${f.name}`}
+                        onCheckedChange={() =>
+                          setSelected(prev => {
+                            const n = new Set(prev)
+                            if (n.has(f.id)) n.delete(f.id)
+                            else n.add(f.id)
+                            return n
+                          })
+                        }
+                      />
                     </div>
-                    <div className="truncate text-[11.5px] text-muted-foreground num sm:hidden">
-                      {f.size} · {f.mtime}
+                    <div className="grid h-7 w-7 place-items-center">
+                      {f.isDir ? (
+                        <IconFolderFilled className="h-[22px] w-[22px] text-[#2684FF] dark:text-[#55B7F5]" />
+                      ) : f.kind === 'video' ? (
+                        <IconVideoFile className="h-[19px] w-[19px] text-sky-600/80 dark:text-sky-400/85" />
+                      ) : f.kind === 'sub' ? (
+                        <IconSubtitle className="h-[19px] w-[19px] text-indigo-500/80 dark:text-indigo-400/80" />
+                      ) : (
+                        <IconFileText className="h-[19px] w-[19px] text-muted-foreground" />
+                      )}
                     </div>
-                  </button>
-                  <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.size}</span>
-                  <span className="hidden text-right text-[12.5px] text-muted-foreground num sm:block">{f.mtime}</span>
-                  <div className="flex items-center justify-end gap-0.5">
-                    {!f.isDir && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (f.isDir) {
+                          enterDir([...pathSegs, f.name])
+                        } else {
+                          setSelected(prev => {
+                            const n = new Set(prev)
+                            if (n.has(f.id)) n.delete(f.id)
+                            else n.add(f.id)
+                            return n
+                          })
+                        }
+                      }}
+                      className="min-w-0 text-left"
+                    >
+                      <div className={cn('truncate text-[14px] text-foreground', f.isDir ? 'font-medium group-hover:text-[var(--primary-text)]' : 'hover:text-[var(--primary-text)]')}>
+                        {f.name}
+                      </div>
+                      <div className="truncate text-[11.5px] text-muted-foreground num sm:hidden">
+                        {sizeText} · {timeText}
+                      </div>
+                    </button>
+                    <span className="hidden whitespace-nowrap text-right text-[13px] text-muted-foreground num sm:block">{sizeText}</span>
+                    <span className="hidden whitespace-nowrap text-right text-[13px] text-muted-foreground num sm:block">{timeText}</span>
+                    <div className="flex items-center justify-end gap-0.5 sm:opacity-45 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+                      {!f.isDir && (
+                        <KButton
+                          variant="ghost"
+                          size="icon"
+                          title="复制 STRM 地址"
+                          aria-label={`复制 ${f.name} 的 STRM 地址`}
+                          onClick={async () => {
+                            const fullPath = f.path || '/' + [...pathSegs, f.name].join('/')
+                            if (backendOnline) {
+                              try {
+                                const res = await api.getStrmUrl(storageId, fullPath, f.fileId, mediaWarp.linkMode || 'fileid')
+                                void copyText(res.url, '已复制 STRM 地址')
+                              } catch (e: any) {
+                                toast.error(`生成 STRM 地址失败：${e?.message || '请检查存储或签名配置'}`)
+                              }
+                              return
+                            }
+                            const encPath = fullPath.split('/').map(s => encodeURIComponent(s)).join('/')
+                            void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}${encPath}`, '已复制 STRM 地址')
+                          }}
+                        >
+                          <IconLink className="h-3.5 w-3.5" />
+                        </KButton>
+                      )}
                       <KButton
                         variant="ghost"
                         size="icon"
-                        title="复制 STRM 地址"
-                        aria-label={`复制 ${f.name} 的 STRM 地址`}
-                        onClick={async () => {
-                          const fullPath = f.path || '/' + [...pathSegs, f.name].join('/')
-                          if (backendOnline) {
-                            try {
-                              const res = await api.getStrmUrl(storageId, fullPath, f.fileId, mediaWarp.linkMode || 'fileid')
-                              void copyText(res.url, '已复制 STRM 地址')
-                            } catch (e: any) {
-                              toast.error(`生成 STRM 地址失败：${e?.message || '请检查存储或签名配置'}`)
-                            }
-                            return
-                          }
-                          const encPath = fullPath.split('/').map(s => encodeURIComponent(s)).join('/')
-                          void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}${encPath}`, '已复制 STRM 地址')
+                        title="重命名"
+                        aria-label={`重命名 ${f.name}`}
+                        onClick={() => {
+                          setSingleRenameTarget(f)
+                          setSingleRenameVal(f.name)
                         }}
                       >
-                        <IconLink className="h-3.5 w-3.5" />
+                        <IconEdit className="h-3.5 w-3.5" />
                       </KButton>
-                    )}
-                    <KButton
-                      variant="ghost"
-                      size="icon"
-                      title="重命名"
-                      aria-label={`重命名 ${f.name}`}
-                      onClick={() => {
-                        setSingleRenameTarget(f)
-                        setSingleRenameVal(f.name)
-                      }}
-                    >
-                      <IconEdit className="h-3.5 w-3.5" />
-                    </KButton>
-                    <KButton
-                      variant="ghost"
-                      size="icon"
-                      className="destructive-text"
-                      title="删除"
-                      aria-label={`删除 ${f.name}`}
-                      onClick={() => setSingleDelTarget(f)}
-                    >
-                      <IconTrash className="h-3.5 w-3.5" />
-                    </KButton>
+                      <KButton
+                        variant="ghost"
+                        size="icon"
+                        className="destructive-text"
+                        title="删除"
+                        aria-label={`删除 ${f.name}`}
+                        onClick={() => setSingleDelTarget(f)}
+                      >
+                        <IconTrash className="h-3.5 w-3.5" />
+                      </KButton>
+                    </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })}
+            </div>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3.5 p-5 sm:grid-cols-4">
             {items.map(f => {
               const checked = selected.has(f.id)
+              const sizeText = formatEntrySize(f)
+              const timeText = formatFileTime(f.mtime, f.mtimeNs)
               return (
                 <div
                   key={f.id}
                   className={cn(
-                    'relative flex flex-col gap-2 rounded-xl border bg-subtle p-3 text-left transition-colors hover:border-primary/40',
-                    checked ? 'border-primary bg-primary-soft/40' : 'border-border',
+                    'relative flex flex-col gap-2 rounded-2xl border bg-subtle/55 p-3 text-left transition-colors hover:border-primary/40 hover:bg-primary-soft/25',
+                    checked ? 'border-primary bg-primary-soft/40' : 'border-border/75',
                   )}
                 >
                   <button
                     type="button"
                     aria-label={f.isDir ? `打开文件夹 ${f.name}` : `选择文件 ${f.name}`}
                     onClick={() => f.isDir ? enterDir([...pathSegs, f.name]) : setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })}
-                    className="absolute inset-0 z-0 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+                    className="absolute inset-0 z-0 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                   />
                   <div className="absolute left-2.5 top-2.5 z-10 rounded bg-card/85 p-0.5 backdrop-blur-sm">
                     <KCheckbox checked={checked} aria-label={`选择 ${f.name}`} onCheckedChange={() => setSelected(prev => { const n = new Set(prev); if (n.has(f.id)) n.delete(f.id); else n.add(f.id); return n })} />
                   </div>
-                  <div className="pointer-events-none relative z-[1] grid h-20 place-items-center overflow-hidden rounded-lg bg-card text-muted-foreground">
+                  <div className="pointer-events-none relative z-[1] grid h-20 place-items-center overflow-hidden rounded-xl bg-card text-muted-foreground">
                     {f.thumbUrl && !brokenThumbs.has(f.thumbUrl) ? (
                       <img
                         src={f.thumbUrl}
@@ -1566,15 +1867,17 @@ export function FilesView() {
                         loading="lazy"
                       />
                     ) : f.isDir ? (
-                      <IconFiles className="h-6 w-6 text-foreground/75" />
+                      <IconFolderFilled className="h-10 w-10 text-[#2684FF] dark:text-[#55B7F5]" />
                     ) : f.kind === 'video' ? (
-                      <IconVideoFile className="h-6 w-6 text-muted-foreground" />
+                      <IconVideoFile className="h-7 w-7 text-sky-600/80 dark:text-sky-400/85" />
+                    ) : f.kind === 'sub' ? (
+                      <IconSubtitle className="h-7 w-7 text-indigo-500/80 dark:text-indigo-400/80" />
                     ) : (
-                      <IconSubtitle className="h-6 w-6 text-muted-foreground" />
+                      <IconFileText className="h-7 w-7 text-muted-foreground" />
                     )}
                   </div>
-                  <span className="pointer-events-none relative z-[1] truncate text-[13px] font-medium text-foreground">{f.name}</span>
-                  <span className="pointer-events-none relative z-[1] text-[11.5px] text-muted-foreground num">{f.size} · {f.mtime}</span>
+                  <span className="pointer-events-none relative z-[1] truncate text-[13.5px] font-medium text-foreground">{f.name}</span>
+                  <span className="pointer-events-none relative z-[1] truncate whitespace-nowrap text-[11.5px] text-muted-foreground num">{sizeText} · {timeText}</span>
                 </div>
               )
             })}

@@ -506,6 +506,7 @@ export interface StorageConn {
   enabled?: boolean
   lastError?: string
   latencyMs?: number
+  updatedAt?: string
   config?: {
     root_path?: string
     host?: string

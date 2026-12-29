@@ -33,13 +33,18 @@ import {
   IconFileCode as TFileCode,
   IconFilePlus as TFilePlus,
   IconFileSymlink as TFileSymlink,
+  IconFileText as TFileText,
   IconFiles as TFiles,
   IconFilter as TFilter,
   IconFolder as TFolder,
+  IconFolderFilled as TFolderFilled,
+  IconHomeFilled as THomeFilled,
   IconHourglass as THourglass,
   IconInfoCircle as TInfoCircle,
   IconLanguage as TLanguage,
+  IconLayoutGrid as TLayoutGrid,
   IconLink as TLink,
+  IconList as TList,
   IconListCheck as TListCheck,
   IconMovie as TMovie,
   IconPencil as TPencil,
@@ -79,12 +84,23 @@ function makeTabler(Comp: React.ComponentType<any>): AppIconComponent {
   }
 }
 
+function makeTablerFilled(Comp: React.ComponentType<any>): AppIconComponent {
+  return function TablerFilledIcon({ className, ...rest }: AppIconProps) {
+    return <Comp className={className} {...rest} />
+  }
+}
+
 /* Brand Mark — official Tabler Icons, zero hand-drawn SVG */
 export const BrandMark = makeTabler(TCloudDataConnection)
 
 /* Navigation & Common Actions */
 export const IconTasks = makeTabler(TListCheck)
 export const IconFiles = makeTabler(TFolder)
+export const IconFolderFilled = makeTablerFilled(TFolderFilled)
+export const IconHomeFilled = makeTablerFilled(THomeFilled)
+export const IconList = makeTabler(TList)
+export const IconLayoutGrid = makeTabler(TLayoutGrid)
+export const IconFileText = makeTabler(TFileText)
 export const IconPlugins = makeTabler(TPuzzle)
 export const IconLogs = makeTabler(TActivity)
 export const IconSettings = makeTabler(TSettings)
