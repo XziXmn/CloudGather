@@ -541,13 +541,13 @@ export function TasksView() {
         <IconFileSync className="mx-auto mb-4 h-9 w-9 text-muted-foreground/70" />
         <h2 className="text-[18px] font-semibold tracking-tight text-foreground">开始你的第一条任务</h2>
         <p className="mx-auto mt-2 max-w-md text-[13.5px] text-muted-foreground">
-          按引导添加「文件同步 / STRM 生成 / 元数据下载 / 自动刮削 / 刮削补全 / 元数据汉化 / 自动刷新」等工作流模块。
+          自由组合文件同步、STRM 生成与刮削刷新模块
         </p>
         <div className="mt-7 grid gap-3 text-left sm:grid-cols-2">
           <div className="rounded-xl border border-border bg-subtle p-4">
             <div className="text-[12px] font-medium primary-text">第 1 步</div>
             <div className="mt-1 text-[14px] font-semibold text-foreground">连接存储</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">支持本地目录、OpenList、WebDAV 以及 123 云盘、光鸭云盘接入。</p>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">接入本地目录或 123 / 光鸭等云盘</p>
             <div className="mt-3">
               <KButton variant="primary" size="sm" onClick={openNewStorage}>
                 <IconPlus className="h-3.5 w-3.5" /> 添加存储
@@ -557,7 +557,7 @@ export function TasksView() {
           <div className="rounded-xl border border-border bg-subtle p-4">
             <div className="text-[12px] font-medium primary-text">第 2 步</div>
             <div className="mt-1 text-[14px] font-semibold text-foreground">编排工作流任务</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">套用快捷模板，或逐个添加所需模块自由组合。</p>
+            <p className="mt-1 text-[12.5px] text-muted-foreground">套用模板或按需组合模块</p>
             <div className="mt-3">
               <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
                 <IconPlus className="h-3.5 w-3.5" /> 新建任务
@@ -580,9 +580,11 @@ export function TasksView() {
       <div className="flex flex-wrap items-end justify-between gap-4 pt-1">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">任务</h1>
-          <p className="mt-0.5 text-[13px] text-muted-foreground num">
-            共 {counts.all} 条任务 · {counts.running} 条活跃{counts.error > 0 ? ` · ${counts.error} 条需留意` : ''}
-          </p>
+          {counts.all > 0 && (
+            <p className="mt-0.5 text-[13px] text-muted-foreground num">
+              {counts.all} 条任务{counts.running > 0 ? ` · ${counts.running} 运行中` : ''}{counts.error > 0 ? ` · ${counts.error} 异常` : ''}
+            </p>
+          )}
         </div>
         <KButton variant="primary" onClick={() => openNewTask()}>
           <IconPlus className="h-4 w-4" /> 新建任务
@@ -653,6 +655,7 @@ export function TasksView() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="overflow-x-auto pb-0.5">
           <KTabs
+            variant="underline"
             layoutId="task-filter-thumb"
             value={filter}
             onValueChange={setFilter}

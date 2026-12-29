@@ -1,23 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  IconSliders,
   IconBolt,
   IconCheck,
-  IconTrigger,
   IconCloudDownload,
   IconEdit,
-  IconFilter,
   IconLink,
-  IconTasks,
   IconPause,
   IconPlay,
   IconPlus,
   IconRadar,
   IconRefresh,
   IconSearch,
+  IconSettings,
   IconShare,
-  IconTelegram,
+  IconTasks,
   IconTrash,
+  IconTrigger,
   IconWarning,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
@@ -25,7 +23,6 @@ import { useApp } from '@/data/store'
 import {
   api,
   type DefaultSubscribeConfig,
-  type DiscoveryHealthResponse,
   type DiscoveryProviderStatus,
   type FilterRuleGroupItem,
   type SubscriptionCandidateItem,
@@ -73,9 +70,9 @@ import { SubHistoryDialog } from './subscriptions/SubHistoryDialog'
 const SORT_STORAGE_KEY = 'cirro_sub_sort'
 
 export function SubscriptionsView() {
-  const { subscriptions, setSubscriptions, storages, tasks, storageName, backendOnline } = useApp()
+  const { subscriptions, setSubscriptions, storages, tasks, storageName, backendOnline, setRoute, setSettingsTab } = useApp()
 
-  const [subTab, setSubTab] = useState<'list' | 'calendar' | 'offline' | 'tg'>('list')
+  const [subTab, setSubTab] = useState<'list' | 'calendar' | 'offline'>('list')
   const [statusFilter, setStatusFilter] = useState<'all' | 'airing' | 'paused' | 'completed'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | 'tv' | 'anime' | 'variety' | 'movie'>('all')
   const [keyword, setKeyword] = useState('')
@@ -99,8 +96,6 @@ export function SubscriptionsView() {
   const [rulesOpen, setRulesOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
 
-  const [health, setHealth] = useState<DiscoveryHealthResponse | null>(null)
-  const [checkingHealth, setCheckingHealth] = useState(false)
   const [checkingSubIds, setCheckingSubIds] = useState<Set<string>>(new Set())
   const [pausingSubIds, setPausingSubIds] = useState<Set<string>>(new Set())
 
@@ -112,7 +107,6 @@ export function SubscriptionsView() {
   const [submittingCandKey, setSubmittingCandKey] = useState<string | null>(null)
   const [unbindingSrcId, setUnbindingSrcId] = useState<string | null>(null)
   const detailReqRef = useRef(0)
-  const defaultsLoadingRef = useRef(false)
   const subTitleMap = useMemo(() => new Map(subscriptions.map(s => [s.id, s.title])), [subscriptions])
   const defaultStorageId = useMemo(
     () => storages.find(x => x.type === 'pan123' || x.type === 'guangya')?.id || storages[0]?.id || 'local-default',
@@ -144,19 +138,8 @@ export function SubscriptionsView() {
   const [bindLabel, setBindLabel] = useState('')
   const [bindingSrc, setBindingSrc] = useState(false)
 
-  // TG channels tab state
+  // TG channels list (read-only here for SubEditDialog source site chips)
   const [tgChannels, setTgChannels] = useState<TGSourceChannelItem[]>([])
-  const [tgChatRef, setTgChatRef] = useState('')
-  const [tgEditingId, setTgEditingId] = useState<string | null>(null)
-  const [tgTitle, setTgTitle] = useState('')
-  const [tgPriority, setTgPriority] = useState('100')
-  const [tgTags, setTgTags] = useState<Set<string>>(new Set(['guangya', '123', 'magnet']))
-  const [tgEnabled, setTgEnabled] = useState(true)
-  const [savingTg, setSavingTg] = useState(false)
-  const [togglingTgId, setTogglingTgId] = useState<string | null>(null)
-  const [tgSearchKw, setTgSearchKw] = useState('')
-  const [tgSearchBusy, setTgSearchBusy] = useState(false)
-  const [tgSearchResults, setTgSearchResults] = useState<SubscriptionCandidateItem[]>([])
 
   const [confirmState, setConfirmState] = useState<null | {
     title: string
@@ -175,25 +158,6 @@ export function SubscriptionsView() {
       setSubscriptions(await api.listSubscriptions())
     } catch { /* ignore */ }
   }, [backendOnline, setSubscriptions])
-
-  const checkChannelsHealth = useCallback(async () => {
-    if (!backendOnline) {
-      setHealth({
-        tg: { name: 'tg', healthy: false, detail: '离线演示模式' },
-        hgeme: { name: 'hgeme', healthy: false, detail: '离线演示模式' },
-        providers: [],
-      })
-      return
-    }
-    setCheckingHealth(true)
-    try {
-      setHealth(await api.getTGHealth())
-    } catch (e: any) {
-      toast.error(`探测通道状态失败：${e.message}`)
-    } finally {
-      setCheckingHealth(false)
-    }
-  }, [backendOnline])
 
   const loadOfflineOverview = useCallback(async () => {
     if (!backendOnline) {
@@ -230,10 +194,9 @@ export function SubscriptionsView() {
   }, [backendOnline])
 
   useEffect(() => {
-    void checkChannelsHealth()
     void loadTGChannels()
     void loadSharedMeta()
-  }, [checkChannelsHealth, loadTGChannels, loadSharedMeta])
+  }, [loadTGChannels, loadSharedMeta])
 
   useEffect(() => {
     if (!offlineLoadedRef.current || subTab === 'offline') {
@@ -373,38 +336,6 @@ export function SubscriptionsView() {
     setEditMode('subscription')
     setForm(subToForm(s))
     setFormOpen(true)
-  }
-
-  const openDefaults = async () => {
-    if (!backendOnline) {
-      setEditMode('default')
-      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
-      setFormOpen(true)
-      return
-    }
-    if (defaultsLoadingRef.current) return
-    defaultsLoadingRef.current = true
-    try {
-      const latest = await api.getDefaultSubscribeConfigs()
-      const merged = latest || {}
-      setDefaultConfigs(merged)
-      setEditMode('default')
-      setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), merged['tv'], 'tv'))
-      setFormOpen(true)
-    } catch (e: any) {
-      toast.error(`加载默认规则失败：${e.message}`)
-    } finally {
-      defaultsLoadingRef.current = false
-    }
-  }
-
-  const resetTgForm = () => {
-    setTgEditingId(null)
-    setTgChatRef('')
-    setTgTitle('')
-    setTgPriority('100')
-    setTgTags(new Set(['guangya', '123', 'magnet']))
-    setTgEnabled(true)
   }
 
   const handleSaveForm = async () => {
@@ -744,61 +675,47 @@ export function SubscriptionsView() {
 
   return (
     <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3 pt-2">
+      {/* Minimal Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">订阅</h1>
-          <p className="mt-0.5 text-[13px] text-muted-foreground num">
-            追更中 {stats.airing} · 缺集告警 {stats.alert} · 已完结 {stats.completed}
-          </p>
+          {subscriptions.length > 0 && (
+            <p className="mt-0.5 text-[13px] text-muted-foreground num">
+              追更中 {stats.airing}
+              {stats.alert > 0 ? ` · 缺集 ${stats.alert}` : ''}
+              {stats.completed > 0 ? ` · 已完结 ${stats.completed}` : ''}
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <KButton variant="outline" size="sm" onClick={() => setRulesOpen(true)}>
-            <IconFilter className="h-3.5 w-3.5" /> 规则组
-          </KButton>
-          <KButton variant="outline" size="sm" onClick={openDefaults}>
-            <IconSliders className="h-3.5 w-3.5" /> 默认规则
-          </KButton>
-          <KButton variant="outline" size="sm" onClick={() => setHistoryOpen(true)}>
-            <IconTrigger className="h-3.5 w-3.5" /> 历史记录
+          {subscriptions.length > 0 && (
+            <KButton
+              variant={batchMode ? 'primary' : 'outline'}
+              size="sm"
+              onClick={() => {
+                setBatchMode(v => !v)
+                setSelectedIds(new Set())
+              }}
+            >
+              <IconTasks className="h-3.5 w-3.5" /> {batchMode ? '退出批量' : '批量管理'}
+            </KButton>
+          )}
+          <KButton variant="ghost" size="sm" onClick={() => setHistoryOpen(true)}>
+            <IconTrigger className="h-3.5 w-3.5" /> 历史
           </KButton>
           <KButton
-            variant={batchMode ? 'primary' : 'outline'}
-            size="sm"
-            onClick={() => {
-              setBatchMode(v => !v)
-              setSelectedIds(new Set())
-            }}
+            variant="ghost"
+            size="icon"
+            title="订阅与寻源设置"
+            aria-label="订阅设置"
+            onClick={() => { setRoute('settings'); setSettingsTab('subscription') }}
           >
-            <IconTasks className="h-3.5 w-3.5" /> {batchMode ? '退出批量' : '批量管理'}
+            <IconSettings className="h-4 w-4" />
           </KButton>
           <KButton variant="primary" size="sm" onClick={openCreate}>
             <IconPlus className="h-3.5 w-3.5" /> 新建订阅
           </KButton>
         </div>
-      </div>
-
-      {/* Discovery Channel Health Bar */}
-      <div className="soft-card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12.5px]">
-          <div className="flex items-center gap-1.5">
-            <IconTelegram className="h-4 w-4 text-muted-foreground" />
-            <span className="font-medium text-foreground">TG 资源搜索：</span>
-            {health?.tg?.healthy ? <StatusText tone="success">正常</StatusText> : <StatusText tone="muted">{health?.tg?.detail || '未连接'}</StatusText>}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <IconRadar className="h-4 w-4 text-muted-foreground" />
-            <span className="font-medium text-foreground">hgeme 磁力站：</span>
-            {health?.hgeme?.healthy ? <StatusText tone="success">正常</StatusText> : <StatusText tone="warning">{health?.hgeme?.detail || '未配置'}</StatusText>}
-          </div>
-          {providers.length > 2 && (
-            <span className="text-muted-foreground num">已接入 {providers.length} 个站点</span>
-          )}
-        </div>
-        <KButton variant="ghost" size="sm" disabled={checkingHealth} onClick={() => void checkChannelsHealth()}>
-          <IconRefresh className={cn('h-3.5 w-3.5', checkingHealth && 'animate-spin')} />
-          刷新通道状态
-        </KButton>
       </div>
 
       {activeOfflineJobs.length > 0 && subTab !== 'offline' && (
@@ -809,29 +726,27 @@ export function SubscriptionsView() {
         >
           <div className="flex items-center gap-2 text-[13px]">
             <IconCloudDownload className="h-4 w-4 primary-text" />
-            <span className="font-medium text-foreground num">当前有 {activeOfflineJobs.length} 个活跃云盘离线任务</span>
+            <span className="font-medium text-foreground num">{activeOfflineJobs.length} 个离线任务进行中</span>
           </div>
-          <span className="text-[12px] primary-text">查看进度 →</span>
+          <span className="text-[12px] primary-text">查看 →</span>
         </button>
       )}
 
-      {/* Sub-navigation Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="max-w-full overflow-x-auto pb-0.5">
-          <KTabs
-            value={subTab}
-            onValueChange={v => setSubTab(v as 'list' | 'calendar' | 'offline' | 'tg')}
-            layoutId="sub-main-tabs"
-            items={[
-              { value: 'list', label: '追更列表', count: subscriptions.length },
-              { value: 'calendar', label: '播出日历', count: stats.airing },
-              { value: 'offline', label: '离线任务', count: allOfflineJobs.length },
-              { value: 'tg', label: 'TG 频道池', count: tgChannels.length },
-            ]}
-          />
-        </div>
-        {subTab === 'list' && (
-          <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+      {/* Minimal Underline Tabs & Filter Controls */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <KTabs
+          variant="underline"
+          value={subTab}
+          onValueChange={v => setSubTab(v as 'list' | 'calendar' | 'offline')}
+          layoutId="sub-main-tabs"
+          items={[
+            { value: 'list', label: '追更', ...(subscriptions.length > 0 ? { count: subscriptions.length } : {}) },
+            { value: 'calendar', label: '日历' },
+            { value: 'offline', label: '离线', ...(allOfflineJobs.length > 0 ? { count: allOfflineJobs.length } : {}) },
+          ]}
+        />
+        {subTab === 'list' && subscriptions.length > 0 && (
+          <div className="grid w-full grid-cols-2 gap-2 pb-1 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
             <div className="sm:w-28">
               <KSelect
                 aria-label="按类型筛选"
@@ -874,7 +789,7 @@ export function SubscriptionsView() {
             </div>
             <div className="relative col-span-2 sm:w-44">
               <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <KInput className="pl-8" placeholder="搜索剧名/别名..." value={keyword} onChange={e => setKeyword(e.target.value)} />
+              <KInput className="pl-8" placeholder="搜索..." value={keyword} onChange={e => setKeyword(e.target.value)} />
             </div>
           </div>
         )}
@@ -915,14 +830,12 @@ export function SubscriptionsView() {
       {/* Tab 1: Poster Cards Grid */}
       {subTab === 'list' && (
         filteredSubs.length === 0 ? (
-          <div className="soft-card flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
-            <IconRadar className="h-9 w-9 text-muted-foreground/50" />
-            <div className="text-[15px] font-medium text-foreground">暂无匹配的连载订阅</div>
-            <p className="max-w-md text-[13px] text-muted-foreground">
-              添加剧集/番剧/电影后，系统将按优先级规则组自动走云盘分享转存、秒传直落盘或磁力离线，并联动入库刮削与刷新。
-            </p>
-            <KButton variant="primary" size="sm" onClick={openCreate}>
-              <IconPlus className="h-3.5 w-3.5" /> 新建第一条订阅
+          <div className="soft-card flex flex-col items-center justify-center gap-3 px-6 py-20 text-center">
+            <IconRadar className="h-9 w-9 text-muted-foreground/45" />
+            <div className="text-[15px] font-medium text-foreground">暂无订阅</div>
+            <p className="text-[13px] text-muted-foreground">添加想追的剧集或电影，自动获取云盘资源</p>
+            <KButton variant="primary" size="sm" className="mt-1" onClick={openCreate}>
+              <IconPlus className="h-3.5 w-3.5" /> 新建订阅
             </KButton>
           </div>
         ) : (
@@ -963,15 +876,14 @@ export function SubscriptionsView() {
       {/* Tab 3: Offline Jobs */}
       {subTab === 'offline' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <p className="text-[12.5px] text-muted-foreground">汇总所有订阅自动或人工投递的云盘磁力离线任务进度。</p>
-            <KButton variant="outline" size="sm" disabled={loadingOffline} onClick={() => void loadOfflineOverview()}>
-              <IconRefresh className={cn('h-3.5 w-3.5', loadingOffline && 'animate-spin')} /> 刷新列表
+          <div className="flex justify-end">
+            <KButton variant="ghost" size="icon" disabled={loadingOffline} title="刷新列表" aria-label="刷新列表" onClick={() => void loadOfflineOverview()}>
+              <IconRefresh className={cn('h-4 w-4', loadingOffline && 'animate-spin')} />
             </KButton>
           </div>
           <div className="soft-card divide-y divide-border/75 overflow-hidden">
             {allOfflineJobs.length === 0 ? (
-              <div className="px-5 py-12 text-center text-[13px] text-muted-foreground">暂无云盘离线任务记录。</div>
+              <div className="px-5 py-12 text-center text-[13px] text-muted-foreground">暂无离线任务</div>
             ) : (
               allOfflineJobs.map(j => (
                 <div key={j.id} className="space-y-2 px-5 py-4">
@@ -1005,227 +917,7 @@ export function SubscriptionsView() {
         </div>
       )}
 
-      {/* Tab 4: TG Channels Pool */}
-      {subTab === 'tg' && (
-        <div className="space-y-4">
-          <div className="soft-card space-y-3 p-5">
-            <div>
-              <h2 className="flex items-center gap-2 text-[15.5px] font-semibold text-foreground">
-                <IconTelegram className="h-[18px] w-[18px] primary-text" /> 新增或更新 TG 资源频道
-              </h2>
-              <p className="mt-0.5 text-[12.5px] text-muted-foreground">填入频道用户名（如 @duck_pan）或数字 ID（如 -100xxxx），供检索服务按优先级并行搜索转存/离线/秒传链接。</p>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">频道用户名或 ID</label>
-                <KInput className="font-mono text-[12px]" value={tgChatRef} onChange={e => setTgChatRef(e.target.value)} placeholder="@duck_pan" />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">备注名称</label>
-                <KInput value={tgTitle} onChange={e => setTgTitle(e.target.value)} placeholder="鸭鸭资源频道" />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">优先级（越小越靠前）</label>
-                <KInput type="number" className="num" value={tgPriority} onChange={e => setTgPriority(e.target.value)} />
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="flex flex-wrap items-center gap-4 text-[12.5px]">
-                {(['guangya', '123', 'magnet'] as const).map(tag => (
-                  <label key={tag} className="inline-flex cursor-pointer items-center gap-1.5 text-muted-foreground">
-                    <KCheckbox
-                      checked={tgTags.has(tag)}
-                      onCheckedChange={checked => {
-                        setTgTags(prev => {
-                          const next = new Set(prev)
-                          if (checked) next.add(tag)
-                          else next.delete(tag)
-                          return next
-                        })
-                      }}
-                    />
-                    <span>{tag === 'guangya' ? '光鸭' : tag === '123' ? '123盘' : '磁力'}</span>
-                  </label>
-                ))}
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-muted-foreground">
-                  <KCheckbox checked={tgEnabled} onCheckedChange={setTgEnabled} />
-                  <span>启用</span>
-                </label>
-              </div>
-              <div className="flex items-center gap-2">
-                {tgEditingId && (
-                  <KButton variant="outline" size="sm" onClick={resetTgForm}>
-                    取消编辑
-                  </KButton>
-                )}
-                <KButton
-                  variant="primary"
-                  size="sm"
-                  disabled={savingTg}
-                  onClick={async () => {
-                    if (!tgChatRef.trim()) {
-                      toast.error('请填写频道用户名或 ID')
-                      return
-                    }
-                    if (!backendOnline) { toast.info('离线演示模式下跳过保存'); return }
-                    const prioVal = tgPriority.trim() === '' ? 100 : Math.max(0, Number(tgPriority))
-                    if (!Number.isFinite(prioVal)) { toast.error('优先级需为非负数字'); return }
-                    setSavingTg(true)
-                    try {
-                      await api.upsertTGChannel({
-                        ...(tgEditingId ? { id: tgEditingId } : {}),
-                        chatRef: tgChatRef.trim(),
-                        title: tgTitle.trim(),
-                        driveTags: Array.from(tgTags),
-                        priority: prioVal,
-                        enabled: tgEnabled,
-                      })
-                      resetTgForm()
-                      await loadTGChannels()
-                      toast.success('TG 频道已保存')
-                    } catch (e: any) {
-                      toast.error(e.message)
-                    } finally {
-                      setSavingTg(false)
-                    }
-                  }}
-                >
-                  <IconPlus className="h-3.5 w-3.5" /> {savingTg ? '保存中...' : tgEditingId ? '保存修改' : '加入频道池'}
-                </KButton>
-              </div>
-            </div>
-          </div>
-
-          <div className="soft-card divide-y divide-border/75 overflow-hidden">
-            {tgChannels.length === 0 ? (
-              <div className="px-5 py-10 text-center text-[13px] text-muted-foreground">暂未配置 TG 资源频道。</div>
-            ) : (
-              tgChannels.map(ch => (
-                <div key={ch.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-[14px] text-foreground">{ch.title || ch.chatRef}</span>
-                      <code className="font-mono text-[12px] text-muted-foreground">{ch.chatRef}</code>
-                      <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground num">P{ch.priority}</span>
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
-                      <span>{(ch.driveTags || []).join(' / ')}</span>
-                      {ch.lastError && <span className="destructive-text">{ch.lastError}</span>}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <KButton
-                      variant="ghost"
-                      size="icon"
-                      title="编辑频道"
-                      aria-label={`编辑频道 ${ch.chatRef}`}
-                      onClick={() => {
-                        setTgEditingId(ch.id)
-                        setTgChatRef(ch.chatRef)
-                        setTgTitle(ch.title || '')
-                        setTgPriority(String(ch.priority ?? 100))
-                        setTgTags(new Set(ch.driveTags && ch.driveTags.length > 0 ? ch.driveTags : ['guangya', '123', 'magnet']))
-                        setTgEnabled(Boolean(ch.enabled))
-                        toast.info(`已载入「${ch.title || ch.chatRef}」到上方表单`)
-                      }}
-                    >
-                      <IconEdit className="h-3.5 w-3.5" />
-                    </KButton>
-                    <KButton
-                      variant="outline"
-                      size="sm"
-                      disabled={togglingTgId === ch.id}
-                      onClick={async () => {
-                        if (!backendOnline) { toast.info('离线演示模式下跳过修改'); return }
-                        setTogglingTgId(ch.id)
-                        try {
-                          await api.upsertTGChannel({ ...ch, enabled: !ch.enabled })
-                          await loadTGChannels()
-                        } catch (e: any) {
-                          toast.error(e.message)
-                        } finally {
-                          setTogglingTgId(null)
-                        }
-                      }}
-                    >
-                      {ch.enabled ? '已启用' : '已停用'}
-                    </KButton>
-                    <KButton
-                      variant="ghost"
-                      size="icon"
-                      className="destructive-text"
-                      aria-label="删除频道"
-                      onClick={() =>
-                        setConfirmState({
-                          title: `移除频道「${ch.chatRef}」`,
-                          desc: '仅从检索池移除，不影响 Telegram 账号自身关注关系。',
-                          confirmText: '确认移除',
-                          action: async () => {
-                            await api.deleteTGChannel(ch.id)
-                            if (tgEditingId === ch.id) resetTgForm()
-                            await loadTGChannels()
-                            toast.success('已移除 TG 频道')
-                          },
-                        })
-                      }
-                    >
-                      <IconTrash className="h-3.5 w-3.5" />
-                    </KButton>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="soft-card space-y-3 p-5">
-            <div className="text-[14.5px] font-semibold text-foreground">即时 TG 检索测试</div>
-            <div className="flex flex-wrap gap-2">
-              <KInput className="min-w-[200px] flex-1" placeholder="输入片名关键词测试转存/离线/秒传解析..." value={tgSearchKw} onChange={e => setTgSearchKw(e.target.value)} />
-              <KButton
-                variant="primary"
-                size="sm"
-                disabled={tgSearchBusy}
-                onClick={async () => {
-                  if (!tgSearchKw.trim()) { toast.error('请输入搜索关键词'); return }
-                  if (!backendOnline) { toast.info('离线演示模式下无法调用 TG 搜索桥'); return }
-                  setTgSearchBusy(true)
-                  try {
-                    const res = await api.searchTG(tgSearchKw.trim(), '', 15)
-                    setTgSearchResults(res.candidates || [])
-                    toast.success(`共解析到 ${res.count} 条候选资源`)
-                  } catch (e: any) {
-                    toast.error(e.message)
-                  } finally {
-                    setTgSearchBusy(false)
-                  }
-                }}
-              >
-                <IconSearch className="h-3.5 w-3.5" /> {tgSearchBusy ? '检索中...' : '开始检索'}
-              </KButton>
-            </div>
-            {tgSearchResults.length > 0 && (
-              <div className="max-h-72 divide-y divide-border/75 overflow-y-auto rounded-xl border border-border bg-subtle/40 text-[12.5px]">
-                {tgSearchResults.map((c, idx) => (
-                  <div key={idx} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium text-foreground">{c.title}</div>
-                      <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] text-muted-foreground">
-                        <span>{KIND_LABEL[c.kind] || c.kind}</span>
-                        <span>{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
-                        {(c.hasChineseSub || c.hasZhSub) && <span className="success-text">中字</span>}
-                        {c.passCode && <span>码: {c.passCode}</span>}
-                      </div>
-                    </div>
-                    <KButton variant="outline" size="sm" onClick={() => void copyText(c.url, '已复制链接')}>复制链接</KButton>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Create / Edit / Default Template Dialog */}
+      {/* Create / Edit Dialog */}
       <SubEditDialog
         open={formOpen}
         onOpenChange={setFormOpen}

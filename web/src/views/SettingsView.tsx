@@ -7,6 +7,7 @@ import {
   IconPlug,
   IconPlus,
   IconProxy,
+  IconRadar,
   IconRefresh,
   IconShield,
   IconSliders,
@@ -32,12 +33,14 @@ import {
   StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
+import { SubSettingsPanel } from './subscriptions/SubSettingsPanel'
 
 const SUB_TABS = [
   { id: 'storage', label: '存储管理', Icon: IconStorage },
   { id: 'strm', label: '默认策略', Icon: IconStrm },
   { id: 'playback', label: 'STRM 与反代', Icon: IconProxy },
   { id: 'servers', label: '媒体服务器', Icon: IconMonitorPlay },
+  { id: 'subscription', label: '订阅与寻源', Icon: IconRadar },
   { id: 'mcp', label: 'MCP', Icon: IconPlug },
   { id: 'general', label: '常规', Icon: IconSliders },
   { id: 'backup', label: '备份与系统', Icon: IconArchive },
@@ -332,10 +335,6 @@ export function SettingsView() {
   const [mediaMinSizeMb, setMediaMinSizeMb] = useState(String(systemSettings.mediaMinSizeMb ?? 0))
   const [copyExtsText, setCopyExtsText] = useState((systemSettings.copyExts || ['srt', 'ass', 'ssa', 'vtt', 'jpg', 'jpeg', 'png', 'webp', 'nfo']).join(', '))
   const [urlEncodeGlobal, setUrlEncodeGlobal] = useState(Boolean(systemSettings.urlEncode ?? true))
-  const [tgBridgeUrl, setTgBridgeUrl] = useState(String(systemSettings.tgBridgeUrl ?? ''))
-  const [tgBridgeTokenDraft, setTgBridgeTokenDraft] = useState('')
-  const [tgIngestSecretDraft, setTgIngestSecretDraft] = useState('')
-  const [hgemeScriptPath, setHgemeScriptPath] = useState(String(systemSettings.hgemeScriptPath ?? ''))
   const [notifyWebhookUrl, setNotifyWebhookUrl] = useState(String(systemSettings.notifyWebhookUrl ?? ''))
   const [notifyMuseUrl, setNotifyMuseUrl] = useState(String(systemSettings.notifyMuseUrl ?? ''))
   const [notifyMuseChatId, setNotifyMuseChatId] = useState(String(systemSettings.notifyMuseChatId ?? ''))
@@ -398,8 +397,8 @@ export function SettingsView() {
     defScanConc, defSubConc, defDelayMs, defJitter, defIgnoreRegex,
     defBlockOnError, defBlockFlatConflict, defMaxDeletePct, defMinFileCount, defGraceRuns,
   }
-  const subNotifyDraftRef = React.useRef({ tgBridgeUrl, hgemeScriptPath, notifyWebhookUrl, notifyMuseUrl, notifyMuseChatId, notifyTgChatId })
-  subNotifyDraftRef.current = { tgBridgeUrl, hgemeScriptPath, notifyWebhookUrl, notifyMuseUrl, notifyMuseChatId, notifyTgChatId }
+  const subNotifyDraftRef = React.useRef({ notifyWebhookUrl, notifyMuseUrl, notifyMuseChatId, notifyTgChatId })
+  subNotifyDraftRef.current = { notifyWebhookUrl, notifyMuseUrl, notifyMuseChatId, notifyTgChatId }
 
   // Gracefully redirect legacy 'metadata' settings tab now moved to Plugins
   React.useEffect(() => {
@@ -438,8 +437,6 @@ export function SettingsView() {
       policyDraftRef.current.defGraceRuns === String(prev.defaultGraceRuns ?? 3)
     )
     const subNotifyClean = forceSeg === 'sub_notify' || !prev || (
-      subNotifyDraftRef.current.tgBridgeUrl === String(prev.tgBridgeUrl ?? '') &&
-      subNotifyDraftRef.current.hgemeScriptPath === String(prev.hgemeScriptPath ?? '') &&
       subNotifyDraftRef.current.notifyWebhookUrl === String(prev.notifyWebhookUrl ?? '') &&
       subNotifyDraftRef.current.notifyMuseUrl === String(prev.notifyMuseUrl ?? '') &&
       subNotifyDraftRef.current.notifyMuseChatId === String(prev.notifyMuseChatId ?? '') &&
@@ -475,8 +472,6 @@ export function SettingsView() {
       setDefGraceRuns(String(systemSettings.defaultGraceRuns ?? 3))
     }
     if (subNotifyClean) {
-      setTgBridgeUrl(String(systemSettings.tgBridgeUrl ?? ''))
-      setHgemeScriptPath(String(systemSettings.hgemeScriptPath ?? ''))
       setNotifyWebhookUrl(String(systemSettings.notifyWebhookUrl ?? ''))
       setNotifyMuseUrl(String(systemSettings.notifyMuseUrl ?? ''))
       setNotifyMuseChatId(String(systemSettings.notifyMuseChatId ?? ''))
@@ -512,8 +507,6 @@ export function SettingsView() {
       mergedPrev.defaultGraceRuns = systemSettings.defaultGraceRuns
     }
     if (subNotifyClean) {
-      mergedPrev.tgBridgeUrl = systemSettings.tgBridgeUrl
-      mergedPrev.hgemeScriptPath = systemSettings.hgemeScriptPath
       mergedPrev.notifyWebhookUrl = systemSettings.notifyWebhookUrl
       mergedPrev.notifyMuseUrl = systemSettings.notifyMuseUrl
       mergedPrev.notifyMuseChatId = systemSettings.notifyMuseChatId
@@ -2146,102 +2139,64 @@ export function SettingsView() {
                 </div>
               </div>
 
-              <div className="soft-card space-y-4 p-5">
+              <div className="soft-card space-y-5 p-6">
                 <div>
-                  <h2 className="text-[15.5px] font-semibold text-foreground">订阅寻源与静默通知</h2>
+                  <h2 className="text-[15.5px] font-semibold text-foreground">消息通知</h2>
                   <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-                    配置腾讯云 TG 搜索桥接、家宽 hgeme 脚本路径与出站静默通知；仅在新集到账、48h 缺集、待裁决、老源失效、凭据告警与反爬熔断 6 类事件触发通知。
+                    在到账、缺集、待确认或凭据异常时发送静默通知
                   </p>
                 </div>
-                <div className="space-y-3">
-                  <div className="text-[13px] font-medium text-foreground">TG 桥接与本地寻源</div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">Telegram 检索服务地址</label>
-                      <KInput className="font-mono text-[12px]" value={tgBridgeUrl} onChange={e => setTgBridgeUrl(e.target.value)} placeholder="http://100.64.0.10:19090" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">TG 桥接密钥（tgBridgeToken）</label>
-                      <KInput
-                        type="password"
-                        value={tgBridgeTokenDraft}
-                        onChange={e => setTgBridgeTokenDraft(e.target.value)}
-                        placeholder={hasTgBridgeToken ? '已配置，留空保持不变' : '留空不校验或首次填写'}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">TG Push 独立密钥（tgIngestSecret）</label>
-                      <KInput
-                        type="password"
-                        value={tgIngestSecretDraft}
-                        onChange={e => setTgIngestSecretDraft(e.target.value)}
-                        placeholder={hasTgIngestSecret ? '已配置，留空保持不变' : '用于 /api/v2/subscriptions/ingest/tg'}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">家宽 hgeme 脚本路径</label>
-                      <KInput className="font-mono text-[12px]" value={hgemeScriptPath} onChange={e => setHgemeScriptPath(e.target.value)} placeholder="/opt/scripts/hgeme_search.py" />
-                    </div>
+                <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <label className="text-[12.5px] font-medium text-foreground/80">Webhook 地址</label>
+                    <KInput className="h-10 rounded-xl font-mono text-[13px]" value={notifyWebhookUrl} onChange={e => setNotifyWebhookUrl(e.target.value)} placeholder="https://api.day.app/... 或其他 JSON POST 地址" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-foreground/80">Muse 推送地址</label>
+                    <KInput className="h-10 rounded-xl font-mono text-[13px]" value={notifyMuseUrl} onChange={e => setNotifyMuseUrl(e.target.value)} placeholder="http://100.64.0.10:8788/api/push" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-foreground/80">Muse 会话 ID</label>
+                    <KInput className="h-10 rounded-xl font-mono text-[13px]" value={notifyMuseChatId} onChange={e => setNotifyMuseChatId(e.target.value)} placeholder="chat_id" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-foreground/80">Telegram Bot 令牌</label>
+                    <KInput
+                      type="password"
+                      className="h-10 rounded-xl"
+                      value={notifyTgBotTokenDraft}
+                      onChange={e => setNotifyTgBotTokenDraft(e.target.value)}
+                      placeholder={hasNotifyTgToken ? '已配置，留空保持不变' : '可选，留空不启用'}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[12.5px] font-medium text-foreground/80">Telegram 会话 ID</label>
+                    <KInput className="h-10 rounded-xl font-mono text-[13px]" value={notifyTgChatId} onChange={e => setNotifyTgChatId(e.target.value)} placeholder="-100xxxxxxxxxx" />
                   </div>
                 </div>
-                <div className="h-px bg-border" />
-                <div className="space-y-3">
-                  <div className="text-[13px] font-medium text-foreground">出站静默通知通道</div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1 sm:col-span-2">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">通用 Webhook 地址（notifyWebhookUrl）</label>
-                      <KInput className="font-mono text-[12px]" value={notifyWebhookUrl} onChange={e => setNotifyWebhookUrl(e.target.value)} placeholder="https://api.day.app/... 或其他 JSON POST 地址" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">Muse 侧聊地址（notifyMuseUrl）</label>
-                      <KInput className="font-mono text-[12px]" value={notifyMuseUrl} onChange={e => setNotifyMuseUrl(e.target.value)} placeholder="http://100.64.0.10:8788/api/push" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">Muse 会话 ID（notifyMuseChatId）</label>
-                      <KInput className="font-mono text-[12px]" value={notifyMuseChatId} onChange={e => setNotifyMuseChatId(e.target.value)} placeholder="chat_id" />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">Telegram Bot Token（notifyTgBotToken）</label>
-                      <KInput
-                        type="password"
-                        value={notifyTgBotTokenDraft}
-                        onChange={e => setNotifyTgBotTokenDraft(e.target.value)}
-                        placeholder={hasNotifyTgToken ? '已配置，留空保持不变' : '可选，留空不启用'}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">Telegram 目标 Chat ID（notifyTgChatId）</label>
-                      <KInput className="font-mono text-[12px]" value={notifyTgChatId} onChange={e => setNotifyTgChatId(e.target.value)} placeholder="-100xxxxxxxxxx" />
-                    </div>
-                  </div>
-                </div>
-                <div className="flex justify-end border-t border-border/70 pt-3">
+                <div className="flex justify-end border-t border-border/70 pt-4">
                   <KButton
                     variant="primary"
                     size="sm"
+                    className="h-9 rounded-xl px-4"
                     disabled={savingSection === 'sub_notify'}
                     onClick={async () => {
                       const checkUrls: Array<[string, string]> = [
-                        ['TG 检索桥接地址', tgBridgeUrl.trim()],
-                        ['通用 Webhook 通知地址', notifyWebhookUrl.trim()],
-                        ['Muse 通知服务地址', notifyMuseUrl.trim()],
+                        ['Webhook 地址', notifyWebhookUrl.trim()],
+                        ['Muse 推送地址', notifyMuseUrl.trim()],
                       ]
                       for (const [label, val] of checkUrls) {
-                        if (val && !/^https?:\/\/\S+$/i.test(val)) {
+                        if (val && !/^https?:\/\/\S+/i.test(val)) {
                           toast.error(`${label} 格式无效，请填写以 http:// 或 https:// 开头的完整地址`)
                           return
                         }
                       }
                       const patch: Record<string, any> = {
-                        tgBridgeUrl: tgBridgeUrl.trim(),
-                        hgemeScriptPath: hgemeScriptPath.trim(),
                         notifyWebhookUrl: notifyWebhookUrl.trim(),
                         notifyMuseUrl: notifyMuseUrl.trim(),
                         notifyMuseChatId: notifyMuseChatId.trim(),
                         notifyTgChatId: notifyTgChatId.trim(),
                       }
-                      if (tgBridgeTokenDraft.trim()) patch.tgBridgeToken = tgBridgeTokenDraft.trim()
-                      if (tgIngestSecretDraft.trim()) patch.tgIngestSecret = tgIngestSecretDraft.trim()
                       if (notifyTgBotTokenDraft.trim()) patch.notifyTgBotToken = notifyTgBotTokenDraft.trim()
                       setSavingSection('sub_notify')
                       try {
@@ -2254,13 +2209,9 @@ export function SettingsView() {
                           forceSyncSysSegRef.current = 'sub_notify'
                           setSystemSettings(merged)
                         }
-                        if (tgBridgeTokenDraft.trim()) setHasTgBridgeToken(true)
-                        if (tgIngestSecretDraft.trim()) setHasTgIngestSecret(true)
                         if (notifyTgBotTokenDraft.trim()) setHasNotifyTgToken(true)
-                        setTgBridgeTokenDraft('')
-                        setTgIngestSecretDraft('')
                         setNotifyTgBotTokenDraft('')
-                        toast.success('订阅寻源与通知设置已保存')
+                        toast.success('通知设置已保存')
                       } catch (e: any) {
                         toast.error(e.message)
                       } finally {
@@ -2268,12 +2219,14 @@ export function SettingsView() {
                       }
                     }}
                   >
-                    {savingSection === 'sub_notify' ? '保存中...' : '保存订阅与通知设置'}
+                    {savingSection === 'sub_notify' ? '保存中...' : '保存通知设置'}
                   </KButton>
                 </div>
               </div>
             </div>
           )}
+
+          {settingsTab === 'subscription' && <SubSettingsPanel />}
 
           {settingsTab === 'backup' && (
             <div className="space-y-4">

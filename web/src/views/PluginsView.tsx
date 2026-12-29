@@ -440,17 +440,9 @@ export function PluginsView() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4 pt-2">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">插件</h1>
-          <p className="mt-0.5 text-[13px] text-muted-foreground">
-            {tab === 'ext'
-              ? `管理 ${extensions.length} 款内置插件（媒体识别增强 + STRM 与同步规则），工作流节点可随时挂载或覆盖`
-              : tab === 'audit'
-                ? '一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件'
-                : '外部工具事件回调与目录映射'}
-          </p>
-        </div>
+        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">插件</h1>
         <KTabs
+          variant="underline"
           layoutId="plugins-main-tabs"
           value={tab}
           onValueChange={setTab}
@@ -464,15 +456,10 @@ export function PluginsView() {
 
       {tab === 'ext' && (
         <div className="space-y-6">
-          <div className="flex items-center gap-2 rounded-xl border border-border bg-subtle px-4 py-2.5 text-[12.5px] text-muted-foreground">
-            <IconInfo className="h-4 w-4 shrink-0 text-muted-foreground" />
-            <span>生效优先级：<strong className="text-foreground">全局插件默认</strong> ＜ <strong className="text-foreground">工作流节点 / 挂件覆盖</strong> ＜ <strong className="text-foreground">单次 Webhook 覆盖</strong>。</span>
-          </div>
-
           <section className="space-y-3">
             <div className="flex items-baseline justify-between gap-2">
               <h2 className="text-[15px] font-semibold text-foreground">媒体识别与增强</h2>
-              <span className="text-[12px] text-muted-foreground num">{mediaPlugins.length} 款 · 巡检与刮削识别统一插件化管理</span>
+              <span className="text-[12.5px] text-muted-foreground num">{mediaPlugins.length}</span>
             </div>
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
               {mediaPlugins.map(renderPluginCard)}
@@ -482,7 +469,7 @@ export function PluginsView() {
           <section className="space-y-3">
             <div className="flex items-baseline justify-between gap-2">
               <h2 className="text-[15px] font-semibold text-foreground">STRM 与同步规则</h2>
-              <span className="text-[12px] text-muted-foreground num">{rulePlugins.length} 款 · 可直接作为节点挂件嵌入工作流</span>
+              <span className="text-[12.5px] text-muted-foreground num">{rulePlugins.length}</span>
             </div>
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
               {rulePlugins.map(renderPluginCard)}

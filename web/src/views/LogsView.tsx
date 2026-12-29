@@ -144,25 +144,22 @@ export function LogsView() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4 pt-2">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">日志</h1>
-          <p className="mt-0.5 text-[13px] text-muted-foreground">运行记录、实时日志、延迟清理复核与操作记录</p>
-        </div>
-        <div className="flex max-w-full min-w-0 items-center gap-2 overflow-x-auto pb-0.5">
+        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">日志</h1>
+        <div className="flex max-w-full min-w-0 items-center gap-3 overflow-x-auto pb-0.5">
           <KTabs
+            variant="underline"
             value={logTab}
             onValueChange={setLogTab}
             items={[
               { value: 'runs', label: '运行记录' },
               { value: 'live', label: '实时日志' },
-              { value: 'cleanup', label: '待清理源文件', count: readyClean },
+              { value: 'cleanup', label: '待清理', count: readyClean },
               { value: 'audit', label: '操作记录' },
             ]}
           />
           {backendOnline && (
-            <KButton variant="outline" size="sm" disabled={tabLoading} onClick={reloadActiveTab} className="shrink-0">
-              <IconRefresh className={cn('h-3.5 w-3.5', tabLoading && 'animate-spin')} />
-              刷新
+            <KButton variant="ghost" size="icon" disabled={tabLoading} title="刷新" aria-label="刷新" onClick={reloadActiveTab} className="shrink-0">
+              <IconRefresh className={cn('h-4 w-4', tabLoading && 'animate-spin')} />
             </KButton>
           )}
         </div>
