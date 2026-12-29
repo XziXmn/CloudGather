@@ -677,16 +677,7 @@ export function SubscriptionsView() {
     <div className="space-y-5">
       {/* Minimal Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">订阅</h1>
-          {subscriptions.length > 0 && (
-            <p className="mt-0.5 text-[13px] text-muted-foreground num">
-              追更中 {stats.airing}
-              {stats.alert > 0 ? ` · 缺集 ${stats.alert}` : ''}
-              {stats.completed > 0 ? ` · 已完结 ${stats.completed}` : ''}
-            </p>
-          )}
-        </div>
+        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">订阅</h1>
         <div className="flex flex-wrap items-center gap-2">
           {subscriptions.length > 0 && (
             <KButton

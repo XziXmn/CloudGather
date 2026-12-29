@@ -3,6 +3,7 @@ import {
   IconArchive,
   IconCopy,
   IconDownload,
+  IconLink,
   IconMonitorPlay,
   IconPlug,
   IconPlus,
@@ -34,6 +35,7 @@ import {
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
 import { SubSettingsPanel } from './subscriptions/SubSettingsPanel'
+import { WebhookSettingsPanel } from './settings/WebhookSettingsPanel'
 
 const SUB_TABS = [
   { id: 'storage', label: '存储管理', Icon: IconStorage },
@@ -41,6 +43,7 @@ const SUB_TABS = [
   { id: 'playback', label: 'STRM 与反代', Icon: IconProxy },
   { id: 'servers', label: '媒体服务器', Icon: IconMonitorPlay },
   { id: 'subscription', label: '订阅与寻源', Icon: IconRadar },
+  { id: 'webhook', label: 'Webhook', Icon: IconLink },
   { id: 'mcp', label: 'MCP', Icon: IconPlug },
   { id: 'general', label: '常规', Icon: IconSliders },
   { id: 'backup', label: '备份与系统', Icon: IconArchive },
@@ -2227,6 +2230,8 @@ export function SettingsView() {
           )}
 
           {settingsTab === 'subscription' && <SubSettingsPanel />}
+
+          {settingsTab === 'webhook' && <WebhookSettingsPanel />}
 
           {settingsTab === 'backup' && (
             <div className="space-y-4">

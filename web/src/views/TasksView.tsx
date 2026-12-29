@@ -3,7 +3,7 @@ import {
   IconArrowLeft,
   IconArrowRight,
   IconCheck,
-  IconChevronRight,
+  IconChevronDown,
   IconCleanup,
   IconComplete,
   IconCover,
@@ -351,15 +351,15 @@ export function TasksView() {
   const [stoppingIds, setStoppingIds] = useState<string[]>([])
   const [togglingIds, setTogglingIds] = useState<string[]>([])
   const [startingIds, setStartingIds] = useState<string[]>([])
-  const [maintBusy, setMaintBusy] = useState<'' | 'reconstruct' | 'subdir' | 'replace'>('')
+  const [maintBusy, setMaintBusy] = useState<'' | 'reconstruct' | 'subdir'>('')
 
   // Centered detail dialog (replaces right-side drawer)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null)
   const [detailTab, setDetailTab] = useState('live')
-  const [inlineTool, setInlineTool] = useState<null | 'subdir' | 'replace'>(null)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [runMenuOpen, setRunMenuOpen] = useState(false)
+  const [subdirDialogOpen, setSubdirDialogOpen] = useState(false)
   const [subdirInput, setSubdirInput] = useState('')
-  const [findAddr, setFindAddr] = useState('')
-  const [repAddr, setRepAddr] = useState('')
 
   const [confirmState, setConfirmState] = useState<null | {
     title: string
@@ -419,10 +419,10 @@ export function TasksView() {
   const openDetail = (id: string) => {
     setDetailTaskId(id)
     setDetailTab('live')
-    setInlineTool(null)
+    setMoreMenuOpen(false)
+    setRunMenuOpen(false)
+    setSubdirDialogOpen(false)
     setSubdirInput('')
-    setFindAddr('')
-    setRepAddr('')
   }
 
   const toggleTask = async (id: string) => {
@@ -577,15 +577,8 @@ export function TasksView() {
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pt-1">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">任务</h1>
-          {counts.all > 0 && (
-            <p className="mt-0.5 text-[13px] text-muted-foreground num">
-              {counts.all} 条任务{counts.running > 0 ? ` · ${counts.running} 运行中` : ''}{counts.error > 0 ? ` · ${counts.error} 异常` : ''}
-            </p>
-          )}
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">任务</h1>
         <KButton variant="primary" onClick={() => openNewTask()}>
           <IconPlus className="h-4 w-4" /> 新建任务
         </KButton>
@@ -906,66 +899,265 @@ export function TasksView() {
         </motion.div>
       )}
 
-      {/* Centered Task Detail Dialog (Replaces right-side drawer) */}
+      {/* Centered Task Detail Dialog */}
       <KDialog
         open={Boolean(detailTask)}
         onOpenChange={v => {
           if (!v) {
             setDetailTaskId(null)
-            setInlineTool(null)
+            setMoreMenuOpen(false)
+            setRunMenuOpen(false)
+            setSubdirDialogOpen(false)
           }
         }}
         title={detailTask?.name || ''}
-        className="!w-[min(640px,calc(100vw-24px))] !h-[min(540px,calc(100dvh-32px))]"
+        className="!w-[min(640px,calc(100vw-24px))] !h-[min(520px,calc(100dvh-32px))]"
         footer={
           detailTask ? (
             <>
-              <KButton
-                variant="outline"
-                onClick={() => {
-                  const target = detailTask
-                  setDetailTaskId(null)
-                  openEditTask(target)
-                }}
-              >
-                编辑配置
-              </KButton>
-              <KButton variant="primary" disabled={stoppingIds.includes(detailTask.id) || startingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
-                {detailTask.status === 'running' ? (
-                  <>
-                    <IconStop className="h-3.5 w-3.5" /> 停止运行
-                  </>
-                ) : detailTask.status === 'queued' ? (
-                  <>
-                    <IconStop className="h-3.5 w-3.5" /> 取消排队
-                  </>
+              <div className="relative flex items-center gap-2">
+                <KButton
+                  variant="outline"
+                  onClick={() => {
+                    setMoreMenuOpen(false)
+                    setRunMenuOpen(false)
+                    const target = detailTask
+                    setDetailTaskId(null)
+                    openEditTask(target)
+                  }}
+                >
+                  编辑配置
+                </KButton>
+                <KButton
+                  variant="ghost"
+                  aria-label="更多操作"
+                  aria-expanded={moreMenuOpen}
+                  onClick={e => {
+                    e.stopPropagation()
+                    setRunMenuOpen(false)
+                    setMoreMenuOpen(v => !v)
+                  }}
+                >
+                  更多 <IconChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                </KButton>
+                {moreMenuOpen && (
+                  <div
+                    role="menu"
+                    onClick={e => e.stopPropagation()}
+                    className="anim-popover absolute bottom-full left-0 z-[120] mb-2 min-w-[180px] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+                  >
+                    {detailTask.steps.includes('strm') && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={maintBusy === 'reconstruct'}
+                          onClick={async () => {
+                            setMoreMenuOpen(false)
+                            if (maintBusy === 'reconstruct') return
+                            if (backendOnline) {
+                              setMaintBusy('reconstruct')
+                              try {
+                                const res = await api.reconstructCache(detailTask.id)
+                                toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 归属索引`)
+                              } catch (e: any) { toast.error(e.message) }
+                              finally { setMaintBusy('') }
+                            } else {
+                              toast.success('已模拟重建 36 条 STRM 归属索引')
+                            }
+                          }}
+                          className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+                        >
+                          {maintBusy === 'reconstruct' ? '重建索引中...' : '重建 STRM 索引'}
+                        </button>
+                        <div className="my-1 h-px bg-border/75" />
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        setConfirmState({
+                          title: '清空输出目录',
+                          desc: '将移除该任务输出目录下的所有生成文件，源盘文件不会受到影响。',
+                          confirmText: '确认清空',
+                          danger: true,
+                          action: async () => {
+                            if (backendOnline) {
+                              try {
+                                const res = await api.clearOutput(detailTask.id)
+                                toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
+                              } catch (e: any) { toast.error(e.message); return false }
+                            } else {
+                              toast.success('已清空任务输出目录')
+                            }
+                          },
+                        })
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] destructive-text transition-colors hover:bg-[hsl(var(--destructive-soft))]"
+                    >
+                      <span>清空输出目录</span>
+                      <IconTrash className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        setConfirmState({
+                          title: `删除任务「${detailTask.name}」`,
+                          desc: '仅删除任务配置，已同步的视频与 STRM 文件会安全保留。',
+                          confirmText: '删除任务',
+                          danger: true,
+                          action: async () => {
+                            let auditId = ''
+                            if (backendOnline) {
+                              try {
+                                const res = await api.deletePipeline(detailTask.id)
+                                auditId = res?.auditId || ''
+                              } catch (e: any) { toast.error(e.message); return false }
+                            }
+                            setTasks(prev => prev.filter(x => x.id !== detailTask.id))
+                            setDetailTaskId(null)
+                            toast.success('已删除任务配置', {
+                              action: auditId
+                                ? {
+                                    label: '一键撤销',
+                                    onClick: () => {
+                                      void (async () => {
+                                        try {
+                                          await api.undoAudit(auditId)
+                                          const boot = await api.bootstrap().catch(() => null)
+                                          if (boot && Array.isArray(boot.runs)) setRuns(boot.runs)
+                                          if (boot && Array.isArray(boot.pipelines)) {
+                                            const nextRuns = Array.isArray(boot.runs) ? boot.runs : runsRef.current
+                                            setTasks(hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns))
+                                          }
+                                          if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
+                                          toast.success('已撤销任务删除')
+                                        } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
+                                      })()
+                                    },
+                                  }
+                                : undefined,
+                            })
+                          },
+                        })
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] destructive-text transition-colors hover:bg-[hsl(var(--destructive-soft))]"
+                    >
+                      <span>删除任务</span>
+                      <IconTrash className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="relative flex items-center gap-1.5">
+                {detailTask.status === 'running' || detailTask.status === 'queued' ? (
+                  <KButton variant="primary" disabled={stoppingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
+                    <IconStop className="h-3.5 w-3.5" /> {detailTask.status === 'running' ? '停止运行' : '取消排队'}
+                  </KButton>
                 ) : (
                   <>
-                    <IconPlay className="h-3.5 w-3.5" /> 立即运行
+                    <KButton variant="primary" disabled={startingIds.includes(detailTask.id)} onClick={() => { setRunMenuOpen(false); toggleRun(detailTask.id) }}>
+                      <IconPlay className="h-3.5 w-3.5" /> 立即运行
+                    </KButton>
+                    <KButton
+                      variant="outline"
+                      size="icon"
+                      className="h-9 w-9"
+                      aria-label="更多运行方式"
+                      aria-expanded={runMenuOpen}
+                      onClick={e => {
+                        e.stopPropagation()
+                        setMoreMenuOpen(false)
+                        setRunMenuOpen(v => !v)
+                      }}
+                    >
+                      <IconChevronDown className="h-4 w-4" />
+                    </KButton>
+                    {runMenuOpen && (
+                      <div
+                        role="menu"
+                        onClick={e => e.stopPropagation()}
+                        className="anim-popover absolute bottom-full right-0 z-[120] mb-2 min-w-[172px] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setRunMenuOpen(false)
+                            setSubdirInput('')
+                            setSubdirDialogOpen(true)
+                          }}
+                          className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
+                        >
+                          运行指定子目录
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setRunMenuOpen(false)
+                            setConfirmState({
+                              title: '强制覆盖重新运行',
+                              desc: `将忽略已有记录，重新处理并覆盖「${detailTask.name}」的全部目标文件，确定继续吗？`,
+                              confirmText: '确认运行',
+                              danger: true,
+                              action: async () => {
+                                if (backendOnline) {
+                                  try {
+                                    const rec = await api.runPipeline(detailTask.id, { forceOverwrite: true })
+                                    const isQueued = applyRunTriggerResult(detailTask.id, rec, '正在强制覆盖扫描...')
+                                    toast.success(isQueued ? `已加入排队队列「${detailTask.name}」（强制覆盖）` : `已触发「${detailTask.name}」强制覆盖重新运行`)
+                                  } catch (e: any) { toast.error(e.message); return false }
+                                } else {
+                                  toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
+                                }
+                              },
+                            })
+                          }}
+                          className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
+                        >
+                          强制覆盖重新运行
+                        </button>
+                      </div>
+                    )}
                   </>
                 )}
-              </KButton>
+              </div>
             </>
           ) : undefined
         }
       >
         {detailTask && (
-          <div className="flex min-h-0 flex-1 flex-col">
-            <div className="shrink-0 border-b border-border px-5 py-3">
+          <div
+            className="flex min-h-0 flex-1 flex-col"
+            onClick={() => {
+              if (moreMenuOpen) setMoreMenuOpen(false)
+              if (runMenuOpen) setRunMenuOpen(false)
+            }}
+          >
+            <div className="shrink-0 px-6 pt-4">
               <KTabs
+                variant="underline"
                 layoutId="detail-dlg-thumb"
                 value={detailTab}
-                onValueChange={v => { setDetailTab(v); setInlineTool(null) }}
-                fullWidth
+                onValueChange={v => {
+                  setDetailTab(v)
+                  setMoreMenuOpen(false)
+                  setRunMenuOpen(false)
+                }}
                 items={[
                   { value: 'live', label: '动态' },
-                  { value: 'overview', label: '配置概览' },
-                  { value: 'maintain', label: '维护操作' },
+                  { value: 'overview', label: '配置' },
                 ]}
               />
             </div>
 
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
               {detailTab === 'live' && (
                 <>
                   <div className="space-y-3 rounded-xl border border-border bg-subtle p-4">
@@ -993,7 +1185,7 @@ export function TasksView() {
                         </div>
                       ))}
                       {liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).length === 0 && (
-                        <div className="py-3 text-center font-sans text-[12.5px] text-muted-foreground">暂无该任务的近期执行日志</div>
+                        <div className="py-3 text-center font-sans text-[12.5px] text-muted-foreground">暂无执行日志</div>
                       )}
                     </div>
                   </div>
@@ -1003,7 +1195,7 @@ export function TasksView() {
               {detailTab === 'overview' && (
                 <div className="space-y-3 text-[13px]">
                   <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
-                    <div className="text-[12px] font-medium text-muted-foreground">已启用的执行模块</div>
+                    <div className="text-[12px] font-medium text-muted-foreground">执行模块</div>
                     <StepChain steps={detailTask.steps} modules={detailTask.modules} workflowNodes={detailTask.workflow?.nodes} />
                   </div>
                   <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
@@ -1014,7 +1206,7 @@ export function TasksView() {
                         <>
                           <div className="break-all">来源：{flowText(ep.srcStorage, ep.srcPath)}</div>
                           {!detailTask.workflow?.nodes?.length && detailTask.steps.includes('backup') && detailTask.steps.includes('strm') && (
-                            <div className="break-all">中转云盘：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
+                            <div className="break-all">中转：{flowText(detailTask.midStorage, detailTask.midPath)}</div>
                           )}
                           <div className="break-all">目标：{flowText(ep.dstStorage, ep.dstPath)}</div>
                         </>
@@ -1030,261 +1222,70 @@ export function TasksView() {
                       <div className="mt-0.5 font-medium">{detailTask.scheduleText}</div>
                     </div>
                     <div className="rounded-xl border border-border bg-subtle p-3.5">
-                      <div className="text-[12px] text-muted-foreground">防掉盘与防误删</div>
+                      <div className="text-[12px] text-muted-foreground">保护策略</div>
                       <div className="mt-0.5 font-medium num">
                         {detailTask.mountCheck ? '防掉盘已开' : '防掉盘未开'} · 最大删比例{' '}
                         {detailTask.safety.override
                           ? `${detailTask.safety.maxDeletePct}%`
-                          : `${systemSettings.defaultMaxDeletePct ?? 30}%（全局）`}
+                          : `${systemSettings.defaultMaxDeletePct ?? 30}%`}
                       </div>
                     </div>
-                  </div>
-                </div>
-              )}
-
-              {detailTab === 'maintain' && !inlineTool && (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setInlineTool('subdir')}
-                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
-                  >
-                    <span>仅运行指定子目录</span>
-                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInlineTool('replace')}
-                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
-                  >
-                    <span>STRM 内容替换</span>
-                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setConfirmState({
-                        title: '强制覆盖重新运行',
-                        desc: `将忽略已有记录，重新处理并覆盖「${detailTask.name}」的全部目标文件，确定继续吗？`,
-                        confirmText: '确认运行',
-                        danger: true,
-                        action: async () => {
-                          if (backendOnline) {
-                            try {
-                              const rec = await api.runPipeline(detailTask.id, { forceOverwrite: true })
-                              const isQueued = applyRunTriggerResult(detailTask.id, rec, '正在强制覆盖扫描...')
-                              toast.success(isQueued ? `已加入排队队列「${detailTask.name}」（强制覆盖）` : `已触发「${detailTask.name}」强制覆盖重新运行`)
-                            } catch (e: any) { toast.error(e.message); return false }
-                          } else {
-                            toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
-                          }
-                        },
-                      })
-                    }
-                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle"
-                  >
-                    <span>强制覆盖重新运行</span>
-                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={maintBusy === 'reconstruct'}
-                    onClick={async () => {
-                      if (maintBusy === 'reconstruct') return
-                      if (backendOnline) {
-                        setMaintBusy('reconstruct')
-                        try {
-                          const res = await api.reconstructCache(detailTask.id)
-                          toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 归属索引`)
-                        } catch (e: any) { toast.error(e.message) }
-                        finally { setMaintBusy('') }
-                      } else {
-                        toast.success('已模拟重建 36 条 STRM 归属索引')
-                      }
-                    }}
-                    className="pressable flex h-11 w-full items-center justify-between rounded-xl border border-border bg-card px-4 text-[13.5px] font-medium text-foreground hover:bg-subtle disabled:opacity-60"
-                  >
-                    <span>{maintBusy === 'reconstruct' ? '重建索引中...' : '重建 STRM 归属索引'}</span>
-                    <IconChevronRight className="h-4 w-4 text-muted-foreground" />
-                  </button>
-                  <div className="my-2 h-px bg-border" />
-                  <KButton
-                    variant="dangerSoft"
-                    className="w-full justify-between px-4"
-                    onClick={() =>
-                      setConfirmState({
-                        title: '清空输出目录',
-                        desc: '将移除该任务输出目录下的所有生成文件，源盘文件不会受到影响。',
-                        confirmText: '确认清空',
-                        danger: true,
-                        action: async () => {
-                          if (backendOnline) {
-                            try {
-                              const res = await api.clearOutput(detailTask.id)
-                              toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
-                            } catch (e: any) { toast.error(e.message); return false }
-                          } else {
-                            toast.success('已清空任务输出目录')
-                          }
-                        },
-                      })
-                    }
-                  >
-                    <span>清空输出目录</span>
-                    <IconTrash className="h-4 w-4" />
-                  </KButton>
-                  <KButton
-                    variant="ghost"
-                    className="w-full justify-between px-4 destructive-text"
-                    onClick={() =>
-                      setConfirmState({
-                        title: `删除任务「${detailTask.name}」`,
-                        desc: '仅删除任务配置，已同步的视频与 STRM 文件会安全保留。',
-                        confirmText: '删除任务',
-                        danger: true,
-                        action: async () => {
-                          let auditId = ''
-                          if (backendOnline) {
-                            try {
-                              const res = await api.deletePipeline(detailTask.id)
-                              auditId = res?.auditId || ''
-                            } catch (e: any) { toast.error(e.message); return false }
-                          }
-                          setTasks(prev => prev.filter(x => x.id !== detailTask.id))
-                          setDetailTaskId(null)
-                          toast.success('已删除任务配置', {
-                            action: auditId
-                              ? {
-                                  label: '一键撤销',
-                                  onClick: () => {
-                                    void (async () => {
-                                      try {
-                                        await api.undoAudit(auditId)
-                                        const boot = await api.bootstrap().catch(() => null)
-                                        if (boot && Array.isArray(boot.runs)) setRuns(boot.runs)
-                                        if (boot && Array.isArray(boot.pipelines)) {
-                                          const nextRuns = Array.isArray(boot.runs) ? boot.runs : runsRef.current
-                                          setTasks(hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns))
-                                        }
-                                        if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
-                                        toast.success('已撤销任务删除')
-                                      } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
-                                    })()
-                                  },
-                                }
-                              : undefined,
-                          })
-                        },
-                      })
-                    }
-                  >
-                    <span>删除此任务（保留已同步文件）</span>
-                    <IconTrash className="h-4 w-4" />
-                  </KButton>
-                </div>
-              )}
-
-              {detailTab === 'maintain' && inlineTool === 'subdir' && (
-                <div className="space-y-3">
-                  <KButton variant="outline" size="sm" onClick={() => setInlineTool(null)}>
-                    <IconArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
-                  </KButton>
-                  <p className="text-[13px] text-muted-foreground">只扫描刚更新的某部剧或文件夹，避免全盘遍历。</p>
-                  <KInput className="font-mono text-[12.5px]" placeholder="相对子目录路径，例如：2026新番/葬送的芙莉莲" value={subdirInput} onChange={e => setSubdirInput(e.target.value)} />
-                  <div className="flex justify-end">
-                    <KButton
-                      variant="primary"
-                      disabled={maintBusy === 'subdir'}
-                      onClick={async () => {
-                        if (maintBusy === 'subdir') return
-                        const sub = subdirInput.trim()
-                        if (!sub) { toast.error('请先填写子目录路径'); return }
-                        setMaintBusy('subdir')
-                        try {
-                          if (backendOnline) {
-                            const rec = await api.runPipeline(detailTask.id, { subpath: sub })
-                            const isQueued = applyRunTriggerResult(detailTask.id, rec, `正在扫描子目录 ${sub}...`)
-                            toast.success(isQueued ? `已加入排队队列（子目录「${sub}」）` : `已针对子目录「${sub}」启动增量运行`)
-                          } else {
-                            toast.success(`已针对子目录「${sub}」启动增量运行`)
-                          }
-                          setInlineTool(null)
-                        } catch (e: any) { toast.error(e.message) }
-                        finally { setMaintBusy('') }
-                      }}
-                    >
-                      {maintBusy === 'subdir' ? '启动中...' : '立即运行此目录'}
-                    </KButton>
-                  </div>
-                </div>
-              )}
-
-              {detailTab === 'maintain' && inlineTool === 'replace' && (
-                <div className="space-y-3">
-                  <KButton variant="outline" size="sm" onClick={() => setInlineTool(null)}>
-                    <IconArrowLeft className="h-3.5 w-3.5" /> 返回维护操作
-                  </KButton>
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">查找旧域名或前缀</label>
-                    <KInput className="font-mono text-[12.5px]" placeholder="例如：http://192.168.1.10:8086" value={findAddr} onChange={e => setFindAddr(e.target.value)} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12.5px] font-medium text-muted-foreground">替换为新地址</label>
-                    <KInput className="font-mono text-[12.5px]" placeholder="例如：https://media.example.com" value={repAddr} onChange={e => setRepAddr(e.target.value)} />
-                  </div>
-                  <div className="rounded-lg border border-border bg-subtle px-3 py-2 text-[12.5px] text-muted-foreground">
-                    将扫描该任务输出目录下全部 .strm 文件并替换匹配内容（执行后可在「操作记录」一键撤销）。
-                  </div>
-                  <div className="flex justify-end">
-                    <KButton
-                      variant="primary"
-                      disabled={maintBusy === 'replace'}
-                      onClick={async () => {
-                        if (maintBusy === 'replace') return
-                        if (!findAddr.trim()) { toast.error('请填写需要查找的旧内容'); return }
-                        if (backendOnline) {
-                          setMaintBusy('replace')
-                          try {
-                            const res = await api.replaceStrm(detailTask.id, findAddr, repAddr)
-                            const auditId = res?.auditId || ''
-                            setFindAddr('')
-                            setRepAddr('')
-                            setInlineTool(null)
-                            toast.success(`已替换 ${res.replaced ?? 0} 个 STRM 链接内容`, {
-                              action: auditId
-                                ? {
-                                    label: '一键撤销',
-                                    onClick: () => {
-                                      void (async () => {
-                                        try {
-                                          await api.undoAudit(auditId)
-                                          const boot = await api.bootstrap().catch(() => null)
-                                          if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
-                                          toast.success('已撤销 STRM 内容替换')
-                                        } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
-                                      })()
-                                    },
-                                  }
-                                : undefined,
-                            })
-                          } catch (e: any) { toast.error(e.message) }
-                          finally { setMaintBusy('') }
-                        } else {
-                          setFindAddr('')
-                          setRepAddr('')
-                          setInlineTool(null)
-                          toast.success('已替换 36 个 STRM 链接内容')
-                        }
-                      }}
-                    >
-                      {maintBusy === 'replace' ? '替换中...' : '确认替换'}
-                    </KButton>
                   </div>
                 </div>
               )}
             </div>
           </div>
         )}
+      </KDialog>
+
+      {/* Run Specific Subdirectory Dialog */}
+      <KDialog
+        open={subdirDialogOpen && Boolean(detailTask)}
+        onOpenChange={v => { if (!v && maintBusy !== 'subdir') setSubdirDialogOpen(false) }}
+        title="运行指定子目录"
+        className="!w-[min(440px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span />
+            <div className="flex gap-2">
+              <KButton variant="outline" disabled={maintBusy === 'subdir'} onClick={() => setSubdirDialogOpen(false)}>取消</KButton>
+              <KButton
+                variant="primary"
+                disabled={maintBusy === 'subdir'}
+                onClick={async () => {
+                  if (!detailTask || maintBusy === 'subdir') return
+                  const sub = subdirInput.trim()
+                  if (!sub) { toast.error('请先填写子目录路径'); return }
+                  setMaintBusy('subdir')
+                  try {
+                    if (backendOnline) {
+                      const rec = await api.runPipeline(detailTask.id, { subpath: sub })
+                      const isQueued = applyRunTriggerResult(detailTask.id, rec, `正在扫描子目录 ${sub}...`)
+                      toast.success(isQueued ? `已加入排队队列（子目录「${sub}」）` : `已针对子目录「${sub}」启动增量运行`)
+                    } else {
+                      toast.success(`已针对子目录「${sub}」启动增量运行`)
+                    }
+                    setSubdirDialogOpen(false)
+                  } catch (e: any) { toast.error(e.message) }
+                  finally { setMaintBusy('') }
+                }}
+              >
+                {maintBusy === 'subdir' ? '启动中...' : '立即运行'}
+              </KButton>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3 p-5">
+          <p className="text-[13px] text-muted-foreground">只扫描指定文件夹，避免全盘遍历</p>
+          <KInput
+            autoFocus
+            className="h-10 rounded-xl font-mono text-[12.5px]"
+            placeholder="例如：2026新番/葬送的芙莉莲"
+            value={subdirInput}
+            onChange={e => setSubdirInput(e.target.value)}
+          />
+        </div>
       </KDialog>
 
       <ConfirmModal
