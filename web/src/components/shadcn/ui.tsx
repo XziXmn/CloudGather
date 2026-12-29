@@ -214,6 +214,7 @@ export function ShTabs({
   onValueChange,
   items,
   fullWidth,
+  variant = 'pill',
   className,
   layoutId,
 }: {
@@ -221,11 +222,78 @@ export function ShTabs({
   onValueChange: (v: string) => void
   items: Array<{ value: string; label: string; count?: number }>
   fullWidth?: boolean
+  variant?: 'pill' | 'underline'
   className?: string
   layoutId?: string
 }) {
   const autoId = useId()
   const pillId = layoutId || `seg-thumb-${autoId}`
+
+  if (variant === 'underline') {
+    return (
+      <div
+        role="tablist"
+        className={cn(
+          'flex items-center gap-7 border-b border-border/75',
+          fullWidth && 'grid w-full gap-0',
+          className,
+        )}
+        style={fullWidth ? { gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` } : undefined}
+      >
+        {items.map((it, idx) => {
+          const active = value === it.value
+          const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+            let nextIdx = -1
+            if (e.key === 'ArrowRight') nextIdx = (idx + 1) % items.length
+            else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + items.length) % items.length
+            else if (e.key === 'Home') nextIdx = 0
+            else if (e.key === 'End') nextIdx = items.length - 1
+            if (nextIdx >= 0) {
+              e.preventDefault()
+              onValueChange(items[nextIdx].value)
+              const list = e.currentTarget.closest('[role="tablist"]')
+              const tabs = list?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+              tabs?.[nextIdx]?.focus()
+            }
+          }
+          return (
+            <button
+              key={it.value}
+              type="button"
+              role="tab"
+              tabIndex={active ? 0 : -1}
+              aria-selected={active}
+              onKeyDown={handleKeyDown}
+              onClick={() => onValueChange(it.value)}
+              className={cn(
+                'relative inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap pb-2.5 text-[14px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                active ? 'primary-text' : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <span>{it.label}</span>
+              {it.count !== undefined && (
+                <span
+                  className={cn(
+                    'text-[12px] num transition-colors duration-150',
+                    active ? 'primary-text opacity-85' : 'text-muted-foreground/75',
+                  )}
+                >
+                  {it.count}
+                </span>
+              )}
+              {active && (
+                <motion.span
+                  layoutId={pillId}
+                  transition={{ type: 'spring', duration: 0.3, bounce: 0.12 }}
+                  className="absolute inset-x-0 -bottom-px h-[2px] rounded-full bg-primary"
+                />
+              )}
+            </button>
+          )
+        })}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -297,6 +365,7 @@ export function ShDialog({
   open,
   onOpenChange,
   title,
+  subtitle,
   children,
   footer,
   className,
@@ -304,6 +373,7 @@ export function ShDialog({
   open: boolean
   onOpenChange: (v: boolean) => void
   title: string
+  subtitle?: string
   children: React.ReactNode
   footer?: React.ReactNode
   className?: string
@@ -328,10 +398,15 @@ export function ShDialog({
             className,
           )}
         >
-          <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border px-5">
-            <DialogPrimitive.Title className="min-w-0 truncate text-[15.5px] font-semibold text-foreground">
-              {title}
-            </DialogPrimitive.Title>
+          <div className={cn('flex shrink-0 items-center justify-between gap-3 border-b border-border/80 px-6', subtitle ? 'py-4' : 'h-[56px]')}>
+            <div className="min-w-0 flex-1">
+              <DialogPrimitive.Title className="min-w-0 truncate text-[16px] font-semibold leading-snug text-foreground">
+                {title}
+              </DialogPrimitive.Title>
+              {subtitle && (
+                <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground">{subtitle}</p>
+              )}
+            </div>
             <DialogPrimitive.Close
               aria-label="关闭弹窗"
               className="pressable grid h-8 w-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
@@ -341,7 +416,7 @@ export function ShDialog({
           </div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
           {footer && (
-            <div className="flex min-h-[56px] shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border bg-card px-5 py-2.5">
+            <div className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-card px-6 py-3.5">
               {footer}
             </div>
           )}

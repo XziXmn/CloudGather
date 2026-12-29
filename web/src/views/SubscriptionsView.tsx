@@ -749,7 +749,7 @@ export function SubscriptionsView() {
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-foreground">订阅</h1>
           <p className="mt-0.5 text-[13px] text-muted-foreground num">
-            仅限云盘转存 / 离线 / 秒传三通道 · 追更中 {stats.airing} · 缺集告警 {stats.alert} · 已完结 {stats.completed}
+            追更中 {stats.airing} · 缺集告警 {stats.alert} · 已完结 {stats.completed}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -1276,6 +1276,11 @@ export function SubscriptionsView() {
           if (!v) closeDetail()
         }}
         title={detailData?.subscription.title || '订阅详情'}
+        subtitle={
+          detailData
+            ? `${MEDIA_TYPE_LABEL[detailData.subscription.mediaType] || detailData.subscription.mediaType} · S${String(detailData.subscription.seasonNum || 1).padStart(2, '0')} · ${storageName(detailData.subscription.primaryStorageId)} ${detailData.subscription.primaryDstPath}`
+            : undefined
+        }
         className="!w-[min(820px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-44px))]"
         footer={
           detailData ? (
@@ -1299,18 +1304,10 @@ export function SubscriptionsView() {
         }
       >
         {detailData && (
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-muted-foreground">
-              <span className="truncate">
-                {MEDIA_TYPE_LABEL[detailData.subscription.mediaType] || detailData.subscription.mediaType} · S{String(detailData.subscription.seasonNum || 1).padStart(2, '0')} · {storageName(detailData.subscription.primaryStorageId)} {detailData.subscription.primaryDstPath}
-              </span>
-              <span className="rounded bg-subtle px-2 py-0.5 text-[11.5px] text-foreground">
-                {WINDOW_STATE_LABEL[detailData.subscription.windowState] || detailData.subscription.windowState}
-              </span>
-            </div>
-
-            <div className="max-w-full overflow-x-auto pb-0.5">
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
+            <div className="flex items-end justify-between gap-3 overflow-x-auto">
               <KTabs
+                variant="underline"
                 value={detailTab}
                 onValueChange={v => setDetailTab(v as 'episodes' | 'candidates' | 'sources' | 'offline')}
                 layoutId="sub-detail-tabs"
@@ -1321,6 +1318,9 @@ export function SubscriptionsView() {
                   { value: 'offline', label: '关联离线', count: detailData.offlineJobs.length },
                 ]}
               />
+              <span className="mb-2 shrink-0 rounded-md bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-muted-foreground">
+                {WINDOW_STATE_LABEL[detailData.subscription.windowState] || detailData.subscription.windowState}
+              </span>
             </div>
 
             {detailLoading && <div className="text-center text-[12.5px] text-muted-foreground">正在同步最新数据...</div>}

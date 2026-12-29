@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { IconSliders, IconSearch } from '@/components/icons/AppIcons'
-import { KButton, KCheckbox, KDialog, KInput, KSelect, KTabs, SwitchRow } from '@/components/kit/KitPrimitives'
+import { KButton, KCheckbox, KDialog, KInput, KSelect, KSwitch, KTabs } from '@/components/kit/KitPrimitives'
 import {
   api,
   type DefaultSubscribeConfig,
@@ -12,6 +12,7 @@ import {
   type TMDBEpisodeGroupItem,
 } from '@/lib/api'
 import type { StorageConn, TaskItem } from '@/data/store'
+import { cn } from '@/lib/utils'
 import {
   EFFECT_OPTIONS,
   MEDIA_TYPE_LABEL,
@@ -21,6 +22,92 @@ import {
   makeEmptySubForm,
   type SubFormState,
 } from './constants'
+
+const FIELD_CLS = 'h-10 rounded-xl'
+
+function FormField({
+  label,
+  hint,
+  action,
+  className,
+  children,
+}: {
+  label: string
+  hint?: string
+  action?: React.ReactNode
+  className?: string
+  children: React.ReactNode
+}) {
+  return (
+    <div className={cn('min-w-0 space-y-1.5', className)}>
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-[12.5px] font-medium text-foreground/80">{label}</label>
+        {action}
+      </div>
+      {children}
+      {hint && <p className="text-[11.5px] leading-relaxed text-muted-foreground/75">{hint}</p>}
+    </div>
+  )
+}
+
+function FormToggle({
+  title,
+  desc,
+  checked,
+  onCheckedChange,
+}: {
+  title: string
+  desc?: string
+  checked: boolean
+  onCheckedChange: (v: boolean) => void
+}) {
+  return (
+    <div className="flex items-start gap-3 py-0.5">
+      <div className="shrink-0 pt-0.5">
+        <KSwitch checked={checked} onCheckedChange={onCheckedChange} aria-label={title} />
+      </div>
+      <div className="min-w-0">
+        <div className="text-[13.5px] font-medium leading-snug text-foreground">{title}</div>
+        {desc && <p className="mt-0.5 text-[11.5px] leading-relaxed text-muted-foreground/75">{desc}</p>}
+      </div>
+    </div>
+  )
+}
+
+function ChipOption({
+  active,
+  label,
+  badge,
+  badgeTone,
+  onClick,
+}: {
+  active: boolean
+  label: string
+  badge?: string
+  badgeTone?: 'primary' | 'success'
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={cn(
+        'pressable inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+        active
+          ? 'border-primary/65 bg-primary-soft primary-text'
+          : 'border-border bg-card text-foreground/80 hover:border-foreground/20 hover:bg-subtle',
+      )}
+    >
+      <span>{label}</span>
+      {badge && (
+        <span className={cn('text-[10.5px]', badgeTone === 'success' ? 'success-text' : 'primary-text opacity-85')}>
+          {badge}
+        </span>
+      )}
+    </button>
+  )
+}
 
 export function SubEditDialog({
   open,
@@ -218,6 +305,53 @@ export function SubEditDialog({
   }
 
   const isDefault = mode === 'default'
+  const dialogSubtitle = isDefault
+    ? '新建对应类型订阅时自动应用以下配置'
+    : form.id && form.title
+      ? `${form.title}${form.mediaType !== 'movie' && form.seasonNum ? ` S${String(form.seasonNum).padStart(2, '0')}` : ''}`
+      : undefined
+
+  const handleMediaTypeChange = (v: string) => {
+    if (mode === 'subscription' && !form.id) {
+      setForm(f => {
+        const prevTpl = prevTemplateRef.current || applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[f.mediaType], f.mediaType)
+        const nextTpl = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[v], v)
+        const tplKeys: Array<keyof SubFormState> = [
+          'primaryStorageId',
+          'primaryDstPath',
+          'secondaryStorageId',
+          'secondaryDstPath',
+          'routingPolicy',
+          'linkedPipelineId',
+          'autoMode',
+          'zhOnly',
+          'minQuality',
+          'minSeeds',
+          'quality',
+          'resolution',
+          'effect',
+          'includeRegex',
+          'excludeRegex',
+          'filterGroupIds',
+          'customWords',
+          'sourceSites',
+          'searchIntervalHours',
+          'allowUpgrade',
+          'bestVersionFull',
+        ]
+        const patched: SubFormState = { ...f, mediaType: v }
+        for (const k of tplKeys) {
+          if (JSON.stringify(f[k]) === JSON.stringify(prevTpl[k])) {
+            ;(patched as any)[k] = nextTpl[k]
+          }
+        }
+        prevTemplateRef.current = nextTpl
+        return patched
+      })
+    } else {
+      setForm(f => ({ ...f, mediaType: v }))
+    }
+  }
 
   return (
     <KDialog
@@ -226,21 +360,22 @@ export function SubEditDialog({
         if (!v && (saving || savingDef)) return
         onOpenChange(v)
       }}
-      title={isDefault ? '默认订阅规则模板' : form.id ? '编辑连载订阅' : '新建连载订阅'}
-      className="!w-[min(700px,calc(100vw-24px))] sm:h-[min(720px,calc(100vh-44px))]"
+      title={isDefault ? '默认订阅规则' : form.id ? '编辑订阅' : '新建订阅'}
+      subtitle={dialogSubtitle}
+      className="!w-[min(740px,calc(100vw-24px))] sm:h-[min(740px,calc(100vh-40px))]"
       footer={
         <>
-          <KButton variant="outline" size="sm" onClick={onOpenRuleGroups}>
+          <KButton variant="ghost" size="sm" onClick={onOpenRuleGroups}>
             <IconSliders className="h-3.5 w-3.5" /> 管理规则组
           </KButton>
-          <div className="flex gap-2">
-            <KButton variant="outline" disabled={saving || savingDef} onClick={() => onOpenChange(false)}>取消</KButton>
+          <div className="flex items-center gap-2.5">
+            <KButton variant="outline" className="h-9 rounded-xl px-4" disabled={saving || savingDef} onClick={() => onOpenChange(false)}>取消</KButton>
             {isDefault ? (
-              <KButton variant="primary" disabled={savingDef} onClick={() => void handleConfirmDefault()}>
+              <KButton variant="primary" className="h-9 rounded-xl px-5" disabled={savingDef} onClick={() => void handleConfirmDefault()}>
                 {savingDef ? '保存中...' : `保存${MEDIA_TYPE_LABEL[defType]}默认规则`}
               </KButton>
             ) : (
-              <KButton variant="primary" disabled={saving} onClick={() => void onSave()}>
+              <KButton variant="primary" className="h-9 rounded-xl px-5" disabled={saving} onClick={() => void onSave()}>
                 {saving ? '保存中...' : '保存订阅'}
               </KButton>
             )}
@@ -248,10 +383,10 @@ export function SubEditDialog({
         </>
       }
     >
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 [scrollbar-gutter:stable]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
         {isDefault && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-subtle/40 px-3.5 py-2.5">
-            <span className="text-[12.5px] text-muted-foreground">新建该类型订阅时自动应用以下默认值（仅限云盘转存/离线/秒传）</span>
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[12.5px] text-muted-foreground">选择默认模板类型</span>
             <KTabs
               value={defType}
               onValueChange={v => setDefType(v as 'tv' | 'anime' | 'variety' | 'movie')}
@@ -267,32 +402,42 @@ export function SubEditDialog({
         )}
 
         <KTabs
+          variant="underline"
           value={tab}
           onValueChange={v => setTab(v as 'basic' | 'filter')}
           layoutId="sub-edit-tabs"
-          fullWidth
           items={[
-            { value: 'basic', label: '基础与云盘路由' },
-            { value: 'filter', label: '筛选、规则组与站点' },
+            { value: 'basic', label: '基础' },
+            { value: 'filter', label: '进阶' },
           ]}
         />
 
         {tab === 'basic' && (
-          <div className="space-y-4">
+          <div className="mt-6 space-y-6">
             {!isDefault && (
               <>
-                <div className="flex flex-wrap items-end gap-2">
-                  <div className="min-w-[200px] flex-1 space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">剧名 / 片名 *</label>
-                    <KInput value={form.title} onChange={e => setForm(f => ({ ...f, title: e.target.value }))} placeholder="例如：葬送的芙莉莲 / 庆余年" />
+                <FormField label="片名" hint="输入剧名或片名，可点击右侧匹配元数据">
+                  <div className="flex items-center gap-2.5">
+                    <KInput
+                      className={cn(FIELD_CLS, 'min-w-0 flex-1')}
+                      value={form.title}
+                      onChange={e => setForm(f => ({ ...f, title: e.target.value }))}
+                      placeholder="例如：葬送的芙莉莲 / 庆余年"
+                    />
+                    <KButton
+                      variant="outline"
+                      className="h-10 shrink-0 rounded-xl px-4"
+                      aria-label="匹配 TMDB/Bangumi"
+                      disabled={identifyBusy}
+                      onClick={() => void handleIdentify()}
+                    >
+                      <IconSearch className="h-4 w-4" /> {identifyBusy ? '匹配中...' : '匹配'}
+                    </KButton>
                   </div>
-                  <KButton variant="outline" size="sm" disabled={identifyBusy} onClick={() => void handleIdentify()}>
-                    <IconSearch className="h-3.5 w-3.5" /> {identifyBusy ? '识别中...' : '匹配 TMDB/BGM'}
-                  </KButton>
-                </div>
+                </FormField>
 
                 {identifyResults.length > 0 && (
-                  <div className="max-h-40 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-subtle/40 text-[12px]">
+                  <div className="-mt-3 max-h-44 divide-y divide-border/70 overflow-y-auto rounded-xl border border-border bg-subtle/40 text-[12.5px]">
                     {identifyResults.slice(0, 5).map((r, i) => (
                       <button
                         key={i}
@@ -311,7 +456,7 @@ export function SubEditDialog({
                           }))
                           setIdentifyResults([])
                         }}
-                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-card"
+                        className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-card"
                       >
                         <span className="truncate font-medium text-foreground">{r.title}</span>
                         <span className="shrink-0 text-muted-foreground num">{r.year} · {r.rating || r.provider}</span>
@@ -320,102 +465,45 @@ export function SubEditDialog({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">类型</label>
-                    <KSelect
-                      aria-label="类型"
-                      value={form.mediaType}
-                      onValueChange={v => {
-                        if (mode === 'subscription' && !form.id) {
-                          setForm(f => {
-                            const prevTpl = prevTemplateRef.current || applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[f.mediaType], f.mediaType)
-                            const nextTpl = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[v], v)
-                            const tplKeys: Array<keyof SubFormState> = [
-                              'primaryStorageId',
-                              'primaryDstPath',
-                              'secondaryStorageId',
-                              'secondaryDstPath',
-                              'routingPolicy',
-                              'linkedPipelineId',
-                              'autoMode',
-                              'zhOnly',
-                              'minQuality',
-                              'minSeeds',
-                              'quality',
-                              'resolution',
-                              'effect',
-                              'includeRegex',
-                              'excludeRegex',
-                              'filterGroupIds',
-                              'customWords',
-                              'sourceSites',
-                              'searchIntervalHours',
-                              'allowUpgrade',
-                              'bestVersionFull',
-                            ]
-                            const patched: SubFormState = { ...f, mediaType: v }
-                            for (const k of tplKeys) {
-                              if (JSON.stringify(f[k]) === JSON.stringify(prevTpl[k])) {
-                                ;(patched as any)[k] = nextTpl[k]
-                              }
-                            }
-                            prevTemplateRef.current = nextTpl
-                            return patched
-                          })
-                        } else {
-                          setForm(f => ({ ...f, mediaType: v }))
-                        }
-                      }}
-                      options={[
-                        { value: 'tv', label: '剧集' },
-                        { value: 'anime', label: '番剧' },
-                        { value: 'variety', label: '综艺' },
-                        { value: 'movie', label: '电影' },
-                      ]}
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">季数</label>
-                    <KInput type="number" className="num" value={form.seasonNum} onChange={e => setForm(f => ({ ...f, seasonNum: e.target.value }))} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">年份</label>
-                    <KInput type="number" className="num" value={form.year} onChange={e => setForm(f => ({ ...f, year: e.target.value }))} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">TMDB ID</label>
-                    <KInput type="number" className="num" value={form.tmdbId} onChange={e => setForm(f => ({ ...f, tmdbId: e.target.value }))} />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">Bangumi ID</label>
-                    <KInput type="number" className="num" aria-label="Bangumi ID" placeholder="可选" value={form.bgmId} onChange={e => setForm(f => ({ ...f, bgmId: e.target.value }))} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">自定义搜索词（留空用剧名）</label>
-                    <KInput value={form.keyword} onChange={e => setForm(f => ({ ...f, keyword: e.target.value }))} placeholder="可选：精准搜索别名" />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-muted-foreground">别名（逗号分隔）</label>
-                    <KInput value={form.aliasesText} onChange={e => setForm(f => ({ ...f, aliasesText: e.target.value }))} placeholder="英文名, 简称" />
-                  </div>
-                </div>
-
-                {form.mediaType !== 'movie' && (
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    <div className="space-y-1">
-                      <label className="text-[12px] font-medium text-muted-foreground">起始集数</label>
-                      <KInput type="number" min={1} className="num" value={form.startEpisode} onChange={e => setForm(f => ({ ...f, startEpisode: e.target.value }))} />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-[12px] font-medium text-muted-foreground">总集数（0 自动）</label>
+                {form.mediaType !== 'movie' ? (
+                  <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
+                    <FormField label="类型" hint="媒体分类">
+                      <KSelect
+                        aria-label="类型"
+                        className={FIELD_CLS}
+                        value={form.mediaType}
+                        onValueChange={handleMediaTypeChange}
+                        options={[
+                          { value: 'tv', label: '剧集' },
+                          { value: 'anime', label: '番剧' },
+                          { value: 'variety', label: '综艺' },
+                          { value: 'movie', label: '电影' },
+                        ]}
+                      />
+                    </FormField>
+                    <FormField label="季数" hint="追更季号">
+                      <KInput type="number" className={cn(FIELD_CLS, 'num')} value={form.seasonNum} onChange={e => setForm(f => ({ ...f, seasonNum: e.target.value }))} />
+                    </FormField>
+                    <FormField label="年份" hint="首播年份，可留空">
+                      <KInput type="number" className={cn(FIELD_CLS, 'num')} value={form.year} onChange={e => setForm(f => ({ ...f, year: e.target.value }))} />
+                    </FormField>
+                    <FormField label="搜索词" hint="站点检索关键词">
+                      <KInput className={FIELD_CLS} value={form.keyword} onChange={e => setForm(f => ({ ...f, keyword: e.target.value }))} placeholder="留空使用片名" />
+                    </FormField>
+                    <FormField
+                      label="总集数"
+                      hint="0 为自动同步总集数"
+                      action={
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-muted-foreground hover:text-foreground">
+                          <KCheckbox checked={form.manualTotalEpisode} onCheckedChange={v => setForm(f => ({ ...f, manualTotalEpisode: v }))} />
+                          <span>锁定</span>
+                        </label>
+                      }
+                    >
                       <KInput
                         type="number"
                         min={0}
-                        className="num"
+                        className={cn(FIELD_CLS, 'num')}
                         value={form.totalEpisode}
                         onChange={e => {
                           const raw = e.target.value
@@ -428,23 +516,73 @@ export function SubEditDialog({
                           }))
                         }}
                       />
-                    </div>
-                    <div className="flex items-end pb-1">
-                      <label className="flex cursor-pointer items-center gap-2 text-[12px] text-muted-foreground">
-                        <KCheckbox checked={form.manualTotalEpisode} onCheckedChange={v => setForm(f => ({ ...f, manualTotalEpisode: v }))} />
-                        <span>锁定总集数</span>
-                      </label>
-                    </div>
+                    </FormField>
+                    <FormField label="开始集数" hint="从该集开始追踪">
+                      <KInput type="number" min={1} className={cn(FIELD_CLS, 'num')} value={form.startEpisode} onChange={e => setForm(f => ({ ...f, startEpisode: e.target.value }))} />
+                    </FormField>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
+                    <FormField label="类型" hint="媒体分类">
+                      <KSelect
+                        aria-label="类型"
+                        className={FIELD_CLS}
+                        value={form.mediaType}
+                        onValueChange={handleMediaTypeChange}
+                        options={[
+                          { value: 'tv', label: '剧集' },
+                          { value: 'anime', label: '番剧' },
+                          { value: 'variety', label: '综艺' },
+                          { value: 'movie', label: '电影' },
+                        ]}
+                      />
+                    </FormField>
+                    <FormField label="年份" hint="上映年份，可留空">
+                      <KInput type="number" className={cn(FIELD_CLS, 'num')} value={form.year} onChange={e => setForm(f => ({ ...f, year: e.target.value }))} />
+                    </FormField>
+                    <FormField label="搜索词" hint="站点检索关键词">
+                      <KInput className={FIELD_CLS} value={form.keyword} onChange={e => setForm(f => ({ ...f, keyword: e.target.value }))} placeholder="留空使用片名" />
+                    </FormField>
                   </div>
                 )}
               </>
             )}
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">主目标云盘</label>
+            <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
+              <FormField label="质量" hint="订阅资源质量">
                 <KSelect
-                  aria-label="主目标云盘"
+                  aria-label="质量"
+                  className={FIELD_CLS}
+                  value={form.quality || '__all__'}
+                  onValueChange={v => setForm(f => ({ ...f, quality: v === '__all__' ? '' : v }))}
+                  options={QUALITY_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
+                />
+              </FormField>
+              <FormField label="分辨率" hint="订阅资源分辨率">
+                <KSelect
+                  aria-label="分辨率"
+                  className={FIELD_CLS}
+                  value={form.resolution || '__all__'}
+                  onValueChange={v => setForm(f => ({ ...f, resolution: v === '__all__' ? '' : v }))}
+                  options={RESOLUTION_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
+                />
+              </FormField>
+              <FormField label="特效" hint="HDR 与杜比视界等">
+                <KSelect
+                  aria-label="特效"
+                  className={FIELD_CLS}
+                  value={form.effect || '__all__'}
+                  onValueChange={v => setForm(f => ({ ...f, effect: v === '__all__' ? '' : v }))}
+                  options={EFFECT_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
+                />
+              </FormField>
+            </div>
+
+            <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+              <FormField label="目标云盘" hint="主转存与离线目标网盘">
+                <KSelect
+                  aria-label="目标云盘"
+                  className={FIELD_CLS}
                   value={form.primaryStorageId || '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, primaryStorageId: v === '__none__' ? '' : v }))}
                   options={
@@ -453,81 +591,43 @@ export function SubEditDialog({
                       : [{ value: '__none__', label: '请先添加存储' }]
                   }
                 />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">主目标目录</label>
-                <KInput className="font-mono text-[12px]" value={form.primaryDstPath} onChange={e => setForm(f => ({ ...f, primaryDstPath: e.target.value }))} placeholder="/nas/剧集/剧名 (2026)/Season 01" />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">备选云盘（可选）</label>
+              </FormField>
+              <FormField label="保存路径" hint="云盘内目标目录路径">
+                <KInput className={cn(FIELD_CLS, 'font-mono text-[13px]')} value={form.primaryDstPath} onChange={e => setForm(f => ({ ...f, primaryDstPath: e.target.value }))} placeholder="/剧集/片名 (2026)/Season 01" />
+              </FormField>
+              <FormField label="检查周期" hint="单位小时，0 为按播出日历自动追更">
+                <KInput type="number" min={0} max={8760} className={cn(FIELD_CLS, 'num')} value={form.searchIntervalHours} onChange={e => setForm(f => ({ ...f, searchIntervalHours: e.target.value }))} placeholder="0" />
+              </FormField>
+              <FormField label="入库任务" hint="落盘后自动触发关联工作流">
                 <KSelect
-                  aria-label="备选云盘"
-                  value={form.secondaryStorageId || '__none__'}
-                  onValueChange={v => setForm(f => ({ ...f, secondaryStorageId: v === '__none__' ? '' : v }))}
-                  options={[{ value: '__none__', label: '不配置备选存储' }, ...storages.map(st => ({ value: st.id, label: st.name }))]}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">备选目录（可选）</label>
-                <KInput className="font-mono text-[12px]" value={form.secondaryDstPath} onChange={e => setForm(f => ({ ...f, secondaryDstPath: e.target.value }))} placeholder="/nas/备份/..." />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">路由策略</label>
-                <KSelect
-                  aria-label="路由策略"
-                  value={form.routingPolicy}
-                  onValueChange={v => setForm(f => ({ ...f, routingPolicy: v }))}
-                  options={[
-                    { value: 'prefer_primary', label: '主存储优先' },
-                    { value: 'match_source_drive', label: '同源网盘路由' },
-                    { value: 'mirror_both', label: '双盘镜像' },
-                  ]}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">级联入库任务</label>
-                <KSelect
-                  aria-label="级联入库任务"
+                  aria-label="入库任务"
+                  className={FIELD_CLS}
                   value={form.linkedPipelineId || '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, linkedPipelineId: v === '__none__' ? '' : v }))}
                   options={[{ value: '__none__', label: '不自动级联任务' }, ...tasks.map(t => ({ value: t.id, label: t.name }))]}
                 />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">检查周期（0=日历窗口）</label>
-                <KInput type="number" min={0} max={8760} className="num" value={form.searchIntervalHours} onChange={e => setForm(f => ({ ...f, searchIntervalHours: e.target.value }))} placeholder="小时" />
-              </div>
+              </FormField>
             </div>
 
-            <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-              <SwitchRow
-                title="自动执行（高置信度直走转存 / 离线 / 秒传）"
-                desc="关闭则仅写入候选队列等待人工确认"
+            <div className="grid grid-cols-1 gap-x-8 gap-y-4 pt-1 sm:grid-cols-2">
+              <FormToggle
+                title="自动执行"
+                desc="命中后自动转存、离线或秒传"
                 checked={form.autoMode === 'auto'}
                 onCheckedChange={v => setForm(f => ({ ...f, autoMode: v ? 'auto' : 'ask_first' }))}
               />
-              <SwitchRow
-                title="启用洗版升级（allowUpgrade）"
-                desc="新版本落盘验真达更高优先级后，旧版才写入延迟防误删队列"
+              <FormToggle
+                title="允许洗版"
+                desc="按优先级规则组自动升级画质"
                 checked={form.allowUpgrade}
                 onCheckedChange={v => setForm(f => ({ ...f, allowUpgrade: v }))}
               />
               {form.allowUpgrade && form.mediaType !== 'movie' && (
-                <SwitchRow
-                  title="全集洗版模式（bestVersionFull）"
-                  desc="要求整包覆盖 [起始集, 总集数] 全部集数且优先级严格更高"
+                <FormToggle
+                  title="全集洗版"
+                  desc="整包覆盖全部集数且优先级更高时触发"
                   checked={form.bestVersionFull}
                   onCheckedChange={v => setForm(f => ({ ...f, bestVersionFull: v }))}
-                />
-              )}
-              {!isDefault && !form.id && (
-                <SwitchRow
-                  title="保存后立即同步播出日历"
-                  checked={form.syncSchedule}
-                  onCheckedChange={v => setForm(f => ({ ...f, syncSchedule: v }))}
                 />
               )}
             </div>
@@ -535,42 +635,75 @@ export function SubEditDialog({
         )}
 
         {tab === 'filter' && (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">质量筛选</label>
-                <KSelect
-                  aria-label="质量筛选"
-                  value={form.quality || '__all__'}
-                  onValueChange={v => setForm(f => ({ ...f, quality: v === '__all__' ? '' : v }))}
-                  options={QUALITY_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">分辨率筛选</label>
-                <KSelect
-                  aria-label="分辨率筛选"
-                  value={form.resolution || '__all__'}
-                  onValueChange={v => setForm(f => ({ ...f, resolution: v === '__all__' ? '' : v }))}
-                  options={RESOLUTION_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">特效筛选</label>
-                <KSelect
-                  aria-label="特效筛选"
-                  value={form.effect || '__all__'}
-                  onValueChange={v => setForm(f => ({ ...f, effect: v === '__all__' ? '' : v }))}
-                  options={EFFECT_OPTIONS.map(o => ({ value: o.value || '__all__', label: o.label }))}
-                />
-              </div>
+          <div className="mt-6 space-y-6">
+            <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+              <FormField label="包含" hint="包含规则，支持正则表达式">
+                <KInput className={cn(FIELD_CLS, 'font-mono text-[13px]')} value={form.includeRegex} onChange={e => setForm(f => ({ ...f, includeRegex: e.target.value }))} placeholder="例如：CNSUB|特效" />
+              </FormField>
+              <FormField label="排除" hint="排除规则，支持正则表达式">
+                <KInput className={cn(FIELD_CLS, 'font-mono text-[13px]')} value={form.excludeRegex} onChange={e => setForm(f => ({ ...f, excludeRegex: e.target.value }))} placeholder="例如：预告|TC|CAM" />
+              </FormField>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">最低清晰度兜底</label>
+            <FormField
+              label="优先级规则组"
+              hint="不选则沿用全局默认规则组"
+              action={
+                <button type="button" onClick={onOpenRuleGroups} className="text-[12px] primary-text hover:underline">
+                  编辑规则组
+                </button>
+              }
+            >
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                {ruleGroups.length === 0 ? (
+                  <span className="text-[12.5px] text-muted-foreground">暂无规则组</span>
+                ) : (
+                  ruleGroups.map(g => (
+                    <ChipOption
+                      key={g.id}
+                      active={form.filterGroupIds.includes(g.id)}
+                      label={g.name}
+                      badge={g.isDefaultSub ? '默认' : g.isDefaultUpgrade ? '洗版' : undefined}
+                      badgeTone={g.isDefaultUpgrade && !g.isDefaultSub ? 'success' : 'primary'}
+                      onClick={() => toggleGroup(g.id)}
+                    />
+                  ))
+                )}
+              </div>
+            </FormField>
+
+            <FormField label="寻源站点" hint="不选则使用全部已启用源与频道">
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                {providers.map(p => (
+                  <ChipOption
+                    key={p.descriptor.id}
+                    active={form.sourceSites.includes(p.descriptor.id)}
+                    label={p.descriptor.name}
+                    onClick={() => toggleSite(p.descriptor.id)}
+                  />
+                ))}
+                {tgChannels.map(ch => {
+                  const key = `tg:${ch.chatRef}`
+                  return (
+                    <ChipOption
+                      key={key}
+                      active={form.sourceSites.includes(key)}
+                      label={`TG: ${ch.title || ch.chatRef}`}
+                      onClick={() => toggleSite(key)}
+                    />
+                  )
+                })}
+                {providers.length === 0 && tgChannels.length === 0 && (
+                  <span className="text-[12.5px] text-muted-foreground">默认使用所有已启用数据源</span>
+                )}
+              </div>
+            </FormField>
+
+            <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+              <FormField label="最低清晰度" hint="规则组外兜底清晰度">
                 <KSelect
-                  aria-label="最低清晰度兜底"
+                  aria-label="最低清晰度"
+                  className={FIELD_CLS}
                   value={form.minQuality}
                   onValueChange={v => setForm(f => ({ ...f, minQuality: v }))}
                   options={[
@@ -580,100 +713,95 @@ export function SubEditDialog({
                     { value: '720p', label: '720P 及以上' },
                   ]}
                 />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">磁力离线最低做种数</label>
-                <KInput type="number" min={0} className="num" value={form.minSeeds} onChange={e => setForm(f => ({ ...f, minSeeds: e.target.value }))} />
-              </div>
+              </FormField>
+              <FormField label="最低做种数" hint="磁力离线最低做种数，0 不限">
+                <KInput type="number" min={0} className={cn(FIELD_CLS, 'num')} value={form.minSeeds} onChange={e => setForm(f => ({ ...f, minSeeds: e.target.value }))} />
+              </FormField>
+              <FormField label="备选云盘" hint="主盘异常或双盘镜像时写入">
+                <KSelect
+                  aria-label="备选云盘"
+                  className={FIELD_CLS}
+                  value={form.secondaryStorageId || '__none__'}
+                  onValueChange={v => setForm(f => ({ ...f, secondaryStorageId: v === '__none__' ? '' : v }))}
+                  options={[{ value: '__none__', label: '不配置备选存储' }, ...storages.map(st => ({ value: st.id, label: st.name }))]}
+                />
+              </FormField>
+              <FormField label="备选路径" hint="备选云盘目标目录">
+                <KInput className={cn(FIELD_CLS, 'font-mono text-[13px]')} value={form.secondaryDstPath} onChange={e => setForm(f => ({ ...f, secondaryDstPath: e.target.value }))} placeholder="/备份/..." />
+              </FormField>
+              <FormField
+                label="路由策略"
+                hint="多盘选择与镜像策略"
+                className={!isDefault && epGroups.length > 0 ? undefined : 'sm:col-span-2'}
+              >
+                <KSelect
+                  aria-label="路由策略"
+                  className={FIELD_CLS}
+                  value={form.routingPolicy}
+                  onValueChange={v => setForm(f => ({ ...f, routingPolicy: v }))}
+                  options={[
+                    { value: 'prefer_primary', label: '主存储优先' },
+                    { value: 'match_source_drive', label: '同源网盘路由' },
+                    { value: 'mirror_both', label: '双盘镜像' },
+                  ]}
+                />
+              </FormField>
+              {!isDefault && epGroups.length > 0 && (
+                <FormField label="指定剧集组" hint="按特定剧集组排序识别">
+                  <KSelect
+                    aria-label="TMDB 剧集组"
+                    className={FIELD_CLS}
+                    value={form.episodeGroup || '__default__'}
+                    onValueChange={v => setForm(f => ({ ...f, episodeGroup: v === '__default__' ? '' : v }))}
+                    options={[
+                      { value: '__default__', label: '默认播出顺序' },
+                      ...epGroups.map(g => ({ value: g.id, label: `${g.name}（${g.episodeCount} 集）` })),
+                    ]}
+                  />
+                </FormField>
+              )}
             </div>
 
-            <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-              <SwitchRow title="仅匹配中文字幕 / 国粤语" checked={form.zhOnly} onCheckedChange={v => setForm(f => ({ ...f, zhOnly: v }))} />
-            </div>
+            {!isDefault && (
+              <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
+                <FormField label="TMDB ID" hint="刮削与日历编号">
+                  <KInput type="number" aria-label="TMDB ID" className={cn(FIELD_CLS, 'num')} value={form.tmdbId} onChange={e => setForm(f => ({ ...f, tmdbId: e.target.value }))} />
+                </FormField>
+                <FormField label="Bangumi ID" hint="番剧编号">
+                  <KInput type="number" aria-label="Bangumi ID" className={cn(FIELD_CLS, 'num')} placeholder="可选" value={form.bgmId} onChange={e => setForm(f => ({ ...f, bgmId: e.target.value }))} />
+                </FormField>
+                <FormField label="别名" hint="多个别名用逗号分隔">
+                  <KInput className={FIELD_CLS} value={form.aliasesText} onChange={e => setForm(f => ({ ...f, aliasesText: e.target.value }))} placeholder="英文名, 简称" />
+                </FormField>
+              </div>
+            )}
 
-            {/* Priority Rule Groups multi-select */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-[12px] font-medium text-muted-foreground">优先级规则组（不勾选则沿用全局默认）</label>
-                <button type="button" onClick={onOpenRuleGroups} className="text-[11.5px] primary-text hover:underline">编辑规则组</button>
-              </div>
-              <div className="flex flex-wrap gap-2 rounded-xl border border-border bg-subtle/30 p-3">
-                {ruleGroups.length === 0 ? (
-                  <span className="text-[12px] text-muted-foreground">暂无规则组</span>
-                ) : (
-                  ruleGroups.map(g => (
-                    <label key={g.id} className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-[12px]">
-                      <KCheckbox checked={form.filterGroupIds.includes(g.id)} onCheckedChange={() => toggleGroup(g.id)} />
-                      <span>{g.name}</span>
-                      {g.isDefaultSub && <span className="text-[10px] primary-text">默认</span>}
-                      {g.isDefaultUpgrade && <span className="text-[10px] success-text">洗版</span>}
-                    </label>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">包含正则（必须命中）</label>
-                <KInput className="font-mono text-[12px]" value={form.includeRegex} onChange={e => setForm(f => ({ ...f, includeRegex: e.target.value }))} placeholder="例如：CNSUB|特效" />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">排除正则（命中即淘汰）</label>
-                <KInput className="font-mono text-[12px]" value={form.excludeRegex} onChange={e => setForm(f => ({ ...f, excludeRegex: e.target.value }))} placeholder="例如：预告|TC|CAM" />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[12px] font-medium text-muted-foreground">自定义识别词（每行一条：屏蔽词 / 原词 =&gt; 替换词 / 正则 &lt;&gt; EP-12）</label>
+            <FormField label="自定义识别词" hint="每行一条：屏蔽词、原词 => 替换词，或 正则 <> 集数偏移">
               <textarea
                 value={form.customWords}
                 onChange={e => setForm(f => ({ ...f, customWords: e.target.value }))}
-                rows={3}
+                rows={4}
                 placeholder={'混乱字幕组\n2nd Season => S02\nS02 <> EP-12'}
-                className="w-full rounded-lg border border-input bg-card p-2.5 font-mono text-[12px] focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+                className="w-full rounded-xl border border-input bg-card p-3 font-mono text-[12.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
               />
-            </div>
+            </FormField>
 
-            {/* Source Sites / TG Channels whitelist */}
-            <div className="space-y-1.5">
-              <label className="text-[12px] font-medium text-muted-foreground">限定数据源站点（不勾选=全部已启用源）</label>
-              <div className="flex flex-wrap gap-2 rounded-xl border border-border bg-subtle/30 p-3">
-                {providers.map(p => (
-                  <label key={p.descriptor.id} className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-[12px]">
-                    <KCheckbox checked={form.sourceSites.includes(p.descriptor.id)} onCheckedChange={() => toggleSite(p.descriptor.id)} />
-                    <span>{p.descriptor.name}</span>
-                  </label>
-                ))}
-                {tgChannels.map(ch => {
-                  const key = `tg:${ch.chatRef}`
-                  return (
-                    <label key={key} className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-[12px]">
-                      <KCheckbox checked={form.sourceSites.includes(key)} onCheckedChange={() => toggleSite(key)} />
-                      <span>TG: {ch.title || ch.chatRef}</span>
-                    </label>
-                  )
-                })}
-                {providers.length === 0 && tgChannels.length === 0 && (
-                  <span className="text-[12px] text-muted-foreground">默认启用所有已配置源（tg / hgeme）</span>
-                )}
-              </div>
-            </div>
-
-            {!isDefault && epGroups.length > 0 && (
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">TMDB 剧集组（可选，用于绝对集数/DVD 排序）</label>
-                <KSelect
-                  aria-label="TMDB 剧集组"
-                  value={form.episodeGroup || '__default__'}
-                  onValueChange={v => setForm(f => ({ ...f, episodeGroup: v === '__default__' ? '' : v }))}
-                  options={[
-                    { value: '__default__', label: '默认播出顺序' },
-                    ...epGroups.map(g => ({ value: g.id, label: `${g.name}（${g.episodeCount} 集）` })),
-                  ]}
+            <div className="grid grid-cols-1 gap-x-8 gap-y-4 pt-1 sm:grid-cols-2">
+              <FormToggle
+                title="仅中文字幕"
+                desc="优先匹配中字或国粤语资源"
+                checked={form.zhOnly}
+                onCheckedChange={v => setForm(f => ({ ...f, zhOnly: v }))}
+              />
+              {!isDefault && !form.id && (
+                <FormToggle
+                  title="同步播出日历"
+                  desc="保存后立即拉取分集排期"
+                  checked={form.syncSchedule}
+                  onCheckedChange={v => setForm(f => ({ ...f, syncSchedule: v }))}
                 />
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
       </div>

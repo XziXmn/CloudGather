@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { IconArrowDown, IconArrowUp, IconPlus, IconTrash } from '@/components/icons/AppIcons'
-import { ConfirmModal, KButton, KDialog, KInput, KSelect, SwitchRow } from '@/components/kit/KitPrimitives'
+import { ConfirmModal, KButton, KDialog, KInput, KSelect, KSwitch } from '@/components/kit/KitPrimitives'
 import { api, type BuiltinRuleSpecItem, type FilterRuleGroupItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { FALLBACK_BUILTINS } from './constants'
@@ -343,6 +343,7 @@ export function RuleGroupDialog({
         open={open}
         onOpenChange={v => { if (!v && !busy) onOpenChange(false) }}
         title="优先级规则组管理"
+        subtitle="按优先级从高到低匹配资源，命中高层即优先采用"
         className="!w-[min(920px,calc(100vw-24px))] sm:h-[min(680px,calc(100vh-48px))]"
         footer={
           <>
@@ -392,23 +393,24 @@ export function RuleGroupDialog({
           </div>
 
           {/* Right Builder */}
-          <fieldset disabled={busy} className="min-w-0 space-y-4 p-4 sm:overflow-y-auto [scrollbar-gutter:stable] disabled:opacity-75">
+          <fieldset disabled={busy} className="min-w-0 space-y-6 p-6 sm:overflow-y-auto [scrollbar-gutter:stable] disabled:opacity-75">
             {(missingDefaultSub || missingDefaultUpgrade) && (
-              <div className="rounded-xl border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] px-3.5 py-2 text-[12px] warning-text">
+              <div className="rounded-xl border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] px-4 py-2.5 text-[12px] leading-relaxed warning-text">
                 提示：当前未设置默认
-                {[missingDefaultSub ? '「普通订阅」' : '', missingDefaultUpgrade ? '「洗版升级」' : ''].filter(Boolean).join('与')}
-                规则组，未显式绑定规则组的订阅将回退至内置打分策略。
+                {[missingDefaultSub ? '普通订阅' : '', missingDefaultUpgrade ? '洗版升级' : ''].filter(Boolean).join('与')}
+                规则组，未绑定的订阅将回退至内置策略。
               </div>
             )}
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <div className="space-y-1 sm:col-span-1">
-                <label className="text-[12px] font-medium text-muted-foreground">规则组名称</label>
-                <KInput value={name} onChange={e => { markInteracted(); setName(e.target.value) }} placeholder="例如：4K 中字优先" />
+            <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <label className="text-[12.5px] font-medium text-foreground/80">规则组名称</label>
+                <KInput className="h-10 rounded-xl" value={name} onChange={e => { markInteracted(); setName(e.target.value) }} placeholder="例如：4K 中字优先" />
               </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">适用类型</label>
+              <div className="space-y-1.5">
+                <label className="text-[12.5px] font-medium text-foreground/80">适用类型</label>
                 <KSelect
                   aria-label="适用类型"
+                  className="h-10 rounded-xl"
                   value={mediaType || '__all__'}
                   onValueChange={v => { markInteracted(); setMediaType(v === '__all__' ? '' : v) }}
                   options={[
@@ -420,22 +422,51 @@ export function RuleGroupDialog({
                   ]}
                 />
               </div>
-              <div className="space-y-1">
-                <label className="text-[12px] font-medium text-muted-foreground">分类标签</label>
-                <KInput value={category} onChange={e => { markInteracted(); setCategory(e.target.value) }} placeholder="通用 / 国漫 / 发烧" />
+              <div className="space-y-1.5">
+                <label className="text-[12.5px] font-medium text-foreground/80">分类标签</label>
+                <KInput className="h-10 rounded-xl" value={category} onChange={e => { markInteracted(); setCategory(e.target.value) }} placeholder="通用 / 国漫 / 发烧" />
               </div>
             </div>
 
-            <div className="rounded-xl border border-border bg-card px-3.5 py-1">
-              <SwitchRow title="设为全局默认「普通订阅」规则组" checked={isDefaultSub} disabled={busy} onCheckedChange={v => { markInteracted(); setIsDefaultSub(v) }} />
-              <SwitchRow title="设为全局默认「洗版升级」规则组" checked={isDefaultUpgrade} disabled={busy} onCheckedChange={v => { markInteracted(); setIsDefaultUpgrade(v) }} />
+            <div className="grid grid-cols-1 gap-x-8 gap-y-4 sm:grid-cols-2">
+              <div className="flex items-start gap-3 py-0.5">
+                <div className="shrink-0 pt-0.5">
+                  <KSwitch
+                    checked={isDefaultSub}
+                    disabled={busy}
+                    aria-label="设为全局默认普通订阅规则组"
+                    onCheckedChange={v => { markInteracted(); setIsDefaultSub(v) }}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-medium leading-snug text-foreground">默认普通订阅</div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-muted-foreground/75">新建订阅未指定规则组时默认启用</p>
+                </div>
+              </div>
+              <div className="flex items-start gap-3 py-0.5">
+                <div className="shrink-0 pt-0.5">
+                  <KSwitch
+                    checked={isDefaultUpgrade}
+                    disabled={busy}
+                    aria-label="设为全局默认洗版升级规则组"
+                    onCheckedChange={v => { markInteracted(); setIsDefaultUpgrade(v) }}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-medium leading-snug text-foreground">默认洗版升级</div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-muted-foreground/75">开启洗版时作为默认画质升级标准</p>
+                </div>
+              </div>
             </div>
 
             {/* Priority Tiers */}
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[12.5px] font-medium text-foreground">优先级层级（从高到低，依次匹配；点击标签切换 要求 / !排除 / 取消）</div>
-                <KButton variant="outline" size="sm" onClick={() => { markInteracted(); setLayers(prev => [...prev, '']); setTestResult(null) }}>
+                <div>
+                  <div className="text-[12.5px] font-medium text-foreground/80">优先级层级</div>
+                  <p className="mt-0.5 text-[11.5px] text-muted-foreground/75">从高到低依次匹配；点击标签切换 要求 / 排除 / 取消</p>
+                </div>
+                <KButton variant="outline" size="sm" className="rounded-xl" onClick={() => { markInteracted(); setLayers(prev => [...prev, '']); setTestResult(null) }}>
                   <IconPlus className="h-3.5 w-3.5" /> 新增层级
                 </KButton>
               </div>
@@ -534,8 +565,11 @@ export function RuleGroupDialog({
             </div>
 
             {/* Raw Expression & Live Tester */}
-            <div className="space-y-2 rounded-xl border border-border bg-card p-3.5">
-              <div className="text-[12px] font-medium text-muted-foreground">合并规则串（支持 &amp; / | / ! / () / re:正则）</div>
+            <div className="space-y-2.5 rounded-xl border border-border/80 bg-subtle/25 p-4">
+              <div>
+                <div className="text-[12.5px] font-medium text-foreground/80">合并规则串</div>
+                <p className="mt-0.5 text-[11.5px] text-muted-foreground/75">支持 &amp;、|、!、() 与 re: 正则表达式</p>
+              </div>
               <div className="break-all rounded-lg bg-subtle px-3 py-2 font-mono text-[11.5px] text-foreground">{ruleString || '（空）'}</div>
               <div className="flex flex-wrap gap-2 pt-1">
                 <KInput

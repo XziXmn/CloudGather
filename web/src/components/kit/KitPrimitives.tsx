@@ -90,6 +90,7 @@ export function KTabs(props: {
   onValueChange: (v: string) => void
   items: Array<{ value: string; label: string; count?: number }>
   fullWidth?: boolean
+  variant?: 'pill' | 'underline'
   className?: string
   layoutId?: string
 }) {
@@ -142,6 +143,7 @@ export function KDialog(props: {
   open: boolean
   onOpenChange: (v: boolean) => void
   title: string
+  subtitle?: string
   children: React.ReactNode
   footer?: React.ReactNode
   className?: string
