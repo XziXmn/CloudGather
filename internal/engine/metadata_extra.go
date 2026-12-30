@@ -163,7 +163,7 @@ func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string
 	if err != nil {
 		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return MediaIdentifyResult{}, fmt.Errorf("TMDB 请求失败（HTTP %d）", resp.StatusCode)
 	}
@@ -235,7 +235,7 @@ func fetchTMDBEpisodeByID(ctx context.Context, apiKey, lang, proxyURL string, sh
 	if err != nil {
 		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return MediaIdentifyResult{}, fmt.Errorf("TMDB 单集请求失败（HTTP %d）", resp.StatusCode)
 	}
@@ -478,6 +478,9 @@ func replaceDirectXMLTag(raw []byte, targetTag, newVal string) ([]byte, bool) {
 					matchCloseStart = findLastClosingTagStart(src, matchOpenEnd, before, targetQName)
 				}
 				inTarget = false
+				if depth > 0 {
+					depth--
+				}
 				break
 			}
 			if depth > 0 {
@@ -820,7 +823,7 @@ func RunMetadataZh(
 			failed++
 			continue
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(rc, 2<<20))
+		raw, rerr := io.ReadAll(io.LimitReader(rc, (2<<20)+1))
 		_ = rc.Close()
 		if rerr != nil || len(raw) == 0 {
 			failed++

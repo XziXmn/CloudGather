@@ -98,7 +98,7 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 		}, ev)
 	}
 	tgProv := NewTGSearchProvider(db)
-	hgProv := NewHgemeProvider(db, func(reason string, cooldown time.Duration) {
+	onAntiBot := func(reason string, cooldown time.Duration) {
 		e.stopMu.RLock()
 		if e.stopped || e.permanentlyStopped {
 			e.stopMu.RUnlock()
@@ -116,15 +116,35 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 			defer cancel()
 			e.notifyFn(nctx, notify.Event{
 				Type:  "anti_bot_trip",
-				Title: "hgeme 触发反爬保护已熔断",
+				Title: "观影触发反爬保护已熔断",
 				Items: []string{reason, fmt.Sprintf("冷却时间：%s", cooldown)},
 			})
 		}()
-	})
-	e.providers = []SearchProvider{tgProv, hgProv}
+	}
+	hgProv := NewHgemeProvider(db, onAntiBot)
+	gyingProv := NewGyingProvider(db, hgProv, onAntiBot)
+	aipanProv := NewAipanProvider(db)
+	jikepanProv := NewJikepanProvider(db)
+	pansearchProv := NewPanSearchProvider(db)
+	hunhepanProv := NewHunhepanProvider(db)
+	btbtlbProv := NewBtbtlbProvider(db)
+	seedhubProv := NewSeedHubProvider(db)
+	erxiaoProv := NewErxiaoProvider(db)
+	nyaaProv := NewNyaaProvider(db)
+
+	e.providers = []SearchProvider{tgProv, gyingProv, aipanProv, jikepanProv, pansearchProv, hunhepanProv, btbtlbProv, seedhubProv, erxiaoProv, nyaaProv}
 	e.registry = NewProviderRegistry()
-	e.registry.Register(ProviderDescriptor{ID: "tg", Name: "Telegram 频道池", Kinds: []string{"share_guangya", "share_123", "rapid", "magnet"}, SupportsSubs: true, MinIntervalS: 1}, tgProv)
-	e.registry.Register(ProviderDescriptor{ID: "hgeme", Name: "hgeme 磁力站", Kinds: []string{"share_guangya", "share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 3}, hgProv)
+	e.registry.SetDB(db)
+	e.registry.Register(ProviderDescriptor{ID: "tg", PluginID: "ext_src_tg", Name: "Telegram频道", Kinds: []string{"share_guangya", "share_123", "rapid", "magnet"}, SupportsSubs: true, MinIntervalS: 1}, tgProv)
+	e.registry.Register(ProviderDescriptor{ID: "gying", PluginID: "ext_src_gying", Name: "观影", Kinds: []string{"share_guangya", "share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 3}, gyingProv)
+	e.registry.Register(ProviderDescriptor{ID: "aipan", PluginID: "ext_src_aipan", Name: "爱盘", Kinds: []string{"share_guangya", "share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 2}, aipanProv)
+	e.registry.Register(ProviderDescriptor{ID: "jikepan", PluginID: "ext_src_jikepan", Name: "即刻盘", Kinds: []string{"share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 2}, jikepanProv)
+	e.registry.Register(ProviderDescriptor{ID: "pansearch", PluginID: "ext_src_pansearch", Name: "PanSearch", Kinds: []string{"share_123", "share_guangya", "magnet"}, SupportsSubs: false, MinIntervalS: 2}, pansearchProv)
+	e.registry.Register(ProviderDescriptor{ID: "hunhepan", PluginID: "ext_src_hunhepan", Name: "混合盘", Kinds: []string{"share_123"}, SupportsSubs: false, MinIntervalS: 2}, hunhepanProv)
+	e.registry.Register(ProviderDescriptor{ID: "btbtlb", PluginID: "ext_src_btbtlb", Name: "两个BT", Kinds: []string{"share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 3}, btbtlbProv)
+	e.registry.Register(ProviderDescriptor{ID: "seedhub", PluginID: "ext_src_seedhub", Name: "SeedHub", Kinds: []string{"share_123", "share_guangya", "magnet"}, SupportsSubs: false, MinIntervalS: 3}, seedhubProv)
+	e.registry.Register(ProviderDescriptor{ID: "erxiao", PluginID: "ext_src_erxiao", Name: "二小影视", Kinds: []string{"share_123", "magnet"}, SupportsSubs: false, MinIntervalS: 3}, erxiaoProv)
+	e.registry.Register(ProviderDescriptor{ID: "nyaa", PluginID: "ext_src_nyaa", Name: "Nyaa 动漫", Kinds: []string{"magnet"}, SupportsSubs: false, MinIntervalS: 3}, nyaaProv)
 	return e
 }
 
@@ -132,6 +152,7 @@ func NewEngine(db *store.DB, runner *engine.Runner, driverOpener func(st store.S
 func (e *Engine) RegisterProvider(desc ProviderDescriptor, p SearchProvider) {
 	if e.registry == nil {
 		e.registry = NewProviderRegistry()
+		e.registry.SetDB(e.db)
 	}
 	e.registry.Register(desc, p)
 	e.providers = e.registry.Providers()
@@ -149,6 +170,7 @@ func (e *Engine) ListProviders(ctx context.Context) []ProviderStatus {
 func (e *Engine) SetProviders(ps ...SearchProvider) {
 	e.providers = ps
 	reg := NewProviderRegistry()
+	reg.SetDB(e.db)
 	for _, p := range ps {
 		reg.Register(ProviderDescriptor{ID: p.Name(), Name: p.Name(), Kinds: []string{"share_guangya", "share_123", "rapid", "magnet"}}, p)
 	}
@@ -206,10 +228,125 @@ func (e *Engine) ResetProviderStates() {
 		e.registry.budget.Reset()
 	}
 	for _, p := range e.providers {
-		if hp, ok := p.(*HgemeProvider); ok && hp != nil {
-			hp.ResetCircuit()
+		switch tp := p.(type) {
+		case *HgemeProvider:
+			if tp != nil {
+				tp.ResetCircuit()
+			}
+		case *GyingProvider:
+			if tp != nil {
+				tp.ResetSession()
+			}
+		case *TGSearchProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *AipanProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *JikepanProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *PanSearchProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *HunhepanProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *BtbtlbProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *SeedHubProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *ErxiaoProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
+		case *NyaaProvider:
+			if tp != nil {
+				tp.ResetCache()
+			}
 		}
 	}
+}
+
+// TestProvider executes a direct live test search against one registered discovery site.
+func (e *Engine) TestProvider(ctx context.Context, providerID, keyword string, limit int) ([]Candidate, int64, error) {
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	if pid == "hgeme" {
+		pid = "gying"
+	}
+	kw := strings.TrimSpace(keyword)
+	if kw == "" {
+		return nil, 0, fmt.Errorf("请输入测试关键词")
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	var target SearchProvider
+	for _, p := range e.providers {
+		if strings.EqualFold(p.Name(), pid) {
+			target = p
+			break
+		}
+	}
+	if target == nil {
+		return nil, 0, fmt.Errorf("未找到搜索站点：%s", providerID)
+	}
+	start := time.Now()
+	cands, err := target.Search(ctx, SearchQuery{
+		Keyword:    kw,
+		Limit:      limit,
+		DirectTest: true,
+	})
+	durMs := time.Since(start).Milliseconds()
+	return cands, durMs, err
+}
+
+// PollTGPublicChannels polls enabled public Telegram channels for new posts and routes them into IngestTGMessage.
+func (e *Engine) PollTGPublicChannels(ctx context.Context) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	e.stopMu.RLock()
+	stopped := e.stopped || e.permanentlyStopped
+	e.stopMu.RUnlock()
+	if stopped {
+		return
+	}
+	_, _, _ = PollPublicChannels(opCtx, e.db, func(c context.Context, chatRef, msgID, text string) error {
+		_, err := e.IngestTGMessage(c, chatRef, msgID, text)
+		return err
+	})
+}
+
+// PollTGPublicChannelsWithStats runs one public channel poll and returns (polledCount, newPosts, err).
+func (e *Engine) PollTGPublicChannelsWithStats(ctx context.Context) (int, int, error) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return 0, 0, nil
+	}
+	defer done()
+	ctx = opCtx
+	e.stopMu.RLock()
+	stopped := e.stopped || e.permanentlyStopped
+	e.stopMu.RUnlock()
+	if stopped {
+		return 0, 0, nil
+	}
+	return PollPublicChannels(ctx, e.db, func(c context.Context, chatRef, msgID, text string) error {
+		_, err := e.IngestTGMessage(c, chatRef, msgID, text)
+		return err
+	})
 }
 
 // PauseAndDrain stops accepting new async subscription work, cancels pending timers,
@@ -625,19 +762,29 @@ func normalizeCandidateEpisodes(s store.Subscription, eps []int) []int {
 }
 
 func matchMovieTitle(fileName string, s store.Subscription) bool {
-	norm := func(raw string) string {
-		raw = strings.ToLower(strings.TrimSpace(raw))
-		return strings.NewReplacer(".", "", "_", "", "-", "", " ", "", "（", "", "）", "", "(", "", ")", "", "[", "", "]", "", "【", "", "】", "").Replace(raw)
+	if s.Year > 0 {
+		if years := extractTitleYears(fileName); len(years) > 0 {
+			yearOK := false
+			for _, y := range years {
+				diff := y - s.Year
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff <= 1 {
+					yearOK = true
+					break
+				}
+			}
+			if !yearOK {
+				return false
+			}
+		}
 	}
-	nf := norm(fileName)
-	if nf == "" {
-		return false
-	}
-	if t := norm(s.Title); len([]rune(t)) >= 2 && strings.Contains(nf, t) {
+	if s.Title != "" && matchTitleBoundary(fileName, s.Title) {
 		return true
 	}
 	for _, al := range s.Aliases {
-		if na := norm(al); len([]rune(na)) >= 2 && strings.Contains(nf, na) {
+		if len([]rune(strings.TrimSpace(al))) >= 2 && matchTitleBoundary(fileName, al) {
 			return true
 		}
 	}
@@ -1091,21 +1238,45 @@ func episodesOverlap(a, b []int) bool {
 	return false
 }
 
-func (e *Engine) effectiveRuleSet(s store.Subscription) *CompiledRuleSet {
+func (e *Engine) effectiveRuleSetStrict(s store.Subscription) (*CompiledRuleSet, error) {
 	all, err := e.db.ListFilterRuleGroups()
-	if err != nil || len(all) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		if len(s.FilterGroupIDs) > 0 {
+			return nil, fmt.Errorf("绑定的过滤规则组均已失效，已安全阻断")
+		}
+		return nil, nil
 	}
 	picked := ResolveEffectiveRuleGroups(all, s)
 	if len(picked) == 0 {
-		return nil
+		if len(s.FilterGroupIDs) > 0 {
+			return nil, fmt.Errorf("绑定的过滤规则组均已失效，已安全阻断")
+		}
+		return nil, nil
 	}
 	cs, err := CompileRuleLayers(picked)
+	if err != nil {
+		return nil, fmt.Errorf("过滤规则组编译失败（已安全阻断）: %w", err)
+	}
+	return cs, nil
+}
+
+func (e *Engine) effectiveRuleSet(s store.Subscription) *CompiledRuleSet {
+	cs, err := e.effectiveRuleSetStrict(s)
 	if err != nil {
 		log.Printf("effectiveRuleSet warning (%s): %v", s.ID, err)
 		return nil
 	}
 	return cs
+}
+
+// ResetSubscription resets a subscription under its per-subscription lock so concurrent polls cannot overwrite state.
+func (e *Engine) ResetSubscription(id string) error {
+	unlock := e.acquireSubLock(id)
+	defer unlock()
+	return e.db.ResetSubscriptionProgress(id)
 }
 
 func (e *Engine) resolveEpisodePriority(s store.Subscription, title string, qr int, hasZh bool) int {
@@ -1196,11 +1367,16 @@ func (e *Engine) computeLackAndPriority(s store.Subscription, epMap map[int]stor
 		}
 	}
 	if s.TotalEpisode >= startEp {
+		noScheduleSource := len(epMap) == 0 && s.TMDBID <= 0 && s.BangumiID <= 0 && strings.TrimSpace(s.ScheduleOverrideJSON) == ""
+		startedYear := s.Year == 0 || s.Year <= now.Year()
 		for epNum := startEp; epNum <= s.TotalEpisode; epNum++ {
 			if _, exists := epMap[epNum]; !exists {
 				minEpPrio = 0
 				lackCount++
 				sawTargetEp = true
+				if noScheduleSource && startedYear {
+					missing = append(missing, epNum)
+				}
 			}
 		}
 	}
@@ -1401,7 +1577,10 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		if !ok || !caps.CanOffline {
 			return storage.ErrNotSupported
 		}
-		resv, _ := od.ResolveOffline(ctx, c.URL)
+		resv, rerr := od.ResolveOffline(ctx, c.URL)
+		if rerr != nil && !errors.Is(rerr, storage.ErrNotSupported) {
+			return rerr
+		}
 		targetURL := c.URL
 		if resv.ResolvedURL != "" {
 			targetURL = resv.ResolvedURL
@@ -1470,7 +1649,9 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		}
 		var allVideoIDs []string
 		var missingVideoIDs []string
+		var packFilteredIDs []string
 		matchedEpsSet := make(map[int]bool)
+		packEpsSet := make(map[int]bool)
 		missingSet := make(map[int]bool, len(targetShareEps))
 		for _, ep := range targetShareEps {
 			if !inSubTargetRange(s, ep) && s.MediaType != "movie" {
@@ -1491,8 +1672,8 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 				}
 			}
 			allVideoIDs = append(allVideoIDs, ent.FileID)
+			entEps := normalizeCandidateEpisodes(s, extractEntryEpisodes(s, ent.Name))
 			if len(missingSet) > 0 {
-				entEps := normalizeCandidateEpisodes(s, extractEntryEpisodes(s, ent.Name))
 				matchedMissing := false
 				for _, ep := range entEps {
 					if missingSet[ep] {
@@ -1503,6 +1684,21 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 				if matchedMissing {
 					missingVideoIDs = append(missingVideoIDs, ent.FileID)
 				}
+			} else if s.MediaType != "movie" {
+				matchedPack := false
+				for _, ep := range entEps {
+					if !inSubTargetRange(s, ep) {
+						continue
+					}
+					if prev, ok := prevEps[ep]; ok && prev.Status == "verified" && !s.AllowUpgrade {
+						continue
+					}
+					matchedPack = true
+					packEpsSet[ep] = true
+				}
+				if matchedPack {
+					packFilteredIDs = append(packFilteredIDs, ent.FileID)
+				}
 			}
 		}
 		if len(missingSet) > 0 {
@@ -1512,6 +1708,13 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			fileIDs = missingVideoIDs
 			targetShareEps = make([]int, 0, len(matchedEpsSet))
 			for ep := range matchedEpsSet {
+				targetShareEps = append(targetShareEps, ep)
+			}
+			sort.Ints(targetShareEps)
+		} else if len(packFilteredIDs) > 0 {
+			fileIDs = packFilteredIDs
+			targetShareEps = make([]int, 0, len(packEpsSet))
+			for ep := range packEpsSet {
 				targetShareEps = append(targetShareEps, ep)
 			}
 			sort.Ints(targetShareEps)
@@ -1569,6 +1772,23 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		}
 	}
 	_, afterMap, _ := e.reconcileDisk(ctx, s)
+	if len(targetShareEps) == 0 && len(newlyLanded) > 0 {
+		inferred := make(map[int]bool)
+		for _, ent := range newlyLanded {
+			if ent.IsDir || !IsVideoFileName(ent.Name) || IsJunkMediaName(ent.Name) {
+				continue
+			}
+			for _, ep := range normalizeCandidateEpisodes(s, extractEntryEpisodes(s, ent.Name)) {
+				if s.MediaType == "movie" || inSubTargetRange(s, ep) {
+					inferred[ep] = true
+				}
+			}
+		}
+		for ep := range inferred {
+			targetShareEps = append(targetShareEps, ep)
+		}
+		sort.Ints(targetShareEps)
+	}
 
 	// Safe upgrade: strict non-downgrade partial order, cross-storage check & shared multi-episode protection.
 	type shareLandedInfo struct {
@@ -1657,6 +1877,12 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 
 // CheckOne executes the full 7-step deterministic subscription cycle for one show.
 func (e *Engine) CheckOne(ctx context.Context, subID, trigger string) (CheckSummary, error) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return CheckSummary{SubscriptionID: subID, Trigger: trigger}, errors.New("订阅引擎正在停机或恢复备份，请稍后重试")
+	}
+	defer done()
+	ctx = opCtx
 	return e.checkOneWithSeeds(ctx, subID, trigger, nil)
 }
 
@@ -1680,6 +1906,31 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 	reconciled, epMap, _ := e.reconcileDisk(ctx, s)
 	sum.Reconciled = reconciled
 
+	// Self-heal orphaned offline_pending episodes with no active pending/running offline job covering them.
+	if activeJobs, jerr := e.db.ListOfflineJobsBySubscription(s.ID, 100); jerr == nil {
+		coveredByJob := make(map[int]bool)
+		for _, aj := range activeJobs {
+			if aj.Status == "pending" || aj.Status == "running" {
+				for _, epNum := range normalizeCandidateEpisodes(s, aj.Episodes) {
+					coveredByJob[epNum] = true
+				}
+			}
+		}
+		season := effectiveSeasonNum(s)
+		healed := false
+		for epNum, ep := range epMap {
+			if ep.Status == "offline_pending" && !coveredByJob[epNum] {
+				_ = e.db.SetEpisodeStatus(s.ID, season, epNum, "missing")
+				ep.Status = "missing"
+				epMap[epNum] = ep
+				healed = true
+			}
+		}
+		if healed {
+			reconciled++
+		}
+	}
+
 	// Step 2: Determine target range [startEpisode, totalEpisode], lack_episode, and upgrade targets.
 	ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
 	lackCount, curPrio, missing, upgradeTargets := e.computeLackAndPriority(s, epMap, now, ov)
@@ -1695,7 +1946,12 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 	s.CurrentPriority = curPrio
 
 	// Upgrade completion check: every target episode (or full pack) must be verified and reach rule priority 100.
-	if len(missing) == 0 && s.AllowUpgrade && curPrio >= 100 && lackCount == 0 {
+	startEp := s.StartEpisode
+	if startEp <= 0 {
+		startEp = 1
+	}
+	canFinishUpgrade := s.MediaType == "movie" || ov.ShowEnded || s.TotalEpisode >= startEp
+	if len(missing) == 0 && s.AllowUpgrade && curPrio >= 100 && lackCount == 0 && canFinishUpgrade {
 		epsCheck, _ := e.db.ListSubscriptionEpisodes(s.ID)
 		if allTargetEpisodesVerified(s, epsCheck) {
 			_, _ = e.db.ArchiveSubscription(s.ID, "completed", false)
@@ -1726,7 +1982,13 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 		return sum, nil
 	}
 
-	ruleSet := e.effectiveRuleSet(s)
+	ruleSet, ruleErr := e.effectiveRuleSetStrict(s)
+	if ruleErr != nil {
+		errMsg := engine.SanitizeErrForLog(ruleErr)
+		sum.Errors = append(sum.Errors, errMsg)
+		_ = e.db.UpdateSubscriptionRuntime(s.ID, s.Status, s.WindowState, s.WindowRetryCount, nowStr, now.Add(30*time.Minute).Format(time.RFC3339), errMsg)
+		return sum, nil
+	}
 	skipFP := make(map[string]bool)
 	execEpsByFP := make(map[string]map[int]bool)
 	if hist, herr := e.db.ListSubscriptionCandidates(s.ID, ""); herr == nil {
@@ -1761,11 +2023,15 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 				return false
 			}
 		}
-		if s.AllowUpgrade && s.BestVersionFull {
+		if isUpgradeRound && s.AllowUpgrade && s.BestVersionFull {
 			return coversFullTargetRange(s, normalizeCandidateEpisodes(s, rc.Episodes)) && rc.RulePriority > s.CurrentPriority
 		}
 		if isUpgradeRound && s.AllowUpgrade {
-			for _, epNum := range normalizeCandidateEpisodes(s, rc.Episodes) {
+			cEps := normalizeCandidateEpisodes(s, rc.Episodes)
+			if len(cEps) == 0 && (rc.Kind == "share_123" || rc.Kind == "share_guangya" || rc.Kind == "magnet") {
+				return rc.RulePriority > s.CurrentPriority
+			}
+			for _, epNum := range cEps {
 				if prev, ok := epMap[epNum]; ok && prev.Status == "verified" {
 					prevPrio := prev.Priority
 					if prevPrio <= 0 {
@@ -1843,10 +2109,14 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 						return
 					}
 				}
-				res, perr := p.Search(ctx, q)
+				pCtx, pCancel := context.WithTimeout(ctx, 12*time.Second)
+				res, perr := p.Search(pCtx, q)
+				pCancel()
 				if e.registry != nil && e.registry.budget != nil {
 					if perr != nil {
-						e.registry.budget.RecordFailure(p.Name(), time.Now().UTC())
+						if !errors.Is(perr, context.Canceled) && ctx.Err() == nil {
+							e.registry.budget.RecordFailure(p.Name(), time.Now().UTC())
+						}
 					} else {
 						e.registry.budget.RecordSuccess(p.Name())
 					}
@@ -1878,12 +2148,9 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 		best := ranked[0]
 		canAuto := s.AutoMode == "auto" && best.Confidence >= 0.85
 		sameLink := func(a, b Candidate) bool {
-			if a.InfoHash != "" && b.InfoHash != "" && strings.EqualFold(a.InfoHash, b.InfoHash) {
-				return true
-			}
-			sa, _, _ := strings.Cut(a.URL, "?")
-			sb, _, _ := strings.Cut(b.URL, "?")
-			return sa != "" && sa == sb
+			ka := CanonicalResourceKey(a)
+			kb := CanonicalResourceKey(b)
+			return ka != "" && ka == kb
 		}
 		// Gray-zone tie check only between two distinct top candidates covering overlapping episodes.
 		tieConflict := len(ranked) > 1 && ranked[1].Score >= best.Score-3.0 && !sameLink(best, ranked[1]) && episodesOverlap(best.Episodes, ranked[1].Episodes)
@@ -1941,6 +2208,9 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 	_ = e.db.UpdateSubscriptionProgress(s.ID, lackAfter, prioAfter, s.TotalEpisode, false)
 	s.LackEpisode = lackAfter
 	s.CurrentPriority = prioAfter
+	if sum.AutoExecuted > 0 || sum.Reconciled > 0 {
+		s.WindowRetryCount = 0
+	}
 	ws, nr, nt, alertMissing := ComputeNextCheck(s, epsAfter, now, ov.ShowEnded)
 	sum.WindowState = ws
 	if !nt.IsZero() {
@@ -1965,6 +2235,12 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 
 // ApproveCandidate executes a queued candidate manually or via AI decision.
 func (e *Engine) ApproveCandidate(ctx context.Context, candID, note string) error {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return errors.New("订阅引擎正在停机或恢复备份，请稍后重试")
+	}
+	defer done()
+	ctx = opCtx
 	sc, err := e.db.GetSubscriptionCandidate(candID)
 	if err != nil {
 		return err
@@ -2025,6 +2301,12 @@ func (e *Engine) RejectCandidate(candID, note string) error {
 
 // RetryOfflineJob validates, locks, re-submits a failed offline job, and resets unverified episodes to offline_pending.
 func (e *Engine) RetryOfflineJob(ctx context.Context, jobID string) (store.SubscriptionOfflineJob, error) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return store.SubscriptionOfflineJob{}, errors.New("订阅引擎正在停机或恢复备份，请稍后重试")
+	}
+	defer done()
+	ctx = opCtx
 	initial, err := e.db.GetOfflineJob(jobID)
 	if err != nil {
 		return store.SubscriptionOfflineJob{}, err
@@ -2046,9 +2328,20 @@ func (e *Engine) RetryOfflineJob(ctx context.Context, jobID string) (store.Subsc
 	if !ok {
 		return store.SubscriptionOfflineJob{}, storage.ErrNotSupported
 	}
+	resv, rerr := od.ResolveOffline(ctx, job.MagnetURL)
+	if rerr != nil && !errors.Is(rerr, storage.ErrNotSupported) {
+		_ = e.db.UpdateOfflineJob(job.ID, "failed", job.Progress, engine.SanitizeErrForLog(rerr))
+		return store.SubscriptionOfflineJob{}, rerr
+	}
+	targetURL := job.MagnetURL
+	if resv.ResolvedURL != "" {
+		targetURL = resv.ResolvedURL
+	}
 	tk, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
-		URL:       job.MagnetURL,
-		DstDirRel: job.TargetDir,
+		URL:         targetURL,
+		ResType:     resv.ResType,
+		DstDirRel:   job.TargetDir,
+		FileIndexes: resv.RecommendIndexes,
 	})
 	if err != nil {
 		_ = e.db.UpdateOfflineJob(job.ID, "failed", job.Progress, engine.SanitizeErrForLog(err))
@@ -2060,13 +2353,16 @@ func (e *Engine) RetryOfflineJob(ctx context.Context, jobID string) (store.Subsc
 		StorageID:      job.StorageID,
 		Provider:       job.Provider,
 		RemoteTaskID:   tk.TaskID,
-		MagnetURL:      job.MagnetURL,
+		MagnetURL:      targetURL,
 		TargetDir:      job.TargetDir,
 		Episodes:       job.Episodes,
 		Status:         "running",
 		Progress:       tk.Progress,
 	})
 	if err == nil {
+		if job.CandidateID != "" {
+			_ = e.db.UpdateCandidateDecision(job.CandidateID, "executed", "已重新投递离线任务 "+created.ID)
+		}
 		_ = e.db.UpdateOfflineJob(job.ID, "archived", job.Progress, "已重新投递为 "+created.ID)
 		if s, serr := e.db.GetSubscription(job.SubscriptionID); serr == nil {
 			season := effectiveSeasonNum(s)
@@ -2089,6 +2385,12 @@ func (e *Engine) RetryOfflineJob(ctx context.Context, jobID string) (store.Subsc
 
 // PollOfflineJobs refreshes active offline download tasks and triggers downstream pipeline on completion.
 func (e *Engine) PollOfflineJobs(ctx context.Context) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	ctx = opCtx
 	jobs, err := e.db.ListActiveOfflineJobs()
 	if err != nil {
 		return
@@ -2107,7 +2409,8 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 			}
 			handleOfflineFail := func(reason string, notifyTitle string) []notify.Event {
 				var evs []notify.Event
-				_ = e.db.UpdateOfflineJob(j.ID, "failed", j.Progress, reason)
+				safeReason := store.SanitizeURLSecrets(reason)
+				_ = e.db.UpdateOfflineJob(j.ID, "failed", j.Progress, safeReason)
 				s, serr := e.db.GetSubscription(j.SubscriptionID)
 				season := 1
 				if serr == nil {
@@ -2132,15 +2435,15 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 					}
 				}
 				hasSibling := e.hasOtherActiveOrSucceededSiblingOfflineJob(j.SubscriptionID, j.ID, j.CandidateID)
-				if !hasSibling && !allAlreadyVerified {
+				if !hasSibling && (!allAlreadyVerified || (serr == nil && s.AllowUpgrade)) {
 					if j.CandidateID != "" {
-						_ = e.db.UpdateCandidateDecision(j.CandidateID, "failed", reason)
+						_ = e.db.UpdateCandidateDecision(j.CandidateID, "failed", safeReason)
 					}
 					if serr == nil {
 						evs = append(evs, notify.Event{
 							Type:  "missing_alert",
 							Title: fmt.Sprintf(notifyTitle, s.Title),
-							Items: []string{fmt.Sprintf("集数：%v · %s", j.Episodes, reason)},
+							Items: []string{fmt.Sprintf("集数：%v · %s", j.Episodes, safeReason)},
 						})
 					}
 				}
@@ -2162,7 +2465,9 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 			tk, err := od.GetOfflineTask(pctx, j.RemoteTaskID)
 			pcancel()
 			if err != nil {
-				_ = e.db.UpdateOfflineJob(j.ID, j.Status, j.Progress, err.Error())
+				if !strings.HasPrefix(j.LastError, "等待目录对账|") {
+					_ = e.db.UpdateOfflineJob(j.ID, j.Status, j.Progress, engine.SanitizeErrForLog(err))
+				}
 				return nil
 			}
 			if tk.Status == "failed" {
@@ -2220,6 +2525,21 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 			var offVerified []offLandedInfo
 			offUpgradedSet := make(map[int]bool)
 			var offVerifiedEps []int
+			if len(targetEps) == 0 && s.MediaType != "movie" {
+				epSeen := make(map[int]bool)
+				for _, it := range dirEntries {
+					if sh, ok := seasonHintWithPath(it.Name, it.Path); ok && sh != season {
+						continue
+					}
+					for _, me := range extractEntryEpisodes(s, it.Name) {
+						if me > 0 && !epSeen[me] {
+							epSeen[me] = true
+							targetEps = append(targetEps, me)
+						}
+					}
+				}
+				sort.Ints(targetEps)
+			}
 			for _, ep := range targetEps {
 				prev, hasPrev := prevEps[ep]
 				landedPath := ""
@@ -2321,9 +2641,41 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 				s.CurrentPriority = candPrio
 			}
 			_ = e.db.UpdateOfflineJob(j.ID, "archived", 100, "")
+			// Release any unlanded episodes from this job back to missing unless covered by another active offline job.
+			if len(targetEps) > len(offUpgradedSet) {
+				otherCovered := make(map[int]bool)
+				if siblings, serr := e.db.ListOfflineJobsBySubscription(s.ID, 100); serr == nil {
+					for _, sib := range siblings {
+						if sib.ID != j.ID && (sib.Status == "pending" || sib.Status == "running") {
+							for _, sep := range normalizeCandidateEpisodes(s, sib.Episodes) {
+								otherCovered[sep] = true
+							}
+						}
+					}
+				}
+				for _, epNum := range targetEps {
+					if offUpgradedSet[epNum] || otherCovered[epNum] {
+						continue
+					}
+					if prev, ok := prevEps[epNum]; !ok || prev.Status == "offline_pending" {
+						_ = e.db.SetEpisodeStatus(s.ID, season, epNum, "missing")
+					}
+				}
+			}
 			epsAfter, _ := e.db.ListSubscriptionEpisodes(s.ID)
+			epMapAfter := make(map[int]store.SubscriptionEpisode, len(epsAfter))
+			for _, ep := range epsAfter {
+				if ep.SeasonNum > 0 && ep.SeasonNum != season {
+					continue
+				}
+				epMapAfter[ep.EpisodeNum] = ep
+			}
 			ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
 			now := time.Now().UTC()
+			lackAfter, prioAfter, _, _ := e.computeLackAndPriority(s, epMapAfter, now, ov)
+			_ = e.db.UpdateSubscriptionProgress(s.ID, lackAfter, prioAfter, s.TotalEpisode, false)
+			s.LackEpisode = lackAfter
+			s.CurrentPriority = prioAfter
 			ws, nr, nt, _ := ComputeNextCheck(s, epsAfter, now, ov.ShowEnded)
 			nextCheckStr := ""
 			if !nt.IsZero() {
@@ -2354,6 +2706,12 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 
 // IngestTGMessage handles push notifications from Tencent Cloud tg-search-bridge watcher.
 func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text string) ([]string, error) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return nil, nil
+	}
+	defer done()
+	ctx = opCtx
 	cands := ParseTGMessage(chatRef, msgID, text)
 	if len(cands) == 0 {
 		return nil, nil
@@ -2368,7 +2726,8 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 		if s.Status != "airing" || !AllowProvider(s.SourceSites, "tg") {
 			continue
 		}
-		hit := strings.Contains(lowText, strings.ToLower(s.Title))
+		trimTitle := strings.TrimSpace(s.Title)
+		hit := len([]rune(trimTitle)) >= 2 && strings.Contains(lowText, strings.ToLower(trimTitle))
 		if !hit {
 			for _, al := range s.Aliases {
 				if t := strings.TrimSpace(al); len([]rune(t)) >= 2 && strings.Contains(lowText, strings.ToLower(t)) {
@@ -2383,7 +2742,11 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 		matched = append(matched, s.ID)
 		// Directly persist matched parsed candidates and feed them into checkOneWithSeeds for full policy evaluation.
 		subCopy := s
-		ruleSet := e.effectiveRuleSet(subCopy)
+		ruleSet, ruleErr := e.effectiveRuleSetStrict(subCopy)
+		if ruleErr != nil {
+			log.Printf("IngestTGMessage skipped (%s): %v", subCopy.ID, ruleErr)
+			continue
+		}
 		var seedCands []Candidate
 		for _, cand := range cands {
 			cCopy := cand
@@ -2480,6 +2843,12 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 
 // RunDueChecks runs CheckOne for all due airing subscriptions with bounded concurrency (2).
 func (e *Engine) RunDueChecks(ctx context.Context) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	ctx = opCtx
 	due, err := e.db.ListDueSubscriptions(time.Now().UTC().Format(time.RFC3339))
 	if err != nil || len(due) == 0 {
 		return
@@ -2504,16 +2873,21 @@ loop:
 
 // SyncAllSchedules refreshes release calendars for all airing subscriptions.
 func (e *Engine) SyncAllSchedules(ctx context.Context) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	subs, err := e.db.ListSubscriptions()
 	if err != nil {
 		return
 	}
 	for _, s := range subs {
-		if ctx.Err() != nil {
+		if opCtx.Err() != nil {
 			return
 		}
 		if s.Status == "airing" {
-			_, _ = SyncSubscriptionSchedule(ctx, e.db, s)
+			_, _ = SyncSubscriptionSchedule(opCtx, e.db, s)
 		}
 	}
 }
@@ -2526,6 +2900,10 @@ func (e *Engine) HealthStatus(ctx context.Context) map[string]any {
 		h := p.Health(ctx)
 		out = append(out, h)
 		res[p.Name()] = h
+		if p.Name() == "gying" {
+			// Keep legacy "hgeme" key pointing to gying status for backwards compatibility.
+			res["hgeme"] = h
+		}
 	}
 	res["providers"] = out
 	return res
@@ -2567,13 +2945,262 @@ func (e *Engine) RunHealthAudit(ctx context.Context) {
 	}
 }
 
+// ProviderSearchEvent reports one discovery site's incremental result during a streaming resource search.
+type ProviderSearchEvent struct {
+	ProviderID   string      `json:"providerId"`
+	ProviderName string      `json:"providerName"`
+	DoneCount    int         `json:"doneCount"`
+	Total        int         `json:"total"`
+	ElapsedMs    int64       `json:"elapsedMs"`
+	Candidates   []Candidate `json:"candidates"`
+	Error        string      `json:"error,omitempty"`
+}
+
+// SearchSourcesStream queries all enabled discovery providers matching sites concurrently,
+// invoking onStart with the active list and onEvent as each provider finishes.
+func (e *Engine) SearchSourcesStream(
+	ctx context.Context,
+	q SearchQuery,
+	sites []string,
+	onStart func([]ProviderDescriptor),
+	onEvent func(ProviderSearchEvent),
+) ([]Candidate, []ProviderSearchEvent) {
+	statuses := e.ListProviders(ctx)
+	type activeItem struct {
+		desc ProviderDescriptor
+		prov SearchProvider
+	}
+	provByID := make(map[string]SearchProvider, len(e.providers))
+	for _, p := range e.providers {
+		provByID[strings.ToLower(strings.TrimSpace(p.Name()))] = p
+	}
+	var active []activeItem
+	descs := make([]ProviderDescriptor, 0)
+	for _, st := range statuses {
+		if !st.Enabled {
+			continue
+		}
+		if !AllowProvider(sites, st.Descriptor.ID) {
+			continue
+		}
+		p, ok := provByID[strings.ToLower(strings.TrimSpace(st.Descriptor.ID))]
+		if !ok {
+			continue
+		}
+		active = append(active, activeItem{desc: st.Descriptor, prov: p})
+		descs = append(descs, st.Descriptor)
+	}
+	if onStart != nil {
+		onStart(descs)
+	}
+	if len(active) == 0 {
+		return []Candidate{}, []ProviderSearchEvent{}
+	}
+
+	total := len(active)
+	seenIdx := make(map[string]int)
+	var (
+		mu        sync.Mutex
+		emitMu    sync.Mutex
+		all       = make([]Candidate, 0)
+		events    = make([]ProviderSearchEvent, 0, len(active))
+		doneCount int
+		wg        sync.WaitGroup
+	)
+	dedupKey := func(c Candidate) string {
+		if k := CanonicalResourceKey(c); k != "" {
+			return k
+		}
+		if fp := strings.TrimSpace(c.Fingerprint); fp != "" {
+			return fp
+		}
+		return strings.ToLower(strings.TrimSpace(c.Kind)) + "|" + strings.TrimSpace(c.URL)
+	}
+
+	for _, item := range active {
+		wg.Add(1)
+		go func(ai activeItem) {
+			defer wg.Done()
+			pStart := time.Now()
+			pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer pCancel()
+
+			ev := ProviderSearchEvent{
+				ProviderID:   ai.desc.ID,
+				ProviderName: ai.desc.Name,
+				Total:        total,
+				Candidates:   []Candidate{},
+			}
+			var res []Candidate
+			var err error
+			if e.registry != nil {
+				if ok, until := e.registry.Acquire(pCtx, ai.prov.Name()); !ok {
+					if until != "" {
+						ev.Error = "冷却中至 " + until
+					} else if pCtx.Err() != nil {
+						ev.Error = "已取消或超时"
+					}
+					ev.ElapsedMs = time.Since(pStart).Milliseconds()
+					mu.Lock()
+					doneCount++
+					ev.DoneCount = doneCount
+					events = append(events, ev)
+					mu.Unlock()
+					if onEvent != nil {
+						onEvent(ev)
+					}
+					return
+				}
+			}
+			pq := q
+			pq.DirectTest = false
+			res, err = ai.prov.Search(pCtx, pq)
+			ev.ElapsedMs = time.Since(pStart).Milliseconds()
+			if e.registry != nil && e.registry.budget != nil {
+				if err != nil {
+					if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+						e.registry.budget.RecordFailure(ai.prov.Name(), time.Now().UTC())
+					}
+				} else {
+					e.registry.budget.RecordSuccess(ai.prov.Name())
+				}
+			}
+			if err != nil {
+				ev.Error = engine.SanitizeErrForLog(err)
+			}
+
+			mu.Lock()
+			fresh := make([]Candidate, 0, len(res))
+			for _, c := range res {
+				if c.Origin == "" {
+					c.Origin = ai.desc.ID
+				}
+				k := dedupKey(c)
+				if k != "|" {
+					if idx, exists := seenIdx[k]; exists {
+						if all[idx].PassCode == "" && c.PassCode != "" {
+							all[idx].PassCode = c.PassCode
+						}
+						if c.Seeds > all[idx].Seeds {
+							all[idx].Seeds = c.Seeds
+						}
+						continue
+					}
+					seenIdx[k] = len(all) + len(fresh)
+				}
+				fresh = append(fresh, c)
+			}
+			ev.Candidates = fresh
+			all = append(all, fresh...)
+			events = append(events, ev)
+			mu.Unlock()
+
+			if onEvent != nil {
+				emitMu.Lock()
+				mu.Lock()
+				doneCount++
+				ev.DoneCount = doneCount
+				mu.Unlock()
+				onEvent(ev)
+				emitMu.Unlock()
+			} else {
+				mu.Lock()
+				doneCount++
+				mu.Unlock()
+			}
+		}(item)
+	}
+	wg.Wait()
+
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].QualityRank != all[j].QualityRank {
+			return all[i].QualityRank < all[j].QualityRank
+		}
+		if all[i].HasChineseSub != all[j].HasChineseSub {
+			return all[i].HasChineseSub
+		}
+		return all[i].Seeds > all[j].Seeds
+	})
+	return dedupeCandidates(all), events
+}
+
+// trackOp guards a synchronous engine operation against Stop/PauseAndDrain and links its ctx to baseCtx.
+func (e *Engine) trackOp(ctx context.Context) (context.Context, func(), bool) {
+	e.stopMu.RLock()
+	if e.stopped || e.permanentlyStopped {
+		e.stopMu.RUnlock()
+		return ctx, func() {}, false
+	}
+	bCtx := e.baseCtx
+	e.wg.Add(1)
+	e.stopMu.RUnlock()
+	opCtx := ctx
+	var cancel context.CancelFunc = func() {}
+	if bCtx != nil {
+		if ctx == nil {
+			opCtx, cancel = context.WithCancel(bCtx)
+		} else {
+			opCtx, cancel = context.WithCancel(ctx)
+			stopLink := context.AfterFunc(bCtx, cancel)
+			origCancel := cancel
+			cancel = func() {
+				stopLink()
+				origCancel()
+			}
+		}
+	}
+	return opCtx, func() {
+		cancel()
+		e.wg.Done()
+	}, true
+}
+
+// ScheduleAsyncSync runs a background schedule sync managed by the engine's WaitGroup and ingest semaphore.
+func (e *Engine) ScheduleAsyncSync(subSnap store.Subscription, onUpdated func(store.Subscription)) {
+	e.stopMu.RLock()
+	if e.stopped || e.permanentlyStopped {
+		e.stopMu.RUnlock()
+		return
+	}
+	bCtx := e.baseCtx
+	e.wg.Add(1)
+	e.stopMu.RUnlock()
+	go func() {
+		defer e.wg.Done()
+		if bCtx == nil {
+			bCtx = context.Background()
+		}
+		select {
+		case e.ingestSem <- struct{}{}:
+			defer func() { <-e.ingestSem }()
+		case <-bCtx.Done():
+			return
+		}
+		bgCtx, bgCancel := context.WithTimeout(bCtx, 15*time.Second)
+		defer bgCancel()
+		if _, err := SyncSubscriptionSchedule(bgCtx, e.db, subSnap); err == nil && onUpdated != nil {
+			if updated, uerr := e.db.GetSubscription(subSnap.ID); uerr == nil {
+				onUpdated(updated)
+			}
+		}
+	}()
+}
+
 // SearchAllSources performs an immediate cross-source search across all registered providers.
 func (e *Engine) SearchAllSources(ctx context.Context, q SearchQuery) ([]Candidate, []string) {
+	return e.SearchSourcesForSites(ctx, q, nil)
+}
+
+// SearchSourcesForSites performs a bounded-timeout cross-source search restricted to sites whitelist (nil = all).
+func (e *Engine) SearchSourcesForSites(ctx context.Context, q SearchQuery, sites []string) ([]Candidate, []string) {
 	var mu sync.Mutex
 	var all []Candidate
 	var errs []string
 	var wg sync.WaitGroup
 	for _, p := range e.providers {
+		if !AllowProvider(sites, p.Name()) {
+			continue
+		}
 		wg.Add(1)
 		go func(prov SearchProvider) {
 			defer wg.Done()
@@ -2587,10 +3214,14 @@ func (e *Engine) SearchAllSources(ctx context.Context, q SearchQuery) ([]Candida
 					return
 				}
 			}
-			res, err := prov.Search(ctx, q)
+			pCtx, pCancel := context.WithTimeout(ctx, 12*time.Second)
+			res, err := prov.Search(pCtx, q)
+			pCancel()
 			if e.registry != nil && e.registry.budget != nil {
 				if err != nil {
-					e.registry.budget.RecordFailure(prov.Name(), time.Now().UTC())
+					if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+						e.registry.budget.RecordFailure(prov.Name(), time.Now().UTC())
+					}
 				} else {
 					e.registry.budget.RecordSuccess(prov.Name())
 				}
@@ -2604,5 +3235,5 @@ func (e *Engine) SearchAllSources(ctx context.Context, q SearchQuery) ([]Candida
 		}(p)
 	}
 	wg.Wait()
-	return all, errs
+	return dedupeCandidates(all), errs
 }

@@ -606,27 +606,65 @@ func safeRegexMatch(pattern, text string) bool {
 	}
 	re, err := regexp.Compile("(?i)" + p)
 	if err != nil {
-		return true
+		return false
 	}
 	return re.MatchString(text)
 }
 
+func resolveBuiltinAlias(raw string) (BuiltinRuleSpec, bool) {
+	key := strings.ToUpper(strings.TrimSpace(raw))
+	if key == "" {
+		return BuiltinRuleSpec{}, false
+	}
+	switch key {
+	case "WEB-DL", "WEBRIP":
+		key = "WEBDL"
+	case "HDR10+", "HDR10", "HDRVIVID":
+		key = "HDR"
+	case "杜比视界", "DOVI", "DV":
+		key = "DOLBY"
+	case "全景声", "杜比全景声":
+		key = "ATMOS"
+	case "蓝光原盘":
+		key = "BLU"
+	case "蓝光", "BLU-RAY":
+		key = "BLURAY"
+	case "中字":
+		key = "CNSUB"
+	case "2160P", "UHD":
+		key = "4K"
+	}
+	spec, ok := builtinRuleMap[key]
+	return spec, ok
+}
+
+func matchHardFilterToken(raw, title, origLang string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return true
+	}
+	if spec, ok := resolveBuiltinAlias(raw); ok {
+		return matchBuiltin(spec, title, origLang)
+	}
+	return safeRegexMatch(raw, title)
+}
+
 // MatchHardFilters enforces quality, resolution, effect, includeRegex, and excludeRegex on candidate titles.
 func MatchHardFilters(s store.Subscription, title string) bool {
-	if s.Quality != "" && !safeRegexMatch(s.Quality, title) {
+	if s.Quality != "" && !matchHardFilterToken(s.Quality, title, s.OriginalLang) {
 		return false
 	}
-	if s.Resolution != "" && !safeRegexMatch(s.Resolution, title) {
+	if s.Resolution != "" && !matchHardFilterToken(s.Resolution, title, s.OriginalLang) {
 		return false
 	}
-	if s.Effect != "" && !safeRegexMatch(s.Effect, title) {
+	if s.Effect != "" && !matchHardFilterToken(s.Effect, title, s.OriginalLang) {
 		return false
 	}
 	if strings.TrimSpace(s.IncludeRegex) != "" && !safeRegexMatch(s.IncludeRegex, title) {
 		return false
 	}
 	if strings.TrimSpace(s.ExcludeRegex) != "" {
-		if re, err := regexp.Compile("(?i)" + strings.TrimSpace(s.ExcludeRegex)); err == nil && re.MatchString(title) {
+		re, err := regexp.Compile("(?i)" + strings.TrimSpace(s.ExcludeRegex))
+		if err != nil || re.MatchString(title) {
 			return false
 		}
 	}
@@ -659,6 +697,16 @@ func ResolveEffectiveRuleGroups(all []store.FilterRuleGroup, s store.Subscriptio
 			}
 		} else if g.IsDefaultSub {
 			out = append(out, g)
+		}
+	}
+	if len(out) == 0 && s.AllowUpgrade {
+		for _, g := range all {
+			if g.MediaType != "" && !strings.EqualFold(g.MediaType, s.MediaType) {
+				continue
+			}
+			if g.IsDefaultSub {
+				out = append(out, g)
+			}
 		}
 	}
 	return out

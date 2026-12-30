@@ -2,12 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconBolt,
   IconCheck,
+  IconClose,
   IconCloudDownload,
   IconEdit,
   IconLink,
   IconPause,
   IconPlay,
-  IconPlus,
   IconRadar,
   IconRefresh,
   IconSearch,
@@ -57,17 +57,22 @@ import {
   WINDOW_STATE_LABEL,
   applyDefaultConfigToForm,
   fmtShortTime,
+  getCloudStorages,
   makeEmptySubForm,
+  pickDefaultCloudStorageId,
   subToForm,
   type SubFormState,
 } from './subscriptions/constants'
 import { SubCard } from './subscriptions/SubCard'
 import { SubCalendarView } from './subscriptions/SubCalendarView'
 import { SubEditDialog } from './subscriptions/SubEditDialog'
+import { SubSearchWorkspace, type SearchMode } from './subscriptions/SubSearchWorkspace'
 import { RuleGroupDialog } from './subscriptions/RuleGroupDialog'
 import { SubHistoryDialog } from './subscriptions/SubHistoryDialog'
 
 const SORT_STORAGE_KEY = 'cirro_sub_sort'
+const RECENT_SEARCH_KEY = 'cirro_sub_recent_searches'
+const MAX_RECENT_SEARCHES = 5
 
 export function SubscriptionsView() {
   const { subscriptions, setSubscriptions, storages, tasks, storageName, backendOnline, setRoute, setSettingsTab } = useApp()
@@ -107,17 +112,103 @@ export function SubscriptionsView() {
   const [submittingCandKey, setSubmittingCandKey] = useState<string | null>(null)
   const [unbindingSrcId, setUnbindingSrcId] = useState<string | null>(null)
   const detailReqRef = useRef(0)
+  const detailSessionRef = useRef(0)
   const subTitleMap = useMemo(() => new Map(subscriptions.map(s => [s.id, s.title])), [subscriptions])
+  const cloudStorages = useMemo(() => getCloudStorages(storages), [storages])
   const defaultStorageId = useMemo(
-    () => storages.find(x => x.type === 'pan123' || x.type === 'guangya')?.id || storages[0]?.id || 'local-default',
+    () => pickDefaultCloudStorageId(storages),
     [storages],
   )
 
   // Create/Edit & Default Template modal
   const [editMode, setEditMode] = useState<'subscription' | 'default'>('subscription')
   const [formOpen, setFormOpen] = useState(false)
-  const [form, setForm] = useState<SubFormState>(() => makeEmptySubForm(storages[0]?.id || 'local-default'))
+  const [form, setForm] = useState<SubFormState>(() => makeEmptySubForm(pickDefaultCloudStorageId(storages)))
   const [savingForm, setSavingForm] = useState(false)
+
+  // Inline full-width MoviePilot-style search workspace + anchored suggestion dropdown
+  const [searchActive, setSearchActive] = useState(false)
+  const [quickSearchMode, setQuickSearchMode] = useState<SearchMode>('meta')
+  const [quickSearchText, setQuickSearchText] = useState('')
+  const [searchTrigger, setSearchTrigger] = useState<{ query: string; mode: SearchMode; seq: number }>({
+    query: '',
+    mode: 'meta',
+    seq: 0,
+  })
+  const [suggestOpen, setSuggestOpen] = useState(false)
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(RECENT_SEARCH_KEY)
+      const parsed = raw ? JSON.parse(raw) : []
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, MAX_RECENT_SEARCHES) : []
+    } catch {
+      return []
+    }
+  })
+  const searchBoxRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const saveRecentSearch = useCallback((kw: string) => {
+    const clean = kw.trim()
+    if (!clean) return
+    setRecentSearches(prev => {
+      const next = [clean, ...prev.filter(x => x.toLowerCase() !== clean.toLowerCase())].slice(0, MAX_RECENT_SEARCHES)
+      try { localStorage.setItem(RECENT_SEARCH_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+      return next
+    })
+  }, [])
+
+  const removeRecentSearch = useCallback((kw: string) => {
+    setRecentSearches(prev => {
+      const next = prev.filter(x => x !== kw)
+      try { localStorage.setItem(RECENT_SEARCH_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+      return next
+    })
+  }, [])
+
+  const clearRecentSearches = useCallback(() => {
+    setRecentSearches([])
+    try { localStorage.removeItem(RECENT_SEARCH_KEY) } catch { /* ignore */ }
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        setSuggestOpen(true)
+      } else if (e.key === 'Escape' && suggestOpen) {
+        setSuggestOpen(false)
+        searchInputRef.current?.blur()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [suggestOpen])
+
+  useEffect(() => {
+    if (!suggestOpen) return
+    const onDocClick = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSuggestOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [suggestOpen])
+
+  const matchedSubSuggestions = useMemo(() => {
+    const kw = quickSearchText.trim().toLowerCase()
+    if (!kw) return []
+    return subscriptions
+      .filter(s => s.title.toLowerCase().includes(kw) || (s.aliases || []).some(a => a.toLowerCase().includes(kw)))
+      .slice(0, 4)
+  }, [subscriptions, quickSearchText])
+
+  const showSuggestMenu =
+    suggestOpen &&
+    ((!quickSearchText.trim() && recentSearches.length > 0) ||
+      (Boolean(quickSearchText.trim()) && matchedSubSuggestions.length > 0))
 
   // Detail modal
   const [detailOpen, setDetailOpen] = useState(false)
@@ -128,7 +219,7 @@ export function SubscriptionsView() {
   const [searchingSources, setSearchingSources] = useState(false)
   const [liveCandidates, setLiveCandidates] = useState<SubscriptionCandidateItem[]>([])
   const [executedLiveKeys, setExecutedLiveKeys] = useState<Set<string>>(new Set())
-  const [busyCandId, setBusyCandId] = useState<string | null>(null)
+  const [busyCandIds, setBusyCandIds] = useState<Set<string>>(new Set())
   const prevSubIdsRef = useRef<Set<string>>(new Set())
 
   // Bind source mini-form inside detail modal
@@ -205,12 +296,13 @@ export function SubscriptionsView() {
   }, [subTab, backendOnline, loadOfflineOverview])
 
   const closeDetail = useCallback(() => {
+    detailSessionRef.current += 1
     detailReqRef.current += 1
     setDetailOpen(false)
     setDetailLoading(false)
     setSearchingSources(false)
     setRefreshingSchedule(false)
-    setBusyCandId(null)
+    setBusyCandIds(new Set())
     setSubmittingCandKey(null)
     setBindingSrc(false)
     setUnbindingSrcId(null)
@@ -309,9 +401,10 @@ export function SubscriptionsView() {
   }, [subscriptions, detailOpen, detailSubId, closeDetail])
 
   const openDetail = (s: SubscriptionItem, tab: 'episodes' | 'candidates' | 'sources' | 'offline' = 'episodes') => {
+    detailSessionRef.current += 1
     setSearchingSources(false)
     setRefreshingSchedule(false)
-    setBusyCandId(null)
+    setBusyCandIds(new Set())
     setSubmittingCandKey(null)
     setBindingSrc(false)
     setUnbindingSrcId(null)
@@ -326,10 +419,19 @@ export function SubscriptionsView() {
     void refreshDetail(s.id)
   }
 
-  const openCreate = () => {
-    setEditMode('subscription')
-    setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
-    setFormOpen(true)
+  const executeSearch = (raw: string, mode: SearchMode = quickSearchMode) => {
+    const kw = raw.trim()
+    if (kw) saveRecentSearch(kw)
+    setQuickSearchText(kw)
+    setQuickSearchMode(mode)
+    setSearchTrigger(prev => ({ query: kw, mode, seq: prev.seq + 1 }))
+    setSearchActive(true)
+    setSuggestOpen(false)
+  }
+
+  const openCreate = (mode: SearchMode = 'meta') => {
+    executeSearch(quickSearchText, mode)
+    window.setTimeout(() => searchInputRef.current?.focus(), 60)
   }
 
   const openEdit = (s: SubscriptionItem) => {
@@ -343,8 +445,12 @@ export function SubscriptionsView() {
       toast.error('请填写剧名 / 片名')
       return
     }
-    if (!form.primaryStorageId || !form.primaryDstPath.trim()) {
-      toast.error('请选择主目标云盘并填写目标目录')
+    if (!form.primaryStorageId || !cloudStorages.some(st => st.id === form.primaryStorageId)) {
+      toast.error('请先添加并选择目标云盘（不支持本地存储）')
+      return
+    }
+    if (!form.primaryDstPath.trim()) {
+      toast.error('请填写目标云盘保存目录')
       return
     }
     const incRx = form.includeRegex.trim()
@@ -364,6 +470,7 @@ export function SubscriptionsView() {
       seasonNum: Number(form.seasonNum) || 1,
       tmdbId: Number(form.tmdbId) || 0,
       bgmId: Number(form.bgmId) || 0,
+      doubanId: form.doubanId.trim(),
       posterUrl: form.posterUrl.trim(),
       backdropUrl: form.backdropUrl.trim(),
       voteAverage: Number(form.voteAverage) || 0,
@@ -384,7 +491,7 @@ export function SubscriptionsView() {
       searchIntervalHours: Math.max(0, Math.min(8760, Number(form.searchIntervalHours) || 0)),
       primaryStorageId: form.primaryStorageId,
       primaryDstPath: form.primaryDstPath.trim(),
-      secondaryStorageId: form.secondaryStorageId,
+      secondaryStorageId: cloudStorages.some(st => st.id === form.secondaryStorageId) ? form.secondaryStorageId : '',
       secondaryDstPath: form.secondaryDstPath.trim(),
       routingPolicy: form.routingPolicy,
       linkedPipelineId: form.linkedPipelineId,
@@ -414,6 +521,7 @@ export function SubscriptionsView() {
       }
       setSubscriptions(prev => (form.id ? prev.map(x => (x.id === form.id ? fake : x)) : [fake, ...prev]))
       setFormOpen(false)
+      if (!form.id) setSearchActive(false)
       toast.success(form.id ? '已保存订阅修改' : '已创建订阅（离线演示）')
       return
     }
@@ -426,6 +534,7 @@ export function SubscriptionsView() {
       } else {
         const res = await api.createSubscription(payload)
         setSubscriptions(prev => (prev.some(x => x.id === res.subscription.id) ? prev : [res.subscription, ...prev]))
+        setSearchActive(false)
         toast.success(`已创建订阅「${res.subscription.title}」`)
       }
       setFormOpen(false)
@@ -445,7 +554,7 @@ export function SubscriptionsView() {
     }
     try {
       const saved = await api.saveDefaultSubscribeConfigs({ [mt]: cfg })
-      setDefaultConfigs(saved)
+      setDefaultConfigs(prev => ({ ...prev, ...(saved || {}), [mt]: (saved && saved[mt]) || cfg }))
       toast.success(`已保存${MEDIA_TYPE_LABEL[mt] || mt}默认规则`)
     } catch (e: any) {
       toast.error(e.message)
@@ -676,10 +785,139 @@ export function SubscriptionsView() {
   return (
     <div className="space-y-5">
       {/* Minimal Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">订阅</h1>
-        <div className="flex flex-wrap items-center gap-2">
-          {subscriptions.length > 0 && (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">订阅</h1>
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div ref={searchBoxRef} className="relative w-full min-w-0 sm:w-auto sm:flex-none">
+            <form
+              className="flex h-9 w-full items-center overflow-hidden rounded-[10px] border border-input bg-card shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-[border-color,box-shadow] focus-within:border-primary focus-within:ring-2 focus-within:ring-ring/25 sm:w-auto"
+              onSubmit={e => {
+                e.preventDefault()
+                executeSearch(quickSearchText, quickSearchMode)
+              }}
+            >
+              <KSelect
+                aria-label="搜索模式"
+                value={quickSearchMode}
+                onValueChange={v => {
+                  const nextMode = v as SearchMode
+                  setQuickSearchMode(nextMode)
+                  if (searchActive && quickSearchText.trim()) {
+                    executeSearch(quickSearchText, nextMode)
+                  }
+                }}
+                className="h-9 w-[74px] shrink-0 rounded-none border-0 border-r border-border bg-subtle/50 px-2 text-[12.5px] font-medium hover:border-border focus:ring-0 sm:w-[88px] sm:px-2.5"
+                options={[
+                  { value: 'meta', label: '元数据' },
+                  { value: 'resource', label: '资源' },
+                ]}
+              />
+              <div className="relative flex min-w-0 flex-1 items-center sm:flex-none">
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  aria-label="搜索影视剧或资源"
+                  className="h-9 w-full min-w-[120px] bg-transparent px-3 pr-9 text-[13px] text-foreground placeholder:text-muted-foreground/80 focus:outline-none sm:w-52 sm:pr-12"
+                  placeholder={quickSearchMode === 'meta' ? '搜片名订阅...' : '搜网盘或磁力资源...'}
+                  value={quickSearchText}
+                  onFocus={() => setSuggestOpen(true)}
+                  onChange={e => {
+                    setQuickSearchText(e.target.value)
+                    setSuggestOpen(true)
+                  }}
+                />
+                {quickSearchText ? (
+                  <button
+                    type="button"
+                    aria-label="清空搜索词"
+                    onClick={() => {
+                      setQuickSearchText('')
+                      searchInputRef.current?.focus()
+                    }}
+                    className="absolute right-2 flex h-5 w-5 items-center justify-center rounded-md text-muted-foreground hover:bg-subtle hover:text-foreground"
+                  >
+                    <IconClose className="h-3 w-3" />
+                  </button>
+                ) : (
+                  <kbd className="pointer-events-none absolute right-2 hidden rounded border border-border bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline-block">
+                    Ctrl K
+                  </kbd>
+                )}
+              </div>
+              <button
+                type="submit"
+                aria-label="搜索入库"
+                className="flex h-full shrink-0 items-center gap-1 bg-primary px-3 text-[12.5px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
+              >
+                <IconSearch className="h-3.5 w-3.5" />
+                <span>搜索</span>
+              </button>
+            </form>
+
+            {/* Anchored suggestion dropdown (recent searches & local matched subscriptions only) */}
+            {showSuggestMenu && (
+              <div className="anim-popover absolute right-0 top-[calc(100%+6px)] z-50 w-[min(360px,calc(100vw-32px))] overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg">
+                {!quickSearchText.trim() ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between px-2.5 py-1">
+                      <span className="text-[11.5px] font-medium text-muted-foreground">近期搜索</span>
+                      <button
+                        type="button"
+                        onClick={clearRecentSearches}
+                        className="text-[11.5px] text-muted-foreground hover:text-foreground"
+                      >
+                        清空
+                      </button>
+                    </div>
+                    {recentSearches.map(term => (
+                      <div key={term} className="group flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-subtle">
+                        <button
+                          type="button"
+                          onClick={() => executeSearch(term, quickSearchMode)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] text-foreground"
+                        >
+                          <IconTrigger className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="truncate">{term}</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`移除搜索记录 ${term}`}
+                          onClick={e => {
+                            e.stopPropagation()
+                            removeRecentSearch(term)
+                          }}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-60 hover:bg-card hover:text-foreground hover:opacity-100"
+                        >
+                          <IconClose className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <div className="px-2.5 py-1 text-[11.5px] font-medium text-muted-foreground">已订阅匹配</div>
+                    {matchedSubSuggestions.map(sub => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => {
+                          setSuggestOpen(false)
+                          openDetail(sub, 'episodes')
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-subtle"
+                      >
+                        <span className="truncate text-[13px] font-medium text-foreground">{sub.title}</span>
+                        <span className="shrink-0 text-[11px] text-muted-foreground">
+                          {MEDIA_TYPE_LABEL[sub.mediaType] || sub.mediaType}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          {!searchActive && subTab === 'list' && subscriptions.length > 0 && (
             <KButton
               variant={batchMode ? 'primary' : 'outline'}
               size="sm"
@@ -697,18 +935,45 @@ export function SubscriptionsView() {
           <KButton
             variant="ghost"
             size="icon"
-            title="订阅与寻源设置"
+            title="订阅与搜索设置"
             aria-label="订阅设置"
             onClick={() => { setRoute('settings'); setSettingsTab('subscription') }}
           >
             <IconSettings className="h-4 w-4" />
           </KButton>
-          <KButton variant="primary" size="sm" onClick={openCreate}>
-            <IconPlus className="h-3.5 w-3.5" /> 新建订阅
-          </KButton>
         </div>
       </div>
 
+      {searchActive ? (
+        <SubSearchWorkspace
+          query={searchTrigger.query}
+          mode={searchTrigger.mode}
+          triggerSeq={searchTrigger.seq}
+          existingSubs={subscriptions}
+          cloudStorages={cloudStorages}
+          defaultStorageId={defaultStorageId}
+          defaultConfigs={defaultConfigs}
+          backendOnline={backendOnline}
+          onBack={() => setSearchActive(false)}
+          onSearchResourcesForTitle={title => executeSearch(title, 'resource')}
+          onQuickSubscribed={async sub => {
+            setSubscriptions(prev => (prev.some(x => x.id === sub.id) ? prev : [sub, ...prev]))
+            await reloadSubscriptions()
+            setSearchActive(false)
+          }}
+          onOpenConfigure={pf => {
+            setEditMode('subscription')
+            setForm(pf)
+            setFormOpen(true)
+          }}
+          onOpenExisting={sub => openDetail(sub, 'episodes')}
+          onGoAddStorage={() => {
+            setRoute('settings')
+            setSettingsTab('storage')
+          }}
+        />
+      ) : (
+        <>
       {activeOfflineJobs.length > 0 && subTab !== 'offline' && (
         <button
           type="button"
@@ -728,7 +993,14 @@ export function SubscriptionsView() {
         <KTabs
           variant="underline"
           value={subTab}
-          onValueChange={v => setSubTab(v as 'list' | 'calendar' | 'offline')}
+          onValueChange={v => {
+            const next = v as 'list' | 'calendar' | 'offline'
+            setSubTab(next)
+            if (next !== 'list') {
+              setBatchMode(false)
+              setSelectedIds(new Set())
+            }
+          }}
           layoutId="sub-main-tabs"
           items={[
             { value: 'list', label: '追更', ...(subscriptions.length > 0 ? { count: subscriptions.length } : {}) },
@@ -780,7 +1052,7 @@ export function SubscriptionsView() {
             </div>
             <div className="relative col-span-2 sm:w-44">
               <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <KInput className="pl-8" placeholder="搜索..." value={keyword} onChange={e => setKeyword(e.target.value)} />
+              <KInput className="pl-8" placeholder="筛选已订阅..." value={keyword} onChange={e => setKeyword(e.target.value)} />
             </div>
           </div>
         )}
@@ -822,11 +1094,13 @@ export function SubscriptionsView() {
       {subTab === 'list' && (
         filteredSubs.length === 0 ? (
           <div className="soft-card flex flex-col items-center justify-center gap-3 px-6 py-20 text-center">
-            <IconRadar className="h-9 w-9 text-muted-foreground/45" />
-            <div className="text-[15px] font-medium text-foreground">暂无订阅</div>
-            <p className="text-[13px] text-muted-foreground">添加想追的剧集或电影，自动获取云盘资源</p>
-            <KButton variant="primary" size="sm" className="mt-1" onClick={openCreate}>
-              <IconPlus className="h-3.5 w-3.5" /> 新建订阅
+            <div className="grid h-12 w-12 place-items-center rounded-2xl bg-primary-soft/80 primary-text">
+              <IconRadar className="h-6 w-6" />
+            </div>
+            <div className="text-[15px] font-semibold text-foreground">暂无订阅</div>
+            <p className="text-[13px] text-muted-foreground">默认按元数据搜索订阅，也可切换资源直接转存、秒传或离线</p>
+            <KButton variant="primary" size="sm" className="mt-1" onClick={() => openCreate('meta')}>
+              <IconSearch className="h-3.5 w-3.5" /> 搜索入库
             </KButton>
           </div>
         ) : (
@@ -907,6 +1181,8 @@ export function SubscriptionsView() {
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* Create / Edit Dialog */}
       <SubEditDialog
@@ -915,7 +1191,7 @@ export function SubscriptionsView() {
         mode={editMode}
         form={form}
         setForm={setForm}
-        storages={storages}
+        storages={cloudStorages}
         tasks={tasks}
         ruleGroups={ruleGroups}
         providers={providers}
@@ -927,6 +1203,11 @@ export function SubscriptionsView() {
         defaultStorageId={defaultStorageId}
         defaultConfigs={defaultConfigs}
         onSaveDefaults={handleSaveDefaults}
+        onGoAddStorage={() => {
+          setFormOpen(false)
+          setRoute('settings')
+          setSettingsTab('storage')
+        }}
       />
 
       {/* Visual Filter Rule Groups Manager */}
@@ -988,20 +1269,22 @@ export function SubscriptionsView() {
       >
         {detailData && (
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
-            <div className="flex items-end justify-between gap-3 overflow-x-auto">
-              <KTabs
-                variant="underline"
-                value={detailTab}
-                onValueChange={v => setDetailTab(v as 'episodes' | 'candidates' | 'sources' | 'offline')}
-                layoutId="sub-detail-tabs"
-                items={[
-                  { value: 'episodes', label: '分集进度', count: detailData.episodes.length },
-                  { value: 'candidates', label: '候选资源', count: mergedCandidates.length },
-                  { value: 'sources', label: '已绑定老源', count: detailData.sources.length },
-                  { value: 'offline', label: '关联离线', count: detailData.offlineJobs.length },
-                ]}
-              />
-              <span className="mb-2 shrink-0 rounded-md bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 max-w-full overflow-x-auto pb-0.5">
+                <KTabs
+                  variant="underline"
+                  value={detailTab}
+                  onValueChange={v => setDetailTab(v as 'episodes' | 'candidates' | 'sources' | 'offline')}
+                  layoutId="sub-detail-tabs"
+                  items={[
+                    { value: 'episodes', label: '分集进度', count: detailData.episodes.length },
+                    { value: 'candidates', label: '候选资源', count: mergedCandidates.length },
+                    { value: 'sources', label: '已绑定老源', count: detailData.sources.length },
+                    { value: 'offline', label: '关联离线', count: detailData.offlineJobs.length },
+                  ]}
+                />
+              </div>
+              <span className="shrink-0 rounded-md bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-muted-foreground">
                 {WINDOW_STATE_LABEL[detailData.subscription.windowState] || detailData.subscription.windowState}
               </span>
             </div>
@@ -1021,20 +1304,20 @@ export function SubscriptionsView() {
                     disabled={refreshingSchedule}
                     onClick={async () => {
                       if (!backendOnline) { toast.info('离线演示模式下跳过刷新'); return }
-                      const reqId = detailReqRef.current
+                      const session = detailSessionRef.current
                       const subId = detailData.subscription.id
                       setRefreshingSchedule(true)
                       try {
                         const res = await api.refreshSubscriptionSchedule(subId)
-                        if (detailReqRef.current !== reqId) return
+                        if (detailSessionRef.current !== session) return
                         toast.success(`已刷新排期（共 ${res.episodeCount} 集）`)
                         if (res.warning) toast.warning(res.warning)
                         await refreshDetail(subId)
                         await reloadSubscriptions()
                       } catch (e: any) {
-                        if (detailReqRef.current === reqId) toast.error(e.message)
+                        if (detailSessionRef.current === session) toast.error(e.message)
                       } finally {
-                        if (detailReqRef.current === reqId) setRefreshingSchedule(false)
+                        if (detailSessionRef.current === session) setRefreshingSchedule(false)
                       }
                     }}
                   >
@@ -1073,22 +1356,22 @@ export function SubscriptionsView() {
                     size="sm"
                     disabled={searchingSources}
                     onClick={async () => {
-                      if (!backendOnline) { toast.info('离线演示模式下跳过寻源'); return }
-                      const reqId = detailReqRef.current
+                      if (!backendOnline) { toast.info('离线演示模式下跳过搜索'); return }
+                      const session = detailSessionRef.current
                       const subId = detailData.subscription.id
                       setSearchingSources(true)
                       setExecutedLiveKeys(new Set())
                       try {
                         const res = await api.searchSubscriptionSources(subId, '', 15)
-                        if (detailReqRef.current !== reqId) return
+                        if (detailSessionRef.current !== session) return
                         setLiveCandidates(res.candidates || [])
                         setExecutedLiveKeys(new Set())
                         toast.success(`检索完成，命中 ${res.candidates.length} 条符合规则的候选`)
                         if (res.errors && res.errors.length > 0) toast.warning(res.errors.join('；'))
                       } catch (e: any) {
-                        if (detailReqRef.current === reqId) toast.error(e.message)
+                        if (detailSessionRef.current === session) toast.error(e.message)
                       } finally {
-                        if (detailReqRef.current === reqId) setSearchingSources(false)
+                        if (detailSessionRef.current === session) setSearchingSources(false)
                       }
                     }}
                   >
@@ -1142,20 +1425,27 @@ export function SubscriptionsView() {
                                 <KButton
                                   variant="ghost"
                                   size="sm"
-                                  disabled={busyCandId === c.id}
+                                  disabled={busyCandIds.has(c.id)}
                                   onClick={async () => {
-                                    const reqId = detailReqRef.current
+                                    const session = detailSessionRef.current
                                     const subId = detailData.subscription.id
-                                    setBusyCandId(c.id)
+                                    setBusyCandIds(prev => new Set(prev).add(c.id))
                                     try {
                                       await api.rejectSubscriptionCandidate(subId, c.id, '人工忽略')
-                                      if (detailReqRef.current !== reqId) return
+                                      if (detailSessionRef.current !== session) return
                                       toast.success('已忽略该候选')
                                       await refreshDetail(subId)
                                     } catch (e: any) {
-                                      if (detailReqRef.current === reqId) toast.error(e.message)
+                                      if (detailSessionRef.current === session) toast.error(e.message)
                                     } finally {
-                                      if (detailReqRef.current === reqId) setBusyCandId(null)
+                                      if (detailSessionRef.current === session) {
+                                        setBusyCandIds(prev => {
+                                          if (!prev.has(c.id)) return prev
+                                          const next = new Set(prev)
+                                          next.delete(c.id)
+                                          return next
+                                        })
+                                      }
                                     }
                                   }}
                                 >
@@ -1164,21 +1454,28 @@ export function SubscriptionsView() {
                                 <KButton
                                   variant="primary"
                                   size="sm"
-                                  disabled={busyCandId === c.id}
+                                  disabled={busyCandIds.has(c.id)}
                                   onClick={async () => {
-                                    const reqId = detailReqRef.current
+                                    const session = detailSessionRef.current
                                     const subId = detailData.subscription.id
-                                    setBusyCandId(c.id)
+                                    setBusyCandIds(prev => new Set(prev).add(c.id))
                                     try {
                                       await api.approveSubscriptionCandidate(subId, c.id, '人工批准执行')
-                                      if (detailReqRef.current !== reqId) return
+                                      if (detailSessionRef.current !== session) return
                                       toast.success('已执行该候选')
                                       await refreshDetail(subId)
                                       await reloadSubscriptions()
                                     } catch (e: any) {
-                                      if (detailReqRef.current === reqId) toast.error(e.message)
+                                      if (detailSessionRef.current === session) toast.error(e.message)
                                     } finally {
-                                      if (detailReqRef.current === reqId) setBusyCandId(null)
+                                      if (detailSessionRef.current === session) {
+                                        setBusyCandIds(prev => {
+                                          if (!prev.has(c.id)) return prev
+                                          const next = new Set(prev)
+                                          next.delete(c.id)
+                                          return next
+                                        })
+                                      }
                                     }
                                   }}
                                 >
@@ -1193,7 +1490,7 @@ export function SubscriptionsView() {
                                 disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey || executedLiveKeys.has(actionKey)}
                                 onClick={async () => {
                                   if (!backendOnline) return
-                                  const reqId = detailReqRef.current
+                                  const session = detailSessionRef.current
                                   const subId = detailData.subscription.id
                                   setSubmittingCandKey(actionKey)
                                   try {
@@ -1207,14 +1504,14 @@ export function SubscriptionsView() {
                                       dstDirRel: detailData.subscription.primaryDstPath || '/',
                                       newName: !safeName || safeName === '.' || safeName === '..' ? undefined : safeName,
                                     })
-                                    if (detailReqRef.current !== reqId) return
+                                    if (detailSessionRef.current !== session) return
                                     setExecutedLiveKeys(prev => new Set(prev).add(actionKey))
                                     toast.success('已投递至云盘离线队列，可在「文件 → 离线下载」查看进度')
                                     await refreshDetail(subId, { keepLive: true })
                                   } catch (e: any) {
-                                    if (detailReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
+                                    if (detailSessionRef.current === session) toast.error(`投递失败：${e.message}`)
                                   } finally {
-                                    if (detailReqRef.current === reqId) setSubmittingCandKey(null)
+                                    if (detailSessionRef.current === session) setSubmittingCandKey(null)
                                   }
                                 }}
                               >
@@ -1228,20 +1525,24 @@ export function SubscriptionsView() {
                                 disabled={!detailData.subscription.primaryStorageId || submittingCandKey === actionKey || executedLiveKeys.has(actionKey)}
                                 onClick={async () => {
                                   if (!backendOnline) return
-                                  const reqId = detailReqRef.current
+                                  const session = detailSessionRef.current
                                   setSubmittingCandKey(actionKey)
                                   try {
                                     const res = await api.importRapidFiles(detailData.subscription.primaryStorageId, {
                                       dstDirRel: detailData.subscription.primaryDstPath || '/',
                                       manifest: c.url,
                                     })
-                                    if (detailReqRef.current !== reqId) return
-                                    setExecutedLiveKeys(prev => new Set(prev).add(actionKey))
-                                    toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
+                                    if (detailSessionRef.current !== session) return
+                                    if (res.matched > 0 || (res.skipped ?? 0) > 0) {
+                                      setExecutedLiveKeys(prev => new Set(prev).add(actionKey))
+                                      toast.success(`秒传完成：命中 ${res.matched} · 跳过 ${res.skipped ?? 0} · 未命中 ${res.missed}`)
+                                    } else {
+                                      toast.warning(`秒传未命中，未写入文件（未命中 ${res.missed}）`)
+                                    }
                                   } catch (e: any) {
-                                    if (detailReqRef.current === reqId) toast.error(`秒传失败：${e.message}`)
+                                    if (detailSessionRef.current === session) toast.error(`秒传失败：${e.message}`)
                                   } finally {
-                                    if (detailReqRef.current === reqId) setSubmittingCandKey(null)
+                                    if (detailSessionRef.current === session) setSubmittingCandKey(null)
                                   }
                                 }}
                               >
@@ -1289,7 +1590,7 @@ export function SubscriptionsView() {
                       onClick={async () => {
                         if (!backendOnline) { toast.info('离线演示模式下跳过绑定老源'); return }
                         if (!bindUrl.trim()) { toast.error('请填写分享链接'); return }
-                        const reqId = detailReqRef.current
+                        const session = detailSessionRef.current
                         const subId = detailData.subscription.id
                         setBindingSrc(true)
                         try {
@@ -1299,18 +1600,19 @@ export function SubscriptionsView() {
                             passCode: bindPass.trim(),
                             label: bindLabel.trim(),
                           })
-                          if (detailReqRef.current !== reqId) return
+                          if (detailSessionRef.current !== session) return
                           setBindUrl('')
                           setBindPass('')
                           setBindLabel('')
                           toast.success('已绑定老源')
                           await refreshDetail(subId)
                         } catch (e: any) {
-                          if (detailReqRef.current === reqId) toast.error(e.message)
+                          if (detailSessionRef.current === session) toast.error(e.message)
                         } finally {
-                          if (detailReqRef.current === reqId) setBindingSrc(false)
+                          if (detailSessionRef.current === session) setBindingSrc(false)
                         }
                       }}
+                      className="h-9 rounded-[10px]"
                     >
                       <IconLink className="h-3.5 w-3.5" /> 绑定
                     </KButton>
@@ -1322,11 +1624,11 @@ export function SubscriptionsView() {
                 ) : (
                   <div className="divide-y divide-border/75 rounded-xl border border-border overflow-hidden">
                     {detailData.sources.map((src: SubscriptionSourceItem) => (
-                      <div key={src.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[12.5px]">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                      <div key={src.id} className="flex items-center justify-between gap-3 px-4 py-3 text-[12.5px]">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-medium text-foreground">{src.label || SOURCE_TYPE_LABEL[src.sourceType] || src.sourceType}</span>
-                            <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{SOURCE_STATUS_LABEL[src.status] || src.status}</span>
+                            <span className="text-[11px] text-muted-foreground">· {SOURCE_STATUS_LABEL[src.status] || src.status}</span>
                             {src.failCount > 0 && <span className="text-[11px] warning-text num">失败 {src.failCount}</span>}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{src.sourceUrl}</div>
@@ -1334,22 +1636,22 @@ export function SubscriptionsView() {
                         <KButton
                           variant="ghost"
                           size="sm"
-                          className="destructive-text"
+                          className="shrink-0 destructive-text"
                           disabled={unbindingSrcId === src.id}
                           onClick={async () => {
                             if (unbindingSrcId === src.id) return
-                            const reqId = detailReqRef.current
+                            const session = detailSessionRef.current
                             const subId = detailData.subscription.id
                             setUnbindingSrcId(src.id)
                             try {
                               await api.unbindSubscriptionSource(subId, src.id)
-                              if (detailReqRef.current !== reqId) return
+                              if (detailSessionRef.current !== session) return
                               toast.success('已解绑老源')
                               await refreshDetail(subId)
                             } catch (e: any) {
-                              if (detailReqRef.current === reqId) toast.error(e.message)
+                              if (detailSessionRef.current === session) toast.error(e.message)
                             } finally {
-                              if (detailReqRef.current === reqId) setUnbindingSrcId(null)
+                              if (detailSessionRef.current === session) setUnbindingSrcId(null)
                             }
                           }}
                         >
@@ -1368,11 +1670,11 @@ export function SubscriptionsView() {
               ) : (
                 <div className="space-y-2.5">
                   {detailData.offlineJobs.map(j => (
-                    <div key={j.id} className="rounded-xl border border-border p-3.5 space-y-2">
+                    <div key={j.id} className="space-y-2 rounded-xl border border-border/80 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.02)]">
                       <div className="flex items-center justify-between gap-2 text-[13px]">
-                        <span className="font-mono text-[12px] text-muted-foreground truncate">{j.targetDir} · {PROVIDER_LABEL[j.provider] || j.provider}</span>
-                        <div className="flex items-center gap-2">
-                          <span className="num font-medium">{j.progress}%</span>
+                        <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted-foreground">{j.targetDir} · {PROVIDER_LABEL[j.provider] || j.provider}</span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="min-w-[38px] text-right font-medium num">{j.progress}%</span>
                           {j.status === 'failed' && (
                             <KButton variant="outline" size="sm" disabled={retryingJobId === j.id} onClick={() => void handleRetryJob(j.id)}>
                               {retryingJobId === j.id ? '重试中...' : '重试'}

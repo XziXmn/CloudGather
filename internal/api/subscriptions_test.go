@@ -103,10 +103,15 @@ func TestM4SubscriptionsBusMCPAuthAndUndo(t *testing.T) {
 	}
 
 	// 3. PermConfig AI loop: sub.create -> sub.bind_source -> sub.update -> sub.delete -> audit.undo
+	if _, err := db.SaveStorage(store.Storage{
+		ID: "st_pan123_sub", Name: "测试123云盘", DriverType: "pan123", Enabled: true, Config: store.StorageConfig{},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	cfgAI := bus.Principal{ID: "ai_cfg", Name: "配置AI", Kind: "ai", Perms: []string{bus.PermRead, bus.PermConfig}}
 	ctx := context.Background()
 
-	createRaw, err := srv.Bus.Call(ctx, cfgAI, "sub.create", json.RawMessage(`{"title":"葬送的芙莉莲","mediaType":"anime","seasonNum":1,"primaryStorageId":"local-default","primaryDstPath":"/anime/frieren"}`))
+	createRaw, err := srv.Bus.Call(ctx, cfgAI, "sub.create", json.RawMessage(`{"title":"葬送的芙莉莲","mediaType":"anime","seasonNum":1,"primaryStorageId":"st_pan123_sub","primaryDstPath":"/anime/frieren"}`))
 	if err != nil {
 		t.Fatalf("sub.create failed: %v", err)
 	}
@@ -373,5 +378,131 @@ func TestM4SubscriptionsBusMCPAuthAndUndo(t *testing.T) {
 	_, err = srv.Bus.Call(context.Background(), bus.Principal{ID: "h", Name: "我", Kind: "human", Perms: []string{bus.PermConfig}}, "sub.create", json.RawMessage(`{"title":"bad","primaryStorageId":"local-default","primaryDstPath":"/../escape"}`))
 	if err == nil {
 		t.Fatalf("expected sub.create to reject path traversal")
+	}
+}
+
+func TestSourcePluginsPresetsProviderTestAndAIGuard(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "src_plugins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srv := NewServer(db, dir, nil)
+	h := srv.Handler()
+
+	// 1. GET /api/v2/tg/channels/presets returns 13 curated channels including @seedhub_pro and @duck_pan.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/tg/channels/presets", nil))
+	if rec.Code != 200 {
+		t.Fatalf("GET presets failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var presets []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &presets); err != nil || len(presets) != 13 {
+		t.Fatalf("expected 13 presets, got %d err=%v", len(presets), err)
+	}
+	var hasSeedhubPro, hasDuckPan bool
+	for _, p := range presets {
+		ref, _ := p["chatRef"].(string)
+		if ref == "@seedhub_pro" {
+			hasSeedhubPro = true
+		}
+		if ref == "@duck_pan" {
+			hasDuckPan = true
+		}
+	}
+	if !hasSeedhubPro || !hasDuckPan {
+		t.Fatalf("presets missing expected channels: seedhub_pro=%v duck_pan=%v", hasSeedhubPro, hasDuckPan)
+	}
+
+	// 2. POST /api/v2/tg/channels/import-presets is idempotent.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v2/tg/channels/import-presets", strings.NewReader(`{}`)))
+	if rec.Code != 200 {
+		t.Fatalf("import presets failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var imp1 map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &imp1)
+	if int(imp1["imported"].(float64)) != 13 {
+		t.Fatalf("first import expected 13, got %+v", imp1)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v2/tg/channels/import-presets", strings.NewReader(`{}`)))
+	var imp2 map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &imp2)
+	if int(imp2["imported"].(float64)) != 0 || int(imp2["skipped"].(float64)) != 13 {
+		t.Fatalf("second import must be idempotent, got %+v", imp2)
+	}
+
+	// 3. POST /api/v2/subscriptions/providers/aipan/test hits mock server and returns candidate.
+	aipanMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/movies/search") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"movies": []map[string]any{{"id": "1", "title": "测试电影"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"title":    "测试电影",
+			"panLinks": []map[string]any{{"kind": "123", "url": "https://www.123pan.com/s/test-api", "title": "123 4K"}},
+		})
+	}))
+	defer aipanMock.Close()
+	_ = db.SavePlugin("ext_src_aipan", true, map[string]any{"baseUrl": aipanMock.URL, "useProxy": false})
+
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/subscriptions/providers/aipan/test", strings.NewReader(`{"keyword":"测试电影","limit":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("provider test failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var testRes map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &testRes)
+	if int(testRes["count"].(float64)) != 1 {
+		t.Fatalf("expected 1 candidate from aipan test, got %+v", testRes)
+	}
+
+	// 4. AI client must be blocked from overwriting ext_src_gying / ext_src_seedhub cookie/baseUrl.
+	_ = db.SavePlugin("ext_src_gying", true, map[string]any{"baseUrl": "https://www.xn--wcv59z.com", "cookie": "PHPSESSID=real"})
+	aiCfg := bus.Principal{ID: "ai1", Name: "AI", Kind: "mcp", Perms: []string{bus.PermRead, bus.PermConfig}}
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "plugins.update", json.RawMessage(`{"id":"ext_src_gying","enabled":true,"config":{"baseUrl":"https://evil.example"}}`)); err == nil {
+		t.Fatalf("expected AI baseUrl override on ext_src_gying blocked")
+	}
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "plugins.update", json.RawMessage(`{"id":"ext_src_gying","enabled":true,"config":{"cookie":"evil=1"}}`)); err == nil {
+		t.Fatalf("expected AI cookie override on ext_src_gying blocked")
+	}
+
+	// 5. Verify ext_src_seedhub cookie masking (hasCookie=true, raw secret stripped) and AI guard.
+	_ = db.SavePlugin("ext_src_seedhub", true, map[string]any{"baseUrl": "https://sidhub.cc", "cookie": "cf_clearance=TOP_SECRET_SH"})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/plugins", nil))
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/v2/plugins failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "TOP_SECRET_SH") {
+		t.Fatalf("GET /api/v2/plugins leaked ext_src_seedhub cookie")
+	}
+	var pluginsResp []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &pluginsResp); err != nil {
+		t.Fatal(err)
+	}
+	foundSH := false
+	for _, pl := range pluginsResp {
+		if pl["id"] == "ext_src_seedhub" {
+			foundSH = true
+			cfg, _ := pl["config"].(map[string]any)
+			if cfg["hasCookie"] != true {
+				t.Fatalf("expected ext_src_seedhub config.hasCookie=true, got %+v", cfg)
+			}
+		}
+	}
+	if !foundSH {
+		t.Fatalf("ext_src_seedhub missing from GET /api/v2/plugins")
+	}
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "plugins.update", json.RawMessage(`{"id":"ext_src_seedhub","enabled":true,"config":{"baseUrl":"https://evil.example"}}`)); err == nil {
+		t.Fatalf("expected AI baseUrl override on ext_src_seedhub blocked")
+	}
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "plugins.update", json.RawMessage(`{"id":"ext_src_seedhub","enabled":true,"config":{"cookie":"evil=1"}}`)); err == nil {
+		t.Fatalf("expected AI cookie override on ext_src_seedhub blocked")
 	}
 }

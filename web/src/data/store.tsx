@@ -541,6 +541,7 @@ export interface ExtensionItem {
   name: string
   desc: string
   enabled: boolean
+  config?: Record<string, any>
   fields: Array<{ k: string; label: string; type?: 'bool' | 'text'; val: string | boolean }>
 }
 
@@ -910,9 +911,11 @@ const initialFilesTree: Record<string, FileEntry[]> = {
   ],
 }
 
+export const DEFAULT_GLOBAL_PROXY_URL = 'http://192.168.31.233:7890'
+
 const initialExtensions: ExtensionItem[] = [
   { id: 'ext_audit', name: '健康巡检', desc: '一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件', enabled: true, fields: [{ k: 'auditDir', label: '默认巡检子目录（留空扫根目录）', val: '' }] },
-  { id: 'ext_scrape', name: '媒体刮削', desc: '统一配置 TMDB / Bangumi 识别密钥、语言、代理与默认刮削规则', enabled: true, fields: [{ k: 'source', label: '默认识别源（tmdb / bangumi）', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'tmdbApiKey', label: 'TMDB API 密钥', val: '' }, { k: 'bangumiToken', label: 'Bangumi 访问令牌（可选）', val: '' }, { k: 'proxyUrl', label: '网络代理地址（国内访问 TMDB 建议配置）', val: '' }, { k: 'writeNfo', label: '默认写入标准 NFO 文件', type: 'bool', val: true }, { k: 'downloadPoster', label: '默认下载海报封面', type: 'bool', val: true }, { k: 'keepExisting', label: '保留已有刮削不覆盖', type: 'bool', val: true }] },
+  { id: 'ext_scrape', name: '媒体刮削', desc: '统一配置 TMDB / Bangumi 识别密钥、语言、代理与默认刮削规则', enabled: true, fields: [{ k: 'source', label: '默认识别源（tmdb / bangumi）', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'tmdbApiKey', label: 'TMDB API 密钥', val: '' }, { k: 'bangumiToken', label: 'Bangumi 访问令牌（可选）', val: '' }, { k: 'proxyUrl', label: '全局网络代理地址（与设置 → 常规同步）', val: DEFAULT_GLOBAL_PROXY_URL }, { k: 'writeNfo', label: '默认写入标准 NFO 文件', type: 'bool', val: true }, { k: 'downloadPoster', label: '默认下载海报封面', type: 'bool', val: true }, { k: 'keepExisting', label: '保留已有刮削不覆盖', type: 'bool', val: true }] },
   { id: 'ext_complete', name: '刮削补全', desc: '仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有刮削文件', enabled: true, fields: [{ k: 'source', label: '默认补全源（tmdb / bangumi）', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'fillNfo', label: '仅补缺 NFO 文件', type: 'bool', val: true }, { k: 'fillPoster', label: '仅补缺海报（poster.jpg）', type: 'bool', val: true }, { k: 'fillFanart', label: '仅补缺背景图（fanart.jpg）', type: 'bool', val: false }] },
   { id: 'ext_zh', name: '元数据汉化', desc: '将已有英文 NFO 的标题与剧情简介替换为中文，保留原有评分与结构', enabled: true, fields: [{ k: 'lang', label: '目标中文区域（zh-CN / zh-TW）', val: 'zh-CN' }, { k: 'translateTitle', label: '汉化影片标题（title）', type: 'bool', val: true }, { k: 'translatePlot', label: '汉化剧情简介（plot）', type: 'bool', val: true }, { k: 'onlyNonChinese', label: '仅处理非中文条目', type: 'bool', val: true }] },
   { id: 'ext_rewrite', name: 'STRM 内容替换', desc: '生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换', enabled: false, fields: [{ k: 'from', label: '查找内容', val: '' }, { k: 'to', label: '替换为', val: '' }, { k: 'regex', label: '启用正则表达式', type: 'bool', val: false }] },
@@ -1042,7 +1045,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch { /* ignore */ }
     return 'sky'
   })
-  const [route, setRoute] = useState<RouteId>('tasks')
+  const [route, setRoute] = useState<RouteId>(() => {
+    try {
+      const raw = sessionStorage.getItem('cirro_restore_return')
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed?.route && ['tasks', 'subscriptions', 'files', 'plugins', 'logs', 'settings'].includes(parsed.route)) {
+          return parsed.route as RouteId
+        }
+      }
+    } catch { /* ignore */ }
+    return 'tasks'
+  })
   const [compact, setCompactState] = useState(() => {
     try { return localStorage.getItem('cirro_compact') === 'true' } catch { return false }
   })
@@ -1125,7 +1139,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ttl: '6h',
     lanBypass: true,
     linkMode: 'fileid',
-    baseUrl: 'http://127.0.0.1:8086',
+    baseUrl: typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : 'http://127.0.0.1:8086',
+    baseUrlAuto: true,
     proxyEnabled: false,
     proxyBind: '0.0.0.0',
     proxyPort: 8097,
@@ -1210,7 +1225,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     maxTasks: 4,
     heartbeatGuard: true,
     globalCleanup: true,
-    proxyUrl: '',
+    proxyUrl: DEFAULT_GLOBAL_PROXY_URL,
     strmRootDir: '/strm',
     mediaExts: ['mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'iso', 'flv', 'wmv', 'webm', 'rmvb'],
     mediaMinSizeMb: 0,
@@ -1256,7 +1271,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true
     let es: EventSource | null = null
-    let onUnauth: (() => void) | null = null
+    let hasConnectedOnce = false
+    let unauthStopped = false
     let retryTimer: number | null = null
     let retryAttempt = 0
     const RETRY_DELAYS_MS = [2000, 5000, 10000]
@@ -1264,6 +1280,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let sseRetryAttempt = 0
     let sseErrCount = 0
     const SSE_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000]
+
+    const onUnauth = () => {
+      unauthStopped = true
+      if (retryTimer != null) {
+        window.clearTimeout(retryTimer)
+        retryTimer = null
+      }
+      if (sseReconnectTimer != null) {
+        window.clearTimeout(sseReconnectTimer)
+        sseReconnectTimer = null
+      }
+      if (resyncTimerRef.current != null) {
+        window.clearTimeout(resyncTimerRef.current)
+        resyncTimerRef.current = null
+      }
+      es?.close()
+      es = null
+    }
+    window.addEventListener('cirro:unauthorized', onUnauth)
 
     const applyBootstrapSnapshot = (data: Record<string, any>) => {
       if (data.version) setAppVersion(String(data.version))
@@ -1336,12 +1371,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    let unauthStopped = false
     const doRefreshBootstrap = async (): Promise<boolean> => {
       const seq = ++syncSeqRef.current
       try {
         const fresh = await api.bootstrap()
         if (!active || seq !== syncSeqRef.current) return false
+        unauthStopped = false
+        sseRetryAttempt = 0
         setBackendOnline(true)
         applyBootstrapSnapshot(fresh)
         return true
@@ -1365,25 +1401,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const ensureSSE = () => {
       if (!active || es || unauthStopped) return
-      let sawReadyOnce = false
+      sseErrCount = 0
+      if (sseReconnectTimer != null) {
+        window.clearTimeout(sseReconnectTimer)
+        sseReconnectTimer = null
+      }
       try {
         const curEs = new EventSource('/api/v2/events')
         es = curEs
-        if (onUnauth) window.removeEventListener('cirro:unauthorized', onUnauth)
-        onUnauth = () => {
-          unauthStopped = true
-          if (retryTimer != null) {
-            window.clearTimeout(retryTimer)
-            retryTimer = null
-          }
-          if (sseReconnectTimer != null) {
-            window.clearTimeout(sseReconnectTimer)
-            sseReconnectTimer = null
-          }
-          es?.close()
-          es = null
-        }
-        window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
         const scheduleSSEReconnect = () => {
           if (!active || unauthStopped || sseReconnectTimer != null) return
           const delay = SSE_RETRY_DELAYS_MS[Math.min(sseRetryAttempt++, SSE_RETRY_DELAYS_MS.length - 1)]
@@ -1391,7 +1416,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             sseReconnectTimer = null
             if (!active || unauthStopped) return
             ensureSSE()
-            scheduleReconnectSync()
           }, delay)
         }
         curEs.onerror = () => {
@@ -1405,13 +1429,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               .then(me => {
                 if (!active || unauthStopped) return
                 if (me?.authEnabled && !me?.authenticated) {
-                  window.dispatchEvent(new CustomEvent('cirro:unauthorized'))
+                  // Short grace re-check prevents kicking the admin tab during PUT /settings Set-Cookie race.
+                  window.setTimeout(() => {
+                    if (!active || unauthStopped) return
+                    void api.authMe()
+                      .then(me2 => {
+                        if (!active || unauthStopped) return
+                        if (me2?.authEnabled && !me2?.authenticated) {
+                          window.dispatchEvent(new CustomEvent('cirro:unauthorized'))
+                        } else {
+                          scheduleSSEReconnect()
+                        }
+                      })
+                      .catch(() => {
+                        if (!active || unauthStopped) return
+                        scheduleSSEReconnect()
+                      })
+                  }, 350)
                   return
                 }
                 scheduleSSEReconnect()
               })
               .catch(() => {
                 if (!active || unauthStopped) return
+                if (sseRetryAttempt >= 2) setBackendOnline(false)
                 scheduleSSEReconnect()
               })
           }
@@ -1419,10 +1460,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         curEs.addEventListener('ready', () => {
           sseRetryAttempt = 0
           sseErrCount = 0
-          if (sawReadyOnce) {
+          setBackendOnline(true)
+          if (hasConnectedOnce) {
             scheduleReconnectSync()
           }
-          sawReadyOnce = true
+          hasConnectedOnce = true
         })
         curEs.addEventListener('resync', () => {
           scheduleReconnectSync()
@@ -1583,16 +1625,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         window.clearTimeout(resyncTimerRef.current)
         resyncTimerRef.current = null
       }
-      if (onUnauth) window.removeEventListener('cirro:unauthorized', onUnauth)
+      window.removeEventListener('cirro:unauthorized', onUnauth)
       es?.close()
     }
   }, [])
-  const [mediaServers, setMediaServers] = useState<MediaServer[]>([
-    { id: 'ms1', name: '飞牛影视', type: 'fnos', host: 'http://127.0.0.1:5666', autoRefresh: true, status: 'online' },
-    { id: 'ms2', name: 'Emby', type: 'emby', host: 'http://192.168.1.20:8096', autoRefresh: true, status: 'online' },
-    { id: 'ms3', name: 'Jellyfin', type: 'jellyfin', host: 'http://192.168.1.21:8096', autoRefresh: false, status: 'idle' },
-    { id: 'ms4', name: 'Plex', type: 'plex', host: 'http://192.168.1.22:32400', autoRefresh: false, status: 'idle' },
-  ])
+  const [mediaServers, setMediaServers] = useState<MediaServer[]>([])
   const [mcpEnabled, setMcpEnabled] = useState(true)
   const [mcpClients, setMcpClients] = useState<McpClient[]>([
     { id: 'mc1', name: 'Claude Desktop', mask: 'mcp_ck_8f4a••••••91e2', perms: ['read', 'run', 'config'], lastUsed: '6 分钟前', calls: 142 },
@@ -1605,7 +1642,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [taskModal, setTaskModal] = useState<AppContextValue['taskModal']>({ open: false, editing: null })
   const [storageModal, setStorageModal] = useState<AppContextValue['storageModal']>({ open: false, editing: null })
-  const [settingsTab, setSettingsTab] = useState('storage')
+  const [settingsTab, setSettingsTab] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('cirro_restore_return')
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (typeof parsed?.settingsTab === 'string' && parsed.settingsTab) {
+          return parsed.settingsTab
+        }
+      }
+    } catch { /* ignore */ }
+    return 'storage'
+  })
+  React.useEffect(() => {
+    try { sessionStorage.removeItem('cirro_restore_return') } catch { /* ignore */ }
+  }, [])
   const [pluginsTab, setPluginsTab] = useState('ext')
   const [openPluginId, setOpenPluginId] = useState<string | null>(null)
   const [logTab, setLogTab] = useState('runs')

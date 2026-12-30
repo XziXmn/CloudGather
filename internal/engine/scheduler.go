@@ -22,10 +22,11 @@ import (
 
 // SubscriptionHooks allows internal/sub to attach periodic tasks without import cycles.
 type SubscriptionHooks struct {
-	CheckDue      func(context.Context)
-	PollOffline   func(context.Context)
-	SyncSchedules func(context.Context)
-	HealthAudit   func(context.Context)
+	CheckDue       func(context.Context)
+	PollOffline    func(context.Context)
+	SyncSchedules  func(context.Context)
+	HealthAudit    func(context.Context)
+	PollTGChannels func(context.Context)
 }
 
 // Scheduler manages Cron schedules, periodic due cleanups, offline storage recovery probes,
@@ -105,6 +106,13 @@ func (s *Scheduler) Start(parent context.Context) error {
 	s.ctx, s.cancel = context.WithCancel(parent)
 	s.cron = cron.New()
 	if err := s.reloadLocked(); err != nil {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		s.cancel = nil
+		s.ctx = nil
+		s.cron = nil
+		s.started = false
 		return err
 	}
 	s.cron.Start()
@@ -250,24 +258,11 @@ func (s *Scheduler) Reload() error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.pauseGen++
-	oldCancel := s.watchCancel
-	oldWG := s.watchWG
-	oldCronCancel := s.cronCancel
 	drainCron := s.drainingCronDone
 	drainWG := s.drainingWG
-	s.watchCancel = nil
-	s.watchWG = nil
-	s.cronCancel = nil
 	s.mu.Unlock()
 
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if oldCronCancel != nil {
-		oldCronCancel()
-	}
-	// Never start a second cron generation while a paused generation is still draining.
+	// Never start a second cron generation (or cancel ScheduleResumeAfterDrain) while a paused generation is still draining.
 	if drainCron != nil {
 		t := time.NewTimer(3 * time.Second)
 		select {
@@ -298,8 +293,25 @@ func (s *Scheduler) Reload() error {
 		}
 		t.Stop()
 	}
-	// Wait for the previous watcher generation outside s.mu with a bounded timeout
-	// so hung SMB/NFS/FUSE mounts never stall HTTP mutations forever.
+
+	s.mu.Lock()
+	if !s.started || s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.pauseGen++
+	gen := s.pauseGen
+	oldCancel := s.watchCancel
+	oldWG := s.watchWG
+	s.watchCancel = nil
+	s.watchWG = nil
+	s.mu.Unlock()
+
+	// Stop old watchers first; keep current cron context alive until old watchers drain
+	// so a timed-out Reload never silently kills active scheduled jobs or loses cronCancel.
+	if oldCancel != nil {
+		oldCancel()
+	}
 	if oldWG != nil {
 		wgDone := make(chan struct{})
 		go func() {
@@ -309,13 +321,50 @@ func (s *Scheduler) Reload() error {
 		t := time.NewTimer(3 * time.Second)
 		select {
 		case <-wgDone:
+			t.Stop()
 		case <-t.C:
+			t.Stop()
+			s.mu.Lock()
+			s.drainingWG = wgDone
+			s.mu.Unlock()
+			go func() {
+				<-wgDone
+				s.reloadMu.Lock()
+				defer s.reloadMu.Unlock()
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.pauseGen != gen || !s.started || s.stopped || s.paused {
+					return
+				}
+				if s.drainingWG == wgDone {
+					s.drainingWG = nil
+				}
+				if s.cronCancel != nil {
+					s.cronCancel()
+					s.cronCancel = nil
+				}
+				if s.ctx == nil {
+					s.ctx, s.cancel = context.WithCancel(context.Background())
+				}
+				if s.cron == nil {
+					s.cron = cron.New()
+					s.cron.Start()
+				}
+				for _, entry := range s.cron.Entries() {
+					s.cron.Remove(entry.ID)
+				}
+				_ = s.reloadLocked()
+			}()
+			return errors.New("旧监听协程尚未排空，暂缓重启新监听实例（排空后自动重载）")
 		}
-		t.Stop()
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cronCancel != nil {
+		s.cronCancel()
+		s.cronCancel = nil
+	}
 	if !s.started || s.stopped {
 		return nil
 	}
@@ -471,6 +520,44 @@ func (s *Scheduler) reloadLocked() error {
 		if h.HealthAudit != nil {
 			fn := h.HealthAudit
 			_, _ = s.cron.AddFunc("0 */6 * * *", func() { fn(runCtx) })
+		}
+		if h.PollTGChannels != nil {
+			intervalMin := 15
+			monitorEnabled := true
+			if plugs, perr := s.db.ListPlugins(); perr == nil {
+				for _, pl := range plugs {
+					if pl.ID != "ext_src_tg" {
+						continue
+					}
+					if !pl.Enabled {
+						monitorEnabled = false
+						break
+					}
+					if pl.Config != nil {
+						if b, ok := pl.Config["monitorEnabled"].(bool); ok {
+							monitorEnabled = b
+						}
+						if raw := strings.TrimSpace(fmt.Sprint(pl.Config["monitorIntervalMin"])); raw != "" {
+							var parsed int
+							if _, serr := fmt.Sscanf(raw, "%d", &parsed); serr == nil && parsed >= 5 && parsed <= 180 {
+								intervalMin = parsed
+							}
+						}
+					}
+					break
+				}
+			}
+			if monitorEnabled {
+				fn := h.PollTGChannels
+				if intervalMin < 5 {
+					intervalMin = 5
+				}
+				if intervalMin > 180 {
+					intervalMin = 180
+				}
+				spec := fmt.Sprintf("@every %dm", intervalMin)
+				_, _ = s.cron.AddFunc(spec, func() { fn(runCtx) })
+			}
 		}
 	}
 

@@ -20,15 +20,15 @@ func TestWaveKHandleSubscriptionsSyncScheduleRefetches(t *testing.T) {
 	defer db.Close()
 
 	_, _ = db.SaveStorage(store.Storage{
-		ID:         "local_sub",
-		Name:       "local",
-		DriverType: "local",
-		Config:     store.StorageConfig{RootPath: dir},
+		ID:         "cloud_sub",
+		Name:       "123云盘",
+		DriverType: "pan123",
+		Enabled:    true,
 	})
 	srv := NewServer(db, dir, nil)
 	defer srv.SubEngine.Stop()
 
-	body := `{"title":"测试剧集","mediaType":"tv","primaryStorageId":"local_sub","primaryDstPath":"/TV","syncSchedule":true}`
+	body := `{"title":"测试剧集","mediaType":"tv","primaryStorageId":"cloud_sub","primaryDstPath":"/TV","syncSchedule":true}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v2/subscriptions", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

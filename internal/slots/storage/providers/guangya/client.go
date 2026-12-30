@@ -58,7 +58,20 @@ type Driver struct {
 	refresh   string
 	tokenExp  time.Time
 	idCache   map[string]cachedDirID
+
+	offlineResolveMu    sync.Mutex
+	offlineResolveCache map[string]cachedOfflineResolve
 }
+
+type cachedOfflineResolve struct {
+	res       storage.OfflineResolveResult
+	fetchedAt time.Time
+}
+
+const (
+	offlineResolveCacheTTL = 60 * time.Second
+	offlineResolveCacheMax = 64
+)
 
 type owLockEntry struct {
 	mu   sync.Mutex
@@ -360,6 +373,8 @@ func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (stri
 		}
 		newExp = time.Now().Add(ttl)
 		extraPatch["token_expires_at"] = newExp.Format(time.RFC3339)
+	} else {
+		extraPatch["token_expires_at"] = ""
 	}
 	g.mu.Lock()
 	g.token = out.AccessToken
@@ -501,7 +516,7 @@ func isTransientGuangya(httpCode int) bool {
 func isIdempotentGuangyaEndpoint(endpoint string) bool {
 	low := strings.ToLower(endpoint)
 	for _, mut := range []string{
-		"/create_task", "/create_dir", "/delete_file", "/delete_task",
+		"/create_task", "/resolve_res", "/create_dir", "/delete_file", "/delete_task",
 		"/delete_upload_task", "/move_file", "/copy_file", "/rename",
 		"/restore_share", "/get_res_center_token", "/save_file",
 	} {
@@ -510,6 +525,51 @@ func isIdempotentGuangyaEndpoint(endpoint string) bool {
 		}
 	}
 	return true
+}
+
+// parseGuangyaJSONStatus decodes a Guangya JSON object response, accepting omitted "code" (Protobuf omitempty for code=0).
+func parseGuangyaJSONStatus(rawResp []byte) (bizCode int, errField, errMsg, rawMsg string, ok bool) {
+	var rawObj map[string]json.RawMessage
+	if json.Unmarshal(rawResp, &rawObj) != nil || rawObj == nil {
+		return 0, "", "", "", false
+	}
+	var status struct {
+		Code      *int   `json:"code"`
+		Message   string `json:"message"`
+		Msg       string `json:"msg"`
+		Error     string `json:"error"`
+		ErrorDesc string `json:"error_description"`
+	}
+	if json.Unmarshal(rawResp, &status) != nil {
+		return 0, "", "", "", false
+	}
+	if status.Code != nil {
+		bizCode = *status.Code
+		ok = true
+	} else {
+		for _, k := range []string{"msg", "message", "data", "error", "error_description"} {
+			if _, exists := rawObj[k]; exists {
+				ok = true
+				break
+			}
+		}
+	}
+	rawMsg = status.Msg
+	errField = strings.TrimSpace(status.Error)
+	if errField == "" && strings.TrimSpace(status.ErrorDesc) != "" {
+		errField = strings.TrimSpace(status.ErrorDesc)
+	}
+	errMsg = strings.TrimSpace(status.Msg)
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(status.Message)
+	}
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(status.ErrorDesc)
+	}
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(status.Error)
+	}
+	return bizCode, errField, errMsg, rawMsg, ok
 }
 
 func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out any, outCode *int, allowCode156 bool) error {
@@ -548,32 +608,18 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
-		var status struct {
-			Code      *int   `json:"code"`
-			Message   string `json:"message"`
-			Msg       string `json:"msg"`
-			ErrorDesc string `json:"error_description"`
-		}
-		parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
-		bizCode := 0
-		if parsed {
-			bizCode = *status.Code
-		}
+		bizCode, errField, errMsg, rawMsg, parsed := parseGuangyaJSONStatus(rawResp)
 		if outCode != nil && parsed {
 			*outCode = bizCode
 		}
-		errMsg := strings.TrimSpace(status.Msg)
-		if errMsg == "" {
-			errMsg = strings.TrimSpace(status.Message)
-		}
-		if errMsg == "" {
-			errMsg = strings.TrimSpace(status.ErrorDesc)
-		}
-		shouldRefresh := resp.StatusCode == http.StatusUnauthorized || (parsed && bizCode == 401) || (resp.StatusCode == http.StatusForbidden && isTokenAuthFailureMsg(errMsg)) || (parsed && bizCode != 0 && isTokenAuthFailureMsg(errMsg))
+		shouldRefresh := resp.StatusCode == http.StatusUnauthorized ||
+			(parsed && bizCode == 401) ||
+			(resp.StatusCode == http.StatusForbidden && isTokenAuthFailureMsg(errMsg)) ||
+			(parsed && (bizCode != 0 || errField != "" || (rawMsg != "" && !isSuccessCodeMsg(bizCode, rawMsg))) && isTokenAuthFailureMsg(errMsg))
 		if shouldRefresh && !refreshed {
 			g.mu.RLock()
 			hasRef := g.refresh != ""
@@ -611,10 +657,13 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		if !parsed {
 			return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
 		}
-		if !(allowCode156 && bizCode == 156) && !isSuccessCodeMsg(bizCode, status.Msg) && bizCode != 0 {
+		if errField != "" {
+			return fmt.Errorf("光鸭云盘接口错误：%s", errMsg)
+		}
+		if !(allowCode156 && bizCode == 156) && !isSuccessCodeMsg(bizCode, rawMsg) && bizCode != 0 {
 			return classifyCode(bizCode, errMsg)
 		}
-		if bizCode == 0 && status.Msg != "" && !isSuccessCodeMsg(bizCode, status.Msg) && !(allowCode156 && isRapidAlreadyDoneMsg(status.Msg)) {
+		if bizCode == 0 && rawMsg != "" && !isSuccessCodeMsg(bizCode, rawMsg) && !(allowCode156 && isRapidAlreadyDoneMsg(rawMsg)) {
 			return classifyCode(bizCode, errMsg)
 		}
 		if out != nil {
@@ -674,21 +723,18 @@ func (g *Driver) postPublic(ctx context.Context, endpoint string, body any, out 
 		if resp.StatusCode >= 400 {
 			return fmt.Errorf("光鸭分享接口请求失败（HTTP %d）", resp.StatusCode)
 		}
-		var status struct {
-			Code    *int   `json:"code"`
-			Message string `json:"message"`
-			Msg     string `json:"msg"`
-		}
-		parsed := json.Unmarshal(rawResp, &status) == nil && status.Code != nil
+		bizCode, errField, errMsg, rawMsg, parsed := parseGuangyaJSONStatus(rawResp)
 		if !parsed {
 			return errors.New("光鸭分享接口返回非 JSON 响应（可能被网关或风控拦截）")
 		}
-		if *status.Code != 0 {
-			msg := status.Msg
-			if msg == "" {
-				msg = status.Message
-			}
-			return classifyCode(*status.Code, msg)
+		if errField != "" {
+			return fmt.Errorf("光鸭分享接口错误：%s", errMsg)
+		}
+		if bizCode != 0 {
+			return classifyCode(bizCode, errMsg)
+		}
+		if rawMsg != "" && !isSuccessCodeMsg(bizCode, rawMsg) {
+			return classifyCode(bizCode, errMsg)
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
@@ -750,9 +796,23 @@ func SanitizeSensitiveName(name string) string {
 		cleaned = cleaned[:idx]
 	}
 	rs := []rune(cleaned)
+	var out string
 	if len(rs) >= 2 {
 		// Insert subtle separator between first two characters to avoid keyword block.
-		return string(rs[0]) + "_" + string(rs[1:]) + ext
+		out = string(rs[0]) + "_" + string(rs[1:])
+	} else {
+		out = cleaned + "_safe"
 	}
-	return cleaned + "_safe" + ext
+	maxStemBytes := 255 - len(ext)
+	if maxStemBytes < 8 {
+		maxStemBytes = 8
+	}
+	if len(out) > maxStemBytes {
+		runes := []rune(out)
+		for len(runes) > 0 && len(string(runes)) > maxStemBytes {
+			runes = runes[:len(runes)-1]
+		}
+		out = string(runes)
+	}
+	return out + ext
 }

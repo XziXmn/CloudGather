@@ -13,6 +13,43 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
 
+func (g *Driver) getOfflineResolveCache(key string) (storage.OfflineResolveResult, bool) {
+	g.offlineResolveMu.Lock()
+	defer g.offlineResolveMu.Unlock()
+	if g.offlineResolveCache == nil {
+		return storage.OfflineResolveResult{}, false
+	}
+	ent, ok := g.offlineResolveCache[key]
+	if !ok {
+		return storage.OfflineResolveResult{}, false
+	}
+	if time.Since(ent.fetchedAt) > offlineResolveCacheTTL {
+		delete(g.offlineResolveCache, key)
+		return storage.OfflineResolveResult{}, false
+	}
+	return ent.res, true
+}
+
+func (g *Driver) setOfflineResolveCache(key string, res storage.OfflineResolveResult) {
+	g.offlineResolveMu.Lock()
+	defer g.offlineResolveMu.Unlock()
+	if g.offlineResolveCache == nil {
+		g.offlineResolveCache = make(map[string]cachedOfflineResolve)
+	}
+	if len(g.offlineResolveCache) >= offlineResolveCacheMax {
+		now := time.Now()
+		for k, v := range g.offlineResolveCache {
+			if now.Sub(v.fetchedAt) > offlineResolveCacheTTL {
+				delete(g.offlineResolveCache, k)
+			}
+		}
+		if len(g.offlineResolveCache) >= offlineResolveCacheMax {
+			g.offlineResolveCache = make(map[string]cachedOfflineResolve)
+		}
+	}
+	g.offlineResolveCache[key] = cachedOfflineResolve{res: res, fetchedAt: time.Now()}
+}
+
 func (g *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.OfflineResolveResult, error) {
 	if g.authMode != modeFull {
 		return storage.OfflineResolveResult{}, storage.ErrNotSupported
@@ -21,6 +58,11 @@ func (g *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.Off
 	if u == "" {
 		return storage.OfflineResolveResult{}, errors.New("离线链接不能为空")
 	}
+	if cached, ok := g.getOfflineResolveCache(u); ok {
+		return cached, nil
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	var resp struct {
 		Data struct {
 			ResType   int    `json:"resType"`
@@ -35,7 +77,10 @@ func (g *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.Off
 			} `json:"btResInfo"`
 		} `json:"data"`
 	}
-	if err := g.postAPI(ctx, "/cloudcollection/v1/resolve_res", map[string]any{"url": u}, &resp); err != nil {
+	if err := g.postAPI(resolveCtx, "/cloudcollection/v1/resolve_res", map[string]any{"url": u}, &resp); err != nil {
+		if errors.Is(resolveCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return storage.OfflineResolveResult{}, errors.New("光鸭云盘离线链接解析超时（冷门磁力或上游无响应），已快速中止")
+		}
 		return storage.OfflineResolveResult{}, err
 	}
 	res := storage.OfflineResolveResult{
@@ -60,6 +105,7 @@ func (g *Driver) ResolveOffline(ctx context.Context, rawURL string) (storage.Off
 			res.RecommendIndexes = append(res.RecommendIndexes, idx)
 		}
 	}
+	g.setOfflineResolveCache(u, res)
 	return res, nil
 }
 
@@ -279,6 +325,7 @@ func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, delete
 				if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr != nil {
 					return fmt.Errorf("删除离线关联文件失败：%w", derr)
 				}
+				defer g.invalidateCachePrefix("/")
 				if werr := g.waitTaskDone(ctx, delResp.Data.TaskID); werr != nil {
 					return fmt.Errorf("等待删除离线关联文件完成失败：%w", werr)
 				}

@@ -17,10 +17,23 @@ func TestOpenCRUDAndMigration(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Seeded plugins == 13 (4 media plugins + 9 STRM/sync rule plugins)
+	// Seeded plugins == 23 (10 discovery source plugins + 4 media plugins + 9 STRM/sync rule plugins)
 	plugins, err := db.ListPlugins()
-	if err != nil || len(plugins) != 13 {
-		t.Fatalf("expected 13 seeded plugins, got %d (err=%v)", len(plugins), err)
+	if err != nil || len(plugins) != 23 {
+		t.Fatalf("expected 23 seeded plugins, got %d (err=%v)", len(plugins), err)
+	}
+	var gotTGName, gotGyingName, gotSeedHubName string
+	for _, pl := range plugins {
+		if pl.ID == "ext_src_tg" {
+			gotTGName = pl.Name
+		} else if pl.ID == "ext_src_gying" {
+			gotGyingName = pl.Name
+		} else if pl.ID == "ext_src_seedhub" {
+			gotSeedHubName = pl.Name
+		}
+	}
+	if gotTGName != "Telegram频道" || gotGyingName != "观影" || gotSeedHubName != "SeedHub" {
+		t.Fatalf("unexpected source plugin names: tg=%q gying=%q seedhub=%q", gotTGName, gotGyingName, gotSeedHubName)
 	}
 
 	// Storage save masks password on output

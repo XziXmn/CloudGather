@@ -177,13 +177,15 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 			Data struct {
 				Total int `json:"total"`
 				List  []struct {
-					FileID   string `json:"fileId"`
-					ParentID string `json:"parentId"`
-					FileName string `json:"fileName"`
-					FileSize int64  `json:"fileSize"`
-					ResType  int    `json:"resType"` // 2 = dir
-					CTime    int64  `json:"ctime"`
-					UTime    int64  `json:"utime"`
+					FileID    string `json:"fileId"`
+					ParentID  string `json:"parentId"`
+					FileName  string `json:"fileName"`
+					FileSize  int64  `json:"fileSize"`
+					ResType   int    `json:"resType"` // 2 = dir
+					GCID      string `json:"gcid"`
+					Thumbnail string `json:"thumbnail"`
+					CTime     int64  `json:"ctime"`
+					UTime     int64  `json:"utime"`
 				} `json:"list"`
 			} `json:"data"`
 		}
@@ -232,6 +234,8 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 				Size:     storage.FormatBytes(it.FileSize),
 				Mtime:    mt,
 				MtimeNs:  mtNs,
+				ThumbURL: strings.TrimSpace(it.Thumbnail),
+				Hash:     strings.TrimSpace(it.GCID),
 				Kind:     storage.DetectKind(safeName, isDir),
 			})
 		}
@@ -272,8 +276,8 @@ func (g *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 		if seg == "" {
 			continue
 		}
-		if err := storage.ValidateSafeFilename(seg); err != nil {
-			return "", err
+		if seg == "." || seg == ".." || strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 }) >= 0 {
+			return "", fmt.Errorf("光鸭云盘路径段非法：%s", seg)
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := g.getCache(nextPath); ok {
@@ -320,8 +324,8 @@ func (g *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 		if seg == "" {
 			continue
 		}
-		if err := storage.ValidateSafeFilename(seg); err != nil {
-			return "", err
+		if seg == "." || seg == ".." || strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 }) >= 0 {
+			return "", fmt.Errorf("光鸭云盘路径段非法：%s", seg)
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := g.getCache(nextPath); ok {
@@ -492,12 +496,14 @@ func (g *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 	}, &out); err != nil {
 		return err
 	}
+	newRel := path.Clean(path.Join(cleanDst, path.Base(cleanSrc)))
+	defer func() {
+		g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanSrc))
+		g.invalidateCachePrefix(storage.JoinRemote(g.root, newRel))
+	}()
 	if err := g.waitTaskDone(ctx, out.Data.TaskID); err != nil {
 		return err
 	}
-	g.invalidateCachePrefix(storage.JoinRemote(g.root, cleanSrc))
-	newRel := path.Clean(path.Join(cleanDst, path.Base(cleanSrc)))
-	g.invalidateCachePrefix(storage.JoinRemote(g.root, newRel))
 	return nil
 }
 
@@ -533,11 +539,13 @@ func (g *Driver) Remove(ctx context.Context, relPaths []string) error {
 	}, &out); err != nil {
 		return err
 	}
+	defer func() {
+		for _, cp := range cleanPaths {
+			g.invalidateCachePrefix(storage.JoinRemote(g.root, cp))
+		}
+	}()
 	if err := g.waitTaskDone(ctx, out.Data.TaskID); err != nil {
 		return err
-	}
-	for _, cp := range cleanPaths {
-		g.invalidateCachePrefix(storage.JoinRemote(g.root, cp))
 	}
 	return nil
 }
@@ -585,7 +593,7 @@ func (g *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 		return nil, 0, storage.SanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 		return nil, 0, fmt.Errorf("光鸭云盘下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil
@@ -606,13 +614,26 @@ func parseSignedURLTTL(rawURL string) time.Duration {
 		if v := strings.TrimSpace(q.Get(k)); v != "" {
 			if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n > 0 {
 				var ttl time.Duration
+				if n > 1_000_000_000_000 {
+					n /= 1000
+				}
 				if n > 1_000_000_000 {
 					ttl = time.Until(time.Unix(n, 0)) - 30*time.Second
+				} else if k == "x-oss-expires" {
+					if dateStr := strings.TrimSpace(q.Get("x-oss-date")); dateStr != "" {
+						if t, terr := time.Parse("20060102T150405Z", dateStr); terr == nil {
+							ttl = time.Until(t.Add(time.Duration(n)*time.Second)) - 30*time.Second
+						} else {
+							ttl = time.Duration(n)*time.Second - 30*time.Second
+						}
+					} else {
+						ttl = time.Duration(n)*time.Second - 30*time.Second
+					}
 				} else {
 					ttl = time.Duration(n)*time.Second - 30*time.Second
 				}
 				if ttl <= 0 {
-					return 0
+					return -time.Second
 				}
 				if ttl > 30*time.Minute {
 					return 30 * time.Minute

@@ -2,11 +2,14 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,9 +23,10 @@ import (
 )
 
 var reservedSubIDs = map[string]bool{
-	"candidates":   true,
-	"offline-jobs": true,
-	"search":       true,
+	"candidates":       true,
+	"offline-jobs":     true,
+	"search":           true,
+	"search-resources": true,
 	"ingest":       true,
 	"batch":        true,
 	"history":      true,
@@ -104,13 +108,21 @@ func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 		return fmt.Errorf("订阅目标目录不能包含非法路径穿越段（..）")
 	}
 	if in.PrimaryStorageID != "" {
-		if _, gerr := s.DB.GetStorage(in.PrimaryStorageID, false); gerr != nil {
+		st, gerr := s.DB.GetStorage(in.PrimaryStorageID, false)
+		if gerr != nil {
 			return fmt.Errorf("主目标存储不存在：%s", in.PrimaryStorageID)
+		}
+		if strings.EqualFold(st.DriverType, "local") {
+			return fmt.Errorf("订阅主目标仅支持云盘存储（如 123 云盘、光鸭云盘），不支持本地存储")
 		}
 	}
 	if strings.TrimSpace(in.SecondaryStorageID) != "" {
-		if _, gerr := s.DB.GetStorage(in.SecondaryStorageID, false); gerr != nil {
+		st, gerr := s.DB.GetStorage(in.SecondaryStorageID, false)
+		if gerr != nil {
 			return fmt.Errorf("备用目标存储不存在：%s", in.SecondaryStorageID)
+		}
+		if strings.EqualFold(st.DriverType, "local") {
+			return fmt.Errorf("订阅备选目标仅支持云盘存储，不支持本地存储")
 		}
 	}
 	return nil
@@ -122,7 +134,20 @@ func (s *Server) registerSubscriptionBusOps() {
 	s.Bus.Register(bus.Operation{
 		ID: "sub.list", Domain: "subscription", Summary: "列出全部 AI 连载订阅及运行状态", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return s.DB.ListSubscriptions()
+			list, err := s.DB.ListSubscriptions()
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				for i := range list {
+					list[i].LastError = engine.SanitizeErrForLog(errors.New(list[i].LastError))
+					if list[i].LastError == "" {
+						continue
+					}
+					list[i].LastError = store.SanitizeURLSecrets(list[i].LastError)
+				}
+			}
+			return list, nil
 		},
 	})
 
@@ -134,13 +159,20 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.getSubscriptionDetail(in.ID)
+			detail, err := s.getSubscriptionDetail(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				sanitizeSubscriptionDetailForAI(detail)
+			}
+			return detail, nil
 		},
 	})
 
 	s.Bus.Register(bus.Operation{
 		ID: "sub.create", Domain: "subscription", Summary: "创建一条 AI 连载订阅（支持一键撤销，仅云盘转存/离线/秒传）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
 				store.Subscription
@@ -156,7 +188,7 @@ func (s *Server) registerSubscriptionBusOps() {
 			var prevPtr *store.Subscription
 			if in.ID != "" {
 				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
-					if p.Kind == "ai" || p.Kind == "mcp" {
+					if p.Kind != "human" && p.Kind != "user" && p.Kind != "system" {
 						return nil, fmt.Errorf("安全保护：订阅已存在，请使用 sub.update 修改既有订阅")
 					}
 					cp := prev
@@ -208,7 +240,7 @@ func (s *Server) registerSubscriptionBusOps() {
 
 	s.Bus.Register(bus.Operation{
 		ID: "sub.update", Domain: "subscription", Summary: "局部更新连载订阅配置（支持一键撤销，暂停/恢复请用 sub.pause/sub.resume）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string"},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string"},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			saved, aid, err := s.updateSubscriptionPatch(p.Name, p.Kind, raw)
 			if err != nil {
@@ -319,7 +351,14 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.DB.ListSubscriptionSources(in.ID)
+			list, err := s.DB.ListSubscriptionSources(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				sanitizeSubSourcesForAI(list)
+			}
+			return list, nil
 		},
 	})
 
@@ -376,7 +415,7 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.check_now", Domain: "subscription", Summary: "立即执行 7 步追更检查闭环（对账→判缺→老源→寻源→打分→执行/入队→推进窗口）", Perm: bus.PermRun,
+		ID: "sub.check_now", Domain: "subscription", Summary: "立即执行 7 步追更检查闭环（对账→判缺→老源→搜索→打分→执行/入队→推进窗口）", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ ID string `json:"id"` }
@@ -398,7 +437,14 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.DB.ListSubscriptionCandidates(in.ID, in.Status)
+			list, err := s.DB.ListSubscriptionCandidates(in.ID, in.Status)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				sanitizeSubCandidatesForAI(list)
+			}
+			return list, nil
 		},
 	})
 
@@ -465,7 +511,14 @@ func (s *Server) registerSubscriptionBusOps() {
 				Limit          int    `json:"limit"`
 			}
 			_ = json.Unmarshal(raw, &in)
-			return s.listOfflineJobsFiltered(in.SubscriptionID, in.Limit)
+			list, err := s.listOfflineJobsFiltered(in.SubscriptionID, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				sanitizeOfflineJobsForAI(list)
+			}
+			return list, nil
 		},
 	})
 
@@ -552,7 +605,26 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "tg.search", Domain: "tg", Summary: "通过腾讯云 tg-search-bridge 即时检索 TG 频道分享与磁链", Perm: bus.PermRead,
+		ID: "tg.channels.presets", Domain: "tg", Summary: "列出参考项目整合的公开 Telegram 频道推荐清单", Perm: bus.PermRead,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			return s.listTGChannelPresets(), nil
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "tg.channels.import_presets", Domain: "tg", Summary: "一键导入精选公开 Telegram 资源频道到频道池", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"chatRefs":{"type":"array","items":{"type":"string"}}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				ChatRefs []string `json:"chatRefs"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			return s.importTGChannelPresets(p.Name, p.Kind, in.ChatRefs)
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "tg.search", Domain: "tg", Summary: "即时检索公开 Telegram 频道（或外置桥接）分享与磁链", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["keyword"],"properties":{"keyword":{"type":"string"},"after":{"type":"string"},"limit":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -568,7 +640,27 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "tg.health", Domain: "tg", Summary: "探测 TG 桥接与 hgeme 检索通道健康状态", Perm: bus.PermRead,
+		ID: "sub.test_provider", Domain: "subscription", Summary: "对单个内置资源搜索站点插件执行实时检索测试", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["providerId","keyword"],"properties":{"providerId":{"type":"string"},"keyword":{"type":"string"},"limit":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				ProviderID string `json:"providerId"`
+				Keyword    string `json:"keyword"`
+				Limit      int    `json:"limit"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			cands, durMs, err := s.SubEngine.TestProvider(ctx, in.ProviderID, in.Keyword, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"provider": in.ProviderID, "candidates": cands, "count": len(cands), "durationMs": durMs}, nil
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "tg.health", Domain: "tg", Summary: "探测 Telegram频道 与全部内置资源搜索站点插件健康状态", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			return s.discoveryHealth(ctx), nil
 		},
@@ -601,6 +693,63 @@ func (s *Server) registerSubscriptionBusOps() {
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘转存", fmt.Sprintf("定向转存了 %d 个分享文件至「%s」", res.SavedCount, in.DstDirRel), "storage.share_save", nil)
 			}
 			return res, err
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "storage.share_quick_save", Domain: "storage", Summary: "解析并一键转存分享链接中的视频/字幕文件到目标网盘目录", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","url","dstDirRel"],"properties":{"storageId":{"type":"string"},"url":{"type":"string"},"passCode":{"type":"string"},"dstDirRel":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in shareQuickSaveReq
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			res, err := s.execStorageShareQuickSave(ctx, in)
+			if err == nil {
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘转存", fmt.Sprintf("一键转存了 %d 个分享文件至「%s」", res.SavedCount, in.DstDirRel), "storage.share_quick_save", nil)
+			}
+			return res, err
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "sub.search_resources", Domain: "subscription", Summary: "跨全部已启用资源搜索站点并发检索网盘分享/秒传/磁力", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["keyword"],"properties":{"keyword":{"type":"string"},"sites":{"type":"array","items":{"type":"string"}},"kind":{"type":"string"},"limit":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				Keyword string   `json:"keyword"`
+				Sites   []string `json:"sites"`
+				Kind    string   `json:"kind"`
+				Limit   int      `json:"limit"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			kw := strings.TrimSpace(in.Keyword)
+			if kw == "" {
+				return nil, fmt.Errorf("搜索关键词 keyword 不能为空")
+			}
+			limit := in.Limit
+			if limit <= 0 || limit > 50 {
+				limit = 20
+			}
+			start := time.Now()
+			all, stats := s.SubEngine.SearchSourcesStream(ctx, sub.SearchQuery{Keyword: kw, Limit: limit}, in.Sites, nil, nil)
+			if kind := strings.ToLower(strings.TrimSpace(in.Kind)); kind != "" && kind != "all" {
+				filtered := make([]sub.Candidate, 0, len(all))
+				for _, c := range all {
+					if strings.EqualFold(c.Kind, kind) {
+						filtered = append(filtered, c)
+					}
+				}
+				all = filtered
+			}
+			return map[string]any{
+				"candidates":     all,
+				"providerStats":  stats,
+				"totalProviders": len(stats),
+				"elapsedMs":      time.Since(start).Milliseconds(),
+			}, nil
 		},
 	})
 
@@ -677,7 +826,7 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 	}
 	allowedPatchFields := map[string]bool{
 		"title": true, "aliases": true, "mediaType": true, "year": true, "seasonNum": true,
-		"tmdbId": true, "bgmId": true, "imdbId": true,
+		"tmdbId": true, "bgmId": true, "doubanId": true, "imdbId": true,
 		"posterUrl": true, "backdropUrl": true, "voteAverage": true, "overview": true,
 		"keyword": true, "quality": true, "resolution": true, "effect": true,
 		"includeRegex": true, "excludeRegex": true, "filterGroupIds": true,
@@ -887,7 +1036,7 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 	if limit <= 0 || limit > 50 {
 		limit = 15
 	}
-	all, errs := s.SubEngine.SearchAllSources(ctx, sub.SearchQuery{
+	all, errs := s.SubEngine.SearchSourcesForSites(ctx, sub.SearchQuery{
 		SubscriptionID: item.ID,
 		Keyword:        kw,
 		Aliases:        item.Aliases,
@@ -895,7 +1044,7 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 		SeasonNum:      item.SeasonNum,
 		Year:           item.Year,
 		Limit:          limit,
-	})
+	}, item.SourceSites)
 	rankSub := item
 	if strings.TrimSpace(keyword) != "" && !strings.EqualFold(kw, item.Title) {
 		rankSub.Aliases = append(append([]string(nil), item.Aliases...), kw)
@@ -917,6 +1066,55 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 	}, nil
 }
 
+func sanitizeSubSourcesForAI(list []store.SubscriptionSource) {
+	for i := range list {
+		list[i].SourceURL = store.SanitizeURLSecrets(list[i].SourceURL)
+		if list[i].PassCode != "" {
+			list[i].PassCode = "***"
+		}
+		if list[i].LastError != "" {
+			list[i].LastError = store.SanitizeURLSecrets(engine.SanitizeErrForLog(errors.New(list[i].LastError)))
+		}
+	}
+}
+
+func sanitizeSubCandidatesForAI(list []store.SubscriptionCandidate) {
+	for i := range list {
+		list[i].URL = store.SanitizeURLSecrets(list[i].URL)
+		if list[i].PassCode != "" {
+			list[i].PassCode = "***"
+		}
+	}
+}
+
+func sanitizeOfflineJobsForAI(list []store.SubscriptionOfflineJob) {
+	for i := range list {
+		list[i].MagnetURL = store.SanitizeURLSecrets(list[i].MagnetURL)
+		if list[i].LastError != "" {
+			list[i].LastError = store.SanitizeURLSecrets(engine.SanitizeErrForLog(errors.New(list[i].LastError)))
+		}
+	}
+}
+
+func sanitizeSubscriptionDetailForAI(detail map[string]any) {
+	if sObj, ok := detail["subscription"].(store.Subscription); ok && sObj.LastError != "" {
+		sObj.LastError = store.SanitizeURLSecrets(engine.SanitizeErrForLog(errors.New(sObj.LastError)))
+		detail["subscription"] = sObj
+	}
+	if srcs, ok := detail["sources"].([]store.SubscriptionSource); ok {
+		sanitizeSubSourcesForAI(srcs)
+		detail["sources"] = srcs
+	}
+	if cands, ok := detail["candidates"].([]store.SubscriptionCandidate); ok {
+		sanitizeSubCandidatesForAI(cands)
+		detail["candidates"] = cands
+	}
+	if jobs, ok := detail["offlineJobs"].([]store.SubscriptionOfflineJob); ok {
+		sanitizeOfflineJobsForAI(jobs)
+		detail["offlineJobs"] = jobs
+	}
+}
+
 func (s *Server) listOfflineJobsFiltered(subID string, limit int) ([]store.SubscriptionOfflineJob, error) {
 	return s.DB.ListOfflineJobsBySubscription(subID, limit)
 }
@@ -930,10 +1128,19 @@ func (s *Server) retryOfflineJob(ctx context.Context, actor, actorKind, jobID st
 }
 
 func (s *Server) upsertTGChannelWithUndo(actor, actorKind string, in store.TGSourceChannel, hasEnabled bool) (map[string]any, error) {
+	if slug := sub.NormalizeTGChannelSlug(in.ChatRef); slug != "" {
+		in.ChatRef = "@" + slug
+	} else {
+		in.ChatRef = strings.TrimSpace(in.ChatRef)
+	}
+	inSlug := sub.NormalizeTGChannelSlug(in.ChatRef)
 	existing, _ := s.DB.ListTGSourceChannels(false)
 	var prevPtr *store.TGSourceChannel
 	for i := range existing {
-		if (in.ID != "" && existing[i].ID == in.ID) || strings.EqualFold(existing[i].ChatRef, strings.TrimSpace(in.ChatRef)) {
+		exSlug := sub.NormalizeTGChannelSlug(existing[i].ChatRef)
+		if (in.ID != "" && existing[i].ID == in.ID) ||
+			strings.EqualFold(existing[i].ChatRef, in.ChatRef) ||
+			(inSlug != "" && exSlug != "" && strings.EqualFold(exSlug, inSlug)) {
 			cp := existing[i]
 			prevPtr = &cp
 			break
@@ -942,6 +1149,15 @@ func (s *Server) upsertTGChannelWithUndo(actor, actorKind string, in store.TGSou
 	if prevPtr != nil {
 		if !hasEnabled {
 			in.Enabled = prevPtr.Enabled
+		}
+		if strings.TrimSpace(in.Title) == "" {
+			in.Title = prevPtr.Title
+		}
+		if in.Priority == 0 {
+			in.Priority = prevPtr.Priority
+		}
+		if len(in.DriveTags) == 0 {
+			in.DriveTags = prevPtr.DriveTags
 		}
 		in.ID = prevPtr.ID
 		in.LastCursorISO = prevPtr.LastCursorISO
@@ -1111,7 +1327,105 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (st
 	if err != nil {
 		return storage.ShareSaveResult{}, err
 	}
-	return sd.SaveShare(ctx, ref, req.FileIDs, req.DstDirRel)
+	res, err := sd.SaveShare(ctx, ref, req.FileIDs, req.DstDirRel)
+	if err == nil {
+		s.invalidateFSListCache(req.StorageID)
+	}
+	return res, err
+}
+
+type shareQuickSaveReq struct {
+	StorageID string `json:"storageId"`
+	URL       string `json:"url"`
+	PassCode  string `json:"passCode"`
+	DstDirRel string `json:"dstDirRel"`
+}
+
+type shareQuickSaveResult struct {
+	SavedCount int    `json:"savedCount"`
+	TotalFound int    `json:"totalFound"`
+	DstDir     string `json:"dstDir"`
+}
+
+var quickSaveSubtitleExts = map[string]bool{
+	".srt": true, ".ass": true, ".ssa": true, ".vtt": true, ".sub": true,
+}
+
+func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSaveReq) (shareQuickSaveResult, error) {
+	sid := strings.TrimSpace(req.StorageID)
+	rawURL := strings.TrimSpace(req.URL)
+	if sid == "" || rawURL == "" {
+		return shareQuickSaveResult{}, fmt.Errorf("storageId 和 url 不能为空")
+	}
+	dst := strings.TrimSpace(req.DstDirRel)
+	if dst == "" {
+		dst = "/"
+	}
+	if hasDotDotSegment(dst) {
+		return shareQuickSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
+	}
+	st, err := s.DB.GetStorage(sid, false)
+	if err != nil {
+		return shareQuickSaveResult{}, fmt.Errorf("目标存储不存在：%s", sid)
+	}
+	if strings.EqualFold(st.DriverType, "local") {
+		return shareQuickSaveResult{}, fmt.Errorf("一键转存仅支持云盘存储，不支持本地存储")
+	}
+	drv, err := s.openDriverByID(sid)
+	if err != nil {
+		return shareQuickSaveResult{}, err
+	}
+	sd, ok := drv.(storage.ShareDriver)
+	if !ok {
+		return shareQuickSaveResult{}, storage.ErrNotSupported
+	}
+	if !storage.CapabilitiesOf(drv).CanShare {
+		return shareQuickSaveResult{}, storage.ErrShareChannelNotConfigured
+	}
+	ref, err := sd.ParseShareURL(rawURL, req.PassCode)
+	if err != nil {
+		return shareQuickSaveResult{}, err
+	}
+	listRes, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 500})
+	if err != nil {
+		return shareQuickSaveResult{}, err
+	}
+	var mediaIDs []string
+	var fallbackIDs []string
+	for _, f := range listRes.Entries {
+		if f.IsDir || strings.TrimSpace(f.FileID) == "" || sub.IsJunkMediaName(f.Name) {
+			continue
+		}
+		fallbackIDs = append(fallbackIDs, f.FileID)
+		ext := strings.ToLower(path.Ext(strings.TrimSpace(f.Name)))
+		if sub.IsVideoFileName(f.Name) || quickSaveSubtitleExts[ext] {
+			mediaIDs = append(mediaIDs, f.FileID)
+		}
+	}
+	picked := mediaIDs
+	if len(picked) == 0 {
+		picked = fallbackIDs
+	}
+	if len(picked) > 200 {
+		picked = picked[:200]
+	}
+	if len(picked) == 0 {
+		return shareQuickSaveResult{}, fmt.Errorf("该分享链接中未找到可转存的有效文件")
+	}
+	saveRes, err := sd.SaveShare(ctx, ref, picked, dst)
+	if err != nil {
+		return shareQuickSaveResult{}, err
+	}
+	s.invalidateFSListCache(sid)
+	savedCount := saveRes.SavedCount
+	if savedCount <= 0 {
+		savedCount = len(picked)
+	}
+	return shareQuickSaveResult{
+		SavedCount: savedCount,
+		TotalFound: len(listRes.Entries),
+		DstDir:     dst,
+	}, nil
 }
 
 type offlineAddReq struct {
@@ -1174,12 +1488,16 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 	if !ok || !storage.CapabilitiesOf(drv).CanOffline {
 		return storage.OfflineTask{}, storage.ErrNotSupported
 	}
-	return od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
+	task, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
 		URL:         req.URL,
 		DstDirRel:   req.DstDirRel,
 		NewName:     req.NewName,
 		FileIndexes: req.FileIndexes,
 	})
+	if err == nil {
+		s.invalidateFSListCache(req.StorageID)
+	}
+	return task, err
 }
 
 func (s *Server) execStorageOfflineTasks(ctx context.Context, storageID string, page, pageSize int) (map[string]any, error) {
@@ -1248,9 +1566,16 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if in.SyncSchedule {
-			_, _ = sub.SyncSubscriptionSchedule(r.Context(), s.DB, saved)
+			syncCtx, syncCancel := context.WithTimeout(r.Context(), 3*time.Second)
+			_, syncErr := sub.SyncSubscriptionSchedule(syncCtx, s.DB, saved)
+			syncCancel()
 			if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
 				saved = refreshed
+			}
+			if syncErr != nil && r.Context().Err() == nil && s.SubEngine != nil {
+				s.SubEngine.ScheduleAsyncSync(saved, func(updated store.Subscription) {
+					s.Broadcast("subscription", updated)
+				})
 			}
 		}
 		s.Broadcast("subscription", saved)
@@ -1280,7 +1605,9 @@ func (s *Server) handleSubscriptionIngestTG(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Ingest-Secret"))
-	if len(provided) != len(secret) || subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) != 1 {
+	gotSum := sha256.Sum256([]byte(provided))
+	wantSum := sha256.Sum256([]byte(secret))
+	if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "TG 推送密钥无效"})
 		return
 	}
@@ -1645,6 +1972,103 @@ func (s *Server) handleTGSearch(w http.ResponseWriter, r *http.Request) {
 	writeResult(w, res, err)
 }
 
+func (s *Server) listTGChannelPresets() []sub.PresetTGChannel {
+	presets := sub.DefaultPresetTGChannels()
+	existing, _ := s.DB.ListTGSourceChannels(false)
+	have := make(map[string]bool, len(existing))
+	for _, ch := range existing {
+		have[strings.ToLower(sub.NormalizeTGChannelSlug(ch.ChatRef))] = true
+	}
+	for i := range presets {
+		presets[i].Added = have[strings.ToLower(sub.NormalizeTGChannelSlug(presets[i].ChatRef))]
+	}
+	return presets
+}
+
+func (s *Server) importTGChannelPresets(actor, actorKind string, chatRefs []string) (map[string]any, error) {
+	want := make(map[string]bool, len(chatRefs))
+	for _, r := range chatRefs {
+		if slug := strings.ToLower(sub.NormalizeTGChannelSlug(r)); slug != "" {
+			want[slug] = true
+		}
+	}
+	existing, err := s.DB.ListTGSourceChannels(false)
+	if err != nil {
+		return nil, err
+	}
+	have := make(map[string]bool, len(existing))
+	for _, ch := range existing {
+		have[strings.ToLower(sub.NormalizeTGChannelSlug(ch.ChatRef))] = true
+	}
+	imported := 0
+	skipped := 0
+	for _, p := range sub.DefaultPresetTGChannels() {
+		slug := strings.ToLower(sub.NormalizeTGChannelSlug(p.ChatRef))
+		if len(want) > 0 && !want[slug] {
+			continue
+		}
+		if have[slug] {
+			skipped++
+			continue
+		}
+		if _, err := s.DB.UpsertTGSourceChannel(store.TGSourceChannel{
+			ChatRef:   p.ChatRef,
+			Title:     p.Title,
+			DriveTags: p.DriveTags,
+			Priority:  p.Priority,
+			Enabled:   true,
+		}); err != nil {
+			return nil, err
+		}
+		have[slug] = true
+		imported++
+	}
+	if imported > 0 {
+		if s.SubEngine != nil {
+			s.SubEngine.ResetProviderStates()
+		}
+		_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "TG 频道池", fmt.Sprintf("导入了 %d 个推荐公开频道（跳过 %d 个已存在）", imported, skipped), "tg.channels.import_presets", nil)
+	}
+	return map[string]any{"imported": imported, "skipped": skipped}, nil
+}
+
+func (s *Server) handleTGChannelPresets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, 200, s.listTGChannelPresets())
+}
+
+func (s *Server) handleTGChannelImportPresets(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct {
+		ChatRefs []string `json:"chatRefs"`
+	}
+	if err := readJSONOptional(r, &in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+		return
+	}
+	res, err := s.importTGChannelPresets("我", "human", in.ChatRefs)
+	writeResult(w, res, err)
+}
+
+func (s *Server) handleTGPollNow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	polled, newPosts, err := s.SubEngine.PollTGPublicChannelsWithStats(r.Context())
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "polled": polled, "newPosts": newPosts})
+}
+
 func (s *Server) handleTGHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1682,6 +2106,24 @@ func (s *Server) handleStorageShareSave(w http.ResponseWriter, r *http.Request, 
 	res, err := s.execStorageShareSave(r.Context(), req)
 	if err == nil {
 		_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘转存", fmt.Sprintf("定向转存了 %d 个分享文件至「%s」", res.SavedCount, req.DstDirRel), "storage.share_save", nil)
+	}
+	writeResult(w, res, err)
+}
+
+func (s *Server) handleStorageShareQuickSave(w http.ResponseWriter, r *http.Request, storageID string) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req shareQuickSaveReq
+	if err := readJSON(r, &req); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	req.StorageID = storageID
+	res, err := s.execStorageShareQuickSave(r.Context(), req)
+	if err == nil {
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘转存", fmt.Sprintf("一键转存了 %d 个分享文件至「%s」", res.SavedCount, req.DstDirRel), "storage.share_quick_save", nil)
 	}
 	writeResult(w, res, err)
 }

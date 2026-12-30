@@ -31,8 +31,17 @@ export const WINDOW_STATE_LABEL: Record<string, string> = {
 export const ORIGIN_LABEL: Record<string, string> = {
   old_share: '老源分享',
   old_detail: '详情页追踪',
-  tg: 'Telegram',
-  hgeme: '磁力站',
+  tg: 'Telegram频道',
+  gying: '观影',
+  hgeme: '观影',
+  aipan: '爱盘',
+  jikepan: '即刻盘',
+  pansearch: 'PanSearch',
+  hunhepan: '混合盘',
+  btbtlb: '两个BT',
+  seedhub: 'SeedHub',
+  erxiao: '二小影视',
+  nyaa: 'Nyaa 动漫',
 }
 
 export const KIND_LABEL: Record<string, string> = {
@@ -163,7 +172,12 @@ export function posterProxyUrl(raw?: string, backendOnline = true): string {
   if (!backendOnline) return s
   try {
     const u = new URL(s)
-    if (u.protocol === 'https:' && ['image.tmdb.org', 'lain.bgm.tv', 'bgm.tv', 'assets.fanart.tv'].includes(u.hostname.toLowerCase())) {
+    const host = u.hostname.toLowerCase()
+    if (
+      u.protocol === 'https:' &&
+      (['image.tmdb.org', 'lain.bgm.tv', 'bgm.tv', 'assets.fanart.tv'].includes(host) ||
+        /^(?:img[1-9]|qnmob3(?:-sign)?)\.doubanio\.com$/.test(host))
+    ) {
       return `/api/v2/subscriptions/poster-proxy?url=${encodeURIComponent(s)}`
     }
   } catch {
@@ -189,6 +203,9 @@ export function computeSubProgress(s: SubscriptionItem): {
     return { total: 0, done: 0, lack: s.lackEpisode || 0, pct: 0, hasRange: false }
   }
   const total = rawTotal - start + 1
+  if (s.status !== 'completed' && s.windowState === 'UPCOMING' && !s.lastCheckAt && (s.lackEpisode || 0) === 0) {
+    return { total, done: 0, lack: total, pct: 0, hasRange: true }
+  }
   const lack = Math.max(0, Math.min(total, s.lackEpisode || 0))
   const done = Math.max(0, total - lack)
   return { total, done, lack, pct: Math.round((done / total) * 100), hasRange: true }
@@ -203,6 +220,7 @@ export interface SubFormState {
   seasonNum: string
   tmdbId: string
   bgmId: string
+  doubanId: string
   posterUrl: string
   backdropUrl: string
   voteAverage: string
@@ -247,6 +265,7 @@ export function makeEmptySubForm(defaultStorageId: string): SubFormState {
     seasonNum: '1',
     tmdbId: '',
     bgmId: '',
+    doubanId: '',
     posterUrl: '',
     backdropUrl: '',
     voteAverage: '',
@@ -314,6 +333,23 @@ export function applyDefaultConfigToForm(
   }
 }
 
+export function isCloudStorage(s: { type?: string }): boolean {
+  const t = (s.type || '').trim().toLowerCase()
+  return Boolean(t && !t.startsWith('local'))
+}
+
+export function getCloudStorages<T extends { type?: string }>(list: T[]): T[] {
+  return list.filter(isCloudStorage)
+}
+
+export function pickDefaultCloudStorageId<T extends { id: string; type?: string }>(list: T[]): string {
+  const clouds = getCloudStorages(list)
+  return clouds.find(x => {
+    const t = (x.type || '').toLowerCase()
+    return t.includes('123') || t.includes('guangya')
+  })?.id || clouds[0]?.id || ''
+}
+
 export function subToForm(s: SubscriptionItem): SubFormState {
   return {
     id: s.id,
@@ -324,6 +360,7 @@ export function subToForm(s: SubscriptionItem): SubFormState {
     seasonNum: String(s.seasonNum ?? 1),
     tmdbId: s.tmdbId ? String(s.tmdbId) : '',
     bgmId: s.bgmId ? String(s.bgmId) : '',
+    doubanId: s.doubanId || '',
     posterUrl: s.posterUrl || '',
     backdropUrl: s.backdropUrl || '',
     voteAverage: s.voteAverage && s.voteAverage > 0 ? String(s.voteAverage) : '',

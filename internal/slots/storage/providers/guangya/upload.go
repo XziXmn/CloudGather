@@ -420,11 +420,14 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	defer unlock()
 
 	var oldFileID string
+	var existingEntry *storage.Entry
 	uploadName := fileName
 	if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
 		if !overwrite {
 			return existing, nil
 		}
+		exCopy := existing
+		existingEntry = &exCopy
 		// Never delete the old file before the replacement succeeds.
 		// Use a fixed short temp name so long media filenames never exceed 255 bytes.
 		oldFileID = existing.FileID
@@ -469,12 +472,18 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	if err != nil {
 		return storage.Entry{}, err
 	}
+	if existingEntry != nil && existingEntry.SizeByte == written && existingEntry.Hash != "" &&
+		(strings.EqualFold(existingEntry.Hash, md5Hex) || (gcidHex != "" && strings.EqualFold(existingEntry.Hash, gcidHex))) {
+		return *existingEntry, nil
+	}
 
 	finalizeEntry := func(fid string) (storage.Entry, error) {
 		fid = strings.TrimSpace(fid)
 		if fid == "" {
 			return storage.Entry{}, errors.New("光鸭上传完成但未返回有效 fileId")
 		}
+		outName := fileName
+		outPath := cleanRel
 		if oldFileID != "" && fid != oldFileID {
 			cleanupTempFile := func() {
 				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -512,7 +521,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 					"fileId":  fid,
 					"newName": fileName,
 				}, nil)
-				if renErr == nil {
+				if renErr == nil || errors.Is(renErr, storage.ErrSensitiveFilename) {
 					break
 				}
 				if attempt < len(renBackoffs) {
@@ -526,6 +535,21 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 				}
 			}
 			if renErr != nil {
+				if errors.Is(renErr, storage.ErrSensitiveFilename) {
+					safeName := SanitizeSensitiveName(fileName)
+					if safeName != "" && safeName != fileName {
+						if serr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
+							"fileId":  fid,
+							"newName": safeName,
+						}, nil); serr == nil {
+							outName = safeName
+							outPath = path.Clean(path.Join(path.Dir(cleanRel), safeName))
+							renErr = nil
+						}
+					}
+				}
+			}
+			if renErr != nil {
 				return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, renErr)
 			}
 		} else {
@@ -534,12 +558,12 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		return storage.Entry{
 			ID:       "gy_" + fid,
 			FileID:   fid,
-			Name:     fileName,
-			Path:     cleanRel,
+			Name:     outName,
+			Path:     outPath,
 			SizeByte: written,
 			Size:     storage.FormatBytes(written),
 			Hash:     md5Hex,
-			Kind:     storage.DetectKind(fileName, false),
+			Kind:     storage.DetectKind(outName, false),
 			Mtime:    time.Now().Format(time.RFC3339),
 		}, nil
 	}
@@ -571,6 +595,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	if code == 156 || isRapidAlreadyDoneMsg(tokResp.Msg) {
 		fid, werr := g.waitUploadFileID(ctx, taskID)
 		if werr != nil || strings.TrimSpace(fid) == "" {
+			cleanupZombie()
 			if werr == nil {
 				werr = errors.New("光鸭秒传完成但未返回有效 fileId")
 			}

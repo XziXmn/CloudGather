@@ -147,11 +147,25 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 				info.PosterURL = mMeta.PosterURL
 				info.BackdropURL = mMeta.FanartURL
 				info.Overview = mMeta.Plot
+				info.OriginalLang = mMeta.OriginalLang
 				if v, perr := strconv.ParseFloat(strings.TrimSpace(mMeta.Rating), 64); perr == nil {
 					info.VoteAverage = v
 				}
 			} else {
 				err = merr
+			}
+		} else if strings.TrimSpace(s.DoubanID) != "" {
+			if dMeta, derr := engine.FetchDoubanDetail(ctx, db, sys.ProxyURL, s.DoubanID, "movie"); derr == nil {
+				if strings.TrimSpace(dMeta.Title) != "" {
+					title = strings.TrimSpace(dMeta.Title)
+				}
+				info.PosterURL = dMeta.PosterURL
+				info.Overview = dMeta.Overview
+				if v, perr := strconv.ParseFloat(strings.TrimSpace(dMeta.Rating), 64); perr == nil {
+					info.VoteAverage = v
+				}
+			} else {
+				err = derr
 			}
 		}
 		ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
@@ -175,6 +189,22 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 			AirDate:        airDate,
 			Status:         st,
 		})
+		if info.PosterURL != "" || info.BackdropURL != "" || info.Overview != "" || info.VoteAverage > 0 {
+			_ = db.UpdateSubscriptionMetadata(s.ID, info.PosterURL, info.BackdropURL, info.VoteAverage, info.Overview, 1, false)
+		}
+		if strings.TrimSpace(info.OriginalLang) != "" {
+			_ = db.UpdateSubscriptionOriginalLang(s.ID, info.OriginalLang)
+		}
+		if st == "missing" {
+			info.Status = "ended"
+			ov.ShowEnded = true
+			if raw, merr := json.Marshal(ov); merr == nil {
+				_ = db.UpdateSubscriptionScheduleOverride(s.ID, string(raw))
+			}
+			if s.LackEpisode == 0 {
+				_ = db.UpdateSubscriptionProgress(s.ID, 1, s.CurrentPriority, 1, false)
+			}
+		}
 		return info, err
 	}
 	if s.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
@@ -185,6 +215,30 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 		}
 	} else if s.BangumiID > 0 {
 		info, err = engine.FetchBangumiShowSchedule(ctx, db, sys.BangumiToken, sys.ProxyURL, s.BangumiID)
+	} else if strings.TrimSpace(s.DoubanID) != "" {
+		if dMeta, derr := engine.FetchDoubanDetail(ctx, db, sys.ProxyURL, s.DoubanID, "tv"); derr == nil {
+			info.PosterURL = dMeta.PosterURL
+			info.Overview = dMeta.Overview
+			if v, perr := strconv.ParseFloat(strings.TrimSpace(dMeta.Rating), 64); perr == nil {
+				info.VoteAverage = v
+			}
+			total := s.TotalEpisode
+			if total <= 0 {
+				total = dMeta.EpisodesCount
+			}
+			if total > 0 && total <= 500 {
+				info.TotalEpisodes = total
+				for ep := 1; ep <= total; ep++ {
+					info.Episodes = append(info.Episodes, engine.ScheduleEpisodeItem{
+						Season:  seasonNum,
+						Episode: ep,
+						Title:   fmt.Sprintf("第 %d 集", ep),
+					})
+				}
+			}
+		} else {
+			err = derr
+		}
 	}
 	ov, hasOv := ParseScheduleOverride(s.ScheduleOverrideJSON)
 	delay := time.Duration(ov.DelayMin) * time.Minute
@@ -206,6 +260,8 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 			seenEp[dk] = true
 			st := "upcoming"
 			if t, ok := parseEpisodeAirTime(ep.AirDate, ov); ok && !now.Before(t.Add(delay)) {
+				st = "missing"
+			} else if strings.TrimSpace(ep.AirDate) == "" && s.Year > 0 && s.Year <= now.Year() {
 				st = "missing"
 			}
 			_ = db.UpsertSubscriptionEpisode(store.SubscriptionEpisode{
@@ -272,6 +328,27 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 			_ = db.UpdateSubscriptionScheduleOverride(s.ID, string(raw))
 		}
 	}
+	// Seed initial lack_episode on newly synced shows so cards never falsely render 100% (e.g. 46/46).
+	if s.LackEpisode == 0 {
+		startEp := s.StartEpisode
+		if startEp <= 0 {
+			startEp = 1
+		}
+		lack := 0
+		eps, _ := db.ListSubscriptionEpisodes(s.ID)
+		if len(eps) > 0 {
+			for _, e := range eps {
+				if inSubTargetRange(s, e.EpisodeNum) && e.Status == "missing" {
+					lack++
+				}
+			}
+		} else if s.TotalEpisode >= startEp && s.Year > 0 && s.Year <= now.Year() {
+			lack = s.TotalEpisode - startEp + 1
+		}
+		if lack > 0 {
+			_ = db.UpdateSubscriptionProgress(s.ID, lack, s.CurrentPriority, s.TotalEpisode, false)
+		}
+	}
 	return info, err
 }
 
@@ -292,9 +369,13 @@ func allTargetEpisodesVerified(s store.Subscription, eps []store.SubscriptionEpi
 	if startEp <= 0 {
 		startEp = 1
 	}
+	season := effectiveSeasonNum(s)
 	byNum := make(map[int]store.SubscriptionEpisode, len(eps))
 	targetCount := 0
 	for _, e := range eps {
+		if e.SeasonNum > 0 && e.SeasonNum != season {
+			continue
+		}
 		if !inSubTargetRange(s, e.EpisodeNum) {
 			continue
 		}
@@ -324,7 +405,12 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 		if hrs > 8760 {
 			hrs = 8760
 		}
-		if s.AllowUpgrade && s.CurrentPriority >= 100 && allTargetEpisodesVerified(s, eps) {
+		startEp := s.StartEpisode
+		if startEp <= 0 {
+			startEp = 1
+		}
+		canFinishUpgrade := s.MediaType == "movie" || showEnded || s.TotalEpisode >= startEp
+		if s.AllowUpgrade && s.CurrentPriority >= 100 && canFinishUpgrade && allTargetEpisodesVerified(s, eps) {
 			return "COMPLETED", 0, time.Time{}, false
 		}
 		if !s.AllowUpgrade && showEnded && allTargetEpisodesVerified(s, eps) {
@@ -345,7 +431,11 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 	allVerified := true
 	var earliestUpcoming time.Time
 
+	season := effectiveSeasonNum(s)
 	for _, e := range eps {
+		if e.SeasonNum > 0 && e.SeasonNum != season {
+			continue
+		}
 		if !inSubTargetRange(s, e.EpisodeNum) {
 			continue
 		}

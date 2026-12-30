@@ -382,6 +382,7 @@ type MediaWarpSettings struct {
 	LanBypass   bool   `json:"lanBypass"`
 	LinkMode    string `json:"linkMode"` // fileid|path
 	BaseURL     string `json:"baseUrl"`
+	BaseURLAuto bool   `json:"baseUrlAuto"`
 
 	// Multi-port playback reverse proxy (MediaWarp)
 	ProxyEnabled     bool            `json:"proxyEnabled"`
@@ -504,6 +505,7 @@ func DefaultMediaWarpSettings() MediaWarpSettings {
 		LanBypass:        true,
 		LinkMode:         "fileid",
 		BaseURL:          "http://127.0.0.1:8086",
+		BaseURLAuto:      true,
 		ProxyEnabled:     false,
 		ProxyBind:        "0.0.0.0",
 		ProxyPort:        8097,
@@ -546,7 +548,7 @@ func DefaultSystemSettings() SystemSettings {
 		MaxTasks:           4,
 		HeartbeatGuard:     true,
 		GlobalCleanup:      true,
-		ProxyURL:           "",
+		ProxyURL:           DefaultProxyURL,
 		StrmRootDir:        "/strm",
 		MediaExts:          []string{"mkv", "mp4", "mov", "avi", "ts", "m2ts", "iso", "flv", "wmv", "webm", "rmvb"},
 		MediaMinSizeMB:     0,

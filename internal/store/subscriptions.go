@@ -18,6 +18,7 @@ type Subscription struct {
 	SeasonNum            int      `json:"seasonNum"`
 	TMDBID               int      `json:"tmdbId"`
 	BangumiID            int      `json:"bgmId"`
+	DoubanID             string   `json:"doubanId"`
 	IMDBID               string   `json:"imdbId"`
 	PrimaryStorageID     string   `json:"primaryStorageId"`
 	PrimaryDstPath       string   `json:"primaryDstPath"`
@@ -126,6 +127,7 @@ type SubscriptionHistory struct {
 	SeasonNum          int            `json:"seasonNum"`
 	TMDBID             int            `json:"tmdbId"`
 	BangumiID          int            `json:"bgmId"`
+	DoubanID           string         `json:"doubanId"`
 	IMDBID             string         `json:"imdbId"`
 	PosterURL          string         `json:"posterUrl"`
 	BackdropURL        string         `json:"backdropUrl"`
@@ -239,7 +241,7 @@ func scanSubscription(sc interface{ Scan(dest ...any) error }) (Subscription, er
 	var zhInt, upgInt, manTotalInt, fullInt int
 	err := sc.Scan(
 		&s.ID, &s.Title, &aliasesRaw, &s.MediaType, &s.Year, &s.SeasonNum,
-		&s.TMDBID, &s.BangumiID, &s.IMDBID,
+		&s.TMDBID, &s.BangumiID, &s.DoubanID, &s.IMDBID,
 		&s.PrimaryStorageID, &s.PrimaryDstPath, &s.SecondaryStorageID, &s.SecondaryDstPath,
 		&s.RoutingPolicy, &s.LinkedPipelineID, &s.AutoMode, &zhInt, &s.MinQuality, &s.MinSeeds, &upgInt,
 		&s.ScheduleOverrideJSON,
@@ -276,7 +278,7 @@ func scanSubscription(sc interface{ Scan(dest ...any) error }) (Subscription, er
 	return s, nil
 }
 
-const subSelectCols = `id,title,aliases_json,media_type,year,season_num,tmdb_id,bgm_id,imdb_id,
+const subSelectCols = `id,title,aliases_json,media_type,year,season_num,tmdb_id,bgm_id,douban_id,imdb_id,
 	primary_storage_id,primary_dst_path,secondary_storage_id,secondary_dst_path,
 	routing_policy,linked_pipeline_id,auto_mode,zh_only,min_quality,min_seeds,allow_upgrade,
 	schedule_override_json,
@@ -405,10 +407,10 @@ func (d *DB) SaveSubscription(s Subscription) (Subscription, error) {
 	if s.BestVersionFull {
 		fullInt = 1
 	}
-	_, err := d.sql.Exec(`INSERT INTO subscriptions(`+subSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := d.sql.Exec(`INSERT INTO subscriptions(`+subSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, aliases_json=excluded.aliases_json, media_type=excluded.media_type,
-			year=excluded.year, season_num=excluded.season_num, tmdb_id=excluded.tmdb_id, bgm_id=excluded.bgm_id, imdb_id=excluded.imdb_id,
+			year=excluded.year, season_num=excluded.season_num, tmdb_id=excluded.tmdb_id, bgm_id=excluded.bgm_id, douban_id=excluded.douban_id, imdb_id=excluded.imdb_id,
 			primary_storage_id=excluded.primary_storage_id, primary_dst_path=excluded.primary_dst_path,
 			secondary_storage_id=excluded.secondary_storage_id, secondary_dst_path=excluded.secondary_dst_path,
 			routing_policy=excluded.routing_policy, linked_pipeline_id=excluded.linked_pipeline_id,
@@ -431,7 +433,7 @@ func (d *DB) SaveSubscription(s Subscription) (Subscription, error) {
 			last_check_at=excluded.last_check_at, next_check_at=excluded.next_check_at,
 			last_error=excluded.last_error, updated_at=excluded.updated_at`,
 		s.ID, s.Title, string(aliasesRaw), s.MediaType, s.Year, s.SeasonNum,
-		s.TMDBID, s.BangumiID, s.IMDBID,
+		s.TMDBID, s.BangumiID, s.DoubanID, s.IMDBID,
 		s.PrimaryStorageID, s.PrimaryDstPath, s.SecondaryStorageID, s.SecondaryDstPath,
 		s.RoutingPolicy, s.LinkedPipelineID, s.AutoMode, zhInt, s.MinQuality, s.MinSeeds, upgInt,
 		s.ScheduleOverrideJSON,
@@ -721,12 +723,15 @@ func (d *DB) UpdateSubscriptionScheduleOverride(id, overrideJSON string) error {
 	return err
 }
 
-// ResetSubscriptionProgress clears episode landing facts, candidates, source snapshots & active offline jobs while preserving rules and bound sources.
+// ResetSubscriptionProgress clears episode landing facts, candidates, source snapshots, active offline jobs
+// and queued upgrade deletions while preserving manual_total_episode, rules and bound sources.
 func (d *DB) ResetSubscriptionProgress(id string) error {
 	return d.withTx(func(txd *DB) error {
 		now := nowISO()
+		today := time.Now().UTC().Format("2006-01-02")
 		var totalEp, startEp int
-		if err := txd.conn().QueryRow(`SELECT total_episode, start_episode FROM subscriptions WHERE id=?`, id).Scan(&totalEp, &startEp); err != nil {
+		var mediaType string
+		if err := txd.conn().QueryRow(`SELECT total_episode, start_episode, media_type FROM subscriptions WHERE id=?`, id).Scan(&totalEp, &startEp, &mediaType); err != nil {
 			return err
 		}
 		if startEp <= 0 {
@@ -736,11 +741,20 @@ func (d *DB) ResetSubscriptionProgress(id string) error {
 		if totalEp >= startEp {
 			lack = totalEp - startEp + 1
 		}
-		if _, err := txd.conn().Exec(
-			`UPDATE subscription_episodes SET status='upcoming', target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, source_origin='', updated_at=? WHERE subscription_id=?`,
-			now, id,
-		); err != nil {
-			return err
+		if strings.EqualFold(mediaType, "movie") {
+			if _, err := txd.conn().Exec(
+				`UPDATE subscription_episodes SET status='missing', target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, source_origin='', updated_at=? WHERE subscription_id=?`,
+				now, id,
+			); err != nil {
+				return err
+			}
+		} else {
+			if _, err := txd.conn().Exec(
+				`UPDATE subscription_episodes SET status=CASE WHEN air_date='' OR air_date<=? THEN 'missing' ELSE 'upcoming' END, target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, source_origin='', updated_at=? WHERE subscription_id=?`,
+				today, now, id,
+			); err != nil {
+				return err
+			}
 		}
 		if _, err := txd.conn().Exec(`DELETE FROM subscription_candidates WHERE subscription_id=?`, id); err != nil {
 			return err
@@ -751,9 +765,18 @@ func (d *DB) ResetSubscriptionProgress(id string) error {
 		if _, err := txd.conn().Exec(`UPDATE subscription_offline_jobs SET status='failed', last_error='订阅已重置', updated_at=? WHERE subscription_id=? AND status IN ('pending','running')`, now, id); err != nil {
 			return err
 		}
+		if _, err := txd.conn().Exec(`DELETE FROM deletion_queue WHERE origin='sub_upgrade' AND pipeline_id=? AND status IN ('ready','blocked')`, id); err != nil {
+			return err
+		}
+		var missingCnt int
+		_ = txd.conn().QueryRow(`SELECT COUNT(*) FROM subscription_episodes WHERE subscription_id=? AND status='missing'`, id).Scan(&missingCnt)
+		windowState := "UPCOMING"
+		if missingCnt > 0 || lack > 0 || strings.EqualFold(mediaType, "movie") {
+			windowState = "WINDOW_ACTIVE"
+		}
 		if _, err := txd.conn().Exec(
-			`UPDATE subscriptions SET status='airing', window_state='UPCOMING', window_retry_count=0, current_priority=0, manual_total_episode=0, lack_episode=?, last_error='', next_check_at='', updated_at=? WHERE id=?`,
-			lack, now, id,
+			`UPDATE subscriptions SET status='airing', window_state=?, window_retry_count=0, current_priority=0, lack_episode=?, last_error='', next_check_at='', updated_at=? WHERE id=?`,
+			windowState, lack, now, id,
 		); err != nil {
 			return err
 		}
@@ -1008,8 +1031,14 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 	err := d.withTx(func(txd *DB) error {
 		if c.ID != "" {
 			res, uerr := txd.conn().Exec(
-				`UPDATE tg_source_channels SET chat_ref=?, title=?, drive_tags_json=?, priority=?, enabled=?, last_error=?, updated_at=? WHERE id=?`,
-				c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt, c.LastError, c.UpdatedAt, c.ID,
+				`UPDATE tg_source_channels SET chat_ref=?, title=?, drive_tags_json=?, priority=?, enabled=?,
+				 last_cursor_iso=CASE WHEN ?!='' THEN ? ELSE last_cursor_iso END,
+				 last_checked_at=CASE WHEN ?!='' THEN ? ELSE last_checked_at END,
+				 last_error=?, updated_at=? WHERE id=?`,
+				c.ChatRef, c.Title, string(tagsRaw), c.Priority, enInt,
+				c.LastCursorISO, c.LastCursorISO,
+				c.LastCheckedAt, c.LastCheckedAt,
+				c.LastError, c.UpdatedAt, c.ID,
 			)
 			if uerr != nil {
 				if strings.Contains(strings.ToLower(uerr.Error()), "unique") {
@@ -1067,6 +1096,21 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 		return TGSourceChannel{}, err
 	}
 	return out, nil
+}
+
+// UpdateTGChannelPollState updates only poll cursor/health columns without touching user config or resurrecting deleted channels.
+func (d *DB) UpdateTGChannelPollState(id, cursorISO, checkedAt, lastErr string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	_, err := d.sql.Exec(
+		`UPDATE tg_source_channels SET
+		 last_cursor_iso=CASE WHEN ?!='' THEN ? ELSE last_cursor_iso END,
+		 last_checked_at=CASE WHEN ?!='' THEN ? ELSE last_checked_at END,
+		 last_error=?, updated_at=? WHERE id=?`,
+		cursorISO, cursorISO, checkedAt, checkedAt, lastErr, nowISO(), id,
+	)
+	return err
 }
 
 func (d *DB) DeleteTGSourceChannel(id string) error {
@@ -1280,7 +1324,7 @@ func scanSubHistory(sc interface{ Scan(dest ...any) error }) (SubscriptionHistor
 	var upgInt, fullInt int
 	if err := sc.Scan(
 		&h.ID, &h.OriginalSubID, &h.Title, &aliasesRaw, &h.MediaType, &h.Year, &h.SeasonNum,
-		&h.TMDBID, &h.BangumiID, &h.IMDBID, &h.PosterURL, &h.BackdropURL, &h.VoteAverage, &h.Overview,
+		&h.TMDBID, &h.BangumiID, &h.DoubanID, &h.IMDBID, &h.PosterURL, &h.BackdropURL, &h.VoteAverage, &h.Overview,
 		&h.EpisodeGroup, &h.StartEpisode, &h.TotalEpisode,
 		&h.PrimaryStorageID, &h.PrimaryDstPath, &h.SecondaryStorageID, &h.SecondaryDstPath,
 		&h.RoutingPolicy, &h.LinkedPipelineID, &upgInt, &fullInt, &h.FinalPriority,
@@ -1302,7 +1346,7 @@ func scanSubHistory(sc interface{ Scan(dest ...any) error }) (SubscriptionHistor
 }
 
 const subHistSelectCols = `id,original_sub_id,title,aliases_json,media_type,year,season_num,
-	tmdb_id,bgm_id,imdb_id,poster_url,backdrop_url,vote_average,overview,
+	tmdb_id,bgm_id,douban_id,imdb_id,poster_url,backdrop_url,vote_average,overview,
 	episode_group,start_episode,total_episode,
 	primary_storage_id,primary_dst_path,secondary_storage_id,secondary_dst_path,
 	routing_policy,linked_pipeline_id,allow_upgrade,best_version_full,final_priority,
@@ -1381,9 +1425,9 @@ func (d *DB) SaveSubscriptionHistory(h SubscriptionHistory) (SubscriptionHistory
 	if h.BestVersionFull {
 		fullInt = 1
 	}
-	_, err := d.sql.Exec(`INSERT INTO subscription_history(`+subHistSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := d.sql.Exec(`INSERT INTO subscription_history(`+subHistSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		h.ID, h.OriginalSubID, h.Title, string(aliasesRaw), h.MediaType, h.Year, h.SeasonNum,
-		h.TMDBID, h.BangumiID, h.IMDBID, h.PosterURL, h.BackdropURL, h.VoteAverage, h.Overview,
+		h.TMDBID, h.BangumiID, h.DoubanID, h.IMDBID, h.PosterURL, h.BackdropURL, h.VoteAverage, h.Overview,
 		h.EpisodeGroup, h.StartEpisode, h.TotalEpisode,
 		h.PrimaryStorageID, h.PrimaryDstPath, h.SecondaryStorageID, h.SecondaryDstPath,
 		h.RoutingPolicy, h.LinkedPipelineID, upgInt, fullInt, h.FinalPriority,
@@ -1431,6 +1475,7 @@ func BuildHistoryFromSubscription(s Subscription, reason string) SubscriptionHis
 		SeasonNum:          s.SeasonNum,
 		TMDBID:             s.TMDBID,
 		BangumiID:          s.BangumiID,
+		DoubanID:           s.DoubanID,
 		IMDBID:             s.IMDBID,
 		PosterURL:          s.PosterURL,
 		BackdropURL:        s.BackdropURL,
@@ -1473,9 +1518,9 @@ func (d *DB) ArchiveSubscription(id, reason string, removeActive bool) (Subscrip
 		if h.BestVersionFull {
 			fullInt = 1
 		}
-		if _, err := txd.conn().Exec(`INSERT INTO subscription_history(`+subHistSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		if _, err := txd.conn().Exec(`INSERT INTO subscription_history(`+subHistSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			h.ID, h.OriginalSubID, h.Title, string(aliasesRaw), h.MediaType, h.Year, h.SeasonNum,
-			h.TMDBID, h.BangumiID, h.IMDBID, h.PosterURL, h.BackdropURL, h.VoteAverage, h.Overview,
+			h.TMDBID, h.BangumiID, h.DoubanID, h.IMDBID, h.PosterURL, h.BackdropURL, h.VoteAverage, h.Overview,
 			h.EpisodeGroup, h.StartEpisode, h.TotalEpisode,
 			h.PrimaryStorageID, h.PrimaryDstPath, h.SecondaryStorageID, h.SecondaryDstPath,
 			h.RoutingPolicy, h.LinkedPipelineID, upgInt, fullInt, h.FinalPriority,

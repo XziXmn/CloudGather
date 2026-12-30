@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS file_states (
 );
 CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid);
 CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_status ON file_states(pipeline_id, status);
+CREATE INDEX IF NOT EXISTS idx_file_states_fid ON file_states(remote_fid);
+CREATE INDEX IF NOT EXISTS idx_file_states_rel ON file_states(rel_path);
 
 CREATE TABLE IF NOT EXISTS deletion_queue (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -182,6 +184,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_created_asc ON audit_logs(created_at ASC);
 
 CREATE TABLE IF NOT EXISTS backups (
   id         TEXT PRIMARY KEY,
@@ -215,6 +218,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   season_num             INTEGER NOT NULL DEFAULT 1,
   tmdb_id                INTEGER NOT NULL DEFAULT 0,
   bgm_id                 INTEGER NOT NULL DEFAULT 0,
+  douban_id              TEXT NOT NULL DEFAULT '',
   imdb_id                TEXT NOT NULL DEFAULT '',
   primary_storage_id     TEXT NOT NULL,
   primary_dst_path       TEXT NOT NULL,
@@ -392,6 +396,7 @@ CREATE TABLE IF NOT EXISTS subscription_history (
   season_num           INTEGER NOT NULL DEFAULT 1,
   tmdb_id              INTEGER NOT NULL DEFAULT 0,
   bgm_id               INTEGER NOT NULL DEFAULT 0,
+  douban_id            TEXT NOT NULL DEFAULT '',
   imdb_id              TEXT NOT NULL DEFAULT '',
   poster_url           TEXT NOT NULL DEFAULT '',
   backdrop_url         TEXT NOT NULL DEFAULT '',

@@ -30,10 +30,13 @@
 }
 
 .num { font-variant-numeric: tabular-nums; }
-.primary-text { color: var(--primary-text); }
-.success-text { color: var(--success-text); }
-.warning-text { color: var(--warning-text); }
-.destructive-text { color: var(--destructive-text); }
+
+@layer utilities {
+  .primary-text { color: var(--primary-text); }
+  .success-text { color: var(--success-text); }
+  .warning-text { color: var(--warning-text); }
+  .destructive-text { color: var(--destructive-text); }
+}
 
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -49,30 +52,44 @@
     opacity 140ms ease;
 }
 
-/* Spatial task card surface + hover gated to fine pointers */
+/* Spatial card surfaces + subtle elevation (Cedric hierarchy: canvas -> tray -> white card) */
 .soft-card {
   background: hsl(var(--card));
-  border: 1px solid hsl(var(--border));
+  border: 1px solid hsl(var(--border) / 0.85);
   border-radius: 16px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 4px 12px -8px rgba(15, 23, 42, 0.05);
 }
 [data-palette='dark'] .soft-card {
   box-shadow: none;
 }
 
+.surface-tray {
+  background: hsl(var(--subtle) / 0.9);
+  border: 1px solid hsl(var(--border) / 0.65);
+  border-radius: 18px;
+  padding: 6px;
+}
+
 .task-card {
   background: hsl(var(--card));
-  border: 1px solid hsl(var(--border));
-  border-radius: 18px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02);
+  border: 1px solid hsl(var(--border) / 0.85);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
   transition:
     border-color 180ms ease,
-    box-shadow 220ms var(--ease-out);
+    box-shadow 220ms var(--ease-out),
+    opacity 180ms ease;
+}
+[data-palette='dark'] .task-card {
+  box-shadow: none;
 }
 @media (hover: hover) and (pointer: fine) {
   .task-card:hover {
     border-color: hsl(var(--primary) / 0.42);
-    box-shadow: 0 8px 22px -14px hsl(var(--primary) / 0.25), 0 2px 6px rgba(15, 23, 42, 0.03);
+    box-shadow: 0 8px 22px -14px hsl(var(--primary) / 0.24), 0 2px 6px rgba(15, 23, 42, 0.035);
+  }
+  [data-palette='dark'] .task-card:hover {
+    box-shadow: none;
   }
 }
 
@@ -114,6 +131,14 @@
     border-radius: 99px;
     background: linear-gradient(90deg, transparent, var(--track-beam), transparent);
     animation: flowBeam 1.65s linear infinite;
+    will-change: transform;
+  }
+  .progress-indeterminate-bar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 40%;
+    border-radius: 99px;
+    animation: flowBeam 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
     will-change: transform;
   }
 }
@@ -171,7 +196,7 @@
   .anim-dialog, .anim-sheet, .anim-popover, .anim-acc {
     animation: cardFadeOnly 150ms ease;
   }
-  .flow-beam {
+  .flow-beam, .progress-indeterminate-bar {
     animation: none;
     width: 100%;
     opacity: 0.6;

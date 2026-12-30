@@ -22,14 +22,14 @@ import (
 
 type webUploadResp struct {
 	Data struct {
-		Bucket      string `json:"Bucket"`
-		Key         string `json:"Key"`
-		FileID      int64  `json:"FileId"`
-		Reuse       bool   `json:"Reuse"`
-		SliceSize   int64  `json:"SliceSize"`
-		EndPoint    string `json:"EndPoint"`
-		StorageNode string `json:"StorageNode"`
-		UploadID    string `json:"UploadId"`
+		Bucket      string    `json:"Bucket"`
+		Key         string    `json:"Key"`
+		FileID      flexInt64 `json:"FileId"`
+		Reuse       bool      `json:"Reuse"`
+		SliceSize   flexInt64 `json:"SliceSize"`
+		EndPoint    string    `json:"EndPoint"`
+		StorageNode string    `json:"StorageNode"`
+		UploadID    string    `json:"UploadId"`
 	} `json:"data"`
 }
 
@@ -59,10 +59,14 @@ func (p *Driver) webCheckRapidUpload(ctx context.Context, probe storage.RapidUpl
 		return storage.RapidUploadResult{}, err
 	}
 	parentID, _ := strconv.ParseInt(parentIDStr, 10, 64)
+	dup := 1
+	if probe.Overwrite {
+		dup = 2
+	}
 	var resp webUploadResp
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/upload_request", map[string]any{
 		"driveId":      0,
-		"duplicate":    1,
+		"duplicate":    dup,
 		"etag":         etag,
 		"fileName":     probe.Name,
 		"parentFileId": parentID,
@@ -76,7 +80,7 @@ func (p *Driver) webCheckRapidUpload(ctx context.Context, probe storage.RapidUpl
 	}
 	return storage.RapidUploadResult{
 		Matched: true,
-		FileID:  strconv.FormatInt(resp.Data.FileID, 10),
+		FileID:  strconv.FormatInt(int64(resp.Data.FileID), 10),
 	}, nil
 }
 
@@ -170,7 +174,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		return storage.Entry{}, err
 	}
 	if is123RapidHit(&upResp) {
-		fid := strconv.FormatInt(upResp.Data.FileID, 10)
+		fid := strconv.FormatInt(int64(upResp.Data.FileID), 10)
 		p.deleteFileMeta(fid)
 		return storage.Entry{
 			ID:       "p123_" + fid,
@@ -192,7 +196,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		return storage.Entry{}, errors.New("秒传未命中，当前存储已禁止实际上传（可在存储设置开启允许上传）")
 	}
 
-	chunkSize := upResp.Data.SliceSize
+	chunkSize := int64(upResp.Data.SliceSize)
 	if chunkSize <= 0 {
 		chunkSize = 16 * 1024 * 1024
 	}
@@ -315,14 +319,14 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		Data struct {
 			Completed *bool `json:"completed"`
 			FileInfo  struct {
-				FileID int64 `json:"FileId"`
+				FileID flexInt64 `json:"FileId"`
 			} `json:"file_info"`
 		} `json:"data"`
 	}
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/upload_complete/v2", map[string]any{
 		"StorageNode": upResp.Data.StorageNode,
 		"bucket":      upResp.Data.Bucket,
-		"fileId":      upResp.Data.FileID,
+		"fileId":      int64(upResp.Data.FileID),
 		"fileSize":    written,
 		"isMultipart": chunkCount > 1,
 		"key":         upResp.Data.Key,
@@ -333,9 +337,9 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	if compResp.Data.Completed != nil && !*compResp.Data.Completed {
 		return storage.Entry{}, errors.New("123 云盘分片合并未完成（completed=false），请稍后重试")
 	}
-	finalFID := upResp.Data.FileID
-	if compResp.Data.FileInfo.FileID > 0 {
-		finalFID = compResp.Data.FileInfo.FileID
+	finalFID := int64(upResp.Data.FileID)
+	if int64(compResp.Data.FileInfo.FileID) > 0 {
+		finalFID = int64(compResp.Data.FileInfo.FileID)
 	}
 	fid := strconv.FormatInt(finalFID, 10)
 	p.deleteFileMeta(fid)

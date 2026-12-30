@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   IconArrowLeft,
   IconArrowRight,
@@ -40,6 +40,7 @@ import {
   KButton,
   KDialog,
   KInput,
+  KPathInput,
   KProgress,
   KSwitch,
   KTabs,
@@ -359,6 +360,20 @@ export function TasksView() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [runMenuOpen, setRunMenuOpen] = useState(false)
   const [subdirDialogOpen, setSubdirDialogOpen] = useState(false)
+
+  useEffect(() => {
+    if (!detailTaskId || (!moreMenuOpen && !runMenuOpen)) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setMoreMenuOpen(false)
+        setRunMenuOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [detailTaskId, moreMenuOpen, runMenuOpen])
   const [subdirInput, setSubdirInput] = useState('')
 
   const [confirmState, setConfirmState] = useState<null | {
@@ -537,28 +552,38 @@ export function TasksView() {
 
   if (emptyDemo || (tasks.length === 0 && !search.trim() && filter === 'all')) {
     return (
-      <div className="soft-card mx-auto mt-8 max-w-2xl px-8 py-14 text-center">
-        <IconFileSync className="mx-auto mb-4 h-9 w-9 text-muted-foreground/70" />
+      <div className="soft-card mx-auto mt-6 max-w-2xl px-6 py-12 text-center sm:px-8">
+        <div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-primary-soft primary-text">
+          <IconFileSync className="h-6 w-6" />
+        </div>
         <h2 className="text-[18px] font-semibold tracking-tight text-foreground">开始你的第一条任务</h2>
-        <p className="mx-auto mt-2 max-w-md text-[13.5px] text-muted-foreground">
+        <p className="mx-auto mt-1.5 max-w-md text-[13.5px] text-muted-foreground">
           自由组合文件同步、STRM 生成与刮削刷新模块
         </p>
-        <div className="mt-7 grid gap-3 text-left sm:grid-cols-2">
-          <div className="rounded-xl border border-border bg-subtle p-4">
-            <div className="text-[12px] font-medium primary-text">第 1 步</div>
-            <div className="mt-1 text-[14px] font-semibold text-foreground">连接存储</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">接入本地目录或 123 / 光鸭等云盘</p>
-            <div className="mt-3">
+        <div className="surface-tray mt-7 grid gap-1.5 text-left sm:grid-cols-2">
+          <div className="flex flex-col justify-between rounded-[12px] border border-border/75 bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-primary-soft text-[11px] font-semibold primary-text num">1</span>
+                <span className="text-[14px] font-semibold text-foreground">连接存储</span>
+              </div>
+              <p className="mt-2 text-[12.5px] text-muted-foreground">接入本地目录或 123 / 光鸭等云盘</p>
+            </div>
+            <div className="mt-4">
               <KButton variant="primary" size="sm" onClick={openNewStorage}>
                 <IconPlus className="h-3.5 w-3.5" /> 添加存储
               </KButton>
             </div>
           </div>
-          <div className="rounded-xl border border-border bg-subtle p-4">
-            <div className="text-[12px] font-medium primary-text">第 2 步</div>
-            <div className="mt-1 text-[14px] font-semibold text-foreground">编排工作流任务</div>
-            <p className="mt-1 text-[12.5px] text-muted-foreground">套用模板或按需组合模块</p>
-            <div className="mt-3">
+          <div className="flex flex-col justify-between rounded-[12px] border border-border/75 bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-muted text-[11px] font-semibold text-foreground/80 num">2</span>
+                <span className="text-[14px] font-semibold text-foreground">编排工作流任务</span>
+              </div>
+              <p className="mt-2 text-[12.5px] text-muted-foreground">套用模板或按需组合模块</p>
+            </div>
+            <div className="mt-4">
               <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
                 <IconPlus className="h-3.5 w-3.5" /> 新建任务
               </KButton>
@@ -577,8 +602,8 @@ export function TasksView() {
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
-        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">任务</h1>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">任务</h1>
         <KButton variant="primary" onClick={() => openNewTask()}>
           <IconPlus className="h-4 w-4" /> 新建任务
         </KButton>
@@ -822,7 +847,7 @@ export function TasksView() {
 
                       {/* Clean compact path bar */}
                       <div
-                        className="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-[12.5px]"
+                        className="flex items-center justify-between gap-2 rounded-xl border border-border/60 px-3.5 py-2.5 text-[12.5px]"
                         style={{ background: 'var(--track-bg)' }}
                       >
                         <div className="min-w-0 truncate text-muted-foreground">
@@ -1160,7 +1185,7 @@ export function TasksView() {
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
               {detailTab === 'live' && (
                 <>
-                  <div className="space-y-3 rounded-xl border border-border bg-subtle p-4">
+                  <div className="space-y-3 rounded-2xl border border-border/70 bg-subtle/75 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <StepChain steps={detailTask.steps} modules={detailTask.modules} workflowNodes={detailTask.workflow?.nodes} activeStep={detailTask.activeStep} isRunning={detailTask.status === 'running'} />
                       {renderStatus(detailTask)}
@@ -1177,7 +1202,7 @@ export function TasksView() {
                   </div>
                   <div className="space-y-1.5">
                     <div className="text-[12.5px] font-medium text-muted-foreground">最近执行动态</div>
-                    <div className="rounded-xl border border-border bg-subtle p-3.5 font-mono text-[12px] leading-relaxed text-foreground/85">
+                    <div className="rounded-xl border border-border/70 bg-subtle/60 p-3.5 font-mono text-[12px] leading-relaxed text-foreground/85">
                       {liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).slice(0, 6).map((l, idx) => (
                         <div key={idx} className="flex gap-2.5 py-0.5">
                           <span className="shrink-0 text-muted-foreground num">{l.t}</span>
@@ -1194,11 +1219,11 @@ export function TasksView() {
 
               {detailTab === 'overview' && (
                 <div className="space-y-3 text-[13px]">
-                  <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
+                  <div className="space-y-2 rounded-2xl border border-border/70 bg-subtle/75 p-4">
                     <div className="text-[12px] font-medium text-muted-foreground">执行模块</div>
                     <StepChain steps={detailTask.steps} modules={detailTask.modules} workflowNodes={detailTask.workflow?.nodes} />
                   </div>
-                  <div className="space-y-1.5 rounded-xl border border-border bg-subtle p-4">
+                  <div className="space-y-1.5 rounded-2xl border border-border/70 bg-subtle/75 p-4">
                     <div className="text-[12px] font-medium text-muted-foreground">目录路径</div>
                     {(() => {
                       const ep = resolveWorkflowEndpoints(detailTask)
@@ -1216,14 +1241,14 @@ export function TasksView() {
                       <div>媒体服务器：{detailTask.refresh.servers.join('、') || detailTask.mediaServer || '未指定'}</div>
                     )}
                   </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="rounded-xl border border-border bg-subtle p-3.5">
+                  <div className="surface-tray grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    <div className="rounded-[12px] border border-border/70 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
                       <div className="text-[12px] text-muted-foreground">执行时间</div>
-                      <div className="mt-0.5 font-medium">{detailTask.scheduleText}</div>
+                      <div className="mt-1 font-medium text-foreground">{detailTask.scheduleText}</div>
                     </div>
-                    <div className="rounded-xl border border-border bg-subtle p-3.5">
+                    <div className="rounded-[12px] border border-border/70 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)]">
                       <div className="text-[12px] text-muted-foreground">保护策略</div>
-                      <div className="mt-0.5 font-medium num">
+                      <div className="mt-1 font-medium text-foreground num">
                         {detailTask.mountCheck ? '防掉盘已开' : '防掉盘未开'} · 最大删比例{' '}
                         {detailTask.safety.override
                           ? `${detailTask.safety.maxDeletePct}%`
@@ -1278,12 +1303,15 @@ export function TasksView() {
       >
         <div className="space-y-3 p-5">
           <p className="text-[13px] text-muted-foreground">只扫描指定文件夹，避免全盘遍历</p>
-          <KInput
-            autoFocus
+          <KPathInput
             className="h-10 rounded-xl font-mono text-[12.5px]"
             placeholder="例如：2026新番/葬送的芙莉莲"
             value={subdirInput}
-            onChange={e => setSubdirInput(e.target.value)}
+            onChange={setSubdirInput}
+            storageId={detailTask ? resolveWorkflowEndpoints(detailTask).srcStorage : undefined}
+            relativeTo={detailTask ? resolveWorkflowEndpoints(detailTask).srcPath : undefined}
+            scene="subdir"
+            allowCreateDir={false}
           />
         </div>
       </KDialog>

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -229,17 +231,31 @@ type tmdbTranslation struct {
 	} `json:"data"`
 }
 
+func chineseRegionPriority(targetLang string) []string {
+	low := strings.ToLower(strings.TrimSpace(targetLang))
+	base := []string{"CN", "SG", "TW", "HK"}
+	switch {
+	case strings.Contains(low, "tw"):
+		base = []string{"TW", "HK", "CN", "SG"}
+	case strings.Contains(low, "hk"):
+		base = []string{"HK", "TW", "CN", "SG"}
+	case strings.Contains(low, "sg"):
+		base = []string{"SG", "CN", "TW", "HK"}
+	}
+	return base
+}
+
 func applyChineseTranslationFallback(m *RichMediaMeta, list []tmdbTranslation, targetLang string) {
 	if !strings.HasPrefix(strings.ToLower(targetLang), "zh") {
 		return
 	}
-	needTitle := !containsHan(m.Title)
+	needTitle := !containsHan(m.Title) || NeedsChineseLocalization(m.Title)
 	needPlot := !IsUsefulPlot(m.Plot) || NeedsChineseLocalization(m.Plot)
-	needTag := m.Tagline != "" && NeedsChineseLocalization(m.Tagline)
+	needTag := strings.TrimSpace(m.Tagline) == "" || NeedsChineseLocalization(m.Tagline)
 	if !needTitle && !needPlot && !needTag {
 		return
 	}
-	priority := []string{"CN", "SG", "TW", "HK"}
+	priority := chineseRegionPriority(targetLang)
 	byRegion := make(map[string]tmdbTranslation, len(list))
 	for _, tr := range list {
 		if strings.EqualFold(tr.ISO6391, "zh") {
@@ -255,7 +271,7 @@ func applyChineseTranslationFallback(m *RichMediaMeta, list []tmdbTranslation, t
 		if candTitle == "" {
 			candTitle = strings.TrimSpace(tr.Data.Name)
 		}
-		if needTitle && containsHan(candTitle) {
+		if needTitle && containsHan(candTitle) && !NeedsChineseLocalization(candTitle) {
 			m.Title = candTitle
 			needTitle = false
 		}
@@ -336,7 +352,7 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichMediaMeta{}, fmt.Errorf("TMDB 电影详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -541,7 +557,7 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichMediaMeta{}, fmt.Errorf("TMDB 剧集详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -748,18 +764,22 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 	if err != nil {
 		return RichSeasonMeta{}, err
 	}
-	// Multi-region Chinese fallback for missing/generic episode titles or missing overviews.
+	// Multi-region Chinese fallback for missing/generic/Japanese season or episode titles and overviews.
 	fallbackErr := false
 	if strings.HasPrefix(strings.ToLower(lang), "zh") {
-		needsFallback := false
-		for _, ep := range season.Episodes {
-			if IsGenericEpisodeTitle(ep.Title, "") || !containsHan(ep.Title) || !IsUsefulPlot(ep.Plot) || NeedsChineseLocalization(ep.Plot) {
-				needsFallback = true
-				break
+		needsFallback := !containsHan(season.Title) || NeedsChineseLocalization(season.Title) ||
+			!IsUsefulPlot(season.Plot) || NeedsChineseLocalization(season.Plot)
+		if !needsFallback {
+			for _, ep := range season.Episodes {
+				if IsGenericEpisodeTitle(ep.Title, "") || !containsHan(ep.Title) || NeedsChineseLocalization(ep.Title) || !IsUsefulPlot(ep.Plot) || NeedsChineseLocalization(ep.Plot) {
+					needsFallback = true
+					break
+				}
 			}
 		}
 		if needsFallback {
-			for _, fbLang := range []string{"zh-TW", "zh-HK"} {
+			for _, region := range chineseRegionPriority(lang) {
+				fbLang := "zh-" + region
 				if strings.EqualFold(fbLang, lang) {
 					continue
 				}
@@ -768,7 +788,7 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 					fallbackErr = true
 					continue
 				}
-				if !containsHan(season.Title) && containsHan(fb.Title) {
+				if (!containsHan(season.Title) || NeedsChineseLocalization(season.Title)) && containsHan(fb.Title) && !NeedsChineseLocalization(fb.Title) {
 					season.Title = fb.Title
 				}
 				if (!IsUsefulPlot(season.Plot) || NeedsChineseLocalization(season.Plot)) && IsUsefulPlot(fb.Plot) && !NeedsChineseLocalization(fb.Plot) {
@@ -780,7 +800,7 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 						continue
 					}
 					changed := false
-					if (IsGenericEpisodeTitle(ep.Title, "") || !containsHan(ep.Title)) && !IsGenericEpisodeTitle(fbEp.Title, "") && containsHan(fbEp.Title) {
+					if (IsGenericEpisodeTitle(ep.Title, "") || !containsHan(ep.Title) || NeedsChineseLocalization(ep.Title)) && !IsGenericEpisodeTitle(fbEp.Title, "") && containsHan(fbEp.Title) && !NeedsChineseLocalization(fbEp.Title) {
 						ep.Title = fbEp.Title
 						changed = true
 					}
@@ -819,7 +839,7 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 	if err != nil {
 		return RichSeasonMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichSeasonMeta{}, fmt.Errorf("TMDB 季详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -979,7 +999,7 @@ func FindTMDBByExternalID(ctx context.Context, db *store.DB, apiKey, lang, proxy
 	if err != nil {
 		return "", 0, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return "", 0, fmt.Errorf("TMDB find 失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1063,7 +1083,6 @@ func SearchTMDBMultiStepErr(ctx context.Context, apiKey, lang, proxyURL, mediaTy
 	}
 	add(engTitle, "")
 
-	sawSuccess := false
 	var lastErr error
 	for _, st := range steps {
 		if ctx.Err() != nil {
@@ -1074,7 +1093,6 @@ func SearchTMDBMultiStepErr(ctx context.Context, apiKey, lang, proxyURL, mediaTy
 			lastErr = err
 			continue
 		}
-		sawSuccess = true
 		if len(res) == 0 {
 			continue
 		}
@@ -1082,7 +1100,7 @@ func SearchTMDBMultiStepErr(ctx context.Context, apiKey, lang, proxyURL, mediaTy
 			return best, true, nil
 		}
 	}
-	if !sawSuccess && lastErr != nil {
+	if lastErr != nil {
 		return MediaIdentifyResult{}, false, lastErr
 	}
 	return MediaIdentifyResult{}, false, nil
@@ -1167,7 +1185,7 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 		if err != nil {
 			return
 		}
-		defer resp.Body.Close()
+		defer drainAndCloseMeta(resp.Body)
 		if resp.StatusCode == http.StatusNotFound {
 			setNegCache(db, negKey, "fanart", 7*24*time.Hour)
 			return
@@ -1286,7 +1304,7 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichMediaMeta{}, fmt.Errorf("Bangumi 条目详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1364,81 +1382,89 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 	// Best-effort characters (CV -> actor)
 	partialErr := false
 	if cr, cerr := bgmRequest(ctx, http.MethodGet, fmt.Sprintf("%s/v0/subjects/%d/characters", base, subjectID), token, proxyURL, nil); cerr == nil {
-		var chars []struct {
-			Name     string `json:"name"`
-			Relation string `json:"relation"`
-			Actors   []struct {
-				ID     int    `json:"id"`
-				Name   string `json:"name"`
-				Images struct {
-					Large string `json:"large"`
-				} `json:"images"`
-			} `json:"actors"`
-		}
-		if json.NewDecoder(io.LimitReader(cr.Body, 4<<20)).Decode(&chars) == nil {
-			relRank := func(r string) int {
-				switch r {
-				case "主角":
-					return 0
-				case "配角":
-					return 1
-				case "客串":
-					return 2
-				default:
-					return 3
-				}
+		if cr.StatusCode < 400 {
+			var chars []struct {
+				Name     string `json:"name"`
+				Relation string `json:"relation"`
+				Actors   []struct {
+					ID     int    `json:"id"`
+					Name   string `json:"name"`
+					Images struct {
+						Large string `json:"large"`
+					} `json:"images"`
+				} `json:"actors"`
 			}
-			sort.SliceStable(chars, func(i, j int) bool { return relRank(chars[i].Relation) < relRank(chars[j].Relation) })
-			seenActor := make(map[string]bool)
-			for _, ch := range chars {
-				for _, va := range ch.Actors {
-					if len(meta.Actors) >= 25 {
-						break
+			if json.NewDecoder(io.LimitReader(cr.Body, 4<<20)).Decode(&chars) == nil {
+				relRank := func(r string) int {
+					switch r {
+					case "主角":
+						return 0
+					case "配角":
+						return 1
+					case "客串":
+						return 2
+					default:
+						return 3
 					}
-					ak := strings.ToLower(strings.TrimSpace(va.Name) + "|" + strings.TrimSpace(ch.Name))
-					if seenActor[ak] {
-						continue
-					}
-					seenActor[ak] = true
-					meta.Actors = append(meta.Actors, RichActor{
-						Name:      va.Name,
-						Role:      ch.Name,
-						Thumb:     cleanBangumiImageURL(va.Images.Large),
-						BangumiID: va.ID,
-						Order:     len(meta.Actors),
-					})
 				}
+				sort.SliceStable(chars, func(i, j int) bool { return relRank(chars[i].Relation) < relRank(chars[j].Relation) })
+				seenActor := make(map[string]bool)
+				for _, ch := range chars {
+					for _, va := range ch.Actors {
+						if len(meta.Actors) >= 25 {
+							break
+						}
+						ak := strings.ToLower(strings.TrimSpace(va.Name) + "|" + strings.TrimSpace(ch.Name))
+						if seenActor[ak] {
+							continue
+						}
+						seenActor[ak] = true
+						meta.Actors = append(meta.Actors, RichActor{
+							Name:      va.Name,
+							Role:      ch.Name,
+							Thumb:     cleanBangumiImageURL(va.Images.Large),
+							BangumiID: va.ID,
+							Order:     len(meta.Actors),
+						})
+					}
+				}
+			} else {
+				partialErr = true
 			}
 		} else {
 			partialErr = true
 		}
-		_ = cr.Body.Close()
+		drainAndCloseMeta(cr.Body)
 	} else {
 		partialErr = true
 	}
 
 	// Best-effort persons (director / writer / studio)
 	if pr, perr := bgmRequest(ctx, http.MethodGet, fmt.Sprintf("%s/v0/subjects/%d/persons", base, subjectID), token, proxyURL, nil); perr == nil {
-		var persons []struct {
-			Name     string `json:"name"`
-			Relation string `json:"relation"`
-		}
-		if json.NewDecoder(io.LimitReader(pr.Body, 2<<20)).Decode(&persons) == nil {
-			for _, pn := range persons {
-				rel := strings.TrimSpace(pn.Relation)
-				switch {
-				case strings.Contains(rel, "导演"), strings.Contains(rel, "監督"):
-					meta.Directors = append(meta.Directors, pn.Name)
-				case strings.Contains(rel, "脚本"), strings.Contains(rel, "原作"), strings.Contains(rel, "系列构成"):
-					meta.Credits = append(meta.Credits, pn.Name)
-				case rel == "动画制作" || rel == "制作会社":
-					meta.Studios = append(meta.Studios, pn.Name)
+		if pr.StatusCode < 400 {
+			var persons []struct {
+				Name     string `json:"name"`
+				Relation string `json:"relation"`
+			}
+			if json.NewDecoder(io.LimitReader(pr.Body, 2<<20)).Decode(&persons) == nil {
+				for _, pn := range persons {
+					rel := strings.TrimSpace(pn.Relation)
+					switch {
+					case strings.Contains(rel, "导演"), strings.Contains(rel, "監督"):
+						meta.Directors = append(meta.Directors, pn.Name)
+					case strings.Contains(rel, "脚本"), strings.Contains(rel, "原作"), strings.Contains(rel, "系列构成"):
+						meta.Credits = append(meta.Credits, pn.Name)
+					case rel == "动画制作" || rel == "制作会社":
+						meta.Studios = append(meta.Studios, pn.Name)
+					}
 				}
+			} else {
+				partialErr = true
 			}
 		} else {
 			partialErr = true
 		}
-		_ = pr.Body.Close()
+		drainAndCloseMeta(pr.Body)
 	} else {
 		partialErr = true
 	}
@@ -1522,7 +1548,7 @@ func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjec
 		}
 		if resp.StatusCode >= 400 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+			drainAndCloseMeta(resp.Body)
 			return normal, special, fmt.Errorf("bangumi episodes HTTP %d", resp.StatusCode)
 		}
 		var page struct {
@@ -1539,7 +1565,7 @@ func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjec
 			} `json:"data"`
 		}
 		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&page)
-		_ = resp.Body.Close()
+		drainAndCloseMeta(resp.Body)
 		if derr != nil {
 			return normal, special, fmt.Errorf("bangumi episodes decode error: %w", derr)
 		}
@@ -1606,13 +1632,50 @@ func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjec
 
 // TranslateViaOpenAI translates foreign plot/title/tagline to Simplified Chinese via an OpenAI-compatible API.
 // Returns an error instead of echoing original foreign text on failure.
+func isCloudMetadataHost(host string) bool {
+	h := strings.ToLower(strings.TrimRight(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if h == "" {
+		return false
+	}
+	if h == "metadata.google.internal" || h == "metadata.goog" || h == "metadata.azure.com" {
+		return true
+	}
+	if z := strings.IndexByte(h, '%'); z > 0 {
+		h = h[:z]
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+			return true
+		}
+		if addr.Is4() {
+			a := addr.As4()
+			if a[0] == 0 {
+				return true
+			}
+			if a[0] == 100 && a[1] == 100 && a[2] == 100 && a[3] == 200 {
+				return true
+			}
+		}
+		if addr == netip.MustParseAddr("fd00:ec2::254") {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func TranslateViaOpenAI(ctx context.Context, baseURL, apiKey, model, proxyURL, text, kind string) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" || strings.TrimSpace(apiKey) == "" || strings.TrimSpace(text) == "" {
 		return "", fmt.Errorf("missing AI translator config or text")
 	}
-	if !strings.HasPrefix(strings.ToLower(base), "http://") && !strings.HasPrefix(strings.ToLower(base), "https://") {
-		return "", fmt.Errorf("AI 接口地址须以 http:// 或 https:// 开头")
+	parsedBase, perr := url.Parse(base)
+	if perr != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
+		return "", fmt.Errorf("AI 接口地址须为有效的 http/https URL")
+	}
+	if isCloudMetadataHost(parsedBase.Hostname()) {
+		return "", fmt.Errorf("安全保护：禁止 AI 翻译请求访问云元数据地址")
 	}
 	if strings.TrimSpace(model) == "" {
 		model = "gpt-4o-mini"
@@ -1642,11 +1705,22 @@ func TranslateViaOpenAI(ctx context.Context, baseURL, apiKey, model, proxyURL, t
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
-	resp, err := metadataLongHTTPClient(proxyURL).Do(req)
+	baseClient := metadataLongHTTPClient(proxyURL)
+	aiClient := *baseClient
+	aiClient.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return errors.New("AI 翻译重定向次数过多")
+		}
+		if r.URL.Scheme != parsedBase.Scheme || isCloudMetadataHost(r.URL.Hostname()) {
+			return errors.New("安全保护：禁止 AI 翻译重定向至不同协议或云元数据地址")
+		}
+		return nil
+	}
+	resp, err := aiClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("AI 翻译请求失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1687,7 +1761,7 @@ func DownloadArtworkChecked(ctx context.Context, imageURL, proxyURL string) ([]b
 	if err != nil {
 		return nil, "", fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, "", fmt.Errorf("下载图片失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1791,7 +1865,7 @@ func tmdbFetchCachedJSON(ctx context.Context, db *store.DB, apiKey, proxyURL, ap
 	if err != nil {
 		return fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("TMDB 请求失败（HTTP %d）", resp.StatusCode)
 	}

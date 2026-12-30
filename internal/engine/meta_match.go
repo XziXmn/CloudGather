@@ -231,9 +231,12 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 		}
 	} else if ctx.HasSeasonDir {
 		stem, _ := StripMediaCompoundExt(cleanName)
-		if n, err := strconv.Atoi(strings.TrimSpace(stem)); err == nil && n > 0 && n < 2000 {
-			ctx.IsEpisode = true
-			ctx.Episode = n
+		for _, cand := range []string{strings.TrimSpace(parsed.Title), strings.TrimSpace(stem)} {
+			if n, err := strconv.Atoi(cand); err == nil && n > 0 && n < 2000 && !isYearOrResolutionNum(n) {
+				ctx.IsEpisode = true
+				ctx.Episode = n
+				break
+			}
 		}
 	}
 
@@ -265,15 +268,18 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 	fTitleClean = strings.TrimSpace(reExplicitBangumi.ReplaceAllString(fTitleClean, ""))
 	_, isPureDigits := parseIntSafe(fTitleClean)
 
-	// Prefer parent folder title when file name is just "01", "S01E01", "EP01", or empty.
-	if ctx.IsEpisode && (fTitleClean == "" || isPureDigits || rePureSEFileTitle.MatchString(fTitleClean)) && pTitle != "" {
+	parentIsGeneric := isGenericMediaCategoryDir(pTitle)
+	// Prefer parent folder title when file name is just "01", "S01E01", "EP01", or empty (never overwrite numeric movie titles with generic folders).
+	if ctx.IsEpisode && (fTitleClean == "" || isPureDigits || rePureSEFileTitle.MatchString(fTitleClean)) && pTitle != "" && !parentIsGeneric {
 		ctx.Title = pTitle
-	} else if !ctx.IsEpisode && (fTitleClean == "" || isPureDigits) && pTitle != "" {
+	} else if !ctx.IsEpisode && fTitleClean == "" && pTitle != "" && !parentIsGeneric {
 		ctx.Title = pTitle
-	} else {
+	} else if fTitleClean != "" {
 		ctx.Title = fTitleClean
+	} else if !parentIsGeneric {
+		ctx.Title = pTitle
 	}
-	if ctx.Title == "" {
+	if ctx.Title == "" && !parentIsGeneric {
 		ctx.Title = pTitle
 	}
 

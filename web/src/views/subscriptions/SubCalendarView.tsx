@@ -161,13 +161,19 @@ export function SubCalendarView({
                 <div key={w} className="px-2 py-2 text-center text-[12px] font-medium text-muted-foreground">周{w}</div>
               ))}
             </div>
-            <div className="grid grid-cols-7 divide-x divide-y divide-border/70">
+            <div className="grid grid-cols-7">
               {cells.map(c => {
                 const items = byDay.get(c.key) || []
                 const expanded = expandedDays.has(c.key)
                 const shown = expanded ? items : items.slice(0, 3)
                 return (
-                  <div key={c.key} className={cn('min-h-[92px] p-1.5', !c.inMonth && 'bg-subtle/45')}>
+                  <div
+                    key={c.key}
+                    className={cn(
+                      'min-h-[92px] border-b border-r border-border/65 p-1.5 [&:nth-child(7n)]:border-r-0 [&:nth-last-child(-n+7)]:border-b-0',
+                      !c.inMonth && 'bg-subtle/45',
+                    )}
+                  >
                     <div className="mb-1 flex items-center justify-between px-1">
                       <span
                         className={cn(

@@ -66,7 +66,22 @@ type Driver struct {
 
 	fileMetaMu sync.RWMutex
 	fileMeta   map[string]cachedWebFileMeta // key: fileId
+
+	offlineResolveMu    sync.Mutex
+	offlineResolveCache map[string]cachedOfflineResolve
 }
+
+type cachedOfflineResolve struct {
+	res       storage.OfflineResolveResult
+	taskID    int64
+	fileIDs   []int64
+	fetchedAt time.Time
+}
+
+const (
+	offlineResolveCacheTTL = 60 * time.Second
+	offlineResolveCacheMax = 64
+)
 
 type cachedDirID struct {
 	id        string
@@ -93,7 +108,7 @@ func isIdempotentPan123Endpoint(method, endpoint string) bool {
 	}
 	for _, nonIdemp := range []string{
 		"mkdir", "offline/download", "offline_download/task/submit",
-		"offline_download/task/delete",
+		"offline_download/task/resolve", "offline_download/task/delete",
 		"copy/async", "upload_request", "upload_complete",
 		"file/delete", "file/trash", "file/create",
 		"file/rename", "file/name", "file/move", "file/mod_pid",
@@ -561,8 +576,8 @@ func (p *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 		if seg == "" {
 			continue
 		}
-		if err := storage.ValidateSafeFilename(seg); err != nil {
-			return "", err
+		if seg == "." || seg == ".." || strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 }) >= 0 {
+			return "", fmt.Errorf("123pan 路径段非法: %s", seg)
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := p.getCache(nextPath); ok {
@@ -606,8 +621,8 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 		if seg == "" {
 			continue
 		}
-		if err := storage.ValidateSafeFilename(seg); err != nil {
-			return "", err
+		if seg == "." || seg == ".." || strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 }) >= 0 {
+			return "", fmt.Errorf("123pan 路径段非法: %s", seg)
 		}
 		nextPath := path.Clean(strings.TrimSuffix(curPath, "/") + "/" + seg)
 		if cached, ok := p.getCache(nextPath); ok {
@@ -872,7 +887,7 @@ func (p *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, storage.SanitizeNetErr(err)
 	}
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
 	req.Header.Set("Referer", p.webOrigin()+"/")
@@ -881,7 +896,7 @@ func (p *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 		return nil, 0, storage.SanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 		return nil, 0, fmt.Errorf("123 云盘下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil

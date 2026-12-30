@@ -52,8 +52,8 @@ func TestComposableRunnerAndSafetyAndAuditor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run returned error: %+v err=%v", rec, err)
 	}
-	// Without TMDB API key, metadata_scrape must NOT write an empty stub NFO and must report failure.
-	if rec.OK != 2 || rec.Fail != 1 || rec.Status != "error" {
+	// Without TMDB API key, metadata_scrape must NOT write an empty stub NFO and should skip gracefully without failing downstream steps.
+	if rec.OK != 2 || rec.Fail != 0 || rec.Status != "ok" {
 		t.Fatalf("unexpected run outcome without TMDB key: %+v", rec)
 	}
 	if _, err := os.Stat(filepath.Join(midRoot, "cloud", "Dune.2024.2160p.mkv")); err != nil {

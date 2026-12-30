@@ -103,7 +103,7 @@ export function SubCard({
         className="flex flex-1 cursor-pointer gap-3.5 p-3.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
       >
         {/* 2:3 Poster */}
-        <div className="relative h-[126px] w-[86px] shrink-0 overflow-hidden rounded-lg border border-border/70 bg-subtle">
+        <div className="relative h-[126px] w-[84px] shrink-0 overflow-hidden rounded-lg border border-border/70 bg-subtle">
           {posterSrc ? (
             <img
               src={posterSrc}
@@ -128,14 +128,9 @@ export function SubCard({
         {/* Info Column */}
         <div className="flex min-w-0 flex-1 flex-col justify-between gap-1.5">
           <div className="space-y-1">
-            <div className="flex items-start justify-between gap-2">
-              <h3 className="line-clamp-2 text-[14.5px] font-semibold leading-snug text-foreground">{item.title}</h3>
-              {item.allowUpgrade && (
-                <span className="shrink-0 rounded bg-primary-soft px-1.5 py-0.5 text-[10.5px] font-medium primary-text">
-                  {item.bestVersionFull ? '全集洗版' : '洗版'}
-                </span>
-              )}
-            </div>
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="line-clamp-2 text-[15px] font-medium leading-snug text-foreground">{item.title}</h3>
+          </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground num">
               <span>{MEDIA_TYPE_LABEL[item.mediaType] || item.mediaType}</span>
               {item.mediaType !== 'movie' && <span>S{String(item.seasonNum || 1).padStart(2, '0')}</span>}
@@ -162,9 +157,9 @@ export function SubCard({
                 {item.searchIntervalHours ? <span>每 {item.searchIntervalHours}h</span> : <span>日历窗口</span>}
               </div>
             )}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11.5px]">
+            <div className="flex flex-nowrap items-center justify-between gap-2 pt-0.5 text-[11.5px]">
               {renderWindowStatus(item)}
-              <span className="text-muted-foreground num">下次 {fmtShortTime(item.nextCheckAt)}</span>
+              <span className="ml-auto shrink-0 whitespace-nowrap text-right text-muted-foreground num">下次 {fmtShortTime(item.nextCheckAt)}</span>
             </div>
           </div>
         </div>

@@ -231,8 +231,8 @@ func TestWaveM3_GuangyaOverwriteSafetyShareOSSAndTTL(t *testing.T) {
 
 	t.Run("parse_signed_url_ttl_no_inflate_and_zero_expired", func(t *testing.T) {
 		expiredURL := "https://cdn.example/f?Expires=" + strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)
-		if got := parseSignedURLTTL(expiredURL); got != 0 {
-			t.Fatalf("expected expired URL TTL=0, got %v", got)
+		if got := parseSignedURLTTL(expiredURL); got >= 0 {
+			t.Fatalf("expected expired URL TTL < 0 to skip caching, got %v", got)
 		}
 		shortURL := "https://cdn.example/f?Expires=" + strconv.FormatInt(time.Now().Add(45*time.Second).Unix(), 10)
 		got := parseSignedURLTTL(shortURL)

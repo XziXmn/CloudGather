@@ -10,12 +10,12 @@ import { cn } from '@/lib/utils'
 
 /* ---------------- Button ---------------- */
 const buttonVariants = cva(
-  'pressable inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-[13.5px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 disabled:pointer-events-none disabled:opacity-45 shrink-0',
+  'pressable inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] text-[13.5px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 disabled:pointer-events-none disabled:opacity-45 shrink-0',
   {
     variants: {
       variant: {
         primary: 'bg-primary text-primary-foreground hover:bg-[hsl(var(--primary-hover))] shadow-[0_1px_2px_rgba(15,23,42,0.06)]',
-        outline: 'border border-border bg-card text-foreground hover:bg-muted/70 hover:border-foreground/15',
+        outline: 'border border-border/90 bg-card text-foreground shadow-[0_1px_1.5px_rgba(15,23,42,0.03)] hover:bg-muted/70 hover:border-foreground/15',
         ghost: 'text-muted-foreground hover:bg-muted hover:text-foreground',
         danger: 'bg-destructive text-destructive-foreground hover:opacity-90',
         dangerSoft: 'bg-[hsl(var(--destructive-soft))] text-[var(--destructive-text)] border border-[hsl(var(--destructive)/0.25)] hover:opacity-90',
@@ -47,7 +47,7 @@ export const ShInput = React.forwardRef<HTMLInputElement, React.InputHTMLAttribu
     <input
       ref={ref}
       className={cn(
-        'flex h-9 w-full rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground placeholder:text-muted-foreground/80 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
+        'flex h-9 w-full rounded-[10px] border border-input bg-card px-3 text-[13.5px] text-foreground placeholder:text-muted-foreground/80 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
         className,
       )}
       {...props}
@@ -151,7 +151,7 @@ export function ShSelect({
         disabled={disabled}
         aria-label={ariaLabel}
         className={cn(
-          'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55',
+          'flex h-9 w-full items-center justify-between gap-2 rounded-[10px] border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55',
           className,
         )}
       >
@@ -166,7 +166,7 @@ export function ShSelect({
         <SelectPrimitive.Content
           position="popper"
           sideOffset={5}
-          className="anim-popover z-[200] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+          className="anim-popover z-[200] max-h-72 max-w-[calc(100vw-24px)] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
         >
           <SelectPrimitive.Viewport className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
             {options.length === 0 ? (
@@ -234,7 +234,7 @@ export function ShTabs({
       <div
         role="tablist"
         className={cn(
-          'flex items-center gap-7 border-b border-border/75',
+          'flex items-center gap-6 border-b border-border/75',
           fullWidth && 'grid w-full gap-0',
           className,
         )}
@@ -266,7 +266,7 @@ export function ShTabs({
               onKeyDown={handleKeyDown}
               onClick={() => onValueChange(it.value)}
               className={cn(
-                'relative inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap pb-2.5 text-[14px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                'relative inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap pb-2.5 text-[13.5px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
                 active ? 'primary-text' : 'text-muted-foreground hover:text-foreground',
               )}
             >
@@ -274,8 +274,8 @@ export function ShTabs({
               {it.count !== undefined && (
                 <span
                   className={cn(
-                    'text-[12px] num transition-colors duration-150',
-                    active ? 'primary-text opacity-85' : 'text-muted-foreground/75',
+                    'text-[12px] font-normal num transition-colors duration-150',
+                    active ? 'primary-text opacity-85' : 'text-muted-foreground/70',
                   )}
                 >
                   {it.count}
@@ -299,7 +299,7 @@ export function ShTabs({
     <div
       role="tablist"
       className={cn(
-        'inline-flex h-9 items-center gap-0.5 rounded-[10px] border border-border/75 bg-muted p-[3px]',
+        'inline-flex h-9 items-center gap-0.5 rounded-[10px] border border-border/70 bg-subtle p-[3px]',
         fullWidth && 'grid w-full',
         className,
       )}
@@ -385,6 +385,18 @@ export function ShDialog({
         <DialogPrimitive.Content
           aria-describedby={undefined}
           tabIndex={-1}
+          onPointerDownOutside={e => {
+            const target = (e.detail?.originalEvent?.target ?? e.target) as Element | null
+            if (target?.closest?.('[data-path-popover]')) e.preventDefault()
+          }}
+          onInteractOutside={e => {
+            const target = (e.detail?.originalEvent?.target ?? e.target) as Element | null
+            if (target?.closest?.('[data-path-popover]')) e.preventDefault()
+          }}
+          onFocusOutside={e => {
+            const target = (e.detail?.originalEvent?.target ?? e.target) as Element | null
+            if (target?.closest?.('[data-path-popover]')) e.preventDefault()
+          }}
           onOpenAutoFocus={e => {
             const el = e.currentTarget as HTMLElement | null
             const target = el?.querySelector<HTMLElement>(
@@ -394,11 +406,11 @@ export function ShDialog({
             ;(target || el)?.focus()
           }}
           className={cn(
-            'anim-dialog fixed left-1/2 top-1/2 z-[101] flex max-h-[calc(100dvh-28px)] w-[min(460px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-xl focus:outline-none',
+            'anim-dialog fixed left-1/2 top-1/2 z-[101] flex max-h-[calc(100dvh-28px)] w-[min(460px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[20px] border border-border/90 bg-card text-card-foreground shadow-[0_20px_50px_-16px_rgba(15,23,42,0.18)] focus:outline-none',
             className,
           )}
         >
-          <div className={cn('flex shrink-0 items-center justify-between gap-3 border-b border-border/80 px-6', subtitle ? 'py-4' : 'h-[56px]')}>
+          <div className={cn('flex shrink-0 items-center justify-between gap-3 border-b border-border/65 px-6', subtitle ? 'py-4' : 'h-[56px]')}>
             <div className="min-w-0 flex-1">
               <DialogPrimitive.Title className="min-w-0 truncate text-[16px] font-semibold leading-snug text-foreground">
                 {title}
@@ -416,7 +428,7 @@ export function ShDialog({
           </div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
           {footer && (
-            <div className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-card px-6 py-3.5">
+            <div className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/65 bg-subtle/45 px-6 py-3.5">
               {footer}
             </div>
           )}

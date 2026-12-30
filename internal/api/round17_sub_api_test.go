@@ -21,7 +21,7 @@ func TestRound17SubscriptionAPIValidationAndIsolation(t *testing.T) {
 	}
 	defer db.Close()
 
-	_, _ = db.SaveStorage(store.Storage{ID: "st_a", Name: "存储A", DriverType: "local", RootPath: dir, Enabled: true})
+	_, _ = db.SaveStorage(store.Storage{ID: "st_a", Name: "存储A", DriverType: "pan123", Enabled: true})
 	srv := NewServer(db, dir, nil)
 	admin := bus.Principal{ID: "u1", Name: "管理员", Kind: "user", Perms: []string{bus.PermRead, bus.PermRun, bus.PermConfig, bus.PermClean}}
 

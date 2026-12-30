@@ -230,8 +230,8 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &plugins); err != nil {
 		t.Fatal(err)
 	}
-	if len(plugins) != 13 {
-		t.Fatalf("expected 13 plugins, got %d", len(plugins))
+	if len(plugins) != 23 {
+		t.Fatalf("expected 23 plugins, got %d", len(plugins))
 	}
 	found := map[string]bool{}
 	for _, p := range plugins {
@@ -640,12 +640,20 @@ func TestNASRound8IPv6LoginRateLimitAndBackupRestoreResetsStatus(t *testing.T) {
 		t.Fatalf("expected IPv6 #1 locked with 429, got %d", recLocked.Code)
 	}
 
+	recSameSubnet := httptest.NewRecorder()
+	reqSameSubnet := httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"R8Test!Password"}`))
+	reqSameSubnet.RemoteAddr = "[2001:db8::2]:54321"
+	h.ServeHTTP(recSameSubnet, reqSameSubnet)
+	if recSameSubnet.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected same /64 IPv6 #2 locked by IPv6 #1 lock, got %d %s", recSameSubnet.Code, recSameSubnet.Body.String())
+	}
+
 	recOther := httptest.NewRecorder()
 	reqOther := httptest.NewRequest(http.MethodPost, "/api/v2/auth/login", strings.NewReader(`{"password":"R8Test!Password"}`))
-	reqOther.RemoteAddr = "[2001:db8::2]:54321"
+	reqOther.RemoteAddr = "[2001:db8:0:2::2]:54321"
 	h.ServeHTTP(recOther, reqOther)
 	if recOther.Code != http.StatusOK {
-		t.Fatalf("expected IPv6 #2 NOT affected by IPv6 #1 lock, got %d %s", recOther.Code, recOther.Body.String())
+		t.Fatalf("expected different /64 IPv6 NOT affected by IPv6 #1 lock, got %d %s", recOther.Code, recOther.Body.String())
 	}
 
 	// 2. Snapshot taken while pipeline is running/queued resets to idle upon RestoreBackup

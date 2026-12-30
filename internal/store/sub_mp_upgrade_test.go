@@ -160,16 +160,16 @@ func TestPhase1SchemaMigrationRuleGroupsHistoryAndDefaults(t *testing.T) {
 		t.Fatalf("expected priority preserved at 70, got %+v", eps)
 	}
 
-	// 5. Reset clears progress & priority while keeping filter rules.
+	// 5. Reset clears progress & priority while keeping filter rules & manual total episodes.
 	if err := db.ResetSubscriptionProgress(s.ID); err != nil {
 		t.Fatalf("ResetSubscriptionProgress failed: %v", err)
 	}
 	afterReset, _ := db.GetSubscription(s.ID)
-	if afterReset.CurrentPriority != 0 || afterReset.ManualTotalEpisode || afterReset.LackEpisode != 12 || afterReset.Keyword != "测试 关键词" {
+	if afterReset.CurrentPriority != 0 || !afterReset.ManualTotalEpisode || afterReset.LackEpisode != 12 || afterReset.Keyword != "测试 关键词" {
 		t.Fatalf("reset mismatch: %+v", afterReset)
 	}
 	epsReset, _ := db.ListSubscriptionEpisodes(s.ID)
-	if len(epsReset) != 1 || epsReset[0].Priority != 0 || epsReset[0].Status != "upcoming" {
+	if len(epsReset) != 1 || epsReset[0].Priority != 0 || epsReset[0].Status != "missing" {
 		t.Fatalf("reset episode mismatch: %+v", epsReset)
 	}
 

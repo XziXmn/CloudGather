@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -93,6 +94,34 @@ func tryAtomicLocalLink(ctx context.Context, dstSt store.Storage, dstDrv storage
 	return true, false, nil, ""
 }
 
+func joinMappedServerPath(serverPrefix, suffix string) string {
+	sp := strings.TrimSpace(serverPrefix)
+	isWin := strings.Contains(sp, `\`) || (len(sp) >= 2 && sp[1] == ':')
+	if isWin {
+		base := strings.TrimRight(sp, `\/`)
+		tail := strings.ReplaceAll(strings.TrimLeft(suffix, `\/`), "/", `\`)
+		if tail == "" {
+			if len(base) == 2 && base[1] == ':' {
+				return base + `\`
+			}
+			return base
+		}
+		return base + `\` + tail
+	}
+	base := strings.TrimRight(sp, "/")
+	tail := strings.TrimLeft(suffix, "/")
+	if tail == "" {
+		if base == "" {
+			return "/"
+		}
+		return base
+	}
+	if base == "" {
+		return "/" + tail
+	}
+	return base + "/" + tail
+}
+
 func (r *Runner) resolveMediaRefreshPath(storageID, relPath string) string {
 	if strings.TrimSpace(relPath) == "" || strings.TrimSpace(storageID) == "" {
 		return relPath
@@ -101,6 +130,7 @@ func (r *Runner) resolveMediaRefreshPath(storageID, relPath string) string {
 		normRel := cleanSlashPath(relPath)
 		bestLen := -1
 		bestTarget := ""
+		matched := false
 		for _, pm := range mw.PathMappings {
 			if pm.StorageID != storageID || strings.TrimSpace(pm.ServerPrefix) == "" {
 				continue
@@ -109,16 +139,18 @@ func (r *Runner) resolveMediaRefreshPath(storageID, relPath string) string {
 			if pfx == "" || pfx == "/" {
 				if 0 > bestLen {
 					bestLen = 0
-					bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + normRel
+					bestTarget = joinMappedServerPath(pm.ServerPrefix, normRel)
+					matched = true
 				}
 			} else if normRel == pfx || strings.HasPrefix(normRel, pfx+"/") {
 				if len(pfx) > bestLen {
 					bestLen = len(pfx)
-					bestTarget = strings.TrimRight(pm.ServerPrefix, "/") + strings.TrimPrefix(normRel, pfx)
+					bestTarget = joinMappedServerPath(pm.ServerPrefix, strings.TrimPrefix(normRel, pfx))
+					matched = true
 				}
 			}
 		}
-		if bestTarget != "" {
+		if matched {
 			return bestTarget
 		}
 	}
@@ -807,14 +839,18 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 			if *overrides.Incremental {
 				p.Strm.UpdateMode = "incremental"
 				p.Strm.SyncDeleteCloud = false
-			} else {
+			} else if p.Strm.UpdateMode != "incremental" {
+				// Never let external webhook overrides downgrade an incremental task into destructive sync-delete mode.
 				p.Strm.UpdateMode = "sync"
 				p.Strm.SyncDeleteCloud = true
 			}
 		}
 		if overrides.KeepLocalAsset != nil {
-			p.Strm.KeepLocalAsset = *overrides.KeepLocalAsset
-			p.Strm.KeepLocal = *overrides.KeepLocalAsset
+			// Only allow more conservative direction (false -> true), never true -> false.
+			if *overrides.KeepLocalAsset {
+				p.Strm.KeepLocalAsset = true
+				p.Strm.KeepLocal = true
+			}
 		}
 		if overrides.URLEncode != nil {
 			p.Strm.URLEncode = *overrides.URLEncode
@@ -1583,11 +1619,18 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			_ = db.UpdateCleanupStatus(id, "blocked", "所属订阅及历史快照均不存在，已拦截删除")
 			return false, true
 		}
-		if item.DueAtISO != "" {
-			if dueTime, derr := time.Parse(time.RFC3339, item.DueAtISO); derr == nil && now.Before(dueTime) {
-				_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
-				return false, true
-			}
+		if strings.TrimSpace(item.DueAtISO) == "" {
+			_ = db.UpdateCleanupStatus(id, "blocked", "到期时间缺失（fail-closed），已拦截删除")
+			return false, true
+		}
+		dueTime, derr := time.Parse(time.RFC3339, item.DueAtISO)
+		if derr != nil {
+			_ = db.UpdateCleanupStatus(id, "blocked", "到期时间格式非法（fail-closed），已拦截删除")
+			return false, true
+		}
+		if now.Before(dueTime) {
+			_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
+			return false, true
 		}
 		srcParts := strings.SplitN(item.File, ":", 2)
 		dstParts := strings.SplitN(item.TargetRef, ":", 2)
@@ -1790,8 +1833,8 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			if !n.Enabled {
 				continue
 			}
-			inID, inPath := resolveNodeEndpoint(n.Input, prevOut, pl.SrcStorage, pl.SrcPath)
-			outID, outPath := resolveNodeEndpoint(n.Output, prevOut, pl.DstStorage, pl.DstPath)
+			inID, inPath, _ := resolveNodeEndpoint(n.Input, prevOut, pl.SrcStorage, pl.SrcPath)
+			outID, outPath, _ := resolveNodeEndpoint(n.Output, prevOut, pl.DstStorage, pl.DstPath)
 			if n.Type == "file_sync" {
 				addCand(inID, inPath)
 			}
@@ -1824,7 +1867,16 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			continue
 		}
 		baseCmp, fileCmp := absRoot, absFile
-		if er, e1 := filepath.EvalSymlinks(absRoot); e1 == nil {
+		taskRoot := absRoot
+		if strings.TrimSpace(cand.path) != "" && strings.TrimSpace(cand.path) != "/" {
+			if joined, jerr := storage.SafeJoin(srcSt.Config.RootPath, cand.path); jerr == nil {
+				if absJ, ajerr := filepath.Abs(joined); ajerr == nil {
+					taskRoot = absJ
+					baseCmp = absJ
+				}
+			}
+		}
+		if er, e1 := filepath.EvalSymlinks(taskRoot); e1 == nil {
 			baseCmp = er
 		}
 		if ef, e2 := filepath.EvalSymlinks(filepath.Dir(absFile)); e2 == nil {
@@ -1837,10 +1889,7 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		relCheck, rerr := filepath.Rel(baseCmp, fileCmp)
 		if rerr == nil && relCheck != "." && relCheck != ".." && !strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			matchedSrcStorage = true
-			srcBound = absRoot
-			if joined, jerr := storage.SafeJoin(srcSt.Config.RootPath, cand.path); jerr == nil {
-				srcBound, _ = filepath.Abs(joined)
-			}
+			srcBound = taskRoot
 			break
 		}
 	}
@@ -1848,12 +1897,19 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 		_ = db.UpdateCleanupStatus(id, "blocked", "本地待清理文件路径超出任务源存储根目录或源存储掉盘，已拦截删除")
 		return false, true
 	}
-	// Enforce real RFC3339 due_at gating while keeping status "ready" so scheduler can execute once due.
-	if item.DueAtISO != "" {
-		if dueTime, err := time.Parse(time.RFC3339, item.DueAtISO); err == nil && now.Before(dueTime) {
-			_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
-			return false, true
-		}
+	// Enforce real RFC3339 due_at gating fail-closed while keeping status "ready" so scheduler can execute once due.
+	if strings.TrimSpace(item.DueAtISO) == "" {
+		_ = db.UpdateCleanupStatus(id, "blocked", "到期时间缺失（fail-closed），已拦截删除")
+		return false, true
+	}
+	dueTime, dueErr := time.Parse(time.RFC3339, item.DueAtISO)
+	if dueErr != nil {
+		_ = db.UpdateCleanupStatus(id, "blocked", "到期时间格式非法（fail-closed），已拦截删除")
+		return false, true
+	}
+	if now.Before(dueTime) {
+		_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
+		return false, true
 	}
 	linfo, err := os.Lstat(item.File)
 	if err != nil {
@@ -1898,6 +1954,24 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件无法确认存在，已拦截删除："+SanitizeErrForLog(serr))
 			return false, true
 		}
+		if remoteEntry.IsDir {
+			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标为目录而非文件，已拦截删除")
+			return false, true
+		}
+		if dstSt.DriverType == "local" {
+			if dstLocal, jerr := storage.SafeJoin(dstSt.Config.RootPath, parts[1]); jerr == nil {
+				if dinfo, dlerr := os.Lstat(dstLocal); dlerr == nil {
+					if dinfo.Mode()&os.ModeSymlink != 0 {
+						_ = db.UpdateCleanupStatus(id, "blocked", "目标路径为软链接，已拦截删除")
+						return false, true
+					}
+					if os.SameFile(linfo, dinfo) {
+						_ = db.UpdateCleanupStatus(id, "blocked", "目标路径指向源文件本身，已拦截删除")
+						return false, true
+					}
+				}
+			}
+		}
 		if item.ExpectedSize > 0 && remoteEntry.SizeByte != item.ExpectedSize {
 			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件大小与源文件不一致（或为 0 字节），已拦截删除")
 			return false, true
@@ -1925,10 +1999,22 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 			}
 		}
 		if removeParent && depth > 0 && srcBound != "" {
+			mountFile := ""
+			if srcSt, serr := db.GetStorage(p.SrcStorage, true); serr == nil {
+				mountFile = strings.TrimSpace(srcSt.Config.MountFile)
+			}
+			realBound := srcBound
+			if rb, rerr := filepath.EvalSymlinks(srcBound); rerr == nil {
+				realBound = rb
+			}
 			cur := filepath.Dir(item.File)
 			for i := 0; i < depth; i++ {
 				absCur, _ := filepath.Abs(cur)
-				baseCmp, curCmp := srcBound, absCur
+				realCur := absCur
+				if rc, rerr := filepath.EvalSymlinks(absCur); rerr == nil {
+					realCur = rc
+				}
+				baseCmp, curCmp := realBound, realCur
 				if runtime.GOOS == "windows" {
 					baseCmp = strings.ToLower(baseCmp)
 					curCmp = strings.ToLower(curCmp)
@@ -1946,23 +2032,36 @@ func verifyOneCleanupItem(db *store.DB, id int64, now time.Time) (deleted bool, 
 						break
 					}
 					// Safety guardrail: allowlist strictly disposable scraped sidecars only.
-					// Never delete directories holding subdirs, downloader temps, hidden markers, or user files.
+					// Remove individually then os.Remove(cur) so concurrent new files fail ENOTEMPTY instead of RemoveAll wipe.
 					unsafeEntry := false
+					toRemove := make([]string, 0, len(entries))
 					for _, e := range entries {
 						name := e.Name()
-						if e.IsDir() || strings.HasPrefix(name, ".") || isDownloaderTemp(name) || !IsLocalScrapedAsset(name) {
+						if e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(name, ".") ||
+							(mountFile != "" && strings.EqualFold(name, filepath.Base(mountFile))) ||
+							isDownloaderTemp(name) || !IsLocalScrapedAsset(name) {
 							unsafeEntry = true
 							break
 						}
+						toRemove = append(toRemove, filepath.Join(cur, name))
 					}
 					if unsafeEntry {
 						break
 					}
-					if err := os.RemoveAll(cur); err != nil {
+					removedAll := true
+					for _, fp := range toRemove {
+						if fi, ferr := os.Lstat(fp); ferr != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+							removedAll = false
+							break
+						}
+						if err := os.Remove(fp); err != nil && !errors.Is(err, os.ErrNotExist) {
+							removedAll = false
+							break
+						}
+					}
+					if !removedAll {
 						break
 					}
-					cur = filepath.Dir(cur)
-					continue
 				}
 				if err := os.Remove(cur); err != nil {
 					break
@@ -2138,6 +2237,15 @@ func readYearFromAdjacentNFO(mediaPath string) int {
 				return y
 			}
 		}
+		ex := ParseNFOExtended(raw)
+		if len(ex.Premiered) >= 4 {
+			if y, err := strconv.Atoi(ex.Premiered[:4]); err == nil && y >= 1900 && y <= 2030 {
+				return y
+			}
+		}
+		if ex.TMDBID > 0 || ex.IMDBID != "" || ex.BangumiID > 0 {
+			return -1 // scraped NFO marker without explicit year
+		}
 	}
 	return 0
 }
@@ -2301,6 +2409,12 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 			if sNum, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
 				if !info.HasExplicitSeason {
 					info.Season = sNum
+					info.HasExplicitSeason = true
+				}
+				if info.Episode == 0 && reAllDigitsName.MatchString(trimTitle) {
+					if n, nerr := strconv.Atoi(trimTitle); nerr == nil && n > 0 && n < 2000 && !isYearOrResolutionNum(n) {
+						info.Episode = n
+					}
 				}
 				gpPath := filepath.Dir(parentDir)
 				gpDir := filepath.Base(gpPath)
@@ -2325,8 +2439,14 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		}
 		title := info.Title
 		year, _ := strconv.Atoi(info.Year)
+		hasScrapedNFO := false
 		if year == 0 {
-			year = readYearFromAdjacentNFO(p)
+			ny := readYearFromAdjacentNFO(p)
+			if ny == -1 {
+				hasScrapedNFO = true
+			} else {
+				year = ny
+			}
 		}
 		season := info.Season
 		ep := info.Episode
@@ -2337,34 +2457,6 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		mtype := "movie"
 		if ep > 0 && ep <= 2000 {
 			mtype = "episode"
-			if season > 0 {
-				epDirCtx := ""
-				if year == 0 {
-					seriesDir := parentDir
-					if _, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
-						seriesDir = filepath.Dir(parentDir)
-					}
-					epDirCtx = strings.ToLower(filepath.ToSlash(filepath.Clean(seriesDir)))
-				}
-				tk := fmt.Sprintf("%s|%s|%d|S%02d", epDirCtx, strings.ToLower(title), year, season)
-				grp := epTracker[tk]
-				if grp == nil {
-					grp = &auditEpGroup{
-						title:  title,
-						year:   year,
-						season: season,
-						dir:    parentDir,
-					}
-					epTracker[tk] = grp
-				}
-				endEp := ep
-				if info.EpisodeEnd > ep && info.EpisodeEnd <= 2000 {
-					endEp = info.EpisodeEnd
-				}
-				for e := ep; e <= endEp; e++ {
-					grp.eps = append(grp.eps, e)
-				}
-			}
 		}
 		if ext == ".strm" {
 			raw, rerr := readFileLimited(p, 64<<10)
@@ -2373,16 +2465,74 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 				if rerr != nil {
 					state = "DEAD_LINK"
 					detail = "STRM 文件读取失败"
-				} else if _, serr := os.Stat(localTarget); serr != nil {
+				} else if fi, serr := os.Stat(localTarget); serr != nil || fi.IsDir() {
 					state = "DEAD_LINK"
-					detail = "本地目标文件已不存在"
+					if fi != nil && fi.IsDir() {
+						detail = "本地目标指向目录而非文件"
+					} else {
+						detail = "本地目标文件已不存在"
+					}
 				}
-			} else if rerr != nil || target == "" || !isAllowedRemoteStrmScheme(target) {
+			} else if rerr != nil || target == "" {
+				state = "DEAD_LINK"
+				detail = "STRM 目标地址为空或格式无效"
+			} else if isAllowedRemoteStrmScheme(target) {
+				if strings.ContainsAny(target, " \t\r\n") {
+					state = "DEAD_LINK"
+					detail = "STRM 远端地址含非法空白字符"
+				} else if pu, perr := url.Parse(target); perr != nil || pu.Host == "" {
+					state = "DEAD_LINK"
+					detail = "STRM 远端地址缺少主机名"
+				} else if expStr := pu.Query().Get("exp"); expStr != "" && strings.Contains(pu.Path, "/play/") {
+					if expUnix, eerr := strconv.ParseInt(expStr, 10, 64); eerr == nil && expUnix > 0 && time.Now().Unix() > expUnix {
+						state = "DEAD_LINK"
+						detail = "STRM 签名链接已过期"
+					}
+				}
+			} else if strings.HasPrefix(target, "./") || strings.HasPrefix(target, "../") {
+				cand := filepath.Clean(filepath.Join(parentDir, filepath.FromSlash(target)))
+				relChk, rerr2 := filepath.Rel(rootDir, cand)
+				if rerr2 != nil || relChk == ".." || strings.HasPrefix(relChk, ".."+string(filepath.Separator)) {
+					state = "DEAD_LINK"
+					detail = "STRM 相对路径越界"
+				} else if fi, serr := os.Stat(cand); serr != nil || fi.IsDir() {
+					state = "DEAD_LINK"
+					detail = "STRM 相对目标文件不存在或为目录"
+				}
+			} else {
 				state = "DEAD_LINK"
 				detail = "STRM 目标地址为空或格式无效"
 			}
 		}
-		if year == 0 && ep == 0 && state == "OK" {
+		if state != "DEAD_LINK" && ep > 0 && ep <= 2000 && season > 0 {
+			epDirCtx := ""
+			if year == 0 {
+				seriesDir := parentDir
+				if _, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
+					seriesDir = filepath.Dir(parentDir)
+				}
+				epDirCtx = strings.ToLower(filepath.ToSlash(filepath.Clean(seriesDir)))
+			}
+			tk := fmt.Sprintf("%s|%s|%d|S%02d", epDirCtx, strings.ToLower(title), year, season)
+			grp := epTracker[tk]
+			if grp == nil {
+				grp = &auditEpGroup{
+					title:  title,
+					year:   year,
+					season: season,
+					dir:    parentDir,
+				}
+				epTracker[tk] = grp
+			}
+			endEp := ep
+			if info.EpisodeEnd > ep && info.EpisodeEnd <= 2000 {
+				endEp = info.EpisodeEnd
+			}
+			for e := ep; e <= endEp; e++ {
+				grp.eps = append(grp.eps, e)
+			}
+		}
+		if year == 0 && !hasScrapedNFO && ep == 0 && state == "OK" {
 			state = "UNMATCHED"
 			detail = "缺少发行年份或剧集号，建议规范命名"
 		}
@@ -2395,7 +2545,7 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 			EpisodeNum: ep,
 			Quality:    quality,
 			LocalPath:  p,
-			StrmTarget: target,
+			StrmTarget: store.SanitizeURLSecrets(target),
 			State:      state,
 			Detail:     detail,
 		})
@@ -2489,65 +2639,96 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 
 /* ---------------- Media Server Refresh ---------------- */
 
+var mediaRefreshHTTPClient = &http.Client{Timeout: 8 * time.Second}
+
 func TriggerMediaServerRefresh(ctx context.Context, srv store.MediaServer, targetPath string) error {
 	base := strings.TrimRight(srv.Host, "/")
 	if base == "" {
 		return nil
 	}
-	c := &http.Client{Timeout: 8 * time.Second}
-	var req *http.Request
-	var err error
+	c := mediaRefreshHTTPClient
+	var method, endpoint string
+	var bodyBytes []byte
+	contentType := ""
 	switch srv.Type {
 	case "emby", "jellyfin":
+		method = http.MethodPost
 		if strings.TrimSpace(targetPath) != "" {
-			body, _ := json.Marshal(map[string]any{
+			bodyBytes, _ = json.Marshal(map[string]any{
 				"Updates": []map[string]string{{"Path": targetPath, "UpdateType": "Modified"}},
 			})
-			req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/Library/Media/Updated", bytes.NewReader(body))
-			if err == nil {
-				req.Header.Set("Content-Type", "application/json")
-			}
+			endpoint = base + "/Library/Media/Updated"
+			contentType = "application/json"
 		} else {
-			req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/Library/Refresh", nil)
+			endpoint = base + "/Library/Refresh"
 		}
 	case "plex":
+		method = http.MethodGet
 		if strings.TrimSpace(targetPath) != "" {
 			if secKey := lookupPlexSectionKey(ctx, c, base, srv.APIKey, targetPath); secKey != "" {
 				q := url.Values{}
 				q.Set("path", targetPath)
-				req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+"/library/sections/"+url.PathEscape(secKey)+"/refresh?"+q.Encode(), nil)
+				endpoint = base + "/library/sections/" + url.PathEscape(secKey) + "/refresh?" + q.Encode()
 				break
 			}
 		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, base+"/library/sections/all/refresh", nil)
+		endpoint = base + "/library/sections/all/refresh"
 	case "fnos":
-		body, _ := json.Marshal(map[string]any{"path": targetPath})
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/library/refresh", bytes.NewReader(body))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			if srv.APIKey != "" {
-				req.Header.Set("Authorization", "Bearer "+srv.APIKey)
+		method = http.MethodPost
+		bodyBytes, _ = json.Marshal(map[string]any{"path": targetPath})
+		endpoint = base + "/api/v1/library/refresh"
+		contentType = "application/json"
+	default:
+		method = http.MethodPost
+		endpoint = base + "/api/v1/library/refresh"
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			t := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
 			}
 		}
-	default:
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/library/refresh", nil)
+		var bodyReader io.Reader
+		if len(bodyBytes) > 0 {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+		if err != nil {
+			return err
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if srv.APIKey != "" {
+			if srv.Type == "fnos" {
+				req.Header.Set("Authorization", "Bearer "+srv.APIKey)
+			} else {
+				req.Header.Set("X-Emby-Token", srv.APIKey)
+				req.Header.Set("X-Plex-Token", srv.APIKey)
+			}
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("「%s」刷新失败：%s", srv.Name, SanitizeErrForLog(err))
+			continue
+		}
+		drainAndClose(resp.Body)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+			lastErr = fmt.Errorf("「%s」刷新失败（HTTP %d），请检查地址与 API 密钥", srv.Name, resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("「%s」刷新失败（HTTP %d），请检查地址与 API 密钥", srv.Name, resp.StatusCode)
+		}
+		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if srv.APIKey != "" && srv.Type != "fnos" {
-		req.Header.Set("X-Emby-Token", srv.APIKey)
-		req.Header.Set("X-Plex-Token", srv.APIKey)
-	}
-	resp, err := c.Do(req)
-	if err != nil {
-		return err
-	}
-	drainAndClose(resp.Body)
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("「%s」刷新失败（HTTP %d），请检查地址与 API 密钥", srv.Name, resp.StatusCode)
-	}
-	return nil
+	return lastErr
 }
 
 func lookupPlexSectionKey(ctx context.Context, c *http.Client, base, token, targetPath string) string {
@@ -2563,7 +2744,7 @@ func lookupPlexSectionKey(ctx context.Context, c *http.Client, base, token, targ
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return ""
 	}
@@ -2588,13 +2769,19 @@ func lookupPlexSectionKey(ctx context.Context, c *http.Client, base, token, targ
 	bestLen := -1
 	for _, dir := range payload.MediaContainer.Directory {
 		for _, loc := range dir.Location {
-			normLoc := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(loc.Path), "\\", "/"), "/")
-			if normLoc == "" {
+			rawLoc := strings.ReplaceAll(strings.TrimSpace(loc.Path), "\\", "/")
+			if rawLoc == "" {
 				continue
+			}
+			normLoc := strings.TrimRight(rawLoc, "/")
+			if normLoc == "" {
+				normLoc = "/"
 			}
 			caseInsensitive := runtime.GOOS == "windows" || (len(normTarget) >= 2 && normTarget[1] == ':') || (len(normLoc) >= 2 && normLoc[1] == ':')
 			matched := false
-			if caseInsensitive {
+			if normLoc == "/" {
+				matched = strings.HasPrefix(normTarget, "/")
+			} else if caseInsensitive {
 				lowTarget := strings.ToLower(normTarget)
 				lowLoc := strings.ToLower(normLoc)
 				matched = lowTarget == lowLoc || strings.HasPrefix(lowTarget, lowLoc+"/")
@@ -2793,7 +2980,7 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 		return preSnap, fmt.Errorf("恢复前复验快照 SHA-256 失败，已拒绝挂载")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	conn, err := db.SQL().Conn(ctx)
 	if err != nil {
@@ -2803,9 +2990,17 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS restore_src`, sqliteReadOnlyImmutableURI(b.Path)); err != nil {
 		return preSnap, fmt.Errorf("挂载备份快照失败: %w", err)
 	}
-	defer func() {
-		_, _ = conn.ExecContext(context.Background(), `DETACH DATABASE restore_src`)
-	}()
+	detached := false
+	detachOrPoison := func() {
+		if detached {
+			return
+		}
+		detached = true
+		if _, derr := conn.ExecContext(context.Background(), `DETACH DATABASE restore_src`); derr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}
+	defer detachOrPoison()
 
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -2902,12 +3097,13 @@ func RestoreBackup(db *store.DB, runner *Runner, backupDir, version, id string) 
 	if err := tx.Commit(); err != nil {
 		return preSnap, err
 	}
-	// Release the exclusive SQLite connection BEFORE calling EnsureDefaultPlugins() (MaxOpenConns=1 pool).
-	_, _ = conn.ExecContext(context.Background(), `DETACH DATABASE restore_src`)
-	_ = conn.Close()
-	_ = db.EnsureDefaultPlugins()
+	// Reset in-memory caches before releasing the exclusive SQLite connection so no concurrent reader observes stale values.
 	db.ResetMcpUsage()
 	db.InvalidateSystemSettingsCache()
+	// Release the exclusive SQLite connection BEFORE calling EnsureDefaultPlugins() (MaxOpenConns=1 pool).
+	detachOrPoison()
+	_ = conn.Close()
+	_ = db.EnsureDefaultPlugins()
 	storage.InvalidateSharedDriver("")
 	return preSnap, nil
 }
@@ -3016,19 +3212,35 @@ func ExportDiagnostics(db *store.DB, version, dataDir string) ([]byte, error) {
 	for i := range plugins {
 		if plugins[i].Config != nil {
 			plugins[i].Config = store.MaskExtra(plugins[i].Config)
-			for _, uk := range []string{"proxyUrl", "proxy_url", "aiBaseUrl", "ai_base_url", "host"} {
+			for _, uk := range []string{"proxyUrl", "proxy_url", "aiBaseUrl", "ai_base_url", "metaAiBaseUrl", "meta_ai_base_url", "mirrorUrl", "mirror_url", "publicUrl", "public_url", "host", "baseUrl", "base_url", "tgBridgeUrl", "tg_bridge_url"} {
 				if pURL, ok := plugins[i].Config[uk].(string); ok && pURL != "" {
 					plugins[i].Config[uk] = store.SanitizeURLSecrets(pURL)
 				}
 			}
+			for _, wk := range []string{"webhookUrl", "webhook_url"} {
+				if pURL, ok := plugins[i].Config[wk].(string); ok && pURL != "" {
+					plugins[i].Config[wk] = store.SanitizeEndpointURL(pURL)
+				}
+			}
+			if u, ok := plugins[i].Config["username"].(string); ok && strings.TrimSpace(u) != "" {
+				plugins[i].Config["username"] = "[REDACTED]"
+			}
 		}
 		for j := range plugins[i].Fields {
 			k := strings.ToLower(plugins[i].Fields[j].Key)
-			if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
+			if k == "cookie" || strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
 				plugins[i].Fields[j].Val = ""
-			} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "host" {
+			} else if k == "webhookurl" || k == "webhook_url" || k == "notifywebhookurl" || k == "notify_webhook_url" || k == "notifymuseurl" || k == "notify_muse_url" {
+				if pURL, ok := plugins[i].Fields[j].Val.(string); ok && pURL != "" {
+					plugins[i].Fields[j].Val = store.SanitizeEndpointURL(pURL)
+				}
+			} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "metaaibaseurl" || k == "meta_ai_base_url" || k == "mirrorurl" || k == "mirror_url" || k == "publicurl" || k == "public_url" || k == "host" || k == "baseurl" || k == "base_url" || k == "tgbridgeurl" || k == "tg_bridge_url" {
 				if pURL, ok := plugins[i].Fields[j].Val.(string); ok && pURL != "" {
 					plugins[i].Fields[j].Val = store.SanitizeURLSecrets(pURL)
+				}
+			} else if k == "username" {
+				if u, ok := plugins[i].Fields[j].Val.(string); ok && strings.TrimSpace(u) != "" {
+					plugins[i].Fields[j].Val = "[REDACTED]"
 				}
 			}
 		}

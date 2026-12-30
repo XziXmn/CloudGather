@@ -11,7 +11,7 @@
   color-scheme: light;
   --radius: 0.75rem;
 
-  --background: 210 38% 98.5%;      /* #F9FCFF 清澈雾白 */
+  --background: 210 28% 96.5%;      /* #F3F6FA 极净雾灰白画布，托起纯白卡片 */
   --foreground: 215 32% 14%;        /* #18222F 深石青墨 */
   --card: 0 0% 100%;
   --card-foreground: 215 32% 14%;
@@ -25,9 +25,9 @@
   --primary-soft: 204 92% 95%;      /* #E7F5FE */
   --primary-text: #15629E;          /* WCAG AA 5.6:1 on soft blue */
 
-  --secondary: 207 40% 95%;
+  --secondary: 208 30% 94%;
   --secondary-foreground: 215 26% 24%;
-  --muted: 208 32% 95%;
+  --muted: 210 24% 93.6%;
   --muted-foreground: 214 16% 41%;
   --accent: 204 82% 95%;
   --accent-foreground: 203 74% 38%;
@@ -43,12 +43,12 @@
   --warning-soft: 40 94% 94%;
   --warning-text: #8F5408;
 
-  --border: 210 26% 90%;
-  --input: 210 22% 86%;
+  --border: 212 22% 88.5%;
+  --input: 212 20% 84.5%;
   --ring: 203 89% 65%;
-  --subtle: 208 42% 97%;
+  --subtle: 210 26% 94.6%;
 
-  --track-bg: #F3F8FD;
+  --track-bg: #EEF4FA;
   --track-line: #D4E4F2;
   --track-beam: #55B7F5;
 }

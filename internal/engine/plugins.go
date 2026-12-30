@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
@@ -88,15 +89,57 @@ func isBlockedWebhookOverrideKey(k string) bool {
 	return false
 }
 
+// Blocked webhook plugin IDs cannot be modified (enabled flag or config) by external webhook callers.
+var blockedWebhookPluginIDs = map[string]bool{
+	"ext_rewrite":  true,
+	"ext_clean":    true,
+	"ext_fnos":     true,
+	"ext_thumb":    true,
+	"ext_zh":       true,
+	"ext_scrape":   true,
+	"ext_complete": true,
+}
+
+func clampDelayOverrideVal(v any) (int, bool) {
+	switch tv := v.(type) {
+	case int:
+		return clampInt(tv, 0, 5000), true
+	case int64:
+		return clampInt(int(tv), 0, 5000), true
+	case float64:
+		return clampInt(int(tv), 0, 5000), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(tv))
+		if err != nil {
+			return 0, false
+		}
+		return clampInt(n, 0, 5000), true
+	}
+	return 0, false
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 // ApplyWebhookPluginOverrides merges external webhook plugin overrides safely:
-// blocks all credential/URL/proxy/host keys, never enables globally disabled plugins,
-// and ignores unknown plugin IDs.
+// denies high-risk plugin IDs outright, blocks all credential/URL/proxy/host keys,
+// clamps ext_delay bounds, never enables globally disabled plugins, and ignores unknown plugin IDs.
 func ApplyWebhookPluginOverrides(base map[string]ResolvedPlugin, ov map[string]map[string]any) map[string]ResolvedPlugin {
 	if len(ov) == 0 {
 		return base
 	}
 	out := clonePlugins(base)
 	for k, v := range ov {
+		if blockedWebhookPluginIDs[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
 		cur, exists := out[k]
 		if !exists {
 			continue
@@ -116,7 +159,26 @@ func ApplyWebhookPluginOverrides(base map[string]ResolvedPlugin, ov map[string]m
 			if isBlockedWebhookOverrideKey(ck) {
 				continue
 			}
+			if strings.EqualFold(k, "ext_delay") && (strings.EqualFold(ck, "minMs") || strings.EqualFold(ck, "maxMs")) {
+				if clamped, ok := clampDelayOverrideVal(cv); ok {
+					merged[ck] = clamped
+				}
+				continue
+			}
 			merged[ck] = cv
+		}
+		if strings.EqualFold(k, "ext_delay") {
+			minMs, _ := clampDelayOverrideVal(merged["minMs"])
+			maxMs, _ := clampDelayOverrideVal(merged["maxMs"])
+			if maxMs < minMs {
+				maxMs = minMs
+			}
+			if _, ok := merged["minMs"]; ok {
+				merged["minMs"] = minMs
+			}
+			if _, ok := merged["maxMs"]; ok {
+				merged["maxMs"] = maxMs
+			}
 		}
 		out[k] = ResolvedPlugin{ID: cur.ID, Enabled: en, Config: merged}
 	}
@@ -368,7 +430,13 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 	if compatTruncate {
 		knownSuffixes := []string{
 			"-landscape", "-clearlogo", "-clearart", "-backdrop", "-poster", "-fanart", "-banner", "-thumb", "-disc",
-			".zh-hans", ".zh-hant", ".zh-cn", ".zh-tw", ".forced", ".default", ".sdh", ".chs", ".cht", ".eng", ".jpn", ".zh", ".en", ".cc", ".hi",
+			".zh-hans", ".zh-hant", ".zh-cn", ".zh-tw", ".zh-hk", ".bilingual", ".dual",
+			".forced", ".default", ".sdh", ".chs", ".cht", ".chi", ".zho", ".eng", ".jpn", ".zh", ".en", ".ja", ".ko", ".sc", ".tc", ".cc", ".hi",
+			"(123pan)", "(光鸭)", "(guangya)", "(openlist)",
+		}
+		if m := reTrailingCloudTag.FindString(stem); m != "" && len(m) <= 40 {
+			preservedSuffix = m + preservedSuffix
+			stem = stem[:len(stem)-len(m)]
 		}
 		for {
 			lowStem := strings.ToLower(stem)
@@ -412,7 +480,18 @@ func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) strin
 	}
 	out := stem + preservedSuffix + ext
 	if len(out) > limit {
-		return truncateUTF8Bytes(out, limit)
+		cut := truncateUTF8Bytes(stem, max(0, limit-len(ext)))
+		if trim {
+			cut = strings.TrimRight(strings.TrimSpace(cut), ". ")
+		}
+		cut = guardWindowsReservedName(cut)
+		if cut == "" {
+			cut = "unnamed"
+		}
+		if len(cut)+len(ext) > limit {
+			cut = truncateUTF8Bytes(cut, max(0, limit-len(ext)))
+		}
+		out = cut + ext
 	}
 	return out
 }
@@ -498,15 +577,57 @@ func resolveCloudLabel(ctx StrmNameContext, custom string) string {
 	}
 }
 
+var reTrailingCloudTag = regexp.MustCompile(`\([A-Za-z0-9._\-\p{Han}]{1,32}\)$`)
+
+func isGenericMediaCategoryDir(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "电影", "剧集", "电视剧", "番剧", "动漫", "综艺", "纪录片", "影视", "网盘", "媒体库", "动画", "短剧",
+		"movie", "movies", "film", "films", "tv", "tv show", "tv shows", "tvshow", "tvshows",
+		"series", "anime", "video", "videos", "media", "strm", "incoming", "library",
+		"123pan", "guangya", "123云盘", "光鸭云盘":
+		return true
+	default:
+		return false
+	}
+}
+
+type errRoundTripper struct{ err error }
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
+
+func stripExplicitIDTags(s string) string {
+	out := reExplicitTMDB.ReplaceAllString(s, "")
+	out = reExplicitIMDB.ReplaceAllString(out, "")
+	out = reExplicitTVDB.ReplaceAllString(out, "")
+	out = reExplicitBangumi.ReplaceAllString(out, "")
+	return strings.TrimSpace(out)
+}
+
 func inferTitleFromRelPath(relPath string) string {
 	dir := path.Dir(strings.ReplaceAll(relPath, "\\", "/"))
+	sawSeasonDir := false
 	for i := 0; i < 4; i++ {
 		if dir == "" || dir == "." || dir == "/" {
 			return ""
 		}
 		base := strings.TrimSpace(path.Base(dir))
-		if base != "" && base != "." && base != "/" && !seasonDirRe.MatchString(base) {
-			return base
+		if base != "" && base != "." && base != "/" {
+			if seasonDirRe.MatchString(base) || isSpecialSeasonDir(base) {
+				sawSeasonDir = true
+			} else {
+				cleaned := stripExplicitIDTags(base)
+				parent := path.Dir(dir)
+				hasMoreParent := parent != dir && parent != "" && parent != "." && parent != "/"
+				// Skip generic category dirs only when a season subdir is involved AND an outer non-generic parent exists,
+				// preserving direct fallback like "剧集/第二季/E05.mkv" -> "剧集".
+				if sawSeasonDir && hasMoreParent && isGenericMediaCategoryDir(cleaned) {
+					dir = parent
+					continue
+				}
+				if cleaned != "" {
+					return cleaned
+				}
+			}
 		}
 		parent := path.Dir(dir)
 		if parent == dir {
@@ -530,12 +651,23 @@ func BuildStrmFilename(videoName string, namePlugin, isoPlugin ResolvedPlugin) s
 	return BuildStrmFilenameWithContext(videoName, StrmNameContext{}, namePlugin, isoPlugin)
 }
 
+func isSpecialSeasonDir(base string) bool {
+	if _, ok := ParseSeasonDirName(base); ok {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(base)) {
+	case "ova", "oad", "sp", "sps", "special", "specials", "extra", "extras", "特别篇", "番外", "番外篇":
+		return true
+	}
+	return false
+}
+
 // BuildStrmFilenameWithContext formats output .strm filename with smart shortening,
 // cloud drive tag variables ({cloud}/{storage}/{driver}), and conditional magic templates.
 func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlugin, isoPlugin ResolvedPlugin) string {
-	ext := filepath.Ext(videoName)
+	stem, ext := StripMediaCompoundExt(videoName)
 	extNoDot := strings.TrimPrefix(strings.ToLower(ext), ".")
-	stem := strings.TrimSpace(strings.TrimSuffix(videoName, ext))
+	stem = strings.TrimSpace(stem)
 	isISO := extNoDot == "iso"
 
 	sanitizeOut := func(raw string) string {
@@ -589,18 +721,23 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 				info = ParseMediaInfoFull(videoName)
 			}
 			if info.Episode == 0 && info.HasExplicitSeason {
-				trimmedStem := strings.TrimSpace(stem)
-				if pureNumStemRe.MatchString(trimmedStem) {
-					if n, err := strconv.Atoi(trimmedStem); err == nil && n >= 1 && n <= 1999 && !isYearOrResolutionNum(n) {
-						info.Episode = n
+				for _, cand := range []string{strings.TrimSpace(info.Title), strings.TrimSpace(stem)} {
+					if cand != "" && pureNumStemRe.MatchString(cand) {
+						if n, err := strconv.Atoi(cand); err == nil && n >= 1 && n <= 1999 && !isYearOrResolutionNum(n) {
+							info.Episode = n
+							break
+						}
 					}
 				}
 			}
 			rawTitle := info.Title
 			year := info.Year
 			quality := info.Quality
+			trimmedRaw := strings.TrimSpace(rawTitle)
 			cleanedCandidate := ShortenMediaTitle(rawTitle, stripEn, 0)
-			if strings.TrimSpace(rawTitle) == "" || pureEpTitleRe.MatchString(strings.TrimSpace(rawTitle)) || cleanedCandidate == "" {
+			rawNum, _ := strconv.Atoi(trimmedRaw)
+			isPureEpFallback := (info.HasExplicitSeason || info.Episode > 0) && pureEpTitleRe.MatchString(trimmedRaw) && !isYearOrResolutionNum(rawNum)
+			if trimmedRaw == "" || cleanedCandidate == "" || isPureEpFallback || (pureEpTitleRe.MatchString(cleanedCandidate) && (info.HasExplicitSeason || info.Episode > 0)) {
 				if fallbackDir := inferTitleFromRelPath(ctx.RelPath); fallbackDir != "" {
 					dirInfo := ParseMediaInfoFull(fallbackDir + ".mkv")
 					if dirInfo.Title != "" {
@@ -816,7 +953,10 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	secInt := cfgInt(thumbPlugin.Config, "sec", 12)
 	if secInt < 0 {
 		secInt = 0
+	} else if secInt > 3600 {
+		secInt = 3600
 	}
+	ua = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(ua)
 	widthInt := cfgInt(thumbPlugin.Config, "width", 640)
 	if widthInt < 64 || widthInt > 3840 {
 		widthInt = 640
@@ -903,14 +1043,16 @@ func ResetFnosRefreshCache() {
 func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackServer store.MediaServer, targetPath string) error {
 	cfgHost := strings.TrimRight(cfgNonEmptyStr(fnosPlugin.Config, "host", ""), "/")
 	fbHost := strings.TrimRight(strings.TrimSpace(fallbackServer.Host), "/")
-	hostChanged := cfgHost != "" && fbHost != "" && !strings.EqualFold(cfgHost, fbHost)
+	// Only fall back to ext_fnos.host when the target media server has no host of its own,
+	// so multi-fnOS deployments never get hijacked by a single plugin host.
 	host := fbHost
-	if cfgHost != "" {
+	if host == "" {
 		host = cfgHost
 	}
 	if host == "" {
 		return fmt.Errorf("未配置飞牛影视服务地址")
 	}
+	hostChanged := fbHost == "" && cfgHost != ""
 	debounceSec := cfgInt(fnosPlugin.Config, "debounce", 8)
 	debKey := strings.ToLower(host) + "|" + targetPath
 	if debounceSec > 0 {
@@ -921,13 +1063,24 @@ func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackS
 			return nil
 		}
 	}
-	token := cfgNonEmptyStr(fnosPlugin.Config, "token", "")
-	if token == "" && !hostChanged {
-		token = fallbackServer.APIKey
+	var token string
+	if fbHost != "" {
+		token = strings.TrimSpace(fallbackServer.APIKey)
+		if token == "" && (cfgHost == "" || strings.EqualFold(cfgHost, fbHost)) {
+			token = cfgNonEmptyStr(fnosPlugin.Config, "token", "")
+		}
+	} else {
+		token = cfgNonEmptyStr(fnosPlugin.Config, "token", "")
+		if token == "" && !hostChanged {
+			token = strings.TrimSpace(fallbackServer.APIKey)
+		}
 	}
 	endpoint := host + "/api/v1/library/refresh"
-	body := bytes.NewBufferString(fmt.Sprintf(`{"path":%q}`, targetPath))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	rawBody, merr := json.Marshal(map[string]string{"path": targetPath})
+	if merr != nil {
+		return merr
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
 		return err
 	}
@@ -935,12 +1088,11 @@ func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackS
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	c := &http.Client{Timeout: 8 * time.Second}
-	resp, err := c.Do(req)
+	resp, err := mediaRefreshHTTPClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("飞牛影视刷新失败：%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("飞牛影视令牌已过期（HTTP %d），请在插件设置中更新", resp.StatusCode)
 	}

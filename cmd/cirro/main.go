@@ -44,7 +44,11 @@ func parseHealthcheckURL(addr string) (string, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return "", fmt.Errorf("invalid healthcheck URL: %q", addr)
 		}
-		return strings.TrimRight(a, "/") + "/api/v2/health", nil
+		trimmed := strings.TrimRight(a, "/")
+		if strings.TrimRight(u.Path, "/") == "/api/v2/health" {
+			return trimmed, nil
+		}
+		return trimmed + "/api/v2/health", nil
 	}
 	host, port, err := net.SplitHostPort(a)
 	if err != nil {
@@ -209,9 +213,14 @@ func main() {
 	case "doctor":
 		runDoctor(os.Args[2:])
 	case "healthcheck":
-		fs := flag.NewFlagSet("healthcheck", flag.ExitOnError)
+		fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
 		addr := fs.String("addr", envOrDefault("CIRRO_ADDR", "127.0.0.1:8086"), "Target HTTP address or URL")
-		_ = fs.Parse(os.Args[2:])
+		if err := fs.Parse(os.Args[2:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				os.Exit(0)
+			}
+			os.Exit(2)
+		}
 		if err := runHealthcheck(*addr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -249,6 +258,9 @@ func runServe(args []string) {
 	addr := fs.String("addr", envOrDefault("CIRRO_ADDR", "127.0.0.1:8086"), "HTTP listen address")
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory for SQLite WAL & backups")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
@@ -361,6 +373,9 @@ func runMCP(args []string) {
 	permsFlag := fs.String("perms", envOrDefault("CIRRO_MCP_STDIO_PERMS", "read,run,config,clean"), "Comma-separated MCP permissions (read,run,config,clean)")
 	allowHuman := fs.Bool("allow-human", false, "Opt in to human-level principal for local stdio MCP (disables AI guardrails)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
@@ -421,15 +436,60 @@ func runMCP(args []string) {
 	}
 }
 
+func hasTrailingCLIFlag(pos []string) bool {
+	if len(pos) < 2 {
+		return false
+	}
+	for _, a := range pos[1:] {
+		t := strings.TrimSpace(a)
+		if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+			continue
+		}
+		if strings.HasPrefix(t, "-") && len(t) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func applyCLIPipelineSyncDefault(opID string, rawArgs json.RawMessage, forceSync bool) json.RawMessage {
+	if opID != "pipeline.run" {
+		return rawArgs
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawArgs, &m); err != nil {
+		return rawArgs
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	if forceSync {
+		m["sync"] = true
+	} else if _, exists := m["sync"]; !exists {
+		m["sync"] = true
+	}
+	if b, merr := json.Marshal(m); merr == nil {
+		return b
+	}
+	return rawArgs
+}
+
 func runCLI(args []string) {
 	fs := flag.NewFlagSet("cli", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
 	syncFlag := fs.Bool("sync", false, "Wait synchronously for supported operations (e.g. pipeline.run)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	pos := fs.Args()
+	if hasTrailingCLIFlag(pos) {
+		fmt.Fprintln(os.Stderr, "选项参数须位于操作名之前（例如：cirro cli --sync pipeline.run '{\"id\":\"...\"}'）")
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -464,18 +524,7 @@ func runCLI(args []string) {
 	if len(pos) > 1 {
 		rawArgs = json.RawMessage(pos[1])
 	}
-	if *syncFlag && opID == "pipeline.run" {
-		var m map[string]any
-		if json.Unmarshal(rawArgs, &m) == nil {
-			if m == nil {
-				m = map[string]any{}
-			}
-			m["sync"] = true
-			if b, merr := json.Marshal(m); merr == nil {
-				rawArgs = b
-			}
-		}
-	}
+	rawArgs = applyCLIPipelineSyncDefault(opID, rawArgs, *syncFlag)
 	out, err := srv.Bus.Call(ctx, bus.AdminPrincipal(), opID, rawArgs)
 	if err != nil {
 		log.Printf("error: %v", err)
@@ -488,11 +537,16 @@ func runCLI(args []string) {
 }
 
 func runMigrate(args []string) {
-	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	from := fs.String("from", "config", "V1 config directory")
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "V2 data directory")
 	dry := fs.Bool("dry-run", false, "Preview only without writing")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 
 	dbPath := filepath.Join(*dataDir, "cirro.db")
 	if *dry {
@@ -520,9 +574,14 @@ func runMigrate(args []string) {
 }
 
 func runDoctor(args []string) {
-	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "V2 data directory")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 
 	report, err := buildDoctorReport(*dataDir)
 	if err != nil {

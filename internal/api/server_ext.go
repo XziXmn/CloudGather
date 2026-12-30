@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -55,18 +57,24 @@ func (s *Server) clearSessions() {
 	s.sessMu.Lock()
 	s.sessions = make(map[string]time.Time)
 	s.sessMu.Unlock()
+	s.kickSSEAll()
+}
+
+func extractSessionID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
 }
 
 func (s *Server) validSession(r *http.Request) bool {
-	var sid string
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		sid = c.Value
-	}
-	if sid == "" {
-		if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-			sid = strings.TrimSpace(auth[7:])
-		}
-	}
+	sid := extractSessionID(r)
 	if sid == "" {
 		return false
 	}
@@ -83,9 +91,9 @@ func (s *Server) validSession(r *http.Request) bool {
 func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if s.restoring.Load() && strings.HasPrefix(p, "/api/v2/") {
+		if s.restoring.Load() && (strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/webhook/") || p == "/mcp") {
 			isWriteMethod := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
-			if isWriteMethod || p == "/api/v2/subscriptions/ingest/tg" || strings.HasPrefix(p, "/api/v2/webhook") {
+			if isWriteMethod || p == "/mcp" || p == "/api/v2/subscriptions/ingest/tg" || strings.HasPrefix(p, "/api/v2/webhook") || strings.HasPrefix(p, "/webhook/") {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "系统正在恢复备份快照，请稍后重试"})
 				return
 			}
@@ -168,17 +176,33 @@ func isRequestHTTPS(r *http.Request) bool {
 	return false
 }
 
+func normalizeRateLimitIP(raw string) string {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "[]")
+	if trimmed == "" {
+		return ""
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 func resolveLoginClientIP(r *http.Request) string {
 	remoteHost := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(remoteHost); err == nil && host != "" {
 		remoteHost = host
 	}
 	if !isTrustedProxyRequest(r) {
-		return remoteHost
+		return normalizeRateLimitIP(remoteHost)
 	}
 	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
 	if xff == "" {
-		return remoteHost
+		return normalizeRateLimitIP(remoteHost)
 	}
 	parts := strings.Split(xff, ",")
 	for i := len(parts) - 1; i >= 0; i-- {
@@ -189,14 +213,14 @@ func resolveLoginClientIP(r *http.Request) string {
 		ip := net.ParseIP(cand)
 		if ip == nil {
 			// Malformed entry injected from the right-most untrusted edge -> fall back safely.
-			return remoteHost
+			return normalizeRateLimitIP(remoteHost)
 		}
 		if isTrustedProxyIP(ip) {
 			continue
 		}
-		return cand
+		return normalizeRateLimitIP(cand)
 	}
-	return remoteHost
+	return normalizeRateLimitIP(remoteHost)
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -361,16 +385,24 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if c, err := r.Cookie(sessionCookieName); err == nil {
+	var toKick []string
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		s.sessMu.Lock()
 		delete(s.sessions, c.Value)
 		s.sessMu.Unlock()
+		toKick = append(toKick, c.Value)
 	}
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
 		tok := strings.TrimSpace(auth[7:])
-		s.sessMu.Lock()
-		delete(s.sessions, tok)
-		s.sessMu.Unlock()
+		if tok != "" {
+			s.sessMu.Lock()
+			delete(s.sessions, tok)
+			s.sessMu.Unlock()
+			toKick = append(toKick, tok)
+		}
+	}
+	for _, sid := range toKick {
+		s.kickSSESession(sid)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -455,17 +487,20 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 	engine.ResetCleanupInFlight()
 	engine.ResetFnosRefreshCache()
 	storage.InvalidateSharedDriver("")
+	s.invalidateFSListCache("")
 	s.posterCacheMu.Lock()
 	s.posterCache = nil
 	s.posterCacheList = nil
 	s.posterCacheSz = 0
 	s.posterCacheMu.Unlock()
 	s.posterClientMu.Lock()
-	if s.posterClient != nil {
-		s.posterClient.CloseIdleConnections()
-		s.posterClient = nil
-		s.posterProxyURL = ""
+	for _, c := range s.posterClients {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
 	}
+	s.posterClients = nil
+	s.posterClientOrder = nil
 	s.posterClientMu.Unlock()
 	if s.MediaWarp != nil {
 		s.MediaWarp.InvalidateStorage("")
@@ -582,6 +617,40 @@ func (s *Server) registerExtendedBusOps() {
 					prev = &pv
 				}
 			}
+			if p.Kind != "human" {
+				if prev == nil {
+					if strings.EqualFold(in.DriverType, "local") {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端新建本地目录存储或挂载宿主机目录")
+					}
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端新建远程存储连接（请由管理员在设置页添加）")
+				}
+				if in.MountGuard != prev.MountGuard {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有存储的防掉盘开关（mountGuard）")
+				}
+				if strings.TrimSpace(in.Config.MountFile) != strings.TrimSpace(prev.Config.MountFile) {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有存储的防掉盘哨兵文件（mountFile）")
+				}
+				isCredUnchanged := func(prevVal, nextVal string) bool {
+					nv := strings.TrimSpace(nextVal)
+					pv := strings.TrimSpace(prevVal)
+					if nv == "" || store.IsRedactedPlaceholder(nv) {
+						return true
+					}
+					return nv == pv
+				}
+				if !isCredUnchanged(prev.Config.Username, in.Config.Username) ||
+					!isCredUnchanged(prev.Config.Password, in.Config.Password) ||
+					!isCredUnchanged(prev.Config.Token, in.Config.Token) {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有存储的登录凭据")
+				}
+				if !strings.EqualFold(in.DriverType, "local") {
+					prevRoot := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(prev.Config.RootPath), "\\", "/"), "/"))
+					newRoot := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(in.Config.RootPath), "\\", "/"), "/"))
+					if newRoot != prevRoot {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储的挂载根目录（root_path）")
+					}
+				}
+			}
 			if p.Kind != "human" && prev != nil && !strings.EqualFold(prev.DriverType, in.DriverType) {
 				return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有存储的驱动类型（%s -> %s）", prev.DriverType, in.DriverType)
 			}
@@ -647,6 +716,7 @@ func (s *Server) registerExtendedBusOps() {
 			saved, err := s.DB.SaveStorage(in)
 			if err == nil {
 				storage.InvalidateSharedDriver(saved.ID)
+				s.invalidateFSListCache(saved.ID)
 				s.MediaWarp.InvalidateStorage(saved.ID)
 				if saved.DriverType == "local" && s.Scheduler != nil {
 					_ = s.Scheduler.Reload()
@@ -672,6 +742,7 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			storage.InvalidateSharedDriver(in.ID)
+			s.invalidateFSListCache(in.ID)
 			s.MediaWarp.InvalidateStorage(in.ID)
 			if prev.DriverType == "local" && s.Scheduler != nil {
 				_ = s.Scheduler.Reload()
@@ -710,21 +781,18 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "fs.list", Domain: "fs", Summary: "浏览存储目录文件列表", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["storageId"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ StorageID, Path string }
+			var in struct {
+				StorageID string `json:"storageId"`
+				Path      string `json:"path"`
+				Refresh   bool   `json:"refresh"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
 			if strings.TrimSpace(in.Path) == "" {
 				in.Path = "/"
 			}
-			if hasDotDotSegment(in.Path) {
-				return nil, fmt.Errorf("路径不能包含非法穿越段（..）")
-			}
-			drv, err := s.openDriverByID(in.StorageID)
-			if err != nil {
-				return nil, err
-			}
-			return drv.List(ctx, in.Path)
+			return s.listDirCached(ctx, in.StorageID, in.Path, in.Refresh)
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -748,6 +816,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err := drv.Mkdir(ctx, in.Path); err != nil {
 				return nil, err
 			}
+			s.invalidateFSListCache(in.StorageID)
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", "创建了目录："+in.Path, "fs.mkdir", nil)
 			return map[string]bool{"ok": true}, nil
 		},
@@ -777,6 +846,7 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("重命名 %s → %s", in.Path, in.NewName), "fs.rename", nil)
+			s.invalidateFSListCache(in.StorageID)
 			return map[string]bool{"ok": true}, nil
 		},
 	})
@@ -838,10 +908,14 @@ func (s *Server) registerExtendedBusOps() {
 						orig := moved[i]
 						_ = drv.Move(ctx, path.Join(cleanDst, path.Base(orig)), path.Dir(orig))
 					}
+					if len(moved) > 0 {
+						s.invalidateFSListCache(in.StorageID)
+					}
 					return nil, fmt.Errorf("移动失败并已尝试回滚: %w", err)
 				}
 				moved = append(moved, cleanSrc)
 			}
+			s.invalidateFSListCache(in.StorageID)
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(moved), cleanDst), "fs.move", nil)
 			return map[string]any{"moved": len(moved)}, nil
 		},
@@ -884,13 +958,14 @@ func (s *Server) registerExtendedBusOps() {
 			if err := drv.Remove(ctx, in.Paths); err != nil {
 				return nil, err
 			}
+			s.invalidateFSListCache(in.StorageID)
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "文件管理", fmt.Sprintf("删除了 %d 项", len(in.Paths)), "fs.remove", nil)
 			return map[string]any{"removed": len(in.Paths)}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "fs.identify", Domain: "fs", Summary: "通过 TMDB 或 Bangumi 识别影视信息", Perm: bus.PermRead,
-		InputSchema: json.RawMessage(`{"type":"object","required":["query"],"properties":{"source":{"type":"string"},"mediaType":{"type":"string"},"query":{"type":"string"},"year":{"type":"string"},"lang":{"type":"string"}}}`),
+		ID: "fs.identify", Domain: "fs", Summary: "通过 TMDB、Bangumi、豆瓣或全源聚合识别影视信息", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["query"],"properties":{"source":{"type":"string","enum":["tmdb","bangumi","douban","all","hybrid"]},"mediaType":{"type":"string"},"query":{"type":"string"},"year":{"type":"string"},"lang":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct{ Source, MediaType, Query, Year, Lang string }
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -908,10 +983,149 @@ func (s *Server) registerExtendedBusOps() {
 			if lang == "" {
 				lang = sys.TmdbLang
 			}
-			if in.Source == "bangumi" {
+			switch strings.ToLower(strings.TrimSpace(in.Source)) {
+			case "bangumi":
 				return engine.IdentifyBangumiSmart(ctx, sys.BangumiToken, sys.ProxyURL, in.Query)
+			case "douban":
+				return engine.IdentifyDouban(ctx, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+			case "all", "hybrid":
+				return engine.IdentifyAllSources(ctx, s.DB, sys, in.MediaType, in.Query, in.Year, lang)
 			}
 			return engine.IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "fs.identify_detail", Domain: "fs", Summary: "拉取指定影视的完整元数据详情（别名/总集数/季数/海报）", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"source":{"type":"string"},"doubanId":{"type":"string"},"tmdbId":{"type":"integer"},"bangumiId":{"type":"integer"},"mediaType":{"type":"string"},"title":{"type":"string"},"year":{"type":"string"},"lang":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				Source    string `json:"source"`
+				Provider  string `json:"provider"`
+				DoubanID  string `json:"doubanId"`
+				TMDBID    int    `json:"tmdbId"`
+				BangumiID int    `json:"bangumiId"`
+				MediaType string `json:"mediaType"`
+				Title     string `json:"title"`
+				Year      string `json:"year"`
+				Lang      string `json:"lang"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			src := strings.TrimSpace(in.Source)
+			if src == "" {
+				src = strings.TrimSpace(in.Provider)
+			}
+			sys, _ := s.DB.GetSystemSettings()
+			lang := in.Lang
+			if lang == "" {
+				lang = sys.TmdbLang
+			}
+			if in.DoubanID != "" || strings.EqualFold(src, "douban") {
+				return engine.FetchDoubanDetail(ctx, s.DB, sys.ProxyURL, in.DoubanID, in.MediaType)
+			}
+			if in.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+				if strings.EqualFold(in.MediaType, "movie") {
+					mMeta, err := engine.FetchTMDBMovieFull(ctx, s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+					if err != nil {
+						return nil, err
+					}
+					yr := in.Year
+					if len(mMeta.Premiered) >= 4 {
+						yr = mMeta.Premiered[:4]
+					}
+					return engine.MediaIdentifyResult{
+						Provider:      "tmdb",
+						TMDBID:        in.TMDBID,
+						BangumiID:     in.BangumiID,
+						MediaType:     "movie",
+						SubType:       "movie",
+						Title:         mMeta.Title,
+						OriginalTitle: mMeta.OriginalTitle,
+						Year:          yr,
+						Rating:        mMeta.Rating,
+						Overview:      mMeta.Plot,
+						PosterURL:     mMeta.PosterURL,
+						BackdropURL:   mMeta.FanartURL,
+					}, nil
+				}
+				tvMeta, err := engine.FetchTMDBTVFull(ctx, s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+				if err != nil {
+					return nil, err
+				}
+				yr := in.Year
+				if len(tvMeta.Premiered) >= 4 {
+					yr = tvMeta.Premiered[:4]
+				}
+				return engine.MediaIdentifyResult{
+					Provider:      "tmdb",
+					TMDBID:        in.TMDBID,
+					BangumiID:     in.BangumiID,
+					MediaType:     "tv",
+					SubType:       "tv",
+					Title:         tvMeta.Title,
+					OriginalTitle: tvMeta.OriginalTitle,
+					Year:          yr,
+					Rating:        tvMeta.Rating,
+					Overview:      tvMeta.Plot,
+					PosterURL:     tvMeta.PosterURL,
+					BackdropURL:   tvMeta.FanartURL,
+				}, nil
+			}
+			if in.BangumiID > 0 {
+				bmMeta, err := engine.FetchBangumiSubjectFull(ctx, s.DB, sys.BangumiToken, sys.ProxyURL, in.BangumiID)
+				if err != nil {
+					return nil, err
+				}
+				yr := in.Year
+				if len(bmMeta.Premiered) >= 4 {
+					yr = bmMeta.Premiered[:4]
+				}
+				mt := in.MediaType
+				if mt == "" {
+					mt = "tv"
+				}
+				return engine.MediaIdentifyResult{
+					Provider:      "bangumi",
+					TMDBID:        in.TMDBID,
+					BangumiID:     in.BangumiID,
+					MediaType:     mt,
+					SubType:       "anime",
+					Title:         bmMeta.Title,
+					OriginalTitle: bmMeta.OriginalTitle,
+					Year:          yr,
+					Rating:        bmMeta.Rating,
+					Overview:      bmMeta.Plot,
+					PosterURL:     bmMeta.PosterURL,
+					BackdropURL:   bmMeta.FanartURL,
+				}, nil
+			}
+			if strings.TrimSpace(in.Title) != "" {
+				return engine.IdentifyAllSources(ctx, s.DB, sys, in.MediaType, in.Title, in.Year, lang)
+			}
+			return engine.MediaIdentifyResult{
+				Provider:  src,
+				DoubanID:  in.DoubanID,
+				TMDBID:    in.TMDBID,
+				BangumiID: in.BangumiID,
+				MediaType: in.MediaType,
+				Title:     in.Title,
+				Year:      in.Year,
+			}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "tg.poll_now", Domain: "subscription", Summary: "立即触发一次公开 Telegram 频道池增量拉取", Perm: bus.PermRun,
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
+			}
+			channels, hits, perr := s.SubEngine.PollTGPublicChannelsWithStats(ctx)
+			if perr != nil {
+				return nil, perr
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "订阅引擎", "手动触发公开 TG 频道增量拉取", "tg.poll_now", nil)
+			return map[string]any{"channels": channels, "hits": hits}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -945,7 +1159,7 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "fs.strm_url", Domain: "fs", Summary: "为指定存储文件生成 302 播放/STRM 直链", Perm: bus.PermRead,
+		ID: "fs.strm_url", Domain: "fs", Summary: "为指定存储文件生成 302 播放/STRM 直链", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"},"format":{"type":"string","enum":["fileid","path","direct","custom"]},"customBase":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -980,6 +1194,9 @@ func (s *Server) registerExtendedBusOps() {
 				fmtMode = mw.LinkMode
 			}
 			if p.Kind != "human" {
+				if entry.IsDir || !isAllowedAIMediaPath(in.Path) {
+					return nil, fmt.Errorf("安全保护：禁止 AI 客户端为非视频/媒体文件生成播放直链")
+				}
 				if strings.EqualFold(fmtMode, "direct") {
 					return nil, fmt.Errorf("安全保护：禁止 AI 客户端获取原始直链（direct），请使用 fileid 或 path 模式")
 				}
@@ -999,7 +1216,12 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return map[string]bool{"stopped": s.Runner.Cancel(in.ID)}, nil
+			if strings.TrimSpace(in.ID) == "" {
+				return nil, fmt.Errorf("id 不能为空")
+			}
+			stopped := s.Runner.Cancel(in.ID)
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "任务调度", "停止了任务「"+in.ID+"」", "pipeline.stop", nil)
+			return map[string]bool{"stopped": stopped}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -1195,9 +1417,14 @@ func (s *Server) registerExtendedBusOps() {
 						prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
 					} else if in.ID == "ext_zh" {
 						prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
+						prevCfg["metaAiBaseUrl"] = sysCur.MetaAIBaseURL
 						prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
 						prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
 						prevCfg["aiModel"] = sysCur.MetaAIModel
+					} else if in.ID == "ext_src_tg" {
+						prevCfg["tgBridgeUrl"] = sysCur.TgBridgeURL
+						prevCfg["tgBridgeToken"] = sysCur.TgBridgeToken
+						prevCfg["tgIngestSecret"] = sysCur.TgIngestSecret
 					}
 					if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
 						return nil, err
@@ -1206,6 +1433,14 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			if err := s.DB.SavePlugin(in.ID, in.Enabled, in.Config); err != nil {
 				return nil, err
+			}
+			if strings.HasPrefix(in.ID, "ext_src_") {
+				if s.SubEngine != nil {
+					s.SubEngine.ResetProviderStates()
+				}
+				if in.ID == "ext_src_tg" && s.Scheduler != nil {
+					s.Scheduler.Reload()
+				}
 			}
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "插件管理", "更新了插件「"+in.ID+"」", "plugins.update", nil)
 			return map[string]bool{"ok": true}, nil
@@ -1219,6 +1454,7 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			mw.SignSecret = ""
+			mw.BaseURL = store.SanitizeURLSecrets(mw.BaseURL)
 			mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
 			for i := range mw.ProxyInstances {
 				mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)
@@ -1228,7 +1464,7 @@ func (s *Server) registerExtendedBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "mediawarp.update", Domain: "mediawarp", Summary: "更新 STRM 代理、多端口播放反代、图片/字幕缓存与动态转码配置（AI 仅可调整安全参数）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"signEnabled":{"type":"boolean"},"ttl":{"type":"string"},"lanBypass":{"type":"boolean"},"linkMode":{"type":"string","enum":["fileid","path"]},"baseUrl":{"type":"string"},"strmFinalUrl":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyBind":{"type":"string"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"pathMappings":{"type":"array","items":{"type":"object","properties":{"serverPrefix":{"type":"string"},"storageId":{"type":"string"},"storagePrefix":{"type":"string"}}}},"proxyInstances":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"bind":{"type":"string"},"port":{"type":"integer"},"mediaServerId":{"type":"string"},"upstream":{"type":"string"},"serverType":{"type":"string"}}}},"disableTranscode":{"type":"boolean"},"forceDirectPlay":{"type":"boolean"},"prewarm":{"type":"boolean"},"infuseIsoFix":{"type":"boolean"},"clientFilterMode":{"type":"string","enum":["off","whitelist","blacklist"]},"clientFilterList":{"type":"array","items":{"type":"string"}},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageMemMaxMb":{"type":"integer"},"imageDiskEnabled":{"type":"boolean"},"imageDiskMaxMb":{"type":"integer"},"imageOriginal":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleCacheTtl":{"type":"string"},"subtitleMemMaxMb":{"type":"integer"},"subtitleDiskEnabled":{"type":"boolean"},"subtitleDiskMaxMb":{"type":"integer"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"},"subtitleRewritePlaybackInfo":{"type":"boolean"},"subtitleAssStyle":{"type":"array","items":{"type":"string"}}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"enabled":{"type":"boolean"},"signEnabled":{"type":"boolean"},"ttl":{"type":"string"},"lanBypass":{"type":"boolean"},"linkMode":{"type":"string","enum":["fileid","path"]},"baseUrl":{"type":"string"},"baseUrlAuto":{"type":"boolean"},"strmFinalUrl":{"type":"boolean"},"proxyEnabled":{"type":"boolean"},"proxyBind":{"type":"string"},"proxyPort":{"type":"integer"},"proxyUpstream":{"type":"string"},"pathMappings":{"type":"array","items":{"type":"object","properties":{"serverPrefix":{"type":"string"},"storageId":{"type":"string"},"storagePrefix":{"type":"string"}}}},"proxyInstances":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"enabled":{"type":"boolean"},"bind":{"type":"string"},"port":{"type":"integer"},"mediaServerId":{"type":"string"},"upstream":{"type":"string"},"serverType":{"type":"string"}}}},"disableTranscode":{"type":"boolean"},"forceDirectPlay":{"type":"boolean"},"prewarm":{"type":"boolean"},"infuseIsoFix":{"type":"boolean"},"clientFilterMode":{"type":"string","enum":["off","whitelist","blacklist"]},"clientFilterList":{"type":"array","items":{"type":"string"}},"imageCacheEnabled":{"type":"boolean"},"imageCacheTtl":{"type":"string"},"imageMemMaxMb":{"type":"integer"},"imageDiskEnabled":{"type":"boolean"},"imageDiskMaxMb":{"type":"integer"},"imageOriginal":{"type":"boolean"},"subtitleCacheEnabled":{"type":"boolean"},"subtitleCacheTtl":{"type":"string"},"subtitleMemMaxMb":{"type":"integer"},"subtitleDiskEnabled":{"type":"boolean"},"subtitleDiskMaxMb":{"type":"integer"},"subtitleTranscodeEnabled":{"type":"boolean"},"subtitleSrt2Ass":{"type":"boolean"},"subtitleVtt2Ass":{"type":"boolean"},"subtitleRewritePlaybackInfo":{"type":"boolean"},"subtitleAssStyle":{"type":"array","items":{"type":"string"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			s.mwMu.Lock()
 			defer s.mwMu.Unlock()
@@ -1302,10 +1538,17 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if strings.TrimSpace(in.ID) == "" {
+				return nil, fmt.Errorf("id 不能为空")
+			}
 			servers, _ := s.DB.ListMediaServers()
 			for _, srv := range servers {
 				if srv.ID == in.ID {
-					return map[string]bool{"ok": true}, engine.TriggerMediaServerRefresh(ctx, srv, in.Path)
+					err := engine.TriggerMediaServerRefresh(ctx, srv, in.Path)
+					if err == nil {
+						_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "媒体服务器", "触发了刷新「"+srv.Name+"」", "media_servers.refresh", nil)
+					}
+					return map[string]bool{"ok": err == nil}, err
 				}
 			}
 			return nil, fmt.Errorf("未找到媒体服务器：%s", in.ID)
@@ -1357,6 +1600,7 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			engine.ClearIdentifyCache()
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "元数据缓存", fmt.Sprintf("清空了 %d 条元数据缓存", cleared), "metadata.cache_clear", nil)
 			return map[string]any{"cleared": cleared, "remaining": 0}, nil
 		},
@@ -1469,6 +1713,12 @@ func (s *Server) registerExtendedBusOps() {
 				s.settingsMu.Unlock()
 				return nil, fmt.Errorf("失败重试次数 maxRetries 必须在 0 到 20 之间")
 			}
+			normProxy, perr := store.ValidateProxyURL(in.ProxyURL)
+			if perr != nil {
+				s.settingsMu.Unlock()
+				return nil, perr
+			}
+			in.ProxyURL = normProxy
 			err = s.DB.SaveSystemSettings(in)
 			s.settingsMu.Unlock()
 			if err != nil {
@@ -1500,7 +1750,7 @@ func (s *Server) registerExtendedBusOps() {
 			saved, err := s.DB.ListMediaServers()
 			s.msMu.Unlock()
 			if err == nil {
-				s.syncProxyWithMediaServers(saved)
+				s.syncProxyWithMediaServers()
 			}
 			for i := range saved {
 				saved[i].HasAPIKey = saved[i].APIKey != ""
@@ -1543,17 +1793,17 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
-func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID string, drv storage.Driver, rows []engine.RenamePreviewRow, skipIDs []string) {
+func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID string, drv storage.Driver, rows []engine.RenamePreviewRow, skipIDs []string) error {
 	if len(rows) == 0 {
-		return
+		return nil
 	}
 	if drv == nil {
 		if strings.TrimSpace(storageID) == "" {
-			return
+			return nil
 		}
 		d, err := s.openDriverByID(storageID)
 		if err != nil {
-			return
+			return nil
 		}
 		drv = d
 	}
@@ -1581,7 +1831,7 @@ func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID str
 	for d, info := range byDir {
 		entries, err := drv.List(ctx, d)
 		if err != nil {
-			continue
+			return fmt.Errorf("无法读取目录 %s 以检查重命名冲突：%w", d, err)
 		}
 		existing := make(map[string]bool, len(entries))
 		for _, e := range entries {
@@ -1608,9 +1858,13 @@ func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID str
 			}
 		}
 	}
+	return nil
 }
 
 func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, req engine.RenameRequest) (map[string]any, error) {
+	if len(req.Files) > 500 {
+		return nil, fmt.Errorf("单次批量重命名文件数不能超过 500 项（当前 %d 项）", len(req.Files))
+	}
 	if strings.TrimSpace(req.DirPath) == "" || hasDotDotSegment(req.DirPath) {
 		return nil, fmt.Errorf("目录路径不能为空或包含非法穿越段（..）")
 	}
@@ -1636,7 +1890,9 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	if err != nil {
 		return nil, err
 	}
-	s.flagExternalRenameCollisions(ctx, req.StorageID, drv, preview, req.SkipIDs)
+	if err := s.flagExternalRenameCollisions(ctx, req.StorageID, drv, preview, req.SkipIDs); err != nil {
+		return nil, err
+	}
 	skip := make(map[string]bool)
 	for _, id := range req.SkipIDs {
 		skip[id] = true
@@ -1716,6 +1972,9 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 					rbErrs = append(rbErrs, applied[i].NewName)
 				}
 			}
+			if len(applied) > 0 {
+				s.invalidateFSListCache(req.StorageID)
+			}
 			if len(rbErrs) > 0 {
 				return nil, fmt.Errorf("重命名失败，且部分文件（%s）自动回滚失败：%w", strings.Join(rbErrs, "、"), err)
 			}
@@ -1726,6 +1985,7 @@ func (s *Server) applyBatchRename(ctx context.Context, actor, actorKind string, 
 	if len(applied) == 0 {
 		return map[string]any{"applied": 0}, nil
 	}
+	s.invalidateFSListCache(req.StorageID)
 	aid, aerr := s.DB.RecordAuditAndUndo(
 		actor, actorKind, "批量重命名",
 		fmt.Sprintf("批量重命名 %d 个文件", fileCount),
@@ -1750,6 +2010,131 @@ func isSafeMediaWarpKeyForAI(k string) bool {
 	return false
 }
 
+func firstCommaToken(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if idx := strings.IndexByte(raw, ','); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func isValidPublicHost(host string) bool {
+	if host == "" || strings.Contains(host, "..") {
+		return false
+	}
+	for _, ch := range host {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '-' || ch == ':' || ch == '[' || ch == ']') {
+			return false
+		}
+	}
+	u, err := url.Parse("http://" + host)
+	return err == nil && u.Host != "" && u.Hostname() != "" && u.User == nil && u.Path == "" && u.RawQuery == ""
+}
+
+func isAllowedAIMediaPath(rawPath string) bool {
+	switch strings.ToLower(path.Ext(strings.TrimSpace(rawPath))) {
+	case ".mkv", ".mp4", ".mov", ".avi", ".ts", ".m2ts", ".iso", ".flv", ".wmv", ".webm", ".rmvb", ".strm":
+		return true
+	default:
+		return false
+	}
+}
+
+func lastCommaToken(raw string) string {
+	parts := strings.Split(raw, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(parts[i]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func detectRequestBaseURL(r *http.Request) string {
+	if envURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CIRRO_PUBLIC_URL")), "/"); envURL != "" {
+		if u, err := url.Parse(envURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			return envURL
+		}
+	}
+	if r == nil {
+		return ""
+	}
+	trusted := isTrustedProxyRequest(r)
+	scheme := "http"
+	if r.TLS != nil || (trusted && strings.EqualFold(lastCommaToken(r.Header.Get("X-Forwarded-Proto")), "https")) {
+		scheme = "https"
+	}
+	host := ""
+	if trusted {
+		if xfh := lastCommaToken(r.Header.Get("X-Forwarded-Host")); isValidPublicHost(xfh) {
+			host = xfh
+		}
+	}
+	if host == "" {
+		if rh := strings.TrimSpace(r.Host); isValidPublicHost(rh) {
+			host = rh
+		}
+	}
+	if host == "" {
+		return ""
+	}
+	return scheme + "://" + host
+}
+
+func isLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func (s *Server) resolveAutoMediaWarp(r *http.Request) store.MediaWarpSettings {
+	cur, err := s.DB.GetMediaWarpSettings()
+	if err != nil {
+		return cur
+	}
+	// Never let arbitrary GET requests overwrite an already-initialized non-loopback BaseURL.
+	if strings.TrimSpace(cur.BaseURL) != "" && (!cur.BaseURLAuto || !isLoopbackBaseURL(cur.BaseURL)) {
+		return cur
+	}
+	detected := detectRequestBaseURL(r)
+	if detected == "" {
+		return cur
+	}
+	if isLoopbackBaseURL(detected) && strings.TrimSpace(cur.BaseURL) != "" && !isLoopbackBaseURL(cur.BaseURL) {
+		return cur
+	}
+	if strings.TrimRight(cur.BaseURL, "/") == detected {
+		return cur
+	}
+	s.mwMu.Lock()
+	defer s.mwMu.Unlock()
+	latest, err := s.DB.GetMediaWarpSettings()
+	if err != nil {
+		return cur
+	}
+	if strings.TrimSpace(latest.BaseURL) != "" && (!latest.BaseURLAuto || !isLoopbackBaseURL(latest.BaseURL)) {
+		return latest
+	}
+	if isLoopbackBaseURL(detected) && strings.TrimSpace(latest.BaseURL) != "" && !isLoopbackBaseURL(latest.BaseURL) {
+		return latest
+	}
+	if strings.TrimRight(latest.BaseURL, "/") != detected {
+		latest.BaseURL = detected
+		_ = s.DB.SaveMediaWarpSettings(latest)
+	}
+	return latest
+}
+
 func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, allowPrivileged bool) (store.MediaWarpSettings, error) {
 	baseJSON, err := json.Marshal(cur)
 	if err != nil {
@@ -1763,6 +2148,8 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 	if err := json.Unmarshal(patchRaw, &patch); err != nil {
 		return cur, fmt.Errorf("无效的 MediaWarp 配置参数：%w", err)
 	}
+	hasBaseURL := false
+	hasBaseURLAuto := false
 	for k, v := range patch {
 		// Never allow clients/AI to overwrite the internal HMAC signSecret via partial patch.
 		if strings.EqualFold(k, "signSecret") {
@@ -1770,6 +2157,12 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 		}
 		if !allowPrivileged && !isSafeMediaWarpKeyForAI(k) {
 			return cur, fmt.Errorf("安全保护：禁止 AI 客户端修改 MediaWarp 特权字段（%s）", k)
+		}
+		if strings.EqualFold(k, "baseUrl") {
+			hasBaseURL = true
+		}
+		if strings.EqualFold(k, "baseUrlAuto") {
+			hasBaseURLAuto = true
 		}
 		for mk := range merged {
 			if strings.EqualFold(mk, k) && mk != k {
@@ -1785,6 +2178,43 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 	var out store.MediaWarpSettings
 	if err := json.Unmarshal(outJSON, &out); err != nil {
 		return cur, err
+	}
+	if store.ShouldPreserveURL(cur.ProxyUpstream, out.ProxyUpstream) {
+		out.ProxyUpstream = cur.ProxyUpstream
+	}
+	if len(cur.ProxyInstances) > 0 && len(out.ProxyInstances) > 0 {
+		prevByID := make(map[string]store.ProxyInstance, len(cur.ProxyInstances))
+		for _, pi := range cur.ProxyInstances {
+			if pi.ID != "" {
+				prevByID[pi.ID] = pi
+			}
+		}
+		for i := range out.ProxyInstances {
+			if ppi, ok := prevByID[out.ProxyInstances[i].ID]; ok {
+				if store.ShouldPreserveURL(ppi.Upstream, out.ProxyInstances[i].Upstream) {
+					out.ProxyInstances[i].Upstream = ppi.Upstream
+				}
+			}
+		}
+	}
+	if store.ShouldPreserveURL(cur.BaseURL, out.BaseURL) {
+		out.BaseURL = cur.BaseURL
+	}
+	if hasBaseURL {
+		trimVal := strings.TrimRight(strings.TrimSpace(out.BaseURL), "/")
+		if trimVal == "" {
+			out.BaseURL = ""
+			out.BaseURLAuto = true
+		} else {
+			u, uerr := url.Parse(trimVal)
+			if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return cur, fmt.Errorf("对外服务地址必须以 http:// 或 https:// 开头且格式合法")
+			}
+			out.BaseURL = trimVal
+			if !hasBaseURLAuto && trimVal != strings.TrimRight(strings.TrimSpace(cur.BaseURL), "/") {
+				out.BaseURLAuto = false
+			}
+		}
 	}
 	if out.ImageMemMaxMB < 0 || out.ImageMemMaxMB > 1024 {
 		return cur, fmt.Errorf("图片内存缓存上限须在 0–1024 MB 之间")
@@ -1813,12 +2243,66 @@ func cacheScopeLabel(scope string) string {
 	}
 }
 
+func resolvePathForContainment(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if realPath, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(realPath)
+	}
+	var suffix []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+			out := realParent
+			for i := len(suffix) - 1; i >= 0; i-- {
+				out = filepath.Join(out, suffix[i])
+			}
+			return filepath.Clean(out)
+		}
+		cur = parent
+	}
+}
+
+func isStrictSubdir(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id string) (int, error) {
 	p, err := s.DB.GetPipeline(id)
 	if err != nil {
 		return 0, err
 	}
-	targets := engine.CollectPipelineStrmOutputs(p)
+	if !engine.PipelineHasEnabledStrm(p) {
+		return 0, fmt.Errorf("安全保护：仅包含启用 STRM 生成模块的任务允许清空输出目录")
+	}
+	if s.Runner != nil && s.Runner.IsRunning(id) {
+		return 0, fmt.Errorf("任务正在运行中，请先停止后再清空输出目录")
+	}
+	rawTargets := engine.CollectPipelineStrmOutputs(p)
+	seenTargetDir := make(map[string]bool, len(rawTargets))
+	targets := make([]engine.StrmOutputTarget, 0, len(rawTargets))
+	for _, tgt := range rawTargets {
+		dk := tgt.StorageID + "|" + tgt.Path
+		if seenTargetDir[dk] {
+			continue
+		}
+		seenTargetDir[dk] = true
+		targets = append(targets, tgt)
+	}
+	if len(targets) == 0 {
+		return 0, fmt.Errorf("安全保护：未找到可清空的 STRM 输出目录")
+	}
 	// Fail-closed preflight: never wipe a storage root directory or DataDir.
 	absDataDir, _ := filepath.Abs(s.DataDir)
 	for _, tgt := range targets {
@@ -1840,11 +2324,26 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 				return 0, fmt.Errorf("安全保护：禁止清空本地存储根目录")
 			}
 			if absDataDir != "" {
+				realDataDir := resolvePathForContainment(absDataDir)
+				realMediaDir := resolvePathForContainment(filepath.Join(absDataDir, "media"))
+				realLocal := resolvePathForContainment(absLocal)
 				if rel1, rerr := filepath.Rel(absLocal, absDataDir); rerr == nil && (rel1 == "." || (rel1 != ".." && !strings.HasPrefix(rel1, ".."+string(filepath.Separator)))) {
 					return 0, fmt.Errorf("安全保护：禁止清空包含程序数据目录的路径")
 				}
+				if rel1r, rerr := filepath.Rel(realLocal, realDataDir); rerr == nil && (rel1r == "." || (rel1r != ".." && !strings.HasPrefix(rel1r, ".."+string(filepath.Separator)))) {
+					return 0, fmt.Errorf("安全保护：禁止清空包含程序数据目录的路径")
+				}
+				inDataDir := false
 				if rel2, rerr := filepath.Rel(absDataDir, absLocal); rerr == nil && (rel2 == "." || (rel2 != ".." && !strings.HasPrefix(rel2, ".."+string(filepath.Separator)))) {
-					return 0, fmt.Errorf("安全保护：禁止清空程序数据目录")
+					inDataDir = true
+				}
+				if rel2r, rerr := filepath.Rel(realDataDir, realLocal); rerr == nil && (rel2r == "." || (rel2r != ".." && !strings.HasPrefix(rel2r, ".."+string(filepath.Separator)))) {
+					inDataDir = true
+				}
+				if inDataDir {
+					if realLocal == realDataDir || !isStrictSubdir(realMediaDir, realLocal) {
+						return 0, fmt.Errorf("安全保护：禁止清空程序数据目录")
+					}
 				}
 			}
 		}
@@ -1872,6 +2371,7 @@ func (s *Server) clearPipelineOutput(ctx context.Context, actor, actorKind, id s
 			if err := drv.Remove(ctx, paths); err != nil {
 				return totalRemoved, err
 			}
+			s.invalidateFSListCache(tgt.StorageID)
 			totalRemoved += len(paths)
 		}
 		if st.DriverType == "local" {

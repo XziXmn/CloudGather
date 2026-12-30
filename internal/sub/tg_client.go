@@ -15,11 +15,11 @@ import (
 
 // TGBridgeMessage represents one message returned by Tencent Cloud tg-search-bridge.
 type TGBridgeMessage struct {
-	ChatID   string `json:"chatId"`
-	ChatRef  string `json:"chatRef"`
-	MsgID    string `json:"msgId"`
-	Text     string `json:"text"`
-	DateISO  string `json:"date"`
+	ChatID  string `json:"chatId"`
+	ChatRef string `json:"chatRef"`
+	MsgID   string `json:"msgId"`
+	Text    string `json:"text"`
+	DateISO string `json:"date"`
 }
 
 // TGBridgeChannel represents one synced Telegram channel from tgcli.
@@ -63,7 +63,7 @@ func (c *TGBridgeClient) getJSON(ctx context.Context, pathWithQuery string, out 
 	if err != nil {
 		return fmt.Errorf("tg-search-bridge 请求失败")
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("tg-search-bridge 返回异常（HTTP %d）", resp.StatusCode)
 	}
@@ -77,11 +77,13 @@ func (c *TGBridgeClient) Health(ctx context.Context) (bool, string) {
 	if c.base == "" {
 		return false, "未配置桥接地址"
 	}
+	hCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	var resp struct {
 		OK     bool   `json:"ok"`
 		Detail string `json:"detail"`
 	}
-	if err := c.getJSON(ctx, "/api/tg/health", &resp); err != nil {
+	if err := c.getJSON(hCtx, "/api/tg/health", &resp); err != nil {
 		return false, err.Error()
 	}
 	return resp.OK, resp.Detail
@@ -115,39 +117,98 @@ func (c *TGBridgeClient) Search(ctx context.Context, query string, chats []strin
 	return out, nil
 }
 
-// TGSearchProvider adapts tg-search-bridge + enabled tg_source_channels to SearchProvider.
+// TGSearchProvider supports both public Telegram web preview (t.me/s/, default zero-login mode)
+// and optional external tg-search-bridge mode configured via built-in plugin ext_src_tg.
 type TGSearchProvider struct {
-	db *store.DB
+	db    *store.DB
+	cache *siteResultCache
 }
 
 func NewTGSearchProvider(db *store.DB) *TGSearchProvider {
-	return &TGSearchProvider{db: db}
+	return &TGSearchProvider{
+		db:    db,
+		cache: newSiteResultCache(defaultSiteCacheTTL, 128),
+	}
 }
 
 func (p *TGSearchProvider) Name() string { return "tg" }
+
+func (p *TGSearchProvider) ResetCache() {
+	if p.cache != nil {
+		p.cache.clear()
+	}
+}
 
 func (p *TGSearchProvider) client() *TGBridgeClient {
 	sys, _ := p.db.GetSystemSettings()
 	return NewTGBridgeClient(sys.TgBridgeURL, sys.TgBridgeToken)
 }
 
+func resolveTGMode(cfg SitePluginConfig, db *store.DB) string {
+	mode := strings.ToLower(strings.TrimSpace(cfgString(cfg.Raw["mode"])))
+	if mode == "bridge" || mode == "public_web" {
+		return mode
+	}
+	if db != nil {
+		if sys, err := db.GetSystemSettings(); err == nil && strings.TrimSpace(sys.TgBridgeURL) != "" {
+			return "bridge"
+		}
+	}
+	return "public_web"
+}
+
 func (p *TGSearchProvider) Health(ctx context.Context) ProviderHealth {
-	ok, detail := p.client().Health(ctx)
-	return ProviderHealth{Name: p.Name(), Healthy: ok, Detail: detail}
+	cfg := resolveSiteConfig(p.db, "ext_src_tg", "https://t.me/s", true, 1, 20)
+	if !cfg.Enabled {
+		return ProviderHealth{Name: p.Name(), Healthy: false, Detail: "已在插件中停用"}
+	}
+	mode := resolveTGMode(cfg, p.db)
+	if mode == "bridge" {
+		ok, detail := p.client().Health(ctx)
+		return ProviderHealth{Name: p.Name(), Healthy: ok, Detail: detail}
+	}
+	channels, err := p.db.ListTGSourceChannels(true)
+	if err != nil {
+		return ProviderHealth{Name: p.Name(), Healthy: false, Detail: "读取频道池失败"}
+	}
+	if len(channels) == 0 {
+		return ProviderHealth{Name: p.Name(), Healthy: false, Detail: "未添加公开频道（可一键导入推荐频道）"}
+	}
+	return ProviderHealth{Name: p.Name(), Healthy: true, Detail: fmt.Sprintf("公开直连就绪（%d 个启用频道）", len(channels))}
 }
 
 func (p *TGSearchProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, error) {
+	cfg := resolveSiteConfig(p.db, "ext_src_tg", "https://t.me/s", true, 1, 20)
+	if !cfg.Enabled && !q.DirectTest {
+		return nil, nil
+	}
+	channels, err := p.db.ListTGSourceChannels(true)
+	if err != nil {
+		return nil, err
+	}
+	if len(channels) == 0 {
+		if q.DirectTest {
+			return nil, fmt.Errorf("尚未添加启用的 Telegram 频道，请先在配置中一键导入精选频道")
+		}
+		return nil, nil
+	}
+	mode := resolveTGMode(cfg, p.db)
+	if mode != "bridge" {
+		return p.searchPublicWeb(ctx, cfg, channels, q)
+	}
+	return p.searchBridge(ctx, channels, q)
+}
+
+func (p *TGSearchProvider) searchBridge(ctx context.Context, channels []store.TGSourceChannel, q SearchQuery) ([]Candidate, error) {
 	sys, _ := p.db.GetSystemSettings()
 	if strings.TrimSpace(sys.TgBridgeURL) == "" {
 		return nil, nil
 	}
-	channels, err := p.db.ListTGSourceChannels(true)
-	if err != nil || len(channels) == 0 {
-		return nil, err
-	}
 	chats := make([]string, 0, len(channels))
+	tagMap := make(map[string][]string, len(channels))
 	for _, ch := range channels {
 		chats = append(chats, ch.ChatRef)
+		tagMap[strings.ToLower(NormalizeTGChannelSlug(ch.ChatRef))] = ch.DriveTags
 	}
 	after := q.AfterISO
 	if after == "" {
@@ -179,7 +240,11 @@ func (p *TGSearchProvider) Search(ctx context.Context, q SearchQuery) ([]Candida
 			if ref == "" {
 				ref = m.ChatID
 			}
+			tags := tagMap[strings.ToLower(NormalizeTGChannelSlug(ref))]
 			for _, c := range ParseTGMessage(ref, m.MsgID, m.Text) {
+				if !matchDriveTags(c.Kind, tags) {
+					continue
+				}
 				if seenFP[c.Fingerprint] {
 					continue
 				}

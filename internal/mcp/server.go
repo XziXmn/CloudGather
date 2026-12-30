@@ -162,7 +162,9 @@ func mcpClientIP(r *http.Request) string {
 				if cand == "" {
 					continue
 				}
-				if ip := net.ParseIP(cand); ip != nil && !isMCPTrustedProxyIP(ip) {
+				if ip := net.ParseIP(cand); ip == nil {
+					return normalizeMCPRateLimitIP(remoteHost)
+				} else if !isMCPTrustedProxyIP(ip) {
 					return normalizeMCPRateLimitIP(cand)
 				}
 			}
@@ -299,7 +301,7 @@ func (s *Server) handleSingleRPC(ctx context.Context, p bus.Principal, raw []byt
 		if se, ok := err.(*rpcStatusError); ok {
 			code = se.code
 		}
-		resp.Error = &rpcError{Code: code, Message: err.Error()}
+		resp.Error = &rpcError{Code: code, Message: engine.SanitizeErrForLog(err)}
 	} else {
 		resp.Result = res
 	}
@@ -509,6 +511,7 @@ func (s *Server) readResource(uri string) (any, error) {
 			return nil, err
 		}
 		mw.SignSecret = ""
+		mw.BaseURL = store.SanitizeURLSecrets(mw.BaseURL)
 		mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
 		for i := range mw.ProxyInstances {
 			mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)
@@ -824,16 +827,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
 		return
 	}
-	sem := s.httpSem
-	if sem != nil {
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		default:
-			http.Error(w, "too many concurrent MCP requests", http.StatusTooManyRequests)
-			return
-		}
-	}
 	sys, err := s.db.GetSystemSettings()
 	if err != nil {
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
@@ -862,13 +855,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clearAuthFailure(clientIP)
+	// Acquire concurrency slot only after auth succeeds so unauthenticated traffic cannot starve live clients.
+	sem := s.httpSem
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "too many concurrent MCP requests", http.StatusTooManyRequests)
+			return
+		}
+	}
 	p := bus.Principal{ID: client.ID, Name: client.Name, Kind: "ai", Perms: client.Perms}
 	if r.ContentLength > 4<<20 {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 	body, err := io.ReadAll(r.Body)
+	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {

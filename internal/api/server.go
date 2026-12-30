@@ -34,14 +34,43 @@ import (
 	_ "github.com/XziXmn/CloudGather/v2/internal/slots/storage/providers/all"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 	"github.com/XziXmn/CloudGather/v2/internal/sub"
+	"golang.org/x/net/proxy"
 )
 
 const AppVersion = "v2.0.0-beta.5"
 
 type sseSubscriber struct {
 	ch           chan string
+	sid          string
+	kick         chan struct{}
+	kicked       bool
 	dropped      atomic.Bool
 	droppedCount atomic.Int32
+}
+
+func (s *Server) kickSSEAll() {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	for sub := range s.sseSubs {
+		if sub.kick != nil && !sub.kicked {
+			sub.kicked = true
+			close(sub.kick)
+		}
+	}
+}
+
+func (s *Server) kickSSESession(sid string) {
+	if sid == "" {
+		return
+	}
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	for sub := range s.sseSubs {
+		if sub.sid == sid && sub.kick != nil && !sub.kicked {
+			sub.kicked = true
+			close(sub.kick)
+		}
+	}
 }
 
 func isCriticalSSEEvent(eventType string) bool {
@@ -86,13 +115,19 @@ type Server struct {
 	msMu            sync.Mutex
 	restoreMu       sync.Mutex
 	restoring       atomic.Bool
-	posterClientMu  sync.Mutex
-	posterProxyURL  string
-	posterClient    *http.Client
+	posterClientMu    sync.Mutex
+	posterClients     map[string]*http.Client
+	posterClientOrder []string
 	posterCacheMu   sync.Mutex
 	posterCache     map[string]*list.Element
 	posterCacheList *list.List
 	posterCacheSz   int
+
+	fsListMu          sync.RWMutex
+	fsListGlobalEpoch uint64
+	fsListEpoch       map[string]uint64
+	fsListCache       map[string]fsListCacheEntry
+	fsListInflight    map[string]*fsListCall
 }
 
 type posterCacheNode struct {
@@ -139,10 +174,11 @@ func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
 		return storage.OpenDriverWithDB(db, st)
 	})
 	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
-		CheckDue:      s.SubEngine.RunDueChecks,
-		PollOffline:   s.SubEngine.PollOfflineJobs,
-		SyncSchedules: s.SubEngine.SyncAllSchedules,
-		HealthAudit:   s.SubEngine.RunHealthAudit,
+		CheckDue:       s.SubEngine.RunDueChecks,
+		PollOffline:    s.SubEngine.PollOfflineJobs,
+		SyncSchedules:  s.SubEngine.SyncAllSchedules,
+		HealthAudit:    s.SubEngine.RunHealthAudit,
+		PollTGChannels: s.SubEngine.PollTGPublicChannels,
 	})
 	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
 	s.MCP = mcp.NewServer(s.Bus, db)
@@ -260,7 +296,14 @@ func (s *Server) registerBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.Runner.Run(context.Background(), in.ID, p.Kind, in.Subpath, in.ForceOverwrite, in.Sync)
+			if p.Kind != "human" {
+				in.Sync = false
+			}
+			runCtx := context.Background()
+			if in.Sync {
+				runCtx = ctx
+			}
+			return s.Runner.Run(runCtx, in.ID, p.Kind, in.Subpath, in.ForceOverwrite, in.Sync)
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -276,6 +319,18 @@ func (s *Server) registerBusOps() {
 			var in store.Pipeline
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if strings.TrimSpace(in.Name) == "" {
+				return nil, fmt.Errorf("任务名称不能为空")
+			}
+			if in.Workflow != nil {
+				for i, n := range in.Workflow.Nodes {
+					switch n.Type {
+					case "file_sync", "strm_gen", "metadata_scrape", "metadata_complete", "metadata_zh", "media_refresh":
+					default:
+						return nil, fmt.Errorf("节点 #%d 类型非法：%s", i+1, n.Type)
+					}
+				}
 			}
 			var rawFields map[string]json.RawMessage
 			_ = json.Unmarshal(raw, &rawFields)
@@ -364,6 +419,7 @@ func (s *Server) registerBusOps() {
 		_, err := s.DB.SaveStorage(prev)
 		if err == nil {
 			storage.InvalidateSharedDriver(prev.ID)
+			s.invalidateFSListCache(prev.ID)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(prev.ID)
 			}
@@ -402,6 +458,9 @@ func (s *Server) registerBusOps() {
 						rbErrs = append(rbErrs, fmt.Sprintf("%s→%s (%s)", u.OldName, u.NewName, engine.SanitizeErrForLog(berr)))
 					}
 				}
+				if len(undone) > 0 {
+					s.invalidateFSListCache(payload.StorageID)
+				}
 				if len(rbErrs) > 0 {
 					return fmt.Errorf("撤销重命名失败于 %s→%s (%s)，且回滚前 %d 步时部分失败：%s", ch.NewName, ch.OldName, engine.SanitizeErrForLog(rerr), len(undone), strings.Join(rbErrs, "；"))
 				}
@@ -409,6 +468,7 @@ func (s *Server) registerBusOps() {
 			}
 			undone = append(undone, ch)
 		}
+		s.invalidateFSListCache(payload.StorageID)
 		return nil
 	})
 	s.Bus.RegisterRollback("pipeline.rewrite_strm", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
@@ -422,7 +482,27 @@ func (s *Server) registerBusOps() {
 				errs = append(errs, filepath.Base(fp)+"（软链接已跳过）")
 				continue
 			}
-			if err := os.WriteFile(fp, []byte(content), 0o644); err != nil {
+			dir := filepath.Dir(fp)
+			tmp, terr := os.CreateTemp(dir, ".cirro-undo-*.tmp")
+			if terr != nil {
+				errs = append(errs, filepath.Base(fp))
+				continue
+			}
+			tmpPath := tmp.Name()
+			if _, werr := tmp.Write([]byte(content)); werr != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+				errs = append(errs, filepath.Base(fp))
+				continue
+			}
+			if cerr := tmp.Close(); cerr != nil {
+				_ = os.Remove(tmpPath)
+				errs = append(errs, filepath.Base(fp))
+				continue
+			}
+			_ = os.Chmod(tmpPath, 0o644)
+			if rerr := os.Rename(tmpPath, fp); rerr != nil {
+				_ = os.Remove(tmpPath)
 				errs = append(errs, filepath.Base(fp))
 			}
 		}
@@ -454,6 +534,9 @@ func (s *Server) registerBusOps() {
 			if len(in.IDs) == 0 {
 				return nil, fmt.Errorf("ids 不能为空")
 			}
+			if len(in.IDs) > 200 {
+				return nil, fmt.Errorf("单次最多复核清理 200 项（当前 %d 项）", len(in.IDs))
+			}
 			del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "安全清源", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 			return map[string]int{"deleted": del, "blocked": blk}, nil
@@ -468,9 +551,12 @@ func (s *Server) registerBusOps() {
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "library.audit", Domain: "library", Summary: "巡检本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRun,
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"dir":{"type":"string"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"storageId":{"type":"string","description":"可选，本地存储 ID（默认 local-default）"},"dir":{"type":"string","description":"相对于所选本地存储根目录的子目录，或位于根路径内的绝对路径；留空扫描根目录"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ Dir string `json:"dir"` }
+			var in struct {
+				StorageID string `json:"storageId"`
+				Dir       string `json:"dir"`
+			}
 			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 				if err := json.Unmarshal(trimmed, &in); err != nil {
 					return nil, fmt.Errorf("参数格式无效：%w", err)
@@ -491,18 +577,9 @@ func (s *Server) registerBusOps() {
 					}
 				}
 			}
-			localSt, err := s.DB.GetStorage("local-default", true)
+			dir, isSubDir, err := s.resolveAuditTarget(in.StorageID, in.Dir)
 			if err != nil {
-				return nil, fmt.Errorf("未找到本地默认存储")
-			}
-			dir := localSt.Config.RootPath
-			isSubDir := strings.TrimSpace(in.Dir) != ""
-			if isSubDir {
-				safe, serr := storage.SafeJoin(localSt.Config.RootPath, in.Dir)
-				if serr != nil {
-					return nil, fmt.Errorf("巡检目录必须在本地存储根路径之内")
-				}
-				dir = safe
+				return nil, err
 			}
 			assets, stats, err := engine.AuditLocalLibraryScoped(ctx, s.DB, dir, isSubDir)
 			if err != nil {
@@ -513,6 +590,21 @@ func (s *Server) registerBusOps() {
 				capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
 			}
 			return map[string]any{"stats": stats, "assets": capped, "truncated": len(assets) > len(capped)}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
+		ID: "backup.delete", Domain: "system", Summary: "删除指定备份快照（仅限人类管理员操作）", Perm: bus.PermConfig, HumanOnly: true,
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct{ ID string `json:"id"` }
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			deleted, err := s.deleteBackupByID(p.Name, p.Kind, in.ID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "deleted": deleted.ID}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -614,6 +706,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/fs/remove", s.handleFSRemove)
 	mux.HandleFunc("/api/v2/fs/strm-url", s.handleFSStrmURL)
 	mux.HandleFunc("/api/v2/fs/identify", s.handleFSIdentify)
+	mux.HandleFunc("/api/v2/fs/identify/detail", s.handleFSIdentifyDetail)
 	mux.HandleFunc("/api/v2/fs/rename-preview", s.handleRenamePreview)
 	mux.HandleFunc("/api/v2/fs/rename-apply", s.handleRenameApply)
 
@@ -625,7 +718,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/subscriptions", s.handleSubscriptions)
 	mux.HandleFunc("/api/v2/subscriptions/", s.handleSubscriptionByID)
 	mux.HandleFunc("/api/v2/tg/channels", s.handleTGChannels)
+	mux.HandleFunc("/api/v2/tg/channels/presets", s.handleTGChannelPresets)
+	mux.HandleFunc("/api/v2/tg/channels/import-presets", s.handleTGChannelImportPresets)
 	mux.HandleFunc("/api/v2/tg/channels/", s.handleTGChannelByID)
+	mux.HandleFunc("/api/v2/tg/poll-now", s.handleTGPollNow)
 	mux.HandleFunc("/api/v2/tg/search", s.handleTGSearch)
 	mux.HandleFunc("/api/v2/tg/health", s.handleTGHealth)
 
@@ -661,8 +757,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/mediawarp", s.handleMediaWarp)
 	mux.HandleFunc("/api/v2/mediawarp/cache/clear", s.handleMediaWarpCacheClear)
 	mux.HandleFunc("/api/v2/media-servers", s.handleMediaServers)
+	mux.HandleFunc("/api/v2/media-servers/upsert", s.handleMediaServerUpsert)
 	mux.HandleFunc("/api/v2/media-servers/refresh", s.handleMediaServerRefresh)
 	mux.HandleFunc("/api/v2/media-servers/test", s.handleMediaServerTest)
+	mux.HandleFunc("/api/v2/media-servers/", s.handleMediaServerDelete)
 	mux.HandleFunc("/api/v2/library/audit", s.handleLibraryAudit)
 
 	// MCP management
@@ -674,6 +772,7 @@ func (s *Server) Handler() http.Handler {
 
 	// System settings, webhooks, backups, migration & diagnostics
 	mux.HandleFunc("/api/v2/settings", s.handleSettings)
+	mux.HandleFunc("/api/v2/settings/test-proxy", s.handleSettingsTestProxy)
 	mux.HandleFunc("/api/v2/metadata/cache/clear", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -684,6 +783,7 @@ func (s *Server) Handler() http.Handler {
 			writeResult(w, nil, err)
 			return
 		}
+		engine.ClearIdentifyCache()
 		_, _ = s.DB.RecordAuditAndUndo("我", "human", "元数据缓存", fmt.Sprintf("清空了 %d 条元数据缓存", cleared), "metadata.cache_clear", nil)
 		writeJSON(w, 200, map[string]any{"cleared": cleared, "remaining": 0})
 	})
@@ -693,6 +793,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/backups", s.handleBackups)
 	mux.HandleFunc("/api/v2/backups/verify", s.handleBackupVerify)
 	mux.HandleFunc("/api/v2/backups/restore", s.handleBackupRestore)
+	mux.HandleFunc("/api/v2/backups/", s.handleBackupByID)
 	mux.HandleFunc("/api/v2/migrate/preview", s.handleMigratePreview)
 	mux.HandleFunc("/api/v2/migrate/apply", s.handleMigrateApply)
 	mux.HandleFunc("/api/v2/diagnostics", s.handleDiagnostics)
@@ -868,7 +969,11 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	sub := &sseSubscriber{ch: make(chan string, 32)}
+	sub := &sseSubscriber{
+		ch:   make(chan string, 32),
+		sid:  extractSessionID(r),
+		kick: make(chan struct{}),
+	}
 	s.sseMu.Lock()
 	if len(s.sseSubs) >= 128 {
 		s.sseMu.Unlock()
@@ -882,6 +987,11 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		delete(s.sseSubs, sub)
 		s.sseMu.Unlock()
 	}()
+	// Re-check session right after registering into sseSubs to close the TOCTOU window
+	// where logout/clearSessions/first-enable auth ran between withAuth and sseSubs insert.
+	if sys, err := s.DB.GetSystemSettings(); err != nil || (sys.AuthEnabled && sys.AdminPassword != "" && !s.validSession(r)) {
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -912,6 +1022,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-s.shutdownCh:
+			return
+		case <-sub.kick:
 			return
 		case msg := <-sub.ch:
 			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -960,9 +1072,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	hasAdminPass := sys.AdminPassword != ""
 	realWebhookToken := sys.WebhookToken
 	sys = store.SanitizeSystemSettings(sys, "")
-	mw, _ := s.DB.GetMediaWarpSettings()
+	mw := s.resolveAutoMediaWarp(r)
 	mwPublic := sanitizeMediaWarpPublic(mw)
 	assets, _ := s.DB.ListMediaAssets("", "")
+	for i := range assets {
+		assets[i].StrmTarget = store.SanitizeURLSecrets(assets[i].StrmTarget)
+	}
 	auditStats, _ := s.DB.GetMediaAssetStats()
 	for i := range servers {
 		servers[i].HasAPIKey = servers[i].APIKey != ""
@@ -1036,6 +1151,7 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
 		saved, err := s.DB.SaveStorage(in)
 		if err == nil {
 			storage.InvalidateSharedDriver(saved.ID)
+			s.invalidateFSListCache(saved.ID)
 			s.MediaWarp.InvalidateStorage(saved.ID)
 			if saved.DriverType == "local" && s.Scheduler != nil {
 				_ = s.Scheduler.Reload()
@@ -1071,6 +1187,10 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 3 && parts[1] == "share" && parts[2] == "save" {
 		s.handleStorageShareSave(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "share" && parts[2] == "quick-save" {
+		s.handleStorageShareQuickSave(w, r, id)
 		return
 	}
 	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "add" {
@@ -1141,6 +1261,7 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		storage.InvalidateSharedDriver(id)
+		s.invalidateFSListCache(id)
 		s.MediaWarp.InvalidateStorage(id)
 		if prev.DriverType == "local" && s.Scheduler != nil {
 			_ = s.Scheduler.Reload()
@@ -1217,12 +1338,12 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 	if p == "" {
 		p = "/"
 	}
-	drv, err := s.openDriverByID(sid)
-	if err != nil {
-		writeResult(w, nil, err)
+	if hasDotDotSegment(p) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目录路径不能包含非法穿越段（..）"})
 		return
 	}
-	items, err := drv.List(r.Context(), p)
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	items, err := s.listDirCached(r.Context(), sid, p, forceRefresh)
 	writeResult(w, items, err)
 }
 
@@ -1247,6 +1368,7 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 	err = drv.Mkdir(r.Context(), in.Path)
 	if err == nil {
+		s.invalidateFSListCache(in.StorageID)
 		_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", "新建目录 "+in.Path, "fs.mkdir", nil)
 	}
 	writeResult(w, map[string]bool{"ok": true}, err)
@@ -1273,6 +1395,7 @@ func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
 	}
 	err = drv.Rename(r.Context(), in.Path, in.NewName)
 	if err == nil {
+		s.invalidateFSListCache(in.StorageID)
 		_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("重命名 %s → %s", in.Path, in.NewName), "fs.rename", nil)
 	}
 	writeResult(w, map[string]bool{"ok": true}, err)
@@ -1331,11 +1454,15 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 				orig := moved[i]
 				_ = drv.Move(r.Context(), path.Join(cleanDstDir, path.Base(orig)), path.Dir(orig))
 			}
+			if len(moved) > 0 {
+				s.invalidateFSListCache(in.StorageID)
+			}
 			writeResult(w, nil, err)
 			return
 		}
 		moved = append(moved, p)
 	}
+	s.invalidateFSListCache(in.StorageID)
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("移动了 %d 项到 %s", len(moved), cleanDstDir), "fs.move", nil)
 	writeJSON(w, 200, map[string]any{"moved": len(moved)})
 }
@@ -1366,6 +1493,7 @@ func (s *Server) handleFSRemove(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	s.invalidateFSListCache(in.StorageID)
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "文件管理", fmt.Sprintf("删除了 %d 项", len(in.Paths)), "fs.remove", nil)
 	writeJSON(w, 200, map[string]any{"removed": len(in.Paths)})
 }
@@ -1713,12 +1841,21 @@ func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	if strings.HasPrefix(id, "ext_src_") || id == "ext_scrape" {
+		if s.SubEngine != nil {
+			s.SubEngine.ResetProviderStates()
+		}
+		if id == "ext_src_tg" && s.Scheduler != nil {
+			_ = s.Scheduler.Reload()
+		}
+	}
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "插件管理", "更新了插件「"+id+"」", "plugins.update", nil)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func sanitizeMediaWarpPublic(mw store.MediaWarpSettings) store.MediaWarpSettings {
 	mw.SignSecret = ""
+	mw.BaseURL = store.SanitizeURLSecrets(mw.BaseURL)
 	mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
 	if len(mw.ProxyInstances) > 0 {
 		inst := make([]store.ProxyInstance, len(mw.ProxyInstances))
@@ -1733,7 +1870,7 @@ func sanitizeMediaWarpPublic(mw store.MediaWarpSettings) store.MediaWarpSettings
 
 func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		mw, _ := s.DB.GetMediaWarpSettings()
+		mw := s.resolveAutoMediaWarp(r)
 		writeJSON(w, 200, map[string]any{"settings": sanitizeMediaWarpPublic(mw), "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)})
 		return
 	}
@@ -1759,6 +1896,19 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	if merged.BaseURLAuto || strings.TrimSpace(merged.BaseURL) == "" {
+		if detected := detectRequestBaseURL(r); detected != "" {
+			if !(isLoopbackBaseURL(detected) && strings.TrimSpace(merged.BaseURL) != "" && !isLoopbackBaseURL(merged.BaseURL)) {
+				merged.BaseURL = detected
+			}
+		} else if strings.TrimSpace(merged.BaseURL) == "" {
+			if strings.TrimSpace(cur.BaseURL) != "" {
+				merged.BaseURL = cur.BaseURL
+			} else {
+				merged.BaseURL = "http://127.0.0.1:8086"
+			}
+		}
+	}
 	if err := s.DB.SaveMediaWarpSettings(merged); err != nil {
 		writeResult(w, nil, err)
 		return
@@ -1769,6 +1919,7 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 	if !s.Headless {
 		proxyErr = s.MediaWarp.SyncProxy()
 	}
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "STRM 与反代", "更新了 STRM 代理与播放反代配置", "mediawarp.update", nil)
 	res := map[string]any{"settings": sanitizeMediaWarpPublic(mw), "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)}
 	if proxyErr != nil {
 		res["warning"] = proxyErr.Error()
@@ -1832,7 +1983,8 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 	saved, err := s.DB.ListMediaServers()
 	s.msMu.Unlock()
 	if err == nil {
-		s.syncProxyWithMediaServers(saved)
+		s.syncProxyWithMediaServers()
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "媒体服务器", "更新了媒体服务器列表", "media_servers.save", nil)
 	}
 	for i := range saved {
 		saved[i].HasAPIKey = saved[i].APIKey != ""
@@ -1842,13 +1994,147 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 	writeResult(w, saved, err)
 }
 
-func (s *Server) syncProxyWithMediaServers(saved []store.MediaServer) {
+func maskMediaServersPublic(list []store.MediaServer) []store.MediaServer {
+	out := make([]store.MediaServer, len(list))
+	copy(out, list)
+	for i := range out {
+		out[i].HasAPIKey = out[i].APIKey != ""
+		out[i].APIKey = ""
+		out[i].Host = store.SanitizeURLSecrets(out[i].Host)
+	}
+	return out
+}
+
+func (s *Server) handleMediaServerUpsert(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var item store.MediaServer
+	if err := readJSON(r, &item); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	item.Host = strings.TrimSpace(item.Host)
+	if item.Host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写服务器地址"})
+		return
+	}
+	item.ID = strings.TrimSpace(item.ID)
+	item.Type = strings.ToLower(strings.TrimSpace(item.Type))
+	if item.Type == "" {
+		item.Type = "emby"
+	}
+	item.Name = strings.TrimSpace(item.Name)
+	if item.Name == "" {
+		item.Name = strings.ToUpper(item.Type)
+	}
+	s.msMu.Lock()
+	cur, err := s.DB.ListMediaServers()
+	if err != nil {
+		s.msMu.Unlock()
+		writeResult(w, nil, err)
+		return
+	}
+	matchedIdx := -1
+	if item.ID != "" {
+		for i := range cur {
+			if cur[i].ID == item.ID {
+				matchedIdx = i
+				if store.ShouldPreserveURL(cur[i].Host, item.Host) {
+					item.Host = cur[i].Host
+				}
+				break
+			}
+		}
+	}
+	u, uerr := url.Parse(item.Host)
+	if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		s.msMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器地址须以 http:// 或 https:// 开头"})
+		return
+	}
+	if item.ID == "" {
+		item.ID = fmt.Sprintf("ms_%d", time.Now().UnixMilli())
+	}
+	if matchedIdx >= 0 {
+		if item.Status == "" {
+			item.Status = cur[matchedIdx].Status
+		}
+		cur[matchedIdx] = item
+	} else {
+		if item.Status == "" {
+			item.Status = "idle"
+		}
+		cur = append(cur, item)
+	}
+	if err := s.DB.SaveMediaServers(cur); err != nil {
+		s.msMu.Unlock()
+		writeResult(w, nil, err)
+		return
+	}
+	saved, err := s.DB.ListMediaServers()
+	s.msMu.Unlock()
+	if err == nil {
+		s.syncProxyWithMediaServers()
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "媒体服务器", "保存了媒体服务器「"+item.Name+"」", "media_servers.upsert", nil)
+	}
+	writeResult(w, maskMediaServersPublic(saved), err)
+}
+
+func (s *Server) handleMediaServerDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v2/media-servers/"))
+	if id == "" || strings.Contains(id, "/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少有效的媒体服务器 ID"})
+		return
+	}
+	s.msMu.Lock()
+	cur, err := s.DB.ListMediaServers()
+	if err != nil {
+		s.msMu.Unlock()
+		writeResult(w, nil, err)
+		return
+	}
+	removedName := id
+	next := make([]store.MediaServer, 0, len(cur))
+	for _, ms := range cur {
+		if ms.ID == id {
+			if ms.Name != "" {
+				removedName = ms.Name
+			}
+			continue
+		}
+		next = append(next, ms)
+	}
+	if err := s.DB.SaveMediaServers(next); err != nil {
+		s.msMu.Unlock()
+		writeResult(w, nil, err)
+		return
+	}
+	saved, err := s.DB.ListMediaServers()
+	s.msMu.Unlock()
+	if err == nil {
+		s.syncProxyWithMediaServers()
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "媒体服务器", "移除了媒体服务器「"+removedName+"」", "media_servers.delete", nil)
+	}
+	writeResult(w, maskMediaServersPublic(saved), err)
+}
+
+func (s *Server) syncProxyWithMediaServers() {
+	s.mwMu.Lock()
+	defer s.mwMu.Unlock()
+	saved, err := s.DB.ListMediaServers()
+	if err != nil {
+		return
+	}
 	srvByID := make(map[string]store.MediaServer, len(saved))
 	for _, ms := range saved {
 		srvByID[ms.ID] = ms
 	}
-	s.mwMu.Lock()
-	defer s.mwMu.Unlock()
 	if mw, merr := s.DB.GetMediaWarpSettings(); merr == nil && len(mw.ProxyInstances) > 0 {
 		changed := false
 		for i := range mw.ProxyInstances {
@@ -1897,7 +2183,11 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 	servers, _ := s.DB.ListMediaServers()
 	for _, srv := range servers {
 		if srv.ID == in.ID {
-			writeResult(w, map[string]bool{"ok": true}, engine.TriggerMediaServerRefresh(r.Context(), srv, in.Path))
+			rerr := engine.TriggerMediaServerRefresh(r.Context(), srv, in.Path)
+			if rerr != nil {
+				rerr = errors.New(engine.SanitizeErrForLog(rerr))
+			}
+			writeResult(w, map[string]bool{"ok": true}, rerr)
 			return
 		}
 	}
@@ -1960,20 +2250,14 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	localSt, err := s.DB.GetStorage("local-default", true)
+	targetDir, isSubDir, err := s.resolveAuditTarget(r.URL.Query().Get("storageId"), dir)
 	if err != nil {
-		writeResult(w, nil, err)
-		return
-	}
-	targetDir := localSt.Config.RootPath
-	isSubDir := dir != ""
-	if isSubDir {
-		resolved, serr := storage.SafeJoin(localSt.Config.RootPath, dir)
-		if serr != nil {
-			writeJSON(w, 403, map[string]string{"error": "巡检目录必须在本地存储根路径之内"})
+		if strings.Contains(err.Error(), "必须在本地存储根路径之内") {
+			writeJSON(w, 403, map[string]string{"error": err.Error()})
 			return
 		}
-		targetDir = resolved
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
 	}
 	assets, stats, err := engine.AuditLocalLibraryScoped(r.Context(), s.DB, targetDir, isSubDir)
 	if err != nil {
@@ -1981,6 +2265,9 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	capped := capAuditAssets(assets, 200)
+	for i := range capped {
+		capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
+	}
 	writeJSON(w, 200, map[string]any{"dir": dir, "stats": stats, "assets": capped, "truncated": len(assets) > len(capped)})
 }
 
@@ -2150,10 +2437,29 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "失败重试次数 maxRetries 必须在 0 到 20 之间"})
 		return
 	}
+	normProxy, perr := store.ValidateProxyURL(in.ProxyURL)
+	if perr != nil {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": perr.Error()})
+		return
+	}
+	in.ProxyURL = normProxy
 	in.AdminPassword = strings.TrimSpace(in.AdminPassword)
+	if store.IsRedactedPlaceholder(in.AdminPassword) {
+		in.AdminPassword = prev.AdminPassword
+	} else if len(in.AdminPassword) > 256 {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "管理密码长度不能超过 256 字符"})
+		return
+	}
 	pwChanged := in.AdminPassword != "" && in.AdminPassword != prev.AdminPassword
 	if pwChanged {
 		in.AdminPassword = store.HashPassword(in.AdminPassword)
+	}
+	if in.AuthEnabled && in.AdminPassword == "" {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启用管理端登录保护前请先设置管理密码"})
+		return
 	}
 	err = s.DB.SaveSystemSettings(in)
 	s.settingsMu.Unlock()
@@ -2161,7 +2467,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	if pwChanged {
+	if pwChanged || (in.AuthEnabled && !prev.AuthEnabled) {
 		s.clearSessions()
 	}
 	if in.AuthEnabled && in.AdminPassword != "" && (pwChanged || !prev.AuthEnabled) {
@@ -2176,18 +2482,217 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			MaxAge:   7 * 24 * 3600,
 		})
 	}
+	if in.ProxyURL != prev.ProxyURL && s.SubEngine != nil {
+		s.SubEngine.ResetProviderStates()
+	}
 	_ = s.Scheduler.Reload()
 	in = store.SanitizeSystemSettings(in, "")
 	writeJSON(w, 200, in)
 }
 
+func redactProxySecretInMsg(msg string, pu *url.URL) string {
+	out := engine.SanitizeErrForLog(errors.New(msg))
+	if pu != nil && pu.User != nil {
+		if pwd, ok := pu.User.Password(); ok && pwd != "" {
+			out = strings.ReplaceAll(out, pwd, "<redacted>")
+		}
+		if user := pu.User.Username(); user != "" {
+			out = strings.ReplaceAll(out, user, "<redacted>")
+		}
+	}
+	return out
+}
+
+func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ProxyURL string `json:"proxyUrl"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
+		return
+	}
+	raw := strings.TrimSpace(req.ProxyURL)
+	if raw != "" {
+		low := strings.ToLower(raw)
+		if strings.Contains(low, "<redacted>") || strings.Contains(low, "[redacted") {
+			if sys, err := s.DB.GetSystemSettings(); err == nil && strings.TrimSpace(sys.ProxyURL) != "" {
+				raw = strings.TrimSpace(sys.ProxyURL)
+			}
+		} else if sys, err := s.DB.GetSystemSettings(); err == nil && strings.TrimSpace(sys.ProxyURL) != "" && raw == store.SanitizeURLSecrets(sys.ProxyURL) {
+			raw = strings.TrimSpace(sys.ProxyURL)
+		}
+	}
+	if raw == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "请先填写代理地址"})
+		return
+	}
+	norm, err := store.ValidateProxyURL(raw)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	pu, err := url.Parse(norm)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "代理地址解析失败"})
+		return
+	}
+	host := pu.Hostname()
+	if store.IsBlockedProxyHost(host) {
+		writeJSON(w, 200, map[string]any{"ok": false, "tcpOk": false, "error": "出于安全限制，禁止将云元数据或保留地址作为代理服务器"})
+		return
+	}
+	port := pu.Port()
+	if port == "" {
+		switch strings.ToLower(pu.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+
+	// Step 1: fast TCP reachability check against proxy host:port (3s timeout)
+	start := time.Now()
+	tcpDialer := &net.Dialer{Timeout: 3 * time.Second}
+	conn, derr := tcpDialer.DialContext(ctx, "tcp", addr)
+	if derr != nil {
+		writeJSON(w, 200, map[string]any{
+			"ok":    false,
+			"tcpOk": false,
+			"error": fmt.Sprintf("无法连接代理服务器（%s）：%s", addr, redactProxySecretInMsg(derr.Error(), pu)),
+		})
+		return
+	}
+	_ = conn.Close()
+
+	// Step 2: real outbound probe through the proxy
+	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 4 * time.Second,
+		DisableKeepAlives:   true,
+	}
+	switch strings.ToLower(pu.Scheme) {
+	case "http", "https":
+		tr.Proxy = http.ProxyURL(pu)
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if pu.User != nil {
+			pwd, _ := pu.User.Password()
+			auth = &proxy.Auth{User: pu.User.Username(), Password: pwd}
+		}
+		sd, serr := proxy.SOCKS5("tcp", addr, auth, &net.Dialer{Timeout: 4 * time.Second})
+		if serr != nil {
+			writeJSON(w, 200, map[string]any{
+				"ok":    false,
+				"tcpOk": true,
+				"error": fmt.Sprintf("SOCKS5 代理初始化失败：%s", redactProxySecretInMsg(serr.Error(), pu)),
+			})
+			return
+		}
+		if ctxDialer, ok := sd.(proxy.ContextDialer); ok {
+			tr.DialContext = ctxDialer.DialContext
+		} else {
+			tr.DialContext = func(_ context.Context, network, target string) (net.Conn, error) {
+				return sd.Dial(network, target)
+			}
+		}
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	probeReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.gstatic.com/generate_204", nil)
+	if rerr != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "tcpOk": true, "error": "创建探测请求失败"})
+		return
+	}
+	resp, herr := client.Do(probeReq)
+	latencyMs := time.Since(start).Milliseconds()
+	if herr != nil {
+		writeJSON(w, 200, map[string]any{
+			"ok":        false,
+			"tcpOk":     true,
+			"latencyMs": latencyMs,
+			"error":     fmt.Sprintf("代理端口可达，但外网转发失败：%s", redactProxySecretInMsg(herr.Error(), pu)),
+		})
+		return
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		writeJSON(w, 200, map[string]any{
+			"ok":        false,
+			"tcpOk":     true,
+			"latencyMs": latencyMs,
+			"error":     fmt.Sprintf("代理端口可达，但探测返回异常状态 HTTP %d", resp.StatusCode),
+		})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":        true,
+		"tcpOk":     true,
+		"latencyMs": latencyMs,
+		"latency":   fmt.Sprintf("%d ms", latencyMs),
+		"detail":    "代理连接正常，外网访问畅通",
+	})
+}
+
+func hasNonEmptyCI(cfg map[string]any, key string) bool {
+	for k, v := range cfg {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func maskPluginItem(item *store.PluginItem) {
+	var hasPassword, hasCookie, hasTgBridgeToken, hasTgIngestSecret bool
+	if item.Config != nil {
+		// Capture boolean presence hints before masking clears secret values (note MaskExtra also strips "hasCookie").
+		if item.ID == "ext_src_gying" {
+			hasPassword = hasNonEmptyCI(item.Config, "password")
+			hasCookie = hasNonEmptyCI(item.Config, "cookie")
+		} else if item.ID == "ext_src_seedhub" {
+			hasCookie = hasNonEmptyCI(item.Config, "cookie")
+		} else if item.ID == "ext_src_tg" {
+			hasTgBridgeToken = hasNonEmptyCI(item.Config, "tgBridgeToken")
+			hasTgIngestSecret = hasNonEmptyCI(item.Config, "tgIngestSecret")
+		}
+	}
 	item.Config = store.MaskExtra(item.Config)
+	if hasPassword || hasCookie || hasTgBridgeToken || hasTgIngestSecret {
+		if item.Config == nil {
+			item.Config = map[string]any{}
+		}
+		if hasPassword {
+			item.Config["hasPassword"] = true
+		}
+		if hasCookie {
+			item.Config["hasCookie"] = true
+		}
+		if hasTgBridgeToken {
+			item.Config["hasTgBridgeToken"] = true
+		}
+		if hasTgIngestSecret {
+			item.Config["hasTgIngestSecret"] = true
+		}
+	}
 	for i := range item.Fields {
-		k := strings.ToLower(item.Fields[i].Key)
-		if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") {
+		k := strings.ToLower(strings.TrimSpace(item.Fields[i].Key))
+		if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") || strings.Contains(k, "cookie") || k == "passwd" || k == "passcode" {
 			item.Fields[i].Val = ""
-		} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "host" {
+		} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "host" || k == "baseurl" || k == "base_url" || k == "tgbridgeurl" || k == "tg_bridge_url" || k == "endpoint" || k == "upstream" {
 			if sv, ok := item.Fields[i].Val.(string); ok && sv != "" {
 				item.Fields[i].Val = store.SanitizeURLSecrets(sv)
 			}
@@ -2312,30 +2817,276 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	start := time.Now()
 	sys, _ := s.DB.GetSystemSettings()
 	lang := in.Lang
 	if lang == "" {
 		lang = sys.TmdbLang
 	}
-	if in.Source == "bangumi" {
-		res, err := engine.IdentifyBangumiSmart(r.Context(), sys.BangumiToken, sys.ProxyURL, in.Query)
+	switch strings.ToLower(strings.TrimSpace(in.Source)) {
+	case "bangumi":
+		bCtx, bCancel := context.WithTimeout(r.Context(), 8*time.Second)
+		res, err := engine.IdentifyBangumiSmart(bCtx, sys.BangumiToken, sys.ProxyURL, in.Query)
+		bCancel()
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"results": res})
+		if res == nil {
+			res = []engine.MediaIdentifyResult{}
+		}
+		writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
+		return
+	case "douban":
+		res, err := engine.IdentifyDouban(r.Context(), sys.ProxyURL, in.MediaType, in.Query, in.Year)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
+			return
+		}
+		if res == nil {
+			res = []engine.MediaIdentifyResult{}
+		}
+		writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
+		return
+	case "all", "hybrid":
+		res, err := engine.IdentifyAllSources(r.Context(), s.DB, sys, in.MediaType, in.Query, in.Year, lang)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
+			return
+		}
+		if res == nil {
+			res = []engine.MediaIdentifyResult{}
+		}
+		writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
 		return
 	}
 	res, err := engine.IdentifyTMDB(r.Context(), sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
 	if err != nil {
 		if strings.Contains(err.Error(), "missing_tmdb_key") {
-			writeJSON(w, 200, map[string]any{"missingKey": true, "error": err.Error(), "results": []any{}})
+			writeJSON(w, 200, map[string]any{"missingKey": true, "error": err.Error(), "results": []any{}, "elapsedMs": time.Since(start).Milliseconds()})
 			return
 		}
 		writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"results": res})
+	writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
+}
+
+func (s *Server) handleFSIdentifyDetail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		return
+	}
+	var in struct {
+		Provider  string `json:"provider"`
+		DoubanID  string `json:"doubanId"`
+		TMDBID    int    `json:"tmdbId"`
+		BangumiID int    `json:"bangumiId"`
+		MediaType string `json:"mediaType"`
+		Title     string `json:"title"`
+		Year      string `json:"year"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	sys, _ := s.DB.GetSystemSettings()
+	lang := sys.TmdbLang
+	if lang == "" {
+		lang = "zh-CN"
+	}
+
+	if strings.TrimSpace(in.DoubanID) != "" {
+		detail, err := engine.FetchDoubanDetail(r.Context(), s.DB, sys.ProxyURL, in.DoubanID, in.MediaType)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
+			return
+		}
+		if in.TMDBID > 0 {
+			detail.TMDBID = in.TMDBID
+		} else if strings.TrimSpace(sys.TmdbAPIKey) != "" && detail.Title != "" {
+			if tRes, terr := engine.IdentifyTMDB(r.Context(), sys.TmdbAPIKey, lang, sys.ProxyURL, detail.MediaType, detail.Title, detail.Year); terr == nil && len(tRes) > 0 {
+				detail.TMDBID = tRes[0].TMDBID
+				if detail.BackdropURL == "" {
+					detail.BackdropURL = tRes[0].BackdropURL
+				}
+			}
+		}
+		if in.BangumiID > 0 {
+			detail.BangumiID = in.BangumiID
+		}
+		writeJSON(w, 200, map[string]any{"result": detail})
+		return
+	}
+
+	if in.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+		if strings.EqualFold(in.MediaType, "movie") {
+			mMeta, err := engine.FetchTMDBMovieFull(r.Context(), s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
+				return
+			}
+			yr := in.Year
+			if len(mMeta.Premiered) >= 4 {
+				yr = mMeta.Premiered[:4]
+			}
+			writeJSON(w, 200, map[string]any{"result": engine.MediaIdentifyResult{
+				Provider:      "tmdb",
+				TMDBID:        in.TMDBID,
+				BangumiID:     in.BangumiID,
+				MediaType:     "movie",
+				SubType:       "movie",
+				Title:         mMeta.Title,
+				OriginalTitle: mMeta.OriginalTitle,
+				Year:          yr,
+				Rating:        mMeta.Rating,
+				Overview:      mMeta.Plot,
+				PosterURL:     mMeta.PosterURL,
+				BackdropURL:   mMeta.FanartURL,
+			}})
+			return
+		}
+		tvMeta, err := engine.FetchTMDBTVFull(r.Context(), s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
+			return
+		}
+		yr := in.Year
+		if len(tvMeta.Premiered) >= 4 {
+			yr = tvMeta.Premiered[:4]
+		}
+		writeJSON(w, 200, map[string]any{"result": engine.MediaIdentifyResult{
+			Provider:      "tmdb",
+			TMDBID:        in.TMDBID,
+			BangumiID:     in.BangumiID,
+			MediaType:     "tv",
+			SubType:       "tv",
+			Title:         tvMeta.Title,
+			OriginalTitle: tvMeta.OriginalTitle,
+			Year:          yr,
+			Rating:        tvMeta.Rating,
+			Overview:      tvMeta.Plot,
+			PosterURL:     tvMeta.PosterURL,
+			BackdropURL:   tvMeta.FanartURL,
+		}})
+		return
+	}
+
+	writeJSON(w, 200, map[string]any{"result": engine.MediaIdentifyResult{
+		Provider:  in.Provider,
+		DoubanID:  in.DoubanID,
+		TMDBID:    in.TMDBID,
+		BangumiID: in.BangumiID,
+		MediaType: in.MediaType,
+		Title:     in.Title,
+		Year:      in.Year,
+	}})
+}
+
+func (s *Server) resolveAuditTarget(storageID, rawDir string) (string, bool, error) {
+	sid := strings.TrimSpace(storageID)
+	if sid == "" {
+		sid = "local-default"
+	}
+	localSt, err := s.DB.GetStorage(sid, true)
+	if err != nil {
+		return "", false, fmt.Errorf("未找到指定的本地存储：%s", sid)
+	}
+	if !strings.EqualFold(localSt.DriverType, "local") {
+		return "", false, fmt.Errorf("健康巡检仅支持 local 本地存储（当前：%s）", localSt.DriverType)
+	}
+	absRoot, err := filepath.Abs(localSt.Config.RootPath)
+	if err != nil {
+		return "", false, fmt.Errorf("本地存储根路径无效")
+	}
+	absRoot = filepath.Clean(absRoot)
+	d := strings.TrimSpace(rawDir)
+	if d == "" || d == "/" || d == "." {
+		return absRoot, false, nil
+	}
+	rel := d
+	if filepath.IsAbs(d) || strings.HasPrefix(d, "/") {
+		cleaned := filepath.Clean(filepath.FromSlash(d))
+		// Try interpreting as absolute filesystem path inside absRoot first.
+		if absCand, aerr := filepath.Abs(cleaned); aerr == nil {
+			if r, rerr := filepath.Rel(absRoot, absCand); rerr == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				rel = r
+			} else if filepath.IsAbs(d) || strings.HasPrefix(d, "/") {
+				// Reject explicit absolute paths outside root (Windows drive or Unix '/') instead of double-joining.
+				return "", false, fmt.Errorf("巡检目录必须在本地存储根路径之内")
+			}
+		} else {
+			return "", false, fmt.Errorf("巡检目录必须在本地存储根路径之内")
+		}
+	}
+	if rel == "." || rel == "" {
+		return absRoot, false, nil
+	}
+	safe, serr := storage.SafeJoin(absRoot, rel)
+	if serr != nil {
+		return "", false, fmt.Errorf("巡检目录必须在本地存储根路径之内")
+	}
+	safeClean := filepath.Clean(safe)
+	return safeClean, safeClean != absRoot, nil
+}
+
+func (s *Server) deleteBackupByID(actor, actorKind, id string) (store.BackupSnapshot, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return store.BackupSnapshot{}, fmt.Errorf("备份快照 ID 非法")
+	}
+	b, err := s.DB.GetBackupByID(id)
+	if err != nil {
+		return store.BackupSnapshot{}, err
+	}
+	backupsDir, err := filepath.Abs(filepath.Join(s.DataDir, "backups"))
+	if err != nil {
+		return store.BackupSnapshot{}, err
+	}
+	target := strings.TrimSpace(b.Path)
+	if target != "" {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(backupsDir, filepath.Base(target))
+		}
+		absTarget, aerr := filepath.Abs(target)
+		if aerr == nil {
+			rel, rerr := filepath.Rel(backupsDir, absTarget)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || !strings.EqualFold(filepath.Ext(absTarget), ".db") {
+				return store.BackupSnapshot{}, fmt.Errorf("备份文件路径越界，已拒绝删除")
+			}
+			if rmErr := os.Remove(absTarget); rmErr != nil && !os.IsNotExist(rmErr) {
+				return store.BackupSnapshot{}, rmErr
+			}
+		}
+	}
+	deleted, err := s.DB.DeleteBackupByID(id)
+	if err != nil {
+		return store.BackupSnapshot{}, err
+	}
+	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "备份与系统", "删除了备份快照「"+id+"」", "backup.delete", nil)
+	return deleted, nil
+}
+
+func (s *Server) handleBackupByID(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/v2/backups/")
+	if id == "" || strings.Contains(id, "/") {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到备份快照路由"})
+		return
+	}
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	deleted, err := s.deleteBackupByID("我", "human", id)
+	if err != nil {
+		if strings.Contains(err.Error(), "越界") || strings.Contains(err.Error(), "非法") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted.ID})
 }
 
 func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {

@@ -22,19 +22,19 @@ func clonePlugins(src map[string]ResolvedPlugin) map[string]ResolvedPlugin {
 	return out
 }
 
-func resolveNodeEndpoint(ep *store.WorkflowEndpoint, prev *store.WorkflowEndpoint, fallbackID, fallbackPath string) (string, string) {
+func resolveNodeEndpoint(ep *store.WorkflowEndpoint, prev *store.WorkflowEndpoint, fallbackID, fallbackPath string) (string, string, bool) {
 	if ep != nil {
 		if ep.Mode == "prev" && prev != nil && prev.StorageID != "" {
-			return prev.StorageID, cleanSlashPath(prev.Path)
+			return prev.StorageID, cleanSlashPath(prev.Path), true
 		}
 		if ep.StorageID != "" {
-			return ep.StorageID, cleanSlashPath(ep.Path)
+			return ep.StorageID, cleanSlashPath(ep.Path), false
 		}
 	}
 	if prev != nil && prev.StorageID != "" {
-		return prev.StorageID, cleanSlashPath(prev.Path)
+		return prev.StorageID, cleanSlashPath(prev.Path), true
 	}
-	return fallbackID, cleanSlashPath(fallbackPath)
+	return fallbackID, cleanSlashPath(fallbackPath), false
 }
 
 func cleanSlashPath(p string) string {
@@ -215,20 +215,37 @@ func (r *Runner) executeWorkflowV2(
 		var sidecarCfg, coverCfg, cleanupCfg map[string]any
 		hasSidecar, hasCover, hasCleanup := false, false, false
 
+		mergePluginCfg := func(baseCfg, modCfg map[string]any) map[string]any {
+			out := cloneMap(baseCfg)
+			for k, v := range modCfg {
+				if v != nil {
+					out[k] = v
+				}
+			}
+			return out
+		}
+		applyModPlugin := func(id string, mod store.WorkflowModifier, lockWhenGloballyOff bool) {
+			cur, hasCur := basePlugins[id]
+			en := mod.Enabled
+			if lockWhenGloballyOff && hasCur && !cur.Enabled {
+				en = false
+			}
+			nodePlugins[id] = ResolvedPlugin{ID: id, Enabled: en, Config: mergePluginCfg(cur.Config, mod.Config)}
+		}
 		for _, mod := range node.Modifiers {
 			switch mod.Type {
 			case "filename_fix":
-				nodePlugins["ext_clean"] = ResolvedPlugin{ID: "ext_clean", Enabled: mod.Enabled, Config: mod.Config}
+				applyModPlugin("ext_clean", mod, false)
 			case "strm_rename":
-				nodePlugins["ext_name"] = ResolvedPlugin{ID: "ext_name", Enabled: mod.Enabled, Config: mod.Config}
+				applyModPlugin("ext_name", mod, false)
 			case "strm_rewrite":
-				nodePlugins["ext_rewrite"] = ResolvedPlugin{ID: "ext_rewrite", Enabled: mod.Enabled, Config: mod.Config}
+				applyModPlugin("ext_rewrite", mod, true)
 			case "iso_compat":
-				nodePlugins["ext_iso"] = ResolvedPlugin{ID: "ext_iso", Enabled: mod.Enabled, Config: mod.Config}
+				applyModPlugin("ext_iso", mod, false)
 			case "keyword_filter":
-				nodePlugins["ext_skip"] = ResolvedPlugin{ID: "ext_skip", Enabled: mod.Enabled, Config: mod.Config}
+				applyModPlugin("ext_skip", mod, false)
 			case "rate_limit":
-				nodePlugins["ext_delay"] = ResolvedPlugin{ID: "ext_delay", Enabled: mod.Enabled, Config: mod.Config}
+				applyModPlugin("ext_delay", mod, false)
 			case "sidecar_sync":
 				if mod.Enabled {
 					hasSidecar = true
@@ -236,8 +253,12 @@ func (r *Runner) executeWorkflowV2(
 				}
 			case "cover_extract":
 				if mod.Enabled {
-					hasCover = true
-					coverCfg = mod.Config
+					if cur, hasCur := basePlugins["ext_thumb"]; hasCur && !cur.Enabled {
+						nodePlugins["ext_thumb"] = ResolvedPlugin{ID: "ext_thumb", Enabled: false, Config: cur.Config}
+					} else {
+						hasCover = true
+						coverCfg = mod.Config
+					}
 				} else {
 					nodePlugins["ext_thumb"] = ResolvedPlugin{ID: "ext_thumb", Enabled: false}
 				}
@@ -283,15 +304,15 @@ func (r *Runner) executeWorkflowV2(
 		case "file_sync":
 			updateStep("backup")
 			executedLabels = append(executedLabels, "文件同步")
-			inID, baseInPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
+			inID, baseInPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
 			outFallbackID, outFallbackPath := p.DstStorage, p.DstPath
 			if p.MidStorage != "" {
 				outFallbackID, outFallbackPath = p.MidStorage, p.MidPath
 			}
-			outID, outPath := resolveNodeEndpoint(node.Output, nil, outFallbackID, outFallbackPath)
+			outID, outPath, _ := resolveNodeEndpoint(node.Output, nil, outFallbackID, outFallbackPath)
 			inPath := baseInPath
 			if subpath != "" {
-				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
+				if !inFromPrev {
 					inPath = joinSubpath(baseInPath, subpath)
 				}
 				if node.Output == nil || node.Output.Mode != "prev" {
@@ -390,6 +411,9 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						if !shouldSync {
+							if !seen && ifMissing {
+								_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, f.SizeByte, f.MtimeNs, "", "SYNCED")
+							}
 							resMu.Lock()
 							skipCnt++
 							resMu.Unlock()
@@ -433,7 +457,14 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						if !done && !blockedLink {
-							for attempt := 0; attempt <= maxRetries; attempt++ {
+							shouldOv := forceOv || ifSizeDiff || ifNewer
+							if !shouldOv {
+								if _, serr := dstDrv.Stat(ctx, dstRel); serr == nil {
+									skippedExisting = true
+									done = true
+								}
+							}
+							for attempt := 0; !done && attempt <= maxRetries; attempt++ {
 								if ctx.Err() != nil {
 									lastErr = ctx.Err()
 									break
@@ -444,16 +475,6 @@ func (r *Runner) executeWorkflowV2(
 								} else {
 									if fileSize <= 0 {
 										fileSize = f.SizeByte
-									}
-									shouldOv := forceOv || ifSizeDiff || ifNewer
-									if !shouldOv {
-										if _, serr := dstDrv.Stat(ctx, dstRel); serr == nil {
-											_ = rc.Close()
-											skippedExisting = true
-											done = true
-											lastErr = nil
-											break
-										}
 									}
 									_, werr := dstDrv.WriteStream(ctx, dstRel, fileSize, rc, shouldOv)
 									_ = rc.Close()
@@ -477,6 +498,9 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						if skippedExisting {
+							if !seen {
+								_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
+							}
 							resMu.Lock()
 							skipCnt++
 							resMu.Unlock()
@@ -490,7 +514,11 @@ func (r *Runner) executeWorkflowV2(
 							resMu.Unlock()
 							continue
 						}
-						_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, sz, f.MtimeNs, localHash, "SYNCED")
+						stateSize := f.SizeByte
+						if stateSize <= 0 {
+							stateSize = sz
+						}
+						_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, stateSize, f.MtimeNs, localHash, "SYNCED")
 						if hasCleanup && srcSt.DriverType == "local" {
 							if writeMode == "symlink" {
 								r.log(rec.ID, p.ID, p.Name, "warn", "软链接模式下已跳过源盘延迟清理入队："+f.Name)
@@ -556,12 +584,12 @@ func (r *Runner) executeWorkflowV2(
 		case "strm_gen":
 			updateStep("strm")
 			executedLabels = append(executedLabels, "STRM 生成")
-			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
-			outID, baseOutPath := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
+			inID, inPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
+			outID, baseOutPath, _ := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
 			outPath := baseOutPath
 			scopePrefix := ""
 			if subpath != "" {
-				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
+				if !inFromPrev {
 					inPath = joinSubpath(inPath, subpath)
 				}
 				if node.Output == nil || node.Output.Mode != "prev" {
@@ -596,13 +624,21 @@ func (r *Runner) executeWorkflowV2(
 			}
 			// Isolate per-node customBase/overrideServer so multiple strm_gen nodes never leak values across each other.
 			if rawCB, exists := node.Config["customBase"]; exists {
-				runP.Strm.CustomBase = strings.TrimSpace(fmt.Sprint(rawCB))
-			} else if len(wf.Nodes) > 1 {
+				if rawCB == nil {
+					runP.Strm.CustomBase = ""
+				} else {
+					runP.Strm.CustomBase = strings.TrimSpace(fmt.Sprint(rawCB))
+				}
+			} else if strmNodeCount > 1 {
 				runP.Strm.CustomBase = ""
 			}
 			if rawOS, exists := node.Config["overrideServer"]; exists {
-				runP.Strm.OverrideServer = strings.TrimSpace(fmt.Sprint(rawOS))
-			} else if len(wf.Nodes) > 1 {
+				if rawOS == nil {
+					runP.Strm.OverrideServer = ""
+				} else {
+					runP.Strm.OverrideServer = strings.TrimSpace(fmt.Sprint(rawOS))
+				}
+			} else if strmNodeCount > 1 {
 				runP.Strm.OverrideServer = ""
 			}
 			if st := cfgStr(node.Config, "structure", ""); st != "" {
@@ -644,14 +680,17 @@ func (r *Runner) executeWorkflowV2(
 					if *overrides.Incremental {
 						runP.Strm.UpdateMode = "incremental"
 						runP.Strm.SyncDeleteCloud = false
-					} else {
+					} else if runP.Strm.UpdateMode != "incremental" {
+						// Never let external webhook overrides downgrade an incremental task into destructive sync-delete mode.
 						runP.Strm.UpdateMode = "sync"
 						runP.Strm.SyncDeleteCloud = true
 					}
 				}
 				if overrides.KeepLocalAsset != nil {
-					runP.Strm.KeepLocalAsset = *overrides.KeepLocalAsset
-					runP.Strm.KeepLocal = *overrides.KeepLocalAsset
+					if *overrides.KeepLocalAsset {
+						runP.Strm.KeepLocalAsset = true
+						runP.Strm.KeepLocal = true
+					}
 				}
 				if overrides.URLEncode != nil {
 					runP.Strm.URLEncode = *overrides.URLEncode
@@ -714,13 +753,13 @@ func (r *Runner) executeWorkflowV2(
 		case "metadata_scrape":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "自动刮削")
-			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
-			outID, outPath := resolveNodeEndpoint(node.Output, prevOut, p.DstStorage, p.DstPath)
+			inID, inPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
+			outID, outPath, outFromPrev := resolveNodeEndpoint(node.Output, prevOut, p.DstStorage, p.DstPath)
 			if subpath != "" {
-				if node.Input == nil || node.Input.Mode != "prev" || prevOut == nil {
+				if !inFromPrev {
 					inPath = joinSubpath(inPath, subpath)
 				}
-				if node.Output == nil || node.Output.Mode != "prev" || prevOut == nil {
+				if !outFromPrev {
 					outPath = joinSubpath(outPath, subpath)
 				}
 			}
@@ -767,8 +806,8 @@ func (r *Runner) executeWorkflowV2(
 		case "metadata_complete":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "刮削补全")
-			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
-			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
+			inID, inPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
+			if subpath != "" && !inFromPrev {
 				inPath = joinSubpath(inPath, subpath)
 			}
 			_, dstDrv, ok := openVerifiedStorage(inID, "刮削补全", true)
@@ -788,7 +827,7 @@ func (r *Runner) executeWorkflowV2(
 			if strings.TrimSpace(cfgStr(mergedCfg, "source", "")) == "" {
 				mergedCfg["source"] = "tmdb"
 			}
-			filled, skipped, failed := RunMetadataCompleteWithFilter(ctx, r.db, dstDrv, inPath, sys, mergedCfg, p.Filter, nodePlugins["ext_skip"], nil)
+			filled, skipped, failed := RunMetadataCompleteWithFilter(ctx, r.db, dstDrv, inPath, sys, mergedCfg, nodeP.Filter, nodePlugins["ext_skip"], nil)
 			rec.OK += filled
 			rec.Skip += skipped
 			rec.Fail += failed
@@ -804,8 +843,8 @@ func (r *Runner) executeWorkflowV2(
 		case "metadata_zh":
 			updateStep("metadata")
 			executedLabels = append(executedLabels, "元数据汉化")
-			inID, inPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
-			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
+			inID, inPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
+			if subpath != "" && !inFromPrev {
 				inPath = joinSubpath(inPath, subpath)
 			}
 			_, dstDrv, ok := openVerifiedStorage(inID, "元数据汉化", true)
@@ -822,7 +861,7 @@ func (r *Runner) executeWorkflowV2(
 			for k, v := range node.Config {
 				mergedCfg[k] = v
 			}
-			updated, skipped, failed := RunMetadataZhWithDBFiltered(ctx, r.db, dstDrv, inPath, sys, mergedCfg, p.Filter, nodePlugins["ext_skip"], nil)
+			updated, skipped, failed := RunMetadataZhWithDBFiltered(ctx, r.db, dstDrv, inPath, sys, mergedCfg, nodeP.Filter, nodePlugins["ext_skip"], nil)
 			rec.OK += updated
 			rec.Skip += skipped
 			rec.Fail += failed
@@ -847,8 +886,8 @@ func (r *Runner) executeWorkflowV2(
 				r.log(rec.ID, p.ID, p.Name, "info", fmt.Sprintf("[节点 %d · 自动刷新] 本轮无新增或变更文件，已跳过媒体库刷新", idx+1))
 				continue
 			}
-			refreshStorageID, refreshPath := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
-			if subpath != "" && (node.Input == nil || node.Input.Mode != "prev" || prevOut == nil) {
+			refreshStorageID, refreshPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.DstStorage, p.DstPath)
+			if subpath != "" && !inFromPrev {
 				refreshPath = joinSubpath(refreshPath, subpath)
 			}
 			// Convert storage-relative path to media-server-visible path (PathMappings reverse lookup or local RootPath).

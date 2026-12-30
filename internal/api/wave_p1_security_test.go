@@ -25,6 +25,7 @@ func TestWaveP1SecurityAndAPIGuards(t *testing.T) {
 	defer db.Close()
 
 	_, _ = db.SaveStorage(store.Storage{ID: "st_loc", Name: "本地", DriverType: "local", RootPath: dir, Enabled: true})
+	_, _ = db.SaveStorage(store.Storage{ID: "st_pan123", Name: "123云盘", DriverType: "pan123", Enabled: true})
 	_, _ = db.SaveStorage(store.Storage{ID: "st_dav", Name: "DAV", DriverType: "webdav", Enabled: true, Config: store.StorageConfig{Host: "https://dav.example.com", PublicURL: "https://pub.example.com"}})
 	srv := NewServer(db, dir, nil)
 	h := srv.Handler()
@@ -63,7 +64,7 @@ func TestWaveP1SecurityAndAPIGuards(t *testing.T) {
 	}
 
 	// 4. sub.create blocks AI overwrite and strips runtime fields on create.
-	resSub, err := srv.Bus.Call(context.Background(), humanAll, "sub.create", json.RawMessage(`{"id":"sub_p1","title":"测试剧","primaryStorageId":"st_loc","primaryDstPath":"/tv","status":"completed","windowState":"COMPLETED","lackEpisode":99,"currentPriority":888}`))
+	resSub, err := srv.Bus.Call(context.Background(), humanAll, "sub.create", json.RawMessage(`{"id":"sub_p1","title":"测试剧","primaryStorageId":"st_pan123","primaryDstPath":"/tv","status":"completed","windowState":"COMPLETED","lackEpisode":99,"currentPriority":888}`))
 	if err != nil {
 		t.Fatalf("human sub.create failed: %v", err)
 	}
@@ -71,7 +72,7 @@ func TestWaveP1SecurityAndAPIGuards(t *testing.T) {
 	if subObj.WindowState == "COMPLETED" || subObj.LackEpisode == 99 || subObj.CurrentPriority == 888 {
 		t.Fatalf("expected runtime fields stripped on create, got %+v", subObj)
 	}
-	if _, err := srv.Bus.Call(context.Background(), aiAll, "sub.create", json.RawMessage(`{"id":"sub_p1","title":"覆写","primaryStorageId":"st_loc","primaryDstPath":"/tv"}`)); err == nil {
+	if _, err := srv.Bus.Call(context.Background(), aiAll, "sub.create", json.RawMessage(`{"id":"sub_p1","title":"覆写","primaryStorageId":"st_pan123","primaryDstPath":"/tv"}`)); err == nil {
 		t.Fatal("expected AI sub.create overwrite rejected")
 	}
 

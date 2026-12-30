@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1155,6 +1156,10 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 			p.Config["aiBaseUrl"] = sys.MetaAIBaseURL
 			p.Config["aiModel"] = sys.MetaAIModel
 			p.Config["aiApiKey"] = sys.MetaAIAPIKey
+		} else if p.ID == "ext_src_tg" {
+			p.Config["tgBridgeUrl"] = sys.TgBridgeURL
+			p.Config["tgBridgeToken"] = sys.TgBridgeToken
+			p.Config["tgIngestSecret"] = sys.TgIngestSecret
 		}
 		p.Fields = buildPluginFields(p.ID, p.Config)
 		out = append(out, p)
@@ -1173,12 +1178,12 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 		}
 	case "ext_scrape":
 		return []PluginField{
-			{Key: "source", Label: "默认识别源（tmdb / bangumi / hybrid）", Val: strDefault(cfg["source"], "tmdb")},
+			{Key: "source", Label: "默认识别源（tmdb / douban / bangumi / hybrid）", Val: strDefault(cfg["source"], "tmdb")},
 			{Key: "lang", Label: "默认匹配语言", Val: strDefault(cfg["lang"], "zh-CN")},
 			{Key: "tmdbApiKey", Label: "TMDB API 密钥", Val: strDefault(cfg["tmdbApiKey"], "")},
 			{Key: "bangumiToken", Label: "Bangumi 访问令牌（可选）", Val: strDefault(cfg["bangumiToken"], "")},
 			{Key: "fanartApiKey", Label: "Fanart.tv API 密钥（可选，增强 ClearLogo/Banner）", Val: strDefault(cfg["fanartApiKey"], "")},
-			{Key: "proxyUrl", Label: "网络代理地址（国内访问 TMDB 建议配置）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "proxyUrl", Label: "全局网络代理地址（与设置 → 常规同步）", Val: strDefault(cfg["proxyUrl"], "")},
 			{Key: "imageQuality", Label: "图片清晰度档位（original 原图 / balanced 均衡）", Val: strDefault(cfg["imageQuality"], "original")},
 			{Key: "writeNfo", Label: "默认写入标准全字段 NFO 文件", Type: "bool", Val: boolDefault(cfg["writeNfo"], true)},
 			{Key: "downloadPoster", Label: "下载海报（poster.jpg）", Type: "bool", Val: boolDefault(cfg["downloadPoster"], true)},
@@ -1275,12 +1280,71 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "host", Label: "飞牛影视地址（留空使用媒体服务器配置）", Val: strDefault(cfg["host"], "")},
 			{Key: "token", Label: "访问令牌（可选）", Val: strDefault(cfg["token"], "")},
 		}
+	case "ext_src_tg":
+		return []PluginField{
+			{Key: "mode", Label: "检索模式（public_web 公开直连 / bridge 外置桥接）", Val: strDefault(cfg["mode"], "public_web")},
+			{Key: "baseUrl", Label: "公开频道预览地址", Val: strDefault(cfg["baseUrl"], "https://t.me/s")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "monitorEnabled", Label: "开启公开频道定时增量监控", Type: "bool", Val: boolDefault(cfg["monitorEnabled"], true)},
+			{Key: "monitorIntervalMin", Label: "增量巡检间隔（分钟）", Val: strDefault(cfg["monitorIntervalMin"], "15")},
+			{Key: "requestTimeoutSec", Label: "单频道请求超时（秒）", Val: strDefault(cfg["requestTimeoutSec"], "10")},
+			{Key: "maxPages", Label: "单次翻页深度（1–3）", Val: strDefault(cfg["maxPages"], "1")},
+			{Key: "tgBridgeUrl", Label: "外置桥接地址（bridge 模式）", Val: strDefault(cfg["tgBridgeUrl"], "")},
+			{Key: "tgBridgeToken", Label: "外置桥接密钥（bridge 模式）", Val: strDefault(cfg["tgBridgeToken"], "")},
+			{Key: "tgIngestSecret", Label: "外部推送密钥（可选）", Val: strDefault(cfg["tgIngestSecret"], "")},
+		}
+	case "ext_src_gying":
+		return []PluginField{
+			{Key: "baseUrl", Label: "观影站点地址", Val: strDefault(cfg["baseUrl"], "https://www.xn--wcv59z.com")},
+			{Key: "username", Label: "账号用户名（支持 PoW 自动登录）", Val: strDefault(cfg["username"], "")},
+			{Key: "password", Label: "账号密码", Val: strDefault(cfg["password"], "")},
+			{Key: "cookie", Label: "登录 Cookie（可选，填账密后自动获取）", Val: strDefault(cfg["cookie"], "")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},
+			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "6")},
+		}
+	case "ext_src_aipan":
+		return buildSitePluginFields(cfg, "https://www.aipan.me", false, "2", "8")
+	case "ext_src_jikepan":
+		return buildSitePluginFields(cfg, "https://api.jikepan.xyz", false, "2", "10")
+	case "ext_src_pansearch":
+		return buildSitePluginFields(cfg, "https://www.pansearch.me", true, "2", "10")
+	case "ext_src_hunhepan":
+		return buildSitePluginFields(cfg, "https://hunhepan.com", false, "2", "10")
+	case "ext_src_btbtlb":
+		return buildSitePluginFields(cfg, "https://www.btbtlb.com", false, "3", "6")
+	case "ext_src_seedhub":
+		return []PluginField{
+			{Key: "baseUrl", Label: "SeedHub 站点地址", Val: strDefault(cfg["baseUrl"], "https://sidhub.cc")},
+			{Key: "cookie", Label: "访问 Cookie（可选，遇 Cloudflare 验证时粘贴）", Val: strDefault(cfg["cookie"], "")},
+			{Key: "userAgent", Label: "自定义 User-Agent（可选，建议与浏览器一致）", Val: strDefault(cfg["userAgent"], "")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},
+			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "6")},
+		}
+	case "ext_src_erxiao":
+		return buildSitePluginFields(cfg, "https://www.2xiaopan.one", false, "3", "6")
+	case "ext_src_nyaa":
+		return buildSitePluginFields(cfg, "https://nyaa.si", true, "3", "12")
 	default:
 		out := make([]PluginField, 0, len(cfg))
 		for k, v := range cfg {
 			out = append(out, PluginField{Key: k, Label: k, Val: v})
 		}
 		return out
+	}
+}
+
+func buildSitePluginFields(cfg map[string]any, defURL string, defProxy bool, defInterval, defMax string) []PluginField {
+	return []PluginField{
+		{Key: "baseUrl", Label: "站点地址", Val: strDefault(cfg["baseUrl"], defURL)},
+		{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], defProxy)},
+		{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+		{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], defInterval)},
+		{Key: "maxResults", Label: "单次最多返回条目数", Val: strDefault(cfg["maxResults"], defMax)},
 	}
 }
 
@@ -1308,6 +1372,15 @@ func boolDefault(v any, def bool) bool {
 	return def
 }
 
+func sameURLOrigin(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return strings.EqualFold(strings.TrimRight(strings.TrimSpace(a), "/"), strings.TrimRight(strings.TrimSpace(b), "/"))
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
+
 func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -1316,57 +1389,111 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	// Never keep stale plaintext secret copies in plugins.config_json to prevent rollback overwrites.
 	var newTmdbKey, newBangumiTok, newFanartKey, newLang, newProxy string
 	var newAIBase, newAIKey, newAIModel string
+	var newTgBridgeURL, newTgBridgeTok, newTgIngestSec string
+	hasTgBridgeURL := false
 	hasProxyField := false
 	hasAIBase, hasAIModel := false, false
 	if id == "ext_scrape" {
-		newTmdbKey = strings.TrimSpace(strDefault(cfg["tmdbApiKey"], ""))
-		newBangumiTok = strings.TrimSpace(strDefault(cfg["bangumiToken"], ""))
-		newFanartKey = strings.TrimSpace(strDefault(cfg["fanartApiKey"], ""))
-		newLang = strings.TrimSpace(strDefault(cfg["lang"], ""))
-		if rawProxy, ok := cfg["proxyUrl"]; ok {
-			if s, isStr := rawProxy.(string); isStr {
-				hasProxyField = true
-				newProxy = strings.TrimSpace(s)
-			}
-		}
 		clean := make(map[string]any, len(cfg))
 		for k, v := range cfg {
-			if k == "tmdbApiKey" || k == "bangumiToken" || k == "fanartApiKey" || k == "proxyUrl" {
-				continue
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "tmdbapikey", "tmdb_api_key":
+				newTmdbKey = strings.TrimSpace(strDefault(v, ""))
+			case "bangumitoken", "bangumi_token":
+				newBangumiTok = strings.TrimSpace(strDefault(v, ""))
+			case "fanartapikey", "fanart_api_key":
+				newFanartKey = strings.TrimSpace(strDefault(v, ""))
+			case "lang":
+				newLang = strings.TrimSpace(strDefault(v, ""))
+				clean[k] = v
+			case "proxyurl", "proxy_url":
+				if s, isStr := v.(string); isStr {
+					hasProxyField = true
+					newProxy = strings.TrimSpace(s)
+				}
+			default:
+				clean[k] = v
 			}
-			clean[k] = v
 		}
 		cfg = clean
 	} else if id == "ext_zh" {
-		newAIKey = strings.TrimSpace(strDefault(cfg["aiApiKey"], ""))
-		if rawAIBase, ok := cfg["aiBaseUrl"]; ok {
-			if s, isStr := rawAIBase.(string); isStr {
-				hasAIBase = true
-				newAIBase = strings.TrimSpace(s)
-			}
-		}
-		if rawAIModel, ok := cfg["aiModel"]; ok {
-			if s, isStr := rawAIModel.(string); isStr {
-				hasAIModel = true
-				newAIModel = strings.TrimSpace(s)
-			}
-		}
 		clean := make(map[string]any, len(cfg))
 		for k, v := range cfg {
-			if k == "aiApiKey" {
-				continue
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "aiapikey", "ai_api_key", "metaaiapikey", "meta_ai_api_key":
+				newAIKey = strings.TrimSpace(strDefault(v, ""))
+			case "aibaseurl", "ai_base_url", "metaaibaseurl", "meta_ai_base_url":
+				if s, isStr := v.(string); isStr {
+					hasAIBase = true
+					newAIBase = strings.TrimSpace(s)
+				}
+			case "aimodel", "ai_model", "metaaimodel", "meta_ai_model":
+				if s, isStr := v.(string); isStr {
+					hasAIModel = true
+					newAIModel = strings.TrimSpace(s)
+				}
+				clean[k] = v
+			default:
+				clean[k] = v
 			}
-			clean[k] = v
+		}
+		cfg = clean
+	} else if id == "ext_src_tg" {
+		clean := make(map[string]any, len(cfg))
+		for k, v := range cfg {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "tgbridgetoken", "tg_bridge_token":
+				newTgBridgeTok = strings.TrimSpace(strDefault(v, ""))
+			case "tgingestsecret", "tg_ingest_secret":
+				newTgIngestSec = strings.TrimSpace(strDefault(v, ""))
+			case "tgbridgeurl", "tg_bridge_url":
+				if s, isStr := v.(string); isStr {
+					hasTgBridgeURL = true
+					newTgBridgeURL = strings.TrimSpace(s)
+				}
+			default:
+				clean[k] = v
+			}
 		}
 		cfg = clean
 	}
 	return d.withTx(func(txd *DB) error {
 		var prevRaw string
+		var prev map[string]any
 		if err := txd.conn().QueryRow(`SELECT config_json FROM plugins WHERE id=?`, id).Scan(&prevRaw); err == nil && prevRaw != "" {
-			var prev map[string]any
-			if json.Unmarshal([]byte(prevRaw), &prev) == nil {
-				cfg = MergeExtraSecrets(prev, cfg)
+			_ = json.Unmarshal([]byte(prevRaw), &prev)
+		}
+		clearCookie := false
+		if v, ok := cfg["clearCookie"]; ok {
+			if b, isBool := v.(bool); isBool && b {
+				clearCookie = true
 			}
+			delete(cfg, "clearCookie")
+		}
+		if rawCk, ok := cfg["cookie"].(string); ok && strings.TrimSpace(rawCk) == "__CLEAR__" {
+			clearCookie = true
+			cfg["cookie"] = ""
+		}
+		incomingNonEmptyCookie := false
+		if rawCk, ok := cfg["cookie"].(string); ok && strings.TrimSpace(rawCk) != "" && !isRedactedPlaceholder(rawCk) {
+			incomingNonEmptyCookie = true
+		}
+		if strings.HasPrefix(id, "ext_src_") && prev != nil && !incomingNonEmptyCookie {
+			if newBase, ok := cfg["baseUrl"].(string); ok && strings.TrimSpace(newBase) != "" {
+				oldBase := strDefault(prev["baseUrl"], "")
+				if oldBase != "" && !sameURLOrigin(oldBase, newBase) {
+					clearCookie = true
+				}
+			}
+		}
+		if prev != nil {
+			cfg = MergeExtraSecrets(prev, cfg)
+		}
+		if clearCookie {
+			cfg["cookie"] = ""
 		}
 		raw, err := json.Marshal(cfg)
 		if err != nil {
@@ -1396,8 +1523,12 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 			if newLang != "" {
 				sys.TmdbLang = newLang
 			}
-			if hasProxyField && !shouldPreserveURL(sys.ProxyURL, newProxy) && !strings.Contains(strings.ToLower(newProxy), "<redacted>") && !strings.Contains(strings.ToLower(newProxy), "[redacted") {
-				sys.ProxyURL = newProxy
+			if hasProxyField && !shouldPreserveURL(sys.ProxyURL, newProxy) && !containsRedactedURLMarker(newProxy) {
+				cleanProxy, verr := ValidateProxyURL(newProxy)
+				if verr != nil {
+					return verr
+				}
+				sys.ProxyURL = cleanProxy
 			}
 			if serr := txd.SaveSystemSettings(sys); serr != nil {
 				return serr
@@ -1412,12 +1543,35 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 				sys.MetaAIAPIKey = newAIKey
 				dirty = true
 			}
-			if hasAIBase && !shouldPreserveURL(sys.MetaAIBaseURL, newAIBase) && !strings.Contains(strings.ToLower(newAIBase), "<redacted>") && !strings.Contains(strings.ToLower(newAIBase), "[redacted") {
+			if hasAIBase && !shouldPreserveURL(sys.MetaAIBaseURL, newAIBase) && !containsRedactedURLMarker(newAIBase) {
 				sys.MetaAIBaseURL = newAIBase
 				dirty = true
 			}
 			if hasAIModel {
 				sys.MetaAIModel = newAIModel
+				dirty = true
+			}
+			if dirty {
+				if serr := txd.SaveSystemSettings(sys); serr != nil {
+					return serr
+				}
+			}
+		} else if id == "ext_src_tg" {
+			sys, serr := txd.GetSystemSettings()
+			if serr != nil {
+				return serr
+			}
+			dirty := false
+			if hasTgBridgeURL && !shouldPreserveURL(sys.TgBridgeURL, newTgBridgeURL) && !containsRedactedURLMarker(newTgBridgeURL) {
+				sys.TgBridgeURL = newTgBridgeURL
+				dirty = true
+			}
+			if newTgBridgeTok != "" && !isRedactedPlaceholder(newTgBridgeTok) {
+				sys.TgBridgeToken = newTgBridgeTok
+				dirty = true
+			}
+			if newTgIngestSec != "" && !isRedactedPlaceholder(newTgIngestSec) {
+				sys.TgIngestSecret = newTgIngestSec
 				dirty = true
 			}
 			if dirty {
@@ -1547,32 +1701,78 @@ func (d *DB) GetMediaAssetStats() (map[string]int, error) {
 	return stats, rows.Err()
 }
 
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+func escapeSQLiteLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
 func (d *DB) ListMediaAssets(stateFilter, query string) ([]MediaAsset, error) {
 	var rows *sql.Rows
 	var err error
 	q := strings.TrimSpace(query)
 	if q != "" {
-		safeQ := `"` + strings.ReplaceAll(q, `"`, `""`) + `"*`
-		if stateFilter != "" && stateFilter != "ALL" {
-			rows, err = d.sql.Query(
-				`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
-				 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
-				 WHERE media_assets_fts MATCH ? AND m.state=? ORDER BY m.title ASC LIMIT 200`,
-				safeQ, stateFilter,
-			)
-		} else {
-			rows, err = d.sql.Query(
-				`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
-				 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
-				 WHERE media_assets_fts MATCH ? ORDER BY CASE m.state
+		runLike := func() (*sql.Rows, error) {
+			pat := "%" + escapeSQLiteLike(q) + "%"
+			if stateFilter != "" && stateFilter != "ALL" {
+				return d.sql.Query(
+					`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
+					 FROM media_assets
+					 WHERE state=? AND (title LIKE ? ESCAPE '\' OR original_title LIKE ? ESCAPE '\' OR local_path LIKE ? ESCAPE '\')
+					 ORDER BY title ASC LIMIT 200`,
+					stateFilter, pat, pat, pat,
+				)
+			}
+			return d.sql.Query(
+				`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
+				 FROM media_assets
+				 WHERE title LIKE ? ESCAPE '\' OR original_title LIKE ? ESCAPE '\' OR local_path LIKE ? ESCAPE '\'
+				 ORDER BY CASE state
 				   WHEN 'DEAD_LINK' THEN 1
 				   WHEN 'MISSING' THEN 2
 				   WHEN 'DUPLICATE' THEN 3
 				   WHEN 'UNMATCHED' THEN 4
 				   ELSE 5
-				 END, m.title ASC LIMIT 200`,
-				safeQ,
+				 END, title ASC LIMIT 200`,
+				pat, pat, pat,
 			)
+		}
+		if hasNonASCII(q) {
+			rows, err = runLike()
+		} else {
+			safeQ := `"` + strings.ReplaceAll(q, `"`, `""`) + `"*`
+			if stateFilter != "" && stateFilter != "ALL" {
+				rows, err = d.sql.Query(
+					`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
+					 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
+					 WHERE media_assets_fts MATCH ? AND m.state=? ORDER BY m.title ASC LIMIT 200`,
+					safeQ, stateFilter,
+				)
+			} else {
+				rows, err = d.sql.Query(
+					`SELECT m.id,m.media_type,m.title,m.original_title,m.year,m.season_num,m.episode_num,m.quality,m.local_path,m.strm_target,m.state,m.detail,m.updated_at
+					 FROM media_assets m JOIN media_assets_fts f ON m.rowid = f.rowid
+					 WHERE media_assets_fts MATCH ? ORDER BY CASE m.state
+					   WHEN 'DEAD_LINK' THEN 1
+					   WHEN 'MISSING' THEN 2
+					   WHEN 'DUPLICATE' THEN 3
+					   WHEN 'UNMATCHED' THEN 4
+					   ELSE 5
+					 END, m.title ASC LIMIT 200`,
+					safeQ,
+				)
+			}
+			if err != nil {
+				rows, err = runLike()
+			}
 		}
 	} else if stateFilter != "" && stateFilter != "ALL" {
 		rows, err = d.sql.Query(
@@ -1866,12 +2066,18 @@ func (d *DB) GetUndoByAuditID(auditID string) (UndoEntry, error) {
 }
 
 func (d *DB) MarkAuditUndone(auditID, undoID string) error {
+	return d.MarkAuditUndoneWithActor(auditID, undoID, "", "")
+}
+
+func (d *DB) MarkAuditUndoneWithActor(auditID, undoID, actor, actorKind string) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := nowISO()
+	var origAction string
+	_ = tx.QueryRow(`SELECT action FROM audit_logs WHERE id=?`, auditID).Scan(&origAction)
 	if _, err := tx.Exec(`UPDATE audit_logs SET undone=1 WHERE id=?`, auditID); err != nil {
 		return err
 	}
@@ -1881,6 +2087,20 @@ func (d *DB) MarkAuditUndone(auditID, undoID string) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("该操作已撤销，无需重复操作")
+	}
+	if strings.TrimSpace(actor) != "" {
+		if strings.TrimSpace(actorKind) == "" {
+			actorKind = "human"
+		}
+		aid := "au_" + randomHex(5)
+		desc := "撤销了操作"
+		if origAction != "" {
+			desc = "撤销了操作：" + origAction
+		}
+		_, _ = tx.Exec(
+			`INSERT INTO audit_logs(id,actor,actor_kind,scope,action,undo_id,undone,created_at) VALUES(?,?,?,?,?,?,0,?)`,
+			aid, actor, actorKind, "操作撤销", desc, "", now,
+		)
 	}
 	return tx.Commit()
 }
@@ -1895,11 +2115,6 @@ func (d *DB) PruneOldRecords() {
 	auditCutoff := now.AddDate(0, 0, -90).Format(time.RFC3339)
 	undoPayloadCutoff := now.AddDate(0, 0, -7).Format(time.RFC3339)
 
-	execLogged := func(label, query string, args ...any) {
-		if _, err := d.sql.Exec(query, args...); err != nil {
-			log.Printf("[store] PruneOldRecords 裁剪失败 (%s): %v", label, err)
-		}
-	}
 	deleteBatched := func(label, query string, args ...any) {
 		for i := 0; i < 20; i++ {
 			res, err := d.sql.Exec(query, args...)
@@ -1919,14 +2134,14 @@ func (d *DB) PruneOldRecords() {
 	deleteBatched("deletion_queue", `DELETE FROM deletion_queue WHERE id IN (SELECT id FROM deletion_queue WHERE status IN ('deleted','dismissed') AND updated_at < ? LIMIT 1000)`, queueCutoff)
 	deleteBatched("subscription_candidates", `DELETE FROM subscription_candidates WHERE id IN (SELECT id FROM subscription_candidates WHERE status IN ('executed','rejected','failed') AND updated_at < ? LIMIT 1000)`, queueCutoff)
 	deleteBatched("subscription_offline_jobs", `DELETE FROM subscription_offline_jobs WHERE id IN (SELECT id FROM subscription_offline_jobs WHERE status IN ('completed','failed','cancelled','archived') AND updated_at < ? LIMIT 1000)`, queueCutoff)
-	execLogged("subscription_history", `DELETE FROM subscription_history WHERE id NOT IN (SELECT id FROM subscription_history ORDER BY completed_at DESC, rowid DESC LIMIT 500)`)
-	execLogged("undo_journal_payload", `UPDATE undo_journal SET payload_json='{}' WHERE created_at < ? AND payload_json != '{}'`, undoPayloadCutoff)
+	deleteBatched("subscription_history", `DELETE FROM subscription_history WHERE id IN (SELECT id FROM subscription_history WHERE id NOT IN (SELECT id FROM subscription_history ORDER BY completed_at DESC, rowid DESC LIMIT 500) LIMIT 1000)`)
+	deleteBatched("undo_journal_payload", `UPDATE undo_journal SET payload_json='{}' WHERE id IN (SELECT id FROM undo_journal WHERE created_at < ? AND payload_json != '{}' LIMIT 1000)`, undoPayloadCutoff)
 	deleteBatched("audit_logs", `DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT 1000)`, auditCutoff)
 	deleteBatched("undo_journal", `DELETE FROM undo_journal WHERE id IN (SELECT id FROM undo_journal WHERE created_at < ? LIMIT 1000)`, auditCutoff)
 	deleteBatched("metadata_cache", `DELETE FROM metadata_cache WHERE cache_key IN (SELECT cache_key FROM metadata_cache WHERE expires_at <= ? LIMIT 1000)`, now.Format(time.RFC3339))
 
 	d.pruneOldBackups(maxRetainedBackups)
-	if _, err := d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+	if _, err := d.sql.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		log.Printf("[store] PruneOldRecords checkpoint 失败: %v", err)
 	}
 }
@@ -2082,4 +2297,15 @@ func (d *DB) GetBackupByID(id string) (BackupSnapshot, error) {
 func (d *DB) UpdateBackupVerified(id string, verified bool) error {
 	_, err := d.sql.Exec(`UPDATE backups SET verified=? WHERE id=?`, boolInt(verified), id)
 	return err
+}
+
+func (d *DB) DeleteBackupByID(id string) (BackupSnapshot, error) {
+	b, err := d.GetBackupByID(id)
+	if err != nil {
+		return BackupSnapshot{}, err
+	}
+	if _, err := d.sql.Exec(`DELETE FROM backups WHERE id=?`, id); err != nil {
+		return BackupSnapshot{}, err
+	}
+	return b, nil
 }

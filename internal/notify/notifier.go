@@ -308,7 +308,22 @@ func getNotifyClient(proxyURL string, allowLoopback bool) (*http.Client, error) 
 	var proxyAddr string
 	if pu != "" {
 		parsed, _ := url.Parse(pu)
-		tr.Proxy = http.ProxyURL(parsed)
+		if allowLoopback {
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				if req != nil && req.URL != nil {
+					h := strings.Trim(strings.TrimSuffix(strings.TrimSpace(req.URL.Hostname()), "."), "[]")
+					if strings.EqualFold(h, "localhost") || strings.HasSuffix(strings.ToLower(h), ".localhost") {
+						return nil, nil
+					}
+					if addr, aerr := netip.ParseAddr(h); aerr == nil && addr.Unmap().IsLoopback() {
+						return nil, nil
+					}
+				}
+				return parsed, nil
+			}
+		} else {
+			tr.Proxy = http.ProxyURL(parsed)
+		}
 		pPort := parsed.Port()
 		if pPort == "" {
 			switch strings.ToLower(parsed.Scheme) {

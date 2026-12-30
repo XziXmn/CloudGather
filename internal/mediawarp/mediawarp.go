@@ -140,6 +140,7 @@ type Service struct {
 	redirectClient *http.Client
 	subTransSem    chan struct{}
 	prewarmSem     chan struct{}
+	upstreamSem    chan struct{}
 }
 
 type proxyConnTracker struct {
@@ -299,6 +300,8 @@ func newSSRFSafeRedirectClient() *http.Client {
 func NewService(db *store.DB) *Service {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 30 * time.Second
+	tr.MaxIdleConns = 128
+	tr.MaxIdleConnsPerHost = 32
 	s := &Service{
 		db:             db,
 		cache:          make(map[string]cacheItem),
@@ -317,6 +320,7 @@ func NewService(db *store.DB) *Service {
 		redirectClient: newSSRFSafeRedirectClient(),
 		subTransSem:    make(chan struct{}, 8),
 		prewarmSem:     make(chan struct{}, 12),
+		upstreamSem:    make(chan struct{}, 32),
 	}
 	if db != nil {
 		storage.RegisterDBPersistHook(db, fmt.Sprintf("mediawarp:%p", s), s.InvalidateStorage)
@@ -644,6 +648,11 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "play signing secret not configured", http.StatusServiceUnavailable)
 		return
 	}
+	if !ClientAllowed(r.UserAgent(), collectClientHeaderText(r), mw.ClientFilterMode, mw.ClientFilterList) {
+		s.blocked.Add(1)
+		http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
+		return
+	}
 
 	effPath := r.URL.Path
 	pathSigned := false
@@ -785,7 +794,8 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif":
 			// safe media/subtitle/raster image types
 		default:
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(safe)))
+			http.Error(w, "disallowed local file type", http.StatusForbidden)
+			return
 		}
 		http.ServeFile(w, r, safe)
 		return
@@ -1163,14 +1173,25 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 		bind string
 		name string
 	}
-	usedBindPorts := make(map[int][]bindPortEntry)
-	isWildcardBind := func(b string) bool {
-		t := strings.TrimSpace(b)
-		return t == "" || t == "0.0.0.0" || t == "::"
+	normalizeBind := func(b string) string {
+		t := strings.Trim(strings.TrimSpace(b), "[]")
+		if t == "" {
+			return ""
+		}
+		if addr, err := netip.ParseAddr(t); err == nil {
+			u := addr.Unmap()
+			if u.IsUnspecified() {
+				return ""
+			}
+			return u.String()
+		}
+		return strings.ToLower(t)
 	}
+	usedBindPorts := make(map[int][]bindPortEntry)
 	findPortConflict := func(bind string, port int) (string, bool) {
+		nb := normalizeBind(bind)
 		for _, ex := range usedBindPorts[port] {
-			if ex.bind == bind || isWildcardBind(bind) || isWildcardBind(ex.bind) {
+			if ex.bind == nb || nb == "" || ex.bind == "" {
 				return ex.name, true
 			}
 		}
@@ -1178,7 +1199,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 	}
 	for id := range keepIDs {
 		if inst, ok := desired[id]; ok {
-			usedBindPorts[inst.Port] = append(usedBindPorts[inst.Port], bindPortEntry{bind: strings.TrimSpace(inst.Bind), name: inst.Name})
+			usedBindPorts[inst.Port] = append(usedBindPorts[inst.Port], bindPortEntry{bind: normalizeBind(inst.Bind), name: inst.Name})
 		}
 	}
 	usedIDs := make(map[string]bool)
@@ -1240,7 +1261,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			s.proxyMu.Unlock()
 			continue
 		}
-		usedBindPorts[inst.Port] = append(usedBindPorts[inst.Port], bindPortEntry{bind: strings.TrimSpace(inst.Bind), name: inst.Name})
+		usedBindPorts[inst.Port] = append(usedBindPorts[inst.Port], bindPortEntry{bind: normalizeBind(inst.Bind), name: inst.Name})
 		instCtx, instCancel := context.WithCancel(context.Background())
 		tracker := &proxyConnTracker{
 			cancel: instCancel,
@@ -1255,9 +1276,10 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			ConnState: func(c net.Conn, state http.ConnState) {
 				tracker.mu.Lock()
 				switch state {
-				case http.StateNew, http.StateActive, http.StateHijacked:
+				case http.StateNew, http.StateActive:
 					tracker.conns[c] = struct{}{}
-				case http.StateClosed:
+				case http.StateClosed, http.StateHijacked:
+					// StateHijacked is terminal in net/http (e.g. WebSocket upgrade); remove to avoid leaking net.Conn refs.
 					delete(tracker.conns, c)
 				}
 				tracker.mu.Unlock()
@@ -1617,6 +1639,9 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 	s.ConfigureCaches(mw)
 	ns := mediaWarpNamespace(target)
 	rp := httputil.NewSingleHostReverseProxy(target)
+	if s.upstreamClient != nil && s.upstreamClient.Transport != nil {
+		rp.Transport = s.upstreamClient.Transport
+	}
 	origDirector := rp.Director
 	rp.Director = func(outReq *http.Request) {
 		origDirector(outReq)
@@ -1766,7 +1791,7 @@ func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *Cache
 		return
 	}
 	for k, vals := range resp.Header {
-		if strings.EqualFold(k, "Referrer-Policy") {
+		if strings.EqualFold(k, "Referrer-Policy") || isCORSHeader(k) {
 			continue
 		}
 		for _, v := range vals {
@@ -1784,10 +1809,34 @@ func writeCachedHTTPResponse(w http.ResponseWriter, r *http.Request, resp *Cache
 	if strings.Contains(ct, "svg") || strings.Contains(ct, "html") {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	}
+	if resp.StatusCode == http.StatusOK && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		var modTime time.Time
+		if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+			if t, err := http.ParseTime(lm); err == nil {
+				modTime = t
+			}
+		}
+		w.Header().Del("Content-Length")
+		http.ServeContent(w, r, "", modTime, bytes.NewReader(resp.Body))
+		return
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(resp.Body)))
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(resp.Body)
+	}
+}
+
+func isCORSHeader(k string) bool {
+	switch http.CanonicalHeaderKey(k) {
+	case "Access-Control-Allow-Origin",
+		"Access-Control-Allow-Credentials",
+		"Access-Control-Expose-Headers",
+		"Access-Control-Allow-Methods",
+		"Access-Control-Allow-Headers":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1805,6 +1854,21 @@ func joinUpstreamPath(basePath, reqPath string) string {
 }
 
 func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *http.Request, overridePath string, overrideRawQuery string, forceIdentity bool) (*http.Response, []byte, error) {
+	return s.fetchUpstreamWithLimit(ctx, target, origReq, overridePath, overrideRawQuery, forceIdentity, 16<<20)
+}
+
+func (s *Service) fetchUpstreamWithLimit(ctx context.Context, target *url.URL, origReq *http.Request, overridePath string, overrideRawQuery string, forceIdentity bool, maxBuf int64) (*http.Response, []byte, error) {
+	if maxBuf <= 0 {
+		maxBuf = 16 << 20
+	}
+	if s.upstreamSem != nil {
+		select {
+		case s.upstreamSem <- struct{}{}:
+			defer func() { <-s.upstreamSem }()
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
 	u := *target
 	if overridePath != "" {
 		u.Path = joinUpstreamPath(target.Path, overridePath)
@@ -1818,7 +1882,7 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 	}
 	for k, vals := range origReq.Header {
 		canon := http.CanonicalHeaderKey(k)
-		if hopByHopHeaders[canon] || canon == "Host" || canon == "If-None-Match" || canon == "If-Modified-Since" ||
+		if hopByHopHeaders[canon] || canon == "Host" || canon == "Origin" || canon == "If-None-Match" || canon == "If-Modified-Since" ||
 			canon == "Range" || canon == "If-Range" || canon == "If-Match" || canon == "If-Unmodified-Since" {
 			continue
 		}
@@ -1851,7 +1915,6 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 		resp.Header.Del("Content-Encoding")
 		resp.Header.Del("ETag")
 	}
-	const maxBuf = 16 << 20
 	if resp.ContentLength > maxBuf {
 		return resp, nil, errUpstreamTooLarge
 	}
@@ -1859,7 +1922,7 @@ func (s *Service) fetchUpstream(ctx context.Context, target *url.URL, origReq *h
 	if rerr != nil {
 		return resp, nil, rerr
 	}
-	if len(body) > maxBuf {
+	if int64(len(body)) > maxBuf {
 		return resp, nil, errUpstreamTooLarge
 	}
 	return resp, body, nil
@@ -2027,7 +2090,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	load := func() (*CachedResponse, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		upResp, body, ferr := s.fetchUpstream(bgCtx, target, r, upPath, upQuery, true)
+		upResp, body, ferr := s.fetchUpstreamWithLimit(bgCtx, target, r, upPath, upQuery, true, 8<<20)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -2112,6 +2175,12 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			return
 		}
 		if err == errUpstreamTooLarge {
+			wantTranscode := (srcExt == "srt" && mw.SubtitleSRT2ASS) || (srcExt == "vtt" && mw.SubtitleVTT2ASS)
+			if rewrittenForASS && mw.SubtitleTranscodeEnabled && wantTranscode {
+				w.Header().Set("X-Cirro-Cache", "BYPASS")
+				http.Error(w, "subtitle exceeds transcode limit", http.StatusUnsupportedMediaType)
+				return
+			}
 			r.URL.Path = stripTargetPath(upPath, target.Path)
 			r.URL.RawQuery = upQuery
 			r.Host = target.Host
@@ -2765,7 +2834,7 @@ func (s *Service) fetchMediaSourceFromUpstream(ctx context.Context, target *url.
 		if err != nil {
 			return "", nil
 		}
-		defer resp.Body.Close()
+		defer drainAndCloseBody(resp.Body)
 		if resp.StatusCode != http.StatusOK {
 			return "", nil
 		}

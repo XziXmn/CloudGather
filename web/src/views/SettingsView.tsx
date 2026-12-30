@@ -18,15 +18,16 @@ import {
   IconTv,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
-import { PALETTES, useApp } from '@/data/store'
+import { DEFAULT_GLOBAL_PROXY_URL, PALETTES, useApp } from '@/data/store'
 import { api, type ProxyInstance } from '@/lib/api'
-import { copyText, cn, normalizeBaseUrl } from '@/lib/utils'
+import { copyText, cn, normalizeBaseUrl, storageTileClass } from '@/lib/utils'
 import {
   ConfirmModal,
   KButton,
   KCheckbox,
   KDialog,
   KInput,
+  KPathInput,
   KProgress,
   KSelect,
   KSwitch,
@@ -37,17 +38,34 @@ import {
 import { SubSettingsPanel } from './subscriptions/SubSettingsPanel'
 import { WebhookSettingsPanel } from './settings/WebhookSettingsPanel'
 
-const SUB_TABS = [
-  { id: 'storage', label: '存储管理', Icon: IconStorage },
-  { id: 'strm', label: '默认策略', Icon: IconStrm },
-  { id: 'playback', label: 'STRM 与反代', Icon: IconProxy },
-  { id: 'servers', label: '媒体服务器', Icon: IconMonitorPlay },
-  { id: 'subscription', label: '订阅与寻源', Icon: IconRadar },
-  { id: 'webhook', label: 'Webhook', Icon: IconLink },
-  { id: 'mcp', label: 'MCP', Icon: IconPlug },
-  { id: 'general', label: '常规', Icon: IconSliders },
-  { id: 'backup', label: '备份与系统', Icon: IconArchive },
+const SUB_TAB_GROUPS = [
+  {
+    label: '媒体与存储',
+    items: [
+      { id: 'storage', label: '存储管理', Icon: IconStorage },
+      { id: 'strm', label: '默认策略', Icon: IconStrm },
+      { id: 'playback', label: 'STRM 与反代', Icon: IconProxy },
+      { id: 'servers', label: '媒体服务器', Icon: IconMonitorPlay },
+    ],
+  },
+  {
+    label: '自动化',
+    items: [
+      { id: 'subscription', label: '订阅与搜索', Icon: IconRadar },
+      { id: 'webhook', label: 'Webhook', Icon: IconLink },
+      { id: 'mcp', label: 'MCP', Icon: IconPlug },
+    ],
+  },
+  {
+    label: '系统',
+    items: [
+      { id: 'general', label: '常规', Icon: IconSliders },
+      { id: 'backup', label: '备份与系统', Icon: IconArchive },
+    ],
+  },
 ]
+
+const SUB_TABS = SUB_TAB_GROUPS.flatMap(g => g.items)
 
 const DEFAULT_MS_HOST: Record<string, string> = {
   emby: 'http://127.0.0.1:8096',
@@ -227,6 +245,7 @@ export function SettingsView() {
     backups,
     setBackups,
     setRoute,
+    setExtensions,
     setPluginsTab,
     setOpenPluginId,
     setLogTab,
@@ -269,6 +288,7 @@ export function SettingsView() {
   const [refreshingMsId, setRefreshingMsId] = useState<string | null>(null)
   const [testingInstanceId, setTestingInstanceId] = useState<string | null>(null)
   const [verifyingBackupId, setVerifyingBackupId] = useState<string | null>(null)
+  const [deletingBackupId, setDeletingBackupId] = useState<string | null>(null)
   const [msEditingOrigHost, setMsEditingOrigHost] = useState('')
   const [togglingMsIds, setTogglingMsIds] = useState<string[]>([])
   const [togglingMcp, setTogglingMcp] = useState(false)
@@ -284,15 +304,15 @@ export function SettingsView() {
         port: Number(pi.port) || (8097 + idx),
       }))
     }
-    if (cfg.proxyUpstream || cfg.proxyEnabled) {
+    if (cfg.proxyEnabled && cfg.proxyUpstream) {
       return [{
         id: 'pi_default',
         name: '默认反代实例',
-        enabled: Boolean(cfg.proxyEnabled),
+        enabled: true,
         bind: cfg.proxyBind || '0.0.0.0',
         port: Number(cfg.proxyPort) || 8097,
         mediaServerId: '',
-        upstream: cfg.proxyUpstream || 'http://127.0.0.1:8096',
+        upstream: cfg.proxyUpstream,
         serverType: 'custom',
       }]
     }
@@ -333,6 +353,10 @@ export function SettingsView() {
   const [maxRetries, setMaxRetries] = useState(String(systemSettings.maxRetries ?? 3))
   const [maxStorages, setMaxStorages] = useState(String(systemSettings.maxStorages ?? 2))
   const [maxTasks, setMaxTasks] = useState(String(systemSettings.maxTasks ?? 4))
+  const [proxyEnabled, setProxyEnabled] = useState(Boolean(String(systemSettings.proxyUrl ?? '').trim()))
+  const [proxyUrlDraft, setProxyUrlDraft] = useState(String(systemSettings.proxyUrl ?? ''))
+  const [testingProxy, setTestingProxy] = useState(false)
+  const [proxyTestRes, setProxyTestRes] = useState<null | { ok: boolean; tcpOk?: boolean; text: string }>(null)
   const [strmRootDir, setStrmRootDir] = useState(String(systemSettings.strmRootDir ?? '/strm'))
   const [mediaExtsText, setMediaExtsText] = useState((systemSettings.mediaExts || ['mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'iso']).join(', '))
   const [mediaMinSizeMb, setMediaMinSizeMb] = useState(String(systemSettings.mediaMinSizeMb ?? 0))
@@ -345,26 +369,20 @@ export function SettingsView() {
   const [notifyTgChatId, setNotifyTgChatId] = useState(String(systemSettings.notifyTgChatId ?? ''))
 
   const lastSyncedSysRef = React.useRef<Record<string, any> | null>(null)
-  const forceSyncSysSegRef = React.useRef<'general' | 'policy' | 'sub_notify' | 'auth' | 'cleanup' | null>(null)
+  const forceSyncSysSegRef = React.useRef<Set<'general' | 'proxy' | 'policy' | 'sub_notify' | 'auth' | 'cleanup'>>(new Set())
   const authDraftRef = React.useRef({ authEnabled, globalCleanup })
   authDraftRef.current = { authEnabled, globalCleanup }
   const mediaServersRef = React.useRef(mediaServers)
   mediaServersRef.current = mediaServers
   const msQueueRef = React.useRef<Promise<unknown>>(Promise.resolve())
 
-  const enqueueMediaServersMutation = (
-    updater: (cur: typeof mediaServers) => typeof mediaServers,
+  const enqueueMediaServersOp = (
+    op: () => Promise<typeof mediaServers>,
     opts?: { syncMediaWarp?: boolean },
   ): Promise<boolean> => {
     const run = async (): Promise<boolean> => {
-      const next = updater(mediaServersRef.current)
-      if (!backendOnline) {
-        mediaServersRef.current = next
-        setMediaServers(next)
-        return true
-      }
       try {
-        const saved = await api.saveMediaServers(next)
+        const saved = await op()
         mediaServersRef.current = saved
         setMediaServers(saved)
         if (opts?.syncMediaWarp) {
@@ -390,6 +408,8 @@ export function SettingsView() {
 
   const generalDraftRef = React.useRef({ maxRetries, maxStorages, maxTasks })
   generalDraftRef.current = { maxRetries, maxStorages, maxTasks }
+  const proxyDraftRef = React.useRef({ proxyEnabled, proxyUrlDraft })
+  proxyDraftRef.current = { proxyEnabled, proxyUrlDraft }
   const policyDraftRef = React.useRef({
     strmRootDir, mediaExtsText, mediaMinSizeMb, copyExtsText, urlEncodeGlobal,
     defScanConc, defSubConc, defDelayMs, defJitter, defIgnoreRegex,
@@ -412,17 +432,21 @@ export function SettingsView() {
 
   React.useEffect(() => {
     const prev = lastSyncedSysRef.current
-    const forceSeg = forceSyncSysSegRef.current
-    forceSyncSysSegRef.current = null
-    const generalClean = forceSeg === 'general' || !prev || (
+    const forceSegs = new Set(forceSyncSysSegRef.current)
+    forceSyncSysSegRef.current.clear()
+    const generalClean = forceSegs.has('general') || !prev || (
       generalDraftRef.current.maxRetries === String(prev.maxRetries ?? 3) &&
       generalDraftRef.current.maxStorages === String(prev.maxStorages ?? 2) &&
       generalDraftRef.current.maxTasks === String(prev.maxTasks ?? 4)
     )
-    const cleanupClean = forceSeg === 'cleanup' || !prev || (
+    const proxyClean = forceSegs.has('proxy') || !prev || (
+      proxyDraftRef.current.proxyEnabled === Boolean(String(prev.proxyUrl ?? '').trim()) &&
+      proxyDraftRef.current.proxyUrlDraft === String(prev.proxyUrl ?? '')
+    )
+    const cleanupClean = forceSegs.has('cleanup') || !prev || (
       authDraftRef.current.globalCleanup === Boolean(prev.globalCleanup ?? true)
     )
-    const policyClean = forceSeg === 'policy' || !prev || (
+    const policyClean = forceSegs.has('policy') || !prev || (
       policyDraftRef.current.strmRootDir === String(prev.strmRootDir ?? '/strm') &&
       policyDraftRef.current.mediaExtsText === (Array.isArray(prev.mediaExts) ? prev.mediaExts.join(', ') : policyDraftRef.current.mediaExtsText) &&
       policyDraftRef.current.mediaMinSizeMb === String(prev.mediaMinSizeMb ?? 0) &&
@@ -439,13 +463,13 @@ export function SettingsView() {
       policyDraftRef.current.defMinFileCount === String(prev.defaultMinFileCount ?? 100) &&
       policyDraftRef.current.defGraceRuns === String(prev.defaultGraceRuns ?? 3)
     )
-    const subNotifyClean = forceSeg === 'sub_notify' || !prev || (
+    const subNotifyClean = forceSegs.has('sub_notify') || !prev || (
       subNotifyDraftRef.current.notifyWebhookUrl === String(prev.notifyWebhookUrl ?? '') &&
       subNotifyDraftRef.current.notifyMuseUrl === String(prev.notifyMuseUrl ?? '') &&
       subNotifyDraftRef.current.notifyMuseChatId === String(prev.notifyMuseChatId ?? '') &&
       subNotifyDraftRef.current.notifyTgChatId === String(prev.notifyTgChatId ?? '')
     )
-    const authClean = forceSeg === 'auth' || !prev || (
+    const authClean = forceSegs.has('auth') || !prev || (
       authDraftRef.current.authEnabled === Boolean(prev.authEnabled ?? false)
     )
 
@@ -453,6 +477,11 @@ export function SettingsView() {
       setMaxRetries(String(systemSettings.maxRetries ?? 3))
       setMaxStorages(String(systemSettings.maxStorages ?? 2))
       setMaxTasks(String(systemSettings.maxTasks ?? 4))
+    }
+    if (proxyClean) {
+      const nextProxy = String(systemSettings.proxyUrl ?? '')
+      setProxyEnabled(Boolean(nextProxy.trim()))
+      setProxyUrlDraft(nextProxy)
     }
     if (cleanupClean) {
       setGlobalCleanup(Boolean(systemSettings.globalCleanup ?? true))
@@ -489,6 +518,9 @@ export function SettingsView() {
       mergedPrev.maxStorages = systemSettings.maxStorages
       mergedPrev.maxTasks = systemSettings.maxTasks
     }
+    if (proxyClean) {
+      mergedPrev.proxyUrl = systemSettings.proxyUrl
+    }
     if (cleanupClean) {
       mergedPrev.globalCleanup = systemSettings.globalCleanup
     }
@@ -521,12 +553,18 @@ export function SettingsView() {
     lastSyncedSysRef.current = mergedPrev
   }, [systemSettings])
 
+  const detectedOrigin =
+    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+      ? window.location.origin.replace(/\/$/, '')
+      : 'http://127.0.0.1:8086'
+
   const gatewayDirty =
     mwDraft.enabled !== mediaWarp.enabled ||
     mwDraft.signEnabled !== mediaWarp.signEnabled ||
     mwDraft.lanBypass !== mediaWarp.lanBypass ||
     Boolean(mwDraft.strmFinalUrl) !== Boolean(mediaWarp.strmFinalUrl) ||
     mwDraft.baseUrl !== mediaWarp.baseUrl ||
+    (mwDraft.baseUrlAuto !== false) !== (mediaWarp.baseUrlAuto !== false) ||
     mwDraft.linkMode !== mediaWarp.linkMode ||
     mwDraft.ttl !== mediaWarp.ttl
 
@@ -575,6 +613,55 @@ export function SettingsView() {
   const mwDirtyRef = React.useRef({ gateway: false, proxy: false, cache: false })
   mwDirtyRef.current = { gateway: gatewayDirty, proxy: proxyDirty, cache: cacheDirty }
   const forceSyncSegRef = React.useRef<'gateway' | 'proxy' | 'cache' | null>(null)
+  const mwLiveDraftRef = React.useRef({ mwDraft, clientFilterText, imgMemDraft, imgDiskDraft, subMemDraft, subDiskDraft, assStyleText })
+  mwLiveDraftRef.current = { mwDraft, clientFilterText, imgMemDraft, imgDiskDraft, subMemDraft, subDiskDraft, assStyleText }
+
+  const getMwSegmentSnap = (segment: 'gateway' | 'proxy' | 'cache') => {
+    const live = mwLiveDraftRef.current
+    if (segment === 'gateway') {
+      return JSON.stringify({
+        enabled: live.mwDraft.enabled,
+        signEnabled: live.mwDraft.signEnabled,
+        lanBypass: live.mwDraft.lanBypass,
+        strmFinalUrl: Boolean(live.mwDraft.strmFinalUrl),
+        baseUrl: live.mwDraft.baseUrl,
+        baseUrlAuto: live.mwDraft.baseUrlAuto !== false,
+        linkMode: live.mwDraft.linkMode,
+        ttl: live.mwDraft.ttl,
+      })
+    }
+    if (segment === 'proxy') {
+      return JSON.stringify({
+        proxyInstances: live.mwDraft.proxyInstances || [],
+        disableTranscode: live.mwDraft.disableTranscode,
+        forceDirectPlay: live.mwDraft.forceDirectPlay,
+        prewarm: live.mwDraft.prewarm,
+        infuseIsoFix: live.mwDraft.infuseIsoFix,
+        pathMappings: live.mwDraft.pathMappings || [],
+        clientFilterMode: live.mwDraft.clientFilterMode,
+        clientFilterText: live.clientFilterText,
+      })
+    }
+    return JSON.stringify({
+      cacheDir: live.mwDraft.cacheDir || '',
+      imageCacheEnabled: live.mwDraft.imageCacheEnabled,
+      imageCacheTtl: live.mwDraft.imageCacheTtl || '72h',
+      imgMemDraft: live.imgMemDraft,
+      imgDiskDraft: live.imgDiskDraft,
+      imageDiskEnabled: live.mwDraft.imageDiskEnabled,
+      imageOriginal: Boolean(live.mwDraft.imageOriginal),
+      subtitleCacheEnabled: live.mwDraft.subtitleCacheEnabled,
+      subtitleCacheTtl: live.mwDraft.subtitleCacheTtl || '2h',
+      subMemDraft: live.subMemDraft,
+      subDiskDraft: live.subDiskDraft,
+      subtitleDiskEnabled: live.mwDraft.subtitleDiskEnabled,
+      subtitleTranscodeEnabled: live.mwDraft.subtitleTranscodeEnabled,
+      subtitleSrt2Ass: live.mwDraft.subtitleSrt2Ass,
+      subtitleVtt2Ass: live.mwDraft.subtitleVtt2Ass,
+      subtitleRewritePlaybackInfo: live.mwDraft.subtitleRewritePlaybackInfo,
+      assStyleText: live.assStyleText,
+    })
+  }
 
   const prevMediaWarpRef = React.useRef(mediaWarp)
   React.useEffect(() => {
@@ -595,6 +682,7 @@ export function SettingsView() {
             lanBypass: mediaWarp.lanBypass,
             strmFinalUrl: mediaWarp.strmFinalUrl,
             baseUrl: mediaWarp.baseUrl,
+            baseUrlAuto: mediaWarp.baseUrlAuto !== false,
             linkMode: mediaWarp.linkMode,
             ttl: mediaWarp.ttl,
           }
@@ -651,7 +739,7 @@ export function SettingsView() {
 
   const sampleUrl = (() => {
     if (backendOnline && serverSampleUrl && !gatewayDirty && !savingMw) return serverSampleUrl
-    const base = (mwDraft.baseUrl || 'http://127.0.0.1:8086').replace(/\/$/, '')
+    const base = (mwDraft.baseUrl.trim() || detectedOrigin).replace(/\/$/, '')
     const path = mwDraft.linkMode === 'fileid' ? '/play/id/pan123/89421740' : '/play/path/openlist/movies/Dune.Part.Two.mkv'
     if (!mwDraft.signEnabled) return base + path
     const expSecMap: Record<string, number> = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 }
@@ -677,17 +765,24 @@ export function SettingsView() {
   const persistMediaWarpSegment = async (segment: 'gateway' | 'proxy' | 'cache') => {
     let patch: Record<string, any> = {}
     if (segment === 'gateway') {
-      const nextBase = mwDraft.baseUrl.trim() || 'http://127.0.0.1:8086'
-      if (!/^https?:\/\/\S+$/i.test(nextBase)) {
+      const rawBase = mwDraft.baseUrl.trim()
+      if (rawBase !== '' && !/^https?:\/\/\S+$/i.test(rawBase)) {
         toast.error('对外服务地址必须以 http:// 或 https:// 开头')
         return
       }
+      const normRaw = rawBase.replace(/\/$/, '')
+      const savedNorm = (mediaWarp.baseUrl || '').trim().replace(/\/$/, '')
+      const nextAuto =
+        rawBase === ''
+          ? true
+          : mwDraft.baseUrlAuto !== false && (normRaw === detectedOrigin || (savedNorm !== '' && normRaw === savedNorm))
       patch = {
         enabled: mwDraft.enabled,
         signEnabled: mwDraft.signEnabled,
         lanBypass: mwDraft.lanBypass,
         strmFinalUrl: Boolean(mwDraft.strmFinalUrl),
-        baseUrl: nextBase,
+        baseUrl: rawBase === '' ? '' : normRaw,
+        baseUrlAuto: nextAuto,
         linkMode: mwDraft.linkMode,
         ttl: mwDraft.ttl,
       }
@@ -791,28 +886,32 @@ export function SettingsView() {
     if (!backendOnline) {
       forceSyncSegRef.current = segment
       setMediaWarp(prev => ({ ...prev, ...patch }))
-      toast.success('STRM 与反代设置已更新（离线演示模式）')
+      toast.success('离线演示模式下已更新本地设置')
       return
     }
+    const sentSnap = getMwSegmentSnap(segment)
     setSavingMw(true)
     try {
       const res = await api.saveMediaWarp(patch)
-      // Force-sync the just-saved segment inside useEffect([mediaWarp]) so server-normalized values clear dirty state.
-      forceSyncSegRef.current = segment
-      if (segment === 'proxy' && Array.isArray(res.settings?.clientFilterList)) {
-        setClientFilterText(res.settings.clientFilterList.join(', '))
-      }
-      if (segment === 'cache') {
-        setImgMemDraft(String(res.settings?.imageMemMaxMb ?? 64))
-        setImgDiskDraft(String(res.settings?.imageDiskMaxMb ?? 512))
-        setSubMemDraft(String(res.settings?.subtitleMemMaxMb ?? 16))
-        setSubDiskDraft(String(res.settings?.subtitleDiskMaxMb ?? 128))
-        setAssStyleText((res.settings?.subtitleAssStyle?.length ? res.settings.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
+      const draftUnchangedDuringSave = getMwSegmentSnap(segment) === sentSnap
+      if (draftUnchangedDuringSave) {
+        // Force-sync the just-saved segment inside useEffect([mediaWarp]) so server-normalized values clear dirty state.
+        forceSyncSegRef.current = segment
+        if (segment === 'proxy' && Array.isArray(res.settings?.clientFilterList)) {
+          setClientFilterText(res.settings.clientFilterList.join(', '))
+        }
+        if (segment === 'cache') {
+          setImgMemDraft(String(res.settings?.imageMemMaxMb ?? 64))
+          setImgDiskDraft(String(res.settings?.imageDiskMaxMb ?? 512))
+          setSubMemDraft(String(res.settings?.subtitleMemMaxMb ?? 16))
+          setSubDiskDraft(String(res.settings?.subtitleDiskMaxMb ?? 128))
+          setAssStyleText((res.settings?.subtitleAssStyle?.length ? res.settings.subtitleAssStyle : DEFAULT_ASS_STYLE_LINES).join('\n'))
+        }
       }
       setMediaWarp(res.settings)
       setMediaWarpStats(res.stats)
       setServerSampleUrl(res.sampleUrl)
-      if (res.warning) toast.warning(res.warning)
+      if (res.warning) toast.warning(`配置已保存，但部分反代启动告警：${res.warning}`)
       else toast.success('当前分段设置已保存并生效')
     } catch (e: any) {
       toast.error(`保存失败：${e.message}`)
@@ -833,32 +932,60 @@ export function SettingsView() {
 
   return (
     <div className="space-y-5">
-      <div className="pt-2">
-        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">设置</h1>
-      </div>
+      <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">设置</h1>
 
-      <div className="grid grid-cols-1 gap-6 md:grid-cols-[164px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-[180px_minmax(0,1fr)]">
         <div className="relative md:static">
-          <nav className="flex gap-1 overflow-x-auto pb-1 pr-6 md:sticky md:top-20 md:flex-col md:self-start md:pb-0 md:pr-0">
-          {SUB_TABS.map(({ id, label, Icon }) => {
-            const active = settingsTab === id
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setSettingsTab(id)}
-                className={cn(
-                  'flex h-9 shrink-0 items-center gap-2.5 rounded-lg px-3 text-[13.5px] font-medium transition-colors',
-                  active
-                    ? 'bg-primary-soft primary-text'
-                    : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-                )}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{label}</span>
-              </button>
-            )
-          })}
+          {/* Mobile horizontal pill bar */}
+          <nav className="flex gap-1 overflow-x-auto pb-1 pr-6 md:hidden">
+            {SUB_TABS.map(({ id, label, Icon }) => {
+              const active = settingsTab === id
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSettingsTab(id)}
+                  className={cn(
+                    'flex h-9 shrink-0 items-center gap-2 rounded-[10px] px-3 text-[13px] font-medium transition-colors',
+                    active
+                      ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-border/75'
+                      : 'text-muted-foreground hover:bg-card/60 hover:text-foreground',
+                  )}
+                >
+                  <Icon className={cn('h-4 w-4 shrink-0', active && 'primary-text')} />
+                  <span>{label}</span>
+                </button>
+              )
+            })}
+          </nav>
+          {/* Desktop grouped vertical nav */}
+          <nav className="hidden space-y-5 md:sticky md:top-20 md:block md:self-start">
+            {SUB_TAB_GROUPS.map(group => (
+              <div key={group.label} className="space-y-1">
+                <div className="px-2.5 pb-1 text-[12px] font-medium text-muted-foreground/75">{group.label}</div>
+                <div className="space-y-0.5">
+                  {group.items.map(({ id, label, Icon }) => {
+                    const active = settingsTab === id
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setSettingsTab(id)}
+                        className={cn(
+                          'flex h-9 w-full items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] font-medium transition-all',
+                          active
+                            ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-border/75'
+                            : 'text-muted-foreground hover:bg-card/60 hover:text-foreground',
+                        )}
+                      >
+                        <Icon className={cn('h-4 w-4 shrink-0', active && 'primary-text')} />
+                        <span className="truncate">{label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ))}
           </nav>
           <div className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[hsl(var(--background))] to-transparent md:hidden" />
         </div>
@@ -890,17 +1017,22 @@ export function SettingsView() {
                       onClick={() => openEditStorage(s)}
                       className="absolute inset-0 z-0 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                     />
-                    <div className="pointer-events-none relative z-10 flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[14.5px] font-semibold text-foreground">{s.name}</span>
-                          {s.mountGuard && (
-                            <span title="防掉盘保护" className="text-muted-foreground/75">
-                              <IconShield className="h-3.5 w-3.5" />
-                            </span>
-                          )}
+                    <div className="pointer-events-none relative z-10 flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <div className={cn('grid h-9 w-9 shrink-0 place-items-center rounded-[10px] shadow-[0_1px_2px_rgba(15,23,42,0.12)]', storageTileClass(s.type))}>
+                          <IconStorage className="h-[18px] w-[18px]" />
                         </div>
-                        <div className="text-[12.5px] text-muted-foreground">{s.typeLabel} · {s.host}</div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[14.5px] font-semibold text-foreground">{s.name}</span>
+                            {s.mountGuard && (
+                              <span title="防掉盘保护" className="text-muted-foreground/75">
+                                <IconShield className="h-3.5 w-3.5" />
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-[12px] text-muted-foreground">{s.typeLabel} · {s.host}</div>
+                        </div>
                       </div>
                       {s.status === 'online' ? (
                         <StatusText tone="success">正常</StatusText>
@@ -922,34 +1054,33 @@ export function SettingsView() {
                         {s.lastError}
                       </div>
                     )}
-                    {(() => {
-                      const caps = storageCapabilities[s.id]
-                      if (!caps) return null
-                      const badges: Array<{ label: string; highlight?: boolean }> = []
-                      if (caps.canWrite) badges.push({ label: '读写' })
-                      if (caps.canShare) badges.push({ label: '分享转存', highlight: true })
-                      if (caps.canOffline) badges.push({ label: '磁力离线', highlight: true })
-                      if (caps.canRapidUpload) badges.push({ label: '秒传探测' })
-                      if (badges.length === 0) badges.push({ label: '只读' })
-                      return (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {badges.map(b => (
+                    <div className="pointer-events-none relative z-10 flex items-center justify-between gap-2 border-t border-border/60 pt-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1">
+                        {(() => {
+                          const caps = storageCapabilities[s.id]
+                          if (!caps) return null
+                          const badges: Array<{ label: string; highlight?: boolean }> = []
+                          if (caps.canWrite) badges.push({ label: '读写' })
+                          if (caps.canShare) badges.push({ label: '分享转存', highlight: true })
+                          if (caps.canOffline) badges.push({ label: '磁力离线', highlight: true })
+                          if (caps.canRapidUpload) badges.push({ label: '秒传' })
+                          if (badges.length === 0) badges.push({ label: '只读' })
+                          return badges.map(b => (
                             <span
                               key={b.label}
                               className={cn(
-                                'rounded-md border px-1.5 py-0.5 text-[11px] font-medium',
+                                'rounded-md px-1.5 py-0.5 text-[11px] font-medium',
                                 b.highlight
-                                  ? 'border-primary/30 bg-primary-soft primary-text'
-                                  : 'border-border bg-subtle text-muted-foreground',
+                                  ? 'bg-primary-soft primary-text'
+                                  : 'bg-subtle text-muted-foreground',
                               )}
                             >
                               {b.label}
                             </span>
-                          ))}
-                        </div>
-                      )
-                    })()}
-                    <div className="pointer-events-none relative z-10 flex items-center justify-end gap-1.5 pt-0.5">
+                          ))
+                        })()}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
                       <KButton
                         variant="outline"
                         size="sm"
@@ -1030,6 +1161,7 @@ export function SettingsView() {
                       >
                         移除
                       </KButton>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -1061,7 +1193,13 @@ export function SettingsView() {
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">STRM 生成根目录</label>
-                    <KInput className="font-mono text-[12px]" value={strmRootDir} onChange={e => setStrmRootDir(e.target.value)} />
+                    <KPathInput
+                      className="font-mono text-[12px]"
+                      value={strmRootDir}
+                      onChange={setStrmRootDir}
+                      scene="strm_root"
+                      placeholder="./v2-data/strm"
+                    />
                   </div>
                   <div className="flex items-end">
                     <button
@@ -1154,15 +1292,18 @@ export function SettingsView() {
                         defaultMinFileCount: Math.max(1, Number(defMinFileCount) || 100),
                         defaultGraceRuns: Math.max(1, Math.min(20, Number(defGraceRuns) || 3)),
                       }
+                      const sentPolicySnap = JSON.stringify(policyDraftRef.current)
                       setSavingSection('strm')
                       try {
                         if (backendOnline) {
                           const saved = await api.saveSettings(patch)
-                          forceSyncSysSegRef.current = 'policy'
+                          if (JSON.stringify(policyDraftRef.current) === sentPolicySnap) {
+                            forceSyncSysSegRef.current.add('policy')
+                          }
                           setSystemSettings(saved)
                         } else {
                           const merged = { ...systemSettings, ...patch }
-                          forceSyncSysSegRef.current = 'policy'
+                          forceSyncSysSegRef.current.add('policy')
                           setSystemSettings(merged)
                         }
                         toast.success('全局默认策略已保存')
@@ -1238,8 +1379,42 @@ export function SettingsView() {
                   </div>
                   <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="space-y-1 sm:col-span-3">
-                      <label className="text-[12.5px] font-medium text-muted-foreground">对外服务地址（写入 .strm 的地址前缀）</label>
-                      <KInput disabled={!mwDraft.enabled} className="font-mono text-[12px]" value={mwDraft.baseUrl} onChange={e => setMwDraft(p => ({ ...p, baseUrl: e.target.value }))} />
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <label className="text-[12.5px] font-medium text-muted-foreground">对外服务地址（写入 .strm 的地址前缀）</label>
+                          <span className={cn('rounded-md px-1.5 py-0.5 text-[10.5px] font-medium', mwDraft.baseUrlAuto !== false ? 'bg-[hsl(var(--primary-soft))] primary-text' : 'bg-subtle text-muted-foreground')}>
+                            {mwDraft.baseUrlAuto !== false ? '自动读取' : '手动指定'}
+                          </span>
+                        </div>
+                        {(mwDraft.baseUrlAuto === false || (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(detectedOrigin) && mwDraft.baseUrl.trim().replace(/\/$/, '') !== detectedOrigin)) && (
+                          <button
+                            type="button"
+                            disabled={!mwDraft.enabled}
+                            onClick={() => {
+                              const loopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(detectedOrigin)
+                              setMwDraft(p => ({ ...p, baseUrl: loopback ? '' : detectedOrigin, baseUrlAuto: true }))
+                            }}
+                            className="text-[11.5px] font-medium primary-text transition-opacity hover:opacity-80 disabled:opacity-40"
+                          >
+                            恢复自动读取
+                          </button>
+                        )}
+                      </div>
+                      <KInput
+                        disabled={!mwDraft.enabled}
+                        className="font-mono text-[12px]"
+                        value={mwDraft.baseUrl}
+                        placeholder={`留空自动读取：${detectedOrigin}`}
+                        onChange={e => {
+                          const val = e.target.value
+                          const norm = val.trim().replace(/\/$/, '')
+                          setMwDraft(p => ({
+                            ...p,
+                            baseUrl: val,
+                            baseUrlAuto: norm === '' ? true : norm === detectedOrigin ? p.baseUrlAuto !== false : false,
+                          }))
+                        }}
+                      />
                     </div>
                     <div className="space-y-1 sm:col-span-2">
                       <label className="text-[12.5px] font-medium text-muted-foreground">默认云盘 STRM 模式</label>
@@ -1329,13 +1504,28 @@ export function SettingsView() {
                             同时为多台 Emby / Jellyfin / 飞牛影视分配独立反代端口；共享海报缓存与字幕转 ASS 引擎，修改后保存自动热重启。
                           </p>
                         </div>
-                        <KButton variant="primary" size="sm" onClick={addInstance}>
-                          <IconPlus className="h-3.5 w-3.5" /> 添加反代实例
-                        </KButton>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <KButton
+                            variant={proxyDirty ? 'primary' : 'outline'}
+                            size="sm"
+                            disabled={savingMw}
+                            onClick={() => void persistMediaWarpSegment('proxy')}
+                          >
+                            {savingMw ? '应用中...' : '保存并应用'}
+                          </KButton>
+                          <KButton variant="primary" size="sm" onClick={addInstance}>
+                            <IconPlus className="h-3.5 w-3.5" /> 添加反代实例
+                          </KButton>
+                        </div>
                       </div>
+                      {proxyDirty && (
+                        <div className="rounded-lg bg-[hsl(var(--warning-soft))] px-3 py-1.5 text-[12px] font-medium warning-text">
+                          反代配置有未保存更改，请点击「保存并应用」使其持久化并生效
+                        </div>
+                      )}
 
                       {instances.length === 0 ? (
-                        <div className="rounded-xl border border-dashed border-border bg-subtle/40 px-4 py-8 text-center">
+                        <div className="rounded-xl bg-subtle/65 px-4 py-8 text-center">
                           <div className="text-[13.5px] font-medium text-foreground">尚未添加播放反代实例</div>
                           <p className="mt-1 text-[12.5px] text-muted-foreground">
                             {mediaServers.length > 0
@@ -1344,7 +1534,7 @@ export function SettingsView() {
                           </p>
                         </div>
                       ) : (
-                        <div className="space-y-3">
+                        <div className="surface-tray space-y-2">
                           {instances.map(inst => {
                             const live = (mediaWarpStats.proxyInstances || []).find(s => s.id === inst.id)
                             const selectedUpstreamKey = inst.mediaServerId && mediaServers.some(ms => ms.id === inst.mediaServerId)
@@ -1354,8 +1544,8 @@ export function SettingsView() {
                               <div
                                 key={inst.id}
                                 className={cn(
-                                  'rounded-xl border border-border bg-subtle/45 p-4 transition-colors',
-                                  !inst.enabled && 'border-dashed',
+                                  'rounded-[12px] border border-border/80 bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-opacity',
+                                  !inst.enabled && 'opacity-70',
                                 )}
                               >
                                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1369,7 +1559,9 @@ export function SettingsView() {
                                     {live?.running ? (
                                       <StatusText tone="success">运行中 {live.listenAddr}</StatusText>
                                     ) : live?.error ? (
-                                      <StatusText tone="danger">{live.error}</StatusText>
+                                      <span className="max-w-[260px] truncate rounded-md bg-[hsl(var(--destructive-soft))] px-2 py-0.5 text-[12px] font-medium destructive-text" title={live.error}>
+                                        {live.error}
+                                      </span>
                                     ) : inst.enabled ? (
                                       <StatusText tone="warning">{inst.port > 0 ? `待启动 :${inst.port}` : '待填端口'}</StatusText>
                                     ) : (
@@ -1464,7 +1656,7 @@ export function SettingsView() {
                                       />
                                       <KButton
                                         variant="outline"
-                                        size="sm"
+                                        className="h-9 rounded-[10px]"
                                         disabled={testingInstanceId === inst.id || !inst.upstream.trim()}
                                         onClick={async () => {
                                           setTestingInstanceId(inst.id)
@@ -1513,10 +1705,27 @@ export function SettingsView() {
                       </div>
                       {(mwDraft.pathMappings || []).map((pm, idx) => (
                         <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_140px_1fr_auto]">
-                          <KInput disabled={!anyProxyEnabled} className="font-mono text-[12px]" placeholder="服务器路径前缀" value={pm.serverPrefix} onChange={e => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)) }))} />
+                          <KPathInput
+                            disabled={!anyProxyEnabled}
+                            className="rounded-[10px] font-mono text-[12px]"
+                            placeholder="服务器路径前缀"
+                            value={pm.serverPrefix}
+                            onChange={v => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, serverPrefix: v } : x)) }))}
+                            scene="mapping_server"
+                            allowCreateDir={false}
+                          />
                           <KSelect disabled={!anyProxyEnabled} value={pm.storageId} onValueChange={v => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storageId: v } : x)) }))} options={storages.map(s => ({ value: s.id, label: s.name }))} />
-                          <KInput disabled={!anyProxyEnabled} className="font-mono text-[12px]" placeholder="存储内前缀" value={pm.storagePrefix} onChange={e => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)) }))} />
-                          <KButton variant="ghost" size="sm" disabled={!anyProxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
+                          <KPathInput
+                            disabled={!anyProxyEnabled}
+                            className="rounded-[10px] font-mono text-[12px]"
+                            placeholder="存储内前缀"
+                            value={pm.storagePrefix}
+                            onChange={v => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.map((x, i) => (i === idx ? { ...x, storagePrefix: v } : x)) }))}
+                            storageId={pm.storageId}
+                            scene="mapping_storage"
+                            allowCreateDir={false}
+                          />
+                          <KButton variant="ghost" className="h-9 rounded-[10px]" disabled={!anyProxyEnabled} onClick={() => setMwDraft(p => ({ ...p, pathMappings: p.pathMappings.filter((_, i) => i !== idx) }))}>删除</KButton>
                         </div>
                       ))}
                     </div>
@@ -1568,7 +1777,13 @@ export function SettingsView() {
                 <div className="space-y-4">
                   <div className="soft-card space-y-1 p-5">
                     <label className="text-[12.5px] font-medium text-muted-foreground">共享缓存存储目录</label>
-                    <KInput className="font-mono text-[12px]" placeholder="留空则默认使用数据目录下的 mediawarp-cache" value={mwDraft.cacheDir || ''} onChange={e => setMwDraft(p => ({ ...p, cacheDir: e.target.value }))} />
+                    <KPathInput
+                      className="font-mono text-[12px]"
+                      placeholder="留空则默认使用数据目录下的 mediawarp-cache"
+                      value={mwDraft.cacheDir || ''}
+                      onChange={v => setMwDraft(p => ({ ...p, cacheDir: v }))}
+                      scene="cache_dir"
+                    />
                   </div>
 
                   <div className="soft-card space-y-3 p-5">
@@ -1829,7 +2044,14 @@ export function SettingsView() {
                         desc: '移除后关联任务将不再自动刷新该媒体服务器，确定继续吗？',
                         confirmText: '确认移除',
                         action: async () => {
-                          const ok = await enqueueMediaServersMutation(cur => cur.filter(x => x.id !== ms.id), { syncMediaWarp: true })
+                          if (!backendOnline) {
+                            const next = mediaServersRef.current.filter(x => x.id !== ms.id)
+                            mediaServersRef.current = next
+                            setMediaServers(next)
+                            toast.success(`已移除「${ms.name}」`)
+                            return
+                          }
+                          const ok = await enqueueMediaServersOp(() => api.deleteMediaServer(ms.id), { syncMediaWarp: true })
                           if (!ok) return false
                           toast.success(`已移除「${ms.name}」`)
                         },
@@ -1842,8 +2064,14 @@ export function SettingsView() {
                           aria-label={`任务完成后自动刷新 ${ms.name}`}
                           onCheckedChange={async v => {
                           if (togglingMsIds.includes(ms.id) || savingSection === 'ms') return
+                          if (!backendOnline) {
+                            const next = mediaServersRef.current.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x))
+                            mediaServersRef.current = next
+                            setMediaServers(next)
+                            return
+                          }
                           setTogglingMsIds(ids => [...ids, ms.id])
-                          await enqueueMediaServersMutation(cur => cur.map(x => (x.id === ms.id ? { ...x, autoRefresh: v } : x)))
+                          await enqueueMediaServersOp(() => api.upsertMediaServer({ ...ms, autoRefresh: v }))
                           setTogglingMsIds(ids => ids.filter(id => id !== ms.id))
                         }} />
                       </div>
@@ -2025,6 +2253,185 @@ export function SettingsView() {
           {settingsTab === 'general' && (
             <div className="space-y-4">
               <div className="soft-card space-y-4 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h2 className="text-[15.5px] font-semibold text-foreground">全局网络代理</h2>
+                      {(() => {
+                        const savedProxy = String(systemSettings.proxyUrl ?? '').trim()
+                        if (!savedProxy) return <StatusText tone="muted">直连模式</StatusText>
+                        let hostLabel = ''
+                        try {
+                          hostLabel = new URL(savedProxy).host || ''
+                        } catch {
+                          hostLabel = ''
+                        }
+                        return (
+                          <div className="flex min-w-0 items-center gap-2">
+                            <StatusText tone="success">已启用</StatusText>
+                            {hostLabel && (
+                              <span className="max-w-[180px] truncate rounded-md bg-subtle px-1.5 py-0.5 font-mono text-[11.5px] text-muted-foreground" title={hostLabel}>
+                                {hostLabel}
+                              </span>
+                            )}
+                          </div>
+                        )
+                      })()}
+                    </div>
+                    <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+                      统一用于 TMDB / Bangumi 刮削、海报代理、资源搜索插件与通知推送；局域网与本机地址自动直连。
+                    </p>
+                  </div>
+                  <KSwitch
+                    aria-label="启用或停用全局网络代理"
+                    checked={proxyEnabled}
+                    onCheckedChange={v => {
+                      setProxyEnabled(v)
+                      setProxyTestRes(null)
+                      if (v && !proxyUrlDraft.trim()) {
+                        setProxyUrlDraft(DEFAULT_GLOBAL_PROXY_URL)
+                      }
+                    }}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[12.5px] font-medium text-foreground/80">代理服务器地址</label>
+                  <KInput
+                    disabled={!proxyEnabled}
+                    className="font-mono text-[13px]"
+                    value={proxyUrlDraft}
+                    onChange={e => {
+                      setProxyUrlDraft(e.target.value)
+                      if (proxyTestRes) setProxyTestRes(null)
+                    }}
+                    placeholder={DEFAULT_GLOBAL_PROXY_URL}
+                  />
+                  <p className="text-[11.5px] text-muted-foreground">
+                    支持 http://、https://、socks5://、socks5h:// 协议，支持 user:pass@host:port 认证格式；关闭开关并保存后切换为直连模式。
+                  </p>
+                </div>
+
+                {proxyTestRes && (
+                  <div
+                    className={cn(
+                      'rounded-xl border px-3.5 py-2 text-[12px]',
+                      proxyTestRes.ok
+                        ? 'border-[hsl(var(--success)/0.3)] bg-[hsl(var(--success-soft))] success-text'
+                        : proxyTestRes.tcpOk
+                          ? 'border-[hsl(var(--warning)/0.3)] bg-[hsl(var(--warning-soft))] warning-text'
+                          : 'border-[hsl(var(--destructive)/0.3)] bg-[hsl(var(--destructive-soft))] destructive-text',
+                    )}
+                  >
+                    {proxyTestRes.text}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <KButton
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setProxyEnabled(true)
+                        setProxyUrlDraft(DEFAULT_GLOBAL_PROXY_URL)
+                        setProxyTestRes(null)
+                      }}
+                    >
+                      恢复默认
+                    </KButton>
+                    <KButton
+                      variant="outline"
+                      size="sm"
+                      disabled={testingProxy || !proxyEnabled || !proxyUrlDraft.trim()}
+                      onClick={async () => {
+                        const target = proxyUrlDraft.trim()
+                        if (!target) return
+                        if (!/^(https?|socks5h?):\/\/\S+/i.test(target)) {
+                          setProxyTestRes({ ok: false, tcpOk: false, text: '代理地址格式无效，请以 http://、https:// 或 socks5:// 开头' })
+                          return
+                        }
+                        if (!backendOnline) {
+                          setProxyTestRes({ ok: true, tcpOk: true, text: '离线预览态：格式校验通过' })
+                          return
+                        }
+                        setTestingProxy(true)
+                        setProxyTestRes(null)
+                        try {
+                          const res = await api.testGlobalProxy(target)
+                          if (res.ok) {
+                            setProxyTestRes({
+                              ok: true,
+                              tcpOk: true,
+                              text: `${res.detail || '代理连接正常'}${res.latency ? `（耗时 ${res.latency}）` : ''}`,
+                            })
+                          } else {
+                            setProxyTestRes({
+                              ok: false,
+                              tcpOk: Boolean(res.tcpOk),
+                              text: res.error || '代理连通性测试失败',
+                            })
+                          }
+                        } catch (e: any) {
+                          setProxyTestRes({ ok: false, tcpOk: false, text: e?.message || '代理连通性测试失败' })
+                        } finally {
+                          setTestingProxy(false)
+                        }
+                      }}
+                    >
+                      {testingProxy ? '测试中...' : '测试连通'}
+                    </KButton>
+                  </div>
+                  <KButton
+                    variant="primary"
+                    size="sm"
+                    disabled={savingSection === 'proxy'}
+                    onClick={async () => {
+                      const nextProxy = proxyEnabled ? proxyUrlDraft.trim() : ''
+                      if (proxyEnabled && !nextProxy) {
+                        toast.error('启用代理时请填写代理服务器地址')
+                        return
+                      }
+                      if (nextProxy && !/^(https?|socks5h?):\/\/\S+/i.test(nextProxy)) {
+                        toast.error('代理地址格式无效，仅支持 http://、https://、socks5://、socks5h://')
+                        return
+                      }
+                      const sentProxySnap = JSON.stringify(proxyDraftRef.current)
+                      setSavingSection('proxy')
+                      try {
+                        let savedProxy = nextProxy
+                        if (backendOnline) {
+                          const saved = await api.saveSettings({ proxyUrl: nextProxy })
+                          savedProxy = String(saved?.proxyUrl ?? nextProxy)
+                          if (JSON.stringify(proxyDraftRef.current) === sentProxySnap) {
+                            forceSyncSysSegRef.current.add('proxy')
+                          }
+                          setSystemSettings(saved)
+                        } else {
+                          forceSyncSysSegRef.current.add('proxy')
+                          setSystemSettings({ ...systemSettings, proxyUrl: nextProxy })
+                        }
+                        setExtensions(prev =>
+                          prev.map(ext =>
+                            ext.id === 'ext_scrape'
+                              ? { ...ext, fields: ext.fields.map(f => (f.k === 'proxyUrl' ? { ...f, val: savedProxy } : f)) }
+                              : ext,
+                          ),
+                        )
+                        toast.success(nextProxy ? '全局代理设置已保存' : '已切换为直连模式')
+                      } catch (e: any) {
+                        toast.error(e?.message || '保存代理设置失败')
+                      } finally {
+                        setSavingSection(null)
+                      }
+                    }}
+                  >
+                    {savingSection === 'proxy' ? '保存中...' : '保存代理设置'}
+                  </KButton>
+                </div>
+              </div>
+
+              <div className="soft-card space-y-4 p-5">
                 <div>
                   <h2 className="text-[15.5px] font-semibold text-foreground">常规运行设置</h2>
                   <p className="mt-0.5 text-[12.5px] text-muted-foreground">管理全局调度开关、失败重试与并发限制。</p>
@@ -2067,7 +2474,7 @@ export function SettingsView() {
                       if (backendOnline) {
                         try {
                           const saved = await api.saveSettings({ globalCleanup: v })
-                          forceSyncSysSegRef.current = 'cleanup'
+                          forceSyncSysSegRef.current.add('cleanup')
                           setSystemSettings(saved)
                           toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
                         } catch (e: any) {
@@ -2075,7 +2482,7 @@ export function SettingsView() {
                           toast.error(e.message)
                         }
                       } else {
-                        forceSyncSysSegRef.current = 'cleanup'
+                        forceSyncSysSegRef.current.add('cleanup')
                         setSystemSettings({ ...systemSettings, globalCleanup: v })
                         toast.success(v ? '已启用可复核自动清源' : '已暂停自动清源')
                       }
@@ -2104,7 +2511,7 @@ export function SettingsView() {
                     onClick={() => { setRoute('plugins'); setPluginsTab('ext'); setOpenPluginId('ext_scrape') }}
                     className="rounded text-[12px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                   >
-                    网络代理与 TMDB/Bangumi 密钥请在 <span className="primary-text underline-offset-2 hover:underline">插件 → 媒体刮削</span> 中配置
+                    TMDB / Bangumi 密钥与刮削规则请在 <span className="primary-text underline-offset-2 hover:underline">插件 → 媒体刮削</span> 中配置
                   </button>
                   <KButton
                     variant="primary"
@@ -2112,21 +2519,22 @@ export function SettingsView() {
                     disabled={savingSection === 'general'}
                     onClick={async () => {
                       const patch = {
-                        schedulerRunning,
-                        globalCleanup,
                         maxRetries: Math.max(0, Math.min(10, Number(maxRetries) || 0)),
                         maxStorages: Math.max(1, Math.min(4, Number(maxStorages) || 1)),
                         maxTasks: Math.max(1, Math.min(12, Number(maxTasks) || 1)),
                       }
+                      const sentGeneralSnap = JSON.stringify(generalDraftRef.current)
                       setSavingSection('general')
                       try {
                         if (backendOnline) {
                           const saved = await api.saveSettings(patch)
-                          forceSyncSysSegRef.current = 'general'
+                          if (JSON.stringify(generalDraftRef.current) === sentGeneralSnap) {
+                            forceSyncSysSegRef.current.add('general')
+                          }
                           setSystemSettings(saved)
                         } else {
                           const merged = { ...systemSettings, ...patch }
-                          forceSyncSysSegRef.current = 'general'
+                          forceSyncSysSegRef.current.add('general')
                           setSystemSettings(merged)
                         }
                         toast.success('常规设置已保存')
@@ -2201,15 +2609,18 @@ export function SettingsView() {
                         notifyTgChatId: notifyTgChatId.trim(),
                       }
                       if (notifyTgBotTokenDraft.trim()) patch.notifyTgBotToken = notifyTgBotTokenDraft.trim()
+                      const sentNotifySnap = JSON.stringify(subNotifyDraftRef.current)
                       setSavingSection('sub_notify')
                       try {
                         if (backendOnline) {
                           const saved = await api.saveSettings(patch)
-                          forceSyncSysSegRef.current = 'sub_notify'
+                          if (JSON.stringify(subNotifyDraftRef.current) === sentNotifySnap) {
+                            forceSyncSysSegRef.current.add('sub_notify')
+                          }
                           setSystemSettings(saved)
                         } else {
                           const merged = { ...systemSettings, ...patch }
-                          forceSyncSysSegRef.current = 'sub_notify'
+                          forceSyncSysSegRef.current.add('sub_notify')
                           setSystemSettings(merged)
                         }
                         if (notifyTgBotTokenDraft.trim()) setHasNotifyTgToken(true)
@@ -2331,6 +2742,9 @@ export function SettingsView() {
                               if (!backendOnline) { toast.success('快照恢复完成（预览态）'); return }
                               try {
                                 await api.restoreBackup(b.id)
+                                try {
+                                  sessionStorage.setItem('cirro_restore_return', JSON.stringify({ route: 'settings', settingsTab: 'backup' }))
+                                } catch { /* ignore */ }
                                 toast.success('快照恢复完成，正在重新加载...')
                                 setTimeout(() => window.location.reload(), 600)
                               } catch (e: any) { toast.error(`恢复失败：${e.message}`); return false }
@@ -2339,6 +2753,39 @@ export function SettingsView() {
                         }
                       >
                         安全恢复
+                      </KButton>
+                      <KButton
+                        variant="ghost"
+                        size="sm"
+                        className="destructive-text"
+                        disabled={deletingBackupId === b.id}
+                        onClick={() =>
+                          setConfirmState({
+                            title: '删除配置快照',
+                            desc: `确定永久删除快照「${b.note}」（${b.time}）吗？此操作不可撤销。`,
+                            confirmText: '确认删除',
+                            action: async () => {
+                              if (!backendOnline) {
+                                setBackups(prev => prev.filter(x => x.id !== b.id))
+                                toast.success('已删除快照（预览态）')
+                                return
+                              }
+                              setDeletingBackupId(b.id)
+                              try {
+                                await api.deleteBackup(b.id)
+                                setBackups(prev => prev.filter(x => x.id !== b.id))
+                                toast.success('已删除快照')
+                              } catch (e: any) {
+                                toast.error(`删除失败：${e.message}`)
+                                return false
+                              } finally {
+                                setDeletingBackupId(null)
+                              }
+                            },
+                          })
+                        }
+                      >
+                        {deletingBackupId === b.id ? '删除中...' : '删除'}
                       </KButton>
                     </div>
                   </div>
@@ -2374,10 +2821,10 @@ export function SettingsView() {
                         try {
                           if (backendOnline) {
                             const saved = await api.saveSettings(patch)
-                            forceSyncSysSegRef.current = 'auth'
+                            forceSyncSysSegRef.current.add('auth')
                             setSystemSettings(saved)
                           } else {
-                            forceSyncSysSegRef.current = 'auth'
+                            forceSyncSysSegRef.current.add('auth')
                             setSystemSettings({ ...systemSettings, ...patch })
                           }
                           if (pw) setHasAdminPass(true)
@@ -2405,10 +2852,10 @@ export function SettingsView() {
                         try {
                           if (backendOnline) {
                             const saved = await api.saveSettings({ authEnabled: false })
-                            forceSyncSysSegRef.current = 'auth'
+                            forceSyncSysSegRef.current.add('auth')
                             setSystemSettings(saved)
                           } else {
-                            forceSyncSysSegRef.current = 'auth'
+                            forceSyncSysSegRef.current.add('auth')
                             setSystemSettings({ ...systemSettings, authEnabled: false })
                           }
                           toast.success('已关闭管理端登录保护')
@@ -2496,7 +2943,7 @@ export function SettingsView() {
                             document.body.appendChild(a)
                             a.click()
                             a.remove()
-                            URL.revokeObjectURL(url)
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000)
                             toast.success('已导出脱敏诊断包')
                           } catch (e: any) {
                             toast.error(`导出失败：${e?.message || '请稍后重试'}`)
@@ -2633,14 +3080,17 @@ export function SettingsView() {
 
       <KDialog
         open={msAddOpen}
-        onOpenChange={setMsAddOpen}
+        onOpenChange={v => {
+          if (!v && savingSection === 'ms') return
+          setMsAddOpen(v)
+        }}
         title={msEditingId ? '编辑媒体服务器' : '添加媒体服务器'}
         className="!w-[min(460px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" onClick={() => setMsAddOpen(false)}>取消</KButton>
+              <KButton variant="outline" disabled={savingSection === 'ms'} onClick={() => setMsAddOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
                 disabled={savingSection === 'ms'}
@@ -2663,10 +3113,20 @@ export function SettingsView() {
                     autoRefresh: msDraft.autoRefresh,
                     status: prevItem ? prevItem.status : ('idle' as const),
                   }
+                  if (!backendOnline) {
+                    const next = msEditingId
+                      ? mediaServersRef.current.map(x => (x.id === msEditingId ? item : x))
+                      : [...mediaServersRef.current, item]
+                    mediaServersRef.current = next
+                    setMediaServers(next)
+                    setMsAddOpen(false)
+                    toast.success(msEditingId ? `已保存媒体服务器「${item.name}」` : `已添加媒体服务器「${item.name}」`)
+                    return
+                  }
                   setSavingSection('ms')
                   try {
-                    const ok = await enqueueMediaServersMutation(
-                      cur => (msEditingId ? cur.map(x => (x.id === msEditingId ? item : x)) : [...cur, item]),
+                    const ok = await enqueueMediaServersOp(
+                      () => api.upsertMediaServer(item),
                       { syncMediaWarp: true },
                     )
                     if (!ok) return

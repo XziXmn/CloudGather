@@ -20,6 +20,7 @@ import {
   IconCloudDataConnection as TCloudDataConnection,
   IconCloudDownload as TCloudDownload,
   IconCloudUpload as TCloudUpload,
+  IconCompass as TCompass,
   IconCopy as TCopy,
   IconCornerDownRight as TCornerDownRight,
   IconCursorText as TCursorText,
@@ -46,6 +47,7 @@ import {
   IconLink as TLink,
   IconList as TList,
   IconListCheck as TListCheck,
+  IconMagnet as TMagnet,
   IconMovie as TMovie,
   IconPencil as TPencil,
   IconPhoto as TPhoto,
@@ -64,10 +66,12 @@ import {
   IconSettings as TSettings,
   IconShare as TShare,
   IconShieldCheck as TShieldCheck,
+  IconSparkles as TSparkles,
   IconSubtitles as TSubtitles,
   IconTrash as TTrash,
   IconDeviceTvOld as TTv,
   IconTypography as TTypography,
+  IconWorldSearch as TWorldSearch,
   IconX as TX,
 } from '@tabler/icons-react'
 
@@ -149,6 +153,10 @@ export const IconMonitorPlay = makeTabler(TDeviceTv)
 export const IconTv = makeTabler(TTv)
 export const IconVideoFile = makeTabler(TMovie)
 export const IconSubtitle = makeTabler(TSubtitles)
+export const IconWorldSearch = makeTabler(TWorldSearch)
+export const IconMagnet = makeTabler(TMagnet)
+export const IconCompass = makeTabler(TCompass)
+export const IconSparkles = makeTabler(TSparkles)
 
 /* Workflow Nodes & Built-in Plugins (zero AI clipart) */
 export const IconTrigger = makeTabler(TClock)

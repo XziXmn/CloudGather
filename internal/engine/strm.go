@@ -485,6 +485,7 @@ func isLeafLocalDir(dir string) bool {
 	if err != nil {
 		return false
 	}
+	hasStrm := false
 	for _, e := range entries {
 		name := e.Name()
 		// Never prune BDMV disc directories because STREAM/*.m2ts updates may not bump root mtime.
@@ -494,8 +495,11 @@ func isLeafLocalDir(dir string) bool {
 		if e.IsDir() {
 			return false
 		}
+		if strings.HasSuffix(strings.ToLower(name), ".strm") {
+			hasStrm = true
+		}
 	}
-	return true
+	return hasStrm
 }
 
 const dirMtimeStateStatus = "DIR_MTIME"
@@ -1052,23 +1056,24 @@ func CollectPipelineStrmOutputs(p store.Pipeline) []StrmOutputTarget {
 			return
 		}
 		cleanP := cleanSlashPath(pth)
-		key := stID + "|" + cleanP
-		if seen[key] {
-			return
-		}
-		seen[key] = true
 		if strings.TrimSpace(srcID) == "" {
 			srcID = p.SrcStorage
 		}
 		if strings.TrimSpace(srcP) == "" {
 			srcP = p.SrcPath
 		}
+		cleanSrc := cleanSlashPath(srcP)
+		key := stID + "|" + cleanP + "|" + strings.TrimSpace(nodeID) + "|" + strings.TrimSpace(srcID) + "|" + cleanSrc
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		out = append(out, StrmOutputTarget{
 			StorageID:    stID,
 			Path:         cleanP,
 			NodeID:       nodeID,
 			SrcStorageID: strings.TrimSpace(srcID),
-			SrcPath:      cleanSlashPath(srcP),
+			SrcPath:      cleanSrc,
 		})
 	}
 	if p.Workflow != nil && len(p.Workflow.Nodes) > 0 {
@@ -1083,17 +1088,24 @@ func CollectPipelineStrmOutputs(p store.Pipeline) []StrmOutputTarget {
 				if p.MidStorage != "" {
 					outFallbackID, outFallbackPath = p.MidStorage, p.MidPath
 				}
-				oID, oPath := resolveNodeEndpoint(n.Output, nil, outFallbackID, outFallbackPath)
+				oID, oPath, _ := resolveNodeEndpoint(n.Output, nil, outFallbackID, outFallbackPath)
 				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
 			case "strm_gen":
-				inID, inPath := resolveNodeEndpoint(n.Input, prevOut, p.SrcStorage, p.SrcPath)
-				oID, oPath := resolveNodeEndpoint(n.Output, prevOut, p.DstStorage, p.DstPath)
+				inID, inPath, _ := resolveNodeEndpoint(n.Input, prevOut, p.SrcStorage, p.SrcPath)
+				// Match workflow_v2.go: never inherit upstream file_sync output as STRM output when omitted.
+				oID, oPath, _ := resolveNodeEndpoint(n.Output, nil, p.DstStorage, p.DstPath)
 				add(oID, oPath, n.ID, inID, inPath)
+				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
+			case "metadata_scrape", "metadata_complete", "metadata_zh":
+				inID, inPath, _ := resolveNodeEndpoint(n.Input, prevOut, p.DstStorage, p.DstPath)
+				oID, oPath, _ := resolveNodeEndpoint(n.Output, prevOut, inID, inPath)
 				prevOut = &store.WorkflowEndpoint{Mode: "explicit", StorageID: oID, Path: oPath}
 			}
 		}
+		// Never fall back to DstPath for workflows without an enabled strm_gen node.
+		return out
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && PipelineHasEnabledStrm(p) {
 		add(p.DstStorage, p.DstPath, "", p.SrcStorage, p.SrcPath)
 	}
 	return out
@@ -1238,8 +1250,12 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 
 	urlEncode := p.Strm.URLEncode
 	dirTimeCheck := p.Strm.DirTimeCheck
-	// Full overwrite or content-compare healing must bypass dir_time_check pruning so changed URLs are detected.
+	// Full overwrite, content-compare healing, or cloud drives whose parent mtime does not bubble up
+	// (pan123/guangya) must bypass dir_time_check pruning to prevent silently skipping new episodes.
 	if forceOverwrite || p.Strm.CompareContent {
+		dirTimeCheck = false
+	}
+	if srcSt.DriverType == "pan123" || srcSt.DriverType == "pan123_oauth" || srcSt.DriverType == "guangya" {
 		dirTimeCheck = false
 	}
 	updateMode := p.Strm.UpdateMode
@@ -1347,7 +1363,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				for j, e := range walkRes.dirEntries[rp] {
 					if e.Name == oldName {
 						walkRes.dirEntries[rp][j] = fixed
-					} else if strings.HasPrefix(e.Name, oldStem+".") || strings.HasPrefix(e.Name, oldStem+"-") {
+					} else if isExactSidecarOfStem(e.Name, oldStem) {
 						if !IsLocalScrapedAsset(e.Name) {
 							continue
 						}
@@ -1355,6 +1371,8 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 						if err := srcDrv.Rename(ctx, e.Path, cand); err == nil {
 							walkRes.dirEntries[rp][j].Name = cand
 							walkRes.dirEntries[rp][j].Path = path.Clean(path.Dir(e.Path) + "/" + cand)
+						} else {
+							r.log(rec.ID, p.ID, p.Name, "warn", "远端附属文件联动重命名失败："+e.Name+" -> "+SanitizeErrForLog(err))
 						}
 					}
 				}
@@ -1377,6 +1395,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 
 	// Group videos by parent dir for sidecar sync + Chtimes / persisted remote dir mtime.
 	syncedSidecarDirs := make(map[string]bool)
+	syncedShowRootSidecarDirs := make(map[string]bool)
 	writtenLocalDirs := make(map[string]int64)
 	failedLocalDirs := make(map[string]bool)
 	bdmvLocalDirs := make(map[string]bool)
@@ -1475,6 +1494,69 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 					pDir := filepath.Dir(localStrmPath)
 					delete(writtenLocalDirs, pDir)
 					failedLocalDirs[pDir] = true
+				}
+			}
+			// Sync show-root metadata/artwork (tvshow.nfo, poster.*, fanart.*, season*-poster.*, etc.)
+			// when videos live inside a season-like subdirectory in tree structure mode.
+			if p.Strm.Structure != "flat" && isSpecialSeasonDir(path.Base(remoteParent)) {
+				showParent := cleanSlashPath(path.Dir(remoteParent))
+				cleanScanRoot := cleanSlashPath(scanRoot)
+				cleanTargetRoot := cleanSlashPath(targetRoot)
+				inScanRoot := cleanScanRoot == "/" || showParent == cleanScanRoot || strings.HasPrefix(showParent, cleanScanRoot+"/")
+				if showParent != remoteParent && inScanRoot && !syncedShowRootSidecarDirs[showParent] && len(walkRes.dirEntries[showParent]) > 0 {
+					syncedShowRootSidecarDirs[showParent] = true
+					dstShowDirRel := path.Dir(dstDirRel)
+					inTargetRoot := cleanTargetRoot == "/" || dstShowDirRel == cleanTargetRoot || strings.HasPrefix(dstShowDirRel, cleanTargetRoot+"/")
+					if inTargetRoot {
+						var rootSidecars []storage.Entry
+						for _, se := range walkRes.dirEntries[showParent] {
+							if se.IsDir {
+								continue
+							}
+							if containsExt(mediaExts, se.Name) || !containsExt(copyExts, se.Name) {
+								continue
+							}
+							low := strings.ToLower(se.Name)
+							if low == "tvshow.nfo" ||
+								strings.HasPrefix(low, "poster.") ||
+								strings.HasPrefix(low, "fanart.") ||
+								strings.HasPrefix(low, "banner.") ||
+								strings.HasPrefix(low, "clearlogo.") ||
+								strings.HasPrefix(low, "clearart.") ||
+								strings.HasPrefix(low, "landscape.") ||
+								strings.HasPrefix(low, "backdrop.") ||
+								strings.HasPrefix(low, "folder.") ||
+								strings.HasPrefix(low, "logo.") ||
+								strings.HasPrefix(low, "thumb.") ||
+								strings.HasPrefix(low, "season") {
+								rootSidecars = append(rootSidecars, se)
+							}
+						}
+						if len(rootSidecars) > 0 {
+							rootOK, rootFail := r.syncDirSidecarsWithConc(
+								ctx, rec.ID, p.ID, p.Name,
+								srcDrv, dstDrv, rootSidecars, dstShowDirRel,
+								copyExts, mediaExts, false,
+								skipPlugin, p.Filter.SkipKeywords, namePlugin, isoPlugin, cleanPlugin,
+								StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType}, scanRoot,
+								nil,
+								sidecarOverwrite, delayPlugin, p.Filter.DelayMs, p.Filter.Jitter,
+								p.Filter.SubConc,
+							)
+							stats.ExtraSynced += rootOK
+							stats.ExtraFailed += rootFail
+							stats.Failed += rootFail
+							if rootFail > 0 {
+								failedRemoteDirs[remoteParent] = true
+								delete(syncedRemoteDirs, remoteParent)
+								if localStrmPath != "" {
+									pDir := filepath.Dir(localStrmPath)
+									delete(writtenLocalDirs, pDir)
+									failedLocalDirs[pDir] = true
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1634,8 +1716,9 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				if !gateOK {
 					stats.DeletionSkipReason = gateReason
 					r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
-				} else if len(toDelete) > 0 {
+				} else {
 					// Anchor protection state file strictly to current node/pipeline root output directory.
+					// Always run ProcessScoped even when len(toDelete)==0 so returned files reset grace counters.
 					stateRootDir := localTargetDir
 					if strings.TrimSpace(stateBaseDir) != "" {
 						stateRootDir = stateBaseDir
@@ -1983,7 +2066,8 @@ func (r *Runner) syncDirSidecarsWithConc(
 }
 
 var (
-	logURLQueryRe  = regexp.MustCompile(`https?://[^\s"']+`)
+	logURLQueryRe  = regexp.MustCompile(`(?:https?|socks5h?|ftp)://[^\s"'<>()（）,，;；]+`)
+	logUserInfoRe  = regexp.MustCompile(`://[^/@\s]+@`)
 	logPlaySignRe  = regexp.MustCompile(`/play/s/(\d+)/[^/\s"']+`)
 )
 
@@ -1992,7 +2076,7 @@ func sanitizeErrForLog(err error) string {
 }
 
 // SanitizeErrForLog strips Basic Auth credentials, signed query parameters,
-// and /play/s/<exp>/<sig>/ path signatures from HTTP error URLs before logging or returning to clients.
+// and /play/s/<exp>/<sig>/ path signatures from HTTP/SOCKS/FTP error URLs before logging or returning to clients.
 func SanitizeErrForLog(err error) string {
 	if err == nil {
 		return ""
@@ -2011,13 +2095,20 @@ func SanitizeErrForLog(err error) string {
 			if hadQuery {
 				cleanURL += "?<redacted>"
 			}
+		} else {
+			cleanURL = logUserInfoRe.ReplaceAllString(cleanURL, "://<redacted>@")
+			if idx := strings.IndexByte(cleanURL, '?'); idx >= 0 {
+				cleanURL = cleanURL[:idx] + "?<redacted>"
+			}
 		}
 		msg = fmt.Sprintf("%s %q: %v", ue.Op, cleanURL, ue.Err)
 	} else {
 		msg = err.Error()
 	}
 	msg = logURLQueryRe.ReplaceAllStringFunc(msg, func(raw string) string {
-		if parsed, perr := url.Parse(raw); perr == nil {
+		trimmed := strings.TrimRight(raw, ":.,;")
+		tail := raw[len(trimmed):]
+		if parsed, perr := url.Parse(trimmed); perr == nil {
 			changed := false
 			if parsed.User != nil {
 				parsed.User = url.User("<redacted>")
@@ -2033,14 +2124,17 @@ func SanitizeErrForLog(err error) string {
 				if hadQuery {
 					out += "?<redacted>"
 				}
-				return out
+				return out + tail
 			}
+			return raw
 		}
-		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
-			return raw[:idx] + "?<redacted>"
+		out := logUserInfoRe.ReplaceAllString(trimmed, "://<redacted>@")
+		if idx := strings.IndexByte(out, '?'); idx >= 0 {
+			out = out[:idx] + "?<redacted>"
 		}
-		return raw
+		return out + tail
 	})
+	msg = logUserInfoRe.ReplaceAllString(msg, "://<redacted>@")
 	return logPlaySignRe.ReplaceAllString(msg, "/play/s/$1/<redacted>")
 }
 
@@ -2140,17 +2234,23 @@ func ReconstructStrmCache(db *store.DB, p store.Pipeline) (int, error) {
 
 // MediaIdentifyResult holds rich TMDB/Bangumi recognition output.
 type MediaIdentifyResult struct {
-	Provider      string `json:"provider"`
-	TMDBID        int    `json:"tmdbId,omitempty"`
-	BangumiID     int    `json:"bangumiId,omitempty"`
-	MediaType     string `json:"mediaType"` // movie | tv
-	Title         string `json:"title"`
-	OriginalTitle string `json:"originalTitle"`
-	Year          string `json:"year"`
-	Rating        string `json:"rating"`
-	Overview      string `json:"overview"`
-	PosterURL     string `json:"posterUrl"`
-	BackdropURL   string `json:"backdropUrl,omitempty"`
+	Provider      string   `json:"provider"`
+	TMDBID        int      `json:"tmdbId,omitempty"`
+	BangumiID     int      `json:"bangumiId,omitempty"`
+	DoubanID      string   `json:"doubanId,omitempty"`
+	MediaType     string   `json:"mediaType"` // movie | tv
+	SubType       string   `json:"subType,omitempty"`
+	Title         string   `json:"title"`
+	OriginalTitle string   `json:"originalTitle"`
+	Subtitle      string   `json:"subtitle,omitempty"`
+	Aliases       []string `json:"aliases,omitempty"`
+	Year          string   `json:"year"`
+	Rating        string   `json:"rating"`
+	EpisodesCount int      `json:"episodesCount,omitempty"`
+	SeasonNum     int      `json:"seasonNum,omitempty"`
+	Overview      string   `json:"overview"`
+	PosterURL     string   `json:"posterUrl"`
+	BackdropURL   string   `json:"backdropUrl,omitempty"`
 }
 
 const maxMetaClients = 4
@@ -2181,15 +2281,30 @@ func metadataHTTPClientWithTimeout(proxyURL string, timeout time.Duration, cache
 		}
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 60 * time.Second
 	if key != "" {
-		if pu, err := url.Parse(key); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
+		if perr := store.ApplyProxyToTransport(tr, key); perr != nil {
+			// Fail closed instead of silently caching a direct client for an invalid proxy URL.
+			return &http.Client{
+				Transport: errRoundTripper{err: fmt.Errorf("元数据代理配置无效：%w", perr)},
+				Timeout:   timeout,
+			}
 		}
 	}
 	c := &http.Client{Transport: tr, Timeout: timeout}
 	cache[key] = c
 	*order = append(*order, key)
 	return c
+}
+
+func drainAndCloseMeta(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	_ = body.Close()
 }
 
 func metadataHTTPClient(proxyURL string) *http.Client {
@@ -2213,7 +2328,7 @@ func DownloadPosterImage(ctx context.Context, imageURL, proxyURL string) ([]byte
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("下载海报失败 HTTP %d", resp.StatusCode)
 	}
@@ -2252,7 +2367,7 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("TMDB 请求失败 HTTP %d", resp.StatusCode)
 	}
@@ -2358,7 +2473,7 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		}
 		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&v0)
 		sc := resp.StatusCode
-		_ = resp.Body.Close()
+		drainAndCloseMeta(resp.Body)
 		if sc == http.StatusUnauthorized || sc == http.StatusTooManyRequests || sc >= 500 {
 			return nil, fmt.Errorf("Bangumi v0 请求失败 HTTP %d", sc)
 		}
@@ -2405,7 +2520,7 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseMeta(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("Bangumi 请求失败 HTTP %d", resp.StatusCode)
 	}
@@ -2496,7 +2611,6 @@ func SearchBangumiMultiStepErr(ctx context.Context, token, proxyURL, chsTitle, e
 	add(engTitle)
 	add(rawTitle)
 
-	sawSuccess := false
 	var lastErr error
 	for _, q := range queries {
 		if ctx.Err() != nil {
@@ -2507,7 +2621,6 @@ func SearchBangumiMultiStepErr(ctx context.Context, token, proxyURL, chsTitle, e
 			lastErr = err
 			continue
 		}
-		sawSuccess = true
 		if len(res) == 0 {
 			continue
 		}
@@ -2515,7 +2628,7 @@ func SearchBangumiMultiStepErr(ctx context.Context, token, proxyURL, chsTitle, e
 			return best, true, nil
 		}
 	}
-	if !sawSuccess && lastErr != nil {
+	if lastErr != nil {
 		return MediaIdentifyResult{}, false, lastErr
 	}
 	return MediaIdentifyResult{}, false, nil

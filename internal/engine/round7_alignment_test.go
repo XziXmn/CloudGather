@@ -332,8 +332,8 @@ func TestMetadataR7Alignment(t *testing.T) {
 	_, _, failCnt := RunMetadataZhWithDB(context.Background(), db, storage.NewLocalDriver(zhDir, false, ""), "/", sys, map[string]any{
 		"aiFallback": true, "fallbackBangumi": false, "translateGenre": false,
 	}, nil)
-	if failCnt != 3 {
-		t.Fatalf("expected circuit breaker to stop at 3 failures, got failCnt=%d aiCalls=%d", failCnt, atomic.LoadInt32(&aiCalls))
+	if failCnt != 2 {
+		t.Fatalf("expected 2 failed files after tripping circuit breaker on 3rd AI call, got failCnt=%d aiCalls=%d", failCnt, atomic.LoadInt32(&aiCalls))
 	}
 	if atomic.LoadInt32(&aiCalls) != 3 {
 		t.Fatalf("expected 3 AI calls before tripping, got %d", atomic.LoadInt32(&aiCalls))

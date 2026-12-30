@@ -93,6 +93,7 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 			fid, _ = g.lookupFileIDByTask(ctx, taskID)
 		}
 		if strings.TrimSpace(fid) == "" {
+			g.cleanupRapidTask(taskID)
 			return storage.RapidUploadResult{}, errors.New("光鸭秒传返回成功但未确认落盘 fileId")
 		}
 		return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
@@ -119,6 +120,9 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	}
 	if !flashResp.Data.CanFlashUpload {
 		g.cleanupRapidTask(taskID)
+		if md5Clean == "" {
+			return storage.RapidUploadResult{Matched: false}, errors.New("光鸭云盘纯 GCID 未命中秒传（服务端目前需提供 32 位 MD5 才能触发秒传，请使用包含 MD5 的 .cas 清单或从本地计算双哈希）")
+		}
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
 	fid, err := g.waitUploadFileID(ctx, taskID)
@@ -126,6 +130,7 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		fid, _ = g.lookupFileIDByTask(ctx, taskID)
 	}
 	if strings.TrimSpace(fid) == "" {
+		g.cleanupRapidTask(taskID)
 		return storage.RapidUploadResult{}, errors.New("光鸭秒传探测命中但未确认落盘 fileId")
 	}
 	return storage.RapidUploadResult{Matched: true, FileID: fid}, nil

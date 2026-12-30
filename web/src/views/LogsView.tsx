@@ -62,6 +62,8 @@ export function LogsView() {
   const [cleanConfirm, setCleanConfirm] = useState(false)
   const [dismissingIds, setDismissingIds] = useState<Set<number>>(new Set())
   const [undoingIds, setUndoingIds] = useState<Set<string>>(new Set())
+  const [undoConfirmItem, setUndoConfirmItem] = useState<typeof auditLog[number] | null>(null)
+  const undoBusy = undoingIds.size > 0
   const [tabLoading, setTabLoading] = useState(false)
   const [tabError, setTabError] = useState('')
   const logBoxRef = React.useRef<HTMLDivElement | null>(null)
@@ -82,8 +84,17 @@ export function LogsView() {
     setCleanSel(prev => new Set([...prev].filter(id => selectableIds.has(id))))
   }, [setCleanupQueue])
 
+  const cancelTabReload = React.useCallback(() => {
+    tabReqRef.current += 1
+    setTabLoading(false)
+  }, [])
+
   const reloadActiveTab = React.useCallback(() => {
-    if (!backendOnline) return
+    if (!backendOnline) {
+      setTabLoading(false)
+      setTabError('')
+      return
+    }
     const reqId = ++tabReqRef.current
     setTabLoading(true)
     setTabError('')
@@ -127,7 +138,9 @@ export function LogsView() {
           return false
         }
       }
-      if (q && !l.msg.toLowerCase().includes(q) && !l.task.toLowerCase().includes(q)) return false
+      const msg = (l.msg ?? '').toLowerCase()
+      const taskName = (l.task ?? '').toLowerCase()
+      if (q && !msg.includes(q) && !taskName.includes(q)) return false
       return true
     })
   }, [liveLogs, liveLevel, liveFilter, deferredLiveSearch, tasks])
@@ -143,8 +156,8 @@ export function LogsView() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-4 pt-2">
-        <h1 className="text-[22px] font-semibold tracking-tight text-foreground">日志</h1>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">日志</h1>
         <div className="flex max-w-full min-w-0 items-center gap-3 overflow-x-auto pb-0.5">
           <KTabs
             variant="underline"
@@ -199,7 +212,7 @@ export function LogsView() {
                 />
               </div>
             </div>
-            <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
+            <label className="flex h-9 cursor-pointer items-center gap-2 rounded-[10px] border border-border/90 bg-card px-3 text-[13px] shadow-[0_1px_1.5px_rgba(15,23,42,0.03)]">
               <KCheckbox checked={foldEmpty} aria-label="隐藏无变更记录" onCheckedChange={setFoldEmpty} />
               <span>隐藏无变更记录</span>
             </label>
@@ -238,10 +251,10 @@ export function LogsView() {
                     <span className="truncate text-[14px] font-medium text-foreground">{r.taskName}</span>
                     {r.empty && <span className="text-[12px] text-muted-foreground">无变更</span>}
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-muted-foreground num">
-                    <span>{r.start}</span>
-                    <span>{r.duration}</span>
-                    <span>{r.bytes}</span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-muted-foreground num">
+                    <span className="sm:min-w-[84px] sm:text-right">{r.start}</span>
+                    <span className="sm:min-w-[54px] sm:text-right">{r.duration}</span>
+                    <span className="sm:min-w-[54px] sm:text-right">{r.bytes}</span>
                   </div>
                 </button>
                 {expandedRunId === r.id && (
@@ -321,7 +334,7 @@ export function LogsView() {
                   ]}
                 />
               </div>
-              <div className="relative w-48">
+              <div className="relative min-w-[160px] flex-1 sm:w-48 sm:flex-none">
                 <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/70" />
                 <KInput value={liveSearch} onChange={e => setLiveSearch(e.target.value)} placeholder="过滤关键词..." className="pl-9 pr-8" />
                 {liveSearch && (
@@ -336,9 +349,9 @@ export function LogsView() {
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-[12px] text-muted-foreground num">共 {visibleLogs.length} 条</span>
-              <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[13px]">
+              <label className="flex h-9 cursor-pointer items-center gap-2 rounded-[10px] border border-border/90 bg-card px-3 text-[13px] shadow-[0_1px_1.5px_rgba(15,23,42,0.03)]">
                 <KCheckbox
                   checked={autoScroll}
                   aria-label="自动滚动实时日志"
@@ -395,7 +408,7 @@ export function LogsView() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-3">
               {readyClean > 0 && (
-                <label className="flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12.5px]">
+                <label className="flex h-9 cursor-pointer items-center gap-2 rounded-[10px] border border-border/90 bg-card px-3 text-[12.5px] shadow-[0_1px_1.5px_rgba(15,23,42,0.03)]">
                   <KCheckbox
                     checked={allReadySelected}
                     onCheckedChange={() => {
@@ -457,12 +470,12 @@ export function LogsView() {
                       disabled={dismissingIds.has(c.id)}
                       onClick={async () => {
                         setDismissingIds(prev => new Set(prev).add(c.id))
-                        tabReqRef.current += 1
+                        cancelTabReload()
                         try {
                           if (backendOnline) {
                             await api.dismissCleanup(c.id)
                           }
-                          tabReqRef.current += 1
+                          cancelTabReload()
                           setCleanupQueue(p => p.filter(x => x.id !== c.id))
                           setCleanSel(p => { const n = new Set(p); n.delete(c.id); return n })
                           toast('已忽略该待清理项')
@@ -499,8 +512,12 @@ export function LogsView() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span
                       className={cn(
-                        'inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-medium',
-                        au.kind === 'ai' ? 'bg-primary-soft primary-text' : 'bg-muted text-muted-foreground',
+                        'inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+                        au.kind === 'ai'
+                          ? 'bg-primary-soft primary-text'
+                          : au.kind === 'system'
+                            ? 'bg-amber-500/12 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300'
+                            : 'bg-muted text-muted-foreground',
                       )}
                     >
                       {au.kind === 'ai' ? 'AI' : au.kind === 'system' ? '系统' : '人工'}
@@ -510,35 +527,19 @@ export function LogsView() {
                       {au.action}
                     </span>
                   </div>
-                  <div className="mt-0.5 text-[12px] text-muted-foreground num">{au.time} · {au.scope}</div>
+                  <div className="mt-1 flex items-center gap-2 text-[12px] text-muted-foreground num">
+                    <span>{au.time}</span>
+                    <span className="text-border">·</span>
+                    <span>{au.scope}</span>
+                  </div>
                 </div>
                 <div className="flex justify-end sm:shrink-0">
                   {au.reversible && !au.undone ? (
                     <KButton
                       variant="outline"
                       size="sm"
-                      disabled={undoingIds.has(au.id)}
-                      onClick={async () => {
-                        setUndoingIds(prev => new Set(prev).add(au.id))
-                        try {
-                          if (backendOnline) {
-                            await api.undoAudit(au.id)
-                            const ok = await refreshBootstrap()
-                            if (ok) {
-                              toast.success(`已撤销：${au.action}`)
-                            } else {
-                              setAuditLog(prev => prev.map(x => (x.id === au.id ? { ...x, undone: true } : x)))
-                              toast.warning('已撤销，但刷新页面状态失败，请手动刷新')
-                            }
-                            return
-                          }
-                          undoAudit(au.id)
-                        } catch (e: any) {
-                          toast.error(`撤销失败：${e.message}`)
-                        } finally {
-                          setUndoingIds(prev => { const n = new Set(prev); n.delete(au.id); return n })
-                        }
-                      }}
+                      disabled={undoBusy}
+                      onClick={() => setUndoConfirmItem(au)}
                     >
                       <IconUndo className="h-3.5 w-3.5" /> {undoingIds.has(au.id) ? '撤销中...' : '撤销'}
                     </KButton>
@@ -554,6 +555,42 @@ export function LogsView() {
       )}
 
       <ConfirmModal
+        open={undoConfirmItem != null}
+        title="撤销此操作"
+        desc={undoConfirmItem ? `确定撤销「${undoConfirmItem.action}」吗？该操作将尝试回滚对应变更，请确认当前状态。` : ''}
+        confirmText="确认撤销"
+        danger
+        onCancel={() => { if (!undoBusy) setUndoConfirmItem(null) }}
+        onConfirm={async () => {
+          const au = undoConfirmItem
+          if (!au || undoBusy) return
+          setUndoingIds(prev => new Set(prev).add(au.id))
+          cancelTabReload()
+          try {
+            if (backendOnline) {
+              await api.undoAudit(au.id)
+              cancelTabReload()
+              const ok = await refreshBootstrap()
+              if (ok) {
+                toast.success(`已撤销：${au.action}`)
+              } else {
+                setAuditLog(prev => prev.map(x => (x.id === au.id ? { ...x, undone: true } : x)))
+                toast.warning('已撤销，但刷新页面状态失败，请手动刷新')
+              }
+              setUndoConfirmItem(null)
+              return
+            }
+            undoAudit(au.id)
+            setUndoConfirmItem(null)
+          } catch (e: any) {
+            toast.error(`撤销失败：${e.message}`)
+          } finally {
+            setUndoingIds(prev => { const n = new Set(prev); n.delete(au.id); return n })
+          }
+        }}
+      />
+
+      <ConfirmModal
         open={clearLogsConfirm}
         title="清空实时日志"
         desc="将清空全部实时日志记录（运行记录与操作记录不受影响），确定继续吗？"
@@ -561,11 +598,11 @@ export function LogsView() {
         danger
         onCancel={() => setClearLogsConfirm(false)}
         onConfirm={async () => {
-          tabReqRef.current += 1
+          cancelTabReload()
           if (backendOnline) {
             try { await api.clearLogs() } catch (e: any) { toast.error(e.message); return }
           }
-          tabReqRef.current += 1
+          cancelTabReload()
           setLiveLogs([])
           setClearLogsConfirm(false)
           toast.success('已清空全部实时日志')
@@ -585,11 +622,11 @@ export function LogsView() {
             setCleanConfirm(false)
             return
           }
-          tabReqRef.current += 1
+          cancelTabReload()
           if (backendOnline) {
             try {
               const res = await api.executeCleanup(ids)
-              tabReqRef.current += 1
+              cancelTabReload()
               const fresh = await api.listCleanup().catch(() => null)
               if (Array.isArray(fresh)) {
                 syncCleanupQueue(fresh)

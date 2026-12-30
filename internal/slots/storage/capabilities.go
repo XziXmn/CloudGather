@@ -188,6 +188,7 @@ type RapidUploadProbe struct {
 	SHA1      string `json:"sha1,omitempty"`
 	CID       string `json:"cid,omitempty"`
 	DstDirRel string `json:"dstDirRel"`
+	Overwrite bool   `json:"overwrite,omitempty"`
 }
 
 // RapidUploadResult reports whether instant upload matched without transferring file bytes.

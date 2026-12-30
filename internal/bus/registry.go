@@ -201,5 +201,5 @@ func (r *Registry) Undo(ctx context.Context, p Principal, auditID string) (err e
 	if err := fn(ctx, p, entry); err != nil {
 		return err
 	}
-	return r.db.MarkAuditUndone(auditID, entry.ID)
+	return r.db.MarkAuditUndoneWithActor(auditID, entry.ID, p.Name, p.Kind)
 }

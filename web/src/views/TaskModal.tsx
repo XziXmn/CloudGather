@@ -61,6 +61,7 @@ import {
   KCheckbox,
   KDialog,
   KInput,
+  KPathInput,
   KSelect,
   KSwitch,
   KTabs,
@@ -230,6 +231,7 @@ export function TaskModal() {
     taskModal,
     closeTaskModal,
     storages,
+    tasks,
     mediaServers,
     setTasks,
     addAudit,
@@ -691,7 +693,8 @@ export function TaskModal() {
 
   const buildStrmPreview = (cfg: Record<string, any>) => {
     const fmt = (cfg.format || 'fileid') as 'fileid' | 'path' | 'direct' | 'custom'
-    const base = (String(cfg.overrideServer || '').trim() || mediaWarp.baseUrl || 'http://127.0.0.1:8086').replace(/\/$/, '')
+    const fallbackOrigin = typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : 'http://127.0.0.1:8086'
+    const base = (String(cfg.overrideServer || '').trim() || mediaWarp.baseUrl || fallbackOrigin).replace(/\/$/, '')
     if (fmt === 'fileid') return `${base}/play/id/pan123/89421740?exp=1770000000&sig=9a7e`
     if (fmt === 'path') return `${base}/play/path/openlist/movies/Dune.2024.mkv?exp=1770000000&sig=9a7e`
     if (fmt === 'direct') return `http://openlist:5244/d/movies/Dune.2024.mkv`
@@ -754,9 +757,23 @@ export function TaskModal() {
         return
       }
       if (['file_sync', 'strm_gen', 'metadata_scrape', 'metadata_complete', 'metadata_zh'].includes(n.type)) {
-        if (n.input?.mode === 'explicit' && (!n.input.storageId || !(n.input.path || '').trim())) {
+        if (!n.input || (n.input.mode !== 'explicit' && n.input.mode !== 'prev')) {
+          failWith(`节点 ${i + 1}「${defOf(n.type).name}」缺少输入目录配置`, { kind: 'node', nodeId: n.id })
+          return
+        }
+        if (n.input.mode === 'explicit' && (!n.input.storageId || !(n.input.path || '').trim())) {
           failWith(`节点 ${i + 1}「${defOf(n.type).name}」请选择输入存储与目录`, { kind: 'node', nodeId: n.id })
           return
+        }
+        if (['file_sync', 'strm_gen', 'metadata_scrape'].includes(n.type)) {
+          if (!n.output || (n.output.mode !== 'explicit' && n.output.mode !== 'prev')) {
+            failWith(`节点 ${i + 1}「${defOf(n.type).name}」缺少输出目录配置`, { kind: 'node', nodeId: n.id })
+            return
+          }
+          if ((n.type === 'file_sync' || n.type === 'strm_gen') && n.output.mode === 'prev') {
+            failWith(`节点 ${i + 1}「${defOf(n.type).name}」的输出不能设为承接上一步`, { kind: 'node', nodeId: n.id })
+            return
+          }
         }
         if (n.output?.mode === 'explicit' && (!n.output.storageId || !(n.output.path || '').trim())) {
           failWith(`节点 ${i + 1}「${defOf(n.type).name}」请选择输出存储与目录`, { kind: 'node', nodeId: n.id })
@@ -822,8 +839,16 @@ export function TaskModal() {
       }
     }
 
+    const normalizedWf: WorkflowSpec = {
+      ...wf,
+      nodes: wf.nodes.map(n =>
+        n.type === 'file_sync'
+          ? { ...n, config: { ...n.config, threads: Math.max(1, Math.min(8, Math.round(Number(n.config.threads) || 2))) } }
+          : n,
+      ),
+    }
     const nextStatus = !draft.enabled ? 'paused' : (draft.status === 'paused' ? 'idle' : (draft.status || 'idle'))
-    const projected = projectTaskFromWorkflow({ ...draft, name: finalName, status: nextStatus }, wf)
+    const projected = projectTaskFromWorkflow({ ...draft, name: finalName, status: nextStatus }, normalizedWf)
     savingRef.current = true
     setSaving(true)
     try {
@@ -900,7 +925,7 @@ export function TaskModal() {
             前面暂无已启用且含输出的节点，请切换为「指定目录」
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[128px_minmax(0,1fr)_auto]">
+          <div className="space-y-2">
             <KSelect
               value={ep.storageId || defStorageId}
               onValueChange={v => setEp({ mode: 'explicit', storageId: v, path: ep.path || '/' })}
@@ -919,21 +944,29 @@ export function TaskModal() {
                 },
               }}
             />
-            <KInput
-              className="font-mono text-[12px]"
-              value={ep.path || ''}
-              onChange={e => setEp({ mode: 'explicit', storageId: ep.storageId || defStorageId, path: e.target.value })}
-              placeholder="/目录路径"
-            />
-            <KButton
-              variant="outline"
-              onClick={() => {
-                setNewDirName('')
-                setPicker({ nodeId: node.id, which, storageId: ep.storageId || defStorageId, path: ep.path || '/' })
-              }}
-            >
-              浏览
-            </KButton>
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+              <KPathInput
+                className="font-mono text-[12px]"
+                value={ep.path || ''}
+                onChange={v => setEp({ mode: 'explicit', storageId: ep.storageId || defStorageId, path: v })}
+                storageId={ep.storageId || defStorageId}
+                scene={which === 'input' ? 'task_src' : 'task_dst'}
+                extraHints={tasks
+                  .filter(t => t.srcStorage === (ep.storageId || defStorageId) || t.dstStorage === (ep.storageId || defStorageId))
+                  .flatMap(t => (which === 'input' ? [t.srcPath] : [t.dstPath]))
+                  .filter(Boolean)}
+                placeholder="/目录路径"
+              />
+              <KButton
+                variant="outline"
+                onClick={() => {
+                  setNewDirName('')
+                  setPicker({ nodeId: node.id, which, storageId: ep.storageId || defStorageId, path: ep.path || '/' })
+                }}
+              >
+                浏览
+              </KButton>
+            </div>
           </div>
         )}
       </div>
@@ -1382,7 +1415,8 @@ export function TaskModal() {
           {activeModObj.type === 'strm_rename' && (() => {
             const ownerStId = activeNodeObj ? resolveNodeSourceStorageId(wf.nodes, activeNodeObj.id) : ''
             const ownerSt = storages.find(s => s.id === ownerStId)
-            const autoCloud = ownerSt?.type === 'pan123' || ownerSt?.type === 'pan123_oauth' ? '123pan' : ownerSt?.type === 'guangya' ? '光鸭' : (ownerSt?.name || '123pan')
+            const ownerType = (ownerSt?.type || '').toLowerCase()
+            const autoCloud = ownerType.includes('123') ? '123pan' : ownerType.includes('guangya') ? '光鸭' : (ownerSt?.name || '123pan')
             const pvCfg = {
               pattern: String(activeModObj.config.pattern ?? '{short}{(,cloud,)}.strm'),
               cloudLabel: String(activeModObj.config.cloudLabel ?? ''),
@@ -1624,7 +1658,27 @@ export function TaskModal() {
               </div>
               <div className="space-y-1">
                 <label className="text-[12px] text-muted-foreground">并发线程（1–8）</label>
-                <KInput type="number" min={1} max={8} className="num" value={activeNodeObj.config.threads ?? 2} onChange={e => updateCfg({ threads: Math.max(1, Math.min(8, Number(e.target.value) || 1)) })} />
+                <KInput
+                  type="number"
+                  min={1}
+                  max={8}
+                  className="num"
+                  value={activeNodeObj.config.threads ?? 2}
+                  onChange={e => {
+                    const raw = e.target.value
+                    if (raw === '') {
+                      updateCfg({ threads: '' })
+                      return
+                    }
+                    const parsed = Number(raw)
+                    updateCfg({ threads: Number.isFinite(parsed) ? parsed : '' })
+                  }}
+                  onBlur={() => {
+                    const raw = activeNodeObj.config.threads
+                    const clamped = raw === '' || raw === undefined ? 2 : Math.max(1, Math.min(8, Math.round(Number(raw) || 2)))
+                    updateCfg({ threads: clamped })
+                  }}
+                />
               </div>
             </div>
             <div className="rounded-xl border border-border bg-card px-3.5 py-1">
@@ -2001,14 +2055,16 @@ export function TaskModal() {
 
               {/* Empty Canvas Quick Templates */}
               {wf.nodes.length === 0 ? (
-                <div className="w-full space-y-3 rounded-2xl border border-dashed border-border bg-card/90 p-5 text-center">
-                  <div className="text-[14.5px] font-semibold text-foreground">从场景模板快速开始，或点击上方 + 自由搭建</div>
-                  <p className="text-[12.5px] text-muted-foreground">每个节点自带输入/输出目录，下游默认承接上一步输出，规则直接挂载到节点下。</p>
-                  <div className="grid grid-cols-1 gap-2.5 pt-1 text-left sm:grid-cols-3">
+                <div className="soft-card w-full space-y-4 p-5 text-center">
+                  <div>
+                    <div className="text-[14.5px] font-semibold text-foreground">从场景模板快速开始，或点击上方 + 自由搭建</div>
+                    <p className="mt-1 text-[12.5px] text-muted-foreground">每个节点自带输入/输出目录，下游默认承接上一步输出，规则直接挂载到节点下。</p>
+                  </div>
+                  <div className="surface-tray grid grid-cols-1 gap-1.5 text-left sm:grid-cols-3">
                     <button
                       type="button"
                       onClick={() => applyTemplate('strm')}
-                      className="rounded-xl border border-border bg-subtle/60 p-3 transition-colors hover:border-primary/50 hover:bg-primary-soft/45"
+                      className="rounded-[12px] border border-border/75 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-colors hover:border-primary/50 hover:bg-primary-soft/35"
                     >
                       <div className="text-[13px] font-semibold text-foreground">网盘 STRM 入库</div>
                       <div className="mt-1 text-[11.5px] text-muted-foreground">STRM (+元数据) → 刷新</div>
@@ -2016,7 +2072,7 @@ export function TaskModal() {
                     <button
                       type="button"
                       onClick={() => applyTemplate('sync_scrape')}
-                      className="rounded-xl border border-border bg-subtle/60 p-3 transition-colors hover:border-primary/50 hover:bg-primary-soft/45"
+                      className="rounded-[12px] border border-border/75 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-colors hover:border-primary/50 hover:bg-primary-soft/35"
                     >
                       <div className="text-[13px] font-semibold text-foreground">同步 + STRM + 刮削</div>
                       <div className="mt-1 text-[11.5px] text-muted-foreground">同步 → STRM → 刮削</div>
@@ -2024,7 +2080,7 @@ export function TaskModal() {
                     <button
                       type="button"
                       onClick={() => applyTemplate('complete_zh')}
-                      className="rounded-xl border border-border bg-subtle/60 p-3 transition-colors hover:border-primary/50 hover:bg-primary-soft/45"
+                      className="rounded-[12px] border border-border/75 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-colors hover:border-primary/50 hover:bg-primary-soft/35"
                     >
                       <div className="text-[13px] font-semibold text-foreground">补全 + 汉化</div>
                       <div className="mt-1 text-[11.5px] text-muted-foreground">补全 → 汉化 → 刷新</div>
@@ -2357,6 +2413,14 @@ export function TaskModal() {
                             if (key === 'output' && (n.type === 'file_sync' || n.type === 'strm_gen') && n[key].mode === 'prev') {
                               throw new Error(`节点 #${i + 1}（${n.type}）的 output.mode 不能为 prev`)
                             }
+                          }
+                        }
+                        if (n.enabled !== false) {
+                          if (['file_sync', 'strm_gen', 'metadata_scrape', 'metadata_complete', 'metadata_zh'].includes(n.type) && n.input == null) {
+                            throw new Error(`节点 #${i + 1}（${n.type}）缺少 input 目录配置`)
+                          }
+                          if (['file_sync', 'strm_gen', 'metadata_scrape'].includes(n.type) && n.output == null) {
+                            throw new Error(`节点 #${i + 1}（${n.type}）缺少 output 目录配置`)
                           }
                         }
                         if (n.config !== undefined && !isPlainObject(n.config)) {

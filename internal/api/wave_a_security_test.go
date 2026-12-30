@@ -23,7 +23,7 @@ func TestWaveASecurityAndMCPHardening(t *testing.T) {
 	}
 	defer db.Close()
 
-	_, _ = db.SaveStorage(store.Storage{ID: "st_1", Name: "主盘", DriverType: "local", RootPath: dir, Enabled: true})
+	_, _ = db.SaveStorage(store.Storage{ID: "st_1", Name: "主盘", DriverType: "pan123", Enabled: true})
 	srv := NewServer(db, dir, nil)
 	h := srv.Handler()
 

@@ -85,3 +85,39 @@ export function normalizeBaseUrl(raw: string): string {
     return trimmed.toLowerCase()
   }
 }
+
+export function maskUrlCredentials(raw: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+  try {
+    const u = new URL(trimmed)
+    if (u.username || u.password) {
+      u.username = '<redacted>'
+      u.password = ''
+      const out = u.toString()
+      // Avoid adding a trailing slash when the original URL had no explicit path.
+      if (!u.pathname || u.pathname === '/') {
+        const hasTrailSlash = /^https?:\/\/[^/?#]+\//.test(trimmed)
+        if (!hasTrailSlash) return out.replace(/\/([?#]|$)/, '$1')
+      }
+      return out
+    }
+    return trimmed
+  } catch {
+    return trimmed.replace(/(:\/\/)[^/@\s]+@/g, '$1<redacted>@')
+  }
+}
+
+export function storageTileClass(driverType: string): string {
+  const t = (driverType || '').toLowerCase()
+  if (t.startsWith('local')) {
+    return 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900'
+  }
+  if (t.includes('123')) {
+    return 'bg-sky-500 text-white'
+  }
+  if (t.includes('guangya')) {
+    return 'bg-amber-500 text-white'
+  }
+  return 'bg-teal-600 text-white'
+}

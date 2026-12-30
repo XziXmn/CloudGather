@@ -126,4 +126,101 @@ func TestGuangyaRound13Fixes(t *testing.T) {
 	if deleteUploadHits.Load() != 1 {
 		t.Fatalf("expected zombie upload task deleted once, got %d", deleteUploadHits.Load())
 	}
+
+	// Test CheckRapidUpload clear error when pure GCID misses without MD5.
+	dNoUpload := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "allow_upload": false},
+	})
+	if res, rerr := dNoUpload.CheckRapidUpload(context.Background(), storage.RapidUploadProbe{
+		Name: "gcid.mkv", SizeByte: 100, GCID: "0123456789ABCDEF0123456789ABCDEF01234567", DstDirRel: "/",
+	}); rerr == nil || !strings.Contains(rerr.Error(), "MD5") || res.Matched {
+		t.Fatalf("expected clear MD5 hint for pure GCID miss, got res=%+v err=%v", res, rerr)
+	}
+}
+
+func TestGuangyaOmittedCodeSuccessAndErrors(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("ok_omitted")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load().(string) {
+		case "ok_omitted":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"msg": "success",
+				"data": map[string]any{
+					"total": 1,
+					"list": []map[string]any{
+						{"fileId": "f1", "fileName": "demo.mkv", "resType": 1, "fileSize": 100, "gcid": "0123456789abcdef0123456789abcdef01234567", "thumbnail": "https://img.example.com/t.jpg"},
+					},
+				},
+			})
+		case "denied_omitted":
+			_ = json.NewEncoder(w).Encode(map[string]any{"msg": "access denied"})
+		case "oauth_err":
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant", "error_description": "expired"})
+		default:
+			_, _ = w.Write([]byte("<html>blocked</html>"))
+		}
+	}))
+	defer srv.Close()
+
+	d := New(storage.DriverConfig{
+		DriverType: "guangya",
+		Token:      "tok",
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL},
+	})
+
+	items, err := d.List(context.Background(), "/")
+	if err != nil || len(items) != 1 || items[0].Name != "demo.mkv" {
+		t.Fatalf("expected omitted-code success list with 1 item, got len=%d err=%v", len(items), err)
+	}
+	if items[0].Hash != "0123456789abcdef0123456789abcdef01234567" || items[0].ThumbURL != "https://img.example.com/t.jpg" {
+		t.Fatalf("expected gcid and thumbnail mapped, got hash=%q thumb=%q", items[0].Hash, items[0].ThumbURL)
+	}
+
+	mode.Store("denied_omitted")
+	if _, err := d.List(context.Background(), "/"); err == nil || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("expected denied_omitted error, got %v", err)
+	}
+
+	mode.Store("oauth_err")
+	if _, err := d.List(context.Background(), "/"); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected oauth_err error, got %v", err)
+	}
+
+	mode.Store("html")
+	if _, err := d.List(context.Background(), "/"); err == nil || !strings.Contains(err.Error(), "非 JSON") {
+		t.Fatalf("expected non-JSON error, got %v", err)
+	}
+
+	// postPublic (share access token / list) also accepts omitted "code": 0
+	var pubMode atomic.Value
+	pubMode.Store("ok")
+	pubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pubMode.Load().(string) == "ok" {
+			switch r.URL.Path {
+			case "/userres/v1/get_share_access_token":
+				_ = json.NewEncoder(w).Encode(map[string]any{"msg": "success", "data": map[string]any{"accessToken": "acc_ok"}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"msg":  "success",
+					"data": map[string]any{"total": 1, "list": []map[string]any{{"fileId": "sf1", "fileName": "s.mkv", "resType": 1, "fileSize": 42}}},
+				})
+			}
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"msg": "share expired"})
+	}))
+	defer pubSrv.Close()
+	dp := New(storage.DriverConfig{DriverType: "guangya", Extra: map[string]any{"auth_mode": "api_full", "api_base": pubSrv.URL}})
+	ref, _ := dp.ParseShareURL("https://www.guangyapan.com/s/test_share_1", "")
+	sr, err := dp.ListShare(context.Background(), ref, storage.ShareListOptions{MaxDepth: 1})
+	if err != nil || len(sr.Entries) != 1 || sr.Entries[0].Name != "s.mkv" {
+		t.Fatalf("expected ListShare omitted-code success, got entries=%d err=%v", len(sr.Entries), err)
+	}
+	pubMode.Store("err")
+	if _, err := dp.ListShare(context.Background(), ref, storage.ShareListOptions{MaxDepth: 1}); err == nil || !strings.Contains(err.Error(), "share expired") {
+		t.Fatalf("expected ListShare error for non-success msg, got %v", err)
+	}
 }

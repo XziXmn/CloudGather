@@ -9,6 +9,7 @@ import {
   KButton,
   KDialog,
   KInput,
+  KPathInput,
   KSelect,
   StatusText,
   SwitchRow,
@@ -79,8 +80,8 @@ export function WebhookSettingsPanel() {
     setCd2On(Boolean(systemSettings.cd2Enabled ?? false))
     setMpOn(Boolean(systemSettings.mpEnabled ?? false))
     setEmbyDelOn(Boolean(systemSettings.embyDeleteSync ?? false))
-    if (cd2Clean && Array.isArray(systemSettings.cd2Mappings)) setCd2Mappings(systemSettings.cd2Mappings)
-    if (mpClean && Array.isArray(systemSettings.mpMappings)) setMpMappings(systemSettings.mpMappings)
+    if (cd2Clean && systemSettings.cd2Mappings !== undefined) setCd2Mappings(Array.isArray(systemSettings.cd2Mappings) ? systemSettings.cd2Mappings : [])
+    if (mpClean && systemSettings.mpMappings !== undefined) setMpMappings(Array.isArray(systemSettings.mpMappings) ? systemSettings.mpMappings : [])
     if (embyPrefixClean && systemSettings.embyStrmPrefix !== undefined) setEmbyPrefix(String(systemSettings.embyStrmPrefix || '/strm'))
     if (debounceClean) setWhDebounce(String(systemSettings.webhookDebounceSec ?? 2))
     if (delayClean) setWhDelay(String(systemSettings.webhookDelaySec ?? 0))
@@ -109,12 +110,27 @@ export function WebhookSettingsPanel() {
         nextPatch.embyStrmPrefix = targetPrefix
       }
     }
+    const sentWhSnap = {
+      webhookDebounceSec: whDraftsRef.current.whDebounce,
+      webhookDelaySec: whDraftsRef.current.whDelay,
+      cd2Mappings: JSON.stringify(whDraftsRef.current.cd2Mappings),
+      mpMappings: JSON.stringify(whDraftsRef.current.mpMappings),
+      embyStrmPrefix: whDraftsRef.current.embyPrefix,
+    }
     setSavingWh(true)
     try {
       const saved = backendOnline
         ? await api.saveSettings(nextPatch)
         : { ...systemSettings, ...nextPatch }
-      for (const k of Object.keys(nextPatch)) forceSyncWhKeysRef.current.add(k)
+      const live = whDraftsRef.current
+      for (const k of Object.keys(nextPatch)) {
+        if (k === 'webhookDebounceSec' && live.whDebounce !== sentWhSnap.webhookDebounceSec) continue
+        if (k === 'webhookDelaySec' && live.whDelay !== sentWhSnap.webhookDelaySec) continue
+        if (k === 'cd2Mappings' && JSON.stringify(live.cd2Mappings) !== sentWhSnap.cd2Mappings) continue
+        if (k === 'mpMappings' && JSON.stringify(live.mpMappings) !== sentWhSnap.mpMappings) continue
+        if (k === 'embyStrmPrefix' && live.embyPrefix !== sentWhSnap.embyStrmPrefix) continue
+        forceSyncWhKeysRef.current.add(k)
+      }
       setSystemSettings(saved)
       toast.success('Webhook 设置已保存')
       return true
@@ -181,6 +197,7 @@ export function WebhookSettingsPanel() {
                 <SwitchRow
                   title="启用事件接收"
                   desc="收到上传或移动通知后自动增量入库"
+                  disabled={savingWh}
                   checked={cd2On}
                   onCheckedChange={async v => {
                     const prev = cd2On
@@ -228,21 +245,36 @@ body = '''
                   </div>
                 </div>
                 {cd2Mappings.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-border bg-card px-4 py-4 text-center text-[12.5px] text-muted-foreground">
+                  <div className="rounded-xl bg-subtle/60 px-4 py-4 text-center text-[12.5px] text-muted-foreground">
                     留空时将直接按原路径匹配任务
                   </div>
                 ) : (
                   <div className="space-y-2">
                     {cd2Mappings.map((m, idx) => (
                       <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_136px_1fr_auto]">
-                        <KInput className="font-mono text-[12px]" placeholder="CD2 路径前缀，如 /CloudNAS/123" value={m.serverPrefix} onChange={e => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)))} />
+                        <KPathInput
+                          className="rounded-[10px] font-mono text-[12px]"
+                          placeholder="CD2 路径前缀，如 /CloudNAS/123"
+                          value={m.serverPrefix}
+                          onChange={v => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: v } : x)))}
+                          scene="mapping_server"
+                          allowCreateDir={false}
+                        />
                         <KSelect
                           value={m.storageId || '__any__'}
                           onValueChange={v => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, storageId: v === '__any__' ? '' : v } : x)))}
                           options={[{ value: '__any__', label: '不限存储' }, ...storages.map(s => ({ value: s.id, label: s.name }))]}
                         />
-                        <KInput className="font-mono text-[12px]" placeholder="映射目标路径，如 /影视库" value={m.storagePrefix} onChange={e => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)))} />
-                        <KButton variant="ghost" size="sm" onClick={() => setCd2Mappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
+                        <KPathInput
+                          className="rounded-[10px] font-mono text-[12px]"
+                          placeholder="映射目标路径，如 /影视库"
+                          value={m.storagePrefix}
+                          onChange={v => setCd2Mappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: v } : x)))}
+                          storageId={m.storageId && m.storageId !== '__any__' ? m.storageId : undefined}
+                          scene="mapping_storage"
+                          allowCreateDir={false}
+                        />
+                        <KButton variant="ghost" className="h-9 rounded-[10px]" onClick={() => setCd2Mappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
                       </div>
                     ))}
                   </div>
@@ -263,6 +295,7 @@ body = '''
               <div className="space-y-3">
                 <SwitchRow
                   title="接收整理完成回调"
+                  disabled={savingWh}
                   checked={mpOn}
                   onCheckedChange={async v => {
                     const prev = mpOn
@@ -278,21 +311,36 @@ body = '''
                   </KButton>
                 </div>
                 {mpMappings.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-border bg-card px-4 py-4 text-center text-[12.5px] text-muted-foreground">
+                  <div className="rounded-xl bg-subtle/60 px-4 py-4 text-center text-[12.5px] text-muted-foreground">
                     留空时将直接按原路径匹配任务
                   </div>
                 ) : (
                   <div className="space-y-2">
                     {mpMappings.map((m, idx) => (
                       <div key={idx} className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_136px_1fr_auto]">
-                        <KInput className="font-mono text-[12px]" placeholder="MP 路径前缀，如 /media/movie" value={m.serverPrefix} onChange={e => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: e.target.value } : x)))} />
+                        <KPathInput
+                          className="rounded-[10px] font-mono text-[12px]"
+                          placeholder="MP 路径前缀，如 /media/movie"
+                          value={m.serverPrefix}
+                          onChange={v => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, serverPrefix: v } : x)))}
+                          scene="mapping_server"
+                          allowCreateDir={false}
+                        />
                         <KSelect
                           value={m.storageId || '__any__'}
                           onValueChange={v => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, storageId: v === '__any__' ? '' : v } : x)))}
                           options={[{ value: '__any__', label: '不限存储' }, ...storages.map(s => ({ value: s.id, label: s.name }))]}
                         />
-                        <KInput className="font-mono text-[12px]" placeholder="映射目标路径，如 /movie" value={m.storagePrefix} onChange={e => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: e.target.value } : x)))} />
-                        <KButton variant="ghost" size="sm" onClick={() => setMpMappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
+                        <KPathInput
+                          className="rounded-[10px] font-mono text-[12px]"
+                          placeholder="映射目标路径，如 /movie"
+                          value={m.storagePrefix}
+                          onChange={v => setMpMappings(p => p.map((x, i) => (i === idx ? { ...x, storagePrefix: v } : x)))}
+                          storageId={m.storageId && m.storageId !== '__any__' ? m.storageId : undefined}
+                          scene="mapping_storage"
+                          allowCreateDir={false}
+                        />
+                        <KButton variant="ghost" className="h-9 rounded-[10px]" onClick={() => setMpMappings(p => p.filter((_, i) => i !== idx))}>删除</KButton>
                       </div>
                     ))}
                   </div>
@@ -333,7 +381,7 @@ body = '''
                         document.body.appendChild(a)
                         a.click()
                         a.remove()
-                        URL.revokeObjectURL(url)
+                        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
                         toast.success('已下载油猴脚本')
                       } catch (e: any) {
                         toast.error(`下载失败：${e.message}`)
@@ -381,6 +429,7 @@ body = '''
                   title="启用 Emby 删除同步（高风险）"
                   desc="在 Emby 删除影片后同步删除网盘对应源文件"
                   danger
+                  disabled={savingWh}
                   checked={embyDelOn}
                   onCheckedChange={async v => {
                     if (v) setEmbyDelConfirmOpen(true)
@@ -394,7 +443,15 @@ body = '''
                 <div className="space-y-1.5">
                   <label className="text-[12.5px] font-medium text-muted-foreground">Emby 容器内的 STRM 根路径</label>
                   <div className="flex gap-2">
-                    <KInput className="min-w-0 flex-1 font-mono text-[12.5px]" value={embyPrefix} onChange={e => setEmbyPrefix(e.target.value)} placeholder="/strm" />
+                    <div className="min-w-0 flex-1">
+                      <KPathInput
+                        className="font-mono text-[12.5px]"
+                        value={embyPrefix}
+                        onChange={setEmbyPrefix}
+                        scene="strm_root"
+                        placeholder="/strm"
+                      />
+                    </div>
                     <KButton className="shrink-0" variant="outline" disabled={savingWh} onClick={() => void saveWebhookPatch({ embyStrmPrefix: embyPrefix.trim() })}>
                       保存路径
                     </KButton>

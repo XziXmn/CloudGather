@@ -3,23 +3,28 @@ package sub
 import (
 	"context"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
-// ProviderDescriptor describes one pluggable resource discovery site (e.g. tg, hgeme, future sites).
+// ProviderDescriptor describes one pluggable resource discovery site (e.g. tg, gying, aipan, etc.).
 type ProviderDescriptor struct {
 	ID           string   `json:"id"`
+	PluginID     string   `json:"pluginId,omitempty"`
 	Name         string   `json:"name"`
 	Kinds        []string `json:"kinds"` // share_guangya|share_123|rapid|magnet
 	SupportsSubs bool     `json:"supportsSubs"`
 	MinIntervalS int      `json:"minIntervalS"`
 }
 
-// ProviderStatus reports runtime descriptor + health + budget cooldown for one provider.
+// ProviderStatus reports runtime descriptor + enabled flag + health + budget cooldown for one provider.
 type ProviderStatus struct {
 	Descriptor    ProviderDescriptor `json:"descriptor"`
+	Enabled       bool               `json:"enabled"`
 	Healthy       bool               `json:"healthy"`
 	Detail        string             `json:"detail,omitempty"`
 	CooldownUntil string             `json:"cooldownUntil,omitempty"`
@@ -169,6 +174,7 @@ type ProviderRegistry struct {
 	mu      sync.RWMutex
 	entries map[string]providerEntry
 	budget  *ProviderBudget
+	db      *store.DB
 }
 
 func NewProviderRegistry() *ProviderRegistry {
@@ -176,6 +182,50 @@ func NewProviderRegistry() *ProviderRegistry {
 		entries: make(map[string]providerEntry),
 		budget:  NewProviderBudget(),
 	}
+}
+
+func (r *ProviderRegistry) SetDB(db *store.DB) {
+	r.mu.Lock()
+	r.db = db
+	r.mu.Unlock()
+}
+
+func (r *ProviderRegistry) effectiveMinInterval(ent providerEntry) time.Duration {
+	sec := ent.desc.MinIntervalS
+	r.mu.RLock()
+	db := r.db
+	r.mu.RUnlock()
+	if db != nil && ent.desc.PluginID != "" {
+		if plugins, err := db.ListPlugins(); err == nil {
+			for _, pl := range plugins {
+				if pl.ID != ent.desc.PluginID || pl.Config == nil {
+					continue
+				}
+				if raw, ok := pl.Config["minIntervalSec"]; ok && raw != nil {
+					switch v := raw.(type) {
+					case float64:
+						n := int(v)
+						if n >= 0 && n <= 300 {
+							sec = n
+						}
+					case int:
+						if v >= 0 && v <= 300 {
+							sec = v
+						}
+					case string:
+						if n, perr := strconv.Atoi(strings.TrimSpace(v)); perr == nil && n >= 0 && n <= 300 {
+							sec = n
+						}
+					}
+				}
+				break
+			}
+		}
+	}
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
 }
 
 func (r *ProviderRegistry) Register(desc ProviderDescriptor, p SearchProvider) {
@@ -220,19 +270,50 @@ func (r *ProviderRegistry) Statuses(ctx context.Context) []ProviderStatus {
 		list = append(list, e)
 	}
 	r.mu.RUnlock()
-	sort.Slice(list, func(i, j int) bool { return list[i].desc.ID < list[j].desc.ID })
+	sort.Slice(list, func(i, j int) bool {
+		return providerOrderRank(list[i].desc.ID) < providerOrderRank(list[j].desc.ID)
+	})
 	now := time.Now().UTC()
 	out := make([]ProviderStatus, 0, len(list))
 	for _, e := range list {
 		h := e.provider.Health(ctx)
+		enabled := !strings.Contains(h.Detail, "已在插件中停用")
 		out = append(out, ProviderStatus{
 			Descriptor:    e.desc,
+			Enabled:       enabled,
 			Healthy:       h.Healthy,
 			Detail:        h.Detail,
 			CooldownUntil: r.budget.CooldownUntil(e.desc.ID, now),
 		})
 	}
 	return out
+}
+
+func providerOrderRank(id string) string {
+	switch id {
+	case "tg":
+		return "00_tg"
+	case "gying":
+		return "01_gying"
+	case "aipan":
+		return "02_aipan"
+	case "jikepan":
+		return "03_jikepan"
+	case "pansearch":
+		return "04_pansearch"
+	case "hunhepan":
+		return "05_hunhepan"
+	case "btbtlb":
+		return "06_btbtlb"
+	case "seedhub":
+		return "07_seedhub"
+	case "erxiao":
+		return "08_erxiao"
+	case "nyaa":
+		return "09_nyaa"
+	default:
+		return "99_" + id
+	}
 }
 
 // Allow checks provider rate limiting and failure cooldown using its registered MinIntervalS.
@@ -245,8 +326,8 @@ func (r *ProviderRegistry) Allow(id string, now time.Time) (bool, string) {
 	ent, ok := r.entries[pid]
 	r.mu.RUnlock()
 	var minInterval time.Duration
-	if ok && ent.desc.MinIntervalS > 0 {
-		minInterval = time.Duration(ent.desc.MinIntervalS) * time.Second
+	if ok {
+		minInterval = r.effectiveMinInterval(ent)
 	}
 	return r.budget.Allow(pid, minInterval, now)
 }
@@ -261,13 +342,14 @@ func (r *ProviderRegistry) Acquire(ctx context.Context, id string) (bool, string
 	ent, ok := r.entries[pid]
 	r.mu.RUnlock()
 	var minInterval time.Duration
-	if ok && ent.desc.MinIntervalS > 0 {
-		minInterval = time.Duration(ent.desc.MinIntervalS) * time.Second
+	if ok {
+		minInterval = r.effectiveMinInterval(ent)
 	}
 	return r.budget.Acquire(ctx, pid, minInterval)
 }
 
 // AllowProvider checks whether provider id should run for this subscription's sourceSites whitelist.
+// Legacy "hgeme" selections transparently match the built-in "gying" provider.
 func AllowProvider(sourceSites []string, providerID string) bool {
 	if len(sourceSites) == 0 {
 		return true
@@ -276,6 +358,12 @@ func AllowProvider(sourceSites []string, providerID string) bool {
 	for _, raw := range sourceSites {
 		tok := strings.ToLower(strings.TrimSpace(raw))
 		if tok == pid || strings.HasPrefix(tok, pid+":") {
+			return true
+		}
+		if pid == "gying" && (tok == "hgeme" || strings.HasPrefix(tok, "hgeme:")) {
+			return true
+		}
+		if pid == "hgeme" && (tok == "gying" || strings.HasPrefix(tok, "gying:")) {
 			return true
 		}
 	}

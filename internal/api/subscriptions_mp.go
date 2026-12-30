@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
@@ -146,7 +147,7 @@ func (s *Server) registerSubscriptionMPBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.batch", Domain: "subscription", Summary: "批量启用、暂停、检查或删除订阅", Perm: bus.PermConfig,
+		ID: "sub.batch", Domain: "subscription", Summary: "批量启用、暂停、检查或删除订阅", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["ids","action"],"properties":{"ids":{"type":"array","items":{"type":"string"}},"action":{"type":"string","enum":["pause","resume","delete","check"]}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -155,6 +156,20 @@ func (s *Server) registerSubscriptionMPBusOps() {
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			switch strings.ToLower(strings.TrimSpace(in.Action)) {
+			case "check", "pause", "resume":
+				if !p.HasPerm(bus.PermRun) {
+					return nil, errors.New("permission denied: sub.batch action requires run permission")
+				}
+			case "delete":
+				if !p.HasPerm(bus.PermConfig) {
+					return nil, errors.New("permission denied: sub.batch delete requires config permission")
+				}
+			default:
+				if !p.HasPerm(bus.PermConfig) {
+					return nil, errors.New("permission denied: sub.batch requires config permission")
+				}
 			}
 			return s.batchSubscriptions(ctx, p.Name, p.Kind, in.IDs, in.Action)
 		},
@@ -217,10 +232,11 @@ func (s *Server) registerSubscriptionMPBusOps() {
 			if err := json.Unmarshal(raw, &cfgs); err != nil {
 				return nil, err
 			}
-			if err := s.saveDefaultSubscribeConfigs(cfgs, p.Name, p.Kind); err != nil {
+			merged, err := s.saveDefaultSubscribeConfigs(cfgs, p.Name, p.Kind)
+			if err != nil {
 				return nil, err
 			}
-			return cfgs, nil
+			return merged, nil
 		},
 	})
 
@@ -321,7 +337,13 @@ func (s *Server) registerSubscriptionMPBusOps() {
 }
 
 func (s *Server) resetSubscription(id, actor, actorKind string) (store.Subscription, error) {
-	if err := s.DB.ResetSubscriptionProgress(id); err != nil {
+	var err error
+	if s.SubEngine != nil {
+		err = s.SubEngine.ResetSubscription(id)
+	} else {
+		err = s.DB.ResetSubscriptionProgress(id)
+	}
+	if err != nil {
 		return store.Subscription{}, err
 	}
 	saved, err := s.DB.GetSubscription(id)
@@ -350,18 +372,18 @@ func (s *Server) completeSubscription(id string, removeActive bool, actor, actor
 	return map[string]any{"history": hist, "removed": removeActive}, nil
 }
 
-func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscribeConfig, actor, actorKind string) error {
+func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscribeConfig, actor, actorKind string) (map[string]store.DefaultSubscribeConfig, error) {
 	for mt, def := range cfgs {
 		switch mt {
 		case "tv", "movie", "anime", "variety":
 		default:
-			return fmt.Errorf("默认模板媒体类型无效：%s（仅支持 tv/movie/anime/variety）", mt)
+			return nil, fmt.Errorf("默认模板媒体类型无效：%s（仅支持 tv/movie/anime/variety）", mt)
 		}
 		if hasDotDotSegment(def.PrimaryDstPath) || hasDotDotSegment(def.SecondaryDstPath) {
-			return fmt.Errorf("默认模板「%s」目标目录包含非法路径穿越段（..）", mt)
+			return nil, fmt.Errorf("默认模板「%s」目标目录包含非法路径穿越段（..）", mt)
 		}
 		if def.SearchIntervalHours < 0 || def.SearchIntervalHours > 8760 {
-			return fmt.Errorf("默认模板「%s」检查周期须为 0 或 1–8760 小时", mt)
+			return nil, fmt.Errorf("默认模板「%s」检查周期须为 0 或 1–8760 小时", mt)
 		}
 		for _, rx := range []struct{ label, pat string }{
 			{"质量正则", def.Quality},
@@ -370,26 +392,38 @@ func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscr
 		} {
 			if p := strings.TrimSpace(rx.pat); p != "" {
 				if _, err := regexp.Compile("(?i)" + p); err != nil {
-					return fmt.Errorf("默认模板「%s」%s语法无效：%v", mt, rx.label, err)
+					return nil, fmt.Errorf("默认模板「%s」%s语法无效：%v", mt, rx.label, err)
 				}
 			}
 		}
 		if err := sub.ValidateHardFilters(def.IncludeRegex, def.ExcludeRegex); err != nil {
-			return fmt.Errorf("默认模板「%s」%w", mt, err)
+			return nil, fmt.Errorf("默认模板「%s」%w", mt, err)
 		}
 		if sid := strings.TrimSpace(def.PrimaryStorageID); sid != "" {
-			if _, err := s.DB.GetStorage(sid, false); err != nil {
-				return fmt.Errorf("默认模板「%s」主目标存储不存在：%s", mt, sid)
+			st, err := s.DB.GetStorage(sid, false)
+			if err != nil {
+				return nil, fmt.Errorf("默认模板「%s」主目标存储不存在：%s", mt, sid)
+			}
+			if strings.EqualFold(st.DriverType, "local") {
+				return nil, fmt.Errorf("默认模板「%s」主目标仅支持云盘存储，不支持本地存储", mt)
 			}
 		}
 		if sid := strings.TrimSpace(def.SecondaryStorageID); sid != "" {
-			if _, err := s.DB.GetStorage(sid, false); err != nil {
-				return fmt.Errorf("默认模板「%s」备用目标存储不存在：%s", mt, sid)
+			st, err := s.DB.GetStorage(sid, false)
+			if err != nil {
+				return nil, fmt.Errorf("默认模板「%s」备用目标存储不存在：%s", mt, sid)
+			}
+			if strings.EqualFold(st.DriverType, "local") {
+				return nil, fmt.Errorf("默认模板「%s」备选目标仅支持云盘存储，不支持本地存储", mt)
 			}
 		}
 	}
 	s.settingsMu.Lock()
-	cur, _ := s.DB.GetDefaultSubscribeConfigs()
+	cur, gerr := s.DB.GetDefaultSubscribeConfigs()
+	if gerr != nil {
+		s.settingsMu.Unlock()
+		return nil, gerr
+	}
 	merged := make(map[string]store.DefaultSubscribeConfig, len(cur)+len(cfgs))
 	for k, v := range cur {
 		merged[k] = v
@@ -400,10 +434,10 @@ func (s *Server) saveDefaultSubscribeConfigs(cfgs map[string]store.DefaultSubscr
 	err := s.DB.SaveDefaultSubscribeConfigs(merged)
 	s.settingsMu.Unlock()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "订阅默认模板", "更新了按媒体类型分类的默认订阅规则模板", "sub.defaults.save", nil)
-	return nil
+	return merged, nil
 }
 
 func (s *Server) deleteFilterRuleGroupWithUndo(id, actor, actorKind string) (string, error) {
@@ -514,6 +548,7 @@ func (s *Server) resubscribeFromHistory(ctx context.Context, actor, actorKind, h
 		SeasonNum:            h.SeasonNum,
 		TMDBID:               h.TMDBID,
 		BangumiID:            h.BangumiID,
+		DoubanID:             h.DoubanID,
 		IMDBID:               h.IMDBID,
 		PosterURL:            h.PosterURL,
 		BackdropURL:          h.BackdropURL,
@@ -633,6 +668,8 @@ const (
 	posterCacheTTL      = 15 * time.Minute
 )
 
+var reDoubanPosterHost = regexp.MustCompile(`^(?:img[1-9]|qnmob3(?:-sign)?)\.doubanio\.com$`)
+
 func isAllowedPosterURL(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || u.User != nil {
 		return false
@@ -640,34 +677,56 @@ func isAllowedPosterURL(u *url.URL) bool {
 	if p := u.Port(); p != "" && p != "443" {
 		return false
 	}
-	return allowedPosterHosts[strings.ToLower(u.Hostname())]
+	host := strings.ToLower(u.Hostname())
+	return allowedPosterHosts[host] || reDoubanPosterHost.MatchString(host)
 }
+
+var (
+	posterCGNATPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	posterBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
 
 func isPublicPosterIP(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !addr.IsLinkLocalMulticast() && !addr.IsMulticast() && !addr.IsUnspecified()
+	return addr.IsGlobalUnicast() &&
+		!addr.IsPrivate() &&
+		!addr.IsLoopback() &&
+		!addr.IsLinkLocalUnicast() &&
+		!addr.IsLinkLocalMulticast() &&
+		!addr.IsMulticast() &&
+		!addr.IsUnspecified() &&
+		!posterCGNATPrefix.Contains(addr) &&
+		!posterBenchmarkPrefix.Contains(addr)
 }
 
 func (s *Server) getPosterHTTPClient(proxyURL string) *http.Client {
+	const maxPosterClients = 4
 	px := strings.TrimSpace(proxyURL)
 	s.posterClientMu.Lock()
 	defer s.posterClientMu.Unlock()
-	if s.posterClient != nil && s.posterProxyURL == px {
-		return s.posterClient
+	if s.posterClients == nil {
+		s.posterClients = make(map[string]*http.Client)
 	}
-	if s.posterClient != nil {
-		if tr, ok := s.posterClient.Transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
+	if c, ok := s.posterClients[px]; ok {
+		return c
+	}
+	if len(s.posterClients) >= maxPosterClients && len(s.posterClientOrder) > 0 {
+		oldest := s.posterClientOrder[0]
+		s.posterClientOrder = s.posterClientOrder[1:]
+		if oldClient, ok := s.posterClients[oldest]; ok {
+			if oldTr, ok := oldClient.Transport.(*http.Transport); ok {
+				oldTr.CloseIdleConnections()
+			}
+			delete(s.posterClients, oldest)
 		}
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if px != "" {
-		if pu, perr := url.Parse(px); perr == nil {
-			tr.Proxy = http.ProxyURL(pu)
-		}
-	} else {
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 60 * time.Second
+	applyPublicPosterDial := func(targetTr *http.Transport) {
 		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		targetTr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
 				return nil, err
@@ -691,18 +750,38 @@ func (s *Server) getPosterHTTPClient(proxyURL string) *http.Client {
 			return dialer.DialContext(ctx, network, net.JoinHostPort(targetIP.String(), port))
 		}
 	}
-	s.posterProxyURL = px
-	s.posterClient = &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 || !isAllowedPosterURL(req.URL) {
-				return errors.New("blocked redirect")
+	cacheSlot := px
+	if px != "" {
+		if err := store.ApplyProxyToTransport(tr, px); err != nil {
+			// Invalid proxy must never fall back to an unguarded direct transport or poison the proxy slot.
+			cacheSlot = ""
+			if existingDirect, ok := s.posterClients[""]; ok {
+				return existingDirect
 			}
-			return nil
-		},
+			applyPublicPosterDial(tr)
+		}
+	} else {
+		applyPublicPosterDial(tr)
 	}
-	return s.posterClient
+	posterRedirectCheck := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 || !isAllowedPosterURL(req.URL) {
+			return errors.New("blocked redirect")
+		}
+		return nil
+	}
+	if cacheSlot == "" && px != "" {
+		s.posterClients[""] = &http.Client{Timeout: 10 * time.Second, Transport: tr, CheckRedirect: posterRedirectCheck}
+		s.posterClientOrder = append(s.posterClientOrder, "")
+		return s.posterClients[""]
+	}
+	c := &http.Client{
+		Timeout:       10 * time.Second,
+		Transport:     tr,
+		CheckRedirect: posterRedirectCheck,
+	}
+	s.posterClients[px] = c
+	s.posterClientOrder = append(s.posterClientOrder, px)
+	return c
 }
 
 func (s *Server) getCachedPoster(key string) (posterCacheEntry, bool) {
@@ -777,39 +856,63 @@ func (s *Server) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅允许代理白名单 HTTPS 443 端口海报域名"})
 		return
 	}
+	u.Fragment = ""
 	normURL := u.String()
 	if ent, ok := s.getCachedPoster(normURL); ok {
 		w.Header().Set("Content-Type", ent.contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		_, _ = w.Write(ent.data)
 		return
 	}
+	isDouban := strings.HasSuffix(strings.ToLower(u.Hostname()), ".doubanio.com")
+	fetchPoster := func(proxyURL string, timeout time.Duration) ([]byte, string, error) {
+		pCtx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		req, rerr := http.NewRequestWithContext(pCtx, http.MethodGet, normURL, nil)
+		if rerr != nil {
+			return nil, "", rerr
+		}
+		if isDouban {
+			req.Header.Set("Referer", "https://movie.douban.com/")
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		}
+		client := s.getPosterHTTPClient(proxyURL)
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return nil, "", derr
+		}
+		defer func() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode != http.StatusOK {
+			return nil, "", fmt.Errorf("upstream status %d", resp.StatusCode)
+		}
+		mediaType, _, mErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if mErr != nil || !allowedPosterMIME[strings.ToLower(mediaType)] {
+			return nil, "", fmt.Errorf("unsupported poster mime")
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxPosterBytes+1))
+		if rerr != nil || len(data) == 0 || len(data) > maxPosterBytes {
+			return nil, "", fmt.Errorf("invalid poster payload")
+		}
+		return data, mediaType, nil
+	}
 	sys, _ := s.DB.GetSystemSettings()
-	client := s.getPosterHTTPClient(sys.ProxyURL)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, normURL, nil)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
+	var data []byte
+	var mediaType string
+	var ferr error
+	if isDouban {
+		data, mediaType, ferr = fetchPoster("", 3*time.Second)
+		if ferr != nil && strings.TrimSpace(sys.ProxyURL) != "" {
+			data, mediaType, ferr = fetchPoster(sys.ProxyURL, 5*time.Second)
+		}
+	} else {
+		data, mediaType, ferr = fetchPoster(sys.ProxyURL, 6*time.Second)
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		w.WriteHeader(http.StatusBadGateway)
-		return
-	}
-	mediaType, _, mErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if mErr != nil || !allowedPosterMIME[strings.ToLower(mediaType)] {
-		w.WriteHeader(http.StatusBadGateway)
-		return
-	}
-	data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxPosterBytes+1))
-	if rerr != nil || len(data) == 0 || len(data) > maxPosterBytes {
+	if ferr != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -819,7 +922,7 @@ func (s *Server) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
 		expiresAt:   time.Now().Add(posterCacheTTL),
 	})
 	w.Header().Set("Content-Type", mediaType)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	_, _ = w.Write(data)
@@ -905,8 +1008,8 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 				writeResult(w, nil, err)
 				return true
 			}
-			err := s.saveDefaultSubscribeConfigs(cfgs, "我", "human")
-			writeResult(w, cfgs, err)
+			merged, err := s.saveDefaultSubscribeConfigs(cfgs, "我", "human")
+			writeResult(w, merged, err)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
@@ -978,15 +1081,41 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 		return true
 
 	case "providers":
-		if len(parts) != 1 {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到检索源接口"})
+		if len(parts) == 1 {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
+			writeJSON(w, 200, s.SubEngine.ListProviders(r.Context()))
 			return true
 		}
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		if len(parts) == 3 && parts[2] == "test" {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
+			var in struct {
+				Keyword string `json:"keyword"`
+				Limit   int    `json:"limit"`
+			}
+			if err := readJSON(r, &in); err != nil {
+				writeResult(w, nil, err)
+				return true
+			}
+			cands, durMs, err := s.SubEngine.TestProvider(r.Context(), parts[1], in.Keyword, in.Limit)
+			if err != nil {
+				writeResult(w, nil, err)
+				return true
+			}
+			writeJSON(w, 200, map[string]any{
+				"provider":   parts[1],
+				"candidates": cands,
+				"count":      len(cands),
+				"durationMs": durMs,
+			})
 			return true
 		}
-		writeJSON(w, 200, s.SubEngine.ListProviders(r.Context()))
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到检索源接口"})
 		return true
 
 	case "tmdb":
@@ -1014,6 +1143,126 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			return true
 		}
 		s.handlePosterProxy(w, r)
+		return true
+
+	case "search-resources":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
+		}
+		var in struct {
+			Keyword string   `json:"keyword"`
+			Sites   []string `json:"sites"`
+			Kind    string   `json:"kind"`
+			Limit   int      `json:"limit"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			writeResult(w, nil, err)
+			return true
+		}
+		kw := strings.TrimSpace(in.Keyword)
+		if kw == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请输入搜索关键词"})
+			return true
+		}
+		limit := in.Limit
+		if limit <= 0 || limit > 50 {
+			limit = 20
+		}
+		kindFilter := strings.ToLower(strings.TrimSpace(in.Kind))
+		filterByKind := func(list []sub.Candidate) []sub.Candidate {
+			if kindFilter == "" || kindFilter == "all" {
+				return list
+			}
+			out := make([]sub.Candidate, 0, len(list))
+			for _, c := range list {
+				if strings.EqualFold(c.Kind, kindFilter) {
+					out = append(out, c)
+				}
+			}
+			return out
+		}
+		if len(parts) == 1 {
+			start := time.Now()
+			all, stats := s.SubEngine.SearchSourcesStream(r.Context(), sub.SearchQuery{Keyword: kw, Limit: limit}, in.Sites, nil, nil)
+			all = filterByKind(all)
+			writeJSON(w, 200, map[string]any{
+				"candidates":     all,
+				"providerStats":  stats,
+				"totalProviders": len(stats),
+				"elapsedMs":      time.Since(start).Milliseconds(),
+			})
+			return true
+		}
+		if len(parts) == 2 && parts[1] == "stream" {
+			fl, ok := w.(http.Flusher)
+			if !ok {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "当前连接不支持流式输出"})
+				return true
+			}
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-Accel-Buffering", "no")
+			start := time.Now()
+			searchCtx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stopWatch := make(chan struct{})
+			defer close(stopWatch)
+			go func() {
+				select {
+				case <-s.shutdownCh:
+					cancel()
+				case <-searchCtx.Done():
+				case <-stopWatch:
+				}
+			}()
+			rc := http.NewResponseController(w)
+			var writeMu sync.Mutex
+			writeFailed := false
+			emit := func(eventName string, payload any) {
+				b, merr := json.Marshal(payload)
+				if merr != nil {
+					return
+				}
+				writeMu.Lock()
+				if writeFailed {
+					writeMu.Unlock()
+					return
+				}
+				_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if _, werr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, string(b)); werr != nil {
+					writeFailed = true
+					writeMu.Unlock()
+					cancel()
+					return
+				}
+				fl.Flush()
+				writeMu.Unlock()
+			}
+			all, _ := s.SubEngine.SearchSourcesStream(
+				searchCtx,
+				sub.SearchQuery{Keyword: kw, Limit: limit},
+				in.Sites,
+				func(descs []sub.ProviderDescriptor) {
+					emit("start", map[string]any{
+						"providers": descs,
+						"total":     len(descs),
+					})
+				},
+				func(ev sub.ProviderSearchEvent) {
+					ev.Candidates = filterByKind(ev.Candidates)
+					emit("progress", ev)
+				},
+			)
+			all = filterByKind(all)
+			emit("done", map[string]any{
+				"totalCandidates": len(all),
+				"elapsedMs":       time.Since(start).Milliseconds(),
+			})
+			return true
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到资源搜索接口"})
 		return true
 	}
 	return false

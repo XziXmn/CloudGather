@@ -200,7 +200,7 @@ func readExistingNFO(ctx context.Context, drv storage.Driver, nfoPath string) (P
 	if err != nil {
 		return ParsedNFOEx{}, false
 	}
-	raw, rerr := io.ReadAll(io.LimitReader(rc, 2<<20))
+	raw, rerr := io.ReadAll(io.LimitReader(rc, (2<<20)+1))
 	_ = rc.Close()
 	if rerr != nil || len(raw) == 0 {
 		return ParsedNFOEx{}, false
@@ -261,16 +261,16 @@ func resolveFullMovieMeta(
 	}
 	var lookupErr error
 	if tmdbID == 0 && imdbID != "" && tmdbKey != "" {
-		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "imdb_id", imdbID); err == nil {
+		if mType, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "imdb_id", imdbID); err == nil && (mType == "" || mType == "movie") {
 			tmdbID = tid
-		} else {
+		} else if err != nil {
 			lookupErr = err
 		}
 	}
 	if tmdbID == 0 && tvdbID != "" && tmdbKey != "" {
-		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "tvdb_id", tvdbID); err == nil {
+		if mType, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "tvdb_id", tvdbID); err == nil && (mType == "" || mType == "movie") {
 			tmdbID = tid
-		} else {
+		} else if err != nil {
 			lookupErr = err
 		}
 	}
@@ -305,7 +305,7 @@ func resolveFullMovieMeta(
 		if bgmID > 0 {
 			if bm, berr := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID); berr == nil {
 				meta.BangumiID = bm.BangumiID
-				if !containsHan(meta.Title) && containsHan(bm.Title) {
+				if (!containsHan(meta.Title) || NeedsChineseLocalization(meta.Title)) && containsHan(bm.Title) && !NeedsChineseLocalization(bm.Title) {
 					meta.Title = bm.Title
 				}
 				if (!IsUsefulPlot(meta.Plot) || NeedsChineseLocalization(meta.Plot)) && IsUsefulPlot(bm.Plot) {
@@ -371,16 +371,16 @@ func resolveFullTVMeta(
 	}
 	var tvLookupErr error
 	if tmdbID == 0 && imdbID != "" && tmdbKey != "" {
-		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "imdb_id", imdbID); err == nil {
+		if mType, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "imdb_id", imdbID); err == nil && (mType == "" || mType == "tv") {
 			tmdbID = tid
-		} else {
+		} else if err != nil {
 			tvLookupErr = err
 		}
 	}
 	if tmdbID == 0 && tvdbID != "" && tmdbKey != "" {
-		if _, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "tvdb_id", tvdbID); err == nil {
+		if mType, tid, err := FindTMDBByExternalID(ctx, db, tmdbKey, lang, proxyURL, "tvdb_id", tvdbID); err == nil && (mType == "" || mType == "tv") {
 			tmdbID = tid
-		} else {
+		} else if err != nil {
 			tvLookupErr = err
 		}
 	}
@@ -398,8 +398,6 @@ func resolveFullTVMeta(
 				tmdbID = best2.TMDBID
 			} else if serr2 != nil {
 				tvLookupErr = serr2
-			} else {
-				tvLookupErr = nil
 			}
 		}
 	}
@@ -431,7 +429,7 @@ func resolveFullTVMeta(
 			if bm, berr := FetchBangumiSubjectFull(ctx, db, bgmTok, proxyURL, bgmID); berr == nil {
 				meta.BangumiID = bm.BangumiID
 				meta.Provider = "hybrid"
-				if !containsHan(meta.Title) && containsHan(bm.Title) {
+				if (!containsHan(meta.Title) || NeedsChineseLocalization(meta.Title)) && containsHan(bm.Title) && !NeedsChineseLocalization(bm.Title) {
 					meta.Title = bm.Title
 				}
 				if (!IsUsefulPlot(meta.Plot) || NeedsChineseLocalization(meta.Plot)) && IsUsefulPlot(bm.Plot) {
@@ -552,8 +550,8 @@ func RunMetadataScrape(
 	normProxy := func(u string) string {
 		return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
 	}
-	// Only isolate system scraper keys when an existing system proxy is replaced by a different proxy URL.
-	proxyChanged := strings.TrimSpace(sys.ProxyURL) != "" && proxyOverride != "" && normProxy(proxyOverride) != normProxy(sys.ProxyURL)
+	// Isolate system scraper keys whenever a node/plugin proxy overrides the system proxy (including direct -> proxy).
+	proxyChanged := proxyOverride != "" && normProxy(proxyOverride) != normProxy(sys.ProxyURL)
 	proxyURL := sys.ProxyURL
 	if proxyOverride != "" {
 		proxyURL = proxyOverride
@@ -567,6 +565,19 @@ func RunMetadataScrape(
 		}
 		if fanartKey == "" {
 			fanartKey = sys.FanartAPIKey
+		}
+	}
+	if source == "douban" {
+		if strings.TrimSpace(tmdbKey) != "" {
+			source = "hybrid"
+			if logFn != nil {
+				logFn("warn", "豆瓣数据源暂用于元数据搜索与订阅识别，自动刮削已切换为 hybrid 模式")
+			}
+		} else {
+			if logFn != nil {
+				logFn("warn", "豆瓣数据源暂用于元数据搜索与订阅识别，NFO 刮削请改用 hybrid / tmdb / bangumi")
+			}
+			return 0, 0, 0
 		}
 	}
 	imgQuality := cfgNonEmptyStr(cfg, "imageQuality", "original")
@@ -584,10 +595,17 @@ func RunMetadataScrape(
 		return 0, 0, 0
 	}
 	if (source == "tmdb" || source == "hybrid") && strings.TrimSpace(tmdbKey) == "" {
-		if logFn != nil {
-			logFn("warn", "未配置 TMDB API 密钥（请在「插件 → 媒体刮削」配置），跳过自动刮削")
+		if source == "hybrid" {
+			source = "bangumi"
+			if logFn != nil {
+				logFn("warn", "未配置 TMDB API 密钥，hybrid 自动降级为 Bangumi 刮削")
+			}
+		} else {
+			if logFn != nil {
+				logFn("warn", "未配置 TMDB API 密钥（请在「插件 → 媒体刮削」配置），跳过自动刮削")
+			}
+			return 0, 0, 0
 		}
-		return 0, 0, 1
 	}
 
 	files, err := walkStorage(ctx, srcDrv, inPath)
@@ -705,7 +723,7 @@ func RunMetadataScrape(
 							nfoExists = true
 						}
 					}
-					if existing.Locked {
+					if existing.Locked || existing.UnsafeXML {
 						atomic.AddInt64(&mSkipA, 1)
 						continue
 					}
@@ -831,8 +849,8 @@ func RunMetadataScrape(
 				repCtx = ep.mctx
 			}
 		}
-		// When tvshow.nfo is locked, preserve tvshow.nfo & show-level artwork while still scraping new seasons/episodes.
-		skipShowWrite := existingShow.Locked
+		// When tvshow.nfo is locked or unsafe XML, preserve tvshow.nfo & show-level artwork while still scraping new seasons/episodes.
+		skipShowWrite := existingShow.Locked || existingShow.UnsafeXML
 		showMeta, serr := resolveFullTVMeta(ctx, db, source, lang, tmdbKey, bgmTok, fanartKey, proxyURL, imgQuality, maxActors, repCtx, existingShow)
 		if serr != nil {
 			failCnt += len(eps)
@@ -874,8 +892,12 @@ func RunMetadataScrape(
 			}
 		}
 		var bgmNorm, bgmSpec map[int]RichEpisodeMeta
+		var bgmEpErr error
 		if showMeta.BangumiID > 0 && (source == "bangumi" || source == "hybrid") {
-			bgmNorm, bgmSpec, _ = FetchBangumiEpisodes(ctx, db, bgmTok, proxyURL, showMeta.BangumiID)
+			bgmNorm, bgmSpec, bgmEpErr = FetchBangumiEpisodes(ctx, db, bgmTok, proxyURL, showMeta.BangumiID)
+			if bgmEpErr != nil && logFn != nil {
+				logFn("warn", fmt.Sprintf("拉取 Bangumi 剧集列表失败：%s：%v", showMeta.Title, bgmEpErr))
+			}
 		}
 
 		seasonsSeen := make(map[int]bool)
@@ -926,7 +948,7 @@ func RunMetadataScrape(
 						sm.Episodes[eNum] = bep
 					} else {
 						cur.BangumiEpID = bep.BangumiEpID
-						if (IsGenericEpisodeTitle(cur.Title, "") || !containsHan(cur.Title)) && containsHan(bep.Title) {
+						if (IsGenericEpisodeTitle(cur.Title, "") || !containsHan(cur.Title) || NeedsChineseLocalization(cur.Title)) && containsHan(bep.Title) && !NeedsChineseLocalization(bep.Title) {
 							cur.Title = bep.Title
 						}
 						if (!IsUsefulPlot(cur.Plot) || NeedsChineseLocalization(cur.Plot)) && IsUsefulPlot(bep.Plot) {
@@ -936,7 +958,7 @@ func RunMetadataScrape(
 					}
 				}
 			}
-			if tmdbSeasonErr && len(sm.Episodes) == 0 {
+			if (tmdbSeasonErr || (showMeta.TMDBID == 0 && bgmEpErr != nil)) && len(sm.Episodes) == 0 {
 				seasonFetchFailed[sNum] = true
 			}
 			seasonCache[sNum] = sm
@@ -948,7 +970,7 @@ func RunMetadataScrape(
 					sOutDir := cleanSlashPath(path.Join(outPath, sDirRel))
 					sNFOPath := cleanSlashPath(path.Join(sOutDir, "season.nfo"))
 					existingSeason, hasSeasonNFO := readExistingNFO(ctx, dstDrv, sNFOPath)
-					if !(hasSeasonNFO && existingSeason.Locked) && (!keepExisting || !hasSeasonNFO) {
+					if !(hasSeasonNFO && (existingSeason.Locked || existingSeason.UnsafeXML)) && (!keepExisting || !hasSeasonNFO) {
 						if raw, xerr := MarshalSeasonNFO(sm); xerr == nil {
 							_, _ = dstDrv.WriteStream(ctx, sNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting)
 							markDirListing(dirCache, &dirMu, sNFOPath)
@@ -1055,7 +1077,7 @@ func RunMetadataScrape(
 					needNfo := false
 					if writeNfo {
 						existingEp, hasEpNFO = readExistingNFO(ctx, dstDrv, epNFO)
-						if hasEpNFO && existingEp.Locked {
+						if hasEpNFO && (existingEp.Locked || existingEp.UnsafeXML) {
 							needNfo = false
 						} else {
 							needNfo = !keepExisting || !hasEpNFO
@@ -1107,10 +1129,22 @@ func RunMetadataScrape(
 					if needNfo {
 						var raw []byte
 						var xerr error
-						if ep.mctx.EpisodeEnd > ep.mctx.Episode && ep.mctx.EpisodeEnd-ep.mctx.Episode <= 6 {
+						if ep.mctx.EpisodeEnd > ep.mctx.Episode && ep.mctx.EpisodeEnd-ep.mctx.Episode <= 12 {
 							multi := make([]RichEpisodeMeta, 0, ep.mctx.EpisodeEnd-ep.mctx.Episode+1)
 							for en := ep.mctx.Episode; en <= ep.mctx.EpisodeEnd; en++ {
 								item, ok := sm.Episodes[en]
+								if !ok && !ep.mctx.HasSeasonDir && ep.mctx.Season == 1 && !reHasExplicitSE.MatchString(path.Base(ep.rel)) {
+									if mapped, mok := absMap[en]; mok {
+										if msm, ok2 := seasonCache[mapped.Season]; ok2 {
+											if mem, ok3 := msm.Episodes[mapped.Episode]; ok3 {
+												item = mem
+												item.Season = mapped.Season
+												item.Episode = mapped.Episode
+												ok = true
+											}
+										}
+									}
+								}
 								if !ok {
 									item = RichEpisodeMeta{
 										Season:    ep.mctx.Season,
@@ -1233,11 +1267,46 @@ func RunMetadataCompleteWithFilter(
 	if !fillNfo && !fillPoster && !fillFanart && !fillLogo && !fillSeasonPoster && !fillEpThumb && !fillMissingFields {
 		return 0, 0, 0
 	}
-	if (source == "tmdb" || source == "hybrid") && strings.TrimSpace(sys.TmdbAPIKey) == "" {
-		return 0, 0, 1
+	rawProxyOverride, hasProxyOverride := cfg["proxyUrl"]
+	proxyOverride := strings.TrimSpace(fmt.Sprint(rawProxyOverride))
+	if !hasProxyOverride || rawProxyOverride == nil {
+		proxyOverride = ""
+	}
+	normProxy := func(u string) string {
+		return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	}
+	proxyChanged := proxyOverride != "" && normProxy(proxyOverride) != normProxy(sys.ProxyURL)
+	proxyURL := sys.ProxyURL
+	if proxyOverride != "" {
+		proxyURL = proxyOverride
+	}
+	tmdbKey := cfgNonEmptyStr(cfg, "tmdbApiKey", "")
+	bgmTok := cfgNonEmptyStr(cfg, "bangumiToken", "")
+	if !proxyChanged {
+		if tmdbKey == "" {
+			tmdbKey = sys.TmdbAPIKey
+		}
+		if bgmTok == "" {
+			bgmTok = sys.BangumiToken
+		}
+	}
+	if source == "douban" {
+		if strings.TrimSpace(tmdbKey) != "" {
+			source = "hybrid"
+		} else {
+			return 0, 0, 0
+		}
+	}
+	if (source == "tmdb" || source == "hybrid") && strings.TrimSpace(tmdbKey) == "" {
+		if source == "hybrid" {
+			source = "bangumi"
+		} else {
+			return 0, 0, 0
+		}
 	}
 
 	// First pass: run scrape with keepExisting=true (automatically reuses existing NFO IDs & fills missing layers/artwork).
+	// Do NOT inject sys.TmdbAPIKey into scrapeCfg so RunMetadataScrape preserves its proxyChanged isolation guard.
 	scrapeCfg := cloneMap(cfg)
 	scrapeCfg["source"] = source
 	scrapeCfg["lang"] = lang
@@ -1251,7 +1320,7 @@ func RunMetadataCompleteWithFilter(
 	filled, skipped, failed = RunMetadataScrape(ctx, db, dstDrv, targetRoot, dstDrv, targetRoot, sys, scrapeCfg, filter, skipPlug, nil)
 
 	// Second pass: optionally patch placeholder titles ("第 1 集") and empty plots inside existing NFOs.
-	if fillMissingFields && (sys.TmdbAPIKey != "" || source == "bangumi" || source == "hybrid") {
+	if fillMissingFields && (strings.TrimSpace(tmdbKey) != "" || source == "bangumi" || source == "hybrid") {
 		files, err := walkStorage(ctx, dstDrv, targetRoot)
 		if err == nil {
 			filtered := filterMetaEntries(files, filter, skipPlug)
@@ -1314,7 +1383,7 @@ func RunMetadataCompleteWithFilter(
 						if rerr != nil {
 							continue
 						}
-						raw, _ := io.ReadAll(io.LimitReader(rc, 2<<20))
+						raw, _ := io.ReadAll(io.LimitReader(rc, (2<<20)+1))
 						_ = rc.Close()
 						parsed := ParseNFOExtended(raw)
 						if parsed.UnsafeXML || parsed.Locked || parsed.RootTag != "episodedetails" || parsed.Episode <= 0 || !parsed.HasSeason {
@@ -1331,9 +1400,9 @@ func RunMetadataCompleteWithFilter(
 						}
 						var em RichEpisodeMeta
 						found := false
-						if sys.TmdbAPIKey != "" {
+						if strings.TrimSpace(tmdbKey) != "" {
 							if showID := getAncTMDB(f.Path); showID > 0 {
-								if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
+								if sm, serr := FetchTMDBSeasonFull(ctx, db, tmdbKey, lang, proxyURL, "original", showID, parsed.Season); serr == nil {
 									if cand, ok := sm.Episodes[parsed.Episode]; ok {
 										em, found = cand, true
 									}
@@ -1346,7 +1415,7 @@ func RunMetadataCompleteWithFilter(
 						}
 						if !found && parsed.Season <= 1 {
 							if bgmID := getAncBGM(f.Path); bgmID > 0 {
-								if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr == nil {
+								if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, bgmTok, proxyURL, bgmID); eerr == nil {
 									mp := norm
 									if parsed.Season == 0 {
 										mp = spec
@@ -1452,11 +1521,34 @@ func RunMetadataZhWithDBFiltered(
 		aiKey = sys.MetaAIAPIKey
 	}
 	aiModel := cfgNonEmptyStr(cfg, "aiModel", sys.MetaAIModel)
+	rawProxyOverride, hasProxyOverride := cfg["proxyUrl"]
+	proxyOverride := strings.TrimSpace(fmt.Sprint(rawProxyOverride))
+	if !hasProxyOverride || rawProxyOverride == nil {
+		proxyOverride = ""
+	}
+	normProxy := func(u string) string {
+		return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	}
+	proxyChanged := proxyOverride != "" && normProxy(proxyOverride) != normProxy(sys.ProxyURL)
+	zhProxyURL := sys.ProxyURL
+	if proxyOverride != "" {
+		zhProxyURL = proxyOverride
+	}
+	zhTMDBKey := cfgNonEmptyStr(cfg, "tmdbApiKey", "")
+	zhBGMTok := cfgNonEmptyStr(cfg, "bangumiToken", "")
+	if !proxyChanged {
+		if zhTMDBKey == "" {
+			zhTMDBKey = sys.TmdbAPIKey
+		}
+		if zhBGMTok == "" {
+			zhBGMTok = sys.BangumiToken
+		}
+	}
 
 	if !translateTitle && !translatePlot && !translateGenre && !translateTagline {
 		return 0, 0, 0
 	}
-	if strings.TrimSpace(sys.TmdbAPIKey) == "" && !aiFallback && !translateGenre && !fallbackBangumi {
+	if strings.TrimSpace(zhTMDBKey) == "" && !aiFallback && !translateGenre && !fallbackBangumi {
 		return 0, 0, 1
 	}
 
@@ -1499,7 +1591,7 @@ func RunMetadataZhWithDBFiltered(
 			failed++
 			continue
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(rc, 2<<20))
+		raw, rerr := io.ReadAll(io.LimitReader(rc, (2<<20)+1))
 		_ = rc.Close()
 		if rerr != nil || len(raw) == 0 {
 			failed++
@@ -1516,12 +1608,18 @@ func RunMetadataZhWithDBFiltered(
 			}
 			return 0
 		}
-		hasTMDB := strings.TrimSpace(sys.TmdbAPIKey) != ""
+		hasTMDB := strings.TrimSpace(zhTMDBKey) != ""
 		hasAI := aiFallback && aiBase != "" && aiKey != ""
 		hasAnyProvider := hasTMDB || fallbackBangumi || hasAI
 		policyFP := fmt.Sprintf("t%d_p%d_l%d_g%d_b%d_a%d_o%d_tk%d_ak%d_m%s", b2i(translateTitle), b2i(translatePlot), b2i(translateTagline), b2i(translateGenre), b2i(fallbackBangumi), b2i(aiFallback), b2i(onlyNonChinese), b2i(hasTMDB), b2i(hasAI), aiModel)
 		zhSkipKey := ""
-		if parsed.TMDBID > 0 {
+		if parsed.RootTag == "episodedetails" || parsed.RootTag == "season" {
+			ancT := getAncTMDB(f.Path)
+			ancB := getAncBGM(f.Path)
+			if parsed.TMDBID > 0 || parsed.BangumiID > 0 || ancT > 0 || ancB > 0 {
+				zhSkipKey = fmt.Sprintf("neg:zh:%s:tmdb:%d:bgm:%d:ancT:%d:ancB:%d:s%d:e%d:%s:%s", parsed.RootTag, parsed.TMDBID, parsed.BangumiID, ancT, ancB, parsed.Season, parsed.Episode, lang, policyFP)
+			}
+		} else if parsed.TMDBID > 0 {
 			zhSkipKey = fmt.Sprintf("neg:zh:%s:tmdb:%d:s%d:e%d:%s:%s", parsed.RootTag, parsed.TMDBID, parsed.Season, parsed.Episode, lang, policyFP)
 		} else if parsed.BangumiID > 0 {
 			zhSkipKey = fmt.Sprintf("neg:zh:%s:bgm:%d:s%d:e%d:%s:%s", parsed.RootTag, parsed.BangumiID, parsed.Season, parsed.Episode, lang, policyFP)
@@ -1531,6 +1629,7 @@ func RunMetadataZhWithDBFiltered(
 			continue
 		}
 		hadProviderErr := false
+		hadAIFail := false
 		isMultiEp := bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1
 		lockTitle := isFieldLocked(parsed.LockedFields, "title")
 		lockPlot := isFieldLocked(parsed.LockedFields, "plot")
@@ -1557,11 +1656,11 @@ func RunMetadataZhWithDBFiltered(
 		}
 
 		// 1. TMDB multi-region fallback (zero extra request for movie/tvshow via translations!)
-		if (needTitle || needPlot || needTagline) && sys.TmdbAPIKey != "" {
+		if (needTitle || needPlot || needTagline) && zhTMDBKey != "" {
 			if parsed.RootTag == "episodedetails" && parsed.Episode > 0 && parsed.HasSeason {
 				showID := getAncTMDB(f.Path)
 				if showID > 0 {
-					if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
+					if sm, serr := FetchTMDBSeasonFull(ctx, db, zhTMDBKey, lang, zhProxyURL, "original", showID, parsed.Season); serr == nil {
 						if em, ok := sm.Episodes[parsed.Episode]; ok {
 							if needTitle && em.Title != "" && (!wantHan || !NeedsChineseLocalization(em.Title)) {
 								patches["title"] = em.Title
@@ -1579,7 +1678,7 @@ func RunMetadataZhWithDBFiltered(
 			} else if parsed.RootTag == "season" && parsed.HasSeason {
 				showID := getAncTMDB(f.Path)
 				if showID > 0 {
-					if sm, serr := FetchTMDBSeasonFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", showID, parsed.Season); serr == nil {
+					if sm, serr := FetchTMDBSeasonFull(ctx, db, zhTMDBKey, lang, zhProxyURL, "original", showID, parsed.Season); serr == nil {
 						if needTitle && sm.Title != "" && (!wantHan || !NeedsChineseLocalization(sm.Title)) {
 							patches["title"] = sm.Title
 							needTitle = false
@@ -1595,22 +1694,22 @@ func RunMetadataZhWithDBFiltered(
 			} else {
 				tid := parsed.TMDBID
 				if tid == 0 && parsed.IMDBID != "" {
-					if _, foundID, err := FindTMDBByExternalID(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "imdb_id", parsed.IMDBID); err == nil {
+					if mType, foundID, err := FindTMDBByExternalID(ctx, db, zhTMDBKey, lang, zhProxyURL, "imdb_id", parsed.IMDBID); err == nil && (mType == "" || mType == mediaType) {
 						tid = foundID
-					} else {
+					} else if err != nil {
 						hadProviderErr = true
 					}
 				}
 				if tid == 0 && parsed.TVDBID != "" {
-					if _, foundID, err := FindTMDBByExternalID(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "tvdb_id", parsed.TVDBID); err == nil {
+					if mType, foundID, err := FindTMDBByExternalID(ctx, db, zhTMDBKey, lang, zhProxyURL, "tvdb_id", parsed.TVDBID); err == nil && (mType == "" || mType == mediaType) {
 						tid = foundID
-					} else {
+					} else if err != nil {
 						hadProviderErr = true
 					}
 				}
 				if tid == 0 && query != "" {
 					chs, eng := SplitChsEngTitles(query)
-					if best, ok, serr := SearchTMDBMultiStepErr(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, chs, eng, parsed.Year); ok {
+					if best, ok, serr := SearchTMDBMultiStepErr(ctx, zhTMDBKey, lang, zhProxyURL, mediaType, chs, eng, parsed.Year); ok {
 						tid = best.TMDBID
 					} else if serr != nil {
 						hadProviderErr = true
@@ -1620,9 +1719,9 @@ func RunMetadataZhWithDBFiltered(
 					var m RichMediaMeta
 					var merr error
 					if mediaType == "tv" {
-						m, merr = FetchTMDBTVFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", tid, 0)
+						m, merr = FetchTMDBTVFull(ctx, db, zhTMDBKey, lang, zhProxyURL, "original", tid, 0)
 					} else {
-						m, merr = FetchTMDBMovieFull(ctx, db, sys.TmdbAPIKey, lang, sys.ProxyURL, "original", tid, 0)
+						m, merr = FetchTMDBMovieFull(ctx, db, zhTMDBKey, lang, zhProxyURL, "original", tid, 0)
 					}
 					if merr == nil {
 						if needTitle && m.Title != "" && (!wantHan || !NeedsChineseLocalization(m.Title)) {
@@ -1656,7 +1755,7 @@ func RunMetadataZhWithDBFiltered(
 			} else {
 				bgmID = parsed.BangumiID
 				if bgmID == 0 && query != "" {
-					if res, berr := IdentifyBangumi(ctx, sys.BangumiToken, sys.ProxyURL, query); berr != nil {
+					if res, berr := IdentifyBangumi(ctx, zhBGMTok, zhProxyURL, query); berr != nil {
 						hadProviderErr = true
 					} else if len(res) > 0 {
 						chs, eng := SplitChsEngTitles(query)
@@ -1668,7 +1767,7 @@ func RunMetadataZhWithDBFiltered(
 			}
 			if bgmID > 0 {
 				if parsed.RootTag == "episodedetails" && parsed.Episode > 0 {
-					if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); eerr != nil {
+					if norm, spec, eerr := FetchBangumiEpisodes(ctx, db, zhBGMTok, zhProxyURL, bgmID); eerr != nil {
 						hadProviderErr = true
 					} else {
 						mp := norm
@@ -1686,7 +1785,7 @@ func RunMetadataZhWithDBFiltered(
 							}
 						}
 					}
-				} else if bm, berr := FetchBangumiSubjectFull(ctx, db, sys.BangumiToken, sys.ProxyURL, bgmID); berr != nil {
+				} else if bm, berr := FetchBangumiSubjectFull(ctx, db, zhBGMTok, zhProxyURL, bgmID); berr != nil {
 					hadProviderErr = true
 				} else {
 					if needTitle && containsHan(bm.Title) && !NeedsChineseLocalization(bm.Title) {
@@ -1707,9 +1806,9 @@ func RunMetadataZhWithDBFiltered(
 				if aiTripped {
 					return "", false
 				}
-				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, sys.ProxyURL, text, field); terr != nil {
+				if zh, terr := TranslateViaOpenAI(ctx, aiBase, aiKey, aiModel, zhProxyURL, text, field); terr != nil {
 					hadProviderErr = true
-					failed++
+					hadAIFail = true
 					aiConsecFails++
 					if aiConsecFails >= 3 {
 						aiTripped = true
@@ -1747,7 +1846,11 @@ func RunMetadataZhWithDBFiltered(
 			if zhSkipKey != "" && hasAnyProvider && !isMultiEp && !hadProviderErr && !aiTripped && ctx.Err() == nil && (needTitle || needPlot || needTagline) {
 				setNegCache(db, zhSkipKey, "zh", 24*time.Hour)
 			}
-			skipped++
+			if hadAIFail {
+				failed++
+			} else {
+				skipped++
+			}
 			continue
 		}
 		if _, werr := dstDrv.WriteStream(ctx, f.Path, int64(len(outBytes)), bytes.NewReader(outBytes), true); werr != nil {

@@ -205,6 +205,9 @@ func (d *DB) runIncrementalMigrations() error {
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_completed ON subscription_history(completed_at DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC)`)
 	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_fid ON file_states(remote_fid)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_rel ON file_states(rel_path)`)
+	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_audit_created_asc ON audit_logs(created_at ASC)`)
 
 	// Idempotent column upgrades for MoviePilot-style subscription enhancements.
 	subNewCols := [][2]string{
@@ -230,11 +233,15 @@ func (d *DB) runIncrementalMigrations() error {
 		{"best_version_full", "INTEGER NOT NULL DEFAULT 0"},
 		{"current_priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"original_lang", "TEXT NOT NULL DEFAULT ''"},
+		{"douban_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range subNewCols {
 		if err := d.ensureColumn("subscriptions", col[0], col[1]); err != nil {
 			return err
 		}
+	}
+	if err := d.ensureColumn("subscription_history", "douban_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
 	}
 	if err := d.ensureColumn("subscription_episodes", "priority", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
@@ -404,7 +411,7 @@ func (d *DB) Close() error {
 	}
 	if d.tx == nil {
 		d.FlushMcpUsage()
-		_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+		_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		dbCloseHooksMu.RLock()
 		hooks := make([]func(*DB), len(dbCloseHooks))
 		copy(hooks, dbCloseHooks)
@@ -506,17 +513,18 @@ func VerifyPassword(raw, stored string) bool {
 
 var sensitiveExtraKeys = map[string]bool{
 	"rmkey": true, "sid": true, "mobile_url": true,
-	"cookie": true, "token": true, "secret": true,
-	"client_secret": true, "refresh_token": true,
-	"password": true, "apikey": true, "api_key": true, "access_token": true,
+	"cookie": true, "cookies": true, "set_cookie": true, "phpsessid": true, "cf_clearance": true,
+	"token": true, "secret": true, "auth": true, "authorization": true, "bearer": true,
+	"client_secret": true, "refresh_token": true, "passcode": true, "private_key": true, "access_key": true,
+	"password": true, "passwd": true, "pwd": true, "apikey": true, "api_key": true, "access_token": true,
 }
 
 func isSensitiveKey(k string) bool {
-	lk := strings.ToLower(k)
+	lk := strings.ToLower(strings.TrimSpace(k))
 	if sensitiveExtraKeys[lk] {
 		return true
 	}
-	return strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "password") || strings.Contains(lk, "apikey") || strings.Contains(lk, "api_key")
+	return strings.Contains(lk, "cookie") || strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "password") || strings.Contains(lk, "apikey") || strings.Contains(lk, "api_key")
 }
 
 // SanitizeURLSecrets masks embedded Basic Auth credentials and query/fragment tokens in URLs.
@@ -525,7 +533,13 @@ func SanitizeURLSecrets(raw string) string {
 	if s == "" {
 		return ""
 	}
-	u, err := url.Parse(s)
+	addedScheme := false
+	parseTarget := s
+	if !strings.Contains(s, "://") && strings.Contains(s, "@") {
+		parseTarget = "http://" + s
+		addedScheme = true
+	}
+	u, err := url.Parse(parseTarget)
 	if err != nil {
 		if idx := strings.IndexByte(s, '?'); idx >= 0 {
 			s = s[:idx] + "?<redacted>"
@@ -549,10 +563,25 @@ func SanitizeURLSecrets(raw string) string {
 		u.Fragment = ""
 		changed = true
 	}
+	if idx := strings.Index(u.Path, "/play/s/"); idx >= 0 {
+		rest := u.Path[idx+len("/play/s/"):]
+		parts := strings.SplitN(rest, "/", 3)
+		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" && (parts[0] != "<redacted>" || parts[1] != "<redacted>") {
+			suffix := ""
+			if len(parts) == 3 {
+				suffix = "/" + parts[2]
+			}
+			u.Path = u.Path[:idx] + "/play/s/<redacted>/<redacted>" + suffix
+			changed = true
+		}
+	}
 	if !changed {
 		return s
 	}
 	out := u.String()
+	if addedScheme {
+		out = strings.TrimPrefix(out, "http://")
+	}
 	if hadQuery {
 		out += "?<redacted>"
 	}
@@ -589,15 +618,41 @@ func MaskExtra(extra map[string]any) map[string]any {
 			continue
 		}
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "notifywebhookurl" || lk == "notify_webhook_url" || lk == "notifymuseurl" || lk == "notify_muse_url" || lk == "external_share_url" {
+		if lk == "notifywebhookurl" || lk == "notify_webhook_url" || lk == "notifymuseurl" || lk == "notify_muse_url" || lk == "external_share_url" || lk == "webhookurl" || lk == "webhook_url" {
 			if s, ok := v.(string); ok && s != "" {
 				out[k] = SanitizeEndpointURL(s)
 				continue
 			}
 		}
+		if lk == "webhookurls" || lk == "webhook_urls" {
+			switch tv := v.(type) {
+			case []any:
+				arr := make([]any, len(tv))
+				for i, it := range tv {
+					if s, ok := it.(string); ok && s != "" {
+						arr[i] = SanitizeEndpointURL(s)
+					} else {
+						arr[i] = it
+					}
+				}
+				out[k] = arr
+				continue
+			case []string:
+				arr := make([]string, len(tv))
+				for i, s := range tv {
+					if s != "" {
+						arr[i] = SanitizeEndpointURL(s)
+					}
+				}
+				out[k] = arr
+				continue
+			}
+		}
 		if strings.Contains(lk, "proxyurl") || lk == "proxy_url" ||
-			lk == "aibaseurl" || lk == "ai_base_url" ||
+			lk == "aibaseurl" || lk == "ai_base_url" || lk == "metaaibaseurl" || lk == "meta_ai_base_url" ||
 			lk == "host" || lk == "endpoint" || lk == "baseurl" || lk == "base_url" ||
+			lk == "mirrorurl" || lk == "mirror_url" || lk == "public_url" || lk == "publicurl" ||
+			lk == "url" || lk == "custombase" || lk == "overrideserver" ||
 			lk == "upstream" || lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
 			lk == "api_base" || lk == "account_base" || lk == "web_api_base" || lk == "login_api_base" {
 			if s, ok := v.(string); ok && s != "" {
@@ -696,6 +751,11 @@ func SanitizeSystemSettings(sys SystemSettings, secretPlaceholder string) System
 	return sys
 }
 
+// IsRedactedPlaceholder reports whether raw is empty or a masking placeholder.
+func IsRedactedPlaceholder(raw string) bool {
+	return isRedactedPlaceholder(raw)
+}
+
 func isRedactedPlaceholder(raw string) bool {
 	t := strings.TrimSpace(raw)
 	if t == "" {
@@ -710,6 +770,9 @@ func isURLSecretKey(k string) bool {
 	return lk == "host" || lk == "public_url" || lk == "publicurl" ||
 		lk == "proxyurl" || lk == "proxy_url" || lk == "upstream" ||
 		lk == "aibaseurl" || lk == "ai_base_url" ||
+		lk == "metaaibaseurl" || lk == "meta_ai_base_url" ||
+		lk == "webhookurl" || lk == "webhook_url" || lk == "webhookurls" ||
+		lk == "mirrorurl" || lk == "mirror_url" ||
 		lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
 		lk == "notifywebhookurl" || lk == "notify_webhook_url" ||
 		lk == "notifymuseurl" || lk == "notify_muse_url" ||
@@ -718,11 +781,24 @@ func isURLSecretKey(k string) bool {
 		lk == "login_api_base" || lk == "external_share_url"
 }
 
+// ShouldPreserveURL reports whether curVal is a masked/redacted form of prevVal that must not overwrite it.
+func ShouldPreserveURL(prevVal, curVal string) bool {
+	return shouldPreserveURL(prevVal, curVal)
+}
+
+func containsRedactedURLMarker(raw string) bool {
+	low := strings.ToLower(raw)
+	return strings.Contains(low, "<redacted>") ||
+		strings.Contains(low, "%3credacted%3e") ||
+		strings.Contains(low, "[redacted") ||
+		strings.Contains(low, "%5bredacted")
+}
+
 func shouldPreserveURL(prevVal, curVal string) bool {
 	if strings.TrimSpace(prevVal) == "" {
 		return false
 	}
-	if strings.Contains(strings.ToLower(curVal), "<redacted>") || strings.Contains(strings.ToLower(curVal), "[redacted") {
+	if containsRedactedURLMarker(curVal) {
 		return true
 	}
 	return curVal == SanitizeURLSecrets(prevVal) || curVal == SanitizeEndpointURL(prevVal)
@@ -773,7 +849,7 @@ func MergeExtraSecretsRecursive(prev, cur map[string]any) map[string]any {
 	// Never persist dangling "<redacted>" URL placeholders when no previous URL existed.
 	for k, v := range out {
 		if isURLSecretKey(k) {
-			if sv, ok := v.(string); ok && (strings.Contains(strings.ToLower(sv), "<redacted>") || strings.Contains(strings.ToLower(sv), "[redacted")) {
+			if sv, ok := v.(string); ok && containsRedactedURLMarker(sv) {
 				if prev == nil {
 					out[k] = ""
 				} else if _, hadPrev := prev[k]; !hadPrev {
@@ -801,7 +877,7 @@ func stripRedactedExtraValues(cur map[string]any) map[string]any {
 			if isSensitiveKey(k) && isRedactedPlaceholder(sv) {
 				continue
 			}
-			if isURLSecretKey(k) && (strings.Contains(low, "<redacted>") || strings.Contains(low, "[redacted")) {
+			if isURLSecretKey(k) && containsRedactedURLMarker(low) {
 				out[k] = ""
 				continue
 			}
@@ -863,6 +939,25 @@ func (d *DB) seedDefaults() error {
 		if err := d.SetKV("system", "settings", sys); err != nil {
 			return err
 		}
+		if err := d.SetKV("system", "default_proxy_seeded", true); err != nil {
+			return err
+		}
+	} else if _, seeded, serr := d.GetKVRaw("system", "default_proxy_seeded"); serr != nil {
+		return serr
+	} else if !seeded {
+		sys, gerr := d.GetSystemSettings()
+		if gerr != nil {
+			return gerr
+		}
+		if strings.TrimSpace(sys.ProxyURL) == "" {
+			sys.ProxyURL = DefaultProxyURL
+			if err := d.SetKV("system", "settings", sys); err != nil {
+				return err
+			}
+		}
+		if err := d.SetKV("system", "default_proxy_seeded", true); err != nil {
+			return err
+		}
 	}
 
 	// Ensure default MediaWarp settings exist with a random HMAC secret.
@@ -892,6 +987,20 @@ func (d *DB) seedDefaults() error {
 				cfg["pattern"] = "{short}{(,cloud,)}.strm"
 				if upgraded, merr := json.Marshal(cfg); merr == nil {
 					_, _ = d.sql.Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_name' AND enabled=0`, string(upgraded), nowISO())
+				}
+			}
+		}
+	}
+
+	// Smoothly upgrade legacy ext_src_erxiao baseUrl (wexwp.cc -> 2xiaopan.one) only when untouched.
+	var erxiaoCfgRaw string
+	if err := d.sql.QueryRow(`SELECT config_json FROM plugins WHERE id='ext_src_erxiao'`).Scan(&erxiaoCfgRaw); err == nil {
+		var cfg map[string]any
+		if json.Unmarshal([]byte(erxiaoCfgRaw), &cfg) == nil {
+			if base, _ := cfg["baseUrl"].(string); strings.TrimRight(strings.TrimSpace(base), "/") == "https://www.wexwp.cc" {
+				cfg["baseUrl"] = "https://www.2xiaopan.one"
+				if upgraded, merr := json.Marshal(cfg); merr == nil {
+					_, _ = d.sql.Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_src_erxiao'`, string(upgraded), nowISO())
 				}
 			}
 		}
@@ -1138,6 +1247,27 @@ func (d *DB) GetMediaWarpSettings() (MediaWarpSettings, error) {
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return out, fmt.Errorf("mediawarp settings json corrupted: %w", err)
 	}
+	var rawFields map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &rawFields) == nil {
+		hasAuto := false
+		for k := range rawFields {
+			if strings.EqualFold(k, "baseUrlAuto") {
+				hasAuto = true
+				break
+			}
+		}
+		if !hasAuto {
+			normBase := strings.TrimRight(strings.TrimSpace(out.BaseURL), "/")
+			out.BaseURLAuto = normBase == "" || normBase == "http://127.0.0.1:8086"
+		}
+	}
+	if strings.TrimSpace(out.BaseURL) == "" {
+		if envURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CIRRO_PUBLIC_URL")), "/"); envURL != "" {
+			if u, uerr := url.Parse(envURL); uerr == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+				out.BaseURL = envURL
+			}
+		}
+	}
 	if out.ProxyPort <= 0 {
 		out.ProxyPort = 8097
 	}
@@ -1191,12 +1321,33 @@ func (d *DB) SaveMediaWarpSettings(s MediaWarpSettings) error {
 		s.SubtitleASSStyle = DefaultSubtitleASSStyle()
 	}
 	return d.withTx(func(txd *DB) error {
-		if s.SignSecret == "" {
-			prev, _ := txd.GetMediaWarpSettings()
+		prev, _ := txd.GetMediaWarpSettings()
+		if isRedactedPlaceholder(s.SignSecret) {
 			s.SignSecret = prev.SignSecret
 		}
 		if s.SignSecret == "" {
 			s.SignSecret = "mw_" + randomHex(16)
+		}
+		if shouldPreserveURL(prev.ProxyUpstream, s.ProxyUpstream) {
+			s.ProxyUpstream = prev.ProxyUpstream
+		}
+		if shouldPreserveURL(prev.BaseURL, s.BaseURL) {
+			s.BaseURL = prev.BaseURL
+		}
+		if len(prev.ProxyInstances) > 0 && len(s.ProxyInstances) > 0 {
+			prevByID := make(map[string]ProxyInstance, len(prev.ProxyInstances))
+			for _, pi := range prev.ProxyInstances {
+				if pi.ID != "" {
+					prevByID[pi.ID] = pi
+				}
+			}
+			for i := range s.ProxyInstances {
+				if ppi, ok := prevByID[s.ProxyInstances[i].ID]; ok {
+					if shouldPreserveURL(ppi.Upstream, s.ProxyInstances[i].Upstream) {
+						s.ProxyInstances[i].Upstream = ppi.Upstream
+					}
+				}
+			}
 		}
 		return txd.SetKV("mediawarp", "settings", s)
 	})
@@ -1212,6 +1363,9 @@ func (d *DB) ListMediaServers() ([]MediaServer, error) {
 	}
 	var list []MediaServer
 	_ = json.Unmarshal([]byte(raw), &list)
+	if list == nil {
+		list = []MediaServer{}
+	}
 	for i := range list {
 		list[i].HasAPIKey = list[i].APIKey != ""
 	}
@@ -1220,7 +1374,24 @@ func (d *DB) ListMediaServers() ([]MediaServer, error) {
 
 func (d *DB) SaveMediaServers(list []MediaServer) error {
 	normHost := func(h string) string {
-		return strings.TrimRight(strings.TrimSpace(strings.ToLower(h)), "/")
+		s := strings.TrimSpace(h)
+		if u, err := url.Parse(s); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			scheme := strings.ToLower(u.Scheme)
+			host := strings.ToLower(u.Hostname())
+			port := u.Port()
+			if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+				port = ""
+			}
+			hostPort := host
+			if strings.Contains(host, ":") {
+				hostPort = "[" + host + "]"
+			}
+			if port != "" {
+				hostPort += ":" + port
+			}
+			return scheme + "://" + hostPort + strings.TrimRight(u.Path, "/")
+		}
+		return strings.TrimRight(strings.ToLower(s), "/")
 	}
 	return d.withTx(func(txd *DB) error {
 		prev, _ := txd.ListMediaServers()
@@ -1232,8 +1403,11 @@ func (d *DB) SaveMediaServers(list []MediaServer) error {
 		}
 		cleaned := make([]MediaServer, len(list))
 		for i, s := range list {
-			if s.APIKey == "" {
-				if old, ok := prevByID[s.ID]; ok && old.APIKey != "" && normHost(old.Host) == normHost(s.Host) {
+			if old, ok := prevByID[s.ID]; ok {
+				if shouldPreserveURL(old.Host, s.Host) {
+					s.Host = old.Host
+				}
+				if (s.APIKey == "" || isRedactedPlaceholder(s.APIKey)) && old.APIKey != "" && normHost(old.Host) == normHost(s.Host) {
 					s.APIKey = old.APIKey
 				}
 			}
@@ -1261,6 +1435,17 @@ func (d *DB) EnsureDefaultPlugins() error {
 		{ID: "ext_delay", Name: "任务请求延时", Desc: "在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控", Enabled: true, Config: map[string]any{"minMs": "180", "maxMs": "420"}},
 		{ID: "ext_scan", Name: "高级扫描过滤设置", Desc: "覆盖全局媒体后缀、复制后缀与文件大小上下限（支持 .cas 自动豁免）", Enabled: false, Config: map[string]any{"mediaExts": "", "copyExts": "", "minSizeMB": "0", "maxSizeMB": "0", "ignoreRegex": "(^|/)@eaDir($|/)"}},
 		{ID: "ext_thumb", Name: "提取视频封面", Desc: "优先下载网盘预览图，否则调用 ffmpeg 带 UA 抽帧保存到同目录", Enabled: false, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": true, "sec": "12", "width": "640", "template": "{name}.jpg", "userAgent": ""}},
+		// 资源搜索（10 款独立内置插件）
+		{ID: "ext_src_tg", Name: "Telegram频道", Desc: "直连公开 Telegram 频道检索与增量监控，覆盖光鸭、123盘、磁力与秒传，免登录零风控", Enabled: true, Config: map[string]any{"mode": "", "baseUrl": "https://t.me/s", "useProxy": true, "proxyUrl": "", "monitorEnabled": true, "monitorIntervalMin": "15", "requestTimeoutSec": "10", "maxPages": "1", "tgBridgeUrl": "", "tgBridgeToken": "", "tgIngestSecret": ""}},
+		{ID: "ext_src_gying", Name: "观影", Desc: "内置观影影视检索，支持 123盘、光鸭与磁力资源解析、PoW 自动登录、Cookie 持久化与反爬熔断", Enabled: true, Config: map[string]any{"baseUrl": "https://www.xn--wcv59z.com", "username": "", "password": "", "cookie": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_aipan", Name: "爱盘", Desc: "聚合检索爱盘（aipan.me）影视网盘资源，免登录覆盖 123盘、光鸭与磁力链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.aipan.me", "useProxy": false, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "8"}},
+		{ID: "ext_src_jikepan", Name: "即刻盘", Desc: "通过即刻盘接口快速检索 123盘分享与磁力资源，免登录即开即用", Enabled: true, Config: map[string]any{"baseUrl": "https://api.jikepan.xyz", "useProxy": false, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "10"}},
+		{ID: "ext_src_pansearch", Name: "PanSearch", Desc: "检索 PanSearch（pansearch.me）公开网盘索引，自动同步站点构建版本并提取 123盘链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.pansearch.me", "useProxy": true, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "10"}},
+		{ID: "ext_src_hunhepan", Name: "混合盘", Desc: "通过混合盘开放检索接口查找 123盘影视分享与合集资源，免登录稳定解析", Enabled: true, Config: map[string]any{"baseUrl": "https://hunhepan.com", "useProxy": false, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "10"}},
+		{ID: "ext_src_btbtlb", Name: "两个BT", Desc: "检索两个BT（btbtlb.com）高清电影与剧集条目，同时提取 123盘分享与磁力链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.btbtlb.com", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_seedhub", Name: "SeedHub", Desc: "检索 SeedHub（sidhub.cc）影视与动漫资源，提取磁力与 123盘/光鸭链接（支持自定义镜像与 Cookie）", Enabled: true, Config: map[string]any{"baseUrl": "https://sidhub.cc", "cookie": "", "userAgent": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_erxiao", Name: "二小影视", Desc: "检索二小网盘影视站，支持自动镜像切换并提取 123盘分享与磁力链接", Enabled: false, Config: map[string]any{"baseUrl": "https://www.2xiaopan.one", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_nyaa", Name: "Nyaa 动漫", Desc: "检索 Nyaa（nyaa.si）番剧与日漫磁力种子，提取做种数与文件体积用于番剧追更离线", Enabled: false, Config: map[string]any{"baseUrl": "https://nyaa.si", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "12"}},
 	}
 	for _, p := range defaults {
 		raw, _ := json.Marshal(p.Config)

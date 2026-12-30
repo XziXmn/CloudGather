@@ -59,23 +59,47 @@ export function App() {
   const [authChecked, setAuthChecked] = React.useState(false)
   const [authEnabled, setAuthEnabled] = React.useState(false)
   const [authNeeded, setAuthNeeded] = React.useState(false)
+  const [authError, setAuthError] = React.useState('')
   const [loginPw, setLoginPw] = React.useState('')
   const [loginBusy, setLoginBusy] = React.useState(false)
+  const authReqSeqRef = React.useRef(0)
 
-  React.useEffect(() => {
+  const checkAuth = React.useCallback(() => {
+    const seq = ++authReqSeqRef.current
+    setAuthError('')
+    setAuthChecked(false)
     api.authMe()
       .then(res => {
+        if (authReqSeqRef.current !== seq) return
+        setAuthError('')
         setAuthEnabled(!!res.authEnabled)
-        if (res.authEnabled && !res.authenticated) setAuthNeeded(true)
+        const need = Boolean(res.authEnabled && !res.authenticated)
+        setAuthNeeded(need)
+        if (!need && !backendOnline) {
+          void refreshBootstrap()
+        }
       })
-      .catch(() => {})
-      .finally(() => setAuthChecked(true))
+      .catch((err: any) => {
+        if (authReqSeqRef.current !== seq) return
+        setAuthError(err?.message || '无法连接到 Cirro 服务')
+      })
+      .finally(() => {
+        if (authReqSeqRef.current === seq) setAuthChecked(true)
+      })
+  }, [backendOnline, refreshBootstrap])
+
+  React.useEffect(() => {
+    checkAuth()
     const onUnauthorized = () => {
+      authReqSeqRef.current += 1
+      setAuthError('')
       setAuthEnabled(true)
       setAuthNeeded(true)
+      setAuthChecked(true)
     }
     window.addEventListener('cirro:unauthorized', onUnauthorized)
     return () => window.removeEventListener('cirro:unauthorized', onUnauthorized)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   if (!authChecked) {
@@ -84,6 +108,23 @@ export function App() {
         <div className="flex items-center gap-2 text-[13.5px]">
           <BrandMark className="h-5 w-5 animate-pulse primary-text" />
           <span>正在连接 Cirro 服务...</span>
+        </div>
+      </div>
+    )
+  }
+
+  if (authError) {
+    return (
+      <div className="grid min-h-dvh place-items-center bg-background px-4 text-foreground">
+        <div className="soft-card w-full max-w-sm space-y-4 p-6 text-center">
+          <div className="flex items-center justify-center gap-2">
+            <BrandMark className="h-6 w-6 primary-text" />
+            <span className="text-[16px] font-semibold">无法连接 Cirro 服务</span>
+          </div>
+          <p className="break-words text-[12.5px] text-muted-foreground">{authError}</p>
+          <KButton type="button" variant="primary" className="w-full" onClick={checkAuth}>
+            重新连接
+          </KButton>
         </div>
       </div>
     )
@@ -101,7 +142,7 @@ export function App() {
             }
             setLoginBusy(true)
             try {
-              await api.login(loginPw)
+              await api.login(loginPw.trim())
               window.location.reload()
             } catch (err: any) {
               toast.error(err.message || '登录失败')
@@ -141,7 +182,7 @@ export function App() {
   return (
     <div className="min-h-dvh bg-background text-foreground">
       {/* Clean Flat Topbar */}
-      <header className="sticky top-0 z-40 border-b border-border bg-card">
+      <header className="sticky top-0 z-40 border-b border-border/75 bg-card/90 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-[1100px] items-center justify-between gap-4 px-4 sm:px-6">
           {/* Left: Clean Single-Stroke Brand Mark */}
           <div className="flex items-center gap-0.5">
@@ -188,8 +229,8 @@ export function App() {
             )}
           </div>
 
-          {/* Center: 5 Minimalist Nav Tabs with Spring Sliding Indicator */}
-          <nav aria-label="主导航" className="hidden h-full items-center gap-1 md:flex">
+          {/* Center: 6 Minimalist Nav Tabs with Soft Spring Pill */}
+          <nav aria-label="主导航" className="hidden items-center gap-1 md:flex">
             {NAV_ITEMS.map(({ id, label }) => {
               const active = route === id
               return (
@@ -200,20 +241,20 @@ export function App() {
                   aria-current={active ? 'page' : undefined}
                   onClick={() => setRoute(id)}
                   className={cn(
-                    'relative flex h-full w-16 items-center justify-center text-[14px] font-medium transition-colors duration-150',
-                    active ? 'primary-text' : 'text-muted-foreground hover:text-foreground',
+                    'relative flex h-8 w-16 items-center justify-center rounded-[9px] text-[13.5px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45',
+                    active ? 'primary-text' : 'text-muted-foreground hover:bg-subtle hover:text-foreground',
                   )}
                 >
-                  <span>{label}</span>
-                  {id === 'logs' && hasCleanupDot && (
-                    <span className="absolute right-2.5 top-[18px] h-1.5 w-1.5 rounded-full bg-[hsl(var(--warning))]" />
-                  )}
                   {active && (
                     <motion.span
-                      layoutId="main-nav-line"
-                      transition={{ type: 'spring', duration: 0.34, bounce: 0.14 }}
-                      className="absolute inset-x-0 bottom-0 mx-auto h-[2px] w-7 rounded-full bg-primary"
+                      layoutId="main-nav-pill"
+                      transition={{ type: 'spring', duration: 0.32, bounce: 0.14 }}
+                      className="absolute inset-0 rounded-[9px] bg-primary-soft/85"
                     />
+                  )}
+                  <span className="relative z-10">{label}</span>
+                  {id === 'logs' && hasCleanupDot && (
+                    <span className="absolute right-2 top-1.5 z-10 h-1.5 w-1.5 rounded-full bg-[hsl(var(--warning))]" />
                   )}
                 </button>
               )
@@ -273,7 +314,7 @@ export function App() {
       </header>
 
       {/* Main Content — instant mount with crisp 160ms fade+lift (never blocks on exit) */}
-      <main className="mx-auto max-w-[1100px] px-4 pb-24 pt-5 sm:px-6 md:pb-16">
+      <main className="mx-auto max-w-[1100px] px-4 pb-24 pt-6 sm:px-6 md:pb-16">
         <motion.div
           key={route}
           initial={{ opacity: 0, y: 5 }}

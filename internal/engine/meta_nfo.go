@@ -638,7 +638,15 @@ var (
 // case-insensitive uniqueid extraction, multi-episode wrapper fallback, lockdata check).
 func ParseNFOExtended(raw []byte) ParsedNFOEx {
 	var out ParsedNFOEx
-	if len(raw) == 0 || len(raw) > 2<<20 {
+	if len(raw) == 0 {
+		return out
+	}
+	if len(raw) > 2<<20 {
+		out.UnsafeXML = true
+		return out
+	}
+	if bytes.HasPrefix(raw, []byte{0xFF, 0xFE}) || bytes.HasPrefix(raw, []byte{0xFE, 0xFF}) {
+		out.UnsafeXML = true
 		return out
 	}
 	if reXXEGuard.Match(raw) {
@@ -648,6 +656,16 @@ func ParseNFOExtended(raw []byte) ParsedNFOEx {
 	trimmed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	dec := xml.NewDecoder(bytes.NewReader(trimmed))
 	dec.Strict = false
+	unsupportedCharset := false
+	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		switch strings.ToLower(strings.TrimSpace(charset)) {
+		case "", "utf-8", "utf8", "us-ascii", "ascii":
+			return input, nil
+		default:
+			unsupportedCharset = true
+			return nil, fmt.Errorf("unsupported NFO charset: %s", charset)
+		}
+	}
 
 	depth := 0
 	var curTag, curUniqueType string
@@ -656,6 +674,10 @@ func ParseNFOExtended(raw []byte) ParsedNFOEx {
 	for {
 		tok, err := dec.Token()
 		if err != nil {
+			if unsupportedCharset {
+				out.UnsafeXML = true
+				return out
+			}
 			break
 		}
 		switch t := tok.(type) {

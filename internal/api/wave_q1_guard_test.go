@@ -52,13 +52,13 @@ func TestWaveQ1ChainedCollisionsWebhookArrayGuardDefaultsAndRestoring503(t *test
 	}
 
 	// 3. saveDefaultSubscribeConfigs merges by key for human too (single-type save does not wipe other types).
-	if err := srv.saveDefaultSubscribeConfigs(map[string]store.DefaultSubscribeConfig{
+	if _, err := srv.saveDefaultSubscribeConfigs(map[string]store.DefaultSubscribeConfig{
 		"tv":    {MinQuality: "1080p"},
 		"anime": {MinQuality: "4k"},
 	}, "我", "human"); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.saveDefaultSubscribeConfigs(map[string]store.DefaultSubscribeConfig{
+	if _, err := srv.saveDefaultSubscribeConfigs(map[string]store.DefaultSubscribeConfig{
 		"tv": {MinQuality: "4k"},
 	}, "我", "human"); err != nil {
 		t.Fatal(err)

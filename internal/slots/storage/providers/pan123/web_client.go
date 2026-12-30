@@ -159,6 +159,9 @@ func (p *Driver) activeWebToken(ctx context.Context) (string, error) {
 }
 
 func (p *Driver) waitWebRate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Respect OpenList's gentle API pacing (bypass in localhost httptest).
 	if strings.Contains(p.webBase, "127.0.0.1") || strings.Contains(p.webBase, "localhost") {
 		return nil
@@ -169,10 +172,18 @@ func (p *Driver) waitWebRate(ctx context.Context) error {
 	if wait < 0 {
 		wait = 0
 	}
-	p.nextAPITime = now.Add(wait + 700*time.Millisecond)
+	slot := now.Add(wait + 700*time.Millisecond)
+	p.nextAPITime = slot
 	p.rateMu.Unlock()
 	if wait > 0 {
-		return waitCtx(ctx, wait)
+		if err := waitCtx(ctx, wait); err != nil {
+			p.rateMu.Lock()
+			if p.nextAPITime.Equal(slot) {
+				p.nextAPITime = p.nextAPITime.Add(-700 * time.Millisecond)
+			}
+			p.rateMu.Unlock()
+			return err
+		}
 	}
 	return nil
 }
@@ -256,6 +267,9 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 			wait := backoffs[retries]
 			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				jitter := time.Duration(time.Now().UnixNano()%250) * time.Millisecond
+				wait += jitter
 			}
 			retries++
 			if werr := waitCtx(ctx, wait); werr != nil {
@@ -317,6 +331,8 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 	seenNext := make(map[string]bool)
 	seenFileIDs := make(map[int64]bool)
 	seenNoIDNames := make(map[string]bool)
+	seenRawIDs := make(map[int64]bool)
+	seenRawNoID := make(map[string]bool)
 	for page := 1; page <= maxPages; page++ {
 		if err := p.waitWebRate(ctx); err != nil {
 			return nil, err
@@ -346,8 +362,17 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 		if err := p.webAPICall(ctx, http.MethodGet, p.webBase+"/b/api/file/list/new?"+q.Encode(), nil, &resp); err != nil {
 			return nil, err
 		}
-		added := 0
+		rawNewCount := 0
 		for _, f := range resp.Data.InfoList {
+			if f.FileID > 0 {
+				if !seenRawIDs[f.FileID] {
+					seenRawIDs[f.FileID] = true
+					rawNewCount++
+				}
+			} else if nk := strings.ToLower(strings.TrimSpace(f.FileName)); nk != "" && !seenRawNoID[nk] {
+				seenRawNoID[nk] = true
+				rawNewCount++
+			}
 			if bool(f.Trashed) || f.Status > 100 || f.PunishFlag != 0 {
 				continue
 			}
@@ -363,7 +388,6 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 				}
 				seenNoIDNames[nameKey] = true
 			}
-			added++
 			p.rememberFileMeta(f)
 			isDir := f.Type == 1
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + f.FileName)
@@ -388,12 +412,20 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 				Kind:      storage.DetectKind(f.FileName, isDir),
 			})
 		}
+		if rawNewCount == 0 {
+			if page > 1 && len(resp.Data.InfoList) > 0 {
+				return nil, fmt.Errorf("123 云盘第 %d 页返回全重复条目，为防漏项已中止扫描", page)
+			}
+			break
+		}
 		nxt := strings.TrimSpace(string(resp.Data.Next))
 		if len(resp.Data.InfoList) == 0 || nxt == "-1" {
 			break
 		}
-		if (nxt == "" || nxt == "0") && (added == 0 || len(resp.Data.InfoList) < 100 || (resp.Data.Total > 0 && len(out) >= resp.Data.Total)) {
-			break
+		if nxt == "" || nxt == "0" {
+			if nextCursor != "0" || len(resp.Data.InfoList) < 100 || (resp.Data.Total > 0 && len(seenRawIDs)+len(seenRawNoID) >= resp.Data.Total) {
+				break
+			}
 		}
 		if page == maxPages {
 			return nil, fmt.Errorf("123 云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
@@ -482,15 +514,27 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 	}
 	ou, err := url.Parse(dlRaw)
 	if err != nil {
-		return dlRaw, 10 * time.Minute, nil
+		return "", 0, errors.New("123 云盘返回的下载链接格式无效")
 	}
 	target := ou.String()
-	if encParams := ou.Query().Get("params"); encParams != "" {
-		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-			if dec, derr := enc.DecodeString(encParams); derr == nil {
-				if pu, perr := url.Parse(string(dec)); perr == nil && pu.Scheme != "" {
-					target = pu.String()
-					break
+	if encParams := strings.TrimSpace(ou.Query().Get("params")); encParams != "" {
+		paramCandidates := []string{encParams}
+		if strings.Contains(encParams, " ") {
+			paramCandidates = append(paramCandidates, strings.ReplaceAll(encParams, " ", "+"))
+		}
+		decoded := false
+		for _, cand := range paramCandidates {
+			if decoded {
+				break
+			}
+			for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+				if dec, derr := enc.DecodeString(cand); derr == nil {
+					decStr := strings.TrimSpace(string(dec))
+					if pu, perr := url.Parse(decStr); perr == nil && (pu.Scheme == "http" || pu.Scheme == "https") {
+						target = pu.String()
+						decoded = true
+						break
+					}
 				}
 			}
 		}
@@ -503,7 +547,11 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 		},
 	}
 	if tu, uerr := url.Parse(target); uerr != nil || (tu.Scheme != "http" && tu.Scheme != "https") {
-		return "", 0, fmt.Errorf("123 云盘直链协议非法：%s", target)
+		sc := ""
+		if tu != nil {
+			sc = tu.Scheme
+		}
+		return "", 0, fmt.Errorf("123 云盘直链协议非法：%s", sc)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -521,6 +569,9 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 	}
 	defer drainAndClose(res.Body)
 	if res.StatusCode >= 400 {
+		if f.FileID > 0 {
+			p.deleteFileMeta(strconv.FormatInt(f.FileID, 10))
+		}
 		return "", 0, fmt.Errorf("123 云盘直链解析失败（HTTP %d）", res.StatusCode)
 	}
 	if res.StatusCode == http.StatusFound || res.StatusCode == http.StatusMovedPermanently || res.StatusCode == http.StatusSeeOther || res.StatusCode == http.StatusTemporaryRedirect || res.StatusCode == http.StatusPermanentRedirect {
@@ -529,7 +580,11 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 				loc = res.Request.URL.ResolveReference(lu).String()
 			}
 			if lu, lerr := url.Parse(loc); lerr != nil || (lu.Scheme != "http" && lu.Scheme != "https") {
-				return "", 0, fmt.Errorf("123 云盘直链重定向协议非法：%s", loc)
+				sc := ""
+				if lu != nil {
+					sc = lu.Scheme
+				}
+				return "", 0, fmt.Errorf("123 云盘直链重定向协议非法：%s", sc)
 			}
 			return loc, computeSignedURLTTL(loc, 20*time.Minute), nil
 		}
@@ -570,7 +625,6 @@ func computeSignedURLTTL(rawURL string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	q := u.Query()
-	now := time.Now()
 	if authKey := strings.TrimSpace(q.Get("auth_key")); authKey != "" {
 		if idx := strings.IndexByte(authKey, '-'); idx > 0 {
 			if ts, err := strconv.ParseInt(authKey[:idx], 10, 64); err == nil && ts > 1_000_000_000 {
@@ -583,8 +637,13 @@ func computeSignedURLTTL(rawURL string, fallback time.Duration) time.Duration {
 		if v == "" {
 			continue
 		}
-		if ts, err := strconv.ParseInt(v, 10, 64); err == nil && ts > now.Unix()-3600 {
-			return clamp(time.Until(time.Unix(ts, 0)) - 60*time.Second)
+		if ts, err := strconv.ParseInt(v, 10, 64); err == nil {
+			if ts > 1_000_000_000_000 {
+				ts /= 1000
+			}
+			if ts > 1_000_000_000 {
+				return clamp(time.Until(time.Unix(ts, 0)) - 60*time.Second)
+			}
 		}
 	}
 	if amzExp := strings.TrimSpace(q.Get("X-Amz-Expires")); amzExp != "" {
@@ -709,15 +768,68 @@ func normalizeOfflineInputURL(rawURL string) string {
 	return trimmed
 }
 
-func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.OfflineResolveResult, error) {
+func (p *Driver) getOfflineResolveCache(key string) (cachedOfflineResolve, bool) {
+	p.offlineResolveMu.Lock()
+	defer p.offlineResolveMu.Unlock()
+	if p.offlineResolveCache == nil {
+		return cachedOfflineResolve{}, false
+	}
+	ent, ok := p.offlineResolveCache[key]
+	if !ok {
+		return cachedOfflineResolve{}, false
+	}
+	if time.Since(ent.fetchedAt) > offlineResolveCacheTTL {
+		delete(p.offlineResolveCache, key)
+		return cachedOfflineResolve{}, false
+	}
+	return ent, true
+}
+
+func (p *Driver) setOfflineResolveCache(key string, ent cachedOfflineResolve) {
+	p.offlineResolveMu.Lock()
+	defer p.offlineResolveMu.Unlock()
+	if p.offlineResolveCache == nil {
+		p.offlineResolveCache = make(map[string]cachedOfflineResolve)
+	}
+	if len(p.offlineResolveCache) >= offlineResolveCacheMax {
+		now := time.Now()
+		for k, v := range p.offlineResolveCache {
+			if now.Sub(v.fetchedAt) > offlineResolveCacheTTL {
+				delete(p.offlineResolveCache, k)
+			}
+		}
+		if len(p.offlineResolveCache) >= offlineResolveCacheMax {
+			p.offlineResolveCache = make(map[string]cachedOfflineResolve)
+		}
+	}
+	ent.fetchedAt = time.Now()
+	p.offlineResolveCache[key] = ent
+}
+
+func (p *Driver) deleteOfflineResolveCache(key string) {
+	p.offlineResolveMu.Lock()
+	delete(p.offlineResolveCache, key)
+	p.offlineResolveMu.Unlock()
+}
+
+func (p *Driver) webResolveOfflineRaw(ctx context.Context, rawURL string, bypassCache bool) (storage.OfflineResolveResult, int64, []int64, bool, error) {
 	rawURL = normalizeOfflineInputURL(rawURL)
+	if !bypassCache {
+		if ent, ok := p.getOfflineResolveCache(rawURL); ok {
+			return ent.res, ent.taskID, ent.fileIDs, true, nil
+		}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
 	var resp struct {
 		Data struct {
 			List []struct {
-				Result int    `json:"result"`
-				ID     int64  `json:"id"`
-				ErrMsg string `json:"err_msg"`
-				Files  []struct {
+				Result   int    `json:"result"`
+				ID       int64  `json:"id"`
+				Name     string `json:"name"`
+				TaskName string `json:"task_name"`
+				ErrMsg   string `json:"err_msg"`
+				Files    []struct {
 					ID   int64  `json:"id"`
 					Name string `json:"name"`
 					Size int64  `json:"size"`
@@ -725,13 +837,16 @@ func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.
 			} `json:"list"`
 		} `json:"data"`
 	}
-	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/v2/offline_download/task/resolve", map[string]any{
+	if err := p.webAPICall(resolveCtx, http.MethodPost, p.webBase+"/b/api/v2/offline_download/task/resolve", map[string]any{
 		"urls": rawURL,
 	}, &resp); err != nil {
-		return storage.OfflineResolveResult{}, err
+		if errors.Is(resolveCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return storage.OfflineResolveResult{}, 0, nil, false, errors.New("123 云盘离线链接解析超时（冷门磁力或上游无响应），已快速中止")
+		}
+		return storage.OfflineResolveResult{}, 0, nil, false, err
 	}
 	if len(resp.Data.List) == 0 {
-		return storage.OfflineResolveResult{}, errors.New("123 云盘离线解析返回空列表")
+		return storage.OfflineResolveResult{}, 0, nil, false, errors.New("123 云盘离线解析返回空列表")
 	}
 	first := resp.Data.List[0]
 	if first.Result != 0 {
@@ -739,10 +854,11 @@ func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.
 		if msg == "" {
 			msg = "离线链接解析失败"
 		}
-		return storage.OfflineResolveResult{}, errors.New(msg)
+		return storage.OfflineResolveResult{}, 0, nil, false, errors.New(msg)
 	}
 	files := make([]storage.OfflineFileItem, 0, len(first.Files))
 	rec := make([]int, 0, len(first.Files))
+	fileIDs := make([]int64, 0, len(first.Files))
 	for _, f := range first.Files {
 		files = append(files, storage.OfflineFileItem{
 			Index: int(f.ID),
@@ -751,12 +867,31 @@ func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.
 		})
 		if f.ID > 0 {
 			rec = append(rec, int(f.ID))
+			fileIDs = append(fileIDs, f.ID)
 		}
 	}
-	lowURL := strings.ToLower(strings.TrimSpace(rawURL))
-	if reInfoHash40.MatchString(strings.TrimSpace(rawURL)) {
-		rawURL = "magnet:?xt=urn:btih:" + strings.TrimSpace(rawURL)
-		lowURL = strings.ToLower(rawURL)
+	title := strings.TrimSpace(first.TaskName)
+	if title == "" {
+		title = strings.TrimSpace(first.Name)
+	}
+	if title == "" {
+		if u, uerr := url.Parse(rawURL); uerr == nil {
+			title = strings.TrimSpace(u.Query().Get("dn"))
+		}
+	}
+	if title == "" && len(files) > 0 {
+		fn := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(files[0].Name), "\\", "/"), "/")
+		if idx := strings.IndexByte(fn, '/'); idx > 0 {
+			title = strings.TrimSpace(fn[:idx])
+		} else {
+			title = fn
+		}
+	}
+	resolvedURL := rawURL
+	lowURL := strings.ToLower(strings.TrimSpace(resolvedURL))
+	if reInfoHash40.MatchString(strings.TrimSpace(resolvedURL)) {
+		resolvedURL = "magnet:?xt=urn:btih:" + strings.TrimSpace(resolvedURL)
+		lowURL = strings.ToLower(resolvedURL)
 	}
 	resType := "url"
 	if strings.HasPrefix(lowURL, "magnet:") {
@@ -764,40 +899,43 @@ func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.
 	} else if strings.HasPrefix(lowURL, "ed2k:") {
 		resType = "ed2k"
 	}
-	return storage.OfflineResolveResult{
-		ResolvedURL:      rawURL,
+	out := storage.OfflineResolveResult{
+		ResolvedURL:      resolvedURL,
 		ResType:          resType,
+		Title:            title,
 		Files:            files,
 		RecommendIndexes: rec,
-	}, nil
+	}
+	p.setOfflineResolveCache(rawURL, cachedOfflineResolve{
+		res:     out,
+		taskID:  first.ID,
+		fileIDs: fileIDs,
+	})
+	return out, first.ID, fileIDs, false, nil
+}
+
+func (p *Driver) webResolveOffline(ctx context.Context, rawURL string) (storage.OfflineResolveResult, error) {
+	res, _, _, _, err := p.webResolveOfflineRaw(ctx, rawURL, false)
+	return res, err
 }
 
 func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCreateRequest) (storage.OfflineTask, error) {
-	var resolveResp struct {
-		Data struct {
-			List []struct {
-				Result int    `json:"result"`
-				ID     int64  `json:"id"`
-				ErrMsg string `json:"err_msg"`
-				Files  []struct {
-					ID int64 `json:"id"`
-				} `json:"files"`
-			} `json:"list"`
-		} `json:"data"`
-	}
-	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/v2/offline_download/task/resolve", map[string]any{
-		"urls": normalizeOfflineInputURL(req.URL),
-	}, &resolveResp); err != nil {
+	cacheKey := normalizeOfflineInputURL(req.URL)
+	return p.webCreateOfflineTaskAttempt(ctx, req, cacheKey, false)
+}
+
+func (p *Driver) webCreateOfflineTaskAttempt(ctx context.Context, req storage.OfflineCreateRequest, cacheKey string, bypassCache bool) (storage.OfflineTask, error) {
+	_, resourceID, fileIDs, fromCache, err := p.webResolveOfflineRaw(ctx, req.URL, bypassCache)
+	if err != nil {
 		return storage.OfflineTask{}, err
 	}
-	if len(resolveResp.Data.List) == 0 || resolveResp.Data.List[0].Result != 0 || resolveResp.Data.List[0].ID == 0 {
-		msg := "123 云盘离线资源解析失败"
-		if len(resolveResp.Data.List) > 0 && resolveResp.Data.List[0].ErrMsg != "" {
-			msg = resolveResp.Data.List[0].ErrMsg
+	if resourceID == 0 {
+		if fromCache && !bypassCache {
+			p.deleteOfflineResolveCache(cacheKey)
+			return p.webCreateOfflineTaskAttempt(ctx, req, cacheKey, true)
 		}
-		return storage.OfflineTask{}, errors.New(msg)
+		return storage.OfflineTask{}, errors.New("123 云盘离线资源解析失败")
 	}
-	first := resolveResp.Data.List[0]
 	var selectIDs []int64
 	if len(req.FileIndexes) > 0 {
 		for _, id := range req.FileIndexes {
@@ -809,11 +947,7 @@ func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCr
 			return storage.OfflineTask{}, errors.New("指定的文件索引列表全部无效，已取消提交离线任务")
 		}
 	} else {
-		for _, f := range first.Files {
-			if f.ID > 0 {
-				selectIDs = append(selectIDs, f.ID)
-			}
-		}
+		selectIDs = append(selectIDs, fileIDs...)
 	}
 	if len(selectIDs) == 0 {
 		return storage.OfflineTask{}, errors.New("离线资源内没有可选文件")
@@ -834,15 +968,20 @@ func (p *Driver) webCreateOfflineTask(ctx context.Context, req storage.OfflineCr
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/v2/offline_download/task/submit", map[string]any{
 		"resource_list": []map[string]any{
 			{
-				"resource_id":    first.ID,
+				"resource_id":    resourceID,
 				"select_file_id": selectIDs,
 			},
 		},
 		"upload_dir": dstDirID,
 	}, &submitResp); err != nil {
+		// Do not retry submit on ambiguous network/timeout errors to prevent duplicate offline jobs.
 		return storage.OfflineTask{}, err
 	}
 	if len(submitResp.Data.TaskList) == 0 || submitResp.Data.TaskList[0].Result != 0 || submitResp.Data.TaskList[0].TaskID == 0 {
+		if fromCache && !bypassCache && len(req.FileIndexes) == 0 && ctx.Err() == nil {
+			p.deleteOfflineResolveCache(cacheKey)
+			return p.webCreateOfflineTaskAttempt(ctx, req, cacheKey, true)
+		}
 		resCode := 0
 		if len(submitResp.Data.TaskList) > 0 {
 			resCode = submitResp.Data.TaskList[0].Result
@@ -886,12 +1025,13 @@ func (p *Driver) webListOfflineTasks(ctx context.Context, page, pageSize int) ([
 		Data struct {
 			Total int `json:"total"`
 			List  []struct {
-				TaskID     int64   `json:"task_id"`
-				Name       string  `json:"name"`
-				Status     int     `json:"status"`
-				Progress   float64 `json:"progress"`
-				UploadIDR  int64   `json:"upload_idr"`
-				UploadName string  `json:"upload_name"`
+				TaskID     flexInt64 `json:"task_id"`
+				Name       string    `json:"name"`
+				Status     int       `json:"status"`
+				Progress   float64   `json:"progress"`
+				UploadDir  flexInt64 `json:"upload_dir"`
+				UploadIDR  flexInt64 `json:"upload_idr"`
+				UploadName string    `json:"upload_name"`
 			} `json:"list"`
 		} `json:"data"`
 	}
@@ -911,30 +1051,47 @@ func (p *Driver) webListOfflineTasks(ctx context.Context, page, pageSize int) ([
 		if prog > 100 {
 			prog = 100
 		}
+		parentID := int64(tk.UploadDir)
+		if parentID <= 0 {
+			parentID = int64(tk.UploadIDR)
+		}
 		items = append(items, storage.OfflineTask{
-			TaskID:    strconv.FormatInt(tk.TaskID, 10),
+			TaskID:    strconv.FormatInt(int64(tk.TaskID), 10),
 			Name:      tk.Name,
 			Status:    map123WebOfflineStatus(tk.Status),
 			Progress:  prog,
-			ParentID:  strconv.FormatInt(tk.UploadIDR, 10),
+			ParentID:  strconv.FormatInt(parentID, 10),
 			UpdatedAt: time.Now().Format(time.RFC3339),
 		})
 	}
-	return items, page*pageSize < resp.Data.Total, nil
+	hasMore := len(resp.Data.List) > 0 && ((page-1)*pageSize+len(resp.Data.List) < resp.Data.Total)
+	return items, hasMore, nil
 }
 
 func (p *Driver) webDeleteOfflineTasks(ctx context.Context, taskIDs []string) error {
+	seen := make(map[int64]bool, len(taskIDs))
 	ids := make([]int64, 0, len(taskIDs))
 	for _, tid := range taskIDs {
-		if n, err := strconv.ParseInt(strings.TrimSpace(tid), 10, 64); err == nil && n > 0 {
+		if n, err := strconv.ParseInt(strings.TrimSpace(tid), 10, 64); err == nil && n > 0 && !seen[n] {
+			seen[n] = true
 			ids = append(ids, n)
 		}
 	}
 	if len(ids) == 0 {
-		return nil
+		return errors.New("未提供有效的离线任务 ID")
 	}
-	return p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/offline_download/task/delete", map[string]any{
-		"task_ids":   ids,
-		"status_arr": []int{},
-	}, nil)
+	const batchSize = 50
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/offline_download/task/delete", map[string]any{
+			"task_ids":   ids[start:end],
+			"status_arr": []int{},
+		}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }

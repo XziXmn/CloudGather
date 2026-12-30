@@ -2,37 +2,74 @@ import React, { useState } from 'react'
 import {
   IconArrowLeft,
   IconAudit,
+  IconBolt,
   IconChevronRight,
+  IconCompass,
   IconComplete,
   IconCover,
   IconDisc,
   IconFilenameFix,
   IconFilter,
+  IconMagnet,
   IconPlug,
   IconRateLimit,
   IconRefresh,
   IconRewrite,
   IconScrape,
+  IconSearch,
   IconSliders,
+  IconSparkles,
   IconStrmRename,
+  IconTelegram,
   IconTranslate,
   IconTv,
+  IconVideoFile,
+  IconWorldSearch,
   type AppIconComponent,
 } from '@/components/icons/AppIcons'
 import { toast } from 'sonner'
-import { STRM_RENAME_PRESETS, previewStrmRename, useApp } from '@/data/store'
+import { DEFAULT_GLOBAL_PROXY_URL, STRM_RENAME_PRESETS, previewStrmRename, useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import { cn, splitRegexTerms } from '@/lib/utils'
 import {
   KButton,
   KDialog,
   KInput,
+  KPathInput,
   KSelect,
   KSwitch,
+  KTabs,
   StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
+import { TgChannelPluginDialog } from './plugins/TgChannelPluginDialog'
+import { SiteSourcePluginDialog } from './plugins/SiteSourcePluginDialog'
 
+const SOURCE_PLUGIN_ORDER = [
+  'ext_src_tg',
+  'ext_src_gying',
+  'ext_src_aipan',
+  'ext_src_jikepan',
+  'ext_src_pansearch',
+  'ext_src_hunhepan',
+  'ext_src_btbtlb',
+  'ext_src_seedhub',
+  'ext_src_erxiao',
+  'ext_src_nyaa',
+]
+const SOURCE_PLUGIN_IDS = new Set(SOURCE_PLUGIN_ORDER)
+const SOURCE_PLUGIN_TAGS: Record<string, string[]> = {
+  ext_src_tg: ['光鸭', '123盘', '磁力', '秒传'],
+  ext_src_gying: ['123盘', '光鸭', '磁力'],
+  ext_src_aipan: ['123盘', '光鸭', '磁力'],
+  ext_src_jikepan: ['123盘', '磁力'],
+  ext_src_pansearch: ['123盘', '光鸭', '磁力'],
+  ext_src_hunhepan: ['123盘'],
+  ext_src_btbtlb: ['123盘', '磁力'],
+  ext_src_seedhub: ['磁力', '123盘', '光鸭'],
+  ext_src_erxiao: ['123盘', '磁力'],
+  ext_src_nyaa: ['磁力'],
+}
 const MEDIA_PLUGIN_IDS = new Set(['ext_audit', 'ext_scrape', 'ext_complete', 'ext_zh'])
 
 const ASSET_STATE_LABEL: Record<string, string> = {
@@ -45,6 +82,16 @@ const ASSET_STATE_LABEL: Record<string, string> = {
 
 function PluginIcon(id: string): AppIconComponent {
   switch (id) {
+    case 'ext_src_tg': return IconTelegram
+    case 'ext_src_gying': return IconVideoFile
+    case 'ext_src_aipan': return IconSparkles
+    case 'ext_src_jikepan': return IconBolt
+    case 'ext_src_pansearch': return IconWorldSearch
+    case 'ext_src_hunhepan': return IconCompass
+    case 'ext_src_btbtlb': return IconMagnet
+    case 'ext_src_seedhub': return IconWorldSearch
+    case 'ext_src_erxiao': return IconSearch
+    case 'ext_src_nyaa': return IconMagnet
     case 'ext_audit': return IconAudit
     case 'ext_scrape': return IconScrape
     case 'ext_complete': return IconComplete
@@ -71,6 +118,8 @@ export function PluginsView() {
   const {
     extensions,
     setExtensions,
+    storages,
+    systemSettings,
     tasks,
     setAuditLog,
     backendOnline,
@@ -83,6 +132,10 @@ export function PluginsView() {
     setHasFanartKey,
     hasMetaAiKey,
     setHasMetaAiKey,
+    hasTgBridgeToken,
+    setHasTgBridgeToken,
+    hasTgIngestSecret,
+    setHasTgIngestSecret,
     metadataCacheCount,
     setMetadataCacheCount,
     mediaAssets,
@@ -99,8 +152,17 @@ export function PluginsView() {
   const setTab = setPluginsTab
 
   const [activeExtDraft, setActiveExtDraft] = useState<typeof extensions[0] | null>(null)
+  const [activeTgPlugin, setActiveTgPlugin] = useState<typeof extensions[0] | null>(null)
+  const [activeSitePlugin, setActiveSitePlugin] = useState<typeof extensions[0] | null>(null)
+  const [category, setCategory] = useState<'all' | 'source' | 'media' | 'strm'>('all')
+  const [tgEnabledCount, setTgEnabledCount] = useState<number | null>(null)
   const [savingPluginId, setSavingPluginId] = useState<string | null>(null)
   const [clearingMetaCache, setClearingMetaCache] = useState(false)
+
+  React.useEffect(() => {
+    if (!backendOnline) return
+    void api.listTGChannels(true).then(list => setTgEnabledCount(list.length)).catch(() => {})
+  }, [backendOnline])
 
   // Batch STRM replace tool inside ext_rewrite plugin modal
   const [replaceTaskId, setReplaceTaskId] = useState('')
@@ -109,6 +171,17 @@ export function PluginsView() {
   const [replacingStrm, setReplacingStrm] = useState(false)
 
   // Health Audit workbench state
+  const localStorages = React.useMemo(() => storages.filter(s => s.type === 'local'), [storages])
+  const defaultAuditStorageId = React.useMemo(() => {
+    if (localStorages.some(s => s.id === 'local-default')) return 'local-default'
+    return localStorages[0]?.id || 'local-default'
+  }, [localStorages])
+  const [auditStorageId, setAuditStorageId] = useState(defaultAuditStorageId)
+  React.useEffect(() => {
+    if (localStorages.length > 0 && !localStorages.some(s => s.id === auditStorageId)) {
+      setAuditStorageId(defaultAuditStorageId)
+    }
+  }, [localStorages, auditStorageId, defaultAuditStorageId])
   const auditDefaultDir = String(extensions.find(e => e.id === 'ext_audit')?.fields.find(f => f.k === 'auditDir')?.val || '')
   const [auditSubDir, setAuditSubDir] = useState(auditDefaultDir)
   const [auditingLib, setAuditingLib] = useState(false)
@@ -138,13 +211,22 @@ export function PluginsView() {
     const found = extensions.find(x => x.id === openPluginId)
     if (found) {
       setTab('ext')
-      setActiveExtDraft(JSON.parse(JSON.stringify(found)))
+      if (found.id === 'ext_src_tg') {
+        setActiveTgPlugin(found)
+      } else if (SOURCE_PLUGIN_IDS.has(found.id)) {
+        setActiveSitePlugin(found)
+      } else {
+        setActiveExtDraft(JSON.parse(JSON.stringify(found)))
+      }
       setOpenPluginId(null)
     }
   }, [openPluginId, extensions, setOpenPluginId, setTab])
 
+  const sourcePlugins = SOURCE_PLUGIN_ORDER
+    .map(id => extensions.find(e => e.id === id))
+    .filter((e): e is typeof extensions[0] => Boolean(e))
   const mediaPlugins = extensions.filter(e => MEDIA_PLUGIN_IDS.has(e.id))
-  const rulePlugins = extensions.filter(e => !MEDIA_PLUGIN_IDS.has(e.id))
+  const rulePlugins = extensions.filter(e => !MEDIA_PLUGIN_IDS.has(e.id) && !SOURCE_PLUGIN_IDS.has(e.id))
 
   const validatePluginDraft = (draft: typeof extensions[0]): string => {
     const map = Object.fromEntries(draft.fields.map(f => [f.k, f.val]))
@@ -230,16 +312,31 @@ export function PluginsView() {
     return ''
   }
 
+  const pluginIconStyle = (id: string, enabled: boolean): string => {
+    if (!enabled) return 'bg-muted text-muted-foreground'
+    if (id === 'ext_src_tg') return 'bg-sky-500 text-white shadow-[0_1px_2px_rgba(14,165,233,0.3)]'
+    if (SOURCE_PLUGIN_IDS.has(id)) return 'bg-primary-soft primary-text'
+    if (MEDIA_PLUGIN_IDS.has(id)) return 'bg-amber-500/12 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300'
+    return 'bg-emerald-500/10 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300'
+  }
+
   const renderPluginCard = (ext: typeof extensions[0]) => {
     const Icon = PluginIcon(ext.id)
     const isAudit = ext.id === 'ext_audit'
     const isScrape = ext.id === 'ext_scrape'
+    const isSource = SOURCE_PLUGIN_IDS.has(ext.id)
+    const srcTags = SOURCE_PLUGIN_TAGS[ext.id] || []
+    const footerLabel = srcTags.length > 0
+      ? srcTags.join(' · ')
+      : MEDIA_PLUGIN_IDS.has(ext.id)
+        ? '媒体刮削'
+        : 'STRM 与同步'
     return (
       <div
         key={ext.id}
         className={cn(
-          'task-card relative flex flex-col justify-between gap-3 p-4 transition-colors',
-          !ext.enabled && 'border-dashed bg-subtle/40',
+          'task-card group relative flex flex-col justify-between gap-3.5 p-4',
+          !ext.enabled && 'bg-card/75 opacity-80 hover:opacity-100',
         )}
       >
         <button
@@ -247,16 +344,46 @@ export function PluginsView() {
           aria-label={`配置插件 ${ext.name}`}
           onClick={() => {
             if (isAudit) setTab('audit')
+            else if (ext.id === 'ext_src_tg') setActiveTgPlugin(ext)
+            else if (isSource) setActiveSitePlugin(ext)
             else setActiveExtDraft(JSON.parse(JSON.stringify(ext)))
           }}
           className="absolute inset-0 z-0 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
         />
         <div className="pointer-events-none relative z-10 space-y-2.5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-subtle text-foreground/80">
-              <Icon className="h-4 w-4" />
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div
+                className={cn(
+                  'grid h-9 w-9 shrink-0 place-items-center rounded-[10px] transition-colors',
+                  pluginIconStyle(ext.id, ext.enabled),
+                )}
+              >
+                <Icon className="h-[18px] w-[18px]" />
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="truncate text-[14.5px] font-semibold text-foreground">{ext.name}</span>
+                {isScrape && (hasTmdbKey || hasBangumiToken || hasFanartKey) && (
+                  <span className="shrink-0 rounded-md bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
+                    已配密钥
+                  </span>
+                )}
+                {ext.id === 'ext_zh' && hasMetaAiKey && (
+                  <span className="shrink-0 rounded-md bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
+                    已配密钥
+                  </span>
+                )}
+                {ext.id === 'ext_src_tg' && tgEnabledCount !== null && (
+                  <span className={cn(
+                    'shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium num',
+                    tgEnabledCount > 0 ? 'bg-primary-soft primary-text' : 'bg-muted text-muted-foreground',
+                  )}>
+                    {tgEnabledCount} 频道
+                  </span>
+                )}
+              </div>
             </div>
-            <div className="pointer-events-auto">
+            <div className="pointer-events-auto shrink-0">
               <KSwitch
                 checked={ext.enabled}
                 disabled={savingPluginId === ext.id}
@@ -279,29 +406,14 @@ export function PluginsView() {
               />
             </div>
           </div>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="truncate text-[14.5px] font-semibold text-foreground">{ext.name}</span>
-              {isScrape && (hasTmdbKey || hasBangumiToken || hasFanartKey) && (
-                <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
-                  已配密钥
-                </span>
-              )}
-              {ext.id === 'ext_zh' && hasMetaAiKey && (
-                <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
-                  已配密钥
-                </span>
-              )}
-            </div>
-            <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-muted-foreground">
-              {ext.desc.replace(/-poster\/-thumb\/\.zh-CN/g, '\u2011poster/\u2011thumb/.zh\u2011CN')}
-            </p>
-          </div>
+          <p className="line-clamp-2 text-[12.5px] leading-[1.55] text-muted-foreground">
+            {ext.desc.replace(/-poster\/-thumb\/\.zh-CN/g, '\u2011poster/\u2011thumb/.zh\u2011CN')}
+          </p>
         </div>
-        <div className="pointer-events-none relative z-10 flex items-center justify-between pt-0.5 text-[12px]">
-          <StatusText tone={ext.enabled ? 'success' : 'muted'}>{ext.enabled ? '已启用' : '已停用'}</StatusText>
-          <span className="inline-flex items-center gap-0.5 text-muted-foreground">
-            <span>{isAudit ? '打开巡检' : '点击配置'}</span>
+        <div className="pointer-events-none relative z-10 flex items-center justify-between gap-2 border-t border-border/55 pt-2.5 text-[12px]">
+          <span className="truncate text-muted-foreground/85">{footerLabel}</span>
+          <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground transition-colors group-hover:primary-text">
+            <span>{isAudit ? '打开巡检' : '配置'}</span>
             <IconChevronRight className="h-3.5 w-3.5" />
           </span>
         </div>
@@ -313,7 +425,8 @@ export function PluginsView() {
     setAuditingLib(true)
     try {
       if (backendOnline) {
-        const res = await api.runLibraryAudit(auditSubDir.trim())
+        const normDir = auditSubDir.trim().replace(/^\/+/, '')
+        const res = await api.runLibraryAudit(normDir, auditStorageId)
         setAuditStats(res.stats)
         setMediaAssets(res.assets)
         setAuditTruncated(Boolean(res.truncated))
@@ -339,34 +452,89 @@ export function PluginsView() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         {tab === 'audit' ? (
           <div className="flex items-center gap-2.5">
             <KButton variant="ghost" size="sm" onClick={() => setTab('ext')}>
               <IconArrowLeft className="h-4 w-4" /> 返回插件
             </KButton>
-            <h1 className="text-[22px] font-semibold tracking-tight text-foreground">健康巡检</h1>
+            <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">健康巡检</h1>
           </div>
         ) : (
-          <h1 className="text-[22px] font-semibold tracking-tight text-foreground">插件</h1>
+          <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">插件</h1>
         )}
       </div>
 
       {tab === 'ext' && (
-        <div className="space-y-6">
-          <section className="space-y-3">
-            <h2 className="text-[15px] font-semibold text-foreground">媒体识别与增强</h2>
+        <div className="space-y-5">
+          <div className="overflow-x-auto pb-0.5">
+            <KTabs
+              variant="underline"
+              value={category}
+              onValueChange={v => setCategory(v as 'all' | 'source' | 'media' | 'strm')}
+              layoutId="plugin-category-tabs"
+              items={[
+                { value: 'all', label: '全部', count: extensions.length },
+                { value: 'source', label: '资源搜索', count: sourcePlugins.length },
+                { value: 'media', label: '媒体刮削', count: mediaPlugins.length },
+                { value: 'strm', label: 'STRM 与同步', count: rulePlugins.length },
+              ]}
+            />
+          </div>
+
+          {category === 'all' && (
+            <div className="space-y-6">
+              {sourcePlugins.length > 0 && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-[13px] font-medium text-muted-foreground">资源搜索</h2>
+                    <span className="text-[12px] text-muted-foreground/75 num">{sourcePlugins.length}</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {sourcePlugins.map(renderPluginCard)}
+                  </div>
+                </section>
+              )}
+
+              <section className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-[13px] font-medium text-muted-foreground">媒体刮削</h2>
+                  <span className="text-[12px] text-muted-foreground/75 num">{mediaPlugins.length}</span>
+                </div>
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+                  {mediaPlugins.map(renderPluginCard)}
+                </div>
+              </section>
+
+              <section className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-[13px] font-medium text-muted-foreground">STRM 与同步</h2>
+                  <span className="text-[12px] text-muted-foreground/75 num">{rulePlugins.length}</span>
+                </div>
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {rulePlugins.map(renderPluginCard)}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {category === 'source' && (
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+              {sourcePlugins.map(renderPluginCard)}
+            </div>
+          )}
+
+          {category === 'media' && (
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
               {mediaPlugins.map(renderPluginCard)}
             </div>
-          </section>
+          )}
 
-          <section className="space-y-3">
-            <h2 className="text-[15px] font-semibold text-foreground">STRM 与同步规则</h2>
+          {category === 'strm' && (
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
               {rulePlugins.map(renderPluginCard)}
             </div>
-          </section>
+          )}
         </div>
       )}
 
@@ -403,13 +571,28 @@ export function PluginsView() {
           )}
           <div className="soft-card p-5">
             <div className="flex flex-wrap items-end justify-between gap-3">
+              {localStorages.length > 1 && (
+                <div className="w-full space-y-1 sm:w-[180px]">
+                  <label className="text-[12.5px] font-medium text-muted-foreground">本地存储</label>
+                  <KSelect
+                    aria-label="巡检目标本地存储"
+                    value={auditStorageId}
+                    onValueChange={setAuditStorageId}
+                    options={localStorages.map(s => ({ value: s.id, label: s.name || s.id }))}
+                  />
+                </div>
+              )}
               <div className="min-w-[220px] flex-1 space-y-1">
-                <label className="text-[12.5px] font-medium text-muted-foreground">巡检目标子目录（留空则扫描 STRM 根目录）</label>
-                <KInput
+                <label className="text-[12.5px] font-medium text-muted-foreground">巡检目标目录（留空则扫描默认媒体目录）</label>
+                <KPathInput
                   className="font-mono text-[12.5px]"
                   value={auditSubDir}
-                  onChange={e => setAuditSubDir(e.target.value)}
-                  placeholder="例如：/电影 或 /番剧"
+                  onChange={setAuditSubDir}
+                  storageId={auditStorageId}
+                  relativeTo="/"
+                  scene="audit"
+                  allowCreateDir={false}
+                  placeholder="例如：电影 或 番剧"
                 />
               </div>
               <div className="flex flex-wrap gap-2">
@@ -417,7 +600,7 @@ export function PluginsView() {
                   variant="outline"
                   disabled={savingPluginId === 'ext_audit'}
                   onClick={async () => {
-                    const nextDir = auditSubDir.trim()
+                    const nextDir = auditSubDir.trim().replace(/^\/+/, '')
                     setSavingPluginId('ext_audit')
                     try {
                       if (backendOnline) {
@@ -441,7 +624,7 @@ export function PluginsView() {
               </div>
             </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+            <div className="surface-tray mt-4 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
               {[
                 ['正常', auditStats.ok, 'success-text', 'OK'],
                 ['重片', auditStats.duplicate, 'warning-text', 'DUPLICATE'],
@@ -454,13 +637,13 @@ export function PluginsView() {
                   key={lbl as string}
                   onClick={() => setAssetFilter(prev => (prev === key ? 'ALL' : (key as string)))}
                   className={cn(
-                    'pressable rounded-xl border bg-subtle px-3 py-3 text-center transition-colors',
+                    'pressable rounded-[12px] border bg-card px-3 py-3 text-center shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition-colors',
                     idx === 4 && 'col-span-2 sm:col-span-1',
-                    assetFilter === key ? 'border-primary bg-primary-soft/60' : 'border-border hover:border-primary/40',
+                    assetFilter === key ? 'border-primary ring-1 ring-primary/30' : 'border-border/75 hover:border-primary/40',
                   )}
                 >
                   <div className="text-[12px] text-muted-foreground">{lbl as string}</div>
-                  <div className={cn('mt-0.5 text-[20px] font-semibold num', cls as string)}>{val as number}</div>
+                  <div className={cn('mt-1 text-[22px] font-semibold leading-none num', cls as string)}>{val as number}</div>
                 </button>
               ))}
             </div>
@@ -515,7 +698,10 @@ export function PluginsView() {
 
       <KDialog
         open={Boolean(activeExtDraft)}
-        onOpenChange={v => !v && setActiveExtDraft(null)}
+        onOpenChange={v => {
+          if (!v && (savingPluginId === activeExtDraft?.id || replacingStrm)) return
+          if (!v) setActiveExtDraft(null)
+        }}
         title={activeExtDraft?.name || ''}
         className="!w-[min(480px,calc(100vw-24px))]"
         footer={
@@ -802,7 +988,7 @@ export function PluginsView() {
                               : activeExtDraft.id === 'ext_zh' && f.k === 'aiApiKey'
                                 ? (hasMetaAiKey ? '已配置，留空保持不变' : '兼容 OpenAI / DeepSeek / 硅基流动')
                                 : activeExtDraft.id === 'ext_scrape' && f.k === 'proxyUrl'
-                                  ? 'http://127.0.0.1:7890'
+                                  ? DEFAULT_GLOBAL_PROXY_URL
                                   : activeExtDraft.id === 'ext_zh' && f.k === 'aiBaseUrl'
                                     ? 'https://api.openai.com/v1'
                                     : isSensitiveKey(f.k)
@@ -910,6 +1096,46 @@ export function PluginsView() {
           </div>
         )}
       </KDialog>
+
+      <TgChannelPluginDialog
+        open={Boolean(activeTgPlugin)}
+        onOpenChange={v => !v && setActiveTgPlugin(null)}
+        plugin={activeTgPlugin}
+        backendOnline={backendOnline}
+        hasTgBridgeToken={hasTgBridgeToken}
+        hasTgIngestSecret={hasTgIngestSecret}
+        onChannelsChange={setTgEnabledCount}
+        onSaved={(nextEnabled, cleanedFields, bridgeChanged) => {
+          if (bridgeChanged.tok) setHasTgBridgeToken(true)
+          if (bridgeChanged.sec) setHasTgIngestSecret(true)
+          setExtensions(prev =>
+            prev.map(x => (x.id === 'ext_src_tg' ? { ...x, enabled: nextEnabled, fields: cleanedFields } : x)),
+          )
+        }}
+      />
+
+      <SiteSourcePluginDialog
+        open={Boolean(activeSitePlugin)}
+        onOpenChange={v => !v && setActiveSitePlugin(null)}
+        plugin={activeSitePlugin}
+        backendOnline={backendOnline}
+        onSaved={(nextEnabled, cleanedFields, secretHints) => {
+          const targetId = activeSitePlugin?.id
+          if (!targetId) return
+          setExtensions(prev =>
+            prev.map(x =>
+              x.id === targetId
+                ? {
+                    ...x,
+                    enabled: nextEnabled,
+                    fields: cleanedFields,
+                    config: secretHints ? { ...(x.config || {}), ...secretHints } : x.config,
+                  }
+                : x,
+            ),
+          )
+        }}
+      />
     </div>
   )
 }

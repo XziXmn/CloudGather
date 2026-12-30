@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { IconSliders, IconSearch } from '@/components/icons/AppIcons'
-import { KButton, KCheckbox, KDialog, KInput, KSelect, KSwitch, KTabs } from '@/components/kit/KitPrimitives'
+import { IconSliders, IconSearch, IconRefresh } from '@/components/icons/AppIcons'
+import { KButton, KCheckbox, KDialog, KInput, KPathInput, KSelect, KSwitch, KTabs } from '@/components/kit/KitPrimitives'
 import {
   api,
   type DefaultSubscribeConfig,
@@ -19,6 +19,7 @@ import {
   QUALITY_OPTIONS,
   RESOLUTION_OPTIONS,
   applyDefaultConfigToForm,
+  getCloudStorages,
   makeEmptySubForm,
   type SubFormState,
 } from './constants'
@@ -127,6 +128,7 @@ export function SubEditDialog({
   defaultStorageId,
   defaultConfigs,
   onSaveDefaults,
+  onGoAddStorage,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
@@ -145,7 +147,11 @@ export function SubEditDialog({
   defaultStorageId: string
   defaultConfigs: Record<string, DefaultSubscribeConfig>
   onSaveDefaults: (mt: string, cfg: DefaultSubscribeConfig) => Promise<void>
+  onGoAddStorage?: () => void
 }) {
+  const cloudStorages = getCloudStorages(storages)
+  const hasPrimaryCloud = cloudStorages.some(st => st.id === form.primaryStorageId)
+  const hasSecondaryCloud = cloudStorages.some(st => st.id === form.secondaryStorageId)
   const [tab, setTab] = useState<'basic' | 'filter'>('basic')
   const [identifyBusy, setIdentifyBusy] = useState(false)
   const [identifyResults, setIdentifyResults] = useState<MediaIdentifyResult[]>([])
@@ -154,12 +160,14 @@ export function SubEditDialog({
   const [savingDef, setSavingDef] = useState(false)
   const identifyReqRef = useRef(0)
   const defaultInitKeyRef = useRef('')
+  const defDraftsRef = useRef<Partial<Record<'tv' | 'anime' | 'variety' | 'movie', SubFormState>>>({})
   const prevTemplateRef = useRef<SubFormState | null>(null)
 
   useEffect(() => {
     if (!open) {
       identifyReqRef.current += 1
       defaultInitKeyRef.current = ''
+      defDraftsRef.current = {}
       prevTemplateRef.current = null
       setIdentifyBusy(false)
       return
@@ -167,6 +175,7 @@ export function SubEditDialog({
     setTab('basic')
     setIdentifyResults([])
     if (mode === 'default') {
+      defDraftsRef.current = {}
       defaultInitKeyRef.current = 'default:tv'
       setDefType('tv')
       setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs['tv'], 'tv'))
@@ -182,8 +191,28 @@ export function SubEditDialog({
     const key = `${mode}:${defType}`
     if (defaultInitKeyRef.current === key) return
     defaultInitKeyRef.current = key
-    setForm(applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType))
+    const cached = defDraftsRef.current[defType]
+    setForm(cached ?? applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType))
   }, [open, mode, defType, defaultConfigs, defaultStorageId, setForm])
+
+  useEffect(() => {
+    if (!open || mode !== 'subscription' || form.id) return
+    const mt = form.mediaType || 'tv'
+    prevTemplateRef.current = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[mt], mt)
+  }, [open, mode, form.id, form.mediaType, defaultStorageId, defaultConfigs])
+
+  useEffect(() => {
+    if (!open || mode !== 'default') return
+    const validIds = new Set(ruleGroups.map(g => g.id))
+    for (const k of Object.keys(defDraftsRef.current) as Array<'tv' | 'anime' | 'variety' | 'movie'>) {
+      const draft = defDraftsRef.current[k]
+      if (!draft) continue
+      const filtered = draft.filterGroupIds.filter(id => validIds.has(id))
+      if (filtered.length !== draft.filterGroupIds.length) {
+        defDraftsRef.current[k] = { ...draft, filterGroupIds: filtered }
+      }
+    }
+  }, [open, mode, ruleGroups])
 
   useEffect(() => {
     const tid = Number(form.tmdbId)
@@ -210,15 +239,14 @@ export function SubEditDialog({
       return
     }
     if (!backendOnline) {
-      toast.info('离线演示模式下无法调用 TMDB/Bangumi 识别')
+      toast.info('离线演示模式下无法调用在线元数据识别')
       return
     }
     const reqId = ++identifyReqRef.current
     setIdentifyBusy(true)
     try {
-      const source = form.mediaType === 'anime' ? 'bangumi' : 'tmdb'
       const res = await api.identifyMedia({
-        source,
+        source: 'all',
         mediaType: form.mediaType === 'movie' ? 'movie' : 'tv',
         query: form.title.trim(),
         year: form.year.trim(),
@@ -235,7 +263,7 @@ export function SubEditDialog({
         return
       }
       setIdentifyResults(res.results || [])
-      if ((res.results || []).length === 0) toast.info('未找到匹配条目，可手动填写 TMDB / Bangumi ID')
+      if ((res.results || []).length === 0) toast.info('未找到匹配条目，可手动填写豆瓣 / TMDB / Bangumi ID')
     } catch (e: any) {
       if (identifyReqRef.current !== reqId) return
       toast.error(`识别失败：${e.message}`)
@@ -296,7 +324,13 @@ export function SubEditDialog({
         allowUpgrade: form.allowUpgrade,
         bestVersionFull: form.bestVersionFull,
       })
-      onOpenChange(false)
+      delete defDraftsRef.current[defType]
+      const remainingTypes = Object.keys(defDraftsRef.current)
+      if (remainingTypes.length > 0) {
+        toast.info(`已保存「${MEDIA_TYPE_LABEL[defType]}」默认规则，还有其他类型的未保存草稿可继续保存`)
+      } else {
+        onOpenChange(false)
+      }
     } catch {
       /* toasted in parent */
     } finally {
@@ -311,43 +345,44 @@ export function SubEditDialog({
       ? `${form.title}${form.mediaType !== 'movie' && form.seasonNum ? ` S${String(form.seasonNum).padStart(2, '0')}` : ''}`
       : undefined
 
+  const mergeTemplateForType = (f: SubFormState, nextType: string): SubFormState => {
+    const prevTpl = prevTemplateRef.current || applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[f.mediaType], f.mediaType)
+    const nextTpl = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[nextType], nextType)
+    const tplKeys: Array<keyof SubFormState> = [
+      'primaryStorageId',
+      'primaryDstPath',
+      'secondaryStorageId',
+      'secondaryDstPath',
+      'routingPolicy',
+      'linkedPipelineId',
+      'autoMode',
+      'zhOnly',
+      'minQuality',
+      'minSeeds',
+      'quality',
+      'resolution',
+      'effect',
+      'includeRegex',
+      'excludeRegex',
+      'filterGroupIds',
+      'customWords',
+      'sourceSites',
+      'searchIntervalHours',
+      'allowUpgrade',
+      'bestVersionFull',
+    ]
+    const patched: SubFormState = { ...f, mediaType: nextType }
+    for (const k of tplKeys) {
+      if (JSON.stringify(f[k]) === JSON.stringify(prevTpl[k])) {
+        ;(patched as any)[k] = nextTpl[k]
+      }
+    }
+    return patched
+  }
+
   const handleMediaTypeChange = (v: string) => {
     if (mode === 'subscription' && !form.id) {
-      setForm(f => {
-        const prevTpl = prevTemplateRef.current || applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[f.mediaType], f.mediaType)
-        const nextTpl = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[v], v)
-        const tplKeys: Array<keyof SubFormState> = [
-          'primaryStorageId',
-          'primaryDstPath',
-          'secondaryStorageId',
-          'secondaryDstPath',
-          'routingPolicy',
-          'linkedPipelineId',
-          'autoMode',
-          'zhOnly',
-          'minQuality',
-          'minSeeds',
-          'quality',
-          'resolution',
-          'effect',
-          'includeRegex',
-          'excludeRegex',
-          'filterGroupIds',
-          'customWords',
-          'sourceSites',
-          'searchIntervalHours',
-          'allowUpgrade',
-          'bestVersionFull',
-        ]
-        const patched: SubFormState = { ...f, mediaType: v }
-        for (const k of tplKeys) {
-          if (JSON.stringify(f[k]) === JSON.stringify(prevTpl[k])) {
-            ;(patched as any)[k] = nextTpl[k]
-          }
-        }
-        prevTemplateRef.current = nextTpl
-        return patched
-      })
+      setForm(f => mergeTemplateForType(f, v))
     } else {
       setForm(f => ({ ...f, mediaType: v }))
     }
@@ -389,7 +424,17 @@ export function SubEditDialog({
             <span className="text-[12.5px] text-muted-foreground">选择默认模板类型</span>
             <KTabs
               value={defType}
-              onValueChange={v => setDefType(v as 'tv' | 'anime' | 'variety' | 'movie')}
+              onValueChange={v => {
+                const nextType = v as 'tv' | 'anime' | 'variety' | 'movie'
+                if (nextType === defType) return
+                const baseline = applyDefaultConfigToForm(makeEmptySubForm(defaultStorageId), defaultConfigs[defType], defType)
+                if (JSON.stringify(form) !== JSON.stringify(baseline)) {
+                  defDraftsRef.current[defType] = form
+                } else {
+                  delete defDraftsRef.current[defType]
+                }
+                setDefType(nextType)
+              }}
               layoutId="sub-def-type"
               items={[
                 { value: 'tv', label: '剧集' },
@@ -416,52 +461,111 @@ export function SubEditDialog({
           <div className="mt-6 space-y-6">
             {!isDefault && (
               <>
-                <FormField label="片名" hint="输入剧名或片名，可点击右侧匹配元数据">
+                <FormField label="片名" hint="输入剧名或片名，可点击右侧匹配元数据（豆瓣 / TMDB / Bangumi）">
                   <div className="flex items-center gap-2.5">
                     <KInput
                       className={cn(FIELD_CLS, 'min-w-0 flex-1')}
                       value={form.title}
                       onChange={e => setForm(f => ({ ...f, title: e.target.value }))}
-                      placeholder="例如：葬送的芙莉莲 / 庆余年"
+                      placeholder="例如：葬送的芙莉莲 / 庆余年 / 沙丘"
                     />
                     <KButton
                       variant="outline"
                       className="h-10 shrink-0 rounded-xl px-4"
-                      aria-label="匹配 TMDB/Bangumi"
+                      aria-label="匹配元数据"
                       disabled={identifyBusy}
                       onClick={() => void handleIdentify()}
                     >
-                      <IconSearch className="h-4 w-4" /> {identifyBusy ? '匹配中...' : '匹配'}
+                      {identifyBusy ? <IconRefresh className="h-4 w-4 animate-spin" /> : <IconSearch className="h-4 w-4" />} {identifyBusy ? '匹配中...' : '匹配'}
                     </KButton>
                   </div>
                 </FormField>
 
                 {identifyResults.length > 0 && (
-                  <div className="-mt-3 max-h-44 divide-y divide-border/70 overflow-y-auto rounded-xl border border-border bg-subtle/40 text-[12.5px]">
-                    {identifyResults.slice(0, 5).map((r, i) => (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() => {
-                          setForm(f => ({
-                            ...f,
-                            title: r.title || f.title,
-                            year: r.year || f.year,
-                            tmdbId: r.tmdbId ? String(r.tmdbId) : (r.bangumiId ? '' : f.tmdbId),
-                            bgmId: r.bangumiId ? String(r.bangumiId) : (r.tmdbId ? '' : f.bgmId),
-                            posterUrl: r.posterUrl || f.posterUrl,
-                            backdropUrl: r.backdropUrl || f.backdropUrl,
-                            voteAverage: r.rating || f.voteAverage,
-                            overview: r.overview || f.overview,
-                          }))
-                          setIdentifyResults([])
-                        }}
-                        className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-card"
-                      >
-                        <span className="truncate font-medium text-foreground">{r.title}</span>
-                        <span className="shrink-0 text-muted-foreground num">{r.year} · {r.rating || r.provider}</span>
-                      </button>
-                    ))}
+                  <div className="-mt-3 max-h-52 divide-y divide-border/70 overflow-y-auto rounded-xl border border-border bg-subtle/40 text-[12.5px]">
+                    {identifyResults.slice(0, 8).map((r, i) => {
+                      const srcLabel = r.provider === 'douban' ? '豆瓣' : r.provider === 'bangumi' ? 'Bangumi' : 'TMDB'
+                      return (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={() => {
+                            setForm(f => {
+                              const nextType = !f.id && (r.subType === 'movie' || r.subType === 'tv' || r.subType === 'anime' || r.subType === 'variety')
+                                ? r.subType
+                                : f.mediaType
+                              const base = !f.id && nextType !== f.mediaType ? mergeTemplateForType(f, nextType) : f
+                              return {
+                                ...base,
+                                title: r.title || f.title,
+                                mediaType: nextType,
+                                year: r.year || f.year,
+                                seasonNum: r.seasonNum && r.seasonNum > 0 ? String(r.seasonNum) : f.seasonNum,
+                                totalEpisode: r.episodesCount && r.episodesCount > 0 ? String(r.episodesCount) : f.totalEpisode,
+                                doubanId: r.doubanId || f.doubanId,
+                                tmdbId: r.tmdbId ? String(r.tmdbId) : f.tmdbId,
+                                bgmId: r.bangumiId ? String(r.bangumiId) : f.bgmId,
+                                aliasesText: r.aliases && r.aliases.length > 0 ? r.aliases.join(', ') : f.aliasesText,
+                                posterUrl: r.posterUrl || f.posterUrl,
+                                backdropUrl: r.backdropUrl || f.backdropUrl,
+                                voteAverage: r.rating || f.voteAverage,
+                                overview: r.overview || f.overview,
+                              }
+                            })
+                            setIdentifyResults([])
+                            if (backendOnline) {
+                              const detailReqId = ++identifyReqRef.current
+                              void api.identifyMediaDetail({
+                                provider: r.provider,
+                                doubanId: r.doubanId,
+                                tmdbId: r.tmdbId,
+                                bangumiId: r.bangumiId,
+                                mediaType: r.mediaType,
+                                title: r.title,
+                                year: r.year,
+                              }).then(detailRes => {
+                                if (identifyReqRef.current !== detailReqId) return
+                                const d = detailRes?.result
+                                if (!d) return
+                                setForm(f => {
+                                  if (f.title !== (r.title || f.title)) return f
+                                  return {
+                                    ...f,
+                                    doubanId: d.doubanId || f.doubanId,
+                                    tmdbId: d.tmdbId ? String(d.tmdbId) : f.tmdbId,
+                                    bgmId: d.bangumiId ? String(d.bangumiId) : f.bgmId,
+                                    totalEpisode: d.episodesCount && d.episodesCount > 0 ? String(d.episodesCount) : f.totalEpisode,
+                                    seasonNum: d.seasonNum && d.seasonNum > 0 ? String(d.seasonNum) : f.seasonNum,
+                                    aliasesText: d.aliases && d.aliases.length > 0 ? d.aliases.join(', ') : f.aliasesText,
+                                    posterUrl: d.posterUrl || f.posterUrl,
+                                    backdropUrl: d.backdropUrl || f.backdropUrl,
+                                    voteAverage: d.rating || f.voteAverage,
+                                    overview: d.overview || f.overview,
+                                  }
+                                })
+                              }).catch(() => {})
+                            }
+                          }}
+                          className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-card"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate font-medium text-foreground">{r.title}</span>
+                              <span className={cn(
+                                'shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium',
+                                r.provider === 'douban'
+                                  ? 'bg-[hsl(var(--success-soft))] success-text'
+                                  : 'bg-primary-soft primary-text',
+                              )}>
+                                {srcLabel}
+                              </span>
+                            </div>
+                            {r.subtitle && <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{r.subtitle}</div>}
+                          </div>
+                          <span className="shrink-0 text-muted-foreground num">{[r.year, r.rating].filter(Boolean).join(' · ') || srcLabel}</span>
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
 
@@ -579,21 +683,49 @@ export function SubEditDialog({
             </div>
 
             <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
-              <FormField label="目标云盘" hint="主转存与离线目标网盘">
+              <FormField
+                label="目标云盘"
+                hint="仅面向网盘存储（不包含本地存储）"
+                action={cloudStorages.length === 0 && onGoAddStorage ? (
+                  <button type="button" onClick={onGoAddStorage} className="text-[12px] primary-text hover:underline">
+                    去添加网盘
+                  </button>
+                ) : undefined}
+              >
                 <KSelect
                   aria-label="目标云盘"
                   className={FIELD_CLS}
-                  value={form.primaryStorageId || '__none__'}
+                  value={hasPrimaryCloud ? form.primaryStorageId : '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, primaryStorageId: v === '__none__' ? '' : v }))}
                   options={
-                    storages.length > 0
-                      ? storages.map(st => ({ value: st.id, label: st.name }))
-                      : [{ value: '__none__', label: '请先添加存储' }]
+                    cloudStorages.length > 0
+                      ? cloudStorages.map(st => ({ value: st.id, label: st.name }))
+                      : [{ value: '__none__', label: '暂无可用网盘，请先添加' }]
                   }
                 />
               </FormField>
-              <FormField label="保存路径" hint="云盘内目标目录路径">
-                <KInput className={cn(FIELD_CLS, 'font-mono text-[13px]')} value={form.primaryDstPath} onChange={e => setForm(f => ({ ...f, primaryDstPath: e.target.value }))} placeholder="/剧集/片名 (2026)/Season 01" />
+              <FormField label="保存路径" hint="点击直接展开目录树与智能预测路径">
+                <KPathInput
+                  aria-label="保存路径"
+                  className={cn(FIELD_CLS, 'font-mono text-[13px]')}
+                  value={form.primaryDstPath}
+                  onChange={v => setForm(f => ({ ...f, primaryDstPath: v }))}
+                  storageId={hasPrimaryCloud ? form.primaryStorageId : ''}
+                  scene="subscription"
+                  mediaContext={{
+                    mediaType: isDefault ? defType : form.mediaType,
+                    title: form.title,
+                    year: form.year,
+                    seasonNum: form.seasonNum,
+                    tmdbId: form.tmdbId,
+                    isDefault,
+                  }}
+                  extraHints={tasks
+                    .filter(t => !form.primaryStorageId || t.srcStorage === form.primaryStorageId || t.dstStorage === form.primaryStorageId)
+                    .flatMap(t => [t.srcPath, t.dstPath])
+                    .filter(Boolean)}
+                  placeholder="/剧集/片名 (2026)/Season 01"
+                />
               </FormField>
               <FormField label="检查周期" hint="单位小时，0 为按播出日历自动追更">
                 <KInput type="number" min={0} max={8760} className={cn(FIELD_CLS, 'num')} value={form.searchIntervalHours} onChange={e => setForm(f => ({ ...f, searchIntervalHours: e.target.value }))} placeholder="0" />
@@ -672,13 +804,14 @@ export function SubEditDialog({
               </div>
             </FormField>
 
-            <FormField label="寻源站点" hint="不选则使用全部已启用源与频道">
+            <FormField label="搜索站点" hint="不选则使用全部已启用源与频道">
               <div className="flex flex-wrap gap-2 pt-0.5">
                 {providers.map(p => (
                   <ChipOption
                     key={p.descriptor.id}
                     active={form.sourceSites.includes(p.descriptor.id)}
                     label={p.descriptor.name}
+                    badge={p.enabled === false ? '已停用' : undefined}
                     onClick={() => toggleSite(p.descriptor.id)}
                   />
                 ))}
@@ -717,17 +850,33 @@ export function SubEditDialog({
               <FormField label="最低做种数" hint="磁力离线最低做种数，0 不限">
                 <KInput type="number" min={0} className={cn(FIELD_CLS, 'num')} value={form.minSeeds} onChange={e => setForm(f => ({ ...f, minSeeds: e.target.value }))} />
               </FormField>
-              <FormField label="备选云盘" hint="主盘异常或双盘镜像时写入">
+              <FormField label="备选云盘" hint="主盘异常或双盘镜像时写入（仅网盘）">
                 <KSelect
                   aria-label="备选云盘"
                   className={FIELD_CLS}
-                  value={form.secondaryStorageId || '__none__'}
+                  value={hasSecondaryCloud ? form.secondaryStorageId : '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, secondaryStorageId: v === '__none__' ? '' : v }))}
-                  options={[{ value: '__none__', label: '不配置备选存储' }, ...storages.map(st => ({ value: st.id, label: st.name }))]}
+                  options={[{ value: '__none__', label: '不配置备选云盘' }, ...cloudStorages.map(st => ({ value: st.id, label: st.name }))]}
                 />
               </FormField>
               <FormField label="备选路径" hint="备选云盘目标目录">
-                <KInput className={cn(FIELD_CLS, 'font-mono text-[13px]')} value={form.secondaryDstPath} onChange={e => setForm(f => ({ ...f, secondaryDstPath: e.target.value }))} placeholder="/备份/..." />
+                <KPathInput
+                  aria-label="备选路径"
+                  className={cn(FIELD_CLS, 'font-mono text-[13px]')}
+                  value={form.secondaryDstPath}
+                  onChange={v => setForm(f => ({ ...f, secondaryDstPath: v }))}
+                  storageId={hasSecondaryCloud ? form.secondaryStorageId : ''}
+                  scene="subscription"
+                  mediaContext={{
+                    mediaType: isDefault ? defType : form.mediaType,
+                    title: form.title,
+                    year: form.year,
+                    seasonNum: form.seasonNum,
+                    tmdbId: form.tmdbId,
+                    isDefault,
+                  }}
+                  placeholder="/备份/..."
+                />
               </FormField>
               <FormField
                 label="路由策略"
@@ -763,7 +912,10 @@ export function SubEditDialog({
             </div>
 
             {!isDefault && (
-              <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+                <FormField label="豆瓣 ID" hint="免密钥元数据编号">
+                  <KInput aria-label="豆瓣 ID" className={cn(FIELD_CLS, 'num')} placeholder="可选" value={form.doubanId} onChange={e => setForm(f => ({ ...f, doubanId: e.target.value }))} />
+                </FormField>
                 <FormField label="TMDB ID" hint="刮削与日历编号">
                   <KInput type="number" aria-label="TMDB ID" className={cn(FIELD_CLS, 'num')} value={form.tmdbId} onChange={e => setForm(f => ({ ...f, tmdbId: e.target.value }))} />
                 </FormField>

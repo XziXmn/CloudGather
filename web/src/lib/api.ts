@@ -28,6 +28,7 @@ export interface MediaWarpConfig {
   lanBypass: boolean
   linkMode: string
   baseUrl: string
+  baseUrlAuto?: boolean
   proxyEnabled: boolean
   proxyBind?: string
   proxyPort: number
@@ -114,11 +115,17 @@ export interface MediaIdentifyResult {
   provider: string
   tmdbId?: number
   bangumiId?: number
+  doubanId?: string
   mediaType: string
+  subType?: string
   title: string
   originalTitle: string
+  subtitle?: string
+  aliases?: string[]
   year: string
   rating: string
+  episodesCount?: number
+  seasonNum?: number
   overview: string
   posterUrl: string
   backdropUrl?: string
@@ -200,6 +207,7 @@ export interface SubscriptionItem {
   seasonNum: number
   tmdbId: number
   bgmId: number
+  doubanId?: string
   imdbId: string
   primaryStorageId: string
   primaryDstPath: string
@@ -310,6 +318,7 @@ export interface SubscriptionHistoryItem {
   seasonNum: number
   tmdbId: number
   bgmId: number
+  doubanId?: string
   imdbId: string
   posterUrl: string
   backdropUrl: string
@@ -359,14 +368,25 @@ export interface DefaultSubscribeConfig {
 export interface DiscoveryProviderStatus {
   descriptor: {
     id: string
+    pluginId?: string
     name: string
     kinds: string[]
     supportsSubs: boolean
     minIntervalS: number
   }
+  enabled?: boolean
   healthy: boolean
   detail?: string
   cooldownUntil?: string
+}
+
+export interface TGChannelPresetItem {
+  chatRef: string
+  title: string
+  driveTags: string[]
+  priority: number
+  source: string
+  added?: boolean
 }
 
 export interface TMDBEpisodeGroupItem {
@@ -610,13 +630,13 @@ export const api = {
       method: 'DELETE',
       body: JSON.stringify({ taskIds, deleteFiles }),
     }),
-  importRapidFiles: (id: string, body: { dstDirRel: string; manifest: string }) =>
-    reqJSON<{ total: number; matched: number; missed: number; results: Array<{ name: string; dstDir: string; matched: boolean; fileId?: string; error?: string }> }>(
+  importRapidFiles: (id: string, body: { dstDirRel: string; manifest: string; conflictPolicy?: string }) =>
+    reqJSON<{ total: number; matched: number; skipped?: number; missed: number; results: Array<{ name: string; dstDir: string; matched: boolean; skipped?: boolean; fileId?: string; error?: string }> }>(
       `/api/v2/storages/${encodeURIComponent(id)}/rapid/import`,
       { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),
   exportRapidFiles: (id: string, body: { dirPath: string; paths?: string[]; recursive?: boolean }) =>
-    reqJSON<{ count: number; entries: any[]; casJson: string; lines: string; hashBudgetExceeded?: boolean }>(
+    reqJSON<{ count: number; entries: any[]; casJson: string; lines: string; hashBudgetExceeded?: boolean; truncated?: boolean }>(
       `/api/v2/storages/${encodeURIComponent(id)}/rapid/export`,
       { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),
@@ -718,6 +738,20 @@ export const api = {
 
   listTGChannels: (onlyEnabled = false) =>
     reqJSON<TGSourceChannelItem[]>(`/api/v2/tg/channels${onlyEnabled ? '?onlyEnabled=1' : ''}`),
+  listTGChannelPresets: () =>
+    reqJSON<TGChannelPresetItem[]>('/api/v2/tg/channels/presets'),
+  importTGChannelPresets: (chatRefs?: string[]) =>
+    reqJSON<{ imported: number; skipped: number }>('/api/v2/tg/channels/import-presets', {
+      method: 'POST',
+      body: JSON.stringify(chatRefs && chatRefs.length > 0 ? { chatRefs } : {}),
+    }),
+  pollTGChannelsNow: () =>
+    reqJSON<{ ok: boolean; polled: number; newPosts: number }>('/api/v2/tg/poll-now', { method: 'POST', timeoutMs: 120000 }),
+  testDiscoveryProvider: (providerId: string, keyword: string, limit = 15) =>
+    reqJSON<{ provider: string; candidates: SubscriptionCandidateItem[]; count: number; durationMs: number }>(
+      `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ keyword, limit }) },
+    ),
   upsertTGChannel: (body: Partial<TGSourceChannelItem> & { chatRef: string }) =>
     reqJSON<{ channel: TGSourceChannelItem; id: string; auditId: string }>('/api/v2/tg/channels', { method: 'POST', body: JSON.stringify(body) }),
   deleteTGChannel: (id: string) =>
@@ -726,14 +760,174 @@ export const api = {
     reqJSON<{ candidates: SubscriptionCandidateItem[]; count: number }>('/api/v2/tg/search', { method: 'POST', body: JSON.stringify({ keyword, after, limit }) }),
   getTGHealth: () => reqJSON<DiscoveryHealthResponse>('/api/v2/tg/health'),
 
-  listFiles: (storageId: string, path: string) =>
-    reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}`),
+  listFiles: (storageId: string, path: string, refresh = false) =>
+    reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}${refresh ? '&refresh=1' : ''}`),
   renameFile: (storageId: string, path: string, newName: string) =>
     reqJSON<any>('/api/v2/fs/rename', { method: 'POST', body: JSON.stringify({ storageId, path, newName }) }),
   getStrmUrl: (storageId: string, path: string, fileId?: string, format = 'fileid') =>
     reqJSON<{ url: string }>(`/api/v2/fs/strm-url?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}&fileId=${encodeURIComponent(fileId || '')}&format=${encodeURIComponent(format)}`),
   identifyMedia: (payload: { source: string; mediaType?: string; query: string; year?: string; lang?: string }) =>
-    reqJSON<{ missingKey?: boolean; error?: string; results: MediaIdentifyResult[] }>('/api/v2/fs/identify', {
+    reqJSON<{ missingKey?: boolean; error?: string; results: MediaIdentifyResult[]; elapsedMs?: number }>('/api/v2/fs/identify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  searchResources: (body: { keyword: string; sites?: string[]; kind?: string; limit?: number }) =>
+    reqJSON<{
+      candidates: SubscriptionCandidateItem[]
+      providerStats: Array<{
+        providerId: string
+        providerName: string
+        doneCount: number
+        total: number
+        elapsedMs: number
+        candidates: SubscriptionCandidateItem[]
+        error?: string
+      }>
+      totalProviders: number
+      elapsedMs: number
+    }>('/api/v2/subscriptions/search-resources', {
+      method: 'POST',
+      timeoutMs: 60000,
+      body: JSON.stringify(body),
+    }),
+  searchResourcesStream: async (
+    body: { keyword: string; sites?: string[]; kind?: string; limit?: number },
+    handlers: {
+      onStart?: (data: { providers: Array<{ id: string; name: string; kinds?: string[] }>; total: number }) => void
+      onProgress?: (data: {
+        providerId: string
+        providerName: string
+        doneCount: number
+        total: number
+        elapsedMs: number
+        candidates: SubscriptionCandidateItem[]
+        error?: string
+      }) => void
+      onDone?: (data: { totalCandidates: number; elapsedMs: number }) => void
+      onError?: (err: Error) => void
+    },
+    signal?: AbortSignal,
+  ) => {
+    const mergedCtrl = new AbortController()
+    let timedOut = false
+    let idleTimer: number | null = null
+    const resetIdleTimer = () => {
+      if (idleTimer != null) window.clearTimeout(idleTimer)
+      idleTimer = window.setTimeout(() => {
+        timedOut = true
+        mergedCtrl.abort()
+      }, 60000)
+    }
+    const onExternalAbort = () => mergedCtrl.abort()
+    if (signal) {
+      if (signal.aborted) mergedCtrl.abort()
+      else signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+    resetIdleTimer()
+    let res: Response
+    try {
+      res = await fetch('/api/v2/subscriptions/search-resources/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: mergedCtrl.signal,
+      })
+    } catch (e: any) {
+      if (idleTimer != null) window.clearTimeout(idleTimer)
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      if (timedOut) {
+        const err = new Error('资源搜索超时，请稍后重试')
+        handlers.onError?.(err)
+        throw err
+      }
+      if (e?.name === 'AbortError') return
+      throw e
+    }
+    if (!res.ok) {
+      if (idleTimer != null) window.clearTimeout(idleTimer)
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      if (res.status === 401) {
+        try { window.dispatchEvent(new CustomEvent('cirro:unauthorized')) } catch { /* ignore */ }
+      }
+      let msg = `请求失败（HTTP ${res.status}）`
+      try {
+        const j = await res.json()
+        if (j?.error) msg = String(j.error)
+      } catch { /* ignore */ }
+      throw new Error(msg)
+    }
+    const reader = res.body?.getReader()
+    if (!reader) {
+      if (idleTimer != null) window.clearTimeout(idleTimer)
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      throw new Error('当前浏览器不支持流式读取')
+    }
+    const decoder = new TextDecoder('utf-8')
+    let buf = ''
+    let gotDone = false
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        resetIdleTimer()
+        buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+        let idx = buf.indexOf('\n\n')
+        while (idx !== -1) {
+          const rawBlock = buf.slice(0, idx)
+          buf = buf.slice(idx + 2)
+          idx = buf.indexOf('\n\n')
+          let eventName = 'message'
+          const dataLines: string[] = []
+          for (const line of rawBlock.split('\n')) {
+            const clean = line.replace(/\r$/, '')
+            if (clean.startsWith('event:')) {
+              eventName = clean.slice(6).trim()
+            } else if (clean.startsWith('data:')) {
+              dataLines.push(clean.slice(5).trim())
+            }
+          }
+          if (dataLines.length === 0) continue
+          try {
+            const parsed = JSON.parse(dataLines.join('\n'))
+            if (eventName === 'start') handlers.onStart?.(parsed)
+            else if (eventName === 'progress') handlers.onProgress?.(parsed)
+            else if (eventName === 'done') { gotDone = true; handlers.onDone?.(parsed) }
+          } catch { /* skip malformed chunk */ }
+        }
+      }
+      if (!gotDone && !mergedCtrl.signal.aborted) {
+        handlers.onError?.(new Error('资源搜索连接提前中断，请稍后重试'))
+      }
+    } catch (e: any) {
+      if (timedOut) {
+        const err = new Error('资源搜索超时，请稍后重试')
+        handlers.onError?.(err)
+        throw err
+      }
+      if (e?.name === 'AbortError') return
+      handlers.onError?.(e instanceof Error ? e : new Error(String(e)))
+      throw e
+    } finally {
+      if (idleTimer != null) window.clearTimeout(idleTimer)
+      if (signal) signal.removeEventListener('abort', onExternalAbort)
+      try { reader.releaseLock() } catch { /* ignore */ }
+    }
+  },
+  quickSaveShare: (storageId: string, body: { url: string; passCode?: string; dstDirRel: string }) =>
+    reqJSON<{ savedCount: number; totalFound: number; dstDir: string }>(
+      `/api/v2/storages/${encodeURIComponent(storageId)}/share/quick-save`,
+      { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
+    ),
+  identifyMediaDetail: (payload: {
+    provider?: string
+    doubanId?: string
+    tmdbId?: number
+    bangumiId?: number
+    mediaType?: string
+    title?: string
+    year?: string
+  }) =>
+    reqJSON<{ result: MediaIdentifyResult }>('/api/v2/fs/identify/detail', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -763,11 +957,16 @@ export const api = {
     reqJSON<{ cleared: number; remaining: number }>('/api/v2/metadata/cache/clear', {
       method: 'POST',
     }),
-  runLibraryAudit: (dir?: string) =>
-    reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[]; truncated?: boolean }>(
-      `/api/v2/library/audit${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,
+  runLibraryAudit: (dir?: string, storageId?: string) => {
+    const qs = new URLSearchParams()
+    if (dir) qs.set('dir', dir)
+    if (storageId) qs.set('storageId', storageId)
+    const q = qs.toString()
+    return reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[]; truncated?: boolean }>(
+      `/api/v2/library/audit${q ? `?${q}` : ''}`,
       { method: 'POST', timeoutMs: 120000 },
-    ),
+    )
+  },
 
   createMcpClient: (name: string, perms: string[]) =>
     reqJSON<{ client: any; rawKey: string }>('/api/v2/mcp/clients', { method: 'POST', body: JSON.stringify({ name, perms }) }),
@@ -781,14 +980,22 @@ export const api = {
   createBackup: (note: string) => reqJSON<any>('/api/v2/backups', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ note }) }),
   verifyBackup: (id: string) => reqJSON<{ ok: boolean; sha256: string }>(`/api/v2/backups/verify?id=${encodeURIComponent(id)}`, { timeoutMs: 120000 }),
   restoreBackup: (id: string) => reqJSON<{ ok: boolean; preBackup: any }>('/api/v2/backups/restore', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ id }) }),
+  deleteBackup: (id: string) => reqJSON<{ ok: boolean }>(`/api/v2/backups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listMcpCapabilities: () => reqJSON<Array<{ id: string; domain: string; summary: string; perm: string }>>('/api/v2/mcp/capabilities'),
   previewMigrate: (from = 'config') => reqJSON<any>(`/api/v2/migrate/preview?from=${encodeURIComponent(from)}`),
   applyMigrate: (from = 'config') => reqJSON<any>('/api/v2/migrate/apply', { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ from }) }),
   resetWebhook: () => reqJSON<{ webhookToken: string }>('/api/v2/webhook/reset', { method: 'POST' }),
   testWebhook: (payload: any) => reqJSON<any>('/api/v2/webhook/test', { method: 'POST', body: JSON.stringify(payload) }),
   saveSettings: (s: any) => reqJSON<any>('/api/v2/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  testGlobalProxy: (proxyUrl: string) =>
+    reqJSON<{ ok: boolean; tcpOk?: boolean; latencyMs?: number; latency?: string; detail?: string; error?: string }>(
+      '/api/v2/settings/test-proxy',
+      { method: 'POST', timeoutMs: 15000, body: JSON.stringify({ proxyUrl }) },
+    ),
   listMediaServers: () => reqJSON<any[]>('/api/v2/media-servers'),
   saveMediaServers: (list: any[]) => reqJSON<any[]>('/api/v2/media-servers', { method: 'POST', body: JSON.stringify(list) }),
+  upsertMediaServer: (item: any) => reqJSON<any[]>('/api/v2/media-servers/upsert', { method: 'POST', body: JSON.stringify(item) }),
+  deleteMediaServer: (id: string) => reqJSON<any[]>(`/api/v2/media-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testMediaServer: (id: string) => reqJSON<{ ok: boolean; latency?: string; error?: string }>('/api/v2/media-servers/test', { method: 'POST', body: JSON.stringify({ id }) }),
   refreshMediaServer: (id: string, path = '') => reqJSON<any>('/api/v2/media-servers/refresh', { method: 'POST', body: JSON.stringify({ id, path }) }),
   authMe: () => reqJSON<{ authEnabled: boolean; authenticated: boolean }>('/api/v2/auth/me'),

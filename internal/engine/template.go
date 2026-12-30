@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // MediaParsedInfo holds structured metadata parsed from a media filename.
@@ -24,13 +25,13 @@ type MediaParsedInfo struct {
 
 var (
 	magicVarRe           = regexp.MustCompile(`\{([^}]*)\}`)
-	strongEpRe           = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【])(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】]))`)
-	weakDashEpRe         = regexp.MustCompile(`(?i)-\s*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN|完结|最终话|最終話))?(?:$|[\s._\-\(\[【])`)
+	strongEpRe           = regexp.MustCompile(`(?i)(?:S(\d{1,4})E(\d{1,4})(?:[-_]?[Ee](\d{1,4})|-(\d{2,4})(?:$|[\s._\-\)\]]))?|(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:-(\d{2,4}))?(?:$|[\s._\-\)\]])|第\s*(\d{1,4})\s*[集话話]|(?:^|[\s._\-\(\[【]|\p{Han})(?:E[Pp][\s._-]?(\d{1,4})|E(\d{2,4}))(?:$|[\s._\-\)\]】]))`)
+	weakDashEpRe         = regexp.MustCompile(`(?i)\s+-\s*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN|完结|最终话|最終話))?(?:$|[\s._\-\(\[【])`)
 	multiContEpRe        = regexp.MustCompile(`(?i)^(?:[\s._-]*S0*(\d{1,4}))?[\s._-]*[Ee](\d{1,4})`)
 	bracketEpRe          = regexp.MustCompile(`(?i)(?:\[|【)\s*(\d{2,4})(?:v\d)?(?:\s*(?:END|FIN|完结|完))?\s*(?:\]|】)`)
-	spEpRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])`)
+	spEpRe               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【]|\p{Han})(?:SP|OVA|OAD|特别篇|特別篇|番外)[\s._-]*(\d{1,3})(?:$|[\s._\-\)\]】])`)
 	cnEpRe               = regexp.MustCompile(`第\s*([零一二三四五六七八九十百]+)\s*[集话話]`)
-	seasonTagRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])(?:S(\d{1,2})|Season[\s._-]*(\d{1,2})|第\s*(\d{1,2})\s*季|第\s*([零一二三四五六七八九十]+)\s*季|(\d{1,2})(?:st|nd|rd|th)\s+Season)(?:$|[\s._\-\)\]】])`)
+	seasonTagRe          = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【]|\p{Han})(?:S(\d{1,2})|Season[\s._-]*(\d{1,2})|第\s*(\d{1,2})\s*季|第\s*([零一二三四五六七八九十]+)\s*季|(\d{1,2})(?:st|nd|rd|th)\s+Season)(?:$|[\s._\-\)\]】])`)
 	dateYMDRe            = regexp.MustCompile(`(?:19|20)\d{2}-\d{2}-\d{2}`)
 	partTagRe            = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(CD|Disc|Part)[\s._-]*(\d{1,2})(?:$|[\s._\-\)\]])`)
 	yearDigitsRe         = regexp.MustCompile(`(?:19|20)\d{2}`)
@@ -42,7 +43,37 @@ var (
 	pureLatinAliasRe     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9\s:：.\-_'’&!]*$`)
 )
 
-// StripMediaCompoundExt splits compound .<video>.strm suffixes cleanly from stem.
+var knownMediaFileExts = map[string]bool{
+	".strm": true, ".mkv": true, ".mp4": true, ".avi": true, ".mov": true, ".wmv": true, ".flv": true,
+	".ts": true, ".m2ts": true, ".iso": true, ".rmvb": true, ".webm": true, ".mpg": true, ".mpeg": true,
+	".m4v": true, ".vob": true, ".bdmv": true, ".srt": true, ".ass": true, ".ssa": true, ".sup": true,
+	".sub": true, ".idx": true, ".vtt": true, ".nfo": true, ".jpg": true, ".jpeg": true, ".png": true,
+	".webp": true, ".tbn": true, ".gif": true, ".svg": true, ".xml": true, ".json": true, ".txt": true,
+	".lrc": true, ".zip": true, ".rar": true, ".7z": true, ".cas": true,
+	".flac": true, ".mp3": true, ".mka": true, ".mks": true, ".f4v": true, ".m2t": true, ".rm": true,
+	".ogm": true, ".divx": true, ".3gp": true, ".wav": true, ".aac": true, ".ogg": true, ".opus": true,
+	".m4a": true, ".alac": true, ".ape": true, ".pdf": true, ".epub": true,
+}
+
+func skipLeadingHanPrefix(s string, pos int, keepPrefixes []string) int {
+	if pos < 0 || pos >= len(s) {
+		return pos
+	}
+	sub := s[pos:]
+	for _, kp := range keepPrefixes {
+		if strings.HasPrefix(sub, kp) {
+			return pos
+		}
+	}
+	r, sz := utf8.DecodeRuneInString(sub)
+	if r != utf8.RuneError && unicode.Is(unicode.Han, r) {
+		return pos + sz
+	}
+	return pos
+}
+
+// StripMediaCompoundExt splits compound .<video>.strm suffixes cleanly from stem,
+// ignoring dot-separated title/episode tokens (e.g. "三体.S01E01", "Dr.Strange").
 func StripMediaCompoundExt(name string) (stem, ext string) {
 	low := strings.ToLower(name)
 	for _, compound := range []string{".iso.strm", ".mkv.strm", ".mp4.strm", ".avi.strm", ".mov.strm", ".ts.strm", ".m2ts.strm"} {
@@ -51,6 +82,9 @@ func StripMediaCompoundExt(name string) (stem, ext string) {
 		}
 	}
 	ext = filepath.Ext(name)
+	if ext != "" && !knownMediaFileExts[strings.ToLower(ext)] {
+		return name, ""
+	}
 	return strings.TrimSuffix(name, ext), ext
 }
 
@@ -293,13 +327,13 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 			}
 		case m[9] != "":
 			if n, err := strconv.Atoi(m[9]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
-				epPos = loc[0]
+				epPos = skipLeadingHanPrefix(stem, loc[0], nil)
 				info.Season = 1
 				info.Episode = n
 			}
 		case m[10] != "":
 			if n, err := strconv.Atoi(m[10]); err == nil && n > 0 && !isYearOrResolutionNum(n) {
-				epPos = loc[0]
+				epPos = skipLeadingHanPrefix(stem, loc[0], nil)
 				info.Season = 1
 				info.Episode = n
 			}
@@ -318,7 +352,7 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 		if loc := spEpRe.FindStringSubmatchIndex(stem); len(loc) > 0 {
 			m := spEpRe.FindStringSubmatch(stem)
 			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
-				epPos = loc[0]
+				epPos = skipLeadingHanPrefix(stem, loc[0], []string{"特别篇", "特別篇", "番外"})
 				info.Season = 0
 				info.Episode = n
 				info.HasExplicitSeason = true
@@ -411,8 +445,9 @@ func extractCleanTitleAndYear(rawStem string) (info MediaParsedInfo) {
 					info.Season = sNum
 					info.HasExplicitSeason = true
 					// Also pull cutPos earlier if season tag is leading prefix like [S02] Show - 05 or Show 第二季 第05集
-					if sloc[0] < epPos && strings.Trim(stem[:sloc[0]], " \t._-([{【") != "" {
-						epPos = sloc[0]
+					sPos := skipLeadingHanPrefix(stem, sloc[0], []string{"第"})
+					if sPos < epPos && strings.Trim(stem[:sPos], " \t._-([{【") != "" {
+						epPos = sPos
 					}
 				}
 			}
@@ -677,6 +712,22 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 
 	for _, f := range req.Files {
 		stem, ext := StripMediaCompoundExt(f.Name)
+		if ext == "" {
+			if rawExt := filepath.Ext(f.Name); len(rawExt) >= 2 && len(rawExt) <= 6 {
+				lowExt := strings.ToLower(rawExt[1:])
+				isAllDigit := true
+				for i := 0; i < len(lowExt); i++ {
+					if lowExt[i] < '0' || lowExt[i] > '9' {
+						isAllDigit = false
+						break
+					}
+				}
+				if !isAllDigit && !strings.HasPrefix(lowExt, "s0") && lowExt != "strange" {
+					ext = rawExt
+					stem = strings.TrimSuffix(f.Name, rawExt)
+				}
+			}
+		}
 		parseFile := f.Name
 		if strings.TrimSpace(parseFile) == "" {
 			parseFile = f.Path

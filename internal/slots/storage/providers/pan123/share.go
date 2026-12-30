@@ -327,6 +327,7 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 			if err := p.webRequest(ctx, http.MethodGet, p.webBase+"/b/api/share/get?"+q.Encode(), nil, false, &resp); err != nil {
 				return out, err
 			}
+			pageNewCount := 0
 			for _, it := range resp.Data.InfoList {
 				if bool(it.Trashed) {
 					continue
@@ -344,6 +345,7 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					continue
 				}
 				seenFileIDs[fid] = true
+				pageNewCount++
 				isDir := it.Type == 1
 				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+safeName, "/"))
 				p.rememberShareMeta(ref.ShareID, fid, shareFileMeta{
@@ -365,11 +367,26 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 				}
 			}
 			nxt := strings.TrimSpace(string(resp.Data.Next))
-			if len(resp.Data.InfoList) == 0 || nxt == "" || nxt == "0" || nxt == "-1" || seenNext[nxt] {
+			noCursor := nxt == "" || nxt == "0" || nxt == "-1"
+			if len(resp.Data.InfoList) == 0 || nxt == "-1" || (!noCursor && seenNext[nxt]) || pageNewCount == 0 {
 				if opts.MaxDepth == 0 {
 					out.NextCursor = ""
 				}
 				break
+			}
+			if noCursor {
+				// Some 123 share endpoints paginate strictly by Page without returning Next.
+				if len(resp.Data.InfoList) < limit {
+					if opts.MaxDepth == 0 {
+						out.NextCursor = ""
+					}
+					break
+				}
+				if page == 50 {
+					out.Truncated = true
+					break
+				}
+				continue
 			}
 			seenNext[nxt] = true
 			nextCursor = nxt

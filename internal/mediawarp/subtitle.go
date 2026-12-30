@@ -49,15 +49,15 @@ var (
 	reCueTimeRange  = regexp.MustCompile(`^\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})\s*-->\s*(-?\d{1,2}:)?(\d{2}:\d{2})[,.](\d{1,3})(.*)$`)
 	reVTTLinePct    = regexp.MustCompile(`(?i)(?:^|\s)line:(\d+(?:\.\d+)?)(%)?(?:\s|$|,)`)
 	reASSTagKeep    = regexp.MustCompile(`\{\\(?:an[1-9]|a\d+|pos\([^}]*\)|move\([^}]*\)|fn[^\\}]*|fs\d+(?:\.\d+)?|b[01]|i[01]|u[01]|s[01]|[1-4]?c&H[0-9A-Fa-f]+&|[1-4]?alpha&H[0-9A-Fa-f]+&|fad\([^}]*\)|fade\([^}]*\)|fsp-?\d+(?:\.\d+)?|fsc[xy]\d+(?:\.\d+)?|bord\d+(?:\.\d+)?|shad\d+(?:\.\d+)?|blur\d+(?:\.\d+)?|be\d+|r[^\\}]*)[^}]*\}`)
-	reStyleTagStart = regexp.MustCompile(`(?i)<([ubis])>`)
-	reStyleTagEnd   = regexp.MustCompile(`(?i)</([ubis])>`)
+	reStyleTagStart = regexp.MustCompile(`(?i)<([ubis])(?:\s+[^>]*)?>`)
+	reStyleTagEnd   = regexp.MustCompile(`(?i)</([ubis])\s*>`)
 	reFontColor8    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#?([\da-f]{2})([\da-f]{2})([\da-f]{2})([\da-f]{2})["']?[^>]*>`)
 	reFontColor6    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#?([\da-f]{2})([\da-f]{2})([\da-f]{2})["']?[^>]*>`)
 	reFontColor3    = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?#([\da-f])([\da-f])([\da-f])["']?[^>]*>`)
 	reFontColorName = regexp.MustCompile(`(?i)<font\s+[^>]*color\s*=\s*["']?([a-z]+)["']?[^>]*>`)
 	reFontAnyTag    = regexp.MustCompile(`(?i)<font\b[^>]*>|</font\s*>`)
 	reBRTag         = regexp.MustCompile(`(?i)<br\s*/?>`)
-	reResidualVTT   = regexp.MustCompile(`(?i)</?(?:c(?:\.[^>\s]+)?|v(?:\.[^>\s]+)*(?:\s+[^>]*)?|lang(?:\s+[^>]*)?|ruby|rt|rp|font[^>]*)>|<\d{2}:\d{2}(?::\d{2})?\.\d{1,3}>`)
+	reResidualVTT   = regexp.MustCompile(`(?i)</?(?:c(?:\.[^>\s]+)?|v(?:\.[^>\s]+)*(?:\s+[^>]*)?|lang(?:\s+[^>]*)?|ruby|rt|rp|span(?:\s+[^>]*)?|p(?:\s+[^>]*)?|font[^>]*)>|<\d{2}:\d{2}(?::\d{2})?\.\d{1,3}>`)
 )
 
 var cssNamedColorsBGR = map[string]string{
@@ -352,7 +352,10 @@ func DecodeSubtitleUTF8(raw []byte) []byte {
 		return raw
 	}
 	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
-		return raw[3:]
+		raw = raw[3:]
+	}
+	if bytes.Contains(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		raw = bytes.ReplaceAll(raw, []byte{0xEF, 0xBB, 0xBF}, nil)
 	}
 	if len(raw) >= 4 {
 		if raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0x00 && raw[3] == 0x00 {

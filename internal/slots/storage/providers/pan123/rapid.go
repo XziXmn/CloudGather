@@ -44,12 +44,16 @@ func (p *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 			Reuse  bool  `json:"reuse"`
 		} `json:"data"`
 	}
+	dup := 1
+	if probe.Overwrite {
+		dup = 2
+	}
 	if err := p.call(ctx, http.MethodPost, "/upload/v2/file/create", map[string]any{
 		"parentFileID": parentID,
 		"filename":     probe.Name,
 		"etag":         etag,
 		"size":         probe.SizeByte,
-		"duplicate":    1,
+		"duplicate":    dup,
 	}, &resp); err != nil {
 		return storage.RapidUploadResult{}, err
 	}

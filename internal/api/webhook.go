@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -99,11 +100,15 @@ func (d *WebhookDispatcher) PauseAndReset() {
 	}
 	d.paused = true
 	d.baseCancel()
+	dropped := len(d.timers)
 	for k, t := range d.timers {
 		t.Stop()
 		delete(d.timers, k)
 	}
 	d.mu.Unlock()
+	if dropped > 0 {
+		log.Printf("[webhook] PauseAndReset 丢弃 %d 个待调度 Webhook 定时任务", dropped)
+	}
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -136,11 +141,15 @@ func (d *WebhookDispatcher) Stop() {
 	d.mu.Lock()
 	d.stopped = true
 	d.baseCancel()
+	dropped := len(d.timers)
 	for k, t := range d.timers {
 		t.Stop()
 		delete(d.timers, k)
 	}
 	d.mu.Unlock()
+	if dropped > 0 {
+		log.Printf("[webhook] Stop 丢弃 %d 个待调度 Webhook 定时任务", dropped)
+	}
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -174,20 +183,33 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 		d.wg.Add(1)
 		d.mu.Unlock()
 		defer d.wg.Done()
-		_, _ = d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
-		return true
+		_, err := d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
+		return err == nil
 	}
 	key := pipelineID + "|" + normSub
 	d.mu.Lock()
-	if d.stopped {
+	if d.stopped || d.paused {
 		d.mu.Unlock()
 		return false
 	}
 	if old, ok := d.timers[key]; ok {
 		old.Stop()
-	} else if len(d.timers) >= maxPendingWebhookTimers {
-		d.mu.Unlock()
-		return false
+	} else {
+		if len(d.timers) >= maxPendingWebhookTimers {
+			d.mu.Unlock()
+			return false
+		}
+		pipePrefix := pipelineID + "|"
+		pipeCount := 0
+		for tk := range d.timers {
+			if strings.HasPrefix(tk, pipePrefix) {
+				pipeCount++
+			}
+		}
+		if pipeCount >= 32 {
+			d.mu.Unlock()
+			return false
+		}
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(time.Duration(wait)*time.Second, func() {
@@ -334,8 +356,8 @@ func clampWebhookSec(v int) int {
 	if v < 0 {
 		return 0
 	}
-	if v > 3600 {
-		return 3600
+	if v > 300 {
+		return 300
 	}
 	return v
 }
@@ -881,6 +903,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			} else if err := drv.Remove(ctx, []string{remoteTarget}); err != nil {
 				failedTargets = append(failedTargets, engine.SanitizeErrForLog(err))
 			} else {
+				s.invalidateFSListCache(srcStorageID)
 				deletedTargets = append(deletedTargets, best.Name+":"+remoteTarget)
 				_, _ = s.DB.RecordAuditAndUndo("Emby 删除同步", "system", "Webhook", "删除远端文件 "+remoteTarget, "webhook.emby_delete", nil)
 				// Only remove remote parent movie folder if BOTH local AND remote folders are confirmed empty.
@@ -990,6 +1013,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 }
 
 func mapWithMappings(rawPath string, mappings []store.PathMapping) (storageID string, mappedPath string, matched bool) {
+	if hasDotDotSegment(rawPath) {
+		return "", "", false
+	}
 	norm := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/"), "/"))
 	if len(mappings) == 0 {
 		return "", norm, true
@@ -1050,25 +1076,13 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sys, _ := s.DB.GetSystemSettings()
-	mw, _ := s.DB.GetMediaWarpSettings()
+	mw := s.resolveAutoMediaWarp(r)
 	base := strings.TrimRight(mw.BaseURL, "/")
 	if base == "" {
-		scheme := "http"
-		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-			scheme = "https"
-		}
-		host := strings.TrimSpace(r.Host)
-		validHost := host != ""
-		for _, rCh := range host {
-			if !((rCh >= 'a' && rCh <= 'z') || (rCh >= 'A' && rCh <= 'Z') || (rCh >= '0' && rCh <= '9') || rCh == '.' || rCh == '-' || rCh == ':' || rCh == '[' || rCh == ']') {
-				validHost = false
-				break
-			}
-		}
-		if !validHost {
-			host = "127.0.0.1:8086"
-		}
-		base = scheme + "://" + host
+		base = detectRequestBaseURL(r)
+	}
+	if base == "" {
+		base = "http://127.0.0.1:8086"
 	}
 	whURL := base + "/webhook/" + sys.WebhookToken
 	script := fmt.Sprintf(`// ==UserScript==

@@ -127,7 +127,7 @@ export function KProgress({
     >
       {indeterminate ? (
         <div
-          className={cn('h-full w-2/5 animate-[pulse_1.4s_ease-in-out_infinite] rounded-full opacity-85', barColor)}
+          className={cn('progress-indeterminate-bar opacity-90', barColor)}
         />
       ) : (
         <div
@@ -187,6 +187,8 @@ export function StatusText({
     </span>
   )
 }
+
+export { KPathInput, type KPathInputProps } from './PathInput'
 
 export function SwitchRow({
   title,
@@ -270,7 +272,7 @@ export function ConfirmModal({
         </>
       }
     >
-      <div className="px-5 py-5 text-[13.5px] leading-relaxed text-muted-foreground">{desc}</div>
+      <div className="max-h-[50dvh] overflow-y-auto break-words px-5 py-5 text-[13.5px] leading-relaxed text-muted-foreground">{desc}</div>
     </KDialog>
   )
 }

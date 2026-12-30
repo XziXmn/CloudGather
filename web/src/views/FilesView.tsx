@@ -36,13 +36,14 @@ import {
   type StorageOfflineTask,
   type StorageShareEntry,
 } from '@/lib/api'
-import { copyText } from '@/lib/utils'
+import { copyText, storageTileClass } from '@/lib/utils'
 import {
   ConfirmModal,
   KButton,
   KCheckbox,
   KDialog,
   KInput,
+  KPathInput,
   KProgress,
   KSelect,
   KSwitch,
@@ -147,6 +148,7 @@ export function FilesView() {
   const [offlineDeleteTarget, setOfflineDeleteTarget] = useState<StorageOfflineTask | null>(null)
   const [offlineDeleteFiles, setOfflineDeleteFiles] = useState(false)
   const [offlineBusy, setOfflineBusy] = useState(false)
+  const [offlineListLoading, setOfflineListLoading] = useState(false)
   const [offlineWriting, setOfflineWriting] = useState(false)
 
   // Cloud Share Transfer Dialog
@@ -169,9 +171,10 @@ export function FilesView() {
   const [rapidOpen, setRapidOpen] = useState(false)
   const [rapidTab, setRapidTab] = useState<'import' | 'export' | 'upload'>('import')
   const [rapidManifest, setRapidManifest] = useState('')
-  const [rapidResults, setRapidResults] = useState<Array<{ name: string; dstDir: string; matched: boolean; fileId?: string; error?: string }>>([])
+  const [rapidResults, setRapidResults] = useState<Array<{ name: string; dstDir: string; matched: boolean; skipped?: boolean; fileId?: string; error?: string }>>([])
   const [rapidExportCas, setRapidExportCas] = useState('')
   const [rapidExportLines, setRapidExportLines] = useState('')
+  const [rapidExportTruncated, setRapidExportTruncated] = useState(false)
   const [rapidSrcStorageId, setRapidSrcStorageId] = useState('')
   const [rapidSrcPath, setRapidSrcPath] = useState('')
   const [rapidAllowRealUpload, setRapidAllowRealUpload] = useState(false)
@@ -197,6 +200,7 @@ export function FilesView() {
   const offlineOpenGenRef = React.useRef(0)
   const offlineActionReqRef = React.useRef(0)
   const offlineWriteCountRef = React.useRef(0)
+  const shareWriteCountRef = React.useRef(0)
   const rapidReqRef = React.useRef(0)
 
   const beginOfflineWrite = React.useCallback(() => {
@@ -219,7 +223,7 @@ export function FilesView() {
     const seq = storageSeqRef.current
     const openGen = offlineOpenGenRef.current
     const reqStorageId = storageId
-    if (!silent) setOfflineBusy(true)
+    if (!silent) setOfflineListLoading(true)
     try {
       const res = await api.listStorageOfflineTasks(reqStorageId, page, PAGE_SIZE)
       if (storageSeqRef.current !== seq || offlineOpenGenRef.current !== openGen) return
@@ -244,8 +248,8 @@ export function FilesView() {
     } catch (e: any) {
       if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && !silent) toast.error(`读取离线任务失败：${e.message}`)
     } finally {
-      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && !silent && offlineWriteCountRef.current === 0) {
-        setOfflineBusy(false)
+      if (storageSeqRef.current === seq && offlineOpenGenRef.current === openGen && !silent) {
+        setOfflineListLoading(false)
       }
     }
   }, [backendOnline, canOfflineCur, storageId])
@@ -256,6 +260,7 @@ export function FilesView() {
     offlineActionReqRef.current += 1
     offlineWriteCountRef.current = 0
     setOfflineBusy(false)
+    setOfflineListLoading(false)
     setOfflineWriting(false)
     setOfflineDeleteTarget(null)
     setOfflineOpen(false)
@@ -350,9 +355,21 @@ export function FilesView() {
     setMoveTargetStorage(storageId)
     setLiveEntries(null)
     setDirError('')
+    shareWriteCountRef.current = 0
+    offlineWriteCountRef.current = 0
+    setOfflineOpen(false)
+    setShareOpen(false)
+    setRapidOpen(false)
+    setRenameOpen(false)
+    setMkdirOpen(false)
+    setMoveOpen(false)
+    setDelConfirm(false)
+    setSingleDelTarget(null)
+    setSingleRenameTarget(null)
     setShareBusy(false)
     setShareWriting(false)
     setOfflineBusy(false)
+    setOfflineListLoading(false)
     setOfflineWriting(false)
     setRapidBusy(false)
     setRapidWriting(false)
@@ -378,8 +395,15 @@ export function FilesView() {
     setRapidResults([])
     setRapidExportCas('')
     setRapidExportLines('')
+    setRapidExportTruncated(false)
     setRapidUploadResult(null)
   }, [storageId])
+
+  React.useEffect(() => {
+    setRapidExportCas('')
+    setRapidExportLines('')
+    setRapidExportTruncated(false)
+  }, [pathSegs])
 
   React.useEffect(() => {
     if (localStorages.length > 0 && !localStorages.some(s => s.id === rapidSrcStorageId)) {
@@ -479,9 +503,9 @@ export function FilesView() {
   const [rnRegexRep, setRnRegexRep] = useState('')
   const [rnPrefix, setRnPrefix] = useState('')
   const [rnSeqSuffix, setRnSeqSuffix] = useState('')
-  const [rnStart, setRnStart] = useState(1)
-  const [rnStep, setRnStep] = useState(1)
-  const [rnPad, setRnPad] = useState(2)
+  const [rnStart, setRnStart] = useState<number | ''>(1)
+  const [rnStep, setRnStep] = useState<number | ''>(1)
+  const [rnPad, setRnPad] = useState<number | ''>(2)
   const [rnSkipped, setRnSkipped] = useState<Set<string>>(new Set())
   const [idQuery, setIdQuery] = useState('')
   const [idYear, setIdYear] = useState('')
@@ -498,6 +522,8 @@ export function FilesView() {
 
   const openRenameWorkbench = () => {
     renameSessionRef.current += 1
+    identifyReqRef.current += 1
+    previewReqRef.current += 1
     const allVideos = rawItems.filter(f => !f.isDir && f.kind === 'video')
     if (selected.size > 0 && !allVideos.some(f => selected.has(f.id))) {
       toast.warning('当前勾选项不包含视频文件，已为你切换至本目录全部视频')
@@ -532,13 +558,23 @@ export function FilesView() {
   }
 
   const getRenameTargets = () => {
-    const allVideos = rawItems.filter(f => !f.isDir && f.kind === 'video')
+    const mul = sortDir === 'asc' ? 1 : -1
+    const allVideos = rawItems
+      .filter(f => !f.isDir && f.kind === 'video')
+      .sort((a, b) => {
+        if (sortBy === 'size') return ((a.sizeBytes ?? 0) - (b.sizeBytes ?? 0)) * mul
+        if (sortBy === 'mtime') return (((a.mtimeNs ?? 0) - (b.mtimeNs ?? 0)) || a.mtime.localeCompare(b.mtime)) * mul
+        return a.name.localeCompare(b.name) * mul
+      })
     if (selected.size > 0) {
       const picked = allVideos.filter(f => selected.has(f.id))
       if (picked.length > 0) return picked
     }
     return allVideos
   }
+
+  const clampNum = (v: number | '', fallback: number, min: number, max: number) =>
+    v === '' || !Number.isFinite(Number(v)) ? fallback : Math.max(min, Math.min(max, Math.round(Number(v))))
 
   const curRenamePayload = () => {
     const videos = getRenameTargets()
@@ -551,9 +587,9 @@ export function FilesView() {
       regexRep: rnRegexRep,
       seqPrefix: rnPrefix,
       seqSuffix: rnSeqSuffix,
-      seqStart: Number.isFinite(Number(rnStart)) ? Math.max(0, Number(rnStart)) : 1,
-      seqStep: Math.max(1, Number(rnStep) || 1),
-      seqPad: Math.max(1, Number(rnPad) || 2),
+      seqStart: clampNum(rnStart, 1, 0, 99999),
+      seqStep: clampNum(rnStep, 1, 1, 100),
+      seqPad: clampNum(rnPad, 2, 1, 6),
       pickedTitle: pickedMeta?.title || '',
       pickedOriginalTitle: pickedMeta?.originalTitle || '',
       pickedYear: pickedMeta?.year || '',
@@ -620,7 +656,7 @@ export function FilesView() {
     }
     const videos = getRenameTargets()
     const seen = new Map<string, number>()
-    let seq = Number.isFinite(Number(rnStart)) ? Math.max(0, Number(rnStart)) : 1
+    let seq = clampNum(rnStart, 1, 0, 99999)
     const rows = videos.map(f => {
       const idx = f.name.lastIndexOf('.')
       const ext = idx > -1 ? f.name.slice(idx) : ''
@@ -693,8 +729,8 @@ export function FilesView() {
         }
       } else {
         const cur = seq
-        seq += Math.max(1, Number(rnStep) || 1)
-        next = `${rnPrefix}${String(cur).padStart(Math.max(1, Number(rnPad) || 2), '0')}${rnSeqSuffix}${ext}`
+        seq += clampNum(rnStep, 1, 1, 100)
+        next = `${rnPrefix}${String(cur).padStart(clampNum(rnPad, 2, 1, 6), '0')}${rnSeqSuffix}${ext}`
       }
       if (rnSkipped.has(f.id)) {
         seen.set(f.name.toLowerCase(), (seen.get(f.name.toLowerCase()) || 0) + 1)
@@ -1021,15 +1057,39 @@ export function FilesView() {
                 <div className="grid grid-cols-3 gap-2">
                   <div className="space-y-1">
                     <label className="text-[12px] text-muted-foreground">起始</label>
-                    <KInput type="number" className="num" value={rnStart} onChange={e => setRnStart(Number(e.target.value))} />
+                    <KInput
+                      type="number"
+                      min={0}
+                      max={99999}
+                      className="num"
+                      value={rnStart}
+                      onChange={e => setRnStart(e.target.value === '' ? '' : Number(e.target.value))}
+                      onBlur={() => setRnStart(rnStart === '' || !Number.isFinite(Number(rnStart)) ? 1 : Math.max(0, Math.min(99999, Math.round(Number(rnStart)))))}
+                    />
                   </div>
                   <div className="space-y-1">
                     <label className="text-[12px] text-muted-foreground">步长</label>
-                    <KInput type="number" className="num" value={rnStep} onChange={e => setRnStep(Number(e.target.value))} />
+                    <KInput
+                      type="number"
+                      min={1}
+                      max={100}
+                      className="num"
+                      value={rnStep}
+                      onChange={e => setRnStep(e.target.value === '' ? '' : Number(e.target.value))}
+                      onBlur={() => setRnStep(rnStep === '' || !Number.isFinite(Number(rnStep)) ? 1 : Math.max(1, Math.min(100, Math.round(Number(rnStep)))))}
+                    />
                   </div>
                   <div className="space-y-1">
                     <label className="text-[12px] text-muted-foreground">补零</label>
-                    <KInput type="number" className="num" value={rnPad} onChange={e => setRnPad(Number(e.target.value))} />
+                    <KInput
+                      type="number"
+                      min={1}
+                      max={6}
+                      className="num"
+                      value={rnPad}
+                      onChange={e => setRnPad(e.target.value === '' ? '' : Number(e.target.value))}
+                      onBlur={() => setRnPad(rnPad === '' || !Number.isFinite(Number(rnPad)) ? 2 : Math.max(1, Math.min(6, Math.round(Number(rnPad)))))}
+                    />
                   </div>
                 </div>
               </>
@@ -1045,12 +1105,12 @@ export function FilesView() {
                 {previewError ? '规则有误' : previewPending ? '正在请求后端' : conflicts ? `${conflicts} 处重名冲突` : '无冲突'}
               </span>
             </div>
-            <div className="max-h-[520px] flex-1 divide-y divide-border/70 overflow-y-auto">
+            <div className={cn('max-h-[520px] flex-1 divide-y divide-border/70 overflow-y-auto transition-opacity', previewPending && preview.length > 0 && 'pointer-events-none opacity-65')}>
               {previewError ? (
                 <div className="m-5 rounded-xl border border-[hsl(var(--destructive)/0.35)] bg-[hsl(var(--destructive-soft))] px-4 py-4 text-[13px] destructive-text break-words">
                   预览计算失败：{previewError}
                 </div>
-              ) : previewPending ? (
+              ) : previewPending && preview.length === 0 ? (
                 <div className="px-5 py-14 text-center text-[13px] text-muted-foreground">
                   正在根据当前规则计算重命名预览...
                 </div>
@@ -1294,7 +1354,7 @@ export function FilesView() {
   return (
     <div className="space-y-4">
       {/* OpenList-style Header & Breadcrumb */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <nav aria-label="文件路径" className="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-[15px]">
           <button
             type="button"
@@ -1304,7 +1364,7 @@ export function FilesView() {
               isHome ? 'font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground',
             )}
           >
-            <IconHomeFilled className="h-[18px] w-[18px] shrink-0 text-[#3B9DF8] dark:text-[#55B7F5]" />
+            <IconHomeFilled className="h-[18px] w-[18px] shrink-0 primary-text" />
             <span>首页</span>
           </button>
           {!isHome && (
@@ -1314,7 +1374,7 @@ export function FilesView() {
                 type="button"
                 onClick={() => enterDir([])}
                 className={cn(
-                  'rounded-lg px-2 py-1 transition-colors hover:bg-subtle',
+                  'min-w-0 break-all rounded-lg px-2 py-1 text-left transition-colors hover:bg-subtle',
                   pathSegs.length === 0 ? 'font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -1424,7 +1484,7 @@ export function FilesView() {
                     setOfflineHasMore(false)
                     setOfflineTab('new')
                     setOfflineOpen(true)
-                    void refreshOfflineTasks(1, false, false)
+                    void refreshOfflineTasks(1, false, true)
                   }}
                 >
                   <IconCloudDownload className="h-3.5 w-3.5" /> 离线下载
@@ -1436,6 +1496,9 @@ export function FilesView() {
                   size="sm"
                   onClick={() => {
                     setRapidResults([])
+                    setRapidExportCas('')
+                    setRapidExportLines('')
+                    setRapidExportTruncated(false)
                     setRapidUploadResult(null)
                     setRapidTab(curCaps?.canRapidUpload ? 'import' : 'export')
                     setRapidOpen(true)
@@ -1482,7 +1545,7 @@ export function FilesView() {
             onClick={toggleViewMode}
             title={viewMode === 'list' ? '切换到网格视图' : '切换到列表视图'}
             aria-label={viewMode === 'list' ? '切换到网格视图' : '切换到列表视图'}
-            className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-primary-soft primary-text transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-[10px] bg-primary-soft primary-text transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
           >
             {viewMode === 'list' ? <IconList className="h-[18px] w-[18px]" /> : <IconLayoutGrid className="h-[18px] w-[18px]" />}
           </button>
@@ -1515,11 +1578,11 @@ export function FilesView() {
       )}
 
       {/* Main Card: OpenList Home Storages or Storage Directory */}
-      <div className="overflow-hidden rounded-2xl border border-border/80 bg-card shadow-[0_2px_14px_rgba(15,23,42,0.04)] dark:shadow-none">
+      <div className="soft-card overflow-hidden">
         {isHome ? (
           sortedStorages.length === 0 ? (
             <div className="flex flex-col items-center gap-3 py-16 text-center text-[13.5px] text-muted-foreground">
-              <IconFolderFilled className="h-11 w-11 text-[#2684FF]/45 dark:text-[#55B7F5]/45" />
+              <IconFolderFilled className="h-11 w-11 text-[hsl(var(--primary)/0.45)]" />
               <span>暂未添加任何存储连接</span>
               <KButton variant="primary" size="sm" onClick={() => { setRoute('settings'); setSettingsTab('storage') }}>
                 <IconPlus className="h-3.5 w-3.5" /> 添加存储连接
@@ -1527,7 +1590,7 @@ export function FilesView() {
             </div>
           ) : viewMode === 'list' ? (
             <div>
-              <div className="grid grid-cols-[minmax(0,1fr)_130px] items-center gap-3 border-b border-border/60 px-5 py-3 text-[13px] font-medium text-muted-foreground sm:grid-cols-[minmax(0,1fr)_220px_190px_36px]">
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-b border-border/65 bg-subtle/60 px-4 py-2.5 text-[12.5px] font-medium text-muted-foreground sm:grid-cols-[minmax(0,1fr)_250px_190px_36px] sm:px-5">
                 <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 justify-self-start text-left transition-colors hover:text-foreground">
                   名称 {sortBy === 'name' ? (sortDir === 'asc' ? <IconArrowUp className="h-3 w-3" /> : <IconArrowDown className="h-3 w-3" />) : null}
                 </button>
@@ -1539,14 +1602,14 @@ export function FilesView() {
                 </button>
                 <span className="hidden sm:block" />
               </div>
-              <div className="divide-y divide-border/45">
+              <div className="divide-y divide-border/50">
                 {sortedStorages.map(s => {
                   const pct = Math.max(s.usedPct > 0 ? 4 : 0, Math.min(100, s.usedPct || 0))
                   const showBar = hasQuotaBar(s)
                   return (
                     <div
                       key={s.id}
-                      className="group relative grid grid-cols-[minmax(0,1fr)_130px] items-center gap-3 px-5 py-3.5 transition-colors hover:bg-primary-soft/35 sm:grid-cols-[minmax(0,1fr)_220px_190px_36px]"
+                      className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3.5 transition-colors hover:bg-primary-soft/30 sm:grid-cols-[minmax(0,1fr)_250px_190px_36px] sm:px-5"
                     >
                       <button
                         type="button"
@@ -1555,7 +1618,9 @@ export function FilesView() {
                         className="absolute inset-0 z-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
                       />
                       <div className="pointer-events-none relative z-[1] flex min-w-0 items-center gap-3">
-                        <IconFolderFilled className="h-[24px] w-[24px] shrink-0 text-[#2684FF] dark:text-[#55B7F5]" />
+                        <span className={cn('grid h-7 w-7 shrink-0 place-items-center rounded-[8px] shadow-[0_1px_2px_rgba(15,23,42,0.12)]', storageTileClass(s.type))}>
+                          <IconFolderFilled className="h-4 w-4" />
+                        </span>
                         <span className="truncate text-[14.5px] font-medium text-foreground">{s.name}</span>
                         {s.status === 'offline' && (
                           <span className="shrink-0 rounded-full bg-destructive/10 px-1.5 py-0.5 text-[11px] font-medium destructive-text">离线</span>
@@ -1566,22 +1631,21 @@ export function FilesView() {
                       </div>
                       <div className="pointer-events-none relative z-[1] flex justify-end">
                         {showBar ? (
-                          <div
-                            className="relative h-[22px] w-full max-w-[196px] overflow-hidden rounded-full bg-[#E8F3FE] dark:bg-sky-950/60"
-                            title={s.usedLabel}
-                          >
-                            <div
-                              className={cn(
-                                'h-full rounded-full transition-all duration-300',
-                                s.usedPct >= 90
-                                  ? 'bg-rose-300/85 dark:bg-rose-500/45'
-                                  : s.usedPct >= 80
-                                    ? 'bg-amber-300/85 dark:bg-amber-500/45'
-                                    : 'bg-[#A8D5FC] dark:bg-sky-500/45',
-                              )}
-                              style={{ width: `${pct}%` }}
-                            />
-                            <span className="absolute inset-0 flex items-center justify-center truncate px-2 text-[11.5px] font-semibold tracking-tight text-slate-800 dark:text-slate-100 num">
+                          <div className="flex items-center justify-end gap-2.5" title={s.usedLabel}>
+                            <div className="hidden h-[5px] w-24 overflow-hidden rounded-full bg-border/80 sm:block">
+                              <div
+                                className={cn(
+                                  'h-full rounded-full transition-all duration-300',
+                                  s.usedPct >= 90
+                                    ? 'bg-destructive'
+                                    : s.usedPct >= 80
+                                      ? 'bg-[hsl(var(--warning))]'
+                                      : 'bg-primary',
+                                )}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="whitespace-nowrap text-[12.5px] font-medium text-foreground/85 num">
                               {s.usedLabel}
                             </span>
                           </div>
@@ -1589,7 +1653,7 @@ export function FilesView() {
                           <span className="whitespace-nowrap text-[12.5px] text-muted-foreground num">{s.usedLabel || '-'}</span>
                         )}
                       </div>
-                      <span className="pointer-events-none relative z-[1] hidden whitespace-nowrap text-right text-[13.5px] text-foreground/80 num sm:block">
+                      <span className="pointer-events-none relative z-[1] hidden whitespace-nowrap text-right text-[13px] text-muted-foreground num sm:block">
                         {formatFileTime(s.updatedAt)}
                       </span>
                       <div className="relative z-10 hidden justify-end sm:flex">
@@ -1620,7 +1684,7 @@ export function FilesView() {
                 return (
                   <div
                     key={s.id}
-                    className="group relative flex flex-col items-center gap-2 rounded-2xl border border-transparent p-4 text-center transition-colors hover:border-border/70 hover:bg-primary-soft/35"
+                    className="group relative flex flex-col items-center gap-2 rounded-2xl border border-transparent p-4 text-center transition-colors hover:border-border/70 hover:bg-primary-soft/30"
                   >
                     <button
                       type="button"
@@ -1628,7 +1692,9 @@ export function FilesView() {
                       onClick={() => enterStorage(s.id)}
                       className="absolute inset-0 z-0 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
                     />
-                    <IconFolderFilled className="pointer-events-none relative z-[1] h-12 w-12 text-[#2684FF] dark:text-[#55B7F5]" />
+                    <span className={cn('pointer-events-none relative z-[1] grid h-11 w-11 place-items-center rounded-[13px] shadow-[0_2px_6px_rgba(15,23,42,0.12)]', storageTileClass(s.type))}>
+                      <IconFolderFilled className="h-6 w-6" />
+                    </span>
                     <div className="pointer-events-none relative z-[1] flex max-w-full items-center gap-1.5">
                       <span className="truncate text-[14px] font-medium text-foreground">{s.name}</span>
                       {s.status === 'offline' && (
@@ -1636,21 +1702,23 @@ export function FilesView() {
                       )}
                     </div>
                     {showBar ? (
-                      <div className="pointer-events-none relative z-[1] h-[20px] w-full overflow-hidden rounded-full bg-[#E8F3FE] dark:bg-sky-950/60" title={s.usedLabel}>
-                        <div
-                          className={cn(
-                            'h-full rounded-full transition-all duration-300',
-                            s.usedPct >= 90
-                              ? 'bg-rose-300/85 dark:bg-rose-500/45'
-                              : s.usedPct >= 80
-                                ? 'bg-amber-300/85 dark:bg-amber-500/45'
-                                : 'bg-[#A8D5FC] dark:bg-sky-500/45',
-                          )}
-                          style={{ width: `${pct}%` }}
-                        />
-                        <span className="absolute inset-0 flex items-center justify-center truncate px-2 text-[11px] font-semibold text-slate-800 dark:text-slate-100 num">
+                      <div className="pointer-events-none relative z-[1] w-full space-y-1.5 px-1" title={s.usedLabel}>
+                        <span className="block truncate text-[11.5px] font-medium text-foreground/80 num">
                           {s.usedLabel}
                         </span>
+                        <div className="h-[5px] w-full overflow-hidden rounded-full bg-border/80">
+                          <div
+                            className={cn(
+                              'h-full rounded-full transition-all duration-300',
+                              s.usedPct >= 90
+                                ? 'bg-destructive'
+                                : s.usedPct >= 80
+                                  ? 'bg-[hsl(var(--warning))]'
+                                  : 'bg-primary',
+                            )}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
                       </div>
                     ) : (
                       <span className="pointer-events-none relative z-[1] text-[12px] text-muted-foreground num">{s.usedLabel || '-'}</span>
@@ -1687,7 +1755,7 @@ export function FilesView() {
           </div>
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center gap-2 py-14 text-center text-[13px] text-muted-foreground">
-            <IconFolderFilled className="h-9 w-9 text-[#2684FF]/45 dark:text-[#55B7F5]/45" />
+            <IconFolderFilled className="h-9 w-9 text-[hsl(var(--primary)/0.45)]" />
             <span>{search.trim() || typeFilter !== 'all' ? '未找到匹配的文件或目录' : '该目录下暂无文件'}</span>
             {search.trim() || typeFilter !== 'all' ? (
               <KButton variant="outline" size="sm" onClick={() => { setSearch(''); setTypeFilter('all') }}>清空筛选</KButton>
@@ -1697,7 +1765,7 @@ export function FilesView() {
           </div>
         ) : viewMode === 'list' ? (
           <div>
-            <div className="grid grid-cols-[24px_30px_minmax(0,1fr)_96px] items-center gap-2.5 border-b border-border/60 bg-subtle/40 px-4 py-2.5 text-[12.5px] font-medium text-muted-foreground sm:grid-cols-[24px_30px_minmax(0,1fr)_96px_172px_104px] sm:gap-3 sm:px-5">
+            <div className="grid grid-cols-[24px_30px_minmax(0,1fr)_104px] items-center gap-2.5 border-b border-border/65 bg-subtle/60 px-4 py-2.5 text-[12.5px] font-medium text-muted-foreground sm:grid-cols-[24px_30px_minmax(0,1fr)_96px_172px_104px] sm:gap-3 sm:px-5">
               <KCheckbox
                 checked={allVisibleSelected}
                 aria-label="全选或取消全选当前列表"
@@ -1727,8 +1795,8 @@ export function FilesView() {
                   <div
                     key={f.id}
                     className={cn(
-                      'group grid grid-cols-[24px_30px_minmax(0,1fr)_96px] items-center gap-2.5 px-4 py-3 transition-colors hover:bg-primary-soft/35 sm:grid-cols-[24px_30px_minmax(0,1fr)_96px_172px_104px] sm:gap-3 sm:px-5',
-                      checked && 'bg-primary-soft/50',
+                      'group grid grid-cols-[24px_30px_minmax(0,1fr)_104px] items-center gap-2.5 px-4 py-3 transition-colors hover:bg-primary-soft/30 sm:grid-cols-[24px_30px_minmax(0,1fr)_96px_172px_104px] sm:gap-3 sm:px-5',
+                      checked && 'bg-primary-soft/45',
                     )}
                   >
                     <div className={cn('transition-opacity', !checked && 'opacity-55 group-hover:opacity-100 focus-within:opacity-100')}>
@@ -1747,7 +1815,7 @@ export function FilesView() {
                     </div>
                     <div className="grid h-7 w-7 place-items-center">
                       {f.isDir ? (
-                        <IconFolderFilled className="h-[22px] w-[22px] text-[#2684FF] dark:text-[#55B7F5]" />
+                        <IconFolderFilled className="h-[22px] w-[22px] text-[hsl(var(--primary))]" />
                       ) : f.kind === 'video' ? (
                         <IconVideoFile className="h-[19px] w-[19px] text-sky-600/80 dark:text-sky-400/85" />
                       ) : f.kind === 'sub' ? (
@@ -1867,7 +1935,7 @@ export function FilesView() {
                         loading="lazy"
                       />
                     ) : f.isDir ? (
-                      <IconFolderFilled className="h-10 w-10 text-[#2684FF] dark:text-[#55B7F5]" />
+                      <IconFolderFilled className="h-10 w-10 text-[hsl(var(--primary))]" />
                     ) : f.kind === 'video' ? (
                       <IconVideoFile className="h-7 w-7 text-sky-600/80 dark:text-sky-400/85" />
                     ) : f.kind === 'sub' ? (
@@ -1896,6 +1964,32 @@ export function FilesView() {
             className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-card px-3.5 py-2 shadow-xl sm:bottom-6 sm:flex-nowrap sm:gap-2 sm:rounded-full sm:px-4 sm:py-1.5 sm:whitespace-nowrap"
           >
             <span className="text-[13px] font-medium primary-text num">已选 {selected.size} 项</span>
+            {selected.size === 1 && (() => {
+              const one = rawItems.find(f => selected.has(f.id))
+              if (!one || one.isDir) return null
+              return (
+                <KButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={async () => {
+                    const fullPath = one.path || '/' + [...pathSegs, one.name].join('/')
+                    if (backendOnline) {
+                      try {
+                        const res = await api.getStrmUrl(storageId, fullPath, one.fileId, mediaWarp.linkMode || 'fileid')
+                        void copyText(res.url, '已复制 STRM 地址')
+                      } catch (e: any) {
+                        toast.error(`生成 STRM 地址失败：${e?.message || '请检查存储或签名配置'}`)
+                      }
+                      return
+                    }
+                    const encPath = fullPath.split('/').map(s => encodeURIComponent(s)).join('/')
+                    void copyText(`${mediaWarp.baseUrl.replace(/\/$/, '')}/play/path/${storageId}${encPath}`, '已复制 STRM 地址')
+                  }}
+                >
+                  复制 STRM
+                </KButton>
+              )
+            })()}
             {selected.size === 1 && (
               <KButton
                 variant="ghost"
@@ -1963,10 +2057,14 @@ export function FilesView() {
           </div>
           <div className="space-y-1">
             <label className="text-[12.5px] font-medium text-muted-foreground">目标目录路径</label>
-            <KInput
+            <KPathInput
               className="font-mono text-[12.5px]"
               value={moveTargetPath}
-              onChange={e => setMoveTargetPath(e.target.value)}
+              onChange={setMoveTargetPath}
+              storageId={moveTargetStorage}
+              scene="move"
+              extraHints={['/' + pathSegs.join('/')]}
+              placeholder="/"
             />
           </div>
         </form>
@@ -2035,7 +2133,7 @@ export function FilesView() {
         className="!w-[min(680px,calc(100vw-24px))]"
         footer={
           <>
-            <span className="text-[12px] text-muted-foreground">转存至当前目录：/{pathSegs.join('/')}</span>
+            <span className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground">转存至当前目录：/{pathSegs.join('/')}</span>
             <div className="flex items-center gap-2">
               <KButton variant="outline" disabled={shareWriting} onClick={() => closeShareModal()}>关闭</KButton>
               <KButton
@@ -2050,6 +2148,7 @@ export function FilesView() {
                 onClick={async () => {
                   const seq = storageSeqRef.current
                   const reqId = ++shareReqRef.current
+                  shareWriteCountRef.current += 1
                   setShareBusy(true)
                   setShareWriting(true)
                   try {
@@ -2067,9 +2166,10 @@ export function FilesView() {
                   } catch (e: any) {
                     if (storageSeqRef.current === seq && shareReqRef.current === reqId) toast.error(`转存失败：${e.message}`)
                   } finally {
+                    shareWriteCountRef.current = Math.max(0, shareWriteCountRef.current - 1)
+                    if (shareWriteCountRef.current === 0) setShareWriting(false)
                     if (storageSeqRef.current === seq && shareReqRef.current === reqId) {
                       setShareBusy(false)
-                      setShareWriting(false)
                     }
                   }
                 }}
@@ -2084,6 +2184,7 @@ export function FilesView() {
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_120px_auto]">
             <KInput
               className="font-mono text-[12px]"
+              disabled={shareWriting}
               value={shareUrl}
               onChange={e => {
                 setShareUrl(e.target.value)
@@ -2092,6 +2193,7 @@ export function FilesView() {
               placeholder="粘贴网盘分享链接..."
             />
             <KInput
+              disabled={shareWriting}
               value={sharePassCode}
               onChange={e => {
                 setSharePassCode(e.target.value)
@@ -2205,7 +2307,7 @@ export function FilesView() {
         className="!w-[min(640px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
         footer={
           <>
-            <span className="text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
+            <span className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
             <KButton variant="primary" disabled={offlineWriting} onClick={() => closeOfflineModal()}>关闭</KButton>
           </>
         }
@@ -2229,8 +2331,11 @@ export function FilesView() {
                 <label className="text-[12.5px] font-medium text-muted-foreground">磁力 / HTTP / HTTPS 链接</label>
                 <KInput
                   className="font-mono text-[12px]"
+                  disabled={offlineWriting}
                   value={offlineUrl}
                   onChange={e => {
+                    offlineActionReqRef.current += 1
+                    setOfflineBusy(false)
                     setOfflineUrl(e.target.value)
                     setOfflineResolvedUrl('')
                     setOfflineResolved([])
@@ -2355,8 +2460,8 @@ export function FilesView() {
                 <span className="text-[12px] text-muted-foreground">
                   {offlineTasks.some(tk => tk.status === 'pending' || tk.status === 'running') ? '存在进行中任务，每 5 秒自动刷新' : '已显示最新进度'}
                 </span>
-                <KButton variant="outline" size="sm" disabled={offlineBusy} onClick={() => void refreshOfflineTasks(1, false, false)}>
-                  <IconRefresh className={cn('h-3.5 w-3.5', offlineBusy && 'animate-spin')} /> 刷新进度
+                <KButton variant="outline" size="sm" disabled={offlineListLoading} onClick={() => void refreshOfflineTasks(1, false, false)}>
+                  <IconRefresh className={cn('h-3.5 w-3.5', offlineListLoading && 'animate-spin')} /> 刷新进度
                 </KButton>
               </div>
               {offlineTasks.length === 0 ? (
@@ -2433,7 +2538,7 @@ export function FilesView() {
                       <KButton
                         variant="outline"
                         size="sm"
-                        disabled={offlineBusy}
+                        disabled={offlineListLoading}
                         onClick={() => void refreshOfflineTasks(offlinePage + 1, true, false)}
                       >
                         加载更多
@@ -2569,7 +2674,7 @@ export function FilesView() {
                       })
                       if (storageSeqRef.current !== seq || rapidReqRef.current !== reqId) return
                       setRapidResults(res.results || [])
-                      toast.success(`秒传完成：命中 ${res.matched} · 未命中 ${res.missed}`)
+                      toast.success(`秒传完成：命中 ${res.matched} · 跳过 ${res.skipped ?? 0} · 未命中 ${res.missed}`)
                       if (res.matched > 0) reloadLiveDir()
                     } catch (e: any) {
                       if (storageSeqRef.current === seq && rapidReqRef.current === reqId) toast.error(`导入失败：${e.message}`)
@@ -2589,8 +2694,8 @@ export function FilesView() {
                   {rapidResults.map((r, i) => (
                     <div key={r.name + i} className="flex items-center justify-between gap-2 px-3 py-2">
                       <span className="truncate text-foreground">{r.name}</span>
-                      <span className={cn('shrink-0 font-medium', r.matched ? 'success-text' : 'warning-text')}>
-                        {r.matched ? '秒传成功' : r.error || '未命中'}
+                      <span className={cn('shrink-0 font-medium', r.skipped ? 'text-muted-foreground' : r.matched ? 'success-text' : 'warning-text')}>
+                        {r.skipped ? '已存在（跳过）' : r.matched ? '秒传成功' : r.error || '未命中'}
                       </span>
                     </div>
                   ))}
@@ -2621,7 +2726,12 @@ export function FilesView() {
                       if (storageSeqRef.current !== seq || rapidReqRef.current !== reqId) return
                       setRapidExportCas(res.casJson || '')
                       setRapidExportLines(res.lines || '')
-                      if (res.hashBudgetExceeded) {
+                      setRapidExportTruncated(Boolean(res.truncated))
+                      if (res.count === 0) {
+                        toast.info('当前范围未找到可导出的文件')
+                      } else if (res.truncated) {
+                        toast.warning(`已导出 ${res.count} 条秒传哈希（已达单次 500 项上限，结果已截断）`)
+                      } else if (res.hashBudgetExceeded) {
                         toast.warning(`已导出 ${res.count} 条秒传哈希，部分大文件因超出 8 GB 哈希预算已跳过`)
                       } else {
                         toast.success(`已导出 ${res.count} 条秒传哈希`)
@@ -2638,16 +2748,21 @@ export function FilesView() {
               </div>
               {rapidExportCas && (
                 <div className="space-y-2.5">
+                  {rapidExportTruncated && (
+                    <div className="rounded-lg border border-[hsl(var(--warning)/0.45)] bg-[hsl(var(--warning-soft))] px-3 py-2 text-[12px] warning-text">
+                      已达到单次 500 项导出上限，其余文件未包含。建议缩小至子目录或分批勾选导出。
+                    </div>
+                  )}
                   <textarea
                     readOnly
                     className="min-h-[120px] w-full rounded-lg border border-border bg-subtle/50 p-3 font-mono text-[11.5px] text-foreground"
                     value={rapidExportCas}
                   />
                   <div className="flex flex-wrap items-center justify-end gap-2">
-                    <KButton variant="outline" size="sm" onClick={() => void copyText(rapidExportLines, '已复制哈希文本清单')}>
+                    <KButton variant="outline" size="sm" disabled={!rapidExportLines.trim()} onClick={() => void copyText(rapidExportLines, '已复制哈希文本清单')}>
                       复制文本行
                     </KButton>
-                    <KButton variant="outline" size="sm" onClick={() => void copyText(rapidExportCas, '已复制 .cas JSON')}>
+                    <KButton variant="outline" size="sm" disabled={!rapidExportCas.trim()} onClick={() => void copyText(rapidExportCas, '已复制 .cas JSON')}>
                       复制 .cas
                     </KButton>
                     <KButton
@@ -2660,7 +2775,7 @@ export function FilesView() {
                         a.href = url
                         a.download = `${pathSegs[pathSegs.length - 1] || 'cirro'}.cas`
                         a.click()
-                        URL.revokeObjectURL(url)
+                        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
                       }}
                     >
                       下载 .cas 文件
@@ -2692,10 +2807,14 @@ export function FilesView() {
                   </div>
                   <div className="space-y-1">
                     <label className="text-[12.5px] font-medium text-muted-foreground">本地文件相对路径</label>
-                    <KInput
+                    <KPathInput
                       className="font-mono text-[12px]"
                       value={rapidSrcPath}
-                      onChange={e => setRapidSrcPath(e.target.value)}
+                      onChange={setRapidSrcPath}
+                      storageId={rapidSrcStorageId || localStorages[0]?.id}
+                      mode="file"
+                      scene="rapid_file"
+                      allowCreateDir={false}
                       placeholder="/电影/Demo.mkv"
                     />
                   </div>

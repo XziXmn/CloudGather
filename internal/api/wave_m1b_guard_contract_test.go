@@ -268,12 +268,17 @@ func TestWaveM1BHeadlessDefaultsAndBusValidation(t *testing.T) {
 	}
 
 	// 5. AI sub.defaults.save merges by mediaType without wiping existing movie defaults.
-	if err := db.SaveDefaultSubscribeConfigs(map[string]store.DefaultSubscribeConfig{
-		"movie": {PrimaryStorageID: "local-default", PrimaryDstPath: "/movies"},
+	if _, err := db.SaveStorage(store.Storage{
+		ID: "st_pan123_def", Name: "测试123云盘", DriverType: "pan123", Enabled: true, Config: store.StorageConfig{},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := srv.Bus.Call(context.Background(), aiCfg, "sub.defaults.save", json.RawMessage(`{"tv":{"primaryStorageId":"local-default","primaryDstPath":"/tv"}}`)); err != nil {
+	if err := db.SaveDefaultSubscribeConfigs(map[string]store.DefaultSubscribeConfig{
+		"movie": {PrimaryStorageID: "st_pan123_def", PrimaryDstPath: "/movies"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Bus.Call(context.Background(), aiCfg, "sub.defaults.save", json.RawMessage(`{"tv":{"primaryStorageId":"st_pan123_def","primaryDstPath":"/tv"}}`)); err != nil {
 		t.Fatalf("AI sub.defaults.save failed: %v", err)
 	}
 	defs, _ := db.GetDefaultSubscribeConfigs()

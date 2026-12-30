@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 
@@ -48,8 +49,8 @@ func (s *Server) registerCloudOpsBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "storage.rapid_import", Domain: "storage", Summary: "解析 .cas / 123FastLink / 哈希清单并零流量批量秒传到目标网盘目录", Perm: bus.PermRun,
-		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dstDirRel","manifest"],"properties":{"storageId":{"type":"string"},"dstDirRel":{"type":"string"},"manifest":{"type":"string"}}}`),
+		ID: "storage.rapid_import", Domain: "storage", Summary: "解析 .cas / 123FastLink / 哈希清单并零流量批量秒传到目标网盘目录（支持 conflictPolicy: skip|rename|overwrite）", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","dstDirRel","manifest"],"properties":{"storageId":{"type":"string"},"dstDirRel":{"type":"string"},"manifest":{"type":"string"},"conflictPolicy":{"type":"string","enum":["skip","rename","overwrite"]}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in rapidImportReq
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -57,7 +58,7 @@ func (s *Server) registerCloudOpsBusOps() {
 			}
 			res, err := s.execStorageRapidImport(ctx, in)
 			if err == nil {
-				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "秒传导入", fmt.Sprintf("秒传导入完成：命中 %d / 未命中 %d", res["matched"], res["missed"]), "storage.rapid_import", nil)
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "秒传导入", fmt.Sprintf("秒传导入完成：命中 %d / 跳过 %d / 未命中 %d", res["matched"], res["skipped"], res["missed"]), "storage.rapid_import", nil)
 			}
 			return res, err
 		},
@@ -185,12 +186,15 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 			}
 			_ = s.DB.PatchStorageTokens(cur.ID, in.Username, in.Password, res.Token, "", extraPatch)
 			storage.InvalidateSharedDriver(cur.ID)
+			s.invalidateFSListCache(cur.ID)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(cur.ID)
 			}
 			_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
 			_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过密码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
+			res.Token = ""
+			res.Extra = nil
 		}
 	}
 	writeJSON(w, 200, res)
@@ -290,12 +294,15 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 			}
 			_ = s.DB.PatchStorageTokens(cur.ID, "", "", res.Token, "", extraPatch)
 			storage.InvalidateSharedDriver(cur.ID)
+			s.invalidateFSListCache(cur.ID)
 			if s.MediaWarp != nil {
 				s.MediaWarp.InvalidateStorage(cur.ID)
 			}
 			_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
 			_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过短信验证码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
+			res.Token = ""
+			res.Extra = nil
 		}
 	}
 	writeJSON(w, 200, res)
@@ -306,6 +313,9 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 func (s *Server) execStorageOfflineResolve(ctx context.Context, storageID, rawURL string) (storage.OfflineResolveResult, error) {
 	if strings.TrimSpace(storageID) == "" || strings.TrimSpace(rawURL) == "" {
 		return storage.OfflineResolveResult{}, fmt.Errorf("storageId 和 url 不能为空")
+	}
+	if !isAllowedOfflineURL(rawURL) {
+		return storage.OfflineResolveResult{}, fmt.Errorf("不支持的离线链接协议（仅支持 magnet:/ed2k:/http:/https: 或 40 位 infohash）")
 	}
 	drv, err := s.openDriverByID(storageID)
 	if err != nil {
@@ -352,7 +362,11 @@ func (s *Server) execStorageOfflineDelete(ctx context.Context, req offlineDelete
 	if !ok || !storage.CapabilitiesOf(drv).CanOffline {
 		return storage.ErrNotSupported
 	}
-	return od.DeleteOfflineTask(ctx, dedup, req.DeleteFiles)
+	err = od.DeleteOfflineTask(ctx, dedup, req.DeleteFiles)
+	if err == nil && req.DeleteFiles {
+		s.invalidateFSListCache(req.StorageID)
+	}
+	return err
 }
 
 func (s *Server) handleStorageOfflineResolve(w http.ResponseWriter, r *http.Request, storageID string) {
@@ -389,9 +403,10 @@ func (s *Server) handleStorageOfflineDelete(w http.ResponseWriter, r *http.Reque
 /* ---------------- Rapid Upload Import / Export / Local ---------------- */
 
 type rapidImportReq struct {
-	StorageID string `json:"storageId"`
-	DstDirRel string `json:"dstDirRel"`
-	Manifest  string `json:"manifest"`
+	StorageID      string `json:"storageId"`
+	DstDirRel      string `json:"dstDirRel"`
+	Manifest       string `json:"manifest"`
+	ConflictPolicy string `json:"conflictPolicy"` // skip (default) | rename | overwrite
 }
 
 func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq) (map[string]any, error) {
@@ -420,17 +435,51 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 	if hasDotDotSegment(baseDir) {
 		return nil, fmt.Errorf("目标目录不能包含非法路径段")
 	}
+	policy := strings.ToLower(strings.TrimSpace(req.ConflictPolicy))
+	if policy == "" {
+		policy = "skip"
+	}
+	if policy != "skip" && policy != "rename" && policy != "overwrite" {
+		return nil, fmt.Errorf("不支持的冲突策略：%s（仅支持 skip / rename / overwrite）", policy)
+	}
 
 	type itemResult struct {
 		Name    string `json:"name"`
 		DstDir  string `json:"dstDir"`
 		Matched bool   `json:"matched"`
+		Skipped bool   `json:"skipped,omitempty"`
 		FileID  string `json:"fileId,omitempty"`
 		Error   string `json:"error,omitempty"`
+	}
+	dirExistingCache := make(map[string]map[string]string)
+	lookupExisting := func(dir, name string) (string, bool, error) {
+		m, loaded := dirExistingCache[dir]
+		if !loaded {
+			list, lerr := drv.List(ctx, dir)
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) || strings.Contains(lerr.Error(), "不存在") {
+					m = make(map[string]string)
+					dirExistingCache[dir] = m
+				} else {
+					return "", false, lerr
+				}
+			} else {
+				m = make(map[string]string, len(list))
+				for _, it := range list {
+					if !it.IsDir {
+						m[it.Name] = it.FileID
+					}
+				}
+				dirExistingCache[dir] = m
+			}
+		}
+		fid, ok := m[name]
+		return fid, ok, nil
 	}
 	results := make([]itemResult, 0, len(entries))
 	matched := 0
 	missed := 0
+	skipped := 0
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -451,6 +500,37 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 		if subDir != "." && subDir != "/" && subDir != "" && !hasDotDotSegment(subDir) {
 			dstDir = path.Clean("/" + strings.Trim(baseDir, "/") + "/" + subDir)
 		}
+		if policy == "skip" {
+			existID, exists, lerr := lookupExisting(dstDir, safeName)
+			if lerr != nil {
+				results = append(results, itemResult{Name: e.Name, DstDir: dstDir, Error: "冲突检测失败（fail-closed）：" + engine.SanitizeErrForLog(lerr)})
+				missed++
+				continue
+			}
+			if exists {
+				skipped++
+				results = append(results, itemResult{Name: e.Name, DstDir: dstDir, Matched: true, Skipped: true, FileID: existID})
+				continue
+			}
+		} else if policy == "rename" {
+			_, exists, lerr := lookupExisting(dstDir, safeName)
+			if lerr != nil {
+				results = append(results, itemResult{Name: e.Name, DstDir: dstDir, Error: "冲突检测失败（fail-closed）：" + engine.SanitizeErrForLog(lerr)})
+				missed++
+				continue
+			}
+			if exists {
+				ext := path.Ext(safeName)
+				stem := strings.TrimSuffix(safeName, ext)
+				for idx := 1; idx <= 999; idx++ {
+					cand := fmt.Sprintf("%s (%d)%s", stem, idx, ext)
+					if _, taken, terr := lookupExisting(dstDir, cand); terr == nil && !taken {
+						safeName = cand
+						break
+					}
+				}
+			}
+		}
 		res, rerr := rd.CheckRapidUpload(ctx, storage.RapidUploadProbe{
 			Name:      safeName,
 			SizeByte:  e.Size,
@@ -458,21 +538,29 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 			GCID:      e.GCID,
 			SHA1:      e.SHA1,
 			DstDirRel: dstDir,
+			Overwrite: policy == "overwrite",
 		})
-		ir := itemResult{Name: e.Name, DstDir: dstDir, Matched: res.Matched, FileID: res.FileID}
+		ir := itemResult{Name: safeName, DstDir: dstDir, Matched: res.Matched, FileID: res.FileID}
 		if rerr != nil {
 			ir.Error = engine.SanitizeErrForLog(rerr)
 			missed++
 		} else if res.Matched {
 			matched++
+			if m, loaded := dirExistingCache[dstDir]; loaded {
+				m[safeName] = res.FileID
+			}
 		} else {
 			missed++
 		}
 		results = append(results, ir)
 	}
+	if matched > 0 {
+		s.invalidateFSListCache(req.StorageID)
+	}
 	return map[string]any{
 		"total":   len(entries),
 		"matched": matched,
+		"skipped": skipped,
 		"missed":  missed,
 		"results": results,
 	}, nil
@@ -489,6 +577,19 @@ var (
 	rapidLocalHashSem        = make(chan struct{}, 2)
 	rapidExportLocalMaxBytes int64 = 8 << 30
 )
+
+func isHexLen(s string, want int) bool {
+	if len(s) != want {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
 
 func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq) (map[string]any, error) {
 	if strings.TrimSpace(req.StorageID) == "" {
@@ -613,6 +714,8 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 
 	out := make([]storage.RapidFileEntry, 0, len(targets))
 	baseTrim := strings.TrimRight(path.Clean("/"+strings.TrimPrefix(dirPath, "/")), "/")
+	// When exporting a single explicit file without dirPath, export only its basename so import won't recreate the full source tree.
+	singleExplicitFile := len(req.Paths) == 1 && strings.TrimSpace(req.DirPath) == "" && len(targets) == 1
 	var hashedBytes int64
 	hashBudgetExceeded := false
 	for _, it := range targets {
@@ -621,17 +724,25 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 		}
 		normItPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(it.Path), "\\", "/"), "/"))
 		relName := it.Name
-		if baseTrim != "" && strings.HasPrefix(normItPath, baseTrim+"/") {
+		if singleExplicitFile {
+			relName = it.Name
+		} else if baseTrim != "" && strings.HasPrefix(normItPath, baseTrim+"/") {
 			relName = strings.TrimPrefix(normItPath, baseTrim+"/")
 		} else if baseTrim == "" {
 			if trimmed := strings.TrimPrefix(normItPath, "/"); trimmed != "" {
 				relName = trimmed
 			}
 		}
-		md5Hex := strings.ToLower(strings.TrimSpace(it.Hash))
+		rawHash := strings.TrimSpace(it.Hash)
+		md5Hex := ""
 		gcidHex := ""
+		if isHexLen(rawHash, 32) {
+			md5Hex = strings.ToLower(rawHash)
+		} else if isHexLen(rawHash, 40) {
+			gcidHex = strings.ToUpper(rawHash)
+		}
 		// For local storage (or entries lacking cloud hash), compute MD5 + GCID under bounded concurrency and byte budget.
-		if md5Hex == "" && st.DriverType == "local" {
+		if md5Hex == "" && gcidHex == "" && st.DriverType == "local" {
 			if rapidExportLocalMaxBytes > 0 && it.SizeByte > 0 && (hashedBytes+it.SizeByte > rapidExportLocalMaxBytes) {
 				hashBudgetExceeded = true
 				continue
@@ -683,10 +794,11 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 		return nil, err
 	}
 	res := map[string]any{
-		"count":   len(out),
-		"entries": out,
-		"casJson": casJSON,
-		"lines":   storage.EncodeRapidLines(out),
+		"count":     len(out),
+		"truncated": len(targets) >= 500,
+		"entries":   out,
+		"casJson":   casJSON,
+		"lines":     storage.EncodeRapidLines(out),
 	}
 	if hashBudgetExceeded {
 		res["hashBudgetExceeded"] = true
@@ -745,8 +857,10 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	md5Hex, gcidHex, err := storage.CalculateFileHashesContext(ctx, rc, sz)
-	<-rapidLocalHashSem
+	md5Hex, gcidHex, err := func() (string, string, error) {
+		defer func() { <-rapidLocalHashSem }()
+		return storage.CalculateFileHashesContext(ctx, rc, sz)
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -766,6 +880,7 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 			DstDirRel: dstDir,
 		})
 		if rerr == nil && res.Matched {
+			s.invalidateFSListCache(req.StorageID)
 			return map[string]any{
 				"rapidHit": true,
 				"fileId":   res.FileID,
@@ -810,6 +925,7 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateFSListCache(req.StorageID)
 	return map[string]any{
 		"rapidHit": false,
 		"uploaded": true,
@@ -832,7 +948,7 @@ func (s *Server) handleStorageRapidImport(w http.ResponseWriter, r *http.Request
 	req.StorageID = storageID
 	res, err := s.execStorageRapidImport(r.Context(), req)
 	if err == nil {
-		_, _ = s.DB.RecordAuditAndUndo("我", "human", "秒传导入", fmt.Sprintf("秒传导入完成：命中 %d / 未命中 %d", res["matched"], res["missed"]), "storage.rapid_import", nil)
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "秒传导入", fmt.Sprintf("秒传导入完成：命中 %d / 跳过 %d / 未命中 %d", res["matched"], res["skipped"], res["missed"]), "storage.rapid_import", nil)
 	}
 	writeResult(w, res, err)
 }

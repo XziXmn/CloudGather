@@ -197,7 +197,7 @@ func cloneCleanHeader(h http.Header) http.Header {
 	out := make(http.Header)
 	for k, vals := range h {
 		canon := http.CanonicalHeaderKey(k)
-		if hopByHopHeaders[canon] {
+		if hopByHopHeaders[canon] || isCORSHeader(canon) {
 			continue
 		}
 		cp := make([]string, len(vals))
@@ -244,6 +244,7 @@ type TieredCache struct {
 	maxItemBytes int64
 
 	diskMu       sync.Mutex
+	writeSeq     atomic.Uint64
 	diskBytes    atomic.Int64
 	diskEntries  atomic.Int64
 	memHits      atomic.Int64
@@ -591,6 +592,7 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	} else {
 		c.addDiskDelta(int64(len(encoded)), 1)
 	}
+	c.writeSeq.Add(1)
 	needEvict := c.diskBytes.Load() > maxDiskBytes
 	c.diskMu.Unlock()
 
@@ -682,6 +684,7 @@ func (c *TieredCache) evictDiskIfNeeded() {
 	maxDiskBytes := c.maxDiskBytes
 	enabled := c.diskEnabled
 	startEpoch := c.epoch.Load()
+	startWriteSeq := c.writeSeq.Load()
 	c.mu.Unlock()
 	if !enabled || dir == "" || maxDiskBytes <= 0 {
 		return
@@ -709,6 +712,12 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		}
 		nm := d.Name()
 		if strings.HasPrefix(nm, ".mw-") && strings.HasSuffix(nm, ".tmp") {
+			if info, serr := d.Info(); serr == nil && now.Sub(info.ModTime()) > 5*time.Minute {
+				_ = os.Remove(p)
+			}
+			return nil
+		}
+		if strings.HasSuffix(nm, diskCacheExt+".old") {
 			if info, serr := d.Info(); serr == nil && now.Sub(info.ModTime()) > 5*time.Minute {
 				_ = os.Remove(p)
 			}
@@ -796,10 +805,18 @@ func (c *TieredCache) evictDiskIfNeeded() {
 	}
 	if removedBytes > 0 || removedCount > 0 {
 		c.addDiskDelta(-removedBytes, -removedCount)
+	} else if c.writeSeq.Load() == startWriteSeq {
+		// Calibrate drifting counters only when no concurrent Set() wrote during the scan.
+		if cur := totalBytes - removedBytes; cur >= 0 {
+			c.diskBytes.Store(cur)
+		}
+		if curCnt := totalCount - removedCount; curCnt >= 0 {
+			c.diskEntries.Store(curCnt)
+		}
 	}
 }
 
-// Clear wipes both L1 memory and L2 disk entries (including orphaned .mw-*.tmp files).
+// Clear wipes both L1 memory and L2 disk entries (including orphaned .mw-*.tmp and *.mwcache.old files).
 func (c *TieredCache) Clear() error {
 	c.mu.Lock()
 	c.epoch.Add(1)
@@ -816,7 +833,7 @@ func (c *TieredCache) Clear() error {
 				return nil
 			}
 			nm := d.Name()
-			if strings.HasSuffix(nm, diskCacheExt) || (strings.HasPrefix(nm, ".mw-") && strings.HasSuffix(nm, ".tmp")) {
+			if strings.HasSuffix(nm, diskCacheExt) || strings.HasSuffix(nm, diskCacheExt+".old") || (strings.HasPrefix(nm, ".mw-") && strings.HasSuffix(nm, ".tmp")) {
 				_ = os.Remove(p)
 			}
 			return nil

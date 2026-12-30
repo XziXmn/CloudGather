@@ -143,13 +143,19 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 func isProtectedOutboundKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
-		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url",
+		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url", "metaaibaseurl", "meta_ai_base_url",
 		"aimodel", "ai_model", "metaaimodel", "meta_ai_model",
 		"custombase", "custom_base", "overrideserver", "override_server",
 		"tmdbapikey", "tmdb_api_key", "bangumitoken", "bangumi_token",
 		"fanartapikey", "fanart_api_key", "metaaiapikey", "meta_ai_api_key", "aiapikey", "ai_api_key",
 		"webhookurl", "webhook_url", "webhookurls", "notifywebhookurl", "notify_webhook_url",
 		"notifymuseurl", "notify_muse_url", "tgbridgeurl", "tg_bridge_url",
+		"tgbridgetoken", "tg_bridge_token", "tgingestsecret", "tg_ingest_secret",
+		"cookie", "password", "mirrorurl", "mirror_url",
+		"refresh_token", "refreshtoken", "web_auth_token", "webauthtoken",
+		"client_secret", "clientsecret", "access_token", "accesstoken",
+		"allow_upload", "allowupload", "share_mode", "sharemode", "auth_mode", "authmode",
+		"clearcookie", "clear_cookie", "username", "useragent", "user_agent",
 		"host", "endpoint", "baseurl", "base_url", "url", "upstream", "token":
 		return true
 	}

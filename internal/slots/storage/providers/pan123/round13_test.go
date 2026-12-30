@@ -191,3 +191,55 @@ func TestPan123Round13Fixes(t *testing.T) {
 		t.Fatal("expected expired fileMeta entry to miss cache")
 	}
 }
+
+func TestPan123FlexInt64AndOfflineResolveTitle(t *testing.T) {
+	// 1. webUploadResp accepts both string and numeric SliceSize/FileId
+	var rStr webUploadResp
+	if err := json.Unmarshal([]byte(`{"data":{"Bucket":"b","Key":"k","FileId":"987654321","Reuse":true,"SliceSize":"5242880"}}`), &rStr); err != nil {
+		t.Fatalf("string flexInt64 unmarshal failed: %v", err)
+	}
+	if int64(rStr.Data.FileID) != 987654321 || int64(rStr.Data.SliceSize) != 5242880 {
+		t.Fatalf("unexpected string values: fileId=%d slice=%d", rStr.Data.FileID, rStr.Data.SliceSize)
+	}
+	var rNum webUploadResp
+	if err := json.Unmarshal([]byte(`{"data":{"FileId":12345,"SliceSize":1048576}}`), &rNum); err != nil {
+		t.Fatalf("numeric flexInt64 unmarshal failed: %v", err)
+	}
+	if int64(rNum.Data.FileID) != 12345 || int64(rNum.Data.SliceSize) != 1048576 {
+		t.Fatalf("unexpected numeric values: fileId=%d slice=%d", rNum.Data.FileID, rNum.Data.SliceSize)
+	}
+
+	// 2. webResolveOffline extracts title via dn= param, task_name, or top-level file dir
+	var mode atomic.Value
+	mode.Store("no_name")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load().(string) {
+		case "task_name":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"list": []map[string]any{{
+				"result": 0, "id": 1, "task_name": "Ubuntu 24.04",
+				"files": []map[string]any{{"id": 1, "name": "ubuntu.iso", "size": 100}},
+			}}}})
+		case "no_name":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"list": []map[string]any{{
+				"result": 0, "id": 2,
+				"files": []map[string]any{{"id": 1, "name": "BigBuckBunny/movie.mp4", "size": 200}},
+			}}}})
+		}
+	}))
+	defer srv.Close()
+	d := New(storage.DriverConfig{DriverType: "pan123", Token: "tok", Extra: map[string]any{"auth_mode": "web", "web_api_base": srv.URL}})
+
+	res1, err := d.webResolveOffline(context.Background(), "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo+Title")
+	if err != nil || res1.Title != "Demo Title" {
+		t.Fatalf("expected dn= title 'Demo Title', got %q err=%v", res1.Title, err)
+	}
+	res2, err := d.webResolveOffline(context.Background(), "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+	if err != nil || res2.Title != "BigBuckBunny" {
+		t.Fatalf("expected fallback dir title 'BigBuckBunny', got %q err=%v", res2.Title, err)
+	}
+	mode.Store("task_name")
+	res3, err := d.webResolveOffline(context.Background(), "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ignored")
+	if err != nil || res3.Title != "Ubuntu 24.04" {
+		t.Fatalf("expected task_name title 'Ubuntu 24.04', got %q err=%v", res3.Title, err)
+	}
+}
