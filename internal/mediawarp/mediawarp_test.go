@@ -554,6 +554,10 @@ func TestMediaWarpSubtitleCacheTranscodeAndPlaybackInfo(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/Subtitles/") || strings.HasPrefix(r.URL.Path, "/v/api/v1/subtitle/dl/") {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			subCalls.Add(1)
 			lastSubPath.Store(r.URL.Path)
 			lastSubQuery.Store(r.URL.RawQuery)

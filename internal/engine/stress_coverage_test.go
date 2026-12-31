@@ -55,16 +55,16 @@ func TestNight7LargeDirConcurrentStrmAndDisambig(t *testing.T) {
 		}
 		// Multi-version pair + multilingual subtitles + nfo + poster + 11 extra episodes/sidecars
 		files := map[string]string{
-			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.mkv", i):  "v1",
-			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.zh.srt", i): "s1",
-			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.en.srt", i): "s2",
-			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.nfo", i):    "<movie/>",
+			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.mkv", i):        "v1",
+			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.zh.srt", i):     "s1",
+			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.en.srt", i):     "s2",
+			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL.nfo", i):        "<movie/>",
 			fmt.Sprintf("Dune.Show%03d.2024.1080p.WEB-DL-poster.jpg", i): "jpg",
-			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.mkv", i):   "v2",
-			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.zh.srt", i):  "s3",
-			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.en.srt", i):  "s4",
-			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.nfo", i):     "<movie/>",
-			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX-poster.jpg", i): "jpg",
+			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.mkv", i):         "v2",
+			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.zh.srt", i):      "s3",
+			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.en.srt", i):      "s4",
+			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX.nfo", i):         "<movie/>",
+			fmt.Sprintf("Dune.Show%03d.2024.2160p.REMUX-poster.jpg", i):  "jpg",
 		}
 		for ep := 1; ep <= 11; ep++ {
 			files[fmt.Sprintf("Show%03d.S01E%02d.1080p.mkv", i, ep)] = "ep"

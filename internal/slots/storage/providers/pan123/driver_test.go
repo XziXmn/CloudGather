@@ -617,6 +617,8 @@ func TestPan123Round3UploadHardening(t *testing.T) {
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/b/api/file/list/new":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"InfoList": []any{}, "Next": "-1"}})
 		case "/b/api/file/upload_request":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)

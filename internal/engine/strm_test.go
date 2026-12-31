@@ -247,9 +247,9 @@ type mockFlakySidecarDriver struct {
 	attempts map[string]int
 }
 
-func (m *mockFlakySidecarDriver) Type() string                              { return "mock" }
-func (m *mockFlakySidecarDriver) Ping(context.Context) (int64, error)       { return 1, nil }
-func (m *mockFlakySidecarDriver) Mkdir(context.Context, string) error       { return nil }
+func (m *mockFlakySidecarDriver) Type() string                                 { return "mock" }
+func (m *mockFlakySidecarDriver) Ping(context.Context) (int64, error)          { return 1, nil }
+func (m *mockFlakySidecarDriver) Mkdir(context.Context, string) error          { return nil }
 func (m *mockFlakySidecarDriver) Rename(context.Context, string, string) error { return nil }
 func (m *mockFlakySidecarDriver) Move(context.Context, string, string) error   { return nil }
 func (m *mockFlakySidecarDriver) Remove(context.Context, []string) error       { return nil }
@@ -705,8 +705,8 @@ func TestWorkflowV2NodeIOAndPerNodeModifiers(t *testing.T) {
 	}
 
 	pFailChain, err := db.SavePipeline(store.Pipeline{
-		Name:    "WFv2 Upstream Fail Skip",
-		Enabled: true,
+		Name:       "WFv2 Upstream Fail Skip",
+		Enabled:    true,
 		SrcStorage: srcSt.ID, SrcPath: "/",
 		DstStorage: dstSt.ID, DstPath: "/",
 		Workflow: &store.WorkflowSpec{
@@ -1299,7 +1299,7 @@ func TestStrmRenameCompletenessAndLinkage(t *testing.T) {
 
 	// 8. ExtractVideoCoverWithStem saves cover matching renamed STRM stem
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("fakejpeg"))
+		_, _ = w.Write([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00})
 	}))
 	defer ts.Close()
 	covDir := t.TempDir()
@@ -1672,7 +1672,7 @@ func TestNASRound2RealFilenameParsingRenameAndDisambig(t *testing.T) {
 
 	// 1. 4-digit year season numbers (classic cartoons / docs) must NOT collapse to S00E00.
 	tomCases := map[string]string{
-		"Tom and Jerry (1940) - S1960E45 - Shutter-Bugged Cat (1080p AMZN WEB-DL x265 Ghost).mkv": "Tom and Jerry S1960E45(123pan).strm",
+		"Tom and Jerry (1940) - S1960E45 - Shutter-Bugged Cat (1080p AMZN WEB-DL x265 Ghost).mkv":   "Tom and Jerry S1960E45(123pan).strm",
 		"Tom and Jerry (1940) - S1960E47 - Purr-Chance to Dream (1080p AMZN WEB-DL x265 Ghost).mkv": "Tom and Jerry S1960E47(123pan).strm",
 		"Tom and Jerry (1940) - S1950E68 - Tot Watchers (1080p AMZN WEB-DL x265 Ghost).mkv":         "Tom and Jerry S1950E68(123pan).strm",
 		"Tom and Jerry (1940) - S1940E44 - Love That Pup (1080p AMZN WEB-DL x265 Ghost).mkv":        "Tom and Jerry S1940E44(123pan).strm",
@@ -1686,12 +1686,12 @@ func TestNASRound2RealFilenameParsingRenameAndDisambig(t *testing.T) {
 
 	// 2. Real movie/anime/EN names with [tmdbid=], subtitle groups & HDR10P tags.
 	realCases := map[string]string{
-		"花束般的恋爱 (2021) [tmdbid=695932] - WEB-DL(2160p).mp4":                                       "花束般的恋爱(123pan).strm",
-		"入凶宅 (2026) [tmdbid=1726224] - WEB-DL HDR(2160p) - ADWeb.mkv":                              "入凶宅(123pan).strm",
-		"[绿茶字幕组] 不动声色的柏田小姐与喜形于色的太田君 (2025) [tmdbid=286388] S01E06.mkv":                              "不动声色的柏田小姐与喜形于色的太田君S01E06(123pan).strm",
-		"山海经密码.Threads of Fate：A War Untold.2025.S01E06.2160p.WEB-DL.H265 10bit.AAC.UBWEB.mkv":    "山海经密码S01E06(123pan).strm",
-		"Big.Mouth.S01E14.2022.DSNP.WEB-DL.1080p.H264.AAC-Xiaomi.mkv":                              "Big Mouth S01E14(123pan).strm",
-		"Chainsaw.Man.The.Movie.--.Reze.Arc.2025.2160p.iT.WEB-DL.DD5.1.HDR10P.H.265-JZMM.mkv":      "Chainsaw Man The Movie(123pan).strm",
+		"花束般的恋爱 (2021) [tmdbid=695932] - WEB-DL(2160p).mp4":                                    "花束般的恋爱(123pan).strm",
+		"入凶宅 (2026) [tmdbid=1726224] - WEB-DL HDR(2160p) - ADWeb.mkv":                          "入凶宅(123pan).strm",
+		"[绿茶字幕组] 不动声色的柏田小姐与喜形于色的太田君 (2025) [tmdbid=286388] S01E06.mkv":                         "不动声色的柏田小姐与喜形于色的太田君S01E06(123pan).strm",
+		"山海经密码.Threads of Fate：A War Untold.2025.S01E06.2160p.WEB-DL.H265 10bit.AAC.UBWEB.mkv": "山海经密码S01E06(123pan).strm",
+		"Big.Mouth.S01E14.2022.DSNP.WEB-DL.1080p.H264.AAC-Xiaomi.mkv":                          "Big Mouth S01E14(123pan).strm",
+		"Chainsaw.Man.The.Movie.--.Reze.Arc.2025.2160p.iT.WEB-DL.DD5.1.HDR10P.H.265-JZMM.mkv":  "Chainsaw Man The Movie(123pan).strm",
 	}
 	for raw, want := range realCases {
 		got := BuildStrmFilenameWithContext(raw, StrmNameContext{}, np, iso)

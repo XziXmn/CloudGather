@@ -38,10 +38,10 @@ func TestComposableRunnerAndSafetyAndAuditor(t *testing.T) {
 		SrcStorage: "s_src", SrcPath: "/movies",
 		MidStorage: "s_mid", MidPath: "/cloud",
 		DstStorage: "s_dst", DstPath: "/strm",
-		Backup:     store.BackupOptions{WriteMode: "copy", IfMissing: true, CleanEnabled: true, CleanDays: 0},
-		Strm:       store.StrmOptions{Format: "fileid", Structure: "tree", Overwrite: true},
-		Metadata:   store.MetadataOptions{Source: "tmdb", Lang: "zh-CN", WriteNfo: true, KeepExisting: true},
-		Filter:     store.FilterOptions{SkipKeywords: []string{"Trailer"}},
+		Backup:   store.BackupOptions{WriteMode: "copy", IfMissing: true, CleanEnabled: true, CleanDays: 0},
+		Strm:     store.StrmOptions{Format: "fileid", Structure: "tree", Overwrite: true},
+		Metadata: store.MetadataOptions{Source: "tmdb", Lang: "zh-CN", WriteNfo: true, KeepExisting: true},
+		Filter:   store.FilterOptions{SkipKeywords: []string{"Trailer"}},
 	})
 	if err != nil {
 		t.Fatal(err)

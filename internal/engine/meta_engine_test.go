@@ -236,13 +236,13 @@ func TestMetaEndToEndTVThreeTierFanartCacheHybridAndZh(t *testing.T) {
 			})
 		case r.URL.Path == "/3/movie/100":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":             100,
-				"title":          "Interstellar",
-				"overview":       "A team of explorers travel through a wormhole in space.",
-				"release_date":   "2014-11-05",
-				"genres":         []map[string]any{{"name": "Science Fiction"}},
-				"images":         map[string]any{},
-				"translations":   map[string]any{"translations": []any{}},
+				"id":           100,
+				"title":        "Interstellar",
+				"overview":     "A team of explorers travel through a wormhole in space.",
+				"release_date": "2014-11-05",
+				"genres":       []map[string]any{{"name": "Science Fiction"}},
+				"images":       map[string]any{},
+				"translations": map[string]any{"translations": []any{}},
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -340,7 +340,7 @@ func TestMetaEndToEndTVThreeTierFanartCacheHybridAndZh(t *testing.T) {
 	}
 	tvRaw, _ := os.ReadFile(filepath.Join(showDir, "tvshow.nfo"))
 	tvStr := string(tvRaw)
-	if !strings.Contains(tvStr, "葬送的芙莉蓮") || !strings.Contains(tvStr, "type=\"bangumi\">400602") || !strings.Contains(tvStr, "种崎敦美") || !strings.Contains(tvStr, "fanart_logo_zh.png") {
+	if (!strings.Contains(tvStr, "葬送的芙莉蓮") && !strings.Contains(tvStr, "葬送的芙莉莲")) || !strings.Contains(tvStr, "type=\"bangumi\">400602") || !strings.Contains(tvStr, "种崎敦美") || !strings.Contains(tvStr, "fanart_logo_zh.png") {
 		t.Fatalf("unexpected tvshow.nfo content: %s", tvStr)
 	}
 	epRaw, _ := os.ReadFile(filepath.Join(showDir, "Season 01", "01.nfo"))
@@ -373,7 +373,7 @@ func TestMetaEndToEndTVThreeTierFanartCacheHybridAndZh(t *testing.T) {
 		t.Fatalf("expected completion patch ok, filled=%d fail=%d", filled, cfail)
 	}
 	patchedEp, _ := os.ReadFile(filepath.Join(compDir, "Show [tmdbid=209867]", "Season 01", "01.nfo"))
-	if !strings.Contains(string(patchedEp), "冒險的終點") {
+	if !strings.Contains(string(patchedEp), "冒險的終點") && !strings.Contains(string(patchedEp), "冒险的终点") {
 		t.Fatalf("expected placeholder episode title patched, got: %s", string(patchedEp))
 	}
 

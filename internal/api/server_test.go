@@ -237,9 +237,9 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	for _, p := range plugins {
 		found[p.ID] = true
 	}
-	for _, id := range []string{"ext_audit", "ext_scrape", "ext_complete", "ext_zh"} {
+	for _, id := range []string{"ext_audit", "ext_scrape", "ext_complete", "ext_zh", "ext_meta_tmdb", "ext_meta_bangumi", "ext_meta_douban", "ext_meta_fanart"} {
 		if !found[id] {
-			t.Fatalf("missing media plugin %s", id)
+			t.Fatalf("missing media/meta plugin %s", id)
 		}
 	}
 

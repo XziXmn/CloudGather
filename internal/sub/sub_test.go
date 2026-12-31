@@ -38,11 +38,13 @@ func (m *mockCloudDriver) Ping(context.Context) (int64, error) {
 func (m *mockCloudDriver) List(context.Context, string) ([]storage.Entry, error) {
 	return m.diskItems, nil
 }
-func (m *mockCloudDriver) Mkdir(context.Context, string) error                       { return nil }
-func (m *mockCloudDriver) Rename(context.Context, string, string) error              { return nil }
-func (m *mockCloudDriver) Move(context.Context, string, string) error                { return nil }
-func (m *mockCloudDriver) Remove(context.Context, []string) error                    { return nil }
-func (m *mockCloudDriver) Stat(context.Context, string) (storage.Entry, error)       { return storage.Entry{}, nil }
+func (m *mockCloudDriver) Mkdir(context.Context, string) error          { return nil }
+func (m *mockCloudDriver) Rename(context.Context, string, string) error { return nil }
+func (m *mockCloudDriver) Move(context.Context, string, string) error   { return nil }
+func (m *mockCloudDriver) Remove(context.Context, []string) error       { return nil }
+func (m *mockCloudDriver) Stat(context.Context, string) (storage.Entry, error) {
+	return storage.Entry{}, nil
+}
 func (m *mockCloudDriver) OpenRead(context.Context, string) (io.ReadCloser, int64, error) {
 	return nil, 0, storage.ErrNotSupported
 }

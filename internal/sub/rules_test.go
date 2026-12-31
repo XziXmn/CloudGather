@@ -79,7 +79,7 @@ func TestCustomWordsAndHardFiltersAndScoring(t *testing.T) {
 	cands := []Candidate{
 		{Origin: "tg", OriginRef: "tg:@duck_pan:1", Kind: "share_123", Title: "[混乱组] 某老番 2nd Season E14 1080p WEB-DL 中字", HasChineseSub: true, QualityRank: 1},
 		{Origin: "tg", OriginRef: "tg:@duck_pan:2", Kind: "rapid", Title: "[混乱组] 某老番 2nd Season E14 1080p WEB-DL 中字", HasChineseSub: true, QualityRank: 1},
-		{Origin: "tg", OriginRef: "tg:@other:3", Kind: "share_123", Title: "某老番 S02E02 4K WEB-DL 中字", HasChineseSub: true, QualityRank: 0}, // filtered by source_sites
+		{Origin: "tg", OriginRef: "tg:@other:3", Kind: "share_123", Title: "某老番 S02E02 4K WEB-DL 中字", HasChineseSub: true, QualityRank: 0},       // filtered by source_sites
 		{Origin: "tg", OriginRef: "tg:@duck_pan:4", Kind: "share_123", Title: "某老番 S02E02 4K WEB-DL 中字 预告", HasChineseSub: true, QualityRank: 0}, // filtered by excludeRegex
 	}
 	ranked := ScoreAndRankCandidatesWithRules(subItem, []int{2}, cands, rules, "ja")

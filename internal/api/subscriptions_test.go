@@ -327,9 +327,9 @@ func TestM4SubscriptionsBusMCPAuthAndUndo(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		id         string
-		wantShare  bool
-		wantOff    bool
+		id        string
+		wantShare bool
+		wantOff   bool
 	}{
 		{gyRO.ID, false, false},
 		{gySaved.ID, true, true},
@@ -435,22 +435,22 @@ func TestSourcePluginsPresetsProviderTestAndAIGuard(t *testing.T) {
 		t.Fatalf("second import must be idempotent, got %+v", imp2)
 	}
 
-	// 3. POST /api/v2/subscriptions/providers/aipan/test hits mock server and returns candidate.
-	aipanMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/movies/search") {
-			_ = json.NewEncoder(w).Encode(map[string]any{"movies": []map[string]any{{"id": "1", "title": "测试电影"}}})
-			return
+	// 3. POST /api/v2/subscriptions/providers/btbtlb/test hits mock server and returns candidate.
+	btMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/search/"):
+			_, _ = w.Write([]byte(`<a href="/detail/1" title="测试电影">测试电影</a>`))
+		case r.URL.Path == "/detail/1":
+			_, _ = w.Write([]byte(`<a href="/pdown/11" title="测试电影 123">123</a>`))
+		case r.URL.Path == "/pdown/11":
+			_, _ = w.Write([]byte(`<a href="https://www.123pan.com/s/test-api">123 4K</a>`))
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"title":    "测试电影",
-			"panLinks": []map[string]any{{"kind": "123", "url": "https://www.123pan.com/s/test-api", "title": "123 4K"}},
-		})
 	}))
-	defer aipanMock.Close()
-	_ = db.SavePlugin("ext_src_aipan", true, map[string]any{"baseUrl": aipanMock.URL, "useProxy": false})
+	defer btMock.Close()
+	_ = db.SavePlugin("ext_src_btbtlb", true, map[string]any{"baseUrl": btMock.URL, "useProxy": false})
 
 	rec = httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/v2/subscriptions/providers/aipan/test", strings.NewReader(`{"keyword":"测试电影","limit":5}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/subscriptions/providers/btbtlb/test", strings.NewReader(`{"keyword":"测试电影","limit":5}`))
 	req.Header.Set("Content-Type", "application/json")
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
@@ -459,7 +459,7 @@ func TestSourcePluginsPresetsProviderTestAndAIGuard(t *testing.T) {
 	var testRes map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &testRes)
 	if int(testRes["count"].(float64)) != 1 {
-		t.Fatalf("expected 1 candidate from aipan test, got %+v", testRes)
+		t.Fatalf("expected 1 candidate from btbtlb test, got %+v", testRes)
 	}
 
 	// 4. AI client must be blocked from overwriting ext_src_gying / ext_src_seedhub cookie/baseUrl.

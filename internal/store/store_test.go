@@ -17,12 +17,12 @@ func TestOpenCRUDAndMigration(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Seeded plugins == 23 (10 discovery source plugins + 4 media plugins + 9 STRM/sync rule plugins)
+	// Seeded plugins == 23 (6 discovery source plugins + 4 metadata source plugins + 4 media plugins + 9 STRM/sync rule plugins)
 	plugins, err := db.ListPlugins()
 	if err != nil || len(plugins) != 23 {
 		t.Fatalf("expected 23 seeded plugins, got %d (err=%v)", len(plugins), err)
 	}
-	var gotTGName, gotGyingName, gotSeedHubName string
+	var gotTGName, gotGyingName, gotSeedHubName, gotAipanName string
 	for _, pl := range plugins {
 		if pl.ID == "ext_src_tg" {
 			gotTGName = pl.Name
@@ -30,10 +30,12 @@ func TestOpenCRUDAndMigration(t *testing.T) {
 			gotGyingName = pl.Name
 		} else if pl.ID == "ext_src_seedhub" {
 			gotSeedHubName = pl.Name
+		} else if pl.ID == "ext_src_aipan" {
+			gotAipanName = pl.Name
 		}
 	}
-	if gotTGName != "Telegram频道" || gotGyingName != "观影" || gotSeedHubName != "SeedHub" {
-		t.Fatalf("unexpected source plugin names: tg=%q gying=%q seedhub=%q", gotTGName, gotGyingName, gotSeedHubName)
+	if gotTGName != "Telegram频道" || gotGyingName != "观影" || gotSeedHubName != "SeedHub" || gotAipanName != "爱盘" {
+		t.Fatalf("unexpected source plugin names: tg=%q gying=%q seedhub=%q aipan=%q", gotTGName, gotGyingName, gotSeedHubName, gotAipanName)
 	}
 
 	// Storage save masks password on output
@@ -525,5 +527,28 @@ func TestNASRound8CrashRecoveryRecoversRunningAndQueued(t *testing.T) {
 		if err != nil || p.Status != "idle" || p.ActiveStep != "" {
 			t.Fatalf("expected stale pipeline %s reset to idle, got %+v err=%v", id, p, err)
 		}
+	}
+}
+
+// --- Wave 56 regression tests ---
+
+func TestWave56ListProxyLogsEscapesLikeWildcards(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "wave56_like.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.AppendProxyLog(ProxyLogRecord{Level: "info", Kind: "proxy", Path: "/normal/path", Detail: "plain", Status: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendProxyLog(ProxyLogRecord{Level: "info", Kind: "proxy", Path: "/weird/%_%/file", Detail: "literal wildcard", Status: 200}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListProxyLogs("", "", "%_%", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Path != "/weird/%_%/file" {
+		t.Fatalf("expected only literal %%_%% log, got %+v", rows)
 	}
 }

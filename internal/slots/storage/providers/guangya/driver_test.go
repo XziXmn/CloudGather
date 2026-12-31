@@ -409,6 +409,8 @@ func TestGuangyaRound3UploadAndRapidCleanup(t *testing.T) {
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/userres/v1/file/get_file_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "msg": "success", "data": map[string]any{"list": []any{}, "hasMore": false}})
 		case "/nd.bizuserres.s/v1/get_res_center_token":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0, "msg": "success",

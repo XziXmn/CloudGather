@@ -161,3 +161,28 @@ func TestApplyProxyToTransportSocks5h(t *testing.T) {
 		t.Fatal("expected http proxy to install Proxy func")
 	}
 }
+
+func TestWave53IsBlockedProxyHostBlocksCGNATZeroNetAndTrailingDot(t *testing.T) {
+	blocked := []string{
+		"100.100.100.200",
+		"100.64.0.1",
+		"0.0.0.1",
+		"fd00:ec2::254",
+		"64:ff9b::a9fe:a9fe",
+		"metadata.google.internal.",
+		"METADATA.GOOG.",
+		"metadata.azure.com",
+		"64:ff9b:1::1",
+		"::ffff:100.100.100.200",
+	}
+	for _, h := range blocked {
+		if !IsBlockedProxyHost(h) {
+			t.Fatalf("expected IsBlockedProxyHost(%q) == true", h)
+		}
+	}
+	for _, h := range []string{"192.168.31.233", "10.0.0.1", "127.0.0.1", "example.com"} {
+		if IsBlockedProxyHost(h) {
+			t.Fatalf("expected IsBlockedProxyHost(%q) == false", h)
+		}
+	}
+}

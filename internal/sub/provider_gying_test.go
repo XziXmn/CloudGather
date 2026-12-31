@@ -12,7 +12,6 @@ import (
 )
 
 func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
-	// Small deterministic PoW parameters: N=97, x=5, t=3 -> y = ((5^2)^2)^2 mod 97
 	mod := big.NewInt(97)
 	expectedY := big.NewInt(5)
 	for i := 0; i < 3; i++ {
@@ -23,6 +22,7 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 
 	var hits429 atomic.Bool
 	var loginCalls atomic.Int32
+	var sawTabPan, sawTabBT atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hits429.Load() {
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -36,7 +36,7 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<html>login ok</html>`))
+			_, _ = w.Write([]byte(`<html>login form</html>`))
 		case r.URL.Path == "/user/login" && r.Method == http.MethodPost:
 			if r.FormValue("action") == "verify" {
 				if r.FormValue("y") != wantYHex {
@@ -50,30 +50,57 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 			loginCalls.Add(1)
 			http.SetCookie(w, &http.Cookie{Name: "PHPSESSID", Value: "sess_abc", Path: "/"})
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "msg": "ok"})
-		case strings.HasPrefix(r.URL.Path, "/s/1---1/"):
+		case r.URL.Path == "/" && r.Method == http.MethodGet:
+			if c, err := r.Cookie("PHPSESSID"); err != nil || c.Value != "sess_abc" {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<script>_obj.header = {"u": null};</script>`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<script>_obj.header = {"u": {"uid": 1, "name": "tester"}};</script>`))
+		case r.URL.Path == "/search" && r.Method == http.MethodGet:
 			if c, err := r.Cookie("PHPSESSID"); err != nil || c.Value != "sess_abc" {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
+			if r.URL.Query().Get("mode") != "1" {
+				t.Errorf("expected mode=1 search path first, got %s", r.URL.RawQuery)
+			}
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = w.Write([]byte(`<script>_obj.search = {"q":"沙丘","l":{"title":["沙丘"],"year":[2024],"d":["mv"],"i":["abc1"]}};</script>`))
+			_, _ = w.Write([]byte(`<script>_obj.header = {"u": {"uid": 1}};_obj.search = {"q":"沙丘","l":{"title":["沙丘"],"year":[2024],"d":["mv"],"i":["abc1"]}};</script>`))
+		case r.URL.Path == "/mv/abc1" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><script>_obj.header = {"u": {"uid": 1}};</script></html>`))
 		case r.URL.Path == "/res/downurl/mv/abc1":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 200,
-				"panlist": map[string]any{
-					"name": []string{"沙丘 4K 123盘", "沙丘 光鸭", "沙丘 夸克"},
-					"p":    []string{"1234", "gy88", ""},
-					"url":  []string{"https://www.123pan.com/s/dune-123", "https://www.guangyapan.com/s/dune-gy", "https://pan.quark.cn/s/skip"},
-					"type": []int{6, 9, 2},
-				},
-				"downlist": map[string]any{
-					"list": map[string]any{
-						"m": []string{"0123456789abcdef0123456789abcdef01234567"},
-						"t": []string{"Dune.2024.2160p.REMUX"},
-						"s": []string{"45.2 GB"},
+			switch r.URL.Query().Get("tab") {
+			case "pan":
+				sawTabPan.Store(true)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 200,
+					"panlist": map[string]any{
+						"name": []string{"沙丘 4K 123盘", "沙丘 光鸭", "沙丘 夸克"},
+						"p":    []string{"1234", "gy88", ""},
+						"url":  []string{"https://www.123pan.com/s/dune-123", "https://www.guangyapan.com/s/dune-gy", "https://pan.quark.cn/s/skip"},
+						"type": []int{6, 9, 2},
 					},
-				},
-			})
+				})
+			case "bt":
+				sawTabBT.Store(true)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 200,
+					"downlist": map[string]any{
+						"list": map[string]any{
+							"m": []string{"0123456789abcdef0123456789abcdef01234567", "abcdefabcdefabcdefabcdefabcdefabcdefabcd"},
+							"t": []string{"Dune.2024.2160p.REMUX", "skip-non-magnet"},
+							"s": []string{"45.2 GB", "1.0 GB"},
+							"e": []any{42, 1},
+							"k": []any{0, 1},
+						},
+					},
+				})
+			default:
+				_, _ = w.Write([]byte("0"))
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -83,7 +110,7 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 	db := openTestSubDB(t)
 	_ = db.SavePlugin("ext_src_gying", true, map[string]any{
 		"baseUrl":        srv.URL,
-		"username":       "tester",
+		"username":       "tester@qq.com",
 		"password":       "pw123",
 		"useProxy":       false,
 		"minIntervalSec": "0",
@@ -91,17 +118,31 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 	})
 
 	gp := NewGyingProvider(db, nil, nil)
+	gp.powMinWait = 0
+	gp.reqDelayLo = 0
+	gp.reqDelayHi = 0
 	cands, err := gp.Search(context.Background(), SearchQuery{Keyword: "沙丘", Limit: 5})
 	if err != nil {
 		t.Fatalf("gying Search failed: %v", err)
 	}
 	if len(cands) != 3 {
-		t.Fatalf("expected 3 supported candidates (123, guangya, magnet), got %d: %+v", len(cands), cands)
+		t.Fatalf("expected 3 supported candidates (123, guangya, magnet k=0), got %d: %+v", len(cands), cands)
 	}
 	if loginCalls.Load() != 1 {
 		t.Fatalf("expected 1 login call, got %d", loginCalls.Load())
 	}
-	// Verify cookie persisted back to ext_src_gying plugin config.
+	if !sawTabPan.Load() || !sawTabBT.Load() {
+		t.Fatalf("expected both tab=pan and tab=bt requested, got pan=%v bt=%v", sawTabPan.Load(), sawTabBT.Load())
+	}
+	var gotSeeds int
+	for _, c := range cands {
+		if c.Kind == "magnet" {
+			gotSeeds = c.Seeds
+		}
+	}
+	if gotSeeds != 42 {
+		t.Fatalf("expected magnet seeds=42 from downlist.list.e, got %d", gotSeeds)
+	}
 	plugs, _ := db.ListPlugins()
 	var savedCookie string
 	for _, pl := range plugs {
@@ -113,7 +154,6 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 		t.Fatalf("expected PHPSESSID persisted to plugin config, got %q", savedCookie)
 	}
 
-	// Verify 429 trips circuit breaker.
 	gp.ResetSession()
 	hits429.Store(true)
 	_, err = gp.Search(context.Background(), SearchQuery{Keyword: "另一部", Limit: 5})
@@ -126,7 +166,7 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 	}
 }
 
-func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
+func TestGyingRemotePowJSONRefreshAndMode1Search(t *testing.T) {
 	mod := big.NewInt(97)
 	expectedY := big.NewInt(5)
 	for i := 0; i < 3; i++ {
@@ -135,8 +175,8 @@ func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
 	}
 	wantYHex := expectedY.Text(16)
 
-	var sawXPowID, sawSubmitID atomic.Bool
-	var sawSearchV2 atomic.Bool
+	var sawXPowID, sawSubmitID, sawSearchMode1, sawDetailPage atomic.Bool
+	var apiHitCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/" && r.Method == http.MethodGet:
@@ -145,8 +185,18 @@ func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
 				_, _ = w.Write([]byte(`<script src="/static/cache/js/pow.core-3b9f6d3f.js"></script><script>window.powChallengeId="cid_page_1";</script>`))
 				return
 			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<html>home ok</html>`))
+			w.Header().Set("Content-Type", "text/html")
+			if c, err := r.Cookie("PHPSESSID"); err == nil && c.Value == "sess_v2" {
+				_, _ = w.Write([]byte(`<script>_obj.header = {"u": {"uid": 2}};</script>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<script>_obj.header = {"u": null};</script>`))
+		case r.URL.Path == "/user/login" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html>login page</html>`))
+		case r.URL.Path == "/user/login" && r.Method == http.MethodPost:
+			http.SetCookie(w, &http.Cookie{Name: "PHPSESSID", Value: "sess_v2", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "msg": "ok"})
 		case r.URL.Path == "/res/pow" && r.Method == http.MethodGet:
 			if r.Header.Get("X-Pow-Id") == "cid_page_1" {
 				sawXPowID.Store(true)
@@ -167,29 +217,41 @@ func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
 			}
 			http.SetCookie(w, &http.Cookie{Name: "browser_verified", Value: "1", Path: "/"})
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "challenge_id": "cid_api_2"})
-		case r.URL.Path == "/user/login" && r.Method == http.MethodPost:
-			http.SetCookie(w, &http.Cookie{Name: "PHPSESSID", Value: "sess_v2", Path: "/"})
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "msg": "ok"})
 		case r.URL.Path == "/search" && r.Method == http.MethodGet:
-			if r.URL.Query().Get("q") == "喜人奇妙夜" && r.URL.Query().Get("type") == "0" && r.URL.Query().Get("mode") == "2" {
-				sawSearchV2.Store(true)
-			}
-			if c, err := r.Cookie("PHPSESSID"); err != nil || c.Value != "sess_v2" {
-				w.WriteHeader(http.StatusForbidden)
-				return
+			if r.URL.Query().Get("q") == "喜人奇妙夜" && r.URL.Query().Get("mode") == "1" {
+				sawSearchMode1.Store(true)
 			}
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = w.Write([]byte(`<script>_obj.search = {"q":"喜人奇妙夜","l":{"title":["喜人奇妙夜"],"year":[2024],"d":["tv"],"i":["x1"]}};</script>`))
-		case r.URL.Path == "/res/downurl/tv/x1":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 200,
-				"panlist": map[string]any{
-					"name": []string{"喜人奇妙夜 123盘"},
-					"p":    []string{"ab12"},
-					"url":  []string{"https://www.123pan.com/s/xiren-123"},
-					"type": []int{6},
-				},
-			})
+			_, _ = w.Write([]byte(`<script>_obj.header = {"u": {"uid": 2}};_obj.search = {"q":"喜人奇妙夜","l":{"title":["喜人奇妙夜"],"year":[2024],"d":["tv"],"i":["x1a"]}};</script>`))
+		case r.URL.Path == "/tv/x1a" && r.Method == http.MethodGet:
+			sawDetailPage.Store(true)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<script>_obj.header = {"u": {"uid": 2}};</script>`))
+		case r.URL.Path == "/res/downurl/tv/x1a":
+			if apiHitCount.Add(1) == 1 {
+				// Simulate XHR {"refresh":1} PoW trigger aligned with hgeme_search.py
+				_ = json.NewEncoder(w).Encode(map[string]any{"refresh": 1})
+				return
+			}
+			switch r.URL.Query().Get("tab") {
+			case "pan":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 200,
+					"panlist": map[string]any{
+						"name": []string{"喜人奇妙夜 123盘"},
+						"p":    []string{"ab12"},
+						"url":  []string{"https://www.123pan.com/s/xiren-123"},
+						"type": []int{6},
+					},
+				})
+			case "bt":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":     200,
+					"downlist": map[string]any{"list": map[string]any{}},
+				})
+			default:
+				_, _ = w.Write([]byte("0"))
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -197,9 +259,11 @@ func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
 	defer srv.Close()
 
 	db := openTestSubDB(t)
-	// First verify missing credentials: DirectTest=true returns clear error, DirectTest=false returns nil,nil.
 	gp := NewGyingProvider(db, nil, nil)
 	gp.powMinWait = 0
+	gp.reqDelayLo = 0
+	gp.reqDelayHi = 0
+
 	if cands, err := gp.Search(context.Background(), SearchQuery{Keyword: "喜人奇妙夜", DirectTest: false}); err != nil || len(cands) != 0 {
 		t.Fatalf("expected silent nil,nil without creds in background search, got cands=%d err=%v", len(cands), err)
 	}
@@ -207,10 +271,9 @@ func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
 		t.Fatalf("expected explicit login-required error on DirectTest, got %v", err)
 	}
 
-	// Now configure credentials and verify v2 remote PoW + /search endpoint.
 	_ = db.SavePlugin("ext_src_gying", true, map[string]any{
 		"baseUrl":        srv.URL,
-		"username":       "u2",
+		"username":       "u2@qq.com",
 		"password":       "p2",
 		"useProxy":       false,
 		"minIntervalSec": "0",
@@ -223,7 +286,19 @@ func TestGyingRemotePowV2LoginAndDirectTestError(t *testing.T) {
 	if len(cands) != 1 || cands[0].Kind != "share_123" {
 		t.Fatalf("unexpected v2 candidates: %+v", cands)
 	}
-	if !sawXPowID.Load() || !sawSubmitID.Load() || !sawSearchV2.Load() {
-		t.Fatalf("missing v2 protocol assertions: xPowId=%v submitId=%v searchV2=%v", sawXPowID.Load(), sawSubmitID.Load(), sawSearchV2.Load())
+	if !sawXPowID.Load() || !sawSubmitID.Load() || !sawSearchMode1.Load() || !sawDetailPage.Load() || apiHitCount.Load() < 2 {
+		t.Fatalf("missing protocol assertions: xPowId=%v submitId=%v mode1=%v detailPage=%v apiHits=%d",
+			sawXPowID.Load(), sawSubmitID.Load(), sawSearchMode1.Load(), sawDetailPage.Load(), apiHitCount.Load())
+	}
+}
+
+func TestGyingLoginEmailSuffixFallback(t *testing.T) {
+	cands := gyingLoginUsernameCandidates("123456")
+	if len(cands) < 2 || cands[0] != "123456" || cands[1] != "123456@qq.com" {
+		t.Fatalf("unexpected username candidates: %v", cands)
+	}
+	decoded := gyingLoginUsernameCandidates("123456%40qq.com")
+	if len(decoded) != 1 || decoded[0] != "123456@qq.com" {
+		t.Fatalf("unexpected decoded email candidates: %v", decoded)
 	}
 }
