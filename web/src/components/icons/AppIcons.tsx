@@ -20,7 +20,6 @@ import {
   IconCloudDataConnection as TCloudDataConnection,
   IconCloudDownload as TCloudDownload,
   IconCloudUpload as TCloudUpload,
-  IconCompass as TCompass,
   IconCopy as TCopy,
   IconCornerDownRight as TCornerDownRight,
   IconCursorText as TCursorText,
@@ -39,6 +38,7 @@ import {
   IconFilter as TFilter,
   IconFolder as TFolder,
   IconFolderFilled as TFolderFilled,
+  IconGlobe as TGlobe,
   IconHomeFilled as THomeFilled,
   IconHourglass as THourglass,
   IconInfoCircle as TInfoCircle,
@@ -61,6 +61,7 @@ import {
   IconRefresh as TRefresh,
   IconRotate as TRotate,
   IconRoute as TRoute,
+  IconRss as TRss,
   IconSearch as TSearch,
   IconServer as TServer,
   IconSettings as TSettings,
@@ -155,7 +156,8 @@ export const IconVideoFile = makeTabler(TMovie)
 export const IconSubtitle = makeTabler(TSubtitles)
 export const IconWorldSearch = makeTabler(TWorldSearch)
 export const IconMagnet = makeTabler(TMagnet)
-export const IconCompass = makeTabler(TCompass)
+export const IconGlobe = makeTabler(TGlobe)
+export const IconRss = makeTabler(TRss)
 export const IconSparkles = makeTabler(TSparkles)
 
 /* Workflow Nodes & Built-in Plugins (zero AI clipart) */

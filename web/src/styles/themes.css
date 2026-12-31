@@ -50,7 +50,7 @@
 
   --track-bg: #EEF4FA;
   --track-line: #D4E4F2;
-  --track-beam: #55B7F5;
+  --media-preview-bg: linear-gradient(180deg, #1E293B 0%, #0F172A 55%, #000000 100%);
 }
 
 /* Morandi — 莫兰迪 · 雾杉 */
@@ -93,7 +93,7 @@
 
   --track-bg: #F3F0EA;
   --track-line: #D7D1C6;
-  --track-beam: #68879A;
+  --media-preview-bg: linear-gradient(180deg, #2A2E33 0%, #171A1D 55%, #08090A 100%);
 }
 
 /* Chinese Traditional — 中式 · 天青月白 */
@@ -136,7 +136,7 @@
 
   --track-bg: #F2F4EE;
   --track-line: #CFD7CD;
-  --track-beam: #4A8EA6;
+  --media-preview-bg: linear-gradient(180deg, #1D2D31 0%, #101A1D 55%, #05090A 100%);
 }
 
 /* Dark — 深空墨砚 */
@@ -180,5 +180,5 @@
 
   --track-bg: #111824;
   --track-line: #273449;
-  --track-beam: #6EC1FF;
+  --media-preview-bg: linear-gradient(180deg, #182234 0%, #0D1422 55%, #03060B 100%);
 }

@@ -7,8 +7,6 @@
 :root {
   /* Emil Kowalski motion tokens */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 @layer base {
@@ -93,13 +91,7 @@
   }
 }
 
-/* Fixed workflow & storage modal geometry on desktop (0px jump), flexible on mobile */
-.modal-task-frame {
-  width: min(860px, calc(100vw - 24px)) !important;
-  max-width: min(860px, calc(100vw - 24px)) !important;
-  height: auto !important;
-  max-height: calc(100dvh - 28px) !important;
-}
+/* Fixed storage modal geometry on desktop (0px jump), flexible on mobile */
 .modal-storage-frame {
   width: min(660px, calc(100vw - 24px)) !important;
   max-width: min(660px, calc(100vw - 24px)) !important;
@@ -107,9 +99,6 @@
   max-height: calc(100dvh - 28px) !important;
 }
 @media (min-width: 640px) {
-  .modal-task-frame {
-    height: min(680px, calc(100dvh - 28px)) !important;
-  }
   .modal-storage-frame {
     height: min(532px, calc(100dvh - 32px)) !important;
   }
@@ -123,15 +112,6 @@
     overflow: hidden;
     border-radius: 99px;
     background: var(--track-line);
-  }
-  .flow-beam {
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 38%;
-    border-radius: 99px;
-    background: linear-gradient(90deg, transparent, var(--track-beam), transparent);
-    animation: flowBeam 1.65s linear infinite;
-    will-change: transform;
   }
   .progress-indeterminate-bar {
     position: absolute;
@@ -156,10 +136,6 @@
   from { opacity: 0; transform: translate(-50%, -48.5%) scale(0.96); }
   to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 }
-@keyframes sheetSlide {
-  from { transform: translateX(100%); }
-  to { transform: translateX(0); }
-}
 @keyframes selectPop {
   from { opacity: 0; transform: scale(0.96); }
   to { opacity: 1; transform: scale(1); }
@@ -171,7 +147,6 @@
 
 .anim-overlay { animation: modalFade 200ms var(--ease-out); }
 .anim-dialog { animation: modalPop 220ms var(--ease-out); }
-.anim-sheet { animation: sheetSlide 340ms var(--ease-drawer); }
 .anim-popover {
   transform-origin: var(--radix-select-content-transform-origin, top center);
   animation: selectPop 170ms var(--ease-out);
@@ -193,10 +168,10 @@
 
 /* Reduced motion: keep gentle opacity cues, drop movement */
 @media (prefers-reduced-motion: reduce) {
-  .anim-dialog, .anim-sheet, .anim-popover, .anim-acc {
+  .anim-dialog, .anim-popover, .anim-acc {
     animation: cardFadeOnly 150ms ease;
   }
-  .flow-beam, .progress-indeterminate-bar {
+  .progress-indeterminate-bar {
     animation: none;
     width: 100%;
     opacity: 0.6;

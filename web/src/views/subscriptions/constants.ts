@@ -1,10 +1,63 @@
 import type { BuiltinRuleSpecItem, DefaultSubscribeConfig, SubscriptionItem } from '@/lib/api'
 
+export const BUILTIN_MEDIA_TYPES = ['tv', 'anime', 'variety', 'movie', 'adult', 'other'] as const
+type BuiltinMediaType = (typeof BUILTIN_MEDIA_TYPES)[number]
+
 export const MEDIA_TYPE_LABEL: Record<string, string> = {
   tv: '剧集',
   anime: '番剧',
   variety: '综艺',
   movie: '电影',
+  adult: '成人影片',
+  other: '其他',
+}
+
+export function isBuiltinMediaType(mt: string): mt is BuiltinMediaType {
+  return (BUILTIN_MEDIA_TYPES as readonly string[]).includes(mt)
+}
+
+export function isSingleVideoMediaType(mt: string): boolean {
+  const k = (mt || '').trim().toLowerCase()
+  return k === 'movie' || k === 'adult'
+}
+
+export function getMediaTypeLabel(
+  mt: string,
+  defaultConfigs?: Record<string, DefaultSubscribeConfig>,
+): string {
+  const k = (mt || '').trim().toLowerCase()
+  if (MEDIA_TYPE_LABEL[k]) return MEDIA_TYPE_LABEL[k]
+  const customLabel = defaultConfigs?.[k]?.label?.trim()
+  if (customLabel) return customLabel
+  return mt || '剧集'
+}
+
+export function getMediaTypeOptions(
+  defaultConfigs?: Record<string, DefaultSubscribeConfig>,
+  includeAll?: { value: string; label: string },
+): Array<{ value: string; label: string }> {
+  const opts: Array<{ value: string; label: string }> = includeAll ? [includeAll] : []
+  for (const mt of BUILTIN_MEDIA_TYPES) {
+    opts.push({ value: mt, label: MEDIA_TYPE_LABEL[mt] })
+  }
+  if (defaultConfigs) {
+    const customKeys = Object.keys(defaultConfigs)
+      .filter(k => !isBuiltinMediaType(k) && /^custom_[a-z0-9][a-z0-9_-]{0,39}$/.test(k))
+      .sort()
+    for (const k of customKeys) {
+      opts.push({ value: k, label: defaultConfigs[k]?.label?.trim() || k })
+    }
+  }
+  return opts
+}
+
+export function makeCustomMediaTypeKey(existingKeys: Iterable<string>): string {
+  const taken = new Set(existingKeys)
+  const base = `custom_${Date.now().toString(36)}`
+  if (!taken.has(base)) return base
+  let i = 1
+  while (taken.has(`${base}_${i}`)) i++
+  return `${base}_${i}`
 }
 
 export const ROUTING_LABEL: Record<string, string> = {
@@ -34,13 +87,9 @@ export const ORIGIN_LABEL: Record<string, string> = {
   tg: 'Telegram频道',
   gying: '观影',
   hgeme: '观影',
-  aipan: '爱盘',
-  jikepan: '即刻盘',
-  pansearch: 'PanSearch',
-  hunhepan: '混合盘',
   btbtlb: '两个BT',
   seedhub: 'SeedHub',
-  erxiao: '二小影视',
+  aipan: '爱盘',
   nyaa: 'Nyaa 动漫',
 }
 
@@ -166,10 +215,9 @@ export function parseLocalDateSafe(raw?: string): Date | null {
   return Number.isNaN(d.getTime()) ? null : d
 }
 
-export function posterProxyUrl(raw?: string, backendOnline = true): string {
+export function posterProxyUrl(raw?: string): string {
   const s = (raw || '').trim()
   if (!s) return ''
-  if (!backendOnline) return s
   try {
     const u = new URL(s)
     const host = u.hostname.toLowerCase()
@@ -195,7 +243,7 @@ export function computeSubProgress(s: SubscriptionItem): {
 } {
   const start = Math.max(1, s.startEpisode || 1)
   const rawTotal = s.totalEpisode || 0
-  if (s.mediaType === 'movie') {
+  if (isSingleVideoMediaType(s.mediaType)) {
     const done = s.status === 'completed' || s.windowState === 'COMPLETED' || (s.currentPriority || 0) > 0 ? 1 : 0
     return { total: 1, done, lack: 1 - done, pct: done * 100, hasRange: true }
   }
@@ -301,16 +349,29 @@ export function makeEmptySubForm(defaultStorageId: string): SubFormState {
   }
 }
 
+export const DEFAULT_DST_PATH_BY_TYPE: Record<string, string> = {
+  tv: '/nas/剧集',
+  anime: '/nas/番剧',
+  variety: '/nas/综艺',
+  movie: '/nas/电影',
+  adult: '/nas/成人影片',
+  other: '/nas/其他',
+}
+
 export function applyDefaultConfigToForm(
   base: SubFormState,
   cfg?: DefaultSubscribeConfig,
   mediaType?: string,
 ): SubFormState {
+  const customDir = cfg?.label?.trim() ? `/nas/${cfg.label.trim()}` : ''
+  const fallbackDstPath = mediaType
+    ? DEFAULT_DST_PATH_BY_TYPE[mediaType] || customDir || base.primaryDstPath
+    : base.primaryDstPath
   return {
     ...base,
     ...(mediaType ? { mediaType } : {}),
     primaryStorageId: cfg?.primaryStorageId || base.primaryStorageId,
-    primaryDstPath: cfg?.primaryDstPath || base.primaryDstPath,
+    primaryDstPath: cfg?.primaryDstPath || fallbackDstPath,
     secondaryStorageId: cfg?.secondaryStorageId || '',
     secondaryDstPath: cfg?.secondaryDstPath || '',
     routingPolicy: cfg?.routingPolicy || 'prefer_primary',
@@ -333,7 +394,7 @@ export function applyDefaultConfigToForm(
   }
 }
 
-export function isCloudStorage(s: { type?: string }): boolean {
+function isCloudStorage(s: { type?: string }): boolean {
   const t = (s.type || '').trim().toLowerCase()
   return Boolean(t && !t.startsWith('local'))
 }

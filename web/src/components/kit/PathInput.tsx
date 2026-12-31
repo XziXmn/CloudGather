@@ -11,7 +11,6 @@ import {
   IconRefresh,
   IconSparkles,
 } from '@/components/icons/AppIcons'
-import { useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import {
   buildPathPredictions,
@@ -29,11 +28,12 @@ import {
 } from '@/lib/pathPredict'
 import { cn } from '@/lib/utils'
 
-const DEMO_DIRS = ['电影', '剧集', '番剧', '纪录片']
-
-export interface KPathInputProps {
+interface KPathInputProps {
+  id?: string
   value: string
   onChange: (nextPath: string) => void
+  onBlur?: (currentValue: string) => void
+  onCommit?: (committedValue: string) => void
   storageId?: string
   mode?: 'dir' | 'file'
   relativeTo?: string
@@ -48,25 +48,54 @@ export interface KPathInputProps {
   'aria-label'?: string
 }
 
-export function KPathInput({
-  value,
-  onChange,
-  storageId,
-  mode = 'dir',
-  relativeTo,
-  scene,
-  mediaContext,
-  extraHints,
-  allowCreateDir,
-  placeholder,
-  disabled,
-  className,
-  autoFocus,
-  'aria-label': ariaLabel,
-}: KPathInputProps) {
-  const { backendOnline } = useApp()
-  const inputRef = useRef<HTMLInputElement>(null)
+export const KPathInput = React.forwardRef<HTMLInputElement, KPathInputProps>(function KPathInput(
+  {
+    id,
+    value,
+    onChange,
+    onBlur,
+    onCommit,
+    storageId,
+    mode = 'dir',
+    relativeTo,
+    scene,
+    mediaContext,
+    extraHints,
+    allowCreateDir,
+    placeholder,
+    disabled,
+    className,
+    autoFocus,
+    'aria-label': ariaLabel,
+  },
+  forwardedRef,
+) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const listboxId = React.useId()
+  const setInputRefs = useCallback(
+    (el: HTMLInputElement | null) => {
+      inputRef.current = el
+      if (typeof forwardedRef === 'function') forwardedRef(el)
+      else if (forwardedRef) (forwardedRef as React.MutableRefObject<HTMLInputElement | null>).current = el
+    },
+    [forwardedRef],
+  )
   const reqSeqRef = useRef(0)
+  const mkdirBusyRef = useRef(false)
+  const mountedRef = useRef(true)
+  const storageIdRef = useRef(storageId)
+  storageIdRef.current = storageId
+  const valueRef = useRef(value)
+  valueRef.current = value
+  const wasOpenRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      reqSeqRef.current += 1
+    }
+  }, [])
 
   const [open, setOpen] = useState(false)
   const [browseDir, setBrowseDir] = useState(() => (relativeTo ? normalizeSlashPath(relativeTo) : '/'))
@@ -102,28 +131,17 @@ export function KPathInput({
 
   const loadDirectory = useCallback(async (targetDir: string, force = false) => {
     if (!canBrowseStorage || !storageId) return
-    if (!backendOnline) {
-      const demoEntries: PathDirEntry[] = DEMO_DIRS.map(name => ({
-        name,
-        path: joinSlashPath(targetDir, name),
-        isDir: true,
-      }))
-      setEntries(demoEntries)
-      setRootDirs(DEMO_DIRS)
-      setError('')
-      return
-    }
     const seq = ++reqSeqRef.current
     setLoading(true)
     setError('')
     try {
       const res = await resolveNearestExistingDir(storageId, targetDir, force)
-      if (reqSeqRef.current !== seq) return
+      if (!mountedRef.current || reqSeqRef.current !== seq) return
       setBrowseDir(res.resolvedDir)
       setEntries(res.entries)
       setRootDirs(res.rootDirs)
     } catch (e: any) {
-      if (reqSeqRef.current !== seq) return
+      if (!mountedRef.current || reqSeqRef.current !== seq) return
       const msg = String(e?.message || '')
       const isMissing = /not find|no such file|not exist|不存在|enoent/i.test(msg)
       const normTarget = normalizeSlashPath(targetDir)
@@ -139,9 +157,9 @@ export function KPathInput({
       setEntries([])
       setError(msg || '读取目录失败')
     } finally {
-      if (reqSeqRef.current === seq) setLoading(false)
+      if (mountedRef.current && reqSeqRef.current === seq) setLoading(false)
     }
-  }, [canBrowseStorage, storageId, backendOnline])
+  }, [canBrowseStorage, storageId])
 
   // Resolve target path from '/' downward on open so smart predictions get real root prefixes without 400 probes
   useEffect(() => {
@@ -186,16 +204,19 @@ export function KPathInput({
   const commitPath = useCallback(
     (nextVal: string, closeAfter = true) => {
       const cleaned = nextVal
+      valueRef.current = cleaned
       onChange(cleaned)
       if (cleaned.trim()) {
         recordRecentPath(storageId || '__global__', cleaned)
       }
       if (closeAfter) {
+        wasOpenRef.current = false
         setOpen(false)
         setActiveIdx(-1)
+        onCommit?.(cleaned)
       }
     },
-    [onChange, storageId],
+    [onChange, onCommit, storageId],
   )
 
   const drillInto = useCallback(
@@ -283,30 +304,45 @@ export function KPathInput({
     }
   }
 
+  const openRef = useRef(open)
+  openRef.current = open
+  const browseDirRef = useRef(browseDir)
+  browseDirRef.current = browseDir
+
   const handleCreateDir = async () => {
+    if (mkdirBusyRef.current) return
     const nm = newDirName.trim()
-    if (!nm || !storageId) return
+    const targetSid = storageId
+    const parentDir = browseDir
+    if (!nm || !targetSid) return
     if (nm === '.' || nm === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(nm)) {
       toast.error('目录名称不能包含非法字符或 ..')
       return
     }
-    const target = joinSlashPath(browseDir, nm)
+    const target = joinSlashPath(parentDir, nm)
+    mkdirBusyRef.current = true
     setMkdirBusy(true)
     try {
-      if (backendOnline) {
-        await api.mkdir(storageId, target)
-        invalidateDirCache(storageId, browseDir)
-      }
+      await api.mkdir(targetSid, target)
+      invalidateDirCache(targetSid, parentDir)
+      if (!mountedRef.current || storageIdRef.current !== targetSid) return
       setNewDirName('')
       setCreating(false)
       toast.success(`已创建目录 ${target}`)
-      drillInto(target)
+      if (openRef.current && browseDirRef.current === parentDir) {
+        drillInto(target)
+      }
     } catch (e: any) {
-      toast.error(e?.message || '创建目录失败')
+      if (mountedRef.current && storageIdRef.current === targetSid) {
+        toast.error(e?.message || '创建目录失败')
+      }
     } finally {
-      setMkdirBusy(false)
+      mkdirBusyRef.current = false
+      if (mountedRef.current) setMkdirBusy(false)
     }
   }
+
+  const hasContent = canBrowseStorage || predictions.length > 0
 
   const relSegs = useMemo(() => {
     if (effectiveBase === '/') return browseDir.split('/').filter(Boolean)
@@ -317,21 +353,39 @@ export function KPathInput({
 
   const canGoUp = normalizeSlashPath(browseDir) !== effectiveBase
 
+  useEffect(() => {
+    wasOpenRef.current = open
+  }, [open])
+
   return (
     <PopoverPrimitive.Root
-      open={open && !disabled}
+      open={open && !disabled && hasContent}
       onOpenChange={v => {
-        if (!v) setOpen(false)
+        if (!v) {
+          const prevOpen = wasOpenRef.current
+          wasOpenRef.current = false
+          setOpen(false)
+          setCreating(false)
+          setNewDirName('')
+          if (prevOpen && document.activeElement !== inputRef.current) {
+            onBlur?.(valueRef.current)
+          }
+        }
       }}
       modal={false}
     >
       <PopoverPrimitive.Anchor asChild>
         <div className="relative w-full">
           <input
-            ref={inputRef}
+            ref={setInputRefs}
+            id={id}
             type="text"
             autoFocus={autoFocus}
             disabled={disabled}
+            role="combobox"
+            aria-expanded={open && !disabled && hasContent}
+            aria-controls={listboxId}
+            aria-autocomplete="list"
             aria-label={ariaLabel}
             autoComplete="off"
             value={value}
@@ -344,15 +398,18 @@ export function KPathInput({
               if (next && (inputRef.current?.parentElement?.contains(next) || next.closest?.('[data-path-popover]'))) {
                 return
               }
+              wasOpenRef.current = false
               setOpen(false)
               setCreating(false)
+              onBlur?.(e.currentTarget.value)
             }}
             onKeyDown={handleKeyDown}
             className={cn(
-              'flex h-9 w-full rounded-lg border border-input bg-card pl-3 pr-8 text-[13.5px] text-foreground placeholder:text-muted-foreground/80 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
+              'flex h-9 w-full rounded-[10px] border border-input bg-card pl-3 pr-8 text-[13.5px] text-foreground placeholder:text-muted-foreground/80 transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:bg-muted disabled:opacity-60',
               className,
             )}
           />
+          {hasContent && (
           <button
             type="button"
             tabIndex={-1}
@@ -368,11 +425,13 @@ export function KPathInput({
           >
             <IconChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-150', open && 'rotate-180 primary-text')} />
           </button>
+          )}
         </div>
       </PopoverPrimitive.Anchor>
 
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
+          id={listboxId}
           data-path-popover="true"
           align="start"
           sideOffset={6}
@@ -396,7 +455,7 @@ export function KPathInput({
             setCreating(false)
           }}
           onWheel={e => e.stopPropagation()}
-          className="pointer-events-auto z-[200] flex max-h-[380px] w-[max(var(--radix-popover-trigger-width),420px)] max-w-[min(540px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+          className="pointer-events-auto z-[200] flex max-h-[min(380px,var(--radix-popover-content-available-height,380px))] w-[max(var(--radix-popover-trigger-width),420px)] max-w-[min(540px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
         >
           {/* Predictions section */}
           {predictions.length > 0 && (
@@ -467,6 +526,7 @@ export function KPathInput({
                     <button
                       type="button"
                       title="返回上一级"
+                      aria-label="返回上一级"
                       onMouseDown={e => e.preventDefault()}
                       onClick={goParent}
                       className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -477,6 +537,7 @@ export function KPathInput({
                   <button
                     type="button"
                     title="刷新目录"
+                    aria-label="刷新目录"
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => void loadDirectory(browseDir, true)}
                     className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -487,6 +548,7 @@ export function KPathInput({
                     <button
                       type="button"
                       title="新建子目录"
+                      aria-label="新建子目录"
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => setCreating(v => !v)}
                       className="grid h-6 w-6 place-items-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -502,6 +564,7 @@ export function KPathInput({
                   <input
                     type="text"
                     autoFocus
+                    aria-label="新子目录名称"
                     value={newDirName}
                     onChange={e => setNewDirName(e.target.value)}
                     onKeyDown={e => {
@@ -579,7 +642,7 @@ export function KPathInput({
                         className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
                         {ent.isDir ? (
-                          <IconFolderFilled className="h-4 w-4 shrink-0 text-[hsl(var(--primary))]" />
+                          <IconFolderFilled className="h-4 w-4 shrink-0 primary-text" />
                         ) : (
                           <IconFileText className="h-4 w-4 shrink-0 text-muted-foreground" />
                         )}
@@ -590,7 +653,7 @@ export function KPathInput({
                           type="button"
                           onMouseDown={e => e.preventDefault()}
                           onClick={() => commitPath(chosenPath, true)}
-                          className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-primary-soft hover:primary-text"
+                          className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-primary-soft hover:text-[var(--primary-text)]"
                         >
                           选定
                         </button>
@@ -621,4 +684,5 @@ export function KPathInput({
       </PopoverPrimitive.Portal>
     </PopoverPrimitive.Root>
   )
-}
+})
+KPathInput.displayName = 'KPathInput'

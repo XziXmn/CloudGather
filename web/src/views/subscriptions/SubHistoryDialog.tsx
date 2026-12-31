@@ -2,18 +2,18 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { IconVideoFile, IconRefresh, IconSearch, IconTrash } from '@/components/icons/AppIcons'
 import { ConfirmModal, KButton, KDialog, KInput, KTabs } from '@/components/kit/KitPrimitives'
-import { api, type SubscriptionHistoryItem } from '@/lib/api'
-import { MEDIA_TYPE_LABEL, fmtShortTime, posterProxyUrl } from './constants'
+import { api, type DefaultSubscribeConfig, type SubscriptionHistoryItem } from '@/lib/api'
+import { fmtShortTime, getMediaTypeLabel, getMediaTypeOptions, isSingleVideoMediaType, posterProxyUrl } from './constants'
 
 export function SubHistoryDialog({
   open,
   onOpenChange,
-  backendOnline,
+  defaultConfigs,
   onResubscribed,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
-  backendOnline: boolean
+  defaultConfigs?: Record<string, DefaultSubscribeConfig>
   onResubscribed: () => Promise<void> | void
 }) {
   const [mediaType, setMediaType] = useState('all')
@@ -25,9 +25,19 @@ export function SubHistoryDialog({
   const [brokenIds, setBrokenIds] = useState<Set<string>>(new Set())
   const [deleteTarget, setDeleteTarget] = useState<SubscriptionHistoryItem | null>(null)
   const reqRef = useRef(0)
+  const busyIdsRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
 
-  const addBusy = (id: string) => setBusyIds(prev => new Set(prev).add(id))
-  const delBusy = (id: string) => setBusyIds(prev => { const n = new Set(prev); n.delete(id); return n })
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      reqRef.current += 1
+    }
+  }, [])
+
+  const addBusy = (id: string) => { busyIdsRef.current.add(id); setBusyIds(prev => new Set(prev).add(id)) }
+  const delBusy = (id: string) => { busyIdsRef.current.delete(id); if (mountedRef.current) setBusyIds(prev => { const n = new Set(prev); n.delete(id); return n }) }
   const anyBusy = busyIds.size > 0
 
   useEffect(() => {
@@ -38,6 +48,7 @@ export function SubHistoryDialog({
   useEffect(() => {
     if (!open) {
       reqRef.current += 1
+      setLoading(false)
       setDeleteTarget(null)
       setQ('')
       setDebouncedQ('')
@@ -47,23 +58,19 @@ export function SubHistoryDialog({
   }, [open])
 
   const load = useCallback(async () => {
-    if (!backendOnline) {
-      setItems([])
-      return
-    }
     const reqId = ++reqRef.current
     setLoading(true)
     try {
       const res = await api.listSubscriptionHistory(mediaType, debouncedQ, 60, 0)
-      if (reqRef.current !== reqId) return
+      if (!mountedRef.current || reqRef.current !== reqId) return
       setItems(res)
     } catch (e: any) {
-      if (reqRef.current !== reqId) return
+      if (!mountedRef.current || reqRef.current !== reqId) return
       toast.error(`读取订阅历史失败：${e.message}`)
     } finally {
-      if (reqRef.current === reqId) setLoading(false)
+      if (mountedRef.current && reqRef.current === reqId) setLoading(false)
     }
-  }, [backendOnline, mediaType, debouncedQ])
+  }, [mediaType, debouncedQ])
 
   useEffect(() => {
     if (open) void load()
@@ -78,7 +85,7 @@ export function SubHistoryDialog({
         className="!w-[min(780px,calc(100vw-24px))] sm:h-[min(640px,calc(100vh-48px))]"
         footer={
           <>
-            <span className="text-[12px] text-muted-foreground num">共 {items.length} 条记录</span>
+            <span className="text-[12px] text-muted-foreground num">{items.length >= 60 ? '最近 60 条记录' : `共 ${items.length} 条记录`}</span>
             <KButton variant="primary" disabled={anyBusy} onClick={() => onOpenChange(false)}>关闭</KButton>
           </>
         }
@@ -88,20 +95,14 @@ export function SubHistoryDialog({
             <div className="max-w-full overflow-x-auto pb-0.5">
               <KTabs
                 value={mediaType}
-                onValueChange={setMediaType}
+                onValueChange={v => { if (!anyBusy) setMediaType(v) }}
                 layoutId="sub-hist-type"
-                items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'tv', label: '剧集' },
-                  { value: 'anime', label: '番剧' },
-                  { value: 'variety', label: '综艺' },
-                  { value: 'movie', label: '电影' },
-                ]}
+                items={getMediaTypeOptions(defaultConfigs, { value: 'all', label: '全部' })}
               />
             </div>
             <div className="relative w-full sm:w-52">
               <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <KInput className="pl-8" placeholder="搜索剧名..." value={q} onChange={e => setQ(e.target.value)} />
+              <KInput aria-label="搜索历史剧名" disabled={anyBusy} className="pl-8" placeholder="搜索剧名..." value={q} onChange={e => setQ(e.target.value)} />
             </div>
           </div>
 
@@ -114,7 +115,7 @@ export function SubHistoryDialog({
               </div>
             ) : (
               items.map(h => {
-                const pUrl = brokenIds.has(h.id) ? '' : posterProxyUrl(h.posterUrl, backendOnline)
+                const pUrl = brokenIds.has(h.id) ? '' : posterProxyUrl(h.posterUrl)
                 return (
                   <div key={h.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3">
                     <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -133,8 +134,8 @@ export function SubHistoryDialog({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate text-[14px] font-medium text-foreground">{h.title}</span>
-                          {h.mediaType !== 'movie' && <span className="text-[11.5px] text-muted-foreground num">S{String(h.seasonNum || 1).padStart(2, '0')}</span>}
-                          <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{MEDIA_TYPE_LABEL[h.mediaType] || h.mediaType}</span>
+                          {!isSingleVideoMediaType(h.mediaType) && <span className="text-[11.5px] text-muted-foreground num">S{String(h.seasonNum || 1).padStart(2, '0')}</span>}
+                          <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{getMediaTypeLabel(h.mediaType, defaultConfigs)}</span>
                           {h.allowUpgrade && (
                             <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[11px] primary-text num">优先级 {h.finalPriority}</span>
                           )}
@@ -150,13 +151,15 @@ export function SubHistoryDialog({
                         size="sm"
                         disabled={busyIds.has(h.id)}
                         onClick={async () => {
+                          if (busyIdsRef.current.has(h.id)) return
                           addBusy(h.id)
                           try {
                             await api.resubscribeFromHistory(h.id)
+                            if (!mountedRef.current) return
                             toast.success(`已重新订阅「${h.title}」`)
                             await onResubscribed()
                           } catch (e: any) {
-                            toast.error(e.message)
+                            if (mountedRef.current) toast.error(e.message)
                           } finally {
                             delBusy(h.id)
                           }
@@ -189,18 +192,19 @@ export function SubHistoryDialog({
         desc="将永久删除该条历史归档快照，不会影响云盘内已落盘文件。"
         confirmText="确认删除"
         danger
-        onCancel={() => { if (!anyBusy) setDeleteTarget(null) }}
+        onCancel={() => { if (!deleteTarget || !busyIds.has(deleteTarget.id)) setDeleteTarget(null) }}
         onConfirm={async () => {
-          if (!deleteTarget) return
+          if (!deleteTarget || busyIdsRef.current.has(deleteTarget.id)) return
           const targetId = deleteTarget.id
           addBusy(targetId)
           try {
             await api.deleteSubscriptionHistory(targetId)
+            if (!mountedRef.current) return
             setItems(prev => prev.filter(x => x.id !== targetId))
             setDeleteTarget(null)
             toast.success('已删除历史记录')
           } catch (e: any) {
-            toast.error(e.message)
+            if (mountedRef.current) toast.error(e.message)
           } finally {
             delBusy(targetId)
           }

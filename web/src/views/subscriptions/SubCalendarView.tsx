@@ -1,9 +1,9 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { IconArrowLeft, IconArrowRight, IconCalendar } from '@/components/icons/AppIcons'
 import { KButton, KTabs, StatusText } from '@/components/kit/KitPrimitives'
-import type { SubscriptionItem } from '@/lib/api'
+import type { DefaultSubscribeConfig, SubscriptionItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { MEDIA_TYPE_LABEL, fmtShortTime, parseLocalDateSafe } from './constants'
+import { fmtShortTime, getMediaTypeLabel, getMediaTypeOptions, isSingleVideoMediaType, parseLocalDateSafe } from './constants'
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 
@@ -21,10 +21,12 @@ function renderSmallStatus(s: SubscriptionItem) {
 
 export function SubCalendarView({
   subscriptions,
+  defaultConfigs,
   storageName,
   onOpenDetail,
 }: {
   subscriptions: SubscriptionItem[]
+  defaultConfigs?: Record<string, DefaultSubscribeConfig>
   storageName: (id: string) => string
   onOpenDetail: (s: SubscriptionItem, tab: 'episodes') => void
 }) {
@@ -36,6 +38,12 @@ export function SubCalendarView({
   const [typeFilter, setTypeFilter] = useState('all')
   const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set())
   const [selectedMobileDay, setSelectedMobileDay] = useState<string>('')
+  const typeOptions = useMemo(() => getMediaTypeOptions(defaultConfigs, { value: 'all', label: '全部' }), [defaultConfigs])
+  useEffect(() => {
+    if (typeFilter !== 'all' && !typeOptions.some(opt => opt.value === typeFilter)) {
+      setTypeFilter('all')
+    }
+  }, [typeFilter, typeOptions])
 
   const airing = useMemo(
     () =>
@@ -101,21 +109,15 @@ export function SubCalendarView({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex max-w-full items-center gap-2 overflow-x-auto pb-0.5">
           <KTabs
             value={typeFilter}
             onValueChange={setTypeFilter}
             layoutId="sub-cal-type"
-            items={[
-              { value: 'all', label: '全部' },
-              { value: 'tv', label: '剧集' },
-              { value: 'anime', label: '番剧' },
-              { value: 'variety', label: '综艺' },
-              { value: 'movie', label: '电影' },
-            ]}
+            items={typeOptions}
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {mode === 'month' && (
             <div className="flex items-center gap-1">
               <KButton variant="outline" size="icon" className="h-8 w-8" aria-label="上个月" onClick={() => { setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1)); setSelectedMobileDay('') }}>
@@ -205,7 +207,9 @@ export function SubCalendarView({
                           )}
                         >
                           <span className="truncate font-medium">{s.title}</span>
-                          <span className="shrink-0 opacity-75 num">S{String(s.seasonNum || 1).padStart(2, '0')}</span>
+                          {!isSingleVideoMediaType(s.mediaType) && (
+                            <span className="shrink-0 opacity-75 num">S{String(s.seasonNum || 1).padStart(2, '0')}</span>
+                          )}
                         </button>
                       ))}
                       {items.length > 3 && (
@@ -238,9 +242,11 @@ export function SubCalendarView({
                     className="inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border border-border bg-subtle/55 px-2.5 py-1.5 text-[12px] text-foreground transition-colors hover:border-primary/50 hover:bg-primary-soft/50"
                   >
                     <span className="truncate font-medium">{s.title}</span>
-                    <span className="shrink-0 text-[11px] text-muted-foreground num">
-                      S{String(s.seasonNum || 1).padStart(2, '0')}
-                    </span>
+                    {!isSingleVideoMediaType(s.mediaType) && (
+                      <span className="shrink-0 text-[11px] text-muted-foreground num">
+                        S{String(s.seasonNum || 1).padStart(2, '0')}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -263,6 +269,8 @@ export function SubCalendarView({
                     <button
                       key={c.key}
                       type="button"
+                      aria-label={`${c.date.getMonth() + 1}月${c.date.getDate()}日${items.length > 0 ? `，${items.length} 条播出` : ''}`}
+                      aria-pressed={active}
                       onClick={() => setSelectedMobileDay(prev => (prev === c.key ? '' : c.key))}
                       className={cn(
                         'relative flex h-9 flex-col items-center justify-center rounded-lg text-[12px] num transition-colors',
@@ -326,7 +334,7 @@ export function SubCalendarView({
                   >
                     <div className="min-w-0">
                       <div className="truncate text-[14px] font-medium text-foreground">{s.title}</div>
-                      <div className="text-[11.5px] text-muted-foreground num">{fmtShortTime(s.nextCheckAt)} · {MEDIA_TYPE_LABEL[s.mediaType] || s.mediaType}</div>
+                      <div className="text-[11.5px] text-muted-foreground num">{fmtShortTime(s.nextCheckAt)} · {getMediaTypeLabel(s.mediaType, defaultConfigs)}</div>
                     </div>
                     {renderSmallStatus(s)}
                   </div>
@@ -355,10 +363,12 @@ export function SubCalendarView({
                 className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-subtle/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/45"
               >
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-[14.5px] font-medium text-foreground">{s.title}</span>
-                    <span className="text-[12px] text-muted-foreground num">S{String(s.seasonNum || 1).padStart(2, '0')}</span>
-                    <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{MEDIA_TYPE_LABEL[s.mediaType] || s.mediaType}</span>
+                    {!isSingleVideoMediaType(s.mediaType) && (
+                      <span className="text-[12px] text-muted-foreground num">S{String(s.seasonNum || 1).padStart(2, '0')}</span>
+                    )}
+                    <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground">{getMediaTypeLabel(s.mediaType, defaultConfigs)}</span>
                   </div>
                   <div className="mt-0.5 text-[12px] text-muted-foreground num">
                     下次检查：{fmtShortTime(s.nextCheckAt)} · {storageName(s.primaryStorageId)} {s.primaryDstPath}

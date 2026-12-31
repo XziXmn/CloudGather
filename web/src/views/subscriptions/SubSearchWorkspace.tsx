@@ -2,27 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   IconArrowLeft,
-  IconBolt,
-  IconCheck,
-  IconCloudDownload,
-  IconCopy,
-  IconEdit,
   IconLayoutGrid,
   IconList,
-  IconPlus,
-  IconRadar,
   IconRefresh,
-  IconSearch,
-  IconShare,
   IconWarning,
 } from '@/components/icons/AppIcons'
-import {
-  KButton,
-  KPathInput,
-  KProgress,
-  KSelect,
-  KTabs,
-} from '@/components/kit/KitPrimitives'
+import { KButton, KTabs } from '@/components/kit/KitPrimitives'
 import {
   api,
   type DefaultSubscribeConfig,
@@ -31,46 +16,25 @@ import {
   type SubscriptionItem,
 } from '@/lib/api'
 import { useApp, type StorageConn } from '@/data/store'
-import { cn, copyText } from '@/lib/utils'
+import { cn } from '@/lib/utils'
 import {
-  KIND_LABEL,
-  MEDIA_TYPE_LABEL,
+  DEFAULT_DST_PATH_BY_TYPE,
   ORIGIN_LABEL,
-  QUALITY_RANK_LABEL,
   applyDefaultConfigToForm,
   makeEmptySubForm,
-  posterProxyUrl,
   type SubFormState,
 } from './constants'
+import { SubMetaSearchPanel, resolveSubType } from './SubMetaSearchPanel'
+import {
+  SubResourceSearchPanel,
+  type ProviderProgressItem,
+  type ResourceKindFilter,
+  type ResourceQualityFilter,
+  type ResourceSort,
+  type ResourceView,
+} from './SubResourceSearchPanel'
 
 export type SearchMode = 'meta' | 'resource'
-type ResourceKindFilter = 'all' | 'share_123' | 'share_guangya' | 'rapid' | 'magnet'
-type ResourceQualityFilter = 'all' | '0' | '1' | '2'
-type ResourceSort = 'default' | 'quality' | 'seeds'
-type ResourceView = 'card' | 'row'
-
-const SOURCE_LABEL: Record<string, string> = {
-  douban: '豆瓣',
-  tmdb: 'TMDB',
-  bangumi: 'Bangumi',
-}
-
-interface ProviderProgressItem {
-  id: string
-  name: string
-  status: 'pending' | 'done' | 'error'
-  count: number
-  elapsedMs: number
-  error?: string
-}
-
-function resolveSubType(item: MediaIdentifyResult): 'tv' | 'anime' | 'variety' | 'movie' {
-  const st = (item.subType || '').toLowerCase()
-  if (st === 'movie' || st === 'anime' || st === 'variety' || st === 'tv') return st
-  if (item.mediaType === 'movie') return 'movie'
-  if (item.provider === 'bangumi') return 'anime'
-  return 'tv'
-}
 
 function candidateKey(c: SubscriptionCandidateItem): string {
   return c.fingerprint || `${c.origin}:${c.kind}:${c.url}:${c.passCode || ''}:${c.title || ''}`
@@ -84,7 +48,6 @@ export function SubSearchWorkspace({
   cloudStorages,
   defaultStorageId,
   defaultConfigs,
-  backendOnline,
   onBack,
   onSearchResourcesForTitle,
   onQuickSubscribed,
@@ -99,7 +62,6 @@ export function SubSearchWorkspace({
   cloudStorages: StorageConn[]
   defaultStorageId: string
   defaultConfigs: Record<string, DefaultSubscribeConfig>
-  backendOnline: boolean
   onBack: () => void
   onSearchResourcesForTitle: (title: string) => void
   onQuickSubscribed: (sub: SubscriptionItem) => Promise<void> | void
@@ -125,6 +87,7 @@ export function SubSearchWorkspace({
   const [resSearching, setResSearching] = useState(false)
   const [resSearched, setResSearched] = useState(false)
   const [resElapsedMs, setResElapsedMs] = useState(0)
+  const [resFilteredOut, setResFilteredOut] = useState(0)
   const [resDoneCount, setResDoneCount] = useState(0)
   const [resTotalProviders, setResTotalProviders] = useState(0)
   const [resProviders, setResProviders] = useState<ProviderProgressItem[]>([])
@@ -141,10 +104,19 @@ export function SubSearchWorkspace({
   const [targetDstPath, setTargetDstPath] = useState(
     defaultConfigs['movie']?.primaryDstPath || defaultConfigs['tv']?.primaryDstPath || '/电影/',
   )
+  const dstPathTouchedRef = useRef(false)
+  useEffect(() => {
+    if (dstPathTouchedRef.current) return
+    const next = defaultConfigs['movie']?.primaryDstPath || defaultConfigs['tv']?.primaryDstPath
+    if (next) setTargetDstPath(next)
+  }, [defaultConfigs])
   const [actingResKey, setActingResKey] = useState<string | null>(null)
   const [doneResKeys, setDoneResKeys] = useState<Set<string>>(new Set())
   const resAbortRef = useRef<AbortController | null>(null)
   const resSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  const actionBusyRef = useRef(false)
+  const resActionBusyRef = useRef(false)
   const lastHandledTriggerRef = useRef('')
 
   const hasCloudStorage = cloudStorages.length > 0
@@ -183,7 +155,9 @@ export function SubSearchWorkspace({
   }, [])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       metaSeqRef.current++
       resSeqRef.current++
       abortResourceSearch()
@@ -210,10 +184,6 @@ export function SubSearchWorkspace({
     async (kwRaw: string, nextMedia?: 'all' | 'tv' | 'movie', nextSource?: 'all' | 'douban' | 'tmdb' | 'bangumi') => {
       const kw = kwRaw.trim()
       if (!kw) return
-      if (!backendOnline) {
-        toast.info('离线演示模式无法检索在线元数据')
-        return
-      }
       const mt = nextMedia ?? mediaFilter
       const src = nextSource ?? source
       const seq = ++metaSeqRef.current
@@ -252,17 +222,13 @@ export function SubSearchWorkspace({
         if (metaSeqRef.current === seq) setMetaSearching(false)
       }
     },
-    [mediaFilter, source, backendOnline],
+    [mediaFilter, source],
   )
 
   const runResourceSearch = useCallback(
     async (kwRaw: string) => {
       const kw = kwRaw.trim()
       if (!kw) return
-      if (!backendOnline) {
-        toast.info('离线演示模式无法实时搜索资源站点')
-        return
-      }
       abortResourceSearch()
       const ctrl = new AbortController()
       resAbortRef.current = ctrl
@@ -272,6 +238,7 @@ export function SubSearchWorkspace({
       setResSearching(true)
       setResSearched(true)
       setResError('')
+      setResFilteredOut(0)
       setResCandidates([])
       setResProviders([])
       setResDoneCount(0)
@@ -329,8 +296,11 @@ export function SubSearchWorkspace({
                   if (added.length === 0) return prev
                   const next = [...prev, ...added]
                   next.sort((a, b) => {
+                    if ((b.score || 0) !== (a.score || 0)) return (b.score || 0) - (a.score || 0)
                     if (a.qualityRank !== b.qualityRank) return a.qualityRank - b.qualityRank
-                    if (Boolean(a.hasChineseSub) !== Boolean(b.hasChineseSub)) return a.hasChineseSub ? -1 : 1
+                    const aZh = Boolean(a.hasZhSub || a.hasChineseSub)
+                    const bZh = Boolean(b.hasZhSub || b.hasChineseSub)
+                    if (aZh !== bZh) return aZh ? -1 : 1
                     return (b.seeds || 0) - (a.seeds || 0)
                   })
                   return next
@@ -339,6 +309,19 @@ export function SubSearchWorkspace({
             },
             onDone: data => {
               if (resSeqRef.current !== seq) return
+              if (Array.isArray(data.candidates)) {
+                const seen = new Set<string>()
+                const deduped = data.candidates.filter(c => {
+                  const k = candidateKey(c)
+                  if (seen.has(k)) return false
+                  seen.add(k)
+                  return true
+                })
+                setResCandidates(deduped)
+              }
+              if (typeof data.filteredOut === 'number') {
+                setResFilteredOut(data.filteredOut)
+              }
               setResElapsedMs(typeof data.elapsedMs === 'number' ? data.elapsedMs : Math.round(performance.now() - startedAt))
               setResSearching(false)
             },
@@ -360,7 +343,7 @@ export function SubSearchWorkspace({
         }
       }
     },
-    [backendOnline, abortResourceSearch],
+    [abortResourceSearch],
   )
 
   // Trigger search whenever header submits or mode changes with a keyword
@@ -370,7 +353,9 @@ export function SubSearchWorkspace({
     if (lastHandledTriggerRef.current === sig) return
     lastHandledTriggerRef.current = sig
     if (!kw || mode === 'meta') {
+      resSeqRef.current += 1
       abortResourceSearch()
+      setResSearching(false)
     }
     if (!kw) return
     if (mode === 'meta') {
@@ -382,7 +367,6 @@ export function SubSearchWorkspace({
   }, [query, mode, triggerSeq])
 
   const enrichDetail = async (item: MediaIdentifyResult): Promise<MediaIdentifyResult> => {
-    if (!backendOnline) return item
     try {
       const res = await api.identifyMediaDetail({
         provider: item.provider,
@@ -425,12 +409,7 @@ export function SubSearchWorkspace({
     const validStorage = cloudStorages.some(s => s.id === base.primaryStorageId)
       ? base.primaryStorageId
       : (defaultStorageId || cloudStorages[0]?.id || '')
-    const defaultDirMap: Record<string, string> = {
-      movie: '/电影/',
-      anime: '/番剧/',
-      variety: '/综艺/',
-      tv: '/剧集/',
-    }
+    const defaultDirMap = DEFAULT_DST_PATH_BY_TYPE
     return {
       ...base,
       primaryStorageId: validStorage,
@@ -452,14 +431,16 @@ export function SubSearchWorkspace({
   }
 
   const handleQuickSub = async (item: MediaIdentifyResult, key: string) => {
-    if (busyKey) return
+    if (actionBusyRef.current || busyKey) return
     if (!hasCloudStorage) {
       toast.warning('订阅需保存至云盘，请先在「设置 → 存储管理」添加 123 云盘或光鸭云盘')
       return
     }
+    actionBusyRef.current = true
     setBusyKey(key)
     try {
       const full = await enrichDetail(item)
+      if (!mountedRef.current) return
       const pf = buildPrefilledForm(full)
       if (!pf.primaryStorageId) {
         toast.warning('未找到可用云盘存储，请先添加网盘')
@@ -507,24 +488,29 @@ export function SubSearchWorkspace({
         syncSchedule: true,
       }
       const res = await api.createSubscription(payload)
+      if (!mountedRef.current) return
       const saved = res.subscription
       toast.success(`已订阅「${saved.title}」`)
       await onQuickSubscribed(saved)
     } catch (e: any) {
-      toast.error(`订阅失败：${e?.message || '未知错误'}`)
+      if (mountedRef.current) toast.error(`订阅失败：${e?.message || '未知错误'}`)
     } finally {
-      setBusyKey(null)
+      actionBusyRef.current = false
+      if (mountedRef.current) setBusyKey(null)
     }
   }
 
   const handleConfigure = async (item: MediaIdentifyResult, key: string) => {
-    if (busyKey) return
+    if (actionBusyRef.current || busyKey) return
+    actionBusyRef.current = true
     setBusyKey(key)
     try {
       const full = await enrichDetail(item)
+      if (!mountedRef.current) return
       onOpenConfigure(buildPrefilledForm(full))
     } finally {
-      setBusyKey(null)
+      actionBusyRef.current = false
+      if (mountedRef.current) setBusyKey(null)
     }
   }
 
@@ -577,12 +563,21 @@ export function SubSearchWorkspace({
     return { storage: fallback, mismatch: !fallback, autoSwitched: false }
   }
 
+  const normalizeDstPath = (p: string) => {
+    const raw = p.trim().replace(/\\/g, '/') || '/'
+    return ('/' + raw).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
+  }
+
   const handleResourceAction = async (c: SubscriptionCandidateItem, key: string) => {
+    if (/(^|[/\\])\.\.([/\\]|$)/.test(targetDstPath)) {
+      toast.error('保存目录不能包含非法路径片段（..）')
+      return
+    }
     const targetInfo = resolveCandidateStorage(c)
     const sid = targetInfo.storage?.id || ''
-    const dst = targetDstPath.trim() || '/'
+    const dst = normalizeDstPath(targetDstPath)
     const doneKey = `${sid}:${dst}:${key}`
-    if (actingResKey || doneResKeys.has(doneKey)) return
+    if (resActionBusyRef.current || actingResKey || doneResKeys.has(doneKey)) return
     if (!targetInfo.storage) {
       toast.warning(
         targetInfo.requiredLabel
@@ -591,14 +586,17 @@ export function SubSearchWorkspace({
       )
       return
     }
+    resActionBusyRef.current = true
     setActingResKey(key)
     try {
       if (c.kind === 'share_123' || c.kind === 'share_guangya') {
         const res = await api.quickSaveShare(sid, { url: c.url, passCode: c.passCode, dstDirRel: dst })
+        if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
         toast.success(`已转存 ${res.savedCount} 个文件至 ${res.dstDir}`)
       } else if (c.kind === 'rapid') {
         const res = await api.importRapidFiles(sid, { dstDirRel: dst, manifest: c.url })
+        if (!mountedRef.current) return
         if (res.matched > 0 || (res.skipped ?? 0) > 0) {
           setDoneResKeys(prev => new Set(prev).add(doneKey))
           toast.success(`秒传完成：命中 ${res.matched} · 跳过 ${res.skipped ?? 0} · 未命中 ${res.missed}`)
@@ -616,13 +614,15 @@ export function SubSearchWorkspace({
           dstDirRel: dst,
           newName: !safeName || safeName === '.' || safeName === '..' ? undefined : safeName,
         })
+        if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
         toast.success('已投递至云盘离线队列')
       }
     } catch (e: any) {
-      toast.error(`操作失败：${e?.message || '未知错误'}`)
+      if (mountedRef.current) toast.error(`操作失败：${e?.message || '未知错误'}`)
     } finally {
-      setActingResKey(null)
+      resActionBusyRef.current = false
+      if (mountedRef.current) setActingResKey(null)
     }
   }
 
@@ -666,12 +666,12 @@ export function SubSearchWorkspace({
       return true
     })
     if (sortOrder === 'quality') {
-      return list.slice().sort((a, b) => a.qualityRank - b.qualityRank || (b.seeds || 0) - (a.seeds || 0))
+      return list.slice().sort((a, b) => a.qualityRank - b.qualityRank || (b.score || 0) - (a.score || 0) || (b.seeds || 0) - (a.seeds || 0))
     }
     if (sortOrder === 'seeds') {
-      return list.slice().sort((a, b) => (b.seeds || 0) - (a.seeds || 0) || a.qualityRank - b.qualityRank)
+      return list.slice().sort((a, b) => (b.seeds || 0) - (a.seeds || 0) || (b.score || 0) - (a.score || 0) || a.qualityRank - b.qualityRank)
     }
-    return list
+    return list.slice().sort((a, b) => (b.score || 0) - (a.score || 0) || a.qualityRank - b.qualityRank || (b.seeds || 0) - (a.seeds || 0))
   }, [resCandidates, kindFilter, qualityFilter, originFilter, zhOnlyFilter, sortOrder])
 
   const resPct = resTotalProviders > 0 ? Math.round((resDoneCount / resTotalProviders) * 100) : 0
@@ -702,7 +702,7 @@ export function SubSearchWorkspace({
               )}
               {mode === 'resource' && !resSearching && resSearched && !resError && (
                 <span className="text-[12px] text-muted-foreground num">
-                  共 {resCandidates.length} 条 · {(resElapsedMs / 1000).toFixed(2)}s
+                  共 {resCandidates.length} 条{resFilteredOut > 0 ? ` · 已过滤 ${resFilteredOut} 条低相关` : ''} · {(resElapsedMs / 1000).toFixed(2)}s
                 </span>
               )}
             </div>
@@ -736,6 +736,7 @@ export function SubSearchWorkspace({
                 <button
                   key={val}
                   type="button"
+                  aria-pressed={source === val}
                   onClick={() => {
                     setSource(val)
                     if (activeKw) void runMetaSearch(activeKw, mediaFilter, val)
@@ -767,6 +768,7 @@ export function SubSearchWorkspace({
               <button
                 type="button"
                 aria-label="卡片视图"
+                aria-pressed={viewMode === 'card'}
                 onClick={() => setViewMode('card')}
                 className={cn(
                   'flex h-7 w-7 items-center justify-center rounded-md transition-colors',
@@ -778,6 +780,7 @@ export function SubSearchWorkspace({
               <button
                 type="button"
                 aria-label="列表视图"
+                aria-pressed={viewMode === 'row'}
                 onClick={() => setViewMode('row')}
                 className={cn(
                   'flex h-7 w-7 items-center justify-center rounded-md transition-colors',
@@ -811,574 +814,80 @@ export function SubSearchWorkspace({
         </div>
       )}
 
-      {/* ---------------- METADATA MODE (MoviePilot MediaCard Grid) ---------------- */}
+      {/* ---------------- METADATA MODE ---------------- */}
       {mode === 'meta' && (
-        <>
-          {metaSearching && (
-            <div className="soft-card space-y-3 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary-soft">
-                    <IconRefresh className="h-5 w-5 animate-spin primary-text" />
-                  </div>
-                  <div className="space-y-1">
-                    <div className="text-[14px] font-medium text-foreground">
-                      正在检索{source === 'all' ? '豆瓣 / TMDB / Bangumi' : SOURCE_LABEL[source]}元数据...
-                    </div>
-                    {activeKw && (
-                      <span className="inline-flex items-center rounded-md bg-subtle px-2 py-0.5 text-[11.5px] text-muted-foreground">
-                        关键词：{activeKw}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <span className="text-[18px] font-semibold primary-text num">
-                  {(metaElapsedMs / 1000).toFixed(1)}s
-                </span>
-              </div>
-              <KProgress value={40} indeterminate />
-            </div>
-          )}
-
-          {metaError && (
-            <div className="rounded-xl border border-[hsl(var(--destructive)/0.3)] bg-[hsl(var(--destructive-soft))] px-4 py-3 text-[13px] destructive-text">
-              {metaError}
-            </div>
-          )}
-
-          {metaSearching && (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {Array.from({ length: 6 }).map((_, i) => (
-                <div key={i} className="overflow-hidden rounded-xl border border-border bg-card">
-                  <div className="aspect-[2/3] animate-pulse bg-muted/60" />
-                  <div className="space-y-2 p-3">
-                    <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted/70" />
-                    <div className="h-3 w-1/2 animate-pulse rounded bg-muted/50" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {!metaSearching && !metaSearched && metaResults.length === 0 && !metaError && (
-            <div className="soft-card flex flex-col items-center justify-center gap-2 px-6 py-20 text-center">
-              <IconRadar className="h-9 w-9 text-muted-foreground/45" />
-              <div className="text-[15px] font-medium text-foreground">输入片名开始检索影视元数据</div>
-              <p className="text-[13px] text-muted-foreground">支持豆瓣免密钥直搜、TMDB 与 Bangumi 聚合，找到即可一键订阅或直搜资源</p>
-            </div>
-          )}
-
-          {!metaSearching && metaSearched && metaResults.length === 0 && !metaError && (
-            <div className="soft-card flex flex-col items-center justify-center gap-3 px-6 py-20 text-center">
-              <div className="text-[15px] font-medium text-foreground">未找到匹配的影视条目</div>
-              <p className="text-[13px] text-muted-foreground">可切换数据源、尝试更简短片名，或直接搜索网盘资源</p>
-              {activeKw && (
-                <KButton variant="primary" size="sm" onClick={() => onSearchResourcesForTitle(activeKw)}>
-                  <IconSearch className="h-3.5 w-3.5" /> 直接搜「{activeKw}」资源
-                </KButton>
-              )}
-            </div>
-          )}
-
-          {!metaSearching && metaResults.length > 0 && (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-              {metaResults.map((item, idx) => {
-                const k = itemKey(item, idx)
-                const existing = findExisting(item)
-                const subType = resolveSubType(item)
-                const proxySrc = posterProxyUrl(item.posterUrl, backendOnline)
-                const showImg = Boolean(proxySrc) && !failedImgs.has(k)
-                const isBusy = busyKey === k
-                return (
-                  <article
-                    key={k}
-                    className="group flex flex-col overflow-hidden rounded-xl border border-border bg-card transition-all hover:border-primary/45 hover:shadow-md"
-                  >
-                    {/* MoviePilot 2:3 Poster Card with Corner Badges & Hover Overlay */}
-                    <div className="relative aspect-[2/3] overflow-hidden bg-subtle">
-                      {showImg ? (
-                        <img
-                          src={proxySrc}
-                          alt={item.title}
-                          loading="lazy"
-                          onError={() => setFailedImgs(prev => new Set(prev).add(k))}
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center px-3 text-center text-[12px] text-muted-foreground">
-                          {item.title}
-                        </div>
-                      )}
-
-                      {/* Corner Badges */}
-                      <span className="pointer-events-none absolute left-2 top-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10.5px] font-semibold text-white backdrop-blur-sm">
-                        {MEDIA_TYPE_LABEL[subType] || '剧集'}
-                      </span>
-                      {item.rating && (
-                        <span className="pointer-events-none absolute right-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 num backdrop-blur-sm">
-                          {item.rating}
-                        </span>
-                      )}
-                      {existing && (
-                        <span className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-md bg-[hsl(var(--success-soft))] px-2 py-0.5 text-[10.5px] font-medium success-text shadow-sm">
-                          <IconCheck className="h-3 w-3" /> 已订阅
-                        </span>
-                      )}
-                      <span className="pointer-events-none absolute bottom-2 right-2 rounded-md bg-black/65 px-1.5 py-0.5 text-[10.5px] font-medium text-white/95 backdrop-blur-sm">
-                        {SOURCE_LABEL[item.provider] || item.provider}
-                      </span>
-
-                      {/* Hover / Focus Gradient Action Overlay (Desktop pointer-fine devices only) */}
-                      <div className="absolute inset-0 hidden flex-col justify-end bg-gradient-to-t from-slate-950/90 via-slate-900/50 to-transparent p-3 text-white opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:flex">
-                        <div className="text-[11px] font-medium text-white/80 num">
-                          {[item.year, item.episodesCount ? `${item.episodesCount} 集` : ''].filter(Boolean).join(' · ')}
-                        </div>
-                        <h3 className="mt-0.5 line-clamp-2 text-[14px] font-semibold leading-snug">{item.title}</h3>
-                        {(item.overview || item.subtitle) && (
-                          <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-white/75">
-                            {item.overview || item.subtitle}
-                          </p>
-                        )}
-                        <div className="mt-2.5 flex items-center justify-between gap-1.5">
-                          <button
-                            type="button"
-                            aria-label={`搜资源 ${item.title}`}
-                            title="搜索该片网盘与磁力资源"
-                            onClick={() => onSearchResourcesForTitle(item.title)}
-                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-white transition-colors hover:bg-white/30"
-                          >
-                            <IconSearch className="h-3.5 w-3.5" />
-                          </button>
-                          <div className="flex items-center gap-1.5">
-                            {!existing && (
-                              <button
-                                type="button"
-                                disabled={Boolean(busyKey)}
-                                aria-label={`配置 ${item.title}`}
-                                title="调整保存网盘与规则后订阅"
-                                onClick={() => void handleConfigure(item, k)}
-                                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/15 text-white transition-colors hover:bg-white/30 disabled:opacity-50"
-                              >
-                                <IconEdit className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                            {existing ? (
-                              <button
-                                type="button"
-                                onClick={() => onOpenExisting(existing)}
-                                className="inline-flex h-8 items-center rounded-lg bg-white/90 px-2.5 text-[11.5px] font-semibold text-slate-900 transition-colors hover:bg-white"
-                              >
-                                查看订阅
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={Boolean(busyKey)}
-                                onClick={() => void handleQuickSub(item, k)}
-                                className="inline-flex h-8 items-center gap-1 rounded-lg bg-primary px-2.5 text-[11.5px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-55"
-                              >
-                                {isBusy ? <IconRefresh className="h-3 w-3 animate-spin" /> : <IconPlus className="h-3 w-3" />}
-                                {isBusy ? '处理中' : '一键订阅'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Minimal Caption + Touch-friendly Action Bar */}
-                    <div className="flex flex-1 flex-col gap-2 p-2.5">
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] font-semibold text-foreground" title={item.title}>
-                          {item.title}
-                        </div>
-                        <div className="mt-0.5 flex items-center justify-between gap-1 text-[11.5px] text-muted-foreground num">
-                          <span className="truncate">{[item.year, item.episodesCount ? `${item.episodesCount}集` : ''].filter(Boolean).join(' · ') || (SOURCE_LABEL[item.provider] || item.provider)}</span>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 [@media(hover:hover)_and_(pointer:fine)]:hidden">
-                        <KButton
-                          variant="outline"
-                          size="sm"
-                          aria-label={`移动端搜资源 ${item.title}`}
-                          className="h-7 rounded-lg px-2"
-                          onClick={() => onSearchResourcesForTitle(item.title)}
-                        >
-                          <IconSearch className="h-3 w-3" />
-                        </KButton>
-                        {existing ? (
-                          <KButton variant="outline" size="sm" className="h-7 flex-1 rounded-lg text-[11.5px]" onClick={() => onOpenExisting(existing)}>
-                            查看
-                          </KButton>
-                        ) : (
-                          <>
-                            <KButton variant="primary" size="sm" disabled={Boolean(busyKey)} className="h-7 flex-1 rounded-lg px-2 text-[11.5px]" onClick={() => void handleQuickSub(item, k)}>
-                              {isBusy ? '处理中' : '订阅'}
-                            </KButton>
-                            <KButton variant="outline" size="sm" disabled={Boolean(busyKey)} aria-label={`配置 ${item.title}`} className="h-7 rounded-lg px-2" onClick={() => void handleConfigure(item, k)}>
-                              <IconEdit className="h-3 w-3" />
-                            </KButton>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </article>
-                )
-              })}
-            </div>
-          )}
-        </>
+        <SubMetaSearchPanel
+          source={source}
+          activeKw={activeKw}
+          metaSearching={metaSearching}
+          metaSearched={metaSearched}
+          metaElapsedMs={metaElapsedMs}
+          metaResults={metaResults}
+          metaError={metaError}
+          busyKey={busyKey}
+          failedImgs={failedImgs}
+          itemKey={itemKey}
+          findExisting={findExisting}
+          onMarkImgFailed={k => setFailedImgs(prev => new Set(prev).add(k))}
+          onSearchResourcesForTitle={onSearchResourcesForTitle}
+          onOpenExisting={onOpenExisting}
+          onQuickSub={(item, k) => void handleQuickSub(item, k)}
+          onConfigure={(item, k) => void handleConfigure(item, k)}
+        />
       )}
 
-      {/* ---------------- RESOURCE MODE (MoviePilot resource.vue + TorrentFilterBar) ---------------- */}
+      {/* ---------------- RESOURCE MODE ---------------- */}
       {mode === 'resource' && (
-        <>
-          {/* Compact Target Cloud Storage Bar */}
-          <div className="soft-card grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-[220px_minmax(0,1fr)]">
-            <KSelect
-              aria-label="转存目标网盘"
-              className="h-9 rounded-lg"
-              value={cloudStorages.some(s => s.id === targetStorageId) ? targetStorageId : '__none__'}
-              onValueChange={v => setTargetStorageId(v === '__none__' ? '' : v)}
-              options={
-                hasCloudStorage
-                  ? cloudStorages.map(s => ({ value: s.id, label: s.name }))
-                  : [{ value: '__none__', label: '暂无可用网盘' }]
-              }
-            />
-            <KPathInput
-              aria-label="资源保存目录"
-              className="h-9 rounded-lg font-mono text-[12.5px]"
-              value={targetDstPath}
-              onChange={setTargetDstPath}
-              storageId={cloudStorages.some(s => s.id === targetStorageId) ? targetStorageId : ''}
-              scene="subscription"
-              placeholder="/电影/"
-            />
-          </div>
-
-          {/* MoviePilot Signature Streaming Progress Card */}
-          {(resSearching || resSearched) && (
-            <div className="soft-card space-y-3 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-3">
-                  <div
-                    className={cn(
-                      'flex h-10 w-10 shrink-0 items-center justify-center rounded-full',
-                      resSearching ? 'bg-primary-soft' : resCandidates.length > 0 ? 'bg-[hsl(var(--success-soft))]' : 'bg-subtle',
-                    )}
-                  >
-                    {resSearching ? (
-                      <IconRefresh className="h-5 w-5 animate-spin primary-text" />
-                    ) : (
-                      <IconCheck className={cn('h-5 w-5', resCandidates.length > 0 ? 'success-text' : 'text-muted-foreground')} />
-                    )}
-                  </div>
-                  <div className="min-w-0 space-y-1">
-                    <div className="text-[14px] font-medium text-foreground num">
-                      {resSearching
-                        ? `正在搜索资源站点 ${resDoneCount} / ${resTotalProviders || '…'} · 已命中 ${resCandidates.length} 条`
-                        : `已完成 ${resDoneCount}/${resTotalProviders} 个站点 · 命中 ${resCandidates.length} 条`}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {activeKw && (
-                        <span className="rounded-md bg-subtle px-2 py-0.5 text-[11.5px] text-muted-foreground">
-                          关键词：{activeKw}
-                        </span>
-                      )}
-                      {resProviders.map(p => (
-                        <span
-                          key={p.id}
-                          title={p.error || `${p.name} · ${p.elapsedMs}ms`}
-                          className={cn(
-                            'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] num',
-                            p.status === 'pending' && 'border-border bg-card text-muted-foreground',
-                            p.status === 'done' && p.count > 0 && 'border-[hsl(var(--success)/0.35)] bg-[hsl(var(--success-soft))] success-text',
-                            p.status === 'done' && p.count === 0 && 'border-border bg-subtle text-muted-foreground',
-                            p.status === 'error' && 'border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] warning-text',
-                          )}
-                        >
-                          {p.status === 'pending' && <IconRefresh className="h-3 w-3 animate-spin" />}
-                          <span>{p.name}</span>
-                          {p.status === 'done' && <span>{p.count}</span>}
-                          {p.status === 'error' && <span>异常</span>}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-                <div className="shrink-0 text-right num">
-                  <div className={cn('text-[18px] font-semibold', resSearching ? 'primary-text' : resCandidates.length > 0 ? 'success-text' : 'text-muted-foreground')}>
-                    {resTotalProviders > 0 ? `${resPct}%` : resSearching ? '…' : '100%'}
-                  </div>
-                  <div className="text-[11.5px] text-muted-foreground">{(resElapsedMs / 1000).toFixed(resSearching ? 1 : 2)}s</div>
-                </div>
-              </div>
-              <KProgress
-                value={resTotalProviders > 0 ? resPct : 35}
-                indeterminate={resSearching && resTotalProviders === 0}
-                tone={!resSearching && resCandidates.length > 0 ? 'success' : 'primary'}
-              />
-            </div>
-          )}
-
-          {resError && (
-            <div className="rounded-xl border border-[hsl(var(--destructive)/0.3)] bg-[hsl(var(--destructive-soft))] px-4 py-3 text-[13px] destructive-text">
-              {resError}
-            </div>
-          )}
-
-          {/* MoviePilot TorrentFilterBar-style Multi-Dimension Filter Toolbar */}
-          {(resSearched || resCandidates.length > 0) && (
-            <div className="soft-card flex flex-col gap-3 p-3 lg:flex-row lg:items-center lg:justify-between">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {([
-                  ['all', '全部'],
-                  ['share_123', '123分享'],
-                  ['share_guangya', '光鸭分享'],
-                  ['rapid', '零流量秒传'],
-                  ['magnet', '磁力'],
-                ] as const).map(([val, lbl]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setKindFilter(val)}
-                    className={cn(
-                      'pressable inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors num',
-                      kindFilter === val
-                        ? 'border-primary/60 bg-primary-soft primary-text'
-                        : 'border-border bg-card text-muted-foreground hover:text-foreground',
-                    )}
-                  >
-                    <span>{lbl}</span>
-                    <span className="opacity-75">{kindCounts[val]}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="w-28">
-                  <KSelect
-                    aria-label="清晰度筛选"
-                    className="h-8 rounded-lg text-[12px]"
-                    value={qualityFilter}
-                    onValueChange={v => setQualityFilter(v as ResourceQualityFilter)}
-                    options={[
-                      { value: 'all', label: '全部清晰度' },
-                      { value: '0', label: '仅 4K' },
-                      { value: '1', label: '1080P' },
-                      { value: '2', label: '720P' },
-                    ]}
-                  />
-                </div>
-                <div className="w-32">
-                  <KSelect
-                    aria-label="来源站点筛选"
-                    className="h-8 rounded-lg text-[12px]"
-                    value={originFilter}
-                    onValueChange={setOriginFilter}
-                    options={originOptions}
-                  />
-                </div>
-                <div className="w-28">
-                  <KSelect
-                    aria-label="结果排序"
-                    className="h-8 rounded-lg text-[12px]"
-                    value={sortOrder}
-                    onValueChange={v => setSortOrder(v as ResourceSort)}
-                    options={[
-                      { value: 'default', label: '默认排序' },
-                      { value: 'quality', label: '画质优先' },
-                      { value: 'seeds', label: '做种最多' },
-                    ]}
-                  />
-                </div>
-                <button
-                  type="button"
-                  aria-pressed={zhOnlyFilter}
-                  onClick={() => setZhOnlyFilter(v => !v)}
-                  className={cn(
-                    'pressable h-8 rounded-lg border px-2.5 text-[12px] font-medium transition-colors',
-                    zhOnlyFilter
-                      ? 'border-primary/60 bg-primary-soft primary-text'
-                      : 'border-border bg-card text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  仅中字
-                </button>
-                {hasActiveResFilter && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setKindFilter('all')
-                      setQualityFilter('all')
-                      setOriginFilter('all')
-                      setZhOnlyFilter(false)
-                      setSortOrder('default')
-                    }}
-                    className="text-[12px] primary-text hover:underline"
-                  >
-                    清除筛选
-                  </button>
-                )}
-                <span className="text-[11.5px] text-muted-foreground num">
-                  显示 {filteredCandidates.length} / {resCandidates.length}
-                </span>
-              </div>
-            </div>
-          )}
-
-          {/* Skeletons while empty & streaming */}
-          {resSearching && resCandidates.length === 0 && (
-            <div className={cn(viewMode === 'card' ? 'grid grid-cols-1 gap-3 md:grid-cols-2' : 'space-y-2')}>
-              {Array.from({ length: 6 }).map((_, i) => (
-                <div key={i} className="soft-card space-y-2.5 p-4">
-                  <div className="h-4 w-4/5 animate-pulse rounded bg-muted/70" />
-                  <div className="flex gap-2">
-                    <div className="h-3.5 w-16 animate-pulse rounded bg-muted/50" />
-                    <div className="h-3.5 w-12 animate-pulse rounded bg-muted/50" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {!resSearching && !resSearched && resCandidates.length === 0 && (
-            <div className="soft-card flex flex-col items-center justify-center gap-2 px-6 py-20 text-center">
-              <IconShare className="h-9 w-9 text-muted-foreground/45" />
-              <div className="text-[15px] font-medium text-foreground">输入片名或关键词直接搜索资源</div>
-              <p className="text-[13px] text-muted-foreground">按站点流式实时返回结果，支持多维筛选、一键转存、秒传或投递云盘离线</p>
-            </div>
-          )}
-
-          {!resSearching && resSearched && filteredCandidates.length === 0 && !resError && (
-            <div className="soft-card flex flex-col items-center justify-center gap-3 px-6 py-16 text-center">
-              <div className="text-[15px] font-medium text-foreground">
-                {resCandidates.length > 0 ? '当前筛选条件下暂无资源' : '未搜到匹配资源'}
-              </div>
-              {hasActiveResFilter ? (
-                <KButton
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setKindFilter('all')
-                    setQualityFilter('all')
-                    setOriginFilter('all')
-                    setZhOnlyFilter(false)
-                    setSortOrder('default')
-                  }}
-                >
-                  清除筛选条件
-                </KButton>
-              ) : (
-                activeKw && (
-                  <KButton variant="outline" size="sm" onClick={() => void runResourceSearch(activeKw)}>
-                    <IconRefresh className="h-3.5 w-3.5" /> 重新搜索
-                  </KButton>
-                )
-              )}
-            </div>
-          )}
-
-          {/* Streamed Results: Card or List view */}
-          {filteredCandidates.length > 0 && (
-            <div className={cn(viewMode === 'card' ? 'grid grid-cols-1 gap-3 md:grid-cols-2' : 'space-y-2')}>
-              {filteredCandidates.map(c => {
-                const key = candidateKey(c)
-                const isShare = c.kind === 'share_123' || c.kind === 'share_guangya'
-                const isRapid = c.kind === 'rapid'
-                const isMagnet = c.kind === 'magnet'
-                const isActing = actingResKey === key
-                const targetInfo = resolveCandidateStorage(c)
-                const matchedStorageId = targetInfo.storage?.id || ''
-                const isDone = doneResKeys.has(`${matchedStorageId}:${targetDstPath.trim() || '/'}:${key}`)
-                const actionTitle = targetInfo.mismatch && targetInfo.requiredLabel
-                  ? `需先添加${targetInfo.requiredLabel}`
-                  : targetInfo.autoSwitched && targetInfo.storage
-                    ? `将自动路由至「${targetInfo.storage.name}」`
-                    : targetInfo.storage
-                      ? `目标网盘：${targetInfo.storage.name}`
-                      : undefined
-                return (
-                  <div
-                    key={key}
-                    className={cn(
-                      'soft-card anim-acc flex gap-3 p-3.5 transition-colors hover:border-primary/40',
-                      viewMode === 'card' ? 'flex-col justify-between' : 'flex-col sm:flex-row sm:items-center sm:justify-between',
-                    )}
-                  >
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="break-words text-[13.5px] font-medium leading-snug text-foreground">{c.title}</span>
-                        {isRapid && (
-                          <span className="rounded bg-[hsl(var(--success-soft))] px-1.5 py-0.5 text-[10.5px] font-medium success-text">
-                            零流量秒传
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] text-muted-foreground num">
-                        <span className="rounded bg-subtle px-1.5 py-0.5 text-foreground/80">{ORIGIN_LABEL[c.origin] || c.origin}</span>
-                        <span>{KIND_LABEL[c.kind] || c.kind}</span>
-                        <span>{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
-                        {(c.hasZhSub || c.hasChineseSub) && <span className="font-medium success-text">中字</span>}
-                        {c.passCode && <span>提取码 {c.passCode}</span>}
-                        {c.seeds > 0 && <span>做种 {c.seeds}</span>}
-                      </div>
-                    </div>
-                    <div className={cn('flex shrink-0 flex-wrap items-center gap-1.5', viewMode === 'card' && 'justify-end pt-1')}>
-                      <KButton
-                        variant="ghost"
-                        size="sm"
-                        className="h-8 rounded-lg px-2.5 text-[12px]"
-                        onClick={() => void copyText(c.url, '已复制资源链接')}
-                      >
-                        <IconCopy className="h-3.5 w-3.5" /> 复制
-                      </KButton>
-                      {(isShare || isRapid || isMagnet) && (
-                        <KButton
-                          variant={isDone ? 'outline' : 'primary'}
-                          size="sm"
-                          title={actionTitle}
-                          disabled={!matchedStorageId || Boolean(actingResKey) || isDone}
-                          className="h-8 rounded-lg px-3 text-[12px]"
-                          onClick={() => void handleResourceAction(c, key)}
-                        >
-                          {isActing ? (
-                            <IconRefresh className="h-3.5 w-3.5 animate-spin" />
-                          ) : isDone ? (
-                            <IconCheck className="h-3.5 w-3.5" />
-                          ) : isRapid ? (
-                            <IconBolt className="h-3.5 w-3.5" />
-                          ) : isMagnet ? (
-                            <IconCloudDownload className="h-3.5 w-3.5" />
-                          ) : (
-                            <IconShare className="h-3.5 w-3.5" />
-                          )}
-                          {isDone
-                            ? isRapid
-                              ? '已秒传'
-                              : isMagnet
-                                ? '已投递'
-                                : '已转存'
-                            : isActing
-                              ? '处理中'
-                              : targetInfo.mismatch && targetInfo.requiredLabel
-                                ? `需添加${targetInfo.requiredLabel}`
-                                : isRapid
-                                  ? '一键秒传'
-                                  : isMagnet
-                                    ? '投递离线'
-                                    : targetInfo.autoSwitched && targetInfo.storage
-                                      ? `转存至 ${targetInfo.storage.name}`
-                                      : '一键转存'}
-                        </KButton>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </>
+        <SubResourceSearchPanel
+          cloudStorages={cloudStorages}
+          hasCloudStorage={hasCloudStorage}
+          targetStorageId={targetStorageId}
+          setTargetStorageId={setTargetStorageId}
+          targetDstPath={targetDstPath}
+          onTargetDstPathChange={v => {
+            dstPathTouchedRef.current = true
+            setTargetDstPath(v)
+          }}
+          activeKw={activeKw}
+          resSearching={resSearching}
+          resSearched={resSearched}
+          resDoneCount={resDoneCount}
+          resTotalProviders={resTotalProviders}
+          resPct={resPct}
+          resElapsedMs={resElapsedMs}
+          resProviders={resProviders}
+          resCandidates={resCandidates}
+          filteredCandidates={filteredCandidates}
+          resError={resError}
+          kindFilter={kindFilter}
+          setKindFilter={setKindFilter}
+          kindCounts={kindCounts}
+          qualityFilter={qualityFilter}
+          setQualityFilter={setQualityFilter}
+          originFilter={originFilter}
+          setOriginFilter={setOriginFilter}
+          originOptions={originOptions}
+          sortOrder={sortOrder}
+          setSortOrder={setSortOrder}
+          zhOnlyFilter={zhOnlyFilter}
+          setZhOnlyFilter={setZhOnlyFilter}
+          hasActiveResFilter={hasActiveResFilter}
+          onResetFilters={() => {
+            setKindFilter('all')
+            setQualityFilter('all')
+            setOriginFilter('all')
+            setZhOnlyFilter(false)
+            setSortOrder('default')
+          }}
+          viewMode={viewMode}
+          actingResKey={actingResKey}
+          doneResKeys={doneResKeys}
+          candidateKey={candidateKey}
+          normalizeDstPath={normalizeDstPath}
+          resolveCandidateStorage={resolveCandidateStorage}
+          onRunResourceSearch={kw => void runResourceSearch(kw)}
+          onResourceAction={(c, key) => void handleResourceAction(c, key)}
+        />
       )}
     </div>
   )

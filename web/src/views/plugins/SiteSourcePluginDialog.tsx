@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { IconSearch } from '@/components/icons/AppIcons'
 import { api, type SubscriptionCandidateItem } from '@/lib/api'
-import { copyText, maskUrlCredentials } from '@/lib/utils'
+import { copyText, hasRedactedValue, maskUrlCredentials } from '@/lib/utils'
 import {
   KButton,
   KDialog,
@@ -32,21 +32,33 @@ export function SiteSourcePluginDialog({
   open,
   onOpenChange,
   plugin,
-  backendOnline,
   onSaved,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
   plugin: PluginEntry | null
-  backendOnline: boolean
   onSaved: (nextEnabled: boolean, cleanedFields: PluginEntry['fields'], secretHints?: SecretHints) => void
 }) {
   const [draft, setDraft] = useState<PluginEntry | null>(null)
   const baselineRef = useRef<string>('')
   const initialBaseUrlRef = useRef<string>('')
+  const redactedUrlsRef = useRef<Record<string, string>>({})
   const testReqRef = useRef(0)
+  const busyRef = useRef(false)
+  const mountedRef = useRef(true)
+  const [redactedFlags, setRedactedFlags] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      testReqRef.current += 1
+    }
+  }, [])
   const [savedSecretHints, setSavedSecretHints] = useState<SecretHints>({})
   const [saving, setSaving] = useState(false)
+  const [loggingIn, setLoggingIn] = useState(false)
+  const [solvingCF, setSolvingCF] = useState(false)
   const [testKw, setTestKw] = useState('')
   const [testing, setTesting] = useState(false)
   const [testErr, setTestErr] = useState('')
@@ -61,9 +73,25 @@ export function SiteSourcePluginDialog({
       return
     }
     const cloned: PluginEntry = JSON.parse(JSON.stringify(plugin))
+    const redMap: Record<string, string> = {}
+    const redFlags: Record<string, boolean> = {}
+    let initBase = ''
+    cloned.fields = cloned.fields.map(f => {
+      if (isSecretField(f.k)) return { ...f, val: '' }
+      if ((f.k === 'baseUrl' || f.k === 'proxyUrl' || f.k === 'cfSolverUrl') && typeof f.val === 'string' && hasRedactedValue(f.val)) {
+        redMap[f.k] = f.val
+        redFlags[f.k] = true
+        if (f.k === 'baseUrl') initBase = f.val.trim()
+        return { ...f, val: '' }
+      }
+      if (f.k === 'baseUrl') initBase = String(f.val ?? '').trim()
+      return f
+    })
+    redactedUrlsRef.current = redMap
+    setRedactedFlags(redFlags)
     setDraft(cloned)
-    initialBaseUrlRef.current = String(cloned.fields.find(f => f.k === 'baseUrl')?.val ?? '').trim()
-    baselineRef.current = JSON.stringify({ enabled: cloned.enabled, fields: cloned.fields.map(f => [f.k, f.val]) })
+    initialBaseUrlRef.current = initBase
+    baselineRef.current = JSON.stringify({ enabled: cloned.enabled, fields: cloned.fields.map(f => [f.k, f.val]), redacted: Object.keys(redactedUrlsRef.current).sort() })
     setSavedSecretHints({
       hasPassword: Boolean(plugin.config?.hasPassword),
       hasCookie: Boolean(plugin.config?.hasCookie),
@@ -72,6 +100,8 @@ export function SiteSourcePluginDialog({
     setTestMeta(null)
     setTestErr('')
     setTestKw('')
+    setLoggingIn(false)
+    setSolvingCF(false)
   }, [open, plugin])
 
   if (!draft) return null
@@ -88,14 +118,17 @@ export function SiteSourcePluginDialog({
 
   const getFieldPlaceholder = (key: string): string | undefined => {
     if (isSecretField(key) && isFieldSaved(key)) return '已保存，留空保持不变'
+    if (redactedFlags[key]) return '已配置（含凭据），留空保持不变'
     switch (key) {
       case 'password':
         return '输入账号密码'
       case 'cookie':
-        if (draft.id === 'ext_src_seedhub') {
-          return '如遇 Cloudflare 验证，粘贴浏览器访问 sidhub.cc 的 Cookie（含 cf_clearance）'
+        if (draft.id === 'ext_src_seedhub' || draft.id === 'ext_src_aipan') {
+          return '自动验证后写入，也可手动粘贴浏览器 Cookie'
         }
-        return '可选：粘贴浏览器 Cookie，或填上方账密自动登录'
+        return '可选：粘贴浏览器 Cookie，或填写上方账密自动登录'
+      case 'cfSolverUrl':
+        return '留空使用默认验证服务'
       case 'userAgent':
         return '可选：留空使用默认 UA；配置 Cookie 时建议与对应浏览器一致'
       case 'username':
@@ -117,54 +150,115 @@ export function SiteSourcePluginDialog({
     return !(hasSavedCookie || hasSavedUserPass || hasTypedCookie || hasTypedUserPass)
   })()
 
-  const persistDraft = async (closeOnDone: boolean): Promise<boolean> => {
+  const persistDraft = async (closeOnDone: boolean): Promise<{
+    ok: boolean
+    enabled: boolean
+    cleanedFields: typeof draft.fields
+    nextHints: SecretHints
+  }> => {
+    const fail = () => ({ ok: false as const, enabled: draft.enabled, cleanedFields: draft.fields, nextHints: savedSecretHints })
+    if (busyRef.current) return fail()
     const baseField = draft.fields.find(f => f.k === 'baseUrl')
     const cleanBase = baseField ? String(baseField.val || '').trim() : ''
-    if (cleanBase && !/^https?:\/\/\S+$/i.test(cleanBase)) {
-      toast.error('站点地址须以 http:// 或 https:// 开头')
-      return false
+    if (cleanBase && (hasRedactedValue(cleanBase) || !/^https?:\/\/\S+$/i.test(cleanBase))) {
+      toast.error('站点地址须以 http:// 或 https:// 开头且不含脱敏占位符')
+      return fail()
+    }
+    const solverField = draft.fields.find(f => f.k === 'cfSolverUrl')
+    const cleanSolver = solverField ? String(solverField.val || '').trim() : ''
+    if (cleanSolver && (hasRedactedValue(cleanSolver) || !/^https?:\/\/\S+$/i.test(cleanSolver))) {
+      toast.error('验证服务地址须以 http:// 或 https:// 开头且不含脱敏占位符')
+      return fail()
     }
     const proxyField = draft.fields.find(f => f.k === 'proxyUrl')
     const cleanProxy = proxyField ? String(proxyField.val || '').trim() : ''
-    if (cleanProxy && !/^(https?|socks5h?):\/\/\S+$/i.test(cleanProxy)) {
-      toast.error('代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头')
-      return false
+    if (cleanProxy && (hasRedactedValue(cleanProxy) || !/^(https?|socks5h?):\/\/\S+$/i.test(cleanProxy))) {
+      toast.error('代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头且不含脱敏占位符')
+      return fail()
     }
-    const cfg = Object.fromEntries(draft.fields.map(f => [f.k, f.val]))
+    const cfg: Record<string, any> = {}
+    for (const f of draft.fields) {
+      if (isSecretField(f.k)) {
+        const sv = String(f.val ?? '').trim()
+        if (!sv) continue
+        if (hasRedactedValue(sv)) {
+          toast.error(`${f.label || f.k} 不能包含脱敏占位符，请留空保留或重新输入`)
+          return fail()
+        }
+      }
+      if (f.k === 'baseUrl' || f.k === 'proxyUrl' || f.k === 'cfSolverUrl') {
+        const tv = String(f.val ?? '').trim()
+        if (!tv && redactedUrlsRef.current[f.k]) {
+          cfg[f.k] = redactedUrlsRef.current[f.k]
+          continue
+        }
+        cfg[f.k] = tv
+        continue
+      }
+      if (typeof f.val === 'string' && hasRedactedValue(f.val)) continue
+      cfg[f.k] = f.val
+    }
+    const hasTypedPassword = Boolean(String(cfg.password ?? '').trim())
     const hasTypedCookie = Boolean(String(cfg.cookie ?? '').trim())
+    const effectiveBase = cleanBase || redactedUrlsRef.current.baseUrl || ''
     let originChanged = false
-    if (cleanBase && initialBaseUrlRef.current && cleanBase !== initialBaseUrlRef.current) {
+    if (effectiveBase && initialBaseUrlRef.current && effectiveBase !== initialBaseUrlRef.current) {
       try {
-        originChanged = new URL(cleanBase).origin !== new URL(initialBaseUrlRef.current).origin
+        originChanged = new URL(effectiveBase).origin !== new URL(initialBaseUrlRef.current).origin
       } catch {
         originChanged = true
       }
     }
     const nextHints: SecretHints = {
-      hasPassword: Boolean(savedSecretHints.hasPassword) || Boolean(String(cfg.password ?? '').trim()),
+      hasPassword: Boolean(savedSecretHints.hasPassword) || hasTypedPassword,
       hasCookie: Boolean(savedSecretHints.hasCookie) || hasTypedCookie,
+    }
+    if (originChanged && !hasTypedPassword) {
+      nextHints.hasPassword = false
     }
     const shouldWarnCookieReset = originChanged && !hasTypedCookie && Boolean(savedSecretHints.hasCookie)
     if (shouldWarnCookieReset) {
       nextHints.hasCookie = false
     }
+    busyRef.current = true
     setSaving(true)
     try {
-      if (backendOnline) {
-        await api.savePlugin(draft.id, draft.enabled, cfg)
-      }
-      const cleanedFields = draft.fields.map(f => {
+      await api.savePlugin(draft.id, draft.enabled, cfg)
+      if (!mountedRef.current) return { ok: true as const, enabled: draft.enabled, cleanedFields: draft.fields, nextHints }
+      const nextRedMap: Record<string, string> = { ...redactedUrlsRef.current }
+      const nextRedFlags: Record<string, boolean> = { ...redactedFlags }
+      const parentFields = draft.fields.map(f => {
         if (isSecretField(f.k)) return { ...f, val: '' }
-        if (f.k === 'baseUrl' || f.k === 'proxyUrl') {
-          return { ...f, val: maskUrlCredentials(String(f.val ?? '')) }
+        if (f.k === 'baseUrl' || f.k === 'proxyUrl' || f.k === 'cfSolverUrl') {
+          const tv = String(f.val ?? '').trim()
+          if (!tv && nextRedMap[f.k]) {
+            return { ...f, val: nextRedMap[f.k] }
+          }
+          const masked = maskUrlCredentials(tv)
+          if (hasRedactedValue(masked)) {
+            nextRedMap[f.k] = masked
+            nextRedFlags[f.k] = true
+          } else {
+            delete nextRedMap[f.k]
+            delete nextRedFlags[f.k]
+          }
+          return { ...f, val: masked }
         }
         return f
       })
-      initialBaseUrlRef.current = cleanBase
+      const cleanedFields = parentFields.map(f => {
+        if ((f.k === 'baseUrl' || f.k === 'proxyUrl' || f.k === 'cfSolverUrl') && nextRedFlags[f.k]) {
+          return { ...f, val: '' }
+        }
+        return f
+      })
+      redactedUrlsRef.current = nextRedMap
+      setRedactedFlags(nextRedFlags)
+      initialBaseUrlRef.current = effectiveBase
       setSavedSecretHints(nextHints)
       setDraft(d => (d ? { ...d, fields: cleanedFields } : null))
-      baselineRef.current = JSON.stringify({ enabled: draft.enabled, fields: cleanedFields.map(f => [f.k, f.val]) })
-      onSaved(draft.enabled, cleanedFields, nextHints)
+      baselineRef.current = JSON.stringify({ enabled: draft.enabled, fields: cleanedFields.map(f => [f.k, f.val]), redacted: Object.keys(nextRedMap).sort() })
+      onSaved(draft.enabled, parentFields, nextHints)
       if (shouldWarnCookieReset) {
         toast.info('站点域名已变更，请重新配置登录 Cookie')
       }
@@ -172,25 +266,68 @@ export function SiteSourcePluginDialog({
         toast.success(`${draft.name} 配置已保存`)
         onOpenChange(false)
       }
-      return true
+      return { ok: true as const, enabled: draft.enabled, cleanedFields: parentFields, nextHints }
     } catch (e: any) {
-      toast.error(e.message)
-      return false
+      if (mountedRef.current) toast.error(e.message)
+      return { ok: false as const, enabled: draft.enabled, cleanedFields: draft.fields, nextHints: savedSecretHints }
     } finally {
-      setSaving(false)
+      busyRef.current = false
+      if (mountedRef.current) setSaving(false)
+    }
+  }
+
+  const runLogin = async () => {
+    if (busyRef.current) return
+    const saved = await persistDraft(false)
+    if (!saved.ok || !mountedRef.current) return
+    busyRef.current = true
+    setLoggingIn(true)
+    try {
+      const res = await api.loginGyingProvider()
+      if (!mountedRef.current) return
+      const nextHints: SecretHints = { ...saved.nextHints, hasCookie: true }
+      setSavedSecretHints(nextHints)
+      onSaved(saved.enabled, saved.cleanedFields, nextHints)
+      toast.success(res.message || `观影登录成功（${res.durationMs} ms）`)
+    } catch (e: any) {
+      if (mountedRef.current) toast.error(e?.message || '观影登录失败')
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setLoggingIn(false)
+    }
+  }
+
+  const runSolveCF = async () => {
+    if (busyRef.current) return
+    const saved = await persistDraft(false)
+    if (!saved.ok || !mountedRef.current) return
+    busyRef.current = true
+    setSolvingCF(true)
+    try {
+      const targetProvider: 'seedhub' | 'aipan' = draft.id === 'ext_src_aipan' ? 'aipan' : 'seedhub'
+      const res = await api.solveProviderCF(targetProvider)
+      if (!mountedRef.current) return
+      const nextHints: SecretHints = { ...saved.nextHints, hasCookie: true }
+      setSavedSecretHints(nextHints)
+      onSaved(saved.enabled, saved.cleanedFields, nextHints)
+      toast.success(res.message || '验证成功')
+    } catch (e: any) {
+      if (mountedRef.current) toast.error(e?.message || '自动验证失败')
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setSolvingCF(false)
     }
   }
 
   const runTest = async () => {
     const kw = testKw.trim()
-    if (!kw) { toast.error('请输入测试片名'); return }
-    if (!backendOnline) { toast.info('离线演示模式暂不支持实时检索'); return }
+    if (!kw) { toast.error('请输入搜索片名'); return }
 
-    const currentSnap = JSON.stringify({ enabled: draft.enabled, fields: draft.fields.map(f => [f.k, f.val]) })
+    const currentSnap = JSON.stringify({ enabled: draft.enabled, fields: draft.fields.map(f => [f.k, f.val]), redacted: Object.keys(redactedUrlsRef.current).sort() })
     const hasUnsavedChanges = currentSnap !== baselineRef.current
     if (hasUnsavedChanges) {
-      const ok = await persistDraft(false)
-      if (!ok) return
+      const saved = await persistDraft(false)
+      if (!saved.ok || !mountedRef.current) return
     }
 
     const reqId = ++testReqRef.current
@@ -211,7 +348,7 @@ export function SiteSourcePluginDialog({
       }
     } catch (e: any) {
       if (testReqRef.current !== reqId) return
-      const msg = e?.message || '检索测试失败'
+      const msg = e?.message || '搜索失败'
       setTestErr(msg)
       toast.error(msg)
     } finally {
@@ -223,7 +360,7 @@ export function SiteSourcePluginDialog({
     <KDialog
       open={open}
       onOpenChange={v => {
-        if (!v && (saving || testing)) return
+        if (!v && (saving || loggingIn || solvingCF)) return
         onOpenChange(v)
       }}
       title={draft.name}
@@ -240,10 +377,10 @@ export function SiteSourcePluginDialog({
             <span>{draft.enabled ? '已启用' : '已停用'}</span>
           </div>
           <div className="flex items-center gap-2">
-            <KButton variant="outline" className="h-9 rounded-xl px-4" disabled={saving || testing} onClick={() => onOpenChange(false)}>
+            <KButton variant="outline" className="h-9 rounded-xl px-4" disabled={saving || testing || loggingIn || solvingCF} onClick={() => onOpenChange(false)}>
               取消
             </KButton>
-            <KButton variant="primary" className="h-9 rounded-xl px-5" disabled={saving} onClick={() => void persistDraft(true)}>
+            <KButton variant="primary" className="h-9 rounded-xl px-5" disabled={saving || loggingIn || solvingCF} onClick={() => void persistDraft(true)}>
               {saving ? '保存中...' : '保存配置'}
             </KButton>
           </div>
@@ -253,18 +390,28 @@ export function SiteSourcePluginDialog({
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           {valueFields.map(f => {
-            const saved = isSecretField(f.k) && isFieldSaved(f.k)
+            const wide = f.k === 'baseUrl' || f.k === 'cookie' || f.k === 'userAgent' || f.k === 'cfSolverUrl'
             return (
-              <div key={f.k} className={f.k === 'baseUrl' || f.k === 'cookie' || f.k === 'userAgent' ? 'space-y-1.5 sm:col-span-2' : 'space-y-1.5'}>
+              <div key={f.k} className={wide ? 'space-y-1.5 sm:col-span-2' : 'space-y-1.5'}>
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-[12.5px] font-medium text-foreground/80">{f.label}</label>
-                  {saved && (
-                    <span className="shrink-0 text-[11px] font-medium success-text">已配置</span>
+                  <label htmlFor={`site-src-${f.k}`} className="text-[12.5px] font-medium text-foreground/80">{f.label}</label>
+                  {redactedFlags[f.k] && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        delete redactedUrlsRef.current[f.k]
+                        setRedactedFlags(prev => { const n = { ...prev }; delete n[f.k]; return n })
+                      }}
+                      className="text-[11.5px] text-muted-foreground hover:text-foreground"
+                    >
+                      清空
+                    </button>
                   )}
                 </div>
                 <KInput
+                  id={`site-src-${f.k}`}
                   type={f.k === 'password' ? 'password' : 'text'}
-                  className={f.k === 'baseUrl' || f.k === 'proxyUrl' || f.k === 'cookie' || f.k === 'userAgent' ? `${FIELD_CLS} font-mono text-[13px]` : FIELD_CLS}
+                  className={wide || f.k === 'proxyUrl' ? `${FIELD_CLS} font-mono text-[13px]` : FIELD_CLS}
                   value={String(f.val ?? '')}
                   onChange={e =>
                     setDraft(d =>
@@ -293,35 +440,67 @@ export function SiteSourcePluginDialog({
           </div>
         )}
 
+        {draft.id === 'ext_src_gying' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-subtle/45 px-3.5 py-2.5">
+            <span className="text-[12px] text-muted-foreground">
+              {savedSecretHints.hasCookie ? '登录凭证有效，失效时可重新登录' : '填写账密后点击登录自动保存凭证'}
+            </span>
+            <KButton
+              variant={savedSecretHints.hasCookie ? 'outline' : 'primary'}
+              size="sm"
+              className="h-8 shrink-0 rounded-lg px-3.5"
+              disabled={loggingIn || saving || testing}
+              onClick={() => void runLogin()}
+            >
+              {loggingIn ? '登录中...' : savedSecretHints.hasCookie ? '重新登录' : '登录'}
+            </KButton>
+          </div>
+        )}
+
+        {(draft.id === 'ext_src_seedhub' || draft.id === 'ext_src_aipan') && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-subtle/45 px-3.5 py-2.5">
+            <span className="text-[12px] text-muted-foreground">
+              {savedSecretHints.hasCookie ? '站点访问凭证已就绪，失效时自动刷新' : '点击刷新站点访问凭证'}
+            </span>
+            <KButton
+              variant={savedSecretHints.hasCookie ? 'outline' : 'primary'}
+              size="sm"
+              className="h-8 shrink-0 rounded-lg px-3.5"
+              disabled={solvingCF || saving || testing}
+              onClick={() => void runSolveCF()}
+            >
+              {solvingCF ? '验证中...' : savedSecretHints.hasCookie ? '刷新凭证' : '获取凭证'}
+            </KButton>
+          </div>
+        )}
+
         <div className="space-y-3 border-t border-border/70 pt-4">
           {isGyingMissingCreds && (
             <div className="rounded-xl border border-[hsl(var(--warning)/0.3)] bg-[hsl(var(--warning-soft))] px-3.5 py-2 text-[12px] warning-text">
-              观影站点需登录后才可搜索，请先填写账号密码（支持自动登录）或粘贴登录 Cookie
+              观影站点需登录后才可搜索，请先填写账号密码并点击「登录」，或直接粘贴登录 Cookie
             </div>
           )}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[13px] font-semibold text-foreground">测试搜索</span>
-            {testMeta && (
-              <span className="text-[12px] text-muted-foreground num">
-                {testMeta.count} 条结果 · {testMeta.durationMs} ms
-              </span>
-            )}
-          </div>
           <div className="flex items-center gap-2">
             <KInput
+              aria-label={`搜索「${draft.name}」资源`}
               className={FIELD_CLS}
               value={testKw}
               onChange={e => {
                 setTestKw(e.target.value)
                 if (testErr) setTestErr('')
               }}
-              onKeyDown={e => { if (e.key === 'Enter' && !testing && !saving) void runTest() }}
-              placeholder={`输入片名测试「${draft.name}」连通性...`}
+              onKeyDown={e => { if (e.key === 'Enter' && !testing && !saving && !loggingIn && !solvingCF) void runTest() }}
+              placeholder={`输入片名搜索「${draft.name}」资源...`}
             />
-            <KButton variant="outline" className="h-10 shrink-0 rounded-xl px-4" disabled={testing || saving} onClick={() => void runTest()}>
-              <IconSearch className="h-3.5 w-3.5" /> {testing ? '测试中...' : '测试'}
+            <KButton variant="outline" className="h-10 shrink-0 rounded-xl px-4" disabled={testing || saving || loggingIn || solvingCF} onClick={() => void runTest()}>
+              <IconSearch className="h-3.5 w-3.5" /> {testing ? '搜索中...' : '搜索'}
             </KButton>
           </div>
+          {testMeta && (
+            <div className="text-[12px] text-muted-foreground num">
+              {testMeta.count} 条结果 · {testMeta.durationMs} ms
+            </div>
+          )}
           {testErr && (
             <div className="rounded-xl border border-[hsl(var(--destructive)/0.3)] bg-[hsl(var(--destructive-soft))] px-3.5 py-2 text-[12px] destructive-text">
               {testErr}

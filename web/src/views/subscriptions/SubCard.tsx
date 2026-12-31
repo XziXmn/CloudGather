@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   IconArchive,
   IconBolt,
+  IconChevronDown,
   IconEdit,
   IconVideoFile,
   IconPause,
@@ -11,9 +13,9 @@ import {
   IconUndo,
 } from '@/components/icons/AppIcons'
 import { KButton, KCheckbox, KProgress, StatusText } from '@/components/kit/KitPrimitives'
-import type { SubscriptionItem } from '@/lib/api'
+import type { DefaultSubscribeConfig, SubscriptionItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { MEDIA_TYPE_LABEL, ROUTING_LABEL, computeSubProgress, fmtShortTime, posterProxyUrl } from './constants'
+import { ROUTING_LABEL, computeSubProgress, fmtShortTime, getMediaTypeLabel, isSingleVideoMediaType, posterProxyUrl } from './constants'
 
 function renderWindowStatus(s: SubscriptionItem) {
   if (s.status === 'paused') return <StatusText tone="muted">已暂停</StatusText>
@@ -26,8 +28,8 @@ function renderWindowStatus(s: SubscriptionItem) {
 
 export function SubCard({
   item,
+  defaultConfigs,
   storageName,
-  backendOnline,
   batchMode,
   selected,
   checking,
@@ -42,8 +44,8 @@ export function SubCard({
   onDelete,
 }: {
   item: SubscriptionItem
+  defaultConfigs?: Record<string, DefaultSubscribeConfig>
   storageName: (id: string) => string
-  backendOnline: boolean
   batchMode: boolean
   selected: boolean
   checking: boolean
@@ -61,7 +63,7 @@ export function SubCard({
   useEffect(() => {
     setImgErr(false)
   }, [item.posterUrl])
-  const posterSrc = imgErr ? '' : posterProxyUrl(item.posterUrl, backendOnline)
+  const posterSrc = imgErr ? '' : posterProxyUrl(item.posterUrl)
   const prog = computeSubProgress(item)
   const upgPct = Math.max(0, Math.min(100, item.currentPriority || 0))
 
@@ -92,6 +94,7 @@ export function SubCard({
       <div
         role="button"
         tabIndex={0}
+        aria-label={batchMode ? `选择 ${item.title}` : `查看 ${item.title} 详情`}
         onClick={handleCardActivate}
         onKeyDown={e => {
           if (e.target !== e.currentTarget) return
@@ -115,11 +118,11 @@ export function SubCard({
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-muted-foreground/60">
               <IconVideoFile className="h-7 w-7" />
-              <span className="text-[10.5px] font-medium">{MEDIA_TYPE_LABEL[item.mediaType] || item.mediaType}</span>
+              <span className="text-[10.5px] font-medium">{getMediaTypeLabel(item.mediaType, defaultConfigs)}</span>
             </div>
           )}
           {!batchMode && item.voteAverage && item.voteAverage > 0 ? (
-            <span className="absolute right-1 top-1 rounded bg-slate-950/75 px-1.5 py-0.5 text-[10.5px] font-semibold text-white num">
+            <span className="absolute right-1 top-1 rounded bg-black/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-white num">
               {item.voteAverage.toFixed(1)}
             </span>
           ) : null}
@@ -132,8 +135,8 @@ export function SubCard({
             <h3 className="line-clamp-2 text-[15px] font-medium leading-snug text-foreground">{item.title}</h3>
           </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground num">
-              <span>{MEDIA_TYPE_LABEL[item.mediaType] || item.mediaType}</span>
-              {item.mediaType !== 'movie' && <span>S{String(item.seasonNum || 1).padStart(2, '0')}</span>}
+              <span>{getMediaTypeLabel(item.mediaType, defaultConfigs)}</span>
+              {!isSingleVideoMediaType(item.mediaType) && <span>S{String(item.seasonNum || 1).padStart(2, '0')}</span>}
               {item.year > 0 && <span>{item.year}</span>}
               <span>· {item.autoMode === 'auto' ? '自动执行' : '先询问'}</span>
             </div>
@@ -142,7 +145,7 @@ export function SubCard({
             </div>
           </div>
 
-          <div className="space-y-1.5">
+          <div className="min-h-[30px] space-y-1.5">
             {prog.hasRange ? (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11.5px] text-muted-foreground num">
@@ -165,24 +168,23 @@ export function SubCard({
         </div>
       </div>
 
-      {/* Bottom Action Footer */}
+      {item.lastError && !batchMode && (
+        <div className="flex items-center gap-1.5 border-t border-[hsl(var(--warning)/0.3)] bg-[hsl(var(--warning-soft))] px-3 py-1 text-[11px] warning-text">
+          <IconBolt className="h-3 w-3 shrink-0" />
+          <span className="truncate" title={item.lastError}>{item.lastError}</span>
+        </div>
+      )}
+
+      {/* Bottom Action Footer (<= 4 single-line controls) */}
       {!batchMode && (
-        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-1.5 border-t border-border/70 bg-subtle/35 px-3 py-1.5">
-          <div className="flex flex-wrap items-center gap-1">
-            <KButton
-              variant="ghost"
-              size="sm"
-              onClick={onOpenDetail}
-              className="h-7 px-2 text-[12px]"
-            >
-              详情与候选
-            </KButton>
+        <div className="mt-auto flex flex-nowrap items-center justify-between gap-1 border-t border-border/70 bg-subtle/35 px-3 py-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <KButton
               variant="ghost"
               size="sm"
               disabled={checking || item.status === 'paused'}
               onClick={onCheckNow}
-              className="h-7 px-2 text-[12px]"
+              className="h-7 whitespace-nowrap px-2 text-[12px]"
             >
               <IconRadar className={cn('h-3.5 w-3.5', checking && 'animate-spin')} />
               {checking ? '检查中' : '立即检查'}
@@ -192,33 +194,60 @@ export function SubCard({
               size="sm"
               disabled={pausing}
               onClick={onTogglePause}
-              className="h-7 px-2 text-[12px]"
+              className="h-7 whitespace-nowrap px-2 text-[12px]"
             >
               {item.status === 'paused' ? <IconPlay className="h-3.5 w-3.5" /> : <IconPause className="h-3.5 w-3.5" />}
-              {item.status === 'paused' ? '恢复' : '暂停'}
+              {pausing ? '处理中' : (item.status === 'paused' ? '恢复' : '暂停')}
             </KButton>
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
             <KButton variant="ghost" size="icon" className="h-7 w-7" title="编辑订阅" aria-label={`编辑 ${item.title}`} onClick={onEdit}>
               <IconEdit className="h-3.5 w-3.5" />
             </KButton>
-            <KButton variant="ghost" size="icon" className="h-7 w-7" title="重置进度" aria-label={`重置 ${item.title}`} onClick={onReset}>
-              <IconUndo className="h-3.5 w-3.5" />
-            </KButton>
-            <KButton variant="ghost" size="icon" className="h-7 w-7" title="归档到历史" aria-label={`归档 ${item.title}`} onClick={onArchive}>
-              <IconArchive className="h-3.5 w-3.5" />
-            </KButton>
-            <KButton variant="ghost" size="icon" className="h-7 w-7 destructive-text" title="删除订阅" aria-label={`删除订阅 ${item.title}`} onClick={onDelete}>
-              <IconTrash className="h-3.5 w-3.5" />
-            </KButton>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <KButton variant="ghost" size="sm" className="h-7 whitespace-nowrap px-2 text-[12px]" aria-label={`更多操作 ${item.title}`}>
+                  更多 <IconChevronDown className="h-3 w-3" />
+                </KButton>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={4}
+                  className="anim-popover z-[200] min-w-[140px] rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                >
+                  <DropdownMenu.Item
+                    onSelect={onOpenDetail}
+                    className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 text-[12.5px] outline-none hover:bg-muted data-[highlighted]:bg-muted"
+                  >
+                    查看详情与候选
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    disabled={checking || pausing}
+                    onSelect={onReset}
+                    className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 text-[12.5px] outline-none hover:bg-muted data-[highlighted]:bg-muted data-[disabled]:pointer-events-none data-[disabled]:opacity-50"
+                  >
+                    <IconUndo className="h-3.5 w-3.5 text-muted-foreground" /> 重置进度
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    disabled={checking || pausing}
+                    onSelect={onArchive}
+                    className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 text-[12.5px] outline-none hover:bg-muted data-[highlighted]:bg-muted data-[disabled]:pointer-events-none data-[disabled]:opacity-50"
+                  >
+                    <IconArchive className="h-3.5 w-3.5 text-muted-foreground" /> 归档到历史
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator className="my-1 h-px bg-border/70" />
+                  <DropdownMenu.Item
+                    disabled={checking || pausing}
+                    onSelect={onDelete}
+                    className="flex h-8 cursor-pointer items-center gap-2 rounded-md px-2.5 text-[12.5px] destructive-text outline-none hover:bg-[hsl(var(--destructive-soft))] data-[highlighted]:bg-[hsl(var(--destructive-soft))] data-[disabled]:pointer-events-none data-[disabled]:opacity-50"
+                  >
+                    <IconTrash className="h-3.5 w-3.5" /> 删除订阅
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           </div>
-        </div>
-      )}
-
-      {item.lastError && !batchMode && (
-        <div className="flex items-center gap-1.5 border-t border-[hsl(var(--warning)/0.3)] bg-[hsl(var(--warning-soft))] px-3 py-1 text-[11px] warning-text">
-          <IconBolt className="h-3 w-3 shrink-0" />
-          <span className="truncate" title={item.lastError}>{item.lastError}</span>
         </div>
       )}
     </article>

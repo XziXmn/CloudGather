@@ -62,6 +62,11 @@ export function App() {
   const [authError, setAuthError] = React.useState('')
   const [loginPw, setLoginPw] = React.useState('')
   const [loginBusy, setLoginBusy] = React.useState(false)
+  const [reconnecting, setReconnecting] = React.useState(false)
+  const [loggingOut, setLoggingOut] = React.useState(false)
+  const loginBusyRef = React.useRef(false)
+  const reconnectingRef = React.useRef(false)
+  const loggingOutRef = React.useRef(false)
   const authReqSeqRef = React.useRef(0)
 
   const checkAuth = React.useCallback(() => {
@@ -136,10 +141,12 @@ export function App() {
         <form
           onSubmit={async e => {
             e.preventDefault()
+            if (loginBusyRef.current) return
             if (!loginPw.trim()) {
               toast.error('请输入管理密码')
               return
             }
+            loginBusyRef.current = true
             setLoginBusy(true)
             try {
               await api.login(loginPw.trim())
@@ -147,6 +154,7 @@ export function App() {
             } catch (err: any) {
               toast.error(err.message || '登录失败')
             } finally {
+              loginBusyRef.current = false
               setLoginBusy(false)
             }
           }}
@@ -157,7 +165,7 @@ export function App() {
             <span className="text-[17px] font-semibold">Cirro 登录验证</span>
           </div>
           <p className="text-[12.5px] text-muted-foreground">当前已启用管理端密码保护，请输入密码继续。</p>
-          <KInput type="password" placeholder="输入管理密码" value={loginPw} onChange={e => setLoginPw(e.target.value)} autoFocus />
+          <KInput type="password" aria-label="管理密码" autoComplete="current-password" placeholder="输入管理密码" value={loginPw} onChange={e => setLoginPw(e.target.value)} autoFocus />
           <KButton type="submit" variant="primary" className="w-full" disabled={loginBusy}>
             {loginBusy ? '验证中...' : '登录'}
           </KButton>
@@ -194,9 +202,12 @@ export function App() {
               <BrandMark className="h-[22px] w-[22px] primary-text" />
               <span>Cirro</span>
             </button>
-            <span
+            <button
+              type="button"
+              aria-label={schedulerRunning ? '后台调度运行中' : '后台调度已暂停'}
               title={schedulerRunning ? '后台调度运行中' : '后台调度已暂停（可在设置 → 常规切换）'}
-              className="grid h-5 w-5 place-items-center rounded-full"
+              onClick={() => toast.info(schedulerRunning ? '后台调度运行中' : '后台调度已暂停，可在「设置 → 常规」切换')}
+              className="grid h-5 w-5 place-items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45"
             >
               <span
                 className={cn(
@@ -204,12 +215,16 @@ export function App() {
                   schedulerRunning ? 'bg-[hsl(var(--success))]' : 'bg-[hsl(var(--warning))]',
                 )}
               />
-            </span>
+            </button>
             {!backendOnline && (
               <button
                 type="button"
-                title="未连接到后端服务，当前展示为本地演示数据，点击尝试重连"
+                disabled={reconnecting}
+                title="未连接到后端服务，点击尝试重连"
                 onClick={() => {
+                  if (reconnectingRef.current) return
+                  reconnectingRef.current = true
+                  setReconnecting(true)
                   let sawUnauth = false
                   const onUnauth = () => { sawUnauth = true }
                   window.addEventListener('cirro:unauthorized', onUnauth, { once: true })
@@ -220,11 +235,13 @@ export function App() {
                     })
                     .finally(() => {
                       window.removeEventListener('cirro:unauthorized', onUnauth)
+                      reconnectingRef.current = false
+                      setReconnecting(false)
                     })
                 }}
-                className="inline-flex shrink-0 whitespace-nowrap rounded-md border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text hover:opacity-85 sm:text-[11px]"
+                className="inline-flex shrink-0 whitespace-nowrap rounded-md border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text hover:opacity-85 disabled:opacity-55 sm:text-[11px]"
               >
-                演示模式
+                {reconnecting ? '连接中...' : '未连接'}
               </button>
             )}
           </div>
@@ -266,18 +283,25 @@ export function App() {
             {(backendOnline ? Boolean(systemSettings.authEnabled) : authEnabled) && (
               <button
                 type="button"
+                disabled={loggingOut}
                 title="退出登录"
                 onClick={async () => {
+                  if (loggingOutRef.current) return
+                  loggingOutRef.current = true
+                  setLoggingOut(true)
                   try {
                     await api.logout()
                     window.location.reload()
                   } catch (e: any) {
                     toast.error(`退出失败：${e?.message || '请稍后重试'}`)
+                  } finally {
+                    loggingOutRef.current = false
+                    setLoggingOut(false)
                   }
                 }}
-                className="pressable rounded-lg border border-border bg-card px-2.5 py-1 text-[12px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="pressable rounded-lg border border-border bg-card px-2.5 py-1 text-[12px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-55"
               >
-                退出
+                {loggingOut ? '退出中...' : '退出'}
               </button>
             )}
             <div
@@ -303,7 +327,7 @@ export function App() {
                 >
                   <span
                     className="h-3.5 w-3.5 rounded-full border border-foreground/20 dark:border-white/35"
-                    style={{ background: p.id === 'dark' ? 'linear-gradient(135deg, #334155 0%, #0F172A 100%)' : p.swatch }}
+                    style={{ background: p.swatch }}
                   />
                 </button>
               )

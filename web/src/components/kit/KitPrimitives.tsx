@@ -1,89 +1,83 @@
 import React from 'react'
 import {
   ShButton,
+  ShCombobox,
   ShInput,
   ShSwitch,
   ShCheckbox,
+  ShSearchSelect,
   ShSelect,
+  ShTextarea,
   ShTabs,
   ShDialog,
   type SelectOption,
+  type ShButtonProps,
+  type ShComboboxProps,
+  type ShSelectProps,
 } from '@/components/shadcn/ui'
 import { cn } from '@/lib/utils'
 
 /* Pure shadcn/ui + Radix primitives with Emil Kowalski motion semantics */
 
-export function KButton({
-  variant = 'outline',
-  size = 'default',
-  className,
-  children,
-  onClick,
-  disabled,
-  title,
-  type = 'button',
-  'aria-label': ariaLabel,
-}: {
-  variant?: 'primary' | 'outline' | 'ghost' | 'danger' | 'dangerSoft'
-  size?: 'default' | 'sm' | 'icon'
-  className?: string
-  children: React.ReactNode
-  onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void
-  disabled?: boolean
-  title?: string
-  type?: 'button' | 'submit'
-  'aria-label'?: string
-}) {
-  return (
-    <ShButton
-      type={type}
-      variant={variant}
-      size={size}
-      disabled={disabled}
-      title={title}
-      aria-label={ariaLabel}
-      onClick={onClick}
-      className={className}
-    >
-      {children}
-    </ShButton>
-  )
-}
+export const KButton = React.forwardRef<HTMLButtonElement, ShButtonProps>(
+  ({ variant = 'outline', size = 'default', type = 'button', ...props }, ref) => (
+    <ShButton ref={ref} type={type} variant={variant} size={size} {...props} />
+  ),
+)
+KButton.displayName = 'KButton'
 
-export function KInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <ShInput {...(props.autoFocus ? { 'data-autofocus': 'true' } : {})} {...props} />
-}
+export const KInput = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(
+  (props, ref) => (
+    <ShInput ref={ref} {...(props.autoFocus ? { 'data-autofocus': 'true' } : {})} {...props} />
+  ),
+)
+KInput.displayName = 'KInput'
 
-export function KSwitch(props: {
-  checked: boolean
-  onCheckedChange: (v: boolean) => void
-  disabled?: boolean
-  'aria-label'?: string
-}) {
-  return <ShSwitch {...props} />
-}
+export const KTextarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTMLAttributes<HTMLTextAreaElement>>(
+  (props, ref) => <ShTextarea ref={ref} {...props} />,
+)
+KTextarea.displayName = 'KTextarea'
 
-export function KCheckbox(props: {
-  checked: boolean
-  onCheckedChange: (v: boolean) => void
-  disabled?: boolean
-  'aria-label'?: string
-}) {
-  return <ShCheckbox {...props} />
-}
+export const KSwitch = React.forwardRef<
+  HTMLButtonElement,
+  {
+    id?: string
+    checked: boolean
+    onCheckedChange: (v: boolean) => void
+    disabled?: boolean
+    'aria-label'?: string
+  }
+>((props, ref) => <ShSwitch ref={ref} {...props} />)
+KSwitch.displayName = 'KSwitch'
 
-export function KSelect(props: {
-  value: string
-  onValueChange: (v: string) => void
-  options: SelectOption[]
-  placeholder?: string
-  className?: string
-  disabled?: boolean
-  footerAction?: { label: string; onClick: () => void }
-  'aria-label'?: string
-}) {
-  return <ShSelect {...props} />
-}
+export const KCheckbox = React.forwardRef<
+  HTMLButtonElement,
+  {
+    id?: string
+    checked: boolean
+    onCheckedChange: (v: boolean) => void
+    disabled?: boolean
+    'aria-label'?: string
+  }
+>((props, ref) => <ShCheckbox ref={ref} {...props} />)
+KCheckbox.displayName = 'KCheckbox'
+
+export const KSelect = React.forwardRef<HTMLButtonElement, ShSelectProps>((props, ref) => (
+  <ShSelect ref={ref} {...props} />
+))
+KSelect.displayName = 'KSelect'
+
+export const KSearchSelect = React.forwardRef<HTMLButtonElement, Omit<ShSelectProps, 'searchable'>>(
+  (props, ref) => <ShSearchSelect ref={ref} {...props} />,
+)
+KSearchSelect.displayName = 'KSearchSelect'
+
+export const KCombobox = React.forwardRef<HTMLInputElement, ShComboboxProps>((props, ref) => (
+  <ShCombobox ref={ref} {...props} />
+))
+KCombobox.displayName = 'KCombobox'
+
+export type { SelectOption }
 
 export function KTabs(props: {
   value: string
@@ -188,7 +182,7 @@ export function StatusText({
   )
 }
 
-export { KPathInput, type KPathInputProps } from './PathInput'
+export { KPathInput } from './PathInput'
 
 export function SwitchRow({
   title,
@@ -197,6 +191,8 @@ export function SwitchRow({
   onCheckedChange,
   danger,
   disabled,
+  borderless,
+  className,
 }: {
   title: string
   desc?: string
@@ -204,16 +200,27 @@ export function SwitchRow({
   onCheckedChange: (v: boolean) => void
   danger?: boolean
   disabled?: boolean
+  borderless?: boolean
+  className?: string
 }) {
+  const switchId = React.useId()
   return (
-    <div className={cn('flex items-center justify-between gap-4 border-b border-border/70 py-3 last:border-b-0 last:pb-0', disabled && 'opacity-55')}>
+    <div
+      className={cn(
+        'flex items-center justify-between gap-4 py-3',
+        !borderless && 'border-b border-border/70 last:border-b-0 last:pb-0',
+        borderless && 'py-1',
+        disabled && 'opacity-55',
+        className,
+      )}
+    >
       <div className="min-w-0">
-        <div className={cn('text-[13.5px] font-medium', danger ? 'destructive-text' : 'text-foreground')}>
+        <label htmlFor={switchId} className={cn('block cursor-pointer text-[13.5px] font-medium', danger ? 'destructive-text' : 'text-foreground', disabled && 'cursor-not-allowed')}>
           {title}
-        </div>
+        </label>
         {desc && <div className="mt-0.5 text-[12.5px] text-muted-foreground">{desc}</div>}
       </div>
-      <KSwitch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} aria-label={title} />
+      <KSwitch id={switchId} checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} aria-label={title} />
     </div>
   )
 }
@@ -237,21 +244,36 @@ export function ConfirmModal({
 }) {
   const [busy, setBusy] = React.useState(false)
   const busyRef = React.useRef(false)
+  const mountedRef = React.useRef(true)
+  const confirmSeqRef = React.useRef(0)
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      confirmSeqRef.current += 1
+    }
+  }, [])
   React.useEffect(() => {
     if (!open) {
+      confirmSeqRef.current += 1
       busyRef.current = false
       setBusy(false)
     }
   }, [open])
   const handleConfirm = async () => {
     if (busyRef.current) return
+    const seq = ++confirmSeqRef.current
     busyRef.current = true
     setBusy(true)
     try {
       await onConfirm()
+    } catch {
+      /* caller handles user-facing error toast */
     } finally {
-      busyRef.current = false
-      setBusy(false)
+      if (confirmSeqRef.current === seq) {
+        busyRef.current = false
+        if (mountedRef.current) setBusy(false)
+      }
     }
   }
   return (

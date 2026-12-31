@@ -2,13 +2,14 @@ import React, { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { IconArrowDown, IconArrowUp, IconPlus, IconTrash } from '@/components/icons/AppIcons'
 import { ConfirmModal, KButton, KDialog, KInput, KSelect, KSwitch } from '@/components/kit/KitPrimitives'
-import { api, type BuiltinRuleSpecItem, type FilterRuleGroupItem } from '@/lib/api'
+import { api, type BuiltinRuleSpecItem, type DefaultSubscribeConfig, type FilterRuleGroupItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { FALLBACK_BUILTINS } from './constants'
+import { FALLBACK_BUILTINS, getMediaTypeOptions } from './constants'
 
 function consumeRegexToken(expr: string, start: number): number {
   let i = start + 3 // skip "re:"
   let inClass = false
+  let parenDepth = 0
   let escaped = false
   while (i < expr.length) {
     const ch = expr[i]
@@ -32,8 +33,23 @@ function consumeRegexToken(expr: string, start: number): number {
       i++
       continue
     }
-    if (!inClass && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '&' || ch === '|' || ch === '>' || ch === ')')) {
-      break
+    if (!inClass) {
+      if (ch === '(') {
+        parenDepth++
+        i++
+        continue
+      }
+      if (ch === ')') {
+        if (parenDepth > 0) {
+          parenDepth--
+          i++
+          continue
+        }
+        break
+      }
+      if (parenDepth === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '&' || ch === '|' || ch === '>')) {
+        break
+      }
     }
     i++
   }
@@ -138,12 +154,12 @@ function tokenState(layer: string, token: string): 'off' | 'req' | 'not' {
 export function RuleGroupDialog({
   open,
   onOpenChange,
-  backendOnline,
+  defaultConfigs,
   onChanged,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
-  backendOnline: boolean
+  defaultConfigs?: Record<string, DefaultSubscribeConfig>
   onChanged: (groups: FilterRuleGroupItem[]) => void
 }) {
   const [groups, setGroups] = useState<FilterRuleGroupItem[]>([])
@@ -153,12 +169,14 @@ export function RuleGroupDialog({
   const [mediaType, setMediaType] = useState('')
   const [category, setCategory] = useState('')
   const [layers, setLayers] = useState<string[]>(['4K & CNSUB'])
+  const [activeLayerIdx, setActiveLayerIdx] = useState(0)
   const [isDefaultSub, setIsDefaultSub] = useState(false)
   const [isDefaultUpgrade, setIsDefaultUpgrade] = useState(false)
   const [sortOrder, setSortOrder] = useState(50)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+  const busyRef = React.useRef(false)
 
   // Live tester state
   const [sampleTitle, setSampleTitle] = useState('Dune.2024.2160p.WEB-DL.HDR.DDP5.1.中字.mkv')
@@ -168,6 +186,8 @@ export function RuleGroupDialog({
   const busy = saving || deleting
   const userInteractedRef = React.useRef(false)
   const listReqGenRef = React.useRef(0)
+  const testReqRef = React.useRef(0)
+  const mountedRef = React.useRef(true)
   const openRef = React.useRef(open)
   const groupsRef = React.useRef(groups)
   const activeIdRef = React.useRef(activeId)
@@ -175,15 +195,26 @@ export function RuleGroupDialog({
   groupsRef.current = groups
   activeIdRef.current = activeId
 
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      testReqRef.current += 1
+    }
+  }, [])
+
   const markInteracted = () => { userInteractedRef.current = true }
 
   const selectGroup = (g: FilterRuleGroupItem) => {
     userInteractedRef.current = true
+    testReqRef.current += 1
+    setTesting(false)
     setActiveId(g.id)
     setName(g.name)
     setMediaType(g.mediaType || '')
     setCategory(g.category || '')
     setLayers(splitLayers(g.ruleString || ''))
+    setActiveLayerIdx(0)
     setIsDefaultSub(Boolean(g.isDefaultSub))
     setIsDefaultUpgrade(Boolean(g.isDefaultUpgrade))
     setSortOrder(g.sortOrder ?? 50)
@@ -192,11 +223,14 @@ export function RuleGroupDialog({
 
   const startNew = () => {
     userInteractedRef.current = true
+    testReqRef.current += 1
+    setTesting(false)
     setActiveId('')
     setName('')
     setMediaType('')
     setCategory('')
     setLayers(['1080P & CNSUB'])
+    setActiveLayerIdx(0)
     setIsDefaultSub(false)
     setIsDefaultUpgrade(false)
     setSortOrder(50)
@@ -206,11 +240,12 @@ export function RuleGroupDialog({
   useEffect(() => {
     if (!open) {
       listReqGenRef.current += 1
+      testReqRef.current += 1
+      setTesting(false)
       setDeleteConfirmOpen(false)
       return
     }
     userInteractedRef.current = false
-    if (!backendOnline) return
     const gen = ++listReqGenRef.current
     api.listFilterRuleGroups()
       .then(res => {
@@ -232,11 +267,12 @@ export function RuleGroupDialog({
         }
       })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, backendOnline])
+  }, [open])
 
   const ruleString = layers.map(x => x.trim()).filter(Boolean).join(' > ')
 
   const handleSave = async () => {
+    if (busyRef.current) return
     if (!name.trim()) {
       toast.error('请填写规则组名称')
       return
@@ -245,10 +281,7 @@ export function RuleGroupDialog({
       toast.error('请至少配置一个优先级层级')
       return
     }
-    if (!backendOnline) {
-      toast.info('离线演示模式下跳过保存')
-      return
-    }
+    busyRef.current = true
     setSaving(true)
     try {
       const saved = await api.saveFilterRuleGroup({
@@ -261,6 +294,7 @@ export function RuleGroupDialog({
         isDefaultUpgrade,
         sortOrder,
       })
+      if (!openRef.current) return
       const optimistic = groups.some(x => x.id === saved.id)
         ? groups.map(x => (x.id === saved.id ? saved : x))
         : [...groups, saved]
@@ -278,18 +312,21 @@ export function RuleGroupDialog({
         })
         .catch(() => {})
     } catch (e: any) {
-      toast.error(e.message)
+      if (openRef.current) toast.error(e.message)
     } finally {
-      setSaving(false)
+      busyRef.current = false
+      if (mountedRef.current) setSaving(false)
     }
   }
 
   const handleDelete = async () => {
-    if (!activeId || !backendOnline) return
+    if (!activeId || busyRef.current) return
     const deletedId = activeId
+    busyRef.current = true
     setDeleting(true)
     try {
       await api.deleteFilterRuleGroup(deletedId)
+      if (!openRef.current) return
       const remaining = groups.filter(x => x.id !== deletedId)
       setGroups(remaining)
       onChanged(remaining)
@@ -307,9 +344,10 @@ export function RuleGroupDialog({
         })
         .catch(() => {})
     } catch (e: any) {
-      toast.error(e.message)
+      if (openRef.current) toast.error(e.message)
     } finally {
-      setDeleting(false)
+      busyRef.current = false
+      if (mountedRef.current) setDeleting(false)
     }
   }
 
@@ -318,19 +356,18 @@ export function RuleGroupDialog({
       toast.error('请输入样本标题和规则表达式')
       return
     }
-    if (!backendOnline) {
-      toast.info('离线演示模式下无法调用服务端规则引擎')
-      return
-    }
+    const reqId = ++testReqRef.current
     setTesting(true)
     try {
       const res = await api.testFilterRuleGroup({ title: sampleTitle.trim(), ruleString })
+      if (!mountedRef.current || !openRef.current || testReqRef.current !== reqId) return
       setTestResult(res)
     } catch (e: any) {
+      if (!mountedRef.current || !openRef.current || testReqRef.current !== reqId) return
       setTestResult(null)
       toast.error(`试算失败：${e.message}`)
     } finally {
-      setTesting(false)
+      if (mountedRef.current && testReqRef.current === reqId) setTesting(false)
     }
   }
 
@@ -398,13 +435,13 @@ export function RuleGroupDialog({
               <div className="rounded-xl border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning-soft))] px-4 py-2.5 text-[12px] leading-relaxed warning-text">
                 提示：当前未设置默认
                 {[missingDefaultSub ? '普通订阅' : '', missingDefaultUpgrade ? '洗版升级' : ''].filter(Boolean).join('与')}
-                规则组，未绑定的订阅将回退至内置策略。
+                规则组，未绑定的订阅将使用默认策略。
               </div>
             )}
             <div className="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-3">
               <div className="space-y-1.5">
-                <label className="text-[12.5px] font-medium text-foreground/80">规则组名称</label>
-                <KInput className="h-10 rounded-xl" value={name} onChange={e => { markInteracted(); setName(e.target.value) }} placeholder="例如：4K 中字优先" />
+                <label htmlFor="rg-name" className="text-[12.5px] font-medium text-foreground/80">规则组名称</label>
+                <KInput id="rg-name" className="h-10 rounded-xl" value={name} onChange={e => { markInteracted(); setName(e.target.value) }} placeholder="例如：4K 中字优先" />
               </div>
               <div className="space-y-1.5">
                 <label className="text-[12.5px] font-medium text-foreground/80">适用类型</label>
@@ -413,18 +450,18 @@ export function RuleGroupDialog({
                   className="h-10 rounded-xl"
                   value={mediaType || '__all__'}
                   onValueChange={v => { markInteracted(); setMediaType(v === '__all__' ? '' : v) }}
-                  options={[
-                    { value: '__all__', label: '全部类型' },
-                    { value: 'tv', label: '剧集' },
-                    { value: 'anime', label: '番剧' },
-                    { value: 'variety', label: '综艺' },
-                    { value: 'movie', label: '电影' },
-                  ]}
+                  options={(() => {
+                    const opts = getMediaTypeOptions(defaultConfigs, { value: '__all__', label: '全部类型' })
+                    if (mediaType && !opts.some(o => o.value === mediaType)) {
+                      opts.push({ value: mediaType, label: `自定义：${mediaType}` })
+                    }
+                    return opts
+                  })()}
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-[12.5px] font-medium text-foreground/80">分类标签</label>
-                <KInput className="h-10 rounded-xl" value={category} onChange={e => { markInteracted(); setCategory(e.target.value) }} placeholder="通用 / 国漫 / 发烧" />
+                <label htmlFor="rg-category" className="text-[12.5px] font-medium text-foreground/80">分类标签</label>
+                <KInput id="rg-category" className="h-10 rounded-xl" value={category} onChange={e => { markInteracted(); setCategory(e.target.value) }} placeholder="通用 / 国漫 / 发烧" />
               </div>
             </div>
 
@@ -466,18 +503,29 @@ export function RuleGroupDialog({
                   <div className="text-[12.5px] font-medium text-foreground/80">优先级层级</div>
                   <p className="mt-0.5 text-[11.5px] text-muted-foreground/75">从高到低依次匹配；点击标签切换 要求 / 排除 / 取消</p>
                 </div>
-                <KButton variant="outline" size="sm" className="rounded-xl" onClick={() => { markInteracted(); setLayers(prev => [...prev, '']); setTestResult(null) }}>
+                <KButton variant="outline" size="sm" className="rounded-xl" onClick={() => { markInteracted(); testReqRef.current += 1; setTesting(false); const nextIdx = layers.length; setLayers(prev => [...prev, '']); setActiveLayerIdx(nextIdx); setTestResult(null) }}>
                   <IconPlus className="h-3.5 w-3.5" /> 新增层级
                 </KButton>
               </div>
-              {layers.map((layer, idx) => (
-                <div key={idx} className="space-y-2 rounded-xl border border-border bg-subtle/30 p-3">
+              {layers.map((layer, idx) => {
+                const isActive = idx === activeLayerIdx || (activeLayerIdx >= layers.length && idx === layers.length - 1)
+                return (
+                <div
+                  key={idx}
+                  onClick={() => setActiveLayerIdx(idx)}
+                  className={cn(
+                    'space-y-2 rounded-xl border p-3 transition-colors',
+                    isActive ? 'border-primary/45 bg-subtle/45' : 'border-border bg-subtle/20 hover:border-foreground/20',
+                  )}
+                >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="shrink-0 rounded bg-primary-soft px-1.5 py-0.5 text-[11px] font-semibold primary-text num">P{idx + 1}</span>
                     <KInput
+                      aria-label={`第 ${idx + 1} 层规则表达式`}
                       className="min-w-[160px] flex-1 font-mono text-[12px]"
                       value={layer}
-                      onChange={e => { markInteracted(); setLayers(prev => prev.map((x, i) => (i === idx ? e.target.value : x))); setTestResult(null) }}
+                      onFocus={() => setActiveLayerIdx(idx)}
+                      onChange={e => { markInteracted(); testReqRef.current += 1; setTesting(false); setLayers(prev => prev.map((x, i) => (i === idx ? e.target.value : x))); setTestResult(null) }}
                       placeholder="例如：4K & CNSUB & !BLU"
                     />
                     <div className="flex shrink-0 items-center gap-0.5">
@@ -487,13 +535,17 @@ export function RuleGroupDialog({
                         className="h-8 w-8"
                         disabled={idx === 0}
                         aria-label="上移层级"
-                        onClick={() => {
+                        onClick={e => {
+                          e.stopPropagation()
                           markInteracted()
+                          testReqRef.current += 1
+                          setTesting(false)
                           setLayers(prev => {
                             const next = prev.slice()
                             ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
                             return next
                           })
+                          setActiveLayerIdx(idx - 1)
                           setTestResult(null)
                         }}
                       >
@@ -505,13 +557,17 @@ export function RuleGroupDialog({
                         className="h-8 w-8"
                         disabled={idx === layers.length - 1}
                         aria-label="下移层级"
-                        onClick={() => {
+                        onClick={e => {
+                          e.stopPropagation()
                           markInteracted()
+                          testReqRef.current += 1
+                          setTesting(false)
                           setLayers(prev => {
                             const next = prev.slice()
                             ;[next[idx], next[idx + 1]] = [next[idx + 1], next[idx]]
                             return next
                           })
+                          setActiveLayerIdx(idx + 1)
                           setTestResult(null)
                         }}
                       >
@@ -523,9 +579,13 @@ export function RuleGroupDialog({
                         className="h-8 w-8 destructive-text"
                         disabled={layers.length <= 1}
                         aria-label="删除层级"
-                        onClick={() => {
+                        onClick={e => {
+                          e.stopPropagation()
                           markInteracted()
+                          testReqRef.current += 1
+                          setTesting(false)
                           setLayers(prev => prev.filter((_, i) => i !== idx))
+                          setActiveLayerIdx(prev => Math.max(0, prev >= idx && prev > 0 ? prev - 1 : prev))
                           setTestResult(null)
                         }}
                       >
@@ -533,35 +593,41 @@ export function RuleGroupDialog({
                       </KButton>
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {builtins.map(b => {
-                      const st = tokenState(layer, b.name)
-                      return (
-                        <button
-                          key={b.name}
-                          type="button"
-                          title={b.description}
-                          onClick={() => {
-                            markInteracted()
-                            setLayers(prev => prev.map((x, i) => (i === idx ? toggleTokenInLayer(x, b.name) : x)))
-                            setTestResult(null)
-                          }}
-                          className={cn(
-                            'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
-                            st === 'req'
-                              ? 'border-primary bg-primary-soft primary-text'
-                              : st === 'not'
-                                ? 'border-[hsl(var(--destructive)/0.5)] bg-[hsl(var(--destructive-soft))] destructive-text'
-                                : 'border-border bg-card text-muted-foreground hover:text-foreground',
-                          )}
-                        >
-                          {st === 'not' ? `!${b.label}` : b.label}
-                        </button>
-                      )
-                    })}
-                  </div>
+                  {isActive && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {builtins.map(b => {
+                        const st = tokenState(layer, b.name)
+                        return (
+                          <button
+                            key={b.name}
+                            type="button"
+                            aria-pressed={st === 'off' ? false : st === 'req' ? true : 'mixed'}
+                            title={b.description}
+                            onClick={() => {
+                              markInteracted()
+                              testReqRef.current += 1
+                              setTesting(false)
+                              setLayers(prev => prev.map((x, i) => (i === idx ? toggleTokenInLayer(x, b.name) : x)))
+                              setTestResult(null)
+                            }}
+                            className={cn(
+                              'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                              st === 'req'
+                                ? 'border-primary bg-primary-soft primary-text'
+                                : st === 'not'
+                                  ? 'border-[hsl(var(--destructive)/0.5)] bg-[hsl(var(--destructive-soft))] destructive-text'
+                                  : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            {st === 'not' ? `!${b.label}` : b.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
-              ))}
+                )
+              })}
             </div>
 
             {/* Raw Expression & Live Tester */}
@@ -573,9 +639,10 @@ export function RuleGroupDialog({
               <div className="break-all rounded-lg bg-subtle px-3 py-2 font-mono text-[11.5px] text-foreground">{ruleString || '（空）'}</div>
               <div className="flex flex-wrap gap-2 pt-1">
                 <KInput
+                  aria-label="试算样本标题"
                   className="min-w-[200px] flex-1 font-mono text-[12px]"
                   value={sampleTitle}
-                  onChange={e => { setSampleTitle(e.target.value); setTestResult(null) }}
+                  onChange={e => { testReqRef.current += 1; setTesting(false); setSampleTitle(e.target.value); setTestResult(null) }}
                   placeholder="粘贴资源文件名或 TG 标题进行试算..."
                 />
                 <KButton variant="outline" size="sm" disabled={testing} onClick={() => void handleTest()}>
@@ -604,7 +671,7 @@ export function RuleGroupDialog({
       <ConfirmModal
         open={deleteConfirmOpen}
         title={`删除规则组「${name || activeId}」`}
-        desc="删除后引用此规则组的订阅将自动解除关联并回退至默认规则。"
+        desc="删除后引用此规则组的订阅将自动解除关联并使用默认规则。"
         confirmText="确认删除规则组"
         danger
         onCancel={() => { if (!deleting) setDeleteConfirmOpen(false) }}

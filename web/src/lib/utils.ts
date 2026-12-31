@@ -8,9 +8,16 @@ export function cn(...inputs: ClassValue[]) {
 
 export async function copyText(text: string, okMsg = '已复制到剪贴板') {
   try {
+    let copied = false
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-    } else {
+      try {
+        await navigator.clipboard.writeText(text)
+        copied = true
+      } catch {
+        copied = false
+      }
+    }
+    if (!copied) {
       const ta = document.createElement('textarea')
       ta.value = text
       ta.readOnly = true
@@ -20,7 +27,6 @@ export async function copyText(text: string, okMsg = '已复制到剪贴板') {
       const activeEl = document.activeElement as HTMLElement | null
       const container = activeEl?.closest('[role="dialog"]') || document.body
       container.appendChild(ta)
-      let copied = false
       try {
         ta.focus()
         ta.select()
@@ -28,9 +34,9 @@ export async function copyText(text: string, okMsg = '已复制到剪贴板') {
       } finally {
         container.removeChild(ta)
       }
-      if (!copied) {
-        throw new Error('execCommand copy returned false')
-      }
+    }
+    if (!copied) {
+      throw new Error('copy failed')
     }
     toast.success(okMsg)
     return true
@@ -91,9 +97,14 @@ export function maskUrlCredentials(raw: string): string {
   if (!trimmed) return ''
   try {
     const u = new URL(trimmed)
-    if (u.username || u.password) {
-      u.username = '<redacted>'
-      u.password = ''
+    const changed = Boolean(u.username || u.password || u.search || u.hash)
+    if (changed) {
+      if (u.username || u.password) {
+        u.username = '<redacted>'
+        u.password = ''
+      }
+      if (u.search) u.search = '?<redacted>'
+      if (u.hash) u.hash = '#<redacted>'
       const out = u.toString()
       // Avoid adding a trailing slash when the original URL had no explicit path.
       if (!u.pathname || u.pathname === '/') {
@@ -108,16 +119,36 @@ export function maskUrlCredentials(raw: string): string {
   }
 }
 
+export function hasRedactedValue(val: unknown): boolean {
+  return /<redacted>|%3credacted%3e|\[redacted|•{4,}|\*{4,}/i.test(String(val ?? ''))
+}
+
+export function isVideoFilename(name: string): boolean {
+  return /\.(mkv|mp4|mov|avi|ts|m2ts|iso|flv|wmv|webm|rmvb)$/i.test(name)
+}
+
+export function triggerTextFileDownload(filename: string, content: string, mime = 'application/json;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export function storageTileClass(driverType: string): string {
   const t = (driverType || '').toLowerCase()
   if (t.startsWith('local')) {
-    return 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900'
+    return 'bg-foreground/90 text-background'
   }
   if (t.includes('123')) {
-    return 'bg-sky-500 text-white'
+    return 'bg-primary-soft primary-text'
   }
   if (t.includes('guangya')) {
-    return 'bg-amber-500 text-white'
+    return 'bg-[hsl(var(--warning-soft))] warning-text'
   }
-  return 'bg-teal-600 text-white'
+  return 'bg-[hsl(var(--success-soft))] success-text'
 }

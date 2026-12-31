@@ -1,31 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo, useState } from 'react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
-  IconArrowLeft,
   IconArrowRight,
   IconCheck,
   IconChevronDown,
-  IconCleanup,
-  IconComplete,
-  IconCover,
-  IconDisc,
   IconEdit,
   IconFileSync,
-  IconFilenameFix,
-  IconFilter,
   IconPlay,
   IconPlus,
-  IconRateLimit,
   IconRefresh,
-  IconRewrite,
   IconScrape,
   IconSearch,
   IconShield,
-  IconSidecar,
   IconStop,
   IconStorage,
   IconStrm,
-  IconStrmRename,
-  IconTranslate,
   IconTrash,
   IconTv,
   IconWarning,
@@ -35,6 +24,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { toast } from 'sonner'
 import { MODULE_CATALOG, TASK_STEPS, hydrateTasksFromRuns, mergeRuntimeTaskStats, normalizePipeline, useApp, type TaskItem, type TaskModule, type TaskModuleType, type TaskStep, type WorkflowNode } from '@/data/store'
 import { api } from '@/lib/api'
+import { NodeIcon, resolveWorkflowEndpoints } from './tasks/workflowUtils'
 import {
   ConfirmModal,
   KButton,
@@ -53,24 +43,6 @@ const STEP_ICON: Record<TaskStep, AppIconComponent> = {
   strm: IconStrm,
   metadata: IconScrape,
   refresh: IconRefresh,
-}
-
-const MOD_ICON: Record<TaskModuleType, AppIconComponent> = {
-  file_sync: IconFileSync,
-  strm_gen: IconStrm,
-  sidecar_sync: IconSidecar,
-  metadata_scrape: IconScrape,
-  metadata_complete: IconComplete,
-  metadata_zh: IconTranslate,
-  cover_extract: IconCover,
-  strm_rename: IconStrmRename,
-  strm_rewrite: IconRewrite,
-  iso_compat: IconDisc,
-  filename_fix: IconFilenameFix,
-  keyword_filter: IconFilter,
-  rate_limit: IconRateLimit,
-  media_refresh: IconRefresh,
-  source_cleanup: IconCleanup,
 }
 
 const MOD_TO_STEP: Partial<Record<TaskModuleType, TaskStep>> = {
@@ -144,20 +116,6 @@ function computeBentoSpans(items: TaskItem[]): Map<string, number> {
   return spans
 }
 
-function resolveWorkflowEndpoints(t: TaskItem): { srcStorage: string; srcPath: string; dstStorage: string; dstPath: string } {
-  const nodes = (t.workflow?.nodes || []).filter(n => n.enabled !== false)
-  if (nodes.length === 0) {
-    return { srcStorage: t.srcStorage, srcPath: t.srcPath, dstStorage: t.dstStorage, dstPath: t.dstPath }
-  }
-  const firstIO = nodes.find(n => n.input?.mode === 'explicit' && (n.input.storageId || n.input.path))
-  const lastOut = [...nodes].reverse().find(n => n.output?.mode !== 'prev' && (n.output?.storageId || n.output?.path))
-  const srcStorage = firstIO?.input?.storageId || t.srcStorage
-  const srcPath = firstIO?.input?.path || t.srcPath
-  const dstStorage = lastOut?.output?.storageId || firstIO?.input?.storageId || t.dstStorage
-  const dstPath = lastOut?.output?.path || firstIO?.input?.path || t.dstPath
-  return { srcStorage, srcPath, dstStorage, dstPath }
-}
-
 function StepChain({
   steps,
   modules,
@@ -187,7 +145,6 @@ function StepChain({
     return (
       <div className="flex flex-wrap items-center gap-1.5" title={hiddenCount > 0 ? fullTitle : undefined}>
         {visibleNodes.map((node, idx) => {
-          const Icon = MOD_ICON[node.type] || IconStrm
           const def = MODULE_CATALOG.find(c => c.type === node.type)
           const modStep = MOD_TO_STEP[node.type]
           const modStepIdx = modStep ? steps.indexOf(modStep) : -1
@@ -212,7 +169,7 @@ function StepChain({
                 {done ? (
                   <IconCheck className="h-3 w-3 shrink-0" />
                 ) : (
-                  <Icon className="h-3 w-3 shrink-0" />
+                  <NodeIcon type={node.type} className="h-3 w-3 shrink-0" />
                 )}
                 <span>{compact ? (def?.short || node.type) : (def?.name || node.type)}</span>
                 {modCount > 0 && (
@@ -246,7 +203,6 @@ function StepChain({
     return (
       <div className="flex flex-wrap items-center gap-1.5" title={hiddenCount > 0 ? fullTitle : undefined}>
         {visibleMods.map((mod, idx) => {
-          const Icon = MOD_ICON[mod.type] || IconStrm
           const def = MODULE_CATALOG.find(c => c.type === mod.type)
           const modStep = MOD_TO_STEP[mod.type]
           const modStepIdx = modStep ? steps.indexOf(modStep) : -1
@@ -270,7 +226,7 @@ function StepChain({
                 {done ? (
                   <IconCheck className="h-3 w-3 shrink-0" />
                 ) : (
-                  <Icon className="h-3 w-3 shrink-0" />
+                  <NodeIcon type={mod.type} className="h-3 w-3 shrink-0" />
                 )}
                 <span>{compact ? (def?.short || mod.type) : (def?.name || mod.type)}</span>
               </span>
@@ -338,12 +294,10 @@ export function TasksView() {
     liveLogs,
     runs,
     setRuns,
+    refreshBootstrap,
     openNewTask,
     openEditTask,
     openNewStorage,
-    emptyDemo,
-    setEmptyDemo,
-    backendOnline,
   } = useApp()
 
   const [filter, setFilter] = useState('all')
@@ -352,28 +306,15 @@ export function TasksView() {
   const [stoppingIds, setStoppingIds] = useState<string[]>([])
   const [togglingIds, setTogglingIds] = useState<string[]>([])
   const [startingIds, setStartingIds] = useState<string[]>([])
-  const [maintBusy, setMaintBusy] = useState<'' | 'reconstruct' | 'subdir'>('')
+  const stoppingIdsRef = React.useRef<Set<string>>(new Set())
+  const togglingIdsRef = React.useRef<Set<string>>(new Set())
+  const startingIdsRef = React.useRef<Set<string>>(new Set())
+  const [maintBusy, setMaintBusy] = useState<{ kind: 'reconstruct' | 'subdir'; taskId: string } | null>(null)
 
   // Centered detail dialog (replaces right-side drawer)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null)
   const [detailTab, setDetailTab] = useState('live')
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
-  const [runMenuOpen, setRunMenuOpen] = useState(false)
   const [subdirDialogOpen, setSubdirDialogOpen] = useState(false)
-
-  useEffect(() => {
-    if (!detailTaskId || (!moreMenuOpen && !runMenuOpen)) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        setMoreMenuOpen(false)
-        setRunMenuOpen(false)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [detailTaskId, moreMenuOpen, runMenuOpen])
   const [subdirInput, setSubdirInput] = useState('')
 
   const [confirmState, setConfirmState] = useState<null | {
@@ -434,36 +375,29 @@ export function TasksView() {
   const openDetail = (id: string) => {
     setDetailTaskId(id)
     setDetailTab('live')
-    setMoreMenuOpen(false)
-    setRunMenuOpen(false)
     setSubdirDialogOpen(false)
     setSubdirInput('')
   }
 
   const toggleTask = async (id: string) => {
-    if (togglingIds.includes(id)) return
+    if (togglingIdsRef.current.has(id) || togglingIds.includes(id)) return
     const target = tasks.find(t => t.id === id)
-    if (backendOnline) {
-      setTogglingIds(prev => [...prev, id])
-      try {
-        if (target && (target.status === 'running' || target.status === 'queued') && target.enabled) {
-          await api.stopPipeline(id).catch(() => {})
-        }
-        const saved = normalizePipeline(await api.togglePipeline(id))
-        setTasks(prev => prev.map(t => (t.id === id ? mergeRuntimeTaskStats(saved, t) : t)))
-        toast.success(saved.enabled ? `已启用「${saved.name}」` : `已暂停「${saved.name}」`)
-      } catch (e: any) { toast.error(`切换失败：${e.message}`) }
-      finally { setTogglingIds(prev => prev.filter(x => x !== id)) }
-      return
+    togglingIdsRef.current.add(id)
+    setTogglingIds(prev => [...prev, id])
+    try {
+      if (target && (target.status === 'running' || target.status === 'queued') && target.enabled) {
+        await api.stopPipeline(id).catch(() => {})
+      }
+      const saved = normalizePipeline(await api.togglePipeline(id))
+      setTasks(prev => prev.map(t => (t.id === id ? mergeRuntimeTaskStats(saved, t) : t)))
+      toast.success(saved.enabled ? `已启用「${saved.name}」` : `已暂停「${saved.name}」`)
+    } catch (e: any) {
+      toast.error(`切换失败：${e.message}`)
+      void refreshBootstrap()
+    } finally {
+      togglingIdsRef.current.delete(id)
+      setTogglingIds(prev => prev.filter(x => x !== id))
     }
-    setTasks(prev =>
-      prev.map(t => {
-        if (t.id !== id) return t
-        const next = !t.enabled
-        toast.success(next ? `已启用「${t.name}」` : `已暂停「${t.name}」`)
-        return { ...t, enabled: next, status: next ? 'idle' : 'paused', activeStep: undefined }
-      }),
-    )
   }
 
   const applyRunTriggerResult = (taskId: string, rec: any, runningLabel: string, setActiveStep = false) => {
@@ -481,6 +415,7 @@ export function TasksView() {
       prev.map(t => {
         if (t.id !== taskId) return t
         if (isQueued && t.status === 'running') return t
+        if (!isQueued && t.status === 'running' && t.total > 0) return t
         return {
           ...t,
           status: isQueued ? 'queued' : 'running',
@@ -502,55 +437,35 @@ export function TasksView() {
   const toggleRun = async (id: string) => {
     const target = tasks.find(t => t.id === id)
     if (!target) return
-    if (backendOnline) {
-      try {
-        if (target.status === 'running' || target.status === 'queued') {
-          if (stoppingIds.includes(id)) return
-          setStoppingIds(prev => [...prev, id])
-          try {
-            await api.stopPipeline(id)
-            toast(`已请求停止「${target.name}」`)
-          } finally {
-            setStoppingIds(prev => prev.filter(x => x !== id))
-          }
-        } else {
-          if (startingIds.includes(id)) return
-          setStartingIds(prev => [...prev, id])
-          try {
-            const rec = await api.runPipeline(id)
-            const isQueued = applyRunTriggerResult(id, rec, '正在初始化扫描...', true)
-            toast.success(isQueued ? `已加入运行队列「${target.name}」（等待并发槽位）` : `已开始运行「${target.name}」`)
-          } finally {
-            setStartingIds(prev => prev.filter(x => x !== id))
-          }
+    try {
+      if (target.status === 'running' || target.status === 'queued') {
+        if (stoppingIdsRef.current.has(id) || stoppingIds.includes(id)) return
+        stoppingIdsRef.current.add(id)
+        setStoppingIds(prev => [...prev, id])
+        try {
+          await api.stopPipeline(id)
+          toast(`已请求停止「${target.name}」`)
+        } finally {
+          stoppingIdsRef.current.delete(id)
+          setStoppingIds(prev => prev.filter(x => x !== id))
         }
-      } catch (e: any) { toast.error(`操作失败：${e.message}`) }
-      return
-    }
-    setTasks(prev =>
-      prev.map(t => {
-        if (t.id !== id) return t
-        if (t.status === 'running' || t.status === 'queued') {
-          toast(`已停止「${t.name}」`)
-          return { ...t, status: t.enabled ? 'idle' : 'paused', speed: '', activeStep: undefined }
+      } else {
+        if (startingIdsRef.current.has(id) || startingIds.includes(id)) return
+        startingIdsRef.current.add(id)
+        setStartingIds(prev => [...prev, id])
+        try {
+          const rec = await api.runPipeline(id)
+          const isQueued = applyRunTriggerResult(id, rec, '正在初始化扫描...', true)
+          toast.success(isQueued ? `已加入运行队列「${target.name}」（等待并发槽位）` : `已开始运行「${target.name}」`)
+        } finally {
+          startingIdsRef.current.delete(id)
+          setStartingIds(prev => prev.filter(x => x !== id))
         }
-        toast.success(`已开始运行「${target.name}」`)
-        return {
-          ...t,
-          enabled: true,
-          status: 'running',
-          activeStep: t.steps[0],
-          progress: 32,
-          done: 6,
-          total: 18,
-          speed: '28.4 MB/s',
-          currentFile: 'Sample.2026.2160p.mkv',
-        }
-      }),
-    )
+      }
+    } catch (e: any) { toast.error(`操作失败：${e.message}`) }
   }
 
-  if (emptyDemo || (tasks.length === 0 && !search.trim() && filter === 'all')) {
+  if (tasks.length === 0 && !search.trim() && filter === 'all') {
     return (
       <div className="soft-card mx-auto mt-6 max-w-2xl px-6 py-12 text-center sm:px-8">
         <div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-primary-soft primary-text">
@@ -570,31 +485,32 @@ export function TasksView() {
               <p className="mt-2 text-[12.5px] text-muted-foreground">接入本地目录或 123 / 光鸭等云盘</p>
             </div>
             <div className="mt-4">
-              <KButton variant="primary" size="sm" onClick={openNewStorage}>
-                <IconPlus className="h-3.5 w-3.5" /> 添加存储
-              </KButton>
+              {storages.length > 0 ? (
+                <KButton variant="outline" size="sm" onClick={openNewStorage}>
+                  已连接 {storages.length} 个存储
+                </KButton>
+              ) : (
+                <KButton variant="primary" size="sm" onClick={openNewStorage}>
+                  <IconPlus className="h-3.5 w-3.5" /> 添加存储
+                </KButton>
+              )}
             </div>
           </div>
           <div className="flex flex-col justify-between rounded-[12px] border border-border/75 bg-card p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
             <div>
               <div className="flex items-center gap-2">
-                <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-muted text-[11px] font-semibold text-foreground/80 num">2</span>
+                <span className={cn('grid h-5 w-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold num', storages.length > 0 ? 'bg-primary-soft primary-text' : 'bg-muted text-foreground/80')}>2</span>
                 <span className="text-[14px] font-semibold text-foreground">编排工作流任务</span>
               </div>
               <p className="mt-2 text-[12.5px] text-muted-foreground">套用模板或按需组合模块</p>
             </div>
             <div className="mt-4">
-              <KButton variant="outline" size="sm" onClick={() => openNewTask()}>
+              <KButton variant={storages.length > 0 ? 'primary' : 'outline'} size="sm" onClick={() => openNewTask()}>
                 <IconPlus className="h-3.5 w-3.5" /> 新建任务
               </KButton>
             </div>
           </div>
         </div>
-        {emptyDemo && (
-          <div className="mt-6">
-            <KButton variant="ghost" size="sm" onClick={() => setEmptyDemo(false)}>返回示例任务</KButton>
-          </div>
-        )}
       </div>
     )
   }
@@ -636,23 +552,19 @@ export function TasksView() {
               onClick={async () => {
                 setRechecking(true)
                 try {
-                  if (backendOnline) {
-                    const res = await api.testStorage(offlineStorage.id)
-                    if (res.status === 'online') {
-                      setStorages(prev => prev.map(s => (s.id === offlineStorage.id ? {
-                        ...s,
-                        status: 'online',
-                        latency: res.latency || '1 ms',
-                        lastError: '',
-                        ...(typeof res.usedPct === 'number' ? { usedPct: res.usedPct } : {}),
-                        ...(res.usedLabel ? { usedLabel: res.usedLabel } : {}),
-                      } : s)))
-                      toast.success(`「${offlineStorage.name}」已恢复连接`)
-                    } else {
-                      toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
-                    }
+                  const res = await api.testStorage(offlineStorage.id)
+                  if (res.status === 'online') {
+                    setStorages(prev => prev.map(s => (s.id === offlineStorage.id ? {
+                      ...s,
+                      status: 'online',
+                      latency: res.latency || '1 ms',
+                      lastError: '',
+                      ...(typeof res.usedPct === 'number' ? { usedPct: res.usedPct } : {}),
+                      ...(res.usedLabel ? { usedLabel: res.usedLabel } : {}),
+                    } : s)))
+                    toast.success(`「${offlineStorage.name}」已恢复连接`)
+                    void refreshBootstrap()
                   } else {
-                    await new Promise(r => setTimeout(r, 420))
                     toast.warning(`「${offlineStorage.name}」仍未恢复挂载，继续保持保护暂停`)
                   }
                 } catch (e: any) { toast.error(e.message) }
@@ -713,7 +625,6 @@ export function TasksView() {
             {filtered.map((t, index) => {
               const span = spans.get(t.id) || 6
               const isSpotlight = span === 12 && t.status === 'running'
-              const isRunning = t.status === 'running'
               const isWarn = t.status === 'offline'
               const isErr = t.status === 'error'
               const hasBackup = t.steps.includes('backup')
@@ -878,13 +789,13 @@ export function TasksView() {
                         </div>
                       </div>
 
-                      {(isErr || isWarn) && (
+                      {(isErr || isWarn) && Boolean(t.currentFile) && (
                         <div className={cn('truncate text-[12.5px]', isErr ? 'destructive-text' : 'warning-text')}>
                           {t.currentFile}
                         </div>
                       )}
 
-                      <div className="pointer-events-none relative z-10 flex items-center justify-between gap-3 pt-0.5">
+                      <div className="pointer-events-none relative z-10 mt-auto flex items-center justify-between gap-3 pt-0.5">
                         <div className="flex min-w-0 items-center gap-2.5">
                           {renderStatus(t)}
                           <span className="truncate text-[12px] text-muted-foreground num">{t.scheduleText}</span>
@@ -930,8 +841,6 @@ export function TasksView() {
         onOpenChange={v => {
           if (!v) {
             setDetailTaskId(null)
-            setMoreMenuOpen(false)
-            setRunMenuOpen(false)
             setSubdirDialogOpen(false)
           }
         }}
@@ -940,12 +849,10 @@ export function TasksView() {
         footer={
           detailTask ? (
             <>
-              <div className="relative flex items-center gap-2">
+              <div className="flex items-center gap-2">
                 <KButton
                   variant="outline"
                   onClick={() => {
-                    setMoreMenuOpen(false)
-                    setRunMenuOpen(false)
                     const target = detailTask
                     setDetailTaskId(null)
                     openEditTask(target)
@@ -953,203 +860,167 @@ export function TasksView() {
                 >
                   编辑配置
                 </KButton>
-                <KButton
-                  variant="ghost"
-                  aria-label="更多操作"
-                  aria-expanded={moreMenuOpen}
-                  onClick={e => {
-                    e.stopPropagation()
-                    setRunMenuOpen(false)
-                    setMoreMenuOpen(v => !v)
-                  }}
-                >
-                  更多 <IconChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                </KButton>
-                {moreMenuOpen && (
-                  <div
-                    role="menu"
-                    onClick={e => e.stopPropagation()}
-                    className="anim-popover absolute bottom-full left-0 z-[120] mb-2 min-w-[180px] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
-                  >
-                    {detailTask.steps.includes('strm') && (
-                      <>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={maintBusy === 'reconstruct'}
-                          onClick={async () => {
-                            setMoreMenuOpen(false)
-                            if (maintBusy === 'reconstruct') return
-                            if (backendOnline) {
-                              setMaintBusy('reconstruct')
-                              try {
-                                const res = await api.reconstructCache(detailTask.id)
-                                toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 归属索引`)
-                              } catch (e: any) { toast.error(e.message) }
-                              finally { setMaintBusy('') }
-                            } else {
-                              toast.success('已模拟重建 36 条 STRM 归属索引')
-                            }
-                          }}
-                          className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted disabled:opacity-50"
-                        >
-                          {maintBusy === 'reconstruct' ? '重建索引中...' : '重建 STRM 索引'}
-                        </button>
-                        <div className="my-1 h-px bg-border/75" />
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMoreMenuOpen(false)
-                        setConfirmState({
-                          title: '清空输出目录',
-                          desc: '将移除该任务输出目录下的所有生成文件，源盘文件不会受到影响。',
-                          confirmText: '确认清空',
-                          danger: true,
-                          action: async () => {
-                            if (backendOnline) {
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <KButton variant="ghost" aria-label="更多操作">
+                      更多 <IconChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                    </KButton>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content
+                      align="start"
+                      side="top"
+                      sideOffset={6}
+                      className="anim-popover z-[200] min-w-[180px] rounded-xl border border-border bg-card p-1 text-card-foreground shadow-lg"
+                    >
+                      {detailTask.steps.includes('strm') && (
+                        <>
+                          <DropdownMenu.Item
+                            disabled={maintBusy?.kind === 'reconstruct' && maintBusy.taskId === detailTask.id}
+                            onSelect={() => {
+                              const tid = detailTask.id
+                              if (maintBusy?.kind === 'reconstruct' && maintBusy.taskId === tid) return
+                              void (async () => {
+                                setMaintBusy({ kind: 'reconstruct', taskId: tid })
+                                try {
+                                  const res = await api.reconstructCache(tid)
+                                  toast.success(`已重建 ${res.reconstructed ?? 0} 条 STRM 归属索引`)
+                                } catch (e: any) { toast.error(e.message) }
+                                finally { setMaintBusy(prev => (prev?.kind === 'reconstruct' && prev.taskId === tid ? null : prev)) }
+                              })()
+                            }}
+                            className="flex cursor-pointer items-center rounded-lg px-3 py-2 text-[13px] outline-none transition-colors hover:bg-muted data-[highlighted]:bg-muted data-[disabled]:opacity-50"
+                          >
+                            {maintBusy?.kind === 'reconstruct' && maintBusy.taskId === detailTask.id ? '重建索引中...' : '重建 STRM 索引'}
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Separator className="my-1 h-px bg-border/75" />
+                        </>
+                      )}
+                      <DropdownMenu.Item
+                        onSelect={() => {
+                          setConfirmState({
+                            title: '清空输出目录',
+                            desc: '将移除该任务输出目录下的所有生成文件，源盘文件不会受到影响。',
+                            confirmText: '确认清空',
+                            danger: true,
+                            action: async () => {
                               try {
                                 const res = await api.clearOutput(detailTask.id)
                                 toast.success(`已清空 ${res.cleared ?? 0} 项输出内容`)
                               } catch (e: any) { toast.error(e.message); return false }
-                            } else {
-                              toast.success('已清空任务输出目录')
-                            }
-                          },
-                        })
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] destructive-text transition-colors hover:bg-[hsl(var(--destructive-soft))]"
-                    >
-                      <span>清空输出目录</span>
-                      <IconTrash className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMoreMenuOpen(false)
-                        setConfirmState({
-                          title: `删除任务「${detailTask.name}」`,
-                          desc: '仅删除任务配置，已同步的视频与 STRM 文件会安全保留。',
-                          confirmText: '删除任务',
-                          danger: true,
-                          action: async () => {
-                            let auditId = ''
-                            if (backendOnline) {
+                            },
+                          })
+                        }}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-[13px] destructive-text outline-none transition-colors hover:bg-[hsl(var(--destructive-soft))] data-[highlighted]:bg-[hsl(var(--destructive-soft))]"
+                      >
+                        <span>清空输出目录</span>
+                        <IconTrash className="h-3.5 w-3.5" />
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        onSelect={() => {
+                          setConfirmState({
+                            title: `删除任务「${detailTask.name}」`,
+                            desc: '仅删除任务配置，已同步的视频与 STRM 文件会安全保留。',
+                            confirmText: '删除任务',
+                            danger: true,
+                            action: async () => {
+                              let auditId = ''
                               try {
                                 const res = await api.deletePipeline(detailTask.id)
                                 auditId = res?.auditId || ''
                               } catch (e: any) { toast.error(e.message); return false }
-                            }
-                            setTasks(prev => prev.filter(x => x.id !== detailTask.id))
-                            setDetailTaskId(null)
-                            toast.success('已删除任务配置', {
-                              action: auditId
-                                ? {
-                                    label: '一键撤销',
-                                    onClick: () => {
-                                      void (async () => {
-                                        try {
-                                          await api.undoAudit(auditId)
-                                          const boot = await api.bootstrap().catch(() => null)
-                                          if (boot && Array.isArray(boot.runs)) setRuns(boot.runs)
-                                          if (boot && Array.isArray(boot.pipelines)) {
-                                            const nextRuns = Array.isArray(boot.runs) ? boot.runs : runsRef.current
-                                            setTasks(hydrateTasksFromRuns(boot.pipelines.map(normalizePipeline), nextRuns))
-                                          }
-                                          if (boot && Array.isArray(boot.audit)) setAuditLog(boot.audit)
-                                          toast.success('已撤销任务删除')
-                                        } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
-                                      })()
-                                    },
-                                  }
-                                : undefined,
-                            })
-                          },
-                        })
-                      }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] destructive-text transition-colors hover:bg-[hsl(var(--destructive-soft))]"
-                    >
-                      <span>删除任务</span>
-                      <IconTrash className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
+                              setTasks(prev => prev.filter(x => x.id !== detailTask.id))
+                              setDetailTaskId(null)
+                              toast.success('已删除任务配置', {
+                                action: auditId
+                                  ? {
+                                      label: '一键撤销',
+                                      onClick: () => {
+                                        void (async () => {
+                                          try {
+                                            await api.undoAudit(auditId)
+                                            await refreshBootstrap()
+                                            toast.success('已撤销任务删除')
+                                          } catch (e: any) { toast.error(`撤销失败：${e.message}`) }
+                                        })()
+                                      },
+                                    }
+                                  : undefined,
+                              })
+                            },
+                          })
+                        }}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-[13px] destructive-text outline-none transition-colors hover:bg-[hsl(var(--destructive-soft))] data-[highlighted]:bg-[hsl(var(--destructive-soft))]"
+                      >
+                        <span>删除任务</span>
+                        <IconTrash className="h-3.5 w-3.5" />
+                      </DropdownMenu.Item>
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
               </div>
 
-              <div className="relative flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5">
                 {detailTask.status === 'running' || detailTask.status === 'queued' ? (
                   <KButton variant="primary" disabled={stoppingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
                     <IconStop className="h-3.5 w-3.5" /> {detailTask.status === 'running' ? '停止运行' : '取消排队'}
                   </KButton>
                 ) : (
                   <>
-                    <KButton variant="primary" disabled={startingIds.includes(detailTask.id)} onClick={() => { setRunMenuOpen(false); toggleRun(detailTask.id) }}>
+                    <KButton variant="primary" disabled={startingIds.includes(detailTask.id)} onClick={() => toggleRun(detailTask.id)}>
                       <IconPlay className="h-3.5 w-3.5" /> 立即运行
                     </KButton>
-                    <KButton
-                      variant="outline"
-                      size="icon"
-                      className="h-9 w-9"
-                      aria-label="更多运行方式"
-                      aria-expanded={runMenuOpen}
-                      onClick={e => {
-                        e.stopPropagation()
-                        setMoreMenuOpen(false)
-                        setRunMenuOpen(v => !v)
-                      }}
-                    >
-                      <IconChevronDown className="h-4 w-4" />
-                    </KButton>
-                    {runMenuOpen && (
-                      <div
-                        role="menu"
-                        onClick={e => e.stopPropagation()}
-                        className="anim-popover absolute bottom-full right-0 z-[120] mb-2 min-w-[172px] rounded-xl border border-border bg-popover p-1.5 shadow-lg"
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setRunMenuOpen(false)
-                            setSubdirInput('')
-                            setSubdirDialogOpen(true)
-                          }}
-                          className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
+                    <DropdownMenu.Root>
+                      <DropdownMenu.Trigger asChild>
+                        <KButton
+                          variant="outline"
+                          size="icon"
+                          className="h-9 w-9"
+                          disabled={startingIds.includes(detailTask.id)}
+                          aria-label="更多运行方式"
                         >
-                          运行指定子目录
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setRunMenuOpen(false)
-                            setConfirmState({
-                              title: '强制覆盖重新运行',
-                              desc: `将忽略已有记录，重新处理并覆盖「${detailTask.name}」的全部目标文件，确定继续吗？`,
-                              confirmText: '确认运行',
-                              danger: true,
-                              action: async () => {
-                                if (backendOnline) {
+                          <IconChevronDown className="h-4 w-4" />
+                        </KButton>
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.Content
+                          align="end"
+                          side="top"
+                          sideOffset={6}
+                          className="anim-popover z-[200] min-w-[172px] rounded-xl border border-border bg-card p-1 text-card-foreground shadow-lg"
+                        >
+                          <DropdownMenu.Item
+                            onSelect={() => {
+                              setSubdirInput('')
+                              setSubdirDialogOpen(true)
+                            }}
+                            className="flex cursor-pointer items-center rounded-lg px-3 py-2 text-[13px] outline-none transition-colors hover:bg-muted data-[highlighted]:bg-muted"
+                          >
+                            运行指定子目录
+                          </DropdownMenu.Item>
+                          <DropdownMenu.Item
+                            onSelect={() => {
+                              setConfirmState({
+                                title: '强制覆盖重新运行',
+                                desc: `将忽略已有记录，重新处理并覆盖「${detailTask.name}」的全部目标文件，确定继续吗？`,
+                                confirmText: '确认运行',
+                                danger: true,
+                                action: async () => {
                                   try {
                                     const rec = await api.runPipeline(detailTask.id, { forceOverwrite: true })
                                     const isQueued = applyRunTriggerResult(detailTask.id, rec, '正在强制覆盖扫描...')
                                     toast.success(isQueued ? `已加入排队队列「${detailTask.name}」（强制覆盖）` : `已触发「${detailTask.name}」强制覆盖重新运行`)
                                   } catch (e: any) { toast.error(e.message); return false }
-                                } else {
-                                  toast.success(`已触发「${detailTask.name}」强制覆盖重新运行`)
-                                }
-                              },
-                            })
-                          }}
-                          className="flex w-full items-center rounded-lg px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
-                        >
-                          强制覆盖重新运行
-                        </button>
-                      </div>
-                    )}
+                                },
+                              })
+                            }}
+                            className="flex cursor-pointer items-center rounded-lg px-3 py-2 text-[13px] outline-none transition-colors hover:bg-muted data-[highlighted]:bg-muted"
+                          >
+                            强制覆盖重新运行
+                          </DropdownMenu.Item>
+                        </DropdownMenu.Content>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Root>
                   </>
                 )}
               </div>
@@ -1158,23 +1029,13 @@ export function TasksView() {
         }
       >
         {detailTask && (
-          <div
-            className="flex min-h-0 flex-1 flex-col"
-            onClick={() => {
-              if (moreMenuOpen) setMoreMenuOpen(false)
-              if (runMenuOpen) setRunMenuOpen(false)
-            }}
-          >
+          <div className="flex min-h-0 flex-1 flex-col">
             <div className="shrink-0 px-6 pt-4">
               <KTabs
                 variant="underline"
                 layoutId="detail-dlg-thumb"
                 value={detailTab}
-                onValueChange={v => {
-                  setDetailTab(v)
-                  setMoreMenuOpen(false)
-                  setRunMenuOpen(false)
-                }}
+                onValueChange={setDetailTab}
                 items={[
                   { value: 'live', label: '动态' },
                   { value: 'overview', label: '配置' },
@@ -1203,15 +1064,18 @@ export function TasksView() {
                   <div className="space-y-1.5">
                     <div className="text-[12.5px] font-medium text-muted-foreground">最近执行动态</div>
                     <div className="rounded-xl border border-border/70 bg-subtle/60 p-3.5 font-mono text-[12px] leading-relaxed text-foreground/85">
-                      {liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).slice(0, 6).map((l, idx) => (
-                        <div key={idx} className="flex gap-2.5 py-0.5">
-                          <span className="shrink-0 text-muted-foreground num">{l.t}</span>
-                          <span className="break-words">{l.msg}</span>
-                        </div>
-                      ))}
-                      {liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).length === 0 && (
-                        <div className="py-3 text-center font-sans text-[12.5px] text-muted-foreground">暂无执行日志</div>
-                      )}
+                      {(() => {
+                        const taskLogs = liveLogs.filter(l => (l.taskId ? l.taskId === detailTask.id : l.task === detailTask.name)).slice(0, 6)
+                        if (taskLogs.length === 0) {
+                          return <div className="py-3 text-center font-sans text-[12.5px] text-muted-foreground">暂无执行日志</div>
+                        }
+                        return taskLogs.map((l, idx) => (
+                          <div key={`${l.t}-${idx}`} className="flex gap-2.5 py-0.5">
+                            <span className="shrink-0 text-muted-foreground num">{l.t}</span>
+                            <span className="break-words">{l.msg}</span>
+                          </div>
+                        ))
+                      })()}
                     </div>
                   </div>
                 </>
@@ -1266,36 +1130,38 @@ export function TasksView() {
       {/* Run Specific Subdirectory Dialog */}
       <KDialog
         open={subdirDialogOpen && Boolean(detailTask)}
-        onOpenChange={v => { if (!v && maintBusy !== 'subdir') setSubdirDialogOpen(false) }}
+        onOpenChange={v => {
+          if (!v && !(detailTask && maintBusy?.kind === 'subdir' && maintBusy.taskId === detailTask.id)) {
+            setSubdirDialogOpen(false)
+          }
+        }}
         title="运行指定子目录"
         className="!w-[min(440px,calc(100vw-24px))]"
         footer={
           <>
             <span />
             <div className="flex gap-2">
-              <KButton variant="outline" disabled={maintBusy === 'subdir'} onClick={() => setSubdirDialogOpen(false)}>取消</KButton>
+              <KButton variant="outline" disabled={Boolean(detailTask && maintBusy?.kind === 'subdir' && maintBusy.taskId === detailTask.id)} onClick={() => setSubdirDialogOpen(false)}>取消</KButton>
               <KButton
                 variant="primary"
-                disabled={maintBusy === 'subdir'}
+                disabled={Boolean(detailTask && maintBusy?.kind === 'subdir' && maintBusy.taskId === detailTask.id)}
                 onClick={async () => {
-                  if (!detailTask || maintBusy === 'subdir') return
+                  if (!detailTask) return
+                  const tid = detailTask.id
+                  if (maintBusy?.kind === 'subdir' && maintBusy.taskId === tid) return
                   const sub = subdirInput.trim()
                   if (!sub) { toast.error('请先填写子目录路径'); return }
-                  setMaintBusy('subdir')
+                  setMaintBusy({ kind: 'subdir', taskId: tid })
                   try {
-                    if (backendOnline) {
-                      const rec = await api.runPipeline(detailTask.id, { subpath: sub })
-                      const isQueued = applyRunTriggerResult(detailTask.id, rec, `正在扫描子目录 ${sub}...`)
-                      toast.success(isQueued ? `已加入排队队列（子目录「${sub}」）` : `已针对子目录「${sub}」启动增量运行`)
-                    } else {
-                      toast.success(`已针对子目录「${sub}」启动增量运行`)
-                    }
+                    const rec = await api.runPipeline(tid, { subpath: sub })
+                    const isQueued = applyRunTriggerResult(tid, rec, `正在扫描子目录 ${sub}...`)
+                    toast.success(isQueued ? `已加入排队队列（子目录「${sub}」）` : `已针对子目录「${sub}」启动增量运行`)
                     setSubdirDialogOpen(false)
                   } catch (e: any) { toast.error(e.message) }
-                  finally { setMaintBusy('') }
+                  finally { setMaintBusy(prev => (prev?.kind === 'subdir' && prev.taskId === tid ? null : prev)) }
                 }}
               >
-                {maintBusy === 'subdir' ? '启动中...' : '立即运行'}
+                {detailTask && maintBusy?.kind === 'subdir' && maintBusy.taskId === detailTask.id ? '启动中...' : '立即运行'}
               </KButton>
             </div>
           </>

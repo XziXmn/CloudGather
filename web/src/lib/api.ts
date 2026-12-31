@@ -1,5 +1,21 @@
 /* Cirro V2 REST & SSE Client (gracefully optional when running frontend standalone) */
 
+export interface MediaWarpLogEntry {
+  id: number
+  time: string
+  ts?: number
+  level: 'info' | 'ok' | 'warn' | 'err'
+  kind: '302' | 'proxy' | 'image' | 'subtitle' | 'blocked' | 'system'
+  instance: string
+  method: string
+  path: string
+  client?: string
+  status: number
+  cache?: string
+  durationMs: number
+  detail?: string
+}
+
 export interface ProxyInstance {
   id: string
   name: string
@@ -11,7 +27,7 @@ export interface ProxyInstance {
   serverType?: string
 }
 
-export interface ProxyInstanceStatus {
+interface ProxyInstanceStatus {
   id: string
   name: string
   listenAddr: string
@@ -99,16 +115,30 @@ export interface LibraryAuditStats {
   missing: number
 }
 
-export interface TaskModuleDescriptor {
-  type: string
+interface AIModelPreset {
+  id: string
   name: string
-  short: string
-  category: string
-  categoryLabel: string
-  desc: string
-  icon: string
-  repeatable?: boolean
-  defaultConfig: Record<string, any>
+  context?: number
+  reasoning?: boolean
+  releaseDate?: string
+}
+
+export interface AIProviderPreset {
+  id: string
+  name: string
+  baseUrl: string
+  defaultModel: string
+  featured?: boolean
+  models: AIModelPreset[]
+}
+
+export interface AIPresetCatalog {
+  source: 'models.dev' | 'cache' | 'fallback' | string
+  upstream: string
+  updatedAt: string
+  stale?: boolean
+  error?: string
+  providers: AIProviderPreset[]
 }
 
 export interface MediaIdentifyResult {
@@ -141,13 +171,13 @@ export interface StorageShareEntry {
   mtime?: string
 }
 
-export interface StorageShareListResult {
+interface StorageShareListResult {
   entries: StorageShareEntry[]
   nextCursor?: string
   truncated?: boolean
 }
 
-export interface StorageShareSaveResult {
+interface StorageShareSaveResult {
   taskId?: string
   savedCount: number
   renamedMap?: Record<string, string>
@@ -269,7 +299,7 @@ export interface SubscriptionSourceItem {
   updatedAt: string
 }
 
-export interface SubscriptionEpisodeItem {
+interface SubscriptionEpisodeItem {
   id: string
   subscriptionId: string
   seasonNum: number
@@ -342,6 +372,7 @@ export interface SubscriptionHistoryItem {
 }
 
 export interface DefaultSubscribeConfig {
+  label?: string
   primaryStorageId?: string
   primaryDstPath?: string
   secondaryStorageId?: string
@@ -458,18 +489,6 @@ export interface TGSourceChannelItem {
   updatedAt: string
 }
 
-export interface ProviderHealthItem {
-  name: string
-  healthy: boolean
-  detail?: string
-}
-
-export interface DiscoveryHealthResponse {
-  tg: ProviderHealthItem
-  hgeme: ProviderHealthItem
-  providers: ProviderHealthItem[]
-}
-
 export interface SubscriptionDetailResponse {
   subscription: SubscriptionItem
   sources: SubscriptionSourceItem[]
@@ -582,11 +601,11 @@ async function reqJSON<T>(url: string, init?: ApiRequestInit): Promise<T> {
   )
 }
 
-export async function fetchBlob(url: string, init?: ApiRequestInit): Promise<Blob> {
+async function fetchBlob(url: string, init?: ApiRequestInit): Promise<Blob> {
   return reqWithBody<Blob>(url, init, resp => resp.blob())
 }
 
-export async function fetchText(url: string, init?: ApiRequestInit): Promise<string> {
+async function fetchText(url: string, init?: ApiRequestInit): Promise<string> {
   return reqWithBody<string>(url, init, resp => resp.text())
 }
 
@@ -605,8 +624,6 @@ export const api = {
   reconstructCache: (id: string) =>
     reqJSON<{ reconstructed: number }>(`/api/v2/pipelines/${encodeURIComponent(id)}/reconstruct-cache`, { method: 'POST', timeoutMs: 120000 }),
   clearOutput: (id: string) => reqJSON<any>(`/api/v2/pipelines/${encodeURIComponent(id)}/clear-output`, { method: 'POST', timeoutMs: 120000 }),
-  listModules: () => reqJSON<TaskModuleDescriptor[]>('/api/v2/modules'),
-  getWorkflowSchema: () => reqJSON<any>('/api/v2/workflow/schema'),
 
   saveStorage: (s: any) => reqJSON<any>('/api/v2/storages', { method: 'POST', body: JSON.stringify(s) }),
   deleteStorage: (id: string) => reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -681,20 +698,14 @@ export const api = {
     reqJSON<SubscriptionItem>(`/api/v2/subscriptions/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
   resumeSubscription: (id: string) =>
     reqJSON<SubscriptionItem>(`/api/v2/subscriptions/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
-  listSubscriptionEpisodes: (id: string) =>
-    reqJSON<SubscriptionEpisodeItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/episodes`),
   refreshSubscriptionSchedule: (id: string) =>
     reqJSON<{ subscriptionId: string; episodeCount: number; episodes: SubscriptionEpisodeItem[]; warning?: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/refresh-schedule`, { method: 'POST' }),
-  listSubscriptionSources: (id: string) =>
-    reqJSON<SubscriptionSourceItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources`),
   bindSubscriptionSource: (id: string, body: { sourceType: string; sourceUrl: string; passCode?: string; label?: string }) =>
     reqJSON<{ source: SubscriptionSourceItem; id: string; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources`, { method: 'POST', body: JSON.stringify(body) }),
   unbindSubscriptionSource: (id: string, sourceId: string) =>
     reqJSON<{ deleted: string; auditId: string }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
   checkSubscriptionNow: (id: string) =>
     reqJSON<{ subscriptionId: string; reconciled: number; missingEps?: number[]; oldShareHits: number; newCandidates: number; autoExecuted: number; queuedReview: number; queuedApproval: number; windowState: string; nextCheckAt?: string; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/check`, { method: 'POST', timeoutMs: 120000 }),
-  listSubscriptionCandidates: (id: string, status?: string) =>
-    reqJSON<SubscriptionCandidateItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/candidates${status ? `?status=${encodeURIComponent(status)}` : ''}`),
   approveSubscriptionCandidate: (subId: string, candId: string, note = '') =>
     reqJSON<{ ok: boolean; candidateId: string }>(`/api/v2/subscriptions/${encodeURIComponent(subId)}/candidates/${encodeURIComponent(candId)}/approve`, { method: 'POST', body: JSON.stringify({ note }) }),
   rejectSubscriptionCandidate: (subId: string, candId: string, note = '') =>
@@ -703,8 +714,6 @@ export const api = {
     reqJSON<{ candidates: SubscriptionCandidateItem[]; rawCount: number; errors?: string[] }>(`/api/v2/subscriptions/${encodeURIComponent(id)}/search`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ keyword, limit }) }),
   listAllSubscriptionOfflineJobs: () =>
     reqJSON<SubscriptionOfflineJobItem[]>('/api/v2/subscriptions/offline-jobs'),
-  listSubscriptionOfflineJobs: (id: string) =>
-    reqJSON<SubscriptionOfflineJobItem[]>(`/api/v2/subscriptions/${encodeURIComponent(id)}/offline-jobs`),
   retryOfflineJob: (jobId: string) =>
     reqJSON<SubscriptionOfflineJobItem>(`/api/v2/subscriptions/offline-jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' }),
   resetSubscription: (id: string) =>
@@ -721,8 +730,11 @@ export const api = {
     reqJSON<SubscriptionItem>(`/api/v2/subscriptions/history/${encodeURIComponent(id)}/resubscribe`, { method: 'POST' }),
   getDefaultSubscribeConfigs: () =>
     reqJSON<Record<string, DefaultSubscribeConfig>>('/api/v2/subscriptions/defaults'),
-  saveDefaultSubscribeConfigs: (cfgs: Record<string, DefaultSubscribeConfig>) =>
-    reqJSON<Record<string, DefaultSubscribeConfig>>('/api/v2/subscriptions/defaults', { method: 'PUT', body: JSON.stringify(cfgs) }),
+  saveDefaultSubscribeConfigs: (cfgs: Record<string, DefaultSubscribeConfig>, replace = false) =>
+    reqJSON<Record<string, DefaultSubscribeConfig>>(
+      replace ? '/api/v2/subscriptions/defaults?replace=1' : '/api/v2/subscriptions/defaults',
+      { method: 'PUT', body: JSON.stringify(cfgs) },
+    ),
   listFilterRuleGroups: () =>
     reqJSON<{ groups: FilterRuleGroupItem[]; builtins: BuiltinRuleSpecItem[] }>('/api/v2/subscriptions/rule-groups'),
   saveFilterRuleGroup: (body: Partial<FilterRuleGroupItem> & { name: string; ruleString: string }) =>
@@ -752,13 +764,20 @@ export const api = {
       `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/test`,
       { method: 'POST', timeoutMs: 120000, body: JSON.stringify({ keyword, limit }) },
     ),
+  loginGyingProvider: () =>
+    reqJSON<{ ok: boolean; hasCookie: boolean; cookieCount: number; durationMs: number; message: string }>(
+      '/api/v2/subscriptions/providers/gying/login',
+      { method: 'POST', timeoutMs: 60000 },
+    ),
+  solveProviderCF: (providerId: 'seedhub' | 'aipan') =>
+    reqJSON<{ ok: boolean; hasCookie: boolean; hasClearance: boolean; cookieCount: number; durationMs: number; message: string }>(
+      `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/solve-cf`,
+      { method: 'POST', timeoutMs: 90000 },
+    ),
   upsertTGChannel: (body: Partial<TGSourceChannelItem> & { chatRef: string }) =>
     reqJSON<{ channel: TGSourceChannelItem; id: string; auditId: string }>('/api/v2/tg/channels', { method: 'POST', body: JSON.stringify(body) }),
   deleteTGChannel: (id: string) =>
     reqJSON<{ deleted: string; auditId: string }>(`/api/v2/tg/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  searchTG: (keyword: string, after = '', limit = 20) =>
-    reqJSON<{ candidates: SubscriptionCandidateItem[]; count: number }>('/api/v2/tg/search', { method: 'POST', body: JSON.stringify({ keyword, after, limit }) }),
-  getTGHealth: () => reqJSON<DiscoveryHealthResponse>('/api/v2/tg/health'),
 
   listFiles: (storageId: string, path: string, refresh = false) =>
     reqJSON<any[]>(`/api/v2/fs/list?storageId=${encodeURIComponent(storageId)}&path=${encodeURIComponent(path)}${refresh ? '&refresh=1' : ''}`),
@@ -771,25 +790,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  searchResources: (body: { keyword: string; sites?: string[]; kind?: string; limit?: number }) =>
-    reqJSON<{
-      candidates: SubscriptionCandidateItem[]
-      providerStats: Array<{
-        providerId: string
-        providerName: string
-        doneCount: number
-        total: number
-        elapsedMs: number
-        candidates: SubscriptionCandidateItem[]
-        error?: string
-      }>
-      totalProviders: number
-      elapsedMs: number
-    }>('/api/v2/subscriptions/search-resources', {
-      method: 'POST',
-      timeoutMs: 60000,
-      body: JSON.stringify(body),
-    }),
   searchResourcesStream: async (
     body: { keyword: string; sites?: string[]; kind?: string; limit?: number },
     handlers: {
@@ -801,9 +801,15 @@ export const api = {
         total: number
         elapsedMs: number
         candidates: SubscriptionCandidateItem[]
+        filteredCount?: number
         error?: string
       }) => void
-      onDone?: (data: { totalCandidates: number; elapsedMs: number }) => void
+      onDone?: (data: {
+        candidates?: SubscriptionCandidateItem[]
+        filteredOut?: number
+        totalCandidates: number
+        elapsedMs: number
+      }) => void
       onError?: (err: Error) => void
     },
     signal?: AbortSignal,
@@ -836,9 +842,7 @@ export const api = {
       if (idleTimer != null) window.clearTimeout(idleTimer)
       if (signal) signal.removeEventListener('abort', onExternalAbort)
       if (timedOut) {
-        const err = new Error('资源搜索超时，请稍后重试')
-        handlers.onError?.(err)
-        throw err
+        throw new Error('资源搜索超时，请稍后重试')
       }
       if (e?.name === 'AbortError') return
       throw e
@@ -865,48 +869,62 @@ export const api = {
     const decoder = new TextDecoder('utf-8')
     let buf = ''
     let gotDone = false
+    const processBlock = (rawBlock: string) => {
+      let eventName = 'message'
+      const dataLines: string[] = []
+      for (const line of rawBlock.split('\n')) {
+        const clean = line.replace(/\r$/, '')
+        if (clean.startsWith('event:')) {
+          eventName = clean.slice(6).trim()
+        } else if (clean.startsWith('data:')) {
+          dataLines.push(clean.slice(5).trim())
+        }
+      }
+      if (dataLines.length === 0) return
+      try {
+        const parsed = JSON.parse(dataLines.join('\n'))
+        if (eventName === 'start') handlers.onStart?.(parsed)
+        else if (eventName === 'progress') handlers.onProgress?.(parsed)
+        else if (eventName === 'done') { gotDone = true; handlers.onDone?.(parsed) }
+        else if (eventName === 'error') {
+          gotDone = true
+          const msg = typeof parsed?.error === 'string' && parsed.error ? parsed.error : (typeof parsed?.message === 'string' ? parsed.message : '资源搜索失败')
+          handlers.onError?.(new Error(msg))
+        }
+      } catch { /* skip malformed chunk */ }
+    }
     try {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
         resetIdleTimer()
-        buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+        buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
         let idx = buf.indexOf('\n\n')
         while (idx !== -1) {
           const rawBlock = buf.slice(0, idx)
           buf = buf.slice(idx + 2)
           idx = buf.indexOf('\n\n')
-          let eventName = 'message'
-          const dataLines: string[] = []
-          for (const line of rawBlock.split('\n')) {
-            const clean = line.replace(/\r$/, '')
-            if (clean.startsWith('event:')) {
-              eventName = clean.slice(6).trim()
-            } else if (clean.startsWith('data:')) {
-              dataLines.push(clean.slice(5).trim())
-            }
-          }
-          if (dataLines.length === 0) continue
-          try {
-            const parsed = JSON.parse(dataLines.join('\n'))
-            if (eventName === 'start') handlers.onStart?.(parsed)
-            else if (eventName === 'progress') handlers.onProgress?.(parsed)
-            else if (eventName === 'done') { gotDone = true; handlers.onDone?.(parsed) }
-          } catch { /* skip malformed chunk */ }
+          processBlock(rawBlock)
         }
       }
+      buf = (buf + decoder.decode()).replace(/\r\n/g, '\n')
+      let tailIdx = buf.indexOf('\n\n')
+      while (tailIdx !== -1) {
+        const rawBlock = buf.slice(0, tailIdx)
+        buf = buf.slice(tailIdx + 2)
+        tailIdx = buf.indexOf('\n\n')
+        processBlock(rawBlock)
+      }
+      if (buf.trim()) processBlock(buf)
       if (!gotDone && !mergedCtrl.signal.aborted) {
-        handlers.onError?.(new Error('资源搜索连接提前中断，请稍后重试'))
+        throw new Error('资源搜索连接提前中断，请稍后重试')
       }
     } catch (e: any) {
       if (timedOut) {
-        const err = new Error('资源搜索超时，请稍后重试')
-        handlers.onError?.(err)
-        throw err
+        throw new Error('资源搜索超时，请稍后重试')
       }
       if (e?.name === 'AbortError') return
-      handlers.onError?.(e instanceof Error ? e : new Error(String(e)))
-      throw e
+      throw e instanceof Error ? e : new Error(String(e))
     } finally {
       if (idleTimer != null) window.clearTimeout(idleTimer)
       if (signal) signal.removeEventListener('abort', onExternalAbort)
@@ -953,6 +971,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ scope }),
     }),
+  listMediaWarpLogs: (params?: { kind?: string; level?: string; q?: string; limit?: number }) => {
+    const sp = new URLSearchParams()
+    if (params?.kind && params.kind !== 'all') sp.set('kind', params.kind)
+    if (params?.level && params.level !== 'all') sp.set('level', params.level)
+    if (params?.q?.trim()) sp.set('q', params.q.trim())
+    if (params?.limit) sp.set('limit', String(params.limit))
+    const qs = sp.toString()
+    return reqJSON<MediaWarpLogEntry[]>(`/api/v2/mediawarp/logs${qs ? `?${qs}` : ''}`)
+  },
+  clearMediaWarpLogs: () =>
+    reqJSON<{ ok: boolean }>('/api/v2/mediawarp/logs', { method: 'DELETE' }),
   clearMetadataCache: () =>
     reqJSON<{ cleared: number; remaining: number }>('/api/v2/metadata/cache/clear', {
       method: 'POST',
@@ -992,8 +1021,25 @@ export const api = {
       '/api/v2/settings/test-proxy',
       { method: 'POST', timeoutMs: 15000, body: JSON.stringify({ proxyUrl }) },
     ),
+  testAI: (payload: {
+    baseUrl: string
+    apiKey?: string
+    model: string
+    useProxy: boolean
+    proxyUrl?: string
+    useSavedProxy?: boolean
+    timeoutSec?: number
+  }) =>
+    reqJSON<{ ok: boolean; latencyMs?: number; model?: string; reply?: string; error?: string }>(
+      '/api/v2/settings/ai/test',
+      { method: 'POST', timeoutMs: 125000, body: JSON.stringify(payload) },
+    ),
+  getAIPresets: (refresh = false) =>
+    reqJSON<AIPresetCatalog>(
+      `/api/v2/settings/ai/presets${refresh ? '?refresh=1' : ''}`,
+      { timeoutMs: 25000 },
+    ),
   listMediaServers: () => reqJSON<any[]>('/api/v2/media-servers'),
-  saveMediaServers: (list: any[]) => reqJSON<any[]>('/api/v2/media-servers', { method: 'POST', body: JSON.stringify(list) }),
   upsertMediaServer: (item: any) => reqJSON<any[]>('/api/v2/media-servers/upsert', { method: 'POST', body: JSON.stringify(item) }),
   deleteMediaServer: (id: string) => reqJSON<any[]>(`/api/v2/media-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testMediaServer: (id: string) => reqJSON<{ ok: boolean; latency?: string; error?: string }>('/api/v2/media-servers/test', { method: 'POST', body: JSON.stringify({ id }) }),

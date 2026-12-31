@@ -22,6 +22,7 @@ export type PathScene =
 
 export interface PathMediaContext {
   mediaType?: string
+  mediaLabel?: string
   title?: string
   year?: string
   seasonNum?: string
@@ -29,7 +30,7 @@ export interface PathMediaContext {
   isDefault?: boolean
 }
 
-export interface PathPrediction {
+interface PathPrediction {
   path: string
   label?: string
   tag: '智能预测' | '常用' | '推荐'
@@ -109,7 +110,7 @@ function cacheKey(storageId: string, dirPath: string): string {
   return `${storageId}::${normalizeSlashPath(dirPath)}`
 }
 
-export async function fetchDirEntriesCached(
+async function fetchDirEntriesCached(
   storageId: string,
   dirPath: string,
   force = false,
@@ -141,11 +142,13 @@ export async function fetchDirEntriesCached(
           if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
           return a.name.localeCompare(b.name, 'zh-CN')
         })
-      dirCache.set(key, { ts: Date.now(), entries })
+      if (inflight.get(key) === promise) {
+        dirCache.set(key, { ts: Date.now(), entries })
+      }
       return entries
     })
     .finally(() => {
-      inflight.delete(key)
+      if (inflight.get(key) === promise) inflight.delete(key)
     })
   inflight.set(key, promise)
   return promise
@@ -164,15 +167,7 @@ export function invalidateDirCache(storageId: string, dirPath?: string) {
   }
 }
 
-export function getCachedRootDirs(storageId: string): string[] {
-  const sid = (storageId || '').trim()
-  if (!sid) return []
-  const hit = dirCache.get(cacheKey(sid, '/'))
-  if (!hit) return []
-  return hit.entries.filter(e => e.isDir).map(e => e.name)
-}
-
-export interface ResolvedDirResult {
+interface ResolvedDirResult {
   resolvedDir: string
   entries: PathDirEntry[]
   rootDirs: string[]
@@ -255,6 +250,8 @@ const MEDIA_CAT_MAP: Record<string, string> = {
   anime: '番剧',
   variety: '综艺',
   movie: '电影',
+  adult: '成人影片',
+  other: '其他',
 }
 
 function sanitizeFolderName(raw: string): string {
@@ -308,7 +305,8 @@ export function buildPathPredictions(opts: {
 
   if (scene === 'subscription') {
     const mt = (media?.mediaType || 'tv').toLowerCase()
-    const cat = MEDIA_CAT_MAP[mt] || '剧集'
+    const isSingle = mt === 'movie' || mt === 'adult'
+    const cat = MEDIA_CAT_MAP[mt] || sanitizeFolderName(media?.mediaLabel || '') || '剧集'
     const title = sanitizeFolderName(media?.title || '')
     const year = (media?.year || '').trim().replace(/[^\d]/g, '').slice(0, 4)
     const tmdbId = (media?.tmdbId || '').trim().replace(/[^\d]/g, '')
@@ -319,7 +317,7 @@ export function buildPathPredictions(opts: {
 
     if (!media?.isDefault && titleFolder) {
       const catBase = basePrefix ? `${basePrefix}/${cat}` : `/${cat}`
-      if (mt === 'movie') {
+      if (isSingle) {
         if (titleWithTmdb) push(`${catBase}/${titleWithTmdb}`, '智能预测', '标准含 TMDB 编号')
         push(`${catBase}/${titleFolder}`, '智能预测', '按片名归档')
         if (basePrefix) push(`/${cat}/${titleFolder}`, '智能预测')
@@ -334,7 +332,7 @@ export function buildPathPredictions(opts: {
         if (norm !== '/' && norm.includes(cat)) {
           const parent = norm.split('/').slice(0, 3).join('/')
           if (parent && parent !== '/') {
-            push(mt === 'movie' ? `${parent}/${titleFolder}` : `${parent}/${titleFolder}/${seasonDir}`, '智能预测', '沿用已有目录结构')
+            push(isSingle ? `${parent}/${titleFolder}` : `${parent}/${titleFolder}/${seasonDir}`, '智能预测', '沿用已有目录结构')
             break
           }
         }
