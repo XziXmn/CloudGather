@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -27,14 +28,14 @@ var reservedSubIDs = map[string]bool{
 	"offline-jobs":     true,
 	"search":           true,
 	"search-resources": true,
-	"ingest":       true,
-	"batch":        true,
-	"history":      true,
-	"defaults":     true,
-	"rule-groups":  true,
-	"providers":    true,
-	"tmdb":         true,
-	"poster-proxy": true,
+	"ingest":           true,
+	"batch":            true,
+	"history":          true,
+	"defaults":         true,
+	"rule-groups":      true,
+	"providers":        true,
+	"tmdb":             true,
+	"poster-proxy":     true,
 }
 
 var reValidEpisodeGroup = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -71,6 +72,12 @@ func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 			return fmt.Errorf("订阅 ID 非法或与保留路由冲突：%s", tid)
 		}
 		in.ID = tid
+	}
+	if mt := strings.ToLower(strings.TrimSpace(in.MediaType)); mt != "" {
+		if !isValidMediaTypeKey(mt) {
+			return fmt.Errorf("订阅媒体类型无效：%s（支持 tv/anime/variety/movie/adult/other 或 custom_* 自定义分类）", mt)
+		}
+		in.MediaType = mt
 	}
 	if in.SeasonNum <= 0 {
 		in.SeasonNum = 1
@@ -155,7 +162,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.get", Domain: "subscription", Summary: "查看单个订阅详情、绑定老源与分集进度", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -172,7 +181,7 @@ func (s *Server) registerSubscriptionBusOps() {
 
 	s.Bus.Register(bus.Operation{
 		ID: "sub.create", Domain: "subscription", Summary: "创建一条 AI 连载订阅（支持一键撤销，仅云盘转存/离线/秒传）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","description":"媒体类型：tv/anime/variety/movie/adult/other 或自定义分类 key（custom_*）"},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
 				store.Subscription
@@ -186,17 +195,28 @@ func (s *Server) registerSubscriptionBusOps() {
 				return nil, err
 			}
 			var prevPtr *store.Subscription
-			if in.ID != "" {
-				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
-					if p.Kind != "human" && p.Kind != "user" && p.Kind != "system" {
-						return nil, fmt.Errorf("安全保护：订阅已存在，请使用 sub.update 修改既有订阅")
+			var saved store.Subscription
+			doSave := func() error {
+				if in.ID != "" {
+					if prev, err := s.DB.GetSubscription(in.ID); err == nil {
+						if p.Kind != "human" && p.Kind != "user" && p.Kind != "system" {
+							return fmt.Errorf("安全保护：订阅已存在，请使用 sub.update 修改既有订阅")
+						}
+						cp := prev
+						prevPtr = &cp
 					}
-					cp := prev
-					prevPtr = &cp
 				}
+				sanitizeCreateSubscriptionRuntime(&in.Subscription, prevPtr)
+				var serr error
+				saved, serr = s.DB.SaveSubscription(in.Subscription)
+				return serr
 			}
-			sanitizeCreateSubscriptionRuntime(&in.Subscription, prevPtr)
-			saved, err := s.DB.SaveSubscription(in.Subscription)
+			var err error
+			if in.ID != "" && s.SubEngine != nil {
+				err = s.SubEngine.WithSubLock(in.ID, doSave)
+			} else {
+				err = doSave()
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -222,15 +242,30 @@ func (s *Server) registerSubscriptionBusOps() {
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &payload); err != nil {
 			return err
 		}
+		subID := payload.ID
+		if subID == "" && payload.Prev != nil {
+			subID = payload.Prev.ID
+		}
+		runLocked := func(fn func() error) error {
+			if s.SubEngine != nil && subID != "" {
+				return s.SubEngine.WithSubLock(subID, fn)
+			}
+			return fn()
+		}
 		if payload.Prev != nil {
-			saved, err := s.DB.SaveSubscription(*payload.Prev)
+			var saved store.Subscription
+			err := runLocked(func() error {
+				var serr error
+				saved, serr = s.DB.SaveSubscription(*payload.Prev)
+				return serr
+			})
 			if err == nil {
 				s.Broadcast("subscription", saved)
 			}
 			return err
 		}
 		if payload.ID != "" {
-			if err := s.DB.DeleteSubscription(payload.ID); err != nil {
+			if err := runLocked(func() error { return s.DB.DeleteSubscription(payload.ID) }); err != nil {
 				return err
 			}
 			s.Broadcast("subscription", map[string]any{"id": payload.ID, "deleted": true})
@@ -240,7 +275,7 @@ func (s *Server) registerSubscriptionBusOps() {
 
 	s.Bus.Register(bus.Operation{
 		ID: "sub.update", Domain: "subscription", Summary: "局部更新连载订阅配置（支持一键撤销，暂停/恢复请用 sub.pause/sub.resume）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","enum":["tv","anime","variety","movie"]},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string"},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","description":"媒体类型：tv/anime/variety/movie/adult/other 或自定义分类 key（custom_*）"},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string"},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string"},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			saved, aid, err := s.updateSubscriptionPatch(p.Name, p.Kind, raw)
 			if err != nil {
@@ -254,7 +289,18 @@ func (s *Server) registerSubscriptionBusOps() {
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &prev); err != nil {
 			return err
 		}
-		saved, err := s.DB.SaveSubscription(prev)
+		var saved store.Subscription
+		saveFn := func() error {
+			var serr error
+			saved, serr = s.DB.SaveSubscription(prev)
+			return serr
+		}
+		var err error
+		if s.SubEngine != nil && prev.ID != "" {
+			err = s.SubEngine.WithSubLock(prev.ID, saveFn)
+		} else {
+			err = saveFn()
+		}
 		if err == nil {
 			s.Broadcast("subscription", saved)
 		}
@@ -265,7 +311,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.delete", Domain: "subscription", Summary: "删除连载订阅记录（保留云盘文件，支持一键撤销）", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -281,15 +329,20 @@ func (s *Server) registerSubscriptionBusOps() {
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &snap); err != nil {
 			return err
 		}
-		saved, err := s.DB.SaveSubscription(snap.Subscription)
+		var saved store.Subscription
+		restoreFn := func() error {
+			var rerr error
+			saved, rerr = s.DB.RestoreDeletedSubscription(snap.Subscription, snap.Sources, snap.Episodes)
+			return rerr
+		}
+		var err error
+		if s.SubEngine != nil && snap.Subscription.ID != "" {
+			err = s.SubEngine.WithSubLock(snap.Subscription.ID, restoreFn)
+		} else {
+			err = restoreFn()
+		}
 		if err != nil {
 			return err
-		}
-		for _, src := range snap.Sources {
-			_, _ = s.DB.UpsertSubscriptionSource(src)
-		}
-		for _, ep := range snap.Episodes {
-			_ = s.DB.UpsertSubscriptionEpisode(ep)
 		}
 		s.Broadcast("subscription", saved)
 		return nil
@@ -299,7 +352,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.pause", Domain: "subscription", Summary: "暂停指定订阅的自动追更", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -311,7 +366,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.resume", Domain: "subscription", Summary: "恢复指定订阅的自动追更", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -323,7 +380,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.episodes", Domain: "subscription", Summary: "查询指定订阅的分集排期与落盘状态", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -335,7 +394,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.refresh_schedule", Domain: "subscription", Summary: "从 TMDB/Bangumi 或手动覆盖规则刷新播出日历", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -347,7 +408,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.sources", Domain: "subscription", Summary: "列出指定订阅绑定的老源（分享链接/详情页）", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -418,9 +481,14 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.check_now", Domain: "subscription", Summary: "立即执行 7 步追更检查闭环（对账→判缺→老源→搜索→打分→执行/入队→推进窗口）", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
 			}
 			return s.SubEngine.CheckOne(ctx, in.ID, p.Kind)
 		},
@@ -459,6 +527,9 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
+			}
 			if err := s.SubEngine.ApproveCandidate(ctx, in.CandidateID, in.Note); err != nil {
 				return nil, err
 			}
@@ -477,6 +548,9 @@ func (s *Server) registerSubscriptionBusOps() {
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
 			}
 			if err := s.SubEngine.RejectCandidate(in.CandidateID, in.Note); err != nil {
 				return nil, err
@@ -498,7 +572,17 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.searchSubscriptionSources(ctx, in.ID, in.Keyword, in.Limit)
+			res, err := s.searchSubscriptionSources(ctx, in.ID, in.Keyword, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				if cands, ok := res["candidates"].([]sub.Candidate); ok {
+					sanitizeProviderCandidatesForAI(cands)
+					res["candidates"] = cands
+				}
+			}
+			return res, nil
 		},
 	})
 
@@ -526,7 +610,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "sub.retry_offline", Domain: "subscription", Summary: "重新投递失败的云盘离线下载任务", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["jobId"],"properties":{"jobId":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ JobID string `json:"jobId"` }
+			var in struct {
+				JobID string `json:"jobId"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -540,9 +626,22 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "tg.channels.list", Domain: "tg", Summary: "列出 TG 资源频道检索池", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"onlyEnabled":{"type":"boolean"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ OnlyEnabled bool `json:"onlyEnabled"` }
+			var in struct {
+				OnlyEnabled bool `json:"onlyEnabled"`
+			}
 			_ = json.Unmarshal(raw, &in)
-			return s.DB.ListTGSourceChannels(in.OnlyEnabled)
+			list, err := s.DB.ListTGSourceChannels(in.OnlyEnabled)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				for i := range list {
+					if list[i].LastError != "" {
+						list[i].LastError = store.SanitizeURLSecrets(engine.SanitizeErrForLog(errors.New(list[i].LastError)))
+					}
+				}
+			}
+			return list, nil
 		},
 	})
 
@@ -588,7 +687,9 @@ func (s *Server) registerSubscriptionBusOps() {
 		ID: "tg.channels.delete", Domain: "tg", Summary: "删除 TG 资源频道（支持一键撤销）", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -635,7 +736,17 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return s.searchTGDirect(ctx, in.Keyword, in.After, in.Limit)
+			res, err := s.searchTGDirect(ctx, in.Keyword, in.After, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			if p.Kind != "human" {
+				if cands, ok := res["candidates"].([]sub.Candidate); ok {
+					sanitizeProviderCandidatesForAI(cands)
+					res["candidates"] = cands
+				}
+			}
+			return res, nil
 		},
 	})
 
@@ -651,9 +762,15 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
+			}
 			cands, durMs, err := s.SubEngine.TestProvider(ctx, in.ProviderID, in.Keyword, in.Limit)
 			if err != nil {
 				return nil, err
+			}
+			if p.Kind != "human" {
+				sanitizeProviderCandidatesForAI(cands)
 			}
 			return map[string]any{"provider": in.ProviderID, "candidates": cands, "count": len(cands), "durationMs": durMs}, nil
 		},
@@ -733,8 +850,11 @@ func (s *Server) registerSubscriptionBusOps() {
 			if limit <= 0 || limit > 50 {
 				limit = 20
 			}
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
+			}
 			start := time.Now()
-			all, stats := s.SubEngine.SearchSourcesStream(ctx, sub.SearchQuery{Keyword: kw, Limit: limit}, in.Sites, nil, nil)
+			all, stats, filteredOut := s.SubEngine.SearchSourcesStreamFiltered(ctx, sub.SearchQuery{Keyword: kw, Limit: limit}, in.Sites, nil, nil)
 			if kind := strings.ToLower(strings.TrimSpace(in.Kind)); kind != "" && kind != "all" {
 				filtered := make([]sub.Candidate, 0, len(all))
 				for _, c := range all {
@@ -744,10 +864,14 @@ func (s *Server) registerSubscriptionBusOps() {
 				}
 				all = filtered
 			}
+			if p.Kind != "human" {
+				sanitizeProviderCandidatesForAI(all)
+			}
 			return map[string]any{
 				"candidates":     all,
 				"providerStats":  stats,
 				"totalProviders": len(stats),
+				"filteredOut":    filteredOut,
 				"elapsedMs":      time.Since(start).Milliseconds(),
 			}, nil
 		},
@@ -839,43 +963,58 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 		"autoMode": true, "zhOnly": true, "minQuality": true, "minSeeds": true,
 		"allowUpgrade": true, "scheduleOverrideJson": true,
 	}
-	baseRaw, _ := json.Marshal(prev)
-	var merged map[string]json.RawMessage
-	_ = json.Unmarshal(baseRaw, &merged)
-	for k, v := range patch {
-		canonical := ""
-		for ak := range allowedPatchFields {
-			if strings.EqualFold(ak, k) {
-				canonical = ak
-				break
+	var saved store.Subscription
+	doUpdate := func() error {
+		var gerr error
+		prev, gerr = s.DB.GetSubscription(id)
+		if gerr != nil {
+			return gerr
+		}
+		baseRaw, _ := json.Marshal(prev)
+		var merged map[string]json.RawMessage
+		_ = json.Unmarshal(baseRaw, &merged)
+		for k, v := range patch {
+			canonical := ""
+			for ak := range allowedPatchFields {
+				if strings.EqualFold(ak, k) {
+					canonical = ak
+					break
+				}
 			}
+			if canonical == "" {
+				continue
+			}
+			merged[canonical] = v
 		}
-		if canonical == "" {
-			continue
+		mergedRaw, _ := json.Marshal(merged)
+		var next store.Subscription
+		if err := json.Unmarshal(mergedRaw, &next); err != nil {
+			return err
 		}
-		merged[canonical] = v
+		next.ID = prev.ID
+		next.CreatedAt = prev.CreatedAt
+		next.Status = prev.Status
+		next.WindowState = prev.WindowState
+		next.WindowRetryCount = prev.WindowRetryCount
+		next.LastCheckAt = prev.LastCheckAt
+		next.NextCheckAt = prev.NextCheckAt
+		next.LastError = prev.LastError
+		if err := s.validateSubscriptionInput(&next); err != nil {
+			return err
+		}
+		// Reset full-season upgrade baseline when the target episode range expands.
+		if next.BestVersionFull && (next.StartEpisode < prev.StartEpisode || (next.TotalEpisode > prev.TotalEpisode && prev.TotalEpisode > 0)) {
+			next.CurrentPriority = 0
+		}
+		var serr error
+		saved, serr = s.DB.SaveSubscription(next)
+		return serr
 	}
-	mergedRaw, _ := json.Marshal(merged)
-	var next store.Subscription
-	if err := json.Unmarshal(mergedRaw, &next); err != nil {
-		return store.Subscription{}, "", err
+	if s.SubEngine != nil {
+		err = s.SubEngine.WithSubLock(id, doUpdate)
+	} else {
+		err = doUpdate()
 	}
-	next.ID = prev.ID
-	next.CreatedAt = prev.CreatedAt
-	next.Status = prev.Status
-	next.WindowState = prev.WindowState
-	next.WindowRetryCount = prev.WindowRetryCount
-	next.LastCheckAt = prev.LastCheckAt
-	next.NextCheckAt = prev.NextCheckAt
-	next.LastError = prev.LastError
-	if err := s.validateSubscriptionInput(&next); err != nil {
-		return store.Subscription{}, "", err
-	}
-	// Reset full-season upgrade baseline when the target episode range expands.
-	if next.BestVersionFull && (next.StartEpisode < prev.StartEpisode || (next.TotalEpisode > prev.TotalEpisode && prev.TotalEpisode > 0)) {
-		next.CurrentPriority = 0
-	}
-	saved, err := s.DB.SaveSubscription(next)
 	if err != nil {
 		return store.Subscription{}, "", err
 	}
@@ -885,13 +1024,26 @@ func (s *Server) updateSubscriptionPatch(actor, actorKind string, raw json.RawMe
 }
 
 func (s *Server) deleteSubscriptionWithUndo(actor, actorKind, id string) (map[string]any, error) {
-	prev, err := s.DB.GetSubscription(id)
-	if err != nil {
-		return nil, err
+	var prev store.Subscription
+	var sources []store.SubscriptionSource
+	var episodes []store.SubscriptionEpisode
+	doDelete := func() error {
+		var err error
+		prev, err = s.DB.GetSubscription(id)
+		if err != nil {
+			return err
+		}
+		sources, _ = s.DB.ListSubscriptionSources(id)
+		episodes, _ = s.DB.ListSubscriptionEpisodes(id)
+		return s.DB.DeleteSubscription(id)
 	}
-	sources, _ := s.DB.ListSubscriptionSources(id)
-	episodes, _ := s.DB.ListSubscriptionEpisodes(id)
-	if err := s.DB.DeleteSubscription(id); err != nil {
+	var err error
+	if s.SubEngine != nil {
+		err = s.SubEngine.WithSubLock(id, doDelete)
+	} else {
+		err = doDelete()
+	}
+	if err != nil {
 		return nil, err
 	}
 	if s.SubEngine != nil {
@@ -907,12 +1059,23 @@ func (s *Server) deleteSubscriptionWithUndo(actor, actorKind, id string) (map[st
 }
 
 func (s *Server) setSubscriptionStatus(actor, actorKind, id, status string) (store.Subscription, error) {
-	cur, err := s.DB.GetSubscription(id)
-	if err != nil {
-		return store.Subscription{}, err
+	var saved store.Subscription
+	doSet := func() error {
+		cur, err := s.DB.GetSubscription(id)
+		if err != nil {
+			return err
+		}
+		cur.Status = status
+		var serr error
+		saved, serr = s.DB.SaveSubscription(cur)
+		return serr
 	}
-	cur.Status = status
-	saved, err := s.DB.SaveSubscription(cur)
+	var err error
+	if s.SubEngine != nil {
+		err = s.SubEngine.WithSubLock(id, doSet)
+	} else {
+		err = doSet()
+	}
 	if err != nil {
 		return store.Subscription{}, err
 	}
@@ -928,34 +1091,47 @@ func (s *Server) setSubscriptionStatus(actor, actorKind, id, status string) (sto
 }
 
 func (s *Server) refreshSubscriptionSchedule(ctx context.Context, id string) (map[string]any, error) {
-	item, err := s.DB.GetSubscription(id)
+	var res map[string]any
+	doRefresh := func() error {
+		item, err := s.DB.GetSubscription(id)
+		if err != nil {
+			return err
+		}
+		info, serr := sub.SyncSubscriptionSchedule(ctx, s.DB, item)
+		eps, _ := s.DB.ListSubscriptionEpisodes(id)
+		ov, _ := sub.ParseScheduleOverride(item.ScheduleOverrideJSON)
+		now := time.Now().UTC()
+		ws, nr, nt, _ := sub.ComputeNextCheck(item, eps, now, sub.IsShowEndedStatus(info.Status) || ov.ShowEnded)
+		nextCheckStr := ""
+		if !nt.IsZero() {
+			nextCheckStr = nt.UTC().Format(time.RFC3339)
+		}
+		nextStatus := ""
+		if ws == "COMPLETED" {
+			nextStatus = "completed"
+		}
+		_ = s.DB.UpdateSubscriptionRuntime(id, nextStatus, ws, nr, "", nextCheckStr, "")
+		res = map[string]any{
+			"subscriptionId": id,
+			"episodeCount":   len(eps),
+			"episodes":       eps,
+			"schedule":       info,
+			"windowState":    ws,
+			"nextCheckAt":    nextCheckStr,
+		}
+		if serr != nil {
+			res["warning"] = engine.SanitizeErrForLog(serr)
+		}
+		return nil
+	}
+	var err error
+	if s.SubEngine != nil {
+		err = s.SubEngine.WithSubLock(id, doRefresh)
+	} else {
+		err = doRefresh()
+	}
 	if err != nil {
 		return nil, err
-	}
-	info, serr := sub.SyncSubscriptionSchedule(ctx, s.DB, item)
-	eps, _ := s.DB.ListSubscriptionEpisodes(id)
-	ov, _ := sub.ParseScheduleOverride(item.ScheduleOverrideJSON)
-	now := time.Now().UTC()
-	ws, nr, nt, _ := sub.ComputeNextCheck(item, eps, now, sub.IsShowEndedStatus(info.Status) || ov.ShowEnded)
-	nextCheckStr := ""
-	if !nt.IsZero() {
-		nextCheckStr = nt.UTC().Format(time.RFC3339)
-	}
-	nextStatus := ""
-	if ws == "COMPLETED" {
-		nextStatus = "completed"
-	}
-	_ = s.DB.UpdateSubscriptionRuntime(id, nextStatus, ws, nr, "", nextCheckStr, "")
-	res := map[string]any{
-		"subscriptionId": id,
-		"episodeCount":   len(eps),
-		"episodes":       eps,
-		"schedule":       info,
-		"windowState":    ws,
-		"nextCheckAt":    nextCheckStr,
-	}
-	if serr != nil {
-		res["warning"] = engine.SanitizeErrForLog(serr)
 	}
 	return res, nil
 }
@@ -963,6 +1139,10 @@ func (s *Server) refreshSubscriptionSchedule(ctx context.Context, id string) (ma
 func (s *Server) bindSubscriptionSource(actor, actorKind string, in store.SubscriptionSource) (map[string]any, error) {
 	if strings.TrimSpace(in.SubscriptionID) == "" || strings.TrimSpace(in.SourceURL) == "" {
 		return nil, fmt.Errorf("subscriptionId 和 sourceUrl 不能为空")
+	}
+	su, serr := url.Parse(strings.TrimSpace(in.SourceURL))
+	if serr != nil || (!strings.EqualFold(su.Scheme, "http") && !strings.EqualFold(su.Scheme, "https")) || su.Hostname() == "" {
+		return nil, fmt.Errorf("sourceUrl 必须为合法的 http/https 链接")
 	}
 	if _, err := s.DB.GetSubscription(in.SubscriptionID); err != nil {
 		return nil, err
@@ -1036,6 +1216,9 @@ func (s *Server) searchSubscriptionSources(ctx context.Context, subID, keyword s
 	if limit <= 0 || limit > 50 {
 		limit = 15
 	}
+	if s.SubEngine == nil {
+		return nil, fmt.Errorf("订阅引擎尚未就绪")
+	}
 	all, errs := s.SubEngine.SearchSourcesForSites(ctx, sub.SearchQuery{
 		SubscriptionID: item.ID,
 		Keyword:        kw,
@@ -1074,6 +1257,15 @@ func sanitizeSubSourcesForAI(list []store.SubscriptionSource) {
 		}
 		if list[i].LastError != "" {
 			list[i].LastError = store.SanitizeURLSecrets(engine.SanitizeErrForLog(errors.New(list[i].LastError)))
+		}
+	}
+}
+
+func sanitizeProviderCandidatesForAI(list []sub.Candidate) {
+	for i := range list {
+		list[i].URL = store.SanitizeURLSecrets(list[i].URL)
+		if list[i].PassCode != "" {
+			list[i].PassCode = "***"
 		}
 	}
 }
@@ -1120,6 +1312,9 @@ func (s *Server) listOfflineJobsFiltered(subID string, limit int) ([]store.Subsc
 }
 
 func (s *Server) retryOfflineJob(ctx context.Context, actor, actorKind, jobID string) (store.SubscriptionOfflineJob, error) {
+	if s.SubEngine == nil {
+		return store.SubscriptionOfflineJob{}, fmt.Errorf("订阅引擎尚未就绪")
+	}
 	created, err := s.SubEngine.RetryOfflineJob(ctx, jobID)
 	if err == nil {
 		_, _ = s.DB.RecordAuditAndUndo(actor, actorKind, "云盘离线", "重试了离线任务「"+jobID+"」", "sub.retry_offline", nil)
@@ -1553,16 +1748,27 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var prevPtr *store.Subscription
-		if in.ID != "" {
-			if prev, err := s.DB.GetSubscription(in.ID); err == nil {
-				cp := prev
-				prevPtr = &cp
+		var saved store.Subscription
+		doSave := func() error {
+			if in.ID != "" {
+				if prev, err := s.DB.GetSubscription(in.ID); err == nil {
+					cp := prev
+					prevPtr = &cp
+				}
 			}
+			sanitizeCreateSubscriptionRuntime(&in.Subscription, prevPtr)
+			var serr error
+			saved, serr = s.DB.SaveSubscription(in.Subscription)
+			return serr
 		}
-		sanitizeCreateSubscriptionRuntime(&in.Subscription, prevPtr)
-		saved, err := s.DB.SaveSubscription(in.Subscription)
-		if err != nil {
-			writeResult(w, nil, err)
+		var saveErr error
+		if in.ID != "" && s.SubEngine != nil {
+			saveErr = s.SubEngine.WithSubLock(in.ID, doSave)
+		} else {
+			saveErr = doSave()
+		}
+		if saveErr != nil {
+			writeResult(w, nil, saveErr)
 			return
 		}
 		if in.SyncSchedule {
@@ -1590,8 +1796,13 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSubscriptionIngestTG(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	now := time.Now()
+	clientIP := resolveLoginClientIP(r)
+	if s.isWebhookAuthRateLimited(clientIP, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试过于频繁，请稍后再试"})
 		return
 	}
 	sys, err := s.DB.GetSystemSettings()
@@ -1608,16 +1819,30 @@ func (s *Server) handleSubscriptionIngestTG(w http.ResponseWriter, r *http.Reque
 	gotSum := sha256.Sum256([]byte(provided))
 	wantSum := sha256.Sum256([]byte(secret))
 	if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
+		s.recordWebhookAuthFail(clientIP, now)
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "TG 推送密钥无效"})
 		return
 	}
+	s.clearWebhookAuthFail(clientIP)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var in struct {
 		ChatRef string `json:"chatRef"`
 		MsgID   string `json:"msgId"`
 		Text    string `json:"text"`
 	}
-	if err := readJSON(r, &in); err != nil {
+	readErr := readJSON(r, &in)
+	_ = rc.SetReadDeadline(time.Time{})
+	if readErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体 JSON 无效"})
+		return
+	}
+	if len(in.Text) > 64*1024 {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "消息正文超过 64KB 上限"})
+		return
+	}
+	if s.SubEngine == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "订阅引擎尚未就绪"})
 		return
 	}
 	matched, err := s.SubEngine.IngestTGMessage(r.Context(), in.ChatRef, in.MsgID, in.Text)
@@ -1646,8 +1871,7 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 
 	// GET /api/v2/subscriptions/offline-jobs
 	if len(parts) == 1 && parts[0] == "offline-jobs" {
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
 		res, err := s.listOfflineJobsFiltered(r.URL.Query().Get("subscriptionId"), 100)
@@ -1657,8 +1881,7 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 
 	// POST /api/v2/subscriptions/search
 	if len(parts) == 1 && parts[0] == "search" {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		var in struct {
@@ -1678,9 +1901,15 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 	// POST /api/v2/subscriptions/candidates/{cid}/approve|reject
 	if len(parts) == 3 && parts[0] == "candidates" && r.Method == http.MethodPost {
 		candID := parts[1]
-		var in struct{ Note string `json:"note"` }
+		var in struct {
+			Note string `json:"note"`
+		}
 		if err := readJSONOptional(r, &in); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+			return
+		}
+		if s.SubEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "订阅引擎尚未就绪"})
 			return
 		}
 		switch parts[2] {
@@ -1705,8 +1934,7 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 
 	// POST /api/v2/subscriptions/offline-jobs/{jobId}/retry
 	if len(parts) == 3 && parts[0] == "offline-jobs" && parts[2] == "retry" {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		res, err := s.retryOfflineJob(r.Context(), "我", "human", parts[1])
@@ -1722,8 +1950,7 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 			writeResult(w, res, err)
 		case http.MethodPut, http.MethodPatch:
 			var rawMap map[string]any
-			if err := readJSON(r, &rawMap); err != nil {
-				writeResult(w, nil, err)
+			if !decodeJSON(w, r, &rawMap) {
 				return
 			}
 			rawMap["id"] = id
@@ -1746,29 +1973,25 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 	if len(parts) == 2 {
 		switch parts[1] {
 		case "pause":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			res, err := s.setSubscriptionStatus("我", "human", id, "paused")
 			writeResult(w, res, err)
 		case "resume":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			res, err := s.setSubscriptionStatus("我", "human", id, "airing")
 			writeResult(w, res, err)
 		case "episodes":
-			if r.Method != http.MethodGet {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
 			res, err := s.DB.ListSubscriptionEpisodes(id)
 			writeResult(w, res, err)
 		case "refresh-schedule":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			res, err := s.refreshSubscriptionSchedule(r.Context(), id)
@@ -1780,8 +2003,7 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 				writeResult(w, res, err)
 			case http.MethodPost:
 				var in store.SubscriptionSource
-				if err := readJSON(r, &in); err != nil {
-					writeResult(w, nil, err)
+				if !decodeJSON(w, r, &in) {
 					return
 				}
 				in.SubscriptionID = id
@@ -1791,22 +2013,23 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 				w.WriteHeader(http.StatusMethodNotAllowed)
 			}
 		case "check":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
+				return
+			}
+			if s.SubEngine == nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "订阅引擎尚未就绪"})
 				return
 			}
 			res, err := s.SubEngine.CheckOne(r.Context(), id, "manual")
 			writeResult(w, res, err)
 		case "candidates":
-			if r.Method != http.MethodGet {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
 			res, err := s.DB.ListSubscriptionCandidates(id, r.URL.Query().Get("status"))
 			writeResult(w, res, err)
 		case "search":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			var in struct {
@@ -1820,22 +2043,19 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 			res, err := s.searchSubscriptionSources(r.Context(), id, in.Keyword, in.Limit)
 			writeResult(w, res, err)
 		case "offline-jobs":
-			if r.Method != http.MethodGet {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodGet) {
 				return
 			}
 			res, err := s.listOfflineJobsFiltered(id, 100)
 			writeResult(w, res, err)
 		case "reset":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			res, err := s.resetSubscription(id, "我", "human")
 			writeResult(w, res, err)
 		case "complete":
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if !requireMethod(w, r, http.MethodPost) {
 				return
 			}
 			var in struct {
@@ -1868,9 +2088,15 @@ func (s *Server) handleSubscriptionByID(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "候选记录不属于当前订阅"})
 			return
 		}
-		var in struct{ Note string `json:"note"` }
+		var in struct {
+			Note string `json:"note"`
+		}
 		if err := readJSONOptional(r, &in); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数 JSON 格式无效"})
+			return
+		}
+		if s.SubEngine == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "订阅引擎尚未就绪"})
 			return
 		}
 		switch parts[3] {
@@ -1959,8 +2185,7 @@ func (s *Server) handleTGSearch(w http.ResponseWriter, r *http.Request) {
 			After   string `json:"after"`
 			Limit   int    `json:"limit"`
 		}
-		if err := readJSON(r, &in); err != nil {
-			writeResult(w, nil, err)
+		if !decodeJSON(w, r, &in) {
 			return
 		}
 		keyword, after, limit = in.Keyword, in.After, in.Limit
@@ -2033,16 +2258,14 @@ func (s *Server) importTGChannelPresets(actor, actorKind string, chatRefs []stri
 }
 
 func (s *Server) handleTGChannelPresets(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	writeJSON(w, 200, s.listTGChannelPresets())
 }
 
 func (s *Server) handleTGChannelImportPresets(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -2057,8 +2280,11 @@ func (s *Server) handleTGChannelImportPresets(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleTGPollNow(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.SubEngine == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "订阅引擎尚未就绪"})
 		return
 	}
 	polled, newPosts, err := s.SubEngine.PollTGPublicChannelsWithStats(r.Context())
@@ -2070,21 +2296,18 @@ func (s *Server) handleTGPollNow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTGHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	writeJSON(w, 200, s.discoveryHealth(r.Context()))
 }
 
 func (s *Server) handleStorageShareList(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req shareListReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID
@@ -2093,13 +2316,11 @@ func (s *Server) handleStorageShareList(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleStorageShareSave(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req shareSaveReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID
@@ -2111,13 +2332,11 @@ func (s *Server) handleStorageShareSave(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleStorageShareQuickSave(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req shareQuickSaveReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID
@@ -2129,13 +2348,11 @@ func (s *Server) handleStorageShareQuickSave(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleStorageOfflineAdd(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req offlineAddReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID
@@ -2147,8 +2364,7 @@ func (s *Server) handleStorageOfflineAdd(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleStorageOfflineTasks(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))

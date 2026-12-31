@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -40,11 +41,12 @@ func (s *Server) registerCloudOpsBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if err := s.execStorageOfflineDelete(ctx, in); err != nil {
+			deleted, err := s.execStorageOfflineDelete(ctx, in)
+			if err != nil {
 				return nil, err
 			}
-			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘离线", fmt.Sprintf("删除了 %d 条离线任务", len(in.TaskIDs)), "storage.offline_delete", nil)
-			return map[string]any{"ok": true, "deleted": len(in.TaskIDs)}, nil
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘离线", fmt.Sprintf("删除了 %d 条离线任务", deleted), "storage.offline_delete", nil)
+			return map[string]any{"ok": true, "deleted": deleted}, nil
 		},
 	})
 
@@ -135,8 +137,7 @@ func rejectAuthBaseOverride(extra map[string]string) error {
 }
 
 func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -145,8 +146,7 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 		StorageID string            `json:"storageId"`
 		Extra     map[string]string `json:"extra"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := rejectAuthBaseOverride(in.Extra); err != nil {
@@ -179,38 +179,49 @@ func (s *Server) handleAuthPan123Password(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.TrimSpace(in.StorageID) != "" {
-		if cur, gerr := s.DB.GetStorage(in.StorageID, true); gerr == nil {
-			extraPatch := make(map[string]any, len(res.Extra))
-			for k, v := range res.Extra {
-				extraPatch[k] = v
-			}
-			_ = s.DB.PatchStorageTokens(cur.ID, in.Username, in.Password, res.Token, "", extraPatch)
-			storage.InvalidateSharedDriver(cur.ID)
-			s.invalidateFSListCache(cur.ID)
-			if s.MediaWarp != nil {
-				s.MediaWarp.InvalidateStorage(cur.ID)
-			}
-			_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
-			_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
-			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过密码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
-			res.Token = ""
-			res.Extra = nil
+		cur, gerr := s.DB.GetStorage(in.StorageID, true)
+		if gerr != nil {
+			res.Token, res.RefreshToken, res.Extra = "", "", nil
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "目标存储不存在或已移除"})
+			return
 		}
+		if cur.DriverType != "pan123" && cur.DriverType != "pan123_oauth" {
+			res.Token, res.RefreshToken, res.Extra = "", "", nil
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标存储类型已变更，已拒绝覆写凭据"})
+			return
+		}
+		extraPatch := make(map[string]any, len(res.Extra))
+		for k, v := range res.Extra {
+			extraPatch[k] = v
+		}
+		if perr := s.DB.PatchStorageTokens(cur.ID, in.Username, in.Password, res.Token, "", extraPatch); perr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存登录凭据失败：" + engine.SanitizeErrForLog(perr)})
+			return
+		}
+		storage.InvalidateSharedDriver(cur.ID)
+		s.invalidateFSListCache(cur.ID)
+		if s.MediaWarp != nil {
+			s.MediaWarp.InvalidateStorage(cur.ID)
+		}
+		_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
+		_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过密码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
+		res.Token = ""
+		res.RefreshToken = ""
+		res.Extra = nil
 	}
 	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleAuthGuangyaSMSSend(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
 		Phone string            `json:"phone"`
 		Extra map[string]string `json:"extra"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := rejectAuthBaseOverride(in.Extra); err != nil {
@@ -227,8 +238,7 @@ func (s *Server) handleAuthGuangyaSMSSend(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -240,8 +250,7 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 		StorageID      string            `json:"storageId"`
 		Extra          map[string]string `json:"extra"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	prov, ok := storage.GetAuthProvider("guangya")
@@ -287,23 +296,36 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if strings.TrimSpace(in.StorageID) != "" {
-		if cur, gerr := s.DB.GetStorage(in.StorageID, true); gerr == nil {
-			extraPatch := make(map[string]any, len(res.Extra))
-			for k, v := range res.Extra {
-				extraPatch[k] = v
-			}
-			_ = s.DB.PatchStorageTokens(cur.ID, "", "", res.Token, "", extraPatch)
-			storage.InvalidateSharedDriver(cur.ID)
-			s.invalidateFSListCache(cur.ID)
-			if s.MediaWarp != nil {
-				s.MediaWarp.InvalidateStorage(cur.ID)
-			}
-			_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
-			_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
-			_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过短信验证码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
-			res.Token = ""
-			res.Extra = nil
+		cur, gerr := s.DB.GetStorage(in.StorageID, true)
+		if gerr != nil {
+			res.Token, res.RefreshToken, res.Extra = "", "", nil
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "目标存储不存在或已移除"})
+			return
 		}
+		if cur.DriverType != "guangya" {
+			res.Token, res.RefreshToken, res.Extra = "", "", nil
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标存储类型已变更，已拒绝覆写凭据"})
+			return
+		}
+		extraPatch := make(map[string]any, len(res.Extra))
+		for k, v := range res.Extra {
+			extraPatch[k] = v
+		}
+		if perr := s.DB.PatchStorageTokens(cur.ID, "", "", res.Token, "", extraPatch); perr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存登录凭据失败：" + engine.SanitizeErrForLog(perr)})
+			return
+		}
+		storage.InvalidateSharedDriver(cur.ID)
+		s.invalidateFSListCache(cur.ID)
+		if s.MediaWarp != nil {
+			s.MediaWarp.InvalidateStorage(cur.ID)
+		}
+		_ = s.DB.UpdateStorageHealth(cur.ID, "online", 0, "")
+		_, _, _ = s.refreshStorageQuota(r.Context(), cur.ID)
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "存储连接", "通过短信验证码重新登录了「"+cur.Name+"」", "storage.reauth", nil)
+		res.Token = ""
+		res.RefreshToken = ""
+		res.Extra = nil
 	}
 	writeJSON(w, 200, res)
 }
@@ -313,6 +335,9 @@ func (s *Server) handleAuthGuangyaSMSVerify(w http.ResponseWriter, r *http.Reque
 func (s *Server) execStorageOfflineResolve(ctx context.Context, storageID, rawURL string) (storage.OfflineResolveResult, error) {
 	if strings.TrimSpace(storageID) == "" || strings.TrimSpace(rawURL) == "" {
 		return storage.OfflineResolveResult{}, fmt.Errorf("storageId 和 url 不能为空")
+	}
+	if len(rawURL) > 16384 {
+		return storage.OfflineResolveResult{}, fmt.Errorf("离线链接长度超出安全上限（16KB）")
 	}
 	if !isAllowedOfflineURL(rawURL) {
 		return storage.OfflineResolveResult{}, fmt.Errorf("不支持的离线链接协议（仅支持 magnet:/ed2k:/http:/https: 或 40 位 infohash）")
@@ -334,9 +359,9 @@ type offlineDeleteReq struct {
 	DeleteFiles bool     `json:"deleteFiles"`
 }
 
-func (s *Server) execStorageOfflineDelete(ctx context.Context, req offlineDeleteReq) error {
+func (s *Server) execStorageOfflineDelete(ctx context.Context, req offlineDeleteReq) (int, error) {
 	if strings.TrimSpace(req.StorageID) == "" || len(req.TaskIDs) == 0 {
-		return fmt.Errorf("storageId 和 taskIds 不能为空")
+		return 0, fmt.Errorf("storageId 和 taskIds 不能为空")
 	}
 	dedup := make([]string, 0, len(req.TaskIDs))
 	seen := make(map[string]bool, len(req.TaskIDs))
@@ -349,36 +374,37 @@ func (s *Server) execStorageOfflineDelete(ctx context.Context, req offlineDelete
 		dedup = append(dedup, tid)
 	}
 	if len(dedup) == 0 {
-		return fmt.Errorf("taskIds 不能为空")
+		return 0, fmt.Errorf("taskIds 不能为空")
 	}
 	if len(dedup) > 500 {
-		return fmt.Errorf("单次批量删除离线任务最多支持 500 项（当前 %d 项）", len(dedup))
+		return 0, fmt.Errorf("单次批量删除离线任务最多支持 500 项（当前 %d 项）", len(dedup))
 	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	od, ok := drv.(storage.OfflineDriver)
 	if !ok || !storage.CapabilitiesOf(drv).CanOffline {
-		return storage.ErrNotSupported
+		return 0, storage.ErrNotSupported
 	}
 	err = od.DeleteOfflineTask(ctx, dedup, req.DeleteFiles)
 	if err == nil && req.DeleteFiles {
 		s.invalidateFSListCache(req.StorageID)
 	}
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return len(dedup), nil
 }
 
 func (s *Server) handleStorageOfflineResolve(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
 		URL string `json:"url"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	res, err := s.execStorageOfflineResolve(r.Context(), storageID, in.URL)
@@ -386,18 +412,21 @@ func (s *Server) handleStorageOfflineResolve(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleStorageOfflineDelete(w http.ResponseWriter, r *http.Request, storageID string) {
+	if !requireMethod(w, r, http.MethodDelete) {
+		return
+	}
 	var in offlineDeleteReq
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	in.StorageID = storageID
-	if err := s.execStorageOfflineDelete(r.Context(), in); err != nil {
+	deleted, err := s.execStorageOfflineDelete(r.Context(), in)
+	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘离线", fmt.Sprintf("删除了 %d 条离线任务", len(in.TaskIDs)), "storage.offline_delete", nil)
-	writeJSON(w, 200, map[string]any{"ok": true, "deleted": len(in.TaskIDs)})
+	_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘离线", fmt.Sprintf("删除了 %d 条离线任务", deleted), "storage.offline_delete", nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": deleted})
 }
 
 /* ---------------- Rapid Upload Import / Export / Local ---------------- */
@@ -522,12 +551,35 @@ func (s *Server) execStorageRapidImport(ctx context.Context, req rapidImportReq)
 			if exists {
 				ext := path.Ext(safeName)
 				stem := strings.TrimSuffix(safeName, ext)
+				renamed := false
 				for idx := 1; idx <= 999; idx++ {
-					cand := fmt.Sprintf("%s (%d)%s", stem, idx, ext)
+					suffix := fmt.Sprintf(" (%d)%s", idx, ext)
+					truncStem := stem
+					if len(truncStem)+len(suffix) > 240 {
+						budget := 240 - len(suffix)
+						if budget < 1 {
+							break
+						}
+						end := 0
+						for bi := range truncStem {
+							if bi > budget {
+								break
+							}
+							end = bi
+						}
+						truncStem = truncStem[:end]
+					}
+					cand := truncStem + suffix
 					if _, taken, terr := lookupExisting(dstDir, cand); terr == nil && !taken {
 						safeName = cand
+						renamed = true
 						break
 					}
+				}
+				if !renamed {
+					results = append(results, itemResult{Name: e.Name, DstDir: dstDir, Error: "自动重命名候选已耗尽，已跳过避免覆写冲突文件"})
+					missed++
+					continue
 				}
 			}
 		}
@@ -574,7 +626,7 @@ type rapidExportReq struct {
 }
 
 var (
-	rapidLocalHashSem        = make(chan struct{}, 2)
+	rapidLocalHashSem              = make(chan struct{}, 2)
 	rapidExportLocalMaxBytes int64 = 8 << 30
 )
 
@@ -657,12 +709,15 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 				depth int
 			}
 			queue := []walkNode{{p: normP, depth: 0}}
-			for len(queue) > 0 && len(targets) < 500 {
+			listCalls := 0
+			const maxListCalls = 200
+			for len(queue) > 0 && len(targets) < 500 && listCalls < maxListCalls {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				cur := queue[0]
 				queue = queue[1:]
+				listCalls++
 				list, lerr := drv.List(ctx, cur.p)
 				if lerr != nil {
 					continue
@@ -687,12 +742,15 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 			depth int
 		}
 		queue := []walkNode{{p: dirPath, depth: 0}}
-		for len(queue) > 0 && len(targets) < 500 {
+		listCalls := 0
+		const maxListCalls = 200
+		for len(queue) > 0 && len(targets) < 500 && listCalls < maxListCalls {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			cur := queue[0]
 			queue = queue[1:]
+			listCalls++
 			list, lerr := drv.List(ctx, cur.p)
 			if lerr != nil {
 				return nil, lerr
@@ -747,35 +805,38 @@ func (s *Server) execStorageRapidExport(ctx context.Context, req rapidExportReq)
 				hashBudgetExceeded = true
 				continue
 			}
-			select {
-			case rapidLocalHashSem <- struct{}{}:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			rc, sz, oerr := drv.OpenRead(ctx, it.Path)
-			if oerr == nil {
+			errHash := func() error {
+				select {
+				case rapidLocalHashSem <- struct{}{}:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				defer func() { <-rapidLocalHashSem }()
+				rc, sz, oerr := drv.OpenRead(ctx, it.Path)
+				if oerr != nil {
+					return nil
+				}
+				defer rc.Close()
 				if sz <= 0 {
 					sz = it.SizeByte
 				}
 				if rapidExportLocalMaxBytes > 0 && sz > 0 && (hashedBytes+sz > rapidExportLocalMaxBytes) {
-					_ = rc.Close()
-					<-rapidLocalHashSem
 					hashBudgetExceeded = true
-					continue
+					return nil
 				}
 				m, g, herr := storage.CalculateFileHashesContext(ctx, rc, sz)
-				_ = rc.Close()
-				<-rapidLocalHashSem
 				if herr != nil {
 					if ctx.Err() != nil {
-						return nil, ctx.Err()
+						return ctx.Err()
 					}
-				} else {
-					hashedBytes += sz
-					md5Hex, gcidHex = m, g
+					return nil
 				}
-			} else {
-				<-rapidLocalHashSem
+				hashedBytes += sz
+				md5Hex, gcidHex = m, g
+				return nil
+			}()
+			if errHash != nil {
+				return nil, errHash
 			}
 		}
 		if md5Hex == "" && gcidHex == "" {
@@ -879,7 +940,10 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 			GCID:      gcidHex,
 			DstDirRel: dstDir,
 		})
-		if rerr == nil && res.Matched {
+		if rerr != nil {
+			return nil, fmt.Errorf("秒传校验失败：%w", rerr)
+		}
+		if res.Matched {
 			s.invalidateFSListCache(req.StorageID)
 			return map[string]any{
 				"rapidHit": true,
@@ -908,9 +972,14 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 			}
 			extraCopy["allow_upload"] = true
 			clone.Config.Extra = extraCopy
-			if ovDrv, oerr := storage.OpenDriverWithPersist(clone, s.makeTokenPersistFunc(req.StorageID)); oerr == nil {
-				dstDrv = ovDrv
+			ovDrv, oerr := storage.OpenDriverWithPersist(clone, s.makeTokenPersistFunc(req.StorageID))
+			if oerr != nil {
+				return nil, fmt.Errorf("初始化上传通道失败：%w", oerr)
 			}
+			if closer, ok := ovDrv.(io.Closer); ok {
+				defer closer.Close()
+			}
+			dstDrv = ovDrv
 		}
 	}
 	rc2, sz2, err := srcDrv.OpenRead(ctx, normSrcPath)
@@ -936,13 +1005,11 @@ func (s *Server) execStorageRapidUploadLocal(ctx context.Context, req rapidUploa
 }
 
 func (s *Server) handleStorageRapidImport(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req rapidImportReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID
@@ -954,13 +1021,11 @@ func (s *Server) handleStorageRapidImport(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleStorageRapidExport(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req rapidExportReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID
@@ -969,13 +1034,11 @@ func (s *Server) handleStorageRapidExport(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleStorageRapidUploadLocal(w http.ResponseWriter, r *http.Request, storageID string) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req rapidUploadLocalReq
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.StorageID = storageID

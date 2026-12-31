@@ -157,10 +157,10 @@ type ruleToken struct {
 }
 
 const (
-	maxRuleStringLen   = 4096
-	maxRuleLayers      = 32
-	maxRuleParseDepth  = 32
-	maxRuleRegexLen    = 512
+	maxRuleStringLen  = 4096
+	maxRuleLayers     = 32
+	maxRuleParseDepth = 32
+	maxRuleRegexLen   = 512
 )
 
 // splitRuleLayers splits a priority rule expression by top-level '>' while ignoring '>'

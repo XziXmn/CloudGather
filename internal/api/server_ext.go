@@ -224,11 +224,12 @@ func resolveLoginClientIP(r *http.Request) string {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ Password string `json:"password"` }
+	var in struct {
+		Password string `json:"password"`
+	}
 	if err := readJSON(r, &in); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -344,6 +345,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if store.VerifyPassword(in.Password, sys.AdminPassword) {
+		if !strings.HasPrefix(sys.AdminPassword, "pbkdf2v1$") {
+			s.settingsMu.Lock()
+			if curSys, gerr := s.DB.GetSystemSettings(); gerr == nil && curSys.AdminPassword != "" && !strings.HasPrefix(curSys.AdminPassword, "pbkdf2v1$") && store.VerifyPassword(in.Password, curSys.AdminPassword) {
+				curSys.AdminPassword = store.HashPassword(in.Password)
+				_ = s.DB.SaveSystemSettings(curSys)
+			}
+			s.settingsMu.Unlock()
+		}
 		s.loginMu.Lock()
 		delete(s.loginFails, clientIP)
 		s.loginMu.Unlock()
@@ -381,8 +390,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var toKick []string
@@ -430,13 +438,13 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ ID string `json:"id"` }
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	servers, _ := s.DB.ListMediaServers()
@@ -449,16 +457,25 @@ func (s *Server) handleMediaServerTest(w http.ResponseWriter, r *http.Request) {
 			}
 			// Re-read under lock so a concurrent edit is never clobbered by a stale snapshot.
 			s.msMu.Lock()
-			if latest, lerr := s.DB.ListMediaServers(); lerr == nil {
+			latest, lerr := s.DB.ListMediaServers()
+			if lerr == nil {
 				for j := range latest {
 					if latest[j].ID == in.ID {
 						latest[j].Status = newStatus
-						_ = s.DB.SaveMediaServers(latest)
+						if serr := s.DB.SaveMediaServers(latest); serr != nil {
+							s.msMu.Unlock()
+							writeJSON(w, 500, map[string]any{"ok": false, "error": "保存媒体服务器状态失败：" + serr.Error()})
+							return
+						}
 						break
 					}
 				}
 			}
 			s.msMu.Unlock()
+			if lerr != nil {
+				writeJSON(w, 500, map[string]any{"ok": false, "error": "读取媒体服务器列表失败：" + lerr.Error()})
+				return
+			}
 			if err != nil {
 				writeJSON(w, 200, map[string]any{"ok": false, "error": engine.SanitizeErrForLog(err)})
 				return
@@ -520,6 +537,14 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupSnapshot, error) {
 	s.restoreMu.Lock()
 	defer s.restoreMu.Unlock()
+	// Acquire Runner maintenance lock BEFORE pausing schedulers/webhooks so active runs
+	// reject restore cleanly instead of getting killed mid-execution.
+	if s.Runner != nil {
+		if err := s.Runner.BeginMaintenance(); err != nil {
+			return store.BackupSnapshot{}, err
+		}
+		defer s.Runner.EndMaintenance()
+	}
 	s.restoring.Store(true)
 	defer s.restoring.Store(false)
 	if s.Scheduler != nil {
@@ -541,7 +566,7 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 		}
 		defer s.SubEngine.Resume()
 	}
-	preSnap, err := engine.RestoreBackup(s.DB, s.Runner, filepath.Join(s.DataDir, "backups"), AppVersion, id)
+	preSnap, err := engine.RestoreBackupUnderMaintenance(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, id)
 	if err != nil {
 		if s.Scheduler != nil {
 			_ = s.Scheduler.Reload()
@@ -554,13 +579,13 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 }
 
 func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ ID string `json:"id"` }
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	preSnap, err := s.restoreBackupSafely("我", "human", in.ID)
@@ -576,7 +601,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "storage.capabilities", Domain: "storage", Summary: "查询存储驱动的实时能力矩阵（读写/分享/离线/配额/秒传）", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -605,7 +632,7 @@ func (s *Server) registerExtendedBusOps() {
 			if in.Config.RootPath == "" && in.RootPath != "" {
 				in.Config.RootPath = in.RootPath
 			}
-			if in.Config.Host == "" && in.Host != "" {
+			if in.Config.Host == "" && !strings.EqualFold(in.DriverType, "local") && in.Host != "" && in.Host != "本地目录" && in.Host != store.DriverLabel(in.DriverType) {
 				in.Config.Host = in.Host
 			}
 			if !storage.HasDriver(in.DriverType) {
@@ -655,7 +682,7 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有存储的驱动类型（%s -> %s）", prev.DriverType, in.DriverType)
 			}
 			if p.Kind != "human" && strings.EqualFold(in.DriverType, "local") {
-				if prev == nil || !strings.EqualFold(prev.DriverType, "local") {
+				if !strings.EqualFold(prev.DriverType, "local") {
 					return nil, fmt.Errorf("安全保护：禁止 AI 客户端新建本地目录存储或挂载宿主机目录")
 				}
 				cleanNew := filepath.Clean(strings.TrimSpace(in.Config.RootPath))
@@ -679,38 +706,34 @@ func (s *Server) registerExtendedBusOps() {
 					return strings.TrimRight(strings.TrimSpace(strings.ToLower(u)), "/")
 				}
 				if !strings.EqualFold(in.DriverType, "local") {
-					if prev != nil {
-						isAllowedSameURL := func(prevVal, nextVal string) bool {
-							nv := strings.TrimSpace(nextVal)
-							pv := strings.TrimSpace(prevVal)
-							if nv == "" {
-								return pv == ""
-							}
-							if pv == "" {
-								return false
-							}
-							return normOrigin(nv) == normOrigin(pv) || nv == store.SanitizeURLSecrets(pv) || nv == store.SanitizeEndpointURL(pv)
+					isAllowedSameURL := func(prevVal, nextVal string) bool {
+						nv := strings.TrimSpace(nextVal)
+						pv := strings.TrimSpace(prevVal)
+						if nv == "" {
+							return pv == ""
 						}
-						if !isAllowedSameURL(prev.Config.Host, in.Config.Host) {
-							return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储地址（host）")
+						if pv == "" {
+							return false
 						}
-						if !isAllowedSameURL(prev.Config.PublicURL, in.Config.PublicURL) {
-							return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储外链地址（public_url）")
-						}
-					} else {
-						if isBlockedAIURL(in.Config.Host) || isBlockedAIURL(in.Config.PublicURL) {
-							return nil, fmt.Errorf("安全保护：禁止 AI 客户端创建指向回环、私网或元数据地址的远程存储")
-						}
+						return normOrigin(nv) == normOrigin(pv) || nv == store.SanitizeURLSecrets(pv) || nv == store.SanitizeEndpointURL(pv)
+					}
+					if !isAllowedSameURL(prev.Config.Host, in.Config.Host) {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储地址（host）")
+					}
+					if !isAllowedSameURL(prev.Config.PublicURL, in.Config.PublicURL) {
+						return nil, fmt.Errorf("安全保护：禁止 AI 客户端修改既有远程存储外链地址（public_url）")
 					}
 				}
-				if in.Config.Extra != nil {
-					var prevExtra map[string]any
-					if prev != nil {
-						prevExtra = prev.Config.Extra
+				if in.Config.Extra == nil && prev.Config.Extra != nil {
+					if p.Kind != "human" {
+						// Preserve full driver extra config (e.g. client_id / device_id / platform) when AI omits extra.
+						in.Config.Extra = cloneExtraMap(prev.Config.Extra)
 					}
-					if err := validateSafeExtraForAI(in.Config.Extra, prevExtra); err != nil {
+				} else if in.Config.Extra != nil {
+					if err := validateSafeExtraForAI(in.Config.Extra, prev.Config.Extra); err != nil {
 						return nil, err
 					}
+					preserveProtectedKeysForAI(in.Config.Extra, prev.Config.Extra, true)
 				}
 			}
 			saved, err := s.DB.SaveStorage(in)
@@ -722,6 +745,13 @@ func (s *Server) registerExtendedBusOps() {
 					_ = s.Scheduler.Reload()
 				}
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "存储管理", "保存了存储连接「"+saved.Name+"」", "storage.save", nil)
+				if p.Kind != "human" {
+					saved.RootPath = ""
+					saved.Config.RootPath = ""
+					saved.Config.MountFile = ""
+					saved.Config.Username = ""
+					saved.LastError = store.SanitizeURLSecrets(saved.LastError)
+				}
 			}
 			return saved, err
 		},
@@ -730,7 +760,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "storage.delete", Domain: "storage", Summary: "移除存储连接（支持一键撤销）", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -755,7 +787,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "storage.test", Domain: "storage", Summary: "测试存储连接连通性与延时", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -770,10 +804,14 @@ func (s *Server) registerExtendedBusOps() {
 			ms, err := drv.Ping(ctx)
 			if err != nil {
 				safeErr := engine.SanitizeErrForLog(err)
-				_ = s.DB.UpdateStorageHealth(in.ID, "offline", 0, safeErr)
+				if p.Kind == "human" {
+					_ = s.DB.UpdateStorageHealth(in.ID, "offline", 0, safeErr)
+				}
 				return map[string]any{"status": "offline", "error": safeErr}, nil
 			}
-			_ = s.DB.UpdateStorageHealth(in.ID, "online", ms, "")
+			if p.Kind == "human" {
+				_ = s.DB.UpdateStorageHealth(in.ID, "online", ms, "")
+			}
 			return map[string]any{"status": "online", "latencyMs": ms}, nil
 		},
 	})
@@ -971,27 +1009,91 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if plugins, perr := s.DB.ListPlugins(); perr == nil {
+			var scrapeCfg map[string]any
+			plugins, perr := s.DB.ListPlugins()
+			if perr == nil {
 				for _, pl := range plugins {
-					if pl.ID == "ext_scrape" && !pl.Enabled {
-						return nil, fmt.Errorf("「媒体刮削」插件已停用，请先在插件页启用")
+					if pl.ID == "ext_scrape" {
+						if !pl.Enabled {
+							return nil, fmt.Errorf("「元数据管理」插件已停用，请先在插件页启用")
+						}
+						scrapeCfg = pl.Config
 					}
 				}
 			}
 			sys, _ := s.DB.GetSystemSettings()
+			opts := engine.BuildMetaRuntimeOptionsWithPlugins(sys, scrapeCfg, plugins)
+			ctx = engine.WithMetaRuntimeOptions(ctx, opts)
 			lang := in.Lang
 			if lang == "" {
 				lang = sys.TmdbLang
 			}
+			aiRetryHint := func(mt string) (string, string, bool) {
+				if !opts.AIScrapeEnabled || strings.TrimSpace(opts.AIBaseURL) == "" || strings.TrimSpace(opts.AIAPIKey) == "" {
+					return "", "", false
+				}
+				hint, ok := engine.IdentifyMediaWithAI(ctx, s.DB, opts, in.Query, in.Query, mt)
+				if !ok {
+					return "", "", false
+				}
+				aiQ := strings.TrimSpace(hint.Title)
+				if aiQ == "" {
+					aiQ = strings.TrimSpace(hint.OriginalTitle)
+				}
+				aiY := strings.TrimSpace(hint.Year)
+				if aiY == "" {
+					aiY = strings.TrimSpace(in.Year)
+				}
+				if aiQ == "" || (strings.EqualFold(aiQ, strings.TrimSpace(in.Query)) && aiY == strings.TrimSpace(in.Year)) {
+					return "", "", false
+				}
+				return aiQ, aiY, true
+			}
 			switch strings.ToLower(strings.TrimSpace(in.Source)) {
 			case "bangumi":
-				return engine.IdentifyBangumiSmart(ctx, sys.BangumiToken, sys.ProxyURL, in.Query)
+				if opts.MetaSourcesApplied && !opts.BangumiEnabled {
+					return nil, fmt.Errorf("「Bangumi」数据源插件已停用，请先在插件页启用")
+				}
+				bgmProxy := engine.MetaSourceProxy(ctx, "bangumi", sys.ProxyURL)
+				items, err := engine.IdentifyBangumiSmart(ctx, sys.BangumiToken, bgmProxy, in.Query)
+				if err == nil && len(items) == 0 {
+					if aiQ, _, ok := aiRetryHint(in.MediaType); ok {
+						if retry, rerr := engine.IdentifyBangumiSmart(ctx, sys.BangumiToken, bgmProxy, aiQ); rerr == nil && len(retry) > 0 {
+							return retry, nil
+						}
+					}
+				}
+				return items, err
 			case "douban":
-				return engine.IdentifyDouban(ctx, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+				if opts.MetaSourcesApplied && !opts.DoubanEnabled {
+					return nil, fmt.Errorf("「豆瓣」数据源插件已停用，请先在插件页启用")
+				}
+				dbProxy := engine.MetaSourceProxy(ctx, "douban", sys.ProxyURL)
+				items, err := engine.IdentifyDouban(ctx, dbProxy, in.MediaType, in.Query, in.Year)
+				if err == nil && len(items) == 0 {
+					if aiQ, aiY, ok := aiRetryHint(in.MediaType); ok {
+						if retry, rerr := engine.IdentifyDouban(ctx, dbProxy, in.MediaType, aiQ, aiY); rerr == nil && len(retry) > 0 {
+							return retry, nil
+						}
+					}
+				}
+				return items, err
 			case "all", "hybrid":
 				return engine.IdentifyAllSources(ctx, s.DB, sys, in.MediaType, in.Query, in.Year, lang)
 			}
-			return engine.IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+			if opts.MetaSourcesApplied && !opts.TMDBEnabled {
+				return nil, fmt.Errorf("「TMDB」数据源插件已停用，请先在插件页启用")
+			}
+			tmdbProxy := engine.MetaSourceProxy(ctx, "tmdb", sys.ProxyURL)
+			items, err := engine.IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, tmdbProxy, in.MediaType, in.Query, in.Year)
+			if err == nil && len(items) == 0 {
+				if aiQ, aiY, ok := aiRetryHint(in.MediaType); ok {
+					if retry, rerr := engine.IdentifyTMDB(ctx, sys.TmdbAPIKey, lang, tmdbProxy, in.MediaType, aiQ, aiY); rerr == nil && len(retry) > 0 {
+						return retry, nil
+					}
+				}
+			}
+			return items, err
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -1017,16 +1119,32 @@ func (s *Server) registerExtendedBusOps() {
 				src = strings.TrimSpace(in.Provider)
 			}
 			sys, _ := s.DB.GetSystemSettings()
+			var scrapeCfg map[string]any
+			plugins, perr := s.DB.ListPlugins()
+			if perr == nil {
+				for _, pl := range plugins {
+					if pl.ID == "ext_scrape" {
+						scrapeCfg = pl.Config
+						break
+					}
+				}
+			}
+			opts := engine.BuildMetaRuntimeOptionsWithPlugins(sys, scrapeCfg, plugins)
+			ctx = engine.WithMetaRuntimeOptions(ctx, opts)
 			lang := in.Lang
 			if lang == "" {
 				lang = sys.TmdbLang
 			}
 			if in.DoubanID != "" || strings.EqualFold(src, "douban") {
-				return engine.FetchDoubanDetail(ctx, s.DB, sys.ProxyURL, in.DoubanID, in.MediaType)
+				if opts.MetaSourcesApplied && !opts.DoubanEnabled {
+					return nil, fmt.Errorf("「豆瓣」数据源插件已停用，请先在插件页启用")
+				}
+				return engine.FetchDoubanDetail(ctx, s.DB, engine.MetaSourceProxy(ctx, "douban", sys.ProxyURL), in.DoubanID, in.MediaType)
 			}
-			if in.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+			if in.TMDBID > 0 && (!opts.MetaSourcesApplied || opts.TMDBEnabled) && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+				tmdbProxy := engine.MetaSourceProxy(ctx, "tmdb", sys.ProxyURL)
 				if strings.EqualFold(in.MediaType, "movie") {
-					mMeta, err := engine.FetchTMDBMovieFull(ctx, s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+					mMeta, err := engine.FetchTMDBMovieFull(ctx, s.DB, sys.TmdbAPIKey, lang, tmdbProxy, "w500", in.TMDBID, 0)
 					if err != nil {
 						return nil, err
 					}
@@ -1049,7 +1167,7 @@ func (s *Server) registerExtendedBusOps() {
 						BackdropURL:   mMeta.FanartURL,
 					}, nil
 				}
-				tvMeta, err := engine.FetchTMDBTVFull(ctx, s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+				tvMeta, err := engine.FetchTMDBTVFull(ctx, s.DB, sys.TmdbAPIKey, lang, tmdbProxy, "w500", in.TMDBID, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -1072,8 +1190,8 @@ func (s *Server) registerExtendedBusOps() {
 					BackdropURL:   tvMeta.FanartURL,
 				}, nil
 			}
-			if in.BangumiID > 0 {
-				bmMeta, err := engine.FetchBangumiSubjectFull(ctx, s.DB, sys.BangumiToken, sys.ProxyURL, in.BangumiID)
+			if in.BangumiID > 0 && (!opts.MetaSourcesApplied || opts.BangumiEnabled) {
+				bmMeta, err := engine.FetchBangumiSubjectFull(ctx, s.DB, sys.BangumiToken, engine.MetaSourceProxy(ctx, "bangumi", sys.ProxyURL), in.BangumiID)
 				if err != nil {
 					return nil, err
 				}
@@ -1212,7 +1330,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "pipeline.stop", Domain: "pipeline", Summary: "取消运行中任务并清空其排队", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1228,7 +1348,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "pipeline.toggle", Domain: "pipeline", Summary: "启用或停用指定任务", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1266,6 +1388,11 @@ func (s *Server) registerExtendedBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			s.rewriteMu.Lock()
+			defer s.rewriteMu.Unlock()
+			if s.Runner != nil && s.Runner.IsRunning(in.ID) {
+				return nil, fmt.Errorf("任务正在运行中，请先停止或等待结束后再批量替换 STRM")
+			}
 			pl, err := s.DB.GetPipeline(in.ID)
 			if err != nil {
 				return nil, err
@@ -1273,26 +1400,76 @@ func (s *Server) registerExtendedBusOps() {
 			targets := engine.CollectPipelineStrmOutputs(pl)
 			totalReplaced := 0
 			undoMap := make(map[string]string)
+			origModes := make(map[string]os.FileMode)
 			localFound := 0
+			rollbackAll := func() {
+				for fp, orig := range undoMap {
+					perm := origModes[fp]
+					if perm == 0 {
+						perm = 0o644
+					}
+					dir := filepath.Dir(fp)
+					tmp, terr := os.CreateTemp(dir, ".cirro-rewrite-rb-*.tmp")
+					if terr != nil {
+						continue
+					}
+					tp := tmp.Name()
+					if _, werr := tmp.Write([]byte(orig)); werr != nil {
+						_ = tmp.Close()
+						_ = os.Remove(tp)
+						continue
+					}
+					if cerr := tmp.Close(); cerr != nil {
+						_ = os.Remove(tp)
+						continue
+					}
+					_ = os.Chmod(tp, perm)
+					if rerr := os.Rename(tp, fp); rerr != nil {
+						_ = os.Remove(tp)
+					}
+				}
+			}
+			seenDirs := make(map[string]bool, len(targets))
 			for _, tgt := range targets {
 				st, err := s.DB.GetStorage(tgt.StorageID, true)
 				if err != nil {
+					rollbackAll()
 					return nil, err
 				}
 				if st.DriverType != "local" {
 					continue
 				}
-				localFound++
 				fullDir, err := storage.SafeJoin(st.Config.RootPath, tgt.Path)
 				if err != nil {
+					rollbackAll()
 					return nil, err
+				}
+				dedupKey := tgt.StorageID + "|" + filepath.Clean(fullDir)
+				if seenDirs[dedupKey] {
+					continue
+				}
+				seenDirs[dedupKey] = true
+				localFound++
+				if drv, derr := s.openDriverByID(tgt.StorageID); derr != nil {
+					rollbackAll()
+					return nil, fmt.Errorf("存储 %s 不可用：%w", st.Name, derr)
+				} else if _, perr := drv.Ping(ctx); perr != nil {
+					rollbackAll()
+					return nil, fmt.Errorf("存储 %s 挂载检测失败：%w", st.Name, perr)
 				}
 				n, partUndo, err := engine.RewriteStrmContents(fullDir, in.Find, in.Replace)
 				if err != nil {
+					rollbackAll()
 					return nil, err
 				}
 				totalReplaced += n
 				for k, v := range partUndo {
+					if _, exists := undoMap[k]; exists {
+						continue
+					}
+					if info, lerr := os.Lstat(k); lerr == nil {
+						origModes[k] = info.Mode().Perm()
+					}
 					undoMap[k] = v
 				}
 			}
@@ -1310,7 +1487,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "pipeline.clear_output", Domain: "pipeline", Summary: "清空任务输出目录与缓存状态", Perm: bus.PermClean,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1322,7 +1501,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "pipeline.reconstruct_cache", Domain: "pipeline", Summary: "重建本地 STRM 任务归属索引", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1338,7 +1519,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "logs.list", Domain: "log", Summary: "查询最新运行日志", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ Limit int `json:"limit"` }
+			var in struct {
+				Limit int `json:"limit"`
+			}
 			_ = json.Unmarshal(raw, &in)
 			if in.Limit <= 0 {
 				in.Limit = 100
@@ -1362,7 +1545,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "cleanup.dismiss", Domain: "cleanup", Summary: "忽略单条待清理源文件", Perm: bus.PermClean,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID int64 `json:"id"` }
+			var in struct {
+				ID int64 `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1391,48 +1576,71 @@ func (s *Server) registerExtendedBusOps() {
 			if p.Kind != "human" {
 				var prevCfg map[string]any
 				prevEnabled := false
-				if list, lerr := s.DB.ListPlugins(); lerr == nil {
-					for _, pl := range list {
-						if pl.ID == in.ID {
-							prevCfg = pl.Config
-							prevEnabled = pl.Enabled
-							break
-						}
+				list, lerr := s.DB.ListPlugins()
+				if lerr != nil {
+					return nil, fmt.Errorf("读取插件配置失败：%w", lerr)
+				}
+				for _, pl := range list {
+					if pl.ID == in.ID {
+						prevCfg = pl.Config
+						prevEnabled = pl.Enabled
+						break
 					}
 				}
 				if prevCfg == nil {
 					prevCfg = map[string]any{}
+				}
+				if in.Config == nil {
+					in.Config = map[string]any{}
 				}
 				if isRewritePluginID(in.ID) {
 					if err := validateRewritePluginForAI(in.Enabled, prevEnabled, in.Config, prevCfg); err != nil {
 						return nil, err
 					}
 				}
-				if len(in.Config) > 0 {
-					sysCur, _ := s.DB.GetSystemSettings()
-					if in.ID == "ext_scrape" {
-						prevCfg["proxyUrl"] = sysCur.ProxyURL
-						prevCfg["tmdbApiKey"] = sysCur.TmdbAPIKey
-						prevCfg["bangumiToken"] = sysCur.BangumiToken
-						prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
-					} else if in.ID == "ext_zh" {
-						prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
-						prevCfg["metaAiBaseUrl"] = sysCur.MetaAIBaseURL
-						prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
-						prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
-						prevCfg["aiModel"] = sysCur.MetaAIModel
-					} else if in.ID == "ext_src_tg" {
-						prevCfg["tgBridgeUrl"] = sysCur.TgBridgeURL
-						prevCfg["tgBridgeToken"] = sysCur.TgBridgeToken
-						prevCfg["tgIngestSecret"] = sysCur.TgIngestSecret
-					}
-					if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
-						return nil, err
-					}
+				sysCur, _ := s.DB.GetSystemSettings()
+				if in.ID == "ext_scrape" {
+					prevCfg["proxyUrl"] = sysCur.ProxyURL
+					prevCfg["tmdbApiKey"] = sysCur.TmdbAPIKey
+					prevCfg["tmdbApiBaseUrl"] = sysCur.TmdbAPIBaseURL
+					prevCfg["tmdbImgBaseUrl"] = sysCur.TmdbImgBaseURL
+					prevCfg["bangumiToken"] = sysCur.BangumiToken
+					prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
+				} else if in.ID == "ext_meta_tmdb" {
+					prevCfg["tmdbApiKey"] = sysCur.TmdbAPIKey
+					prevCfg["tmdbApiBaseUrl"] = sysCur.TmdbAPIBaseURL
+					prevCfg["tmdbImgBaseUrl"] = sysCur.TmdbImgBaseURL
+				} else if in.ID == "ext_meta_bangumi" {
+					prevCfg["bangumiToken"] = sysCur.BangumiToken
+				} else if in.ID == "ext_meta_fanart" {
+					prevCfg["fanartApiKey"] = sysCur.FanartAPIKey
+				} else if in.ID == "ext_zh" {
+					prevCfg["aiBaseUrl"] = sysCur.MetaAIBaseURL
+					prevCfg["metaAiBaseUrl"] = sysCur.MetaAIBaseURL
+					prevCfg["aiApiKey"] = sysCur.MetaAIAPIKey
+					prevCfg["metaAiApiKey"] = sysCur.MetaAIAPIKey
+					prevCfg["aiModel"] = sysCur.MetaAIModel
+				} else if in.ID == "ext_src_tg" {
+					prevCfg["tgBridgeUrl"] = sysCur.TgBridgeURL
+					prevCfg["tgBridgeToken"] = sysCur.TgBridgeToken
+					prevCfg["tgIngestSecret"] = sysCur.TgIngestSecret
 				}
+				if err := validateSafePluginMapForAI(in.Config, prevCfg); err != nil {
+					return nil, err
+				}
+				preserveProtectedKeysForAI(in.Config, prevCfg, false)
+				if isRewritePluginID(in.ID) {
+					preserveRewritePluginKeysForAI(in.Config, prevCfg)
+				}
+			}
+			if err := validatePluginEndpoints(in.ID, in.Config); err != nil {
+				return nil, err
 			}
 			if err := s.DB.SavePlugin(in.ID, in.Enabled, in.Config); err != nil {
 				return nil, err
+			}
+			if strings.HasPrefix(in.ID, "ext_meta_") || in.ID == "ext_scrape" {
+				engine.ClearIdentifyCache()
 			}
 			if strings.HasPrefix(in.ID, "ext_src_") {
 				if s.SubEngine != nil {
@@ -1456,6 +1664,9 @@ func (s *Server) registerExtendedBusOps() {
 			mw.SignSecret = ""
 			mw.BaseURL = store.SanitizeURLSecrets(mw.BaseURL)
 			mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
+			if p.Kind != "human" {
+				mw.CacheDir = ""
+			}
 			for i := range mw.ProxyInstances {
 				mw.ProxyInstances[i].Upstream = store.SanitizeURLSecrets(mw.ProxyInstances[i].Upstream)
 			}
@@ -1472,8 +1683,13 @@ func (s *Server) registerExtendedBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			mediaServers, _ := s.DB.ListMediaServers()
+			raw = resolveMediaWarpPatchServers(raw, mediaServers)
 			merged, err := mergeMediaWarpPatch(cur, raw, p.Kind == "human")
 			if err != nil {
+				return nil, err
+			}
+			if err := validateMediaWarpCacheDir(merged.CacheDir, s.DataDir); err != nil {
 				return nil, err
 			}
 			if err := s.DB.SaveMediaWarpSettings(merged); err != nil {
@@ -1557,19 +1773,28 @@ func (s *Server) registerExtendedBusOps() {
 	s.Bus.Register(bus.Operation{
 		ID: "backup.list", Domain: "backup", Summary: "列出全部在线热备份快照", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return s.DB.ListBackups()
+			list, err := s.DB.ListBackups()
+			if err != nil || p.Kind == "human" {
+				return list, err
+			}
+			for i := range list {
+				list[i].Path = ""
+			}
+			return list, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "backup.verify", Domain: "backup", Summary: "只读校验指定备份快照 SHA-256 与 SQLite 完整性", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
 			ok, hash, err := engine.VerifyBackupInDir(s.DB, filepath.Join(s.DataDir, "backups"), in.ID)
-			if err == nil {
+			if err == nil && p.Kind == "human" {
 				_ = s.DB.UpdateBackupVerified(in.ID, ok)
 			}
 			return map[string]any{"ok": ok, "sha256": hash}, err
@@ -1579,7 +1804,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "backup.restore", Domain: "backup", Summary: "从已校验快照安全恢复配置与任务（自动生成恢复前快照）", Perm: bus.PermConfig, HumanOnly: true,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1645,13 +1872,16 @@ func (s *Server) registerExtendedBusOps() {
 					}
 				}
 			}
+			hasNewMetaAIKey := false
+			hasNewTgBridgeToken := false
 			for k, v := range patch {
 				// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
 				if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "authEnabled") || strings.EqualFold(k, "webhookToken") ||
 					strings.EqualFold(k, "mcpEnabled") || strings.EqualFold(k, "embyDeleteSync") || strings.EqualFold(k, "embyStrmPrefix") || strings.EqualFold(k, "strmRootDir") {
 					continue
 				}
-				if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") ||
+				if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") || strings.EqualFold(k, "metaAiProxyUrl") ||
+					strings.EqualFold(k, "tmdbApiBaseUrl") || strings.EqualFold(k, "tmdbImgBaseUrl") ||
 					strings.EqualFold(k, "notifyWebhookUrl") || strings.EqualFold(k, "notifyMuseUrl") {
 					var sv string
 					if err := json.Unmarshal(v, &sv); err == nil {
@@ -1661,14 +1891,20 @@ func (s *Server) registerExtendedBusOps() {
 							prevVal = prev.TgBridgeURL
 						case strings.EqualFold(k, "metaAiBaseUrl"):
 							prevVal = prev.MetaAIBaseURL
+						case strings.EqualFold(k, "metaAiProxyUrl"):
+							prevVal = prev.MetaAIProxyURL
+						case strings.EqualFold(k, "tmdbApiBaseUrl"):
+							prevVal = prev.TmdbAPIBaseURL
+						case strings.EqualFold(k, "tmdbImgBaseUrl"):
+							prevVal = prev.TmdbImgBaseURL
 						case strings.EqualFold(k, "notifyWebhookUrl"):
 							prevVal = prev.NotifyWebhookURL
 						case strings.EqualFold(k, "notifyMuseUrl"):
 							prevVal = prev.NotifyMuseURL
 						}
 						low := strings.ToLower(sv)
-						if strings.Contains(low, "<redacted>") || strings.Contains(low, "[redacted") ||
-							(prevVal != "" && (sv == store.SanitizeURLSecrets(prevVal) || sv == store.SanitizeEndpointURL(prevVal))) {
+						if strings.Contains(low, "<redacted>") || strings.Contains(low, "%3credacted%3e") || strings.Contains(low, "[redacted") ||
+							(prevVal != "" && store.ShouldPreserveURL(prevVal, sv)) {
 							continue
 						}
 					}
@@ -1684,14 +1920,14 @@ func (s *Server) registerExtendedBusOps() {
 					if low == "" || low == "<redacted>" || strings.HasPrefix(low, "[redacted") {
 						continue
 					}
+					if strings.EqualFold(k, "metaAiApiKey") {
+						hasNewMetaAIKey = true
+					}
+					if strings.EqualFold(k, "tgBridgeToken") {
+						hasNewTgBridgeToken = true
+					}
 					for mk := range merged {
 						if strings.EqualFold(mk, k) {
-							delete(merged, mk)
-						}
-					}
-				} else {
-					for mk := range merged {
-						if strings.EqualFold(mk, k) && mk != k {
 							delete(merged, mk)
 						}
 					}
@@ -1719,10 +1955,66 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, perr
 			}
 			in.ProxyURL = normProxy
+			normAIProxy, aperr := store.ValidateProxyURL(in.MetaAIProxyURL)
+			if aperr != nil {
+				s.settingsMu.Unlock()
+				return nil, fmt.Errorf("AI 代理地址无效：%w", aperr)
+			}
+			in.MetaAIProxyURL = normAIProxy
+			if strings.TrimSpace(in.MetaAIBaseURL) != "" {
+				_, normAIBase, berr := engine.ValidateAIBaseURL(in.MetaAIBaseURL)
+				if berr != nil {
+					s.settingsMu.Unlock()
+					return nil, berr
+				}
+				in.MetaAIBaseURL = normAIBase
+			}
+			for _, ep := range []struct{ val, label string }{
+				{in.NotifyWebhookURL, "Webhook 通知地址"},
+				{in.NotifyMuseURL, "Muse 通知地址"},
+				{in.TgBridgeURL, "TG Bridge 地址"},
+			} {
+				if err := validateSafeEndpointURL(ep.val, ep.label); err != nil {
+					s.settingsMu.Unlock()
+					return nil, err
+				}
+			}
+			if strings.TrimSpace(in.TmdbAPIBaseURL) != "" {
+				cleanBase, verr := store.ValidateTMDBEndpointURL(in.TmdbAPIBaseURL)
+				if verr != nil {
+					s.settingsMu.Unlock()
+					return nil, fmt.Errorf("替代 TMDB API 地址无效：%w", verr)
+				}
+				in.TmdbAPIBaseURL = cleanBase
+			}
+			if strings.TrimSpace(in.TmdbImgBaseURL) != "" {
+				cleanImg, verr := store.ValidateTMDBEndpointURL(in.TmdbImgBaseURL)
+				if verr != nil {
+					s.settingsMu.Unlock()
+					return nil, fmt.Errorf("替代 TMDB 图片地址无效：%w", verr)
+				}
+				in.TmdbImgBaseURL = cleanImg
+			}
+			hasAITranslatePatch := false
+			for k := range patch {
+				if strings.EqualFold(k, "metaAiTranslateEnabled") {
+					hasAITranslatePatch = true
+					break
+				}
+			}
+			if prev.MetaAIBaseURL != "" && !store.SameURLOrigin(prev.MetaAIBaseURL, in.MetaAIBaseURL) && !hasNewMetaAIKey {
+				in.MetaAIAPIKey = ""
+			}
+			if prev.TgBridgeURL != "" && !store.SameURLOrigin(prev.TgBridgeURL, in.TgBridgeURL) && !hasNewTgBridgeToken {
+				in.TgBridgeToken = ""
+			}
 			err = s.DB.SaveSystemSettings(in)
 			s.settingsMu.Unlock()
 			if err != nil {
 				return nil, err
+			}
+			if hasAITranslatePatch {
+				_ = s.DB.SyncExtZhAIFallback(in.MetaAITranslateEnabled)
 			}
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "系统设置", "更新了全局系统设置", "settings.update", nil)
@@ -1741,6 +2033,11 @@ func (s *Server) registerExtendedBusOps() {
 			}
 			if p.Kind != "human" {
 				return nil, fmt.Errorf("AI 客户端不可修改媒体服务器地址或凭据配置，请由操作者在界面设置")
+			}
+			for _, srv := range in.Servers {
+				if err := validateSafeEndpointURL(srv.Host, "媒体服务器地址"); err != nil {
+					return nil, err
+				}
 			}
 			s.msMu.Lock()
 			if err := s.DB.SaveMediaServers(in.Servers); err != nil {
@@ -1765,7 +2062,9 @@ func (s *Server) registerExtendedBusOps() {
 		ID: "media_servers.test", Domain: "media", Summary: "测试指定媒体服务器连通性", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -1785,12 +2084,7 @@ func (s *Server) registerExtendedBusOps() {
 }
 
 func hasDotDotSegment(p string) bool {
-	for _, seg := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
+	return storage.HasDotDotSegment(p)
 }
 
 func (s *Server) flagExternalRenameCollisions(ctx context.Context, storageID string, drv storage.Driver, rows []engine.RenamePreviewRow, skipIDs []string) error {
@@ -2010,14 +2304,6 @@ func isSafeMediaWarpKeyForAI(k string) bool {
 	return false
 }
 
-func firstCommaToken(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if idx := strings.IndexByte(raw, ','); idx >= 0 {
-		raw = raw[:idx]
-	}
-	return strings.TrimSpace(raw)
-}
-
 func isValidPublicHost(host string) bool {
 	if host == "" || strings.Contains(host, "..") {
 		return false
@@ -2135,6 +2421,56 @@ func (s *Server) resolveAutoMediaWarp(r *http.Request) store.MediaWarpSettings {
 	return latest
 }
 
+func resolveMediaWarpPatchServers(patchRaw json.RawMessage, servers []store.MediaServer) json.RawMessage {
+	if len(servers) == 0 || len(patchRaw) == 0 {
+		return patchRaw
+	}
+	var patch map[string]json.RawMessage
+	if err := json.Unmarshal(patchRaw, &patch); err != nil {
+		return patchRaw
+	}
+	rawInsts, ok := patch["proxyInstances"]
+	if !ok {
+		return patchRaw
+	}
+	var insts []store.ProxyInstance
+	if err := json.Unmarshal(rawInsts, &insts); err != nil || len(insts) == 0 {
+		return patchRaw
+	}
+	byID := make(map[string]store.MediaServer, len(servers))
+	for _, ms := range servers {
+		if ms.ID != "" {
+			byID[ms.ID] = ms
+		}
+	}
+	changed := false
+	for i := range insts {
+		msID := strings.TrimSpace(insts[i].MediaServerID)
+		if msID == "" {
+			continue
+		}
+		ms, ok := byID[msID]
+		if !ok || strings.TrimSpace(ms.Host) == "" {
+			continue
+		}
+		up := strings.TrimSpace(insts[i].Upstream)
+		if up == "" || store.ShouldPreserveURL(ms.Host, up) {
+			insts[i].Upstream = ms.Host
+			changed = true
+		}
+	}
+	if !changed {
+		return patchRaw
+	}
+	if newRaw, err := json.Marshal(insts); err == nil {
+		patch["proxyInstances"] = newRaw
+		if out, merr := json.Marshal(patch); merr == nil {
+			return out
+		}
+	}
+	return patchRaw
+}
+
 func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, allowPrivileged bool) (store.MediaWarpSettings, error) {
 	baseJSON, err := json.Marshal(cur)
 	if err != nil {
@@ -2228,8 +2564,180 @@ func mergeMediaWarpPatch(cur store.MediaWarpSettings, patchRaw json.RawMessage, 
 	if out.SubtitleDiskMaxMB < 0 || out.SubtitleDiskMaxMB > 20480 {
 		return cur, fmt.Errorf("字幕磁盘缓存上限须在 0–20480 MB 之间")
 	}
+	if strings.TrimSpace(out.ProxyUpstream) != "" {
+		if store.ContainsRedactedURLMarker(out.ProxyUpstream) {
+			return cur, fmt.Errorf("播放反代上游地址包含无效脱敏占位符，请重新填写完整地址")
+		}
+		if err := validateSafeEndpointURL(out.ProxyUpstream, "播放反代上游地址"); err != nil {
+			return cur, err
+		}
+	}
+	for i, inst := range out.ProxyInstances {
+		if strings.TrimSpace(inst.Upstream) != "" {
+			if store.ContainsRedactedURLMarker(inst.Upstream) {
+				return cur, fmt.Errorf("反代实例 #%d 上游地址包含无效脱敏占位符，请重新填写完整地址", i+1)
+			}
+			if err := validateSafeEndpointURL(inst.Upstream, fmt.Sprintf("反代实例 #%d 上游地址", i+1)); err != nil {
+				return cur, err
+			}
+		}
+	}
 	out.SignSecret = cur.SignSecret
 	return out, nil
+}
+
+func cloneExtraMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		out := make(map[string]any, len(src))
+		for k, v := range src {
+			out[k] = v
+		}
+		return out
+	}
+	var dst map[string]any
+	if json.Unmarshal(raw, &dst) != nil {
+		out := make(map[string]any, len(src))
+		for k, v := range src {
+			out[k] = v
+		}
+		return out
+	}
+	return dst
+}
+
+func validatePluginEndpoints(id string, cfg map[string]any) error {
+	if len(cfg) == 0 {
+		return nil
+	}
+	strVals := func(keys ...string) []string {
+		var out []string
+		for _, want := range keys {
+			for k, v := range cfg {
+				if strings.EqualFold(k, want) {
+					if s, ok := v.(string); ok {
+						if t := strings.TrimSpace(s); t != "" {
+							out = append(out, t)
+						}
+					}
+				}
+			}
+		}
+		return out
+	}
+	if id == "ext_zh" {
+		for _, u := range strVals("aiBaseUrl", "ai_base_url", "metaAiBaseUrl", "meta_ai_base_url") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if _, _, err := engine.ValidateAIBaseURL(u); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if id == "ext_src_tg" {
+		for _, u := range strVals("tgBridgeUrl", "tg_bridge_url") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if err := validateSafeEndpointURL(u, "Telegram Bridge 地址"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if id == "ext_fnos" {
+		for _, u := range strVals("host") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if err := validateSafeEndpointURL(u, "飞牛影视地址"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(id, "ext_src_") {
+		for _, u := range strVals("baseUrl", "base_url") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if err := validateSafeEndpointURL(u, "站点地址"); err != nil {
+					return err
+				}
+			}
+		}
+		for _, u := range strVals("cfSolverUrl", "cf_solver_url") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if err := validateSafeEndpointURL(u, "过盾服务地址"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(id, "ext_src_") || strings.HasPrefix(id, "ext_meta_") || id == "ext_scrape" {
+		for _, u := range strVals("proxyUrl", "proxy_url") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if _, err := store.ValidateProxyURL(u); err != nil {
+					return fmt.Errorf("插件代理地址无效：%w", err)
+				}
+			}
+		}
+	}
+	if id == "ext_meta_tmdb" || id == "ext_scrape" {
+		for _, u := range strVals("tmdbApiBaseUrl", "tmdb_api_base_url", "apiBaseUrl") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if _, err := store.ValidateTMDBEndpointURL(u); err != nil {
+					return err
+				}
+			}
+		}
+		for _, u := range strVals("tmdbImgBaseUrl", "tmdb_img_base_url", "imgBaseUrl") {
+			if !store.ContainsRedactedURLMarker(u) {
+				if _, err := store.ValidateTMDBEndpointURL(u); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateMediaWarpCacheDir(cacheDir, dataDir string) error {
+	raw := strings.TrimSpace(cacheDir)
+	if raw == "" {
+		return nil
+	}
+	normSlash := strings.ReplaceAll(raw, "\\", "/")
+	for _, seg := range strings.Split(normSlash, "/") {
+		if seg == ".." {
+			return fmt.Errorf("缓存目录不能包含非法路径穿越段（..）")
+		}
+	}
+	clean := filepath.Clean(raw)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	realCache := resolvePathForContainment(clean)
+	if realCache == string(filepath.Separator) || (len(realCache) <= 3 && strings.HasSuffix(realCache, ":\\")) {
+		return fmt.Errorf("缓存目录不能设为系统根目录")
+	}
+	if strings.TrimSpace(dataDir) != "" {
+		absData := resolvePathForContainment(dataDir)
+		if realCache == absData {
+			return fmt.Errorf("缓存目录不能直接指向数据根目录，请使用子目录")
+		}
+		if rel, rerr := filepath.Rel(realCache, absData); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("缓存目录不能设为数据目录的上级目录")
+		}
+		backupsDir := filepath.Join(absData, "backups")
+		if rel, rerr := filepath.Rel(backupsDir, realCache); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("缓存目录不能指向备份目录")
+		}
+	}
+	slashLow := strings.ToLower(filepath.ToSlash(realCache))
+	for _, bad := range []string{"/etc", "/proc", "/sys", "/root", "/bin", "/sbin", "/usr", "/var/run", "/boot", "/dev"} {
+		if slashLow == bad || strings.HasPrefix(slashLow, bad+"/") {
+			return fmt.Errorf("缓存目录不能指向系统敏感目录：%s", bad)
+		}
+	}
+	return nil
 }
 
 func cacheScopeLabel(scope string) string {

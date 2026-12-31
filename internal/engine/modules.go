@@ -489,7 +489,7 @@ func NormalizePipelineWorkflow(p store.Pipeline) store.WorkflowSpec {
 				firstSyncIdx = len(nodes)
 			}
 		case "strm_gen":
-			if hasBackup && firstSyncIdx >= 0 {
+			if hasBackup && firstSyncIdx >= 0 && strings.TrimSpace(p.MidStorage) != "" {
 				n.Input = &store.WorkflowEndpoint{Mode: "prev"}
 			} else {
 				n.Input = &store.WorkflowEndpoint{Mode: "explicit", StorageID: p.SrcStorage, Path: p.SrcPath}

@@ -77,7 +77,7 @@ func (r *Runner) executeWorkflowV2(
 			_ = r.db.FinishRun(rec)
 			_ = r.db.UpdatePipelineStatus(p.ID, "error", "", "刚刚", "")
 			r.emit("pipeline", map[string]any{"id": p.ID, "status": "error", "activeStep": ""})
-			r.emit("run", rec)
+			r.emitRun(rec)
 			r.log(rec.ID, p.ID, p.Name, "err", errMsg)
 			retRec = rec
 		}
@@ -93,7 +93,7 @@ func (r *Runner) executeWorkflowV2(
 				_ = r.db.FinishRun(rec)
 				_ = r.db.UpdatePipelineStatus(p.ID, "error", "", "刚刚", "")
 				r.emit("pipeline", map[string]any{"id": p.ID, "status": "error", "activeStep": ""})
-				r.emit("run", rec)
+				r.emitRun(rec)
 				r.log(rec.ID, p.ID, p.Name, "err", rec.ErrorMessage)
 				return rec
 			}
@@ -154,7 +154,7 @@ func (r *Runner) executeWorkflowV2(
 		}
 		if applyMountGuard && p.MountCheck && st.DriverType == "local" {
 			st.MountGuard = true
-			if p.MountFile != "" {
+			if p.MountFile != "" && st.Config.MountFile == "" {
 				st.Config.MountFile = p.MountFile
 			}
 		}
@@ -191,7 +191,6 @@ func (r *Runner) executeWorkflowV2(
 	anyUpstreamFailed := false
 	anyIncomplete := false
 	anySyncOrStrmChanged := 0
-	totalExtraChanged := 0
 	strmNodeCount := 0
 	for _, n := range wf.Nodes {
 		if n.Enabled && n.Type == "strm_gen" {
@@ -295,7 +294,8 @@ func (r *Runner) executeWorkflowV2(
 		if overrides != nil {
 			nodePlugins = ApplyWebhookPluginOverrides(nodePlugins, overrides.Plugins)
 			if overrides.MediaSizeMB != nil {
-				nodeP.Filter.MinSize = strconv.Itoa(*overrides.MediaSizeMB)
+				mb := clampInt(*overrides.MediaSizeMB, 0, 102400)
+				nodeP.Filter.MinSize = strconv.Itoa(mb)
 				nodeP.Filter.MinUnit = "MB"
 			}
 		}
@@ -309,13 +309,17 @@ func (r *Runner) executeWorkflowV2(
 			if p.MidStorage != "" {
 				outFallbackID, outFallbackPath = p.MidStorage, p.MidPath
 			}
-			outID, outPath, _ := resolveNodeEndpoint(node.Output, nil, outFallbackID, outFallbackPath)
+			var outPrev *store.WorkflowEndpoint
+			if node.Output != nil && node.Output.Mode == "prev" {
+				outPrev = prevOut
+			}
+			outID, outPath, outFromPrev := resolveNodeEndpoint(node.Output, outPrev, outFallbackID, outFallbackPath)
 			inPath := baseInPath
 			if subpath != "" {
 				if !inFromPrev {
 					inPath = joinSubpath(baseInPath, subpath)
 				}
-				if node.Output == nil || node.Output.Mode != "prev" {
+				if !outFromPrev {
 					outPath = joinSubpath(outPath, subpath)
 				}
 			}
@@ -411,9 +415,6 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						if !shouldSync {
-							if !seen && ifMissing {
-								_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, f.SizeByte, f.MtimeNs, "", "SYNCED")
-							}
 							resMu.Lock()
 							skipCnt++
 							resMu.Unlock()
@@ -520,8 +521,8 @@ func (r *Runner) executeWorkflowV2(
 						}
 						_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, stateSize, f.MtimeNs, localHash, "SYNCED")
 						if hasCleanup && srcSt.DriverType == "local" {
-							if writeMode == "symlink" {
-								r.log(rec.ID, p.ID, p.Name, "warn", "软链接模式下已跳过源盘延迟清理入队："+f.Name)
+							if writeMode == "symlink" || writeMode == "hardlink" {
+								r.log(rec.ID, p.ID, p.Name, "warn", "链接模式下已跳过源盘延迟清理入队："+f.Name)
 							} else {
 								cleanDays := cfgInt(cleanupCfg, "cleanDays", 7)
 								cleanBase := cfgStr(cleanupCfg, "cleanBase", "synced")
@@ -585,14 +586,18 @@ func (r *Runner) executeWorkflowV2(
 			updateStep("strm")
 			executedLabels = append(executedLabels, "STRM 生成")
 			inID, inPath, inFromPrev := resolveNodeEndpoint(node.Input, prevOut, p.SrcStorage, p.SrcPath)
-			outID, baseOutPath, _ := resolveNodeEndpoint(node.Output, nil, p.DstStorage, p.DstPath)
+			var outPrev *store.WorkflowEndpoint
+			if node.Output != nil && node.Output.Mode == "prev" {
+				outPrev = prevOut
+			}
+			outID, baseOutPath, outFromPrev := resolveNodeEndpoint(node.Output, outPrev, p.DstStorage, p.DstPath)
 			outPath := baseOutPath
 			scopePrefix := ""
 			if subpath != "" {
 				if !inFromPrev {
 					inPath = joinSubpath(inPath, subpath)
 				}
-				if node.Output == nil || node.Output.Mode != "prev" {
+				if !outFromPrev {
 					outPath = joinSubpath(baseOutPath, subpath)
 					scopePrefix = subpath
 				}
@@ -701,6 +706,11 @@ func (r *Runner) executeWorkflowV2(
 				if len(overrides.CopyExts) > 0 {
 					runP.Strm.CopyExts = overrides.CopyExts
 				}
+				if hasWebhookFilterOverride(overrides) {
+					// Never allow single-run webhook filter overrides to trigger sync deletions.
+					runP.Strm.UpdateMode = "incremental"
+					runP.Strm.SyncDeleteCloud = false
+				}
 			}
 			if subpath != "" && runP.Strm.Structure == "flat" && runP.Strm.UpdateMode == "sync" {
 				runP.Strm.UpdateMode = "incremental"
@@ -731,9 +741,9 @@ func (r *Runner) executeWorkflowV2(
 			anyUpstreamExecuted = true
 			strmChanged := ss.Created + ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
 			anySyncOrStrmChanged += strmChanged
-			totalExtraChanged += ss.Deleted + ss.ExtraSynced + ss.CoversExtracted
 			if ss.ScanIncomplete {
 				anyIncomplete = true
+				rec.Fail++
 			}
 			if ss.ExtraSynced > 0 {
 				r.log(rec.ID, p.ID, p.Name, "ok", fmt.Sprintf("已同步附属文件 %d 个", ss.ExtraSynced))
@@ -766,7 +776,7 @@ func (r *Runner) executeWorkflowV2(
 			// Inherit defaults from filtered nodePlugins["ext_scrape"]; never bypass global disabled switch.
 			scrapePlug := nodePlugins["ext_scrape"]
 			if scrapePlug.ID != "" && !scrapePlug.Enabled {
-				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「媒体刮削」已停用，跳过自动刮削节点")
+				r.log(rec.ID, p.ID, p.Name, "info", "全局插件「元数据管理」已停用，跳过自动刮削节点")
 				continue
 			}
 			scrapeCfg := cloneMap(scrapePlug.Config)
@@ -821,6 +831,9 @@ func (r *Runner) executeWorkflowV2(
 				continue
 			}
 			mergedCfg := cloneMap(compPlug.Config)
+			if scrapeCfg := nodePlugins["ext_scrape"].Config; scrapeCfg != nil {
+				inheritMetaEnhanceConfig(mergedCfg, scrapeCfg)
+			}
 			for k, v := range node.Config {
 				mergedCfg[k] = v
 			}
@@ -858,6 +871,9 @@ func (r *Runner) executeWorkflowV2(
 				continue
 			}
 			mergedCfg := cloneMap(zhPlug.Config)
+			if scrapeCfg := nodePlugins["ext_scrape"].Config; scrapeCfg != nil {
+				inheritMetaEnhanceConfig(mergedCfg, scrapeCfg)
+			}
 			for k, v := range node.Config {
 				mergedCfg[k] = v
 			}

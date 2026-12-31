@@ -32,6 +32,7 @@ const (
 
 var cacheKeyIgnoreQuery = map[string]bool{
 	"api_key":               true,
+	"token":                 true,
 	"x-emby-token":          true,
 	"starttimeticks":        true,
 	"x-playback-session-id": true,
@@ -243,13 +244,13 @@ type TieredCache struct {
 	maxDiskBytes int64
 	maxItemBytes int64
 
-	diskMu       sync.Mutex
-	writeSeq     atomic.Uint64
-	diskBytes    atomic.Int64
-	diskEntries  atomic.Int64
-	memHits      atomic.Int64
-	diskHits     atomic.Int64
-	misses       atomic.Int64
+	diskMu           sync.Mutex
+	writeSeq         atomic.Uint64
+	diskBytes        atomic.Int64
+	diskEntries      atomic.Int64
+	memHits          atomic.Int64
+	diskHits         atomic.Int64
+	misses           atomic.Int64
 	epoch            atomic.Uint64
 	evicting         atomic.Bool
 	needReEvict      atomic.Bool
@@ -376,22 +377,6 @@ func (c *TieredCache) putMemLocked(key string, resp *CachedResponse) {
 	c.evictMemLocked()
 }
 
-func cloneCachedResp(resp *CachedResponse) *CachedResponse {
-	if resp == nil {
-		return nil
-	}
-	bodyCopy := make([]byte, len(resp.Body))
-	copy(bodyCopy, resp.Body)
-	return &CachedResponse{
-		StatusCode: resp.StatusCode,
-		Header:     cloneCleanHeader(resp.Header),
-		ETag:       resp.ETag,
-		Body:       bodyCopy,
-		StoredAt:   resp.StoredAt,
-		ExpiresAt:  resp.ExpiresAt,
-	}
-}
-
 // Get looks up key in L1 memory first, then L2 disk, returning (resp, "HIT-MEM"|"HIT-DISK") or (nil, "").
 // The returned CachedResponse is read-only; callers must not mutate its Body slice.
 func (c *TieredCache) Get(key string) (*CachedResponse, string) {
@@ -444,7 +429,9 @@ func (c *TieredCache) Get(key string) (*CachedResponse, string) {
 				}
 				c.diskMu.Unlock()
 			} else if c.epoch.Load() == startEpoch {
-				_ = os.Chtimes(fp, now, now)
+				if info, serr := os.Stat(fp); serr == nil && now.Sub(info.ModTime()) > time.Minute {
+					_ = os.Chtimes(fp, now, now)
+				}
 				c.mu.Lock()
 				if c.epoch.Load() == startEpoch {
 					if curEl, exists := c.items[key]; !exists || !curEl.Value.(*lruEntry).resp.StoredAt.After(resp.StoredAt) {
@@ -479,11 +466,6 @@ func (c *TieredCache) addDiskDelta(bytesDelta, countDelta int64) {
 	if nc < 0 {
 		c.diskEntries.Store(0)
 	}
-}
-
-// RecordMiss increments the miss counter without performing a lookup.
-func (c *TieredCache) RecordMiss() {
-	c.misses.Add(1)
 }
 
 // Set stores resp in L1 memory and atomically persists it to L2 disk if enabled.
@@ -785,13 +767,14 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		}
 		return 0, false
 	}
-	var removedBytes, removedCount int64
+	var expiredRemovedBytes, expiredRemovedCount int64
 	for _, f := range expired {
 		if actualSize, ok := removeIfUnchanged(f, true); ok {
-			removedBytes += actualSize
-			removedCount++
+			expiredRemovedBytes += actualSize
+			expiredRemovedCount++
 		}
 	}
+	var liveRemovedBytes, liveRemovedCount int64
 	curBytes := totalBytes
 	for _, f := range toEvict {
 		if curBytes <= target {
@@ -799,20 +782,27 @@ func (c *TieredCache) evictDiskIfNeeded() {
 		}
 		if actualSize, ok := removeIfUnchanged(f, false); ok {
 			curBytes -= actualSize
-			removedBytes += actualSize
-			removedCount++
+			liveRemovedBytes += actualSize
+			liveRemovedCount++
 		}
 	}
-	if removedBytes > 0 || removedCount > 0 {
-		c.addDiskDelta(-removedBytes, -removedCount)
-	} else if c.writeSeq.Load() == startWriteSeq {
-		// Calibrate drifting counters only when no concurrent Set() wrote during the scan.
-		if cur := totalBytes - removedBytes; cur >= 0 {
+	totalRemovedBytes := expiredRemovedBytes + liveRemovedBytes
+	totalRemovedCount := expiredRemovedCount + liveRemovedCount
+	if c.writeSeq.Load() == startWriteSeq {
+		// totalBytes/totalCount only count valid (non-expired) files scanned in Phase 1;
+		// subtract only liveRemoved* so expired files are not double-deducted.
+		if cur := totalBytes - liveRemovedBytes; cur >= 0 {
 			c.diskBytes.Store(cur)
+		} else {
+			c.diskBytes.Store(0)
 		}
-		if curCnt := totalCount - removedCount; curCnt >= 0 {
+		if curCnt := totalCount - liveRemovedCount; curCnt >= 0 {
 			c.diskEntries.Store(curCnt)
+		} else {
+			c.diskEntries.Store(0)
 		}
+	} else if totalRemovedBytes > 0 || totalRemovedCount > 0 {
+		c.addDiskDelta(-totalRemovedBytes, -totalRemovedCount)
 	}
 }
 

@@ -193,8 +193,46 @@ func getSharedSiteTransport(proxyURL string) (*http.Transport, error) {
 		Timeout:   8 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	dialCtx := directDialer.DialContext
+	if key == "" {
+		dialCtx = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			normHost := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(host, ".")), "[]"))
+			if store.IsBlockedProxyHost(normHost) {
+				return nil, fmt.Errorf("禁止连接云元数据或保留地址")
+			}
+			if ip := net.ParseIP(normHost); ip != nil {
+				return directDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, normHost)
+			if lerr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("无法解析目标地址：%s", normHost)
+			}
+			for _, ip := range ips {
+				if store.IsBlockedProxyHost(ip.IP.String()) {
+					return nil, fmt.Errorf("禁止连接云元数据或保留地址")
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				hostIP := ip.IP.String()
+				if ip.Zone != "" {
+					hostIP += "%" + ip.Zone
+				}
+				conn, derr := directDialer.DialContext(ctx, network, net.JoinHostPort(hostIP, port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
+		}
+	}
 	tr := &http.Transport{
-		DialContext:         directDialer.DialContext,
+		DialContext:         dialCtx,
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        128,
 		MaxIdleConnsPerHost: 16,
@@ -204,6 +242,31 @@ func getSharedSiteTransport(proxyURL string) (*http.Transport, error) {
 	if key != "" {
 		if err := store.ApplyProxyToTransport(tr, key); err != nil {
 			return nil, fmt.Errorf("代理初始化失败: %w", err)
+		}
+		origProxy := tr.Proxy
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil {
+				if err := validateOutboundTargetURL(req.URL.String()); err != nil {
+					return nil, err
+				}
+			}
+			if origProxy != nil {
+				return origProxy(req)
+			}
+			return nil, nil
+		}
+		if tr.DialContext != nil {
+			origDial := tr.DialContext
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, serr := net.SplitHostPort(addr)
+				if serr == nil {
+					normHost := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(host, ".")), "[]"))
+					if store.IsBlockedProxyHost(normHost) {
+						return nil, fmt.Errorf("禁止连接云元数据或保留地址")
+					}
+				}
+				return origDial(ctx, network, addr)
+			}
 		}
 	}
 	if len(siteTransportCache) >= maxSiteTransports && len(siteTransportOrder) > 0 {
@@ -219,6 +282,60 @@ func getSharedSiteTransport(proxyURL string) (*http.Transport, error) {
 	return tr, nil
 }
 
+func checkSafeSiteRedirect(req *http.Request, via []*http.Request, viaProxy bool) error {
+	if len(via) >= 6 {
+		return fmt.Errorf("重定向次数过多")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("禁止重定向至非 HTTP(S) 协议")
+	}
+	if len(via) > 0 {
+		prev := via[len(via)-1]
+		if strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+			return fmt.Errorf("禁止从 HTTPS 降级重定向至 HTTP")
+		}
+		if !strings.EqualFold(prev.URL.Host, req.URL.Host) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+		}
+	}
+	dstHost := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(req.URL.Hostname(), ".")), "[]"))
+	if store.IsBlockedProxyHost(dstHost) {
+		return fmt.Errorf("禁止重定向至云元数据或保留地址")
+	}
+	origLocal := false
+	if len(via) > 0 {
+		origHost := strings.ToLower(strings.TrimSuffix(via[0].URL.Hostname(), "."))
+		origIP := net.ParseIP(origHost)
+		origLocal = origHost == "localhost" || strings.HasSuffix(origHost, ".localhost") || (origIP != nil && (origIP.IsLoopback() || origIP.IsPrivate()))
+	}
+	if dstIP := net.ParseIP(dstHost); dstIP != nil {
+		if len(via) > 0 && !origLocal && (dstIP.IsLoopback() || dstIP.IsPrivate() || dstIP.IsMulticast()) {
+			return fmt.Errorf("禁止从公网站点重定向至内网或回环地址")
+		}
+		return nil
+	}
+	if len(via) > 0 && !origLocal {
+		if dstHost == "localhost" || strings.HasSuffix(dstHost, ".localhost") {
+			return fmt.Errorf("禁止从公网站点重定向至回环地址")
+		}
+		// Skip local DNS lookup when routing through an explicit proxy (e.g. Fake-IP / split DNS).
+		if viaProxy {
+			return nil
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(req.Context(), dstHost)
+		if err != nil || len(ips) == 0 {
+			return fmt.Errorf("无法解析重定向目标地址：%s", dstHost)
+		}
+		for _, ip := range ips {
+			if store.IsBlockedProxyHost(ip.IP.String()) || ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsMulticast() || ip.IP.IsUnspecified() {
+				return fmt.Errorf("禁止从公网站点重定向至内网或保留地址")
+			}
+		}
+	}
+	return nil
+}
+
 func newSiteHTTPClient(proxyURL string, timeout time.Duration, withJar bool) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 12 * time.Second
@@ -227,14 +344,12 @@ func newSiteHTTPClient(proxyURL string, timeout time.Duration, withJar bool) (*h
 	if err != nil {
 		return nil, err
 	}
+	viaProxy := strings.TrimSpace(proxyURL) != ""
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 6 {
-				return fmt.Errorf("重定向次数过多")
-			}
-			return nil
+			return checkSafeSiteRedirect(req, via, viaProxy)
 		},
 	}
 	if withJar {
@@ -260,29 +375,32 @@ func readLimited(r io.Reader, maxBytes int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, maxBytes))
 }
 
+// validateOutboundTargetURL validates http/https scheme and blocks cloud metadata/reserved hosts
+// while permitting LAN/loopback targets used in home NAS environments.
+func validateOutboundTargetURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("无效的目标地址")
+	}
+	sc := strings.ToLower(u.Scheme)
+	if sc != "http" && sc != "https" {
+		return fmt.Errorf("不支持的协议：%s", sc)
+	}
+	if store.IsBlockedProxyHost(u.Hostname()) {
+		return fmt.Errorf("禁止连接云元数据或保留地址：%s", u.Hostname())
+	}
+	return nil
+}
+
 func siteGET(ctx context.Context, client *http.Client, targetURL, referer string, maxBytes int64) ([]byte, int, error) {
+	if err := validateOutboundTargetURL(targetURL); err != nil {
+		return nil, 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	setSiteHeaders(req, referer)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer drainAndClose(resp.Body)
-	body, err := readLimited(resp.Body, maxBytes)
-	return body, resp.StatusCode, err
-}
-
-func sitePOSTJSON(ctx context.Context, client *http.Client, targetURL, referer string, payload []byte, maxBytes int64) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
-	if err != nil {
-		return nil, 0, err
-	}
-	setSiteHeaders(req, referer)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -444,6 +562,33 @@ func resolveAbsURL(baseURL, raw string) string {
 
 /* ---------------- Candidate extraction helper ---------------- */
 
+// isPan123ShareHost reports whether host belongs to a supported 123pan share domain.
+func isPan123ShareHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, dom := range []string{"123pan.com", "123pan.cn", "123684.com", "123685.com", "123865.com", "123912.com", "123592.com", "123panfx.com"} {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPan123SharePath reports whether u is a valid 123pan share URL path (/s/... or *.share.123pan.(cn|com)/123pan/...).
+func isPan123SharePath(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if strings.HasPrefix(u.Path, "/s/") && len(strings.TrimPrefix(u.Path, "/s/")) > 0 {
+		return isPan123ShareHost(host)
+	}
+	if (strings.HasSuffix(host, ".share.123pan.cn") || strings.HasSuffix(host, ".share.123pan.com")) &&
+		strings.HasPrefix(u.Path, "/123pan/") && len(strings.TrimPrefix(u.Path, "/123pan/")) > 0 {
+		return true
+	}
+	return false
+}
+
 // classifySupportedLink maps a URL to Cirro's supported candidate kinds (share_guangya | share_123 | magnet | "").
 func classifySupportedLink(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
@@ -462,17 +607,15 @@ func classifySupportedLink(rawURL string) string {
 	if sc != "http" && sc != "https" {
 		return ""
 	}
+	if isPan123SharePath(u) {
+		return "share_123"
+	}
 	if !strings.HasPrefix(u.Path, "/s/") || len(strings.TrimPrefix(u.Path, "/s/")) == 0 {
 		return ""
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if host == "guangyapan.com" || host == "www.guangyapan.com" {
 		return "share_guangya"
-	}
-	for _, dom := range []string{"123pan.com", "123pan.cn", "123684.com", "123685.com", "123865.com", "123912.com", "123592.com"} {
-		if host == dom || strings.HasSuffix(host, "."+dom) {
-			return "share_123"
-		}
 	}
 	return ""
 }
@@ -628,6 +771,11 @@ func extractSiteCandidatesFromText(subID, origin, originRef, pageTitle, rawText 
 			c.HasSeasonHint = hasSH
 			c.HasChineseSub = DetectChineseSub(localCtx)
 			c.QualityRank = DetectQualityRank(localCtx)
+			if c.Kind == "magnet" && c.Seeds < 0 {
+				if seeds, ok := ExtractSeedsFromContext(localCtx); ok {
+					setCandidateSeeds(&c, seeds, "page_text")
+				}
+			}
 		}
 		out = append(out, c)
 	}
@@ -699,6 +847,65 @@ func newSiteResultCache(ttl time.Duration, maxSize int) *siteResultCache {
 	}
 }
 
+func cloneAnyValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = cloneAnyValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, val := range tv {
+			out[i] = cloneAnyValue(val)
+		}
+		return out
+	case []string:
+		out := make([]string, len(tv))
+		copy(out, tv)
+		return out
+	case []int:
+		out := make([]int, len(tv))
+		copy(out, tv)
+		return out
+	default:
+		return v
+	}
+}
+
+func cloneCandidate(c Candidate) Candidate {
+	if c.ShareFileIDs != nil {
+		cp := make([]string, len(c.ShareFileIDs))
+		copy(cp, c.ShareFileIDs)
+		c.ShareFileIDs = cp
+	}
+	if c.Episodes != nil {
+		cp := make([]int, len(c.Episodes))
+		copy(cp, c.Episodes)
+		c.Episodes = cp
+	}
+	if c.RawMeta != nil {
+		cp := make(map[string]any, len(c.RawMeta))
+		for k, v := range c.RawMeta {
+			cp[k] = cloneAnyValue(v)
+		}
+		c.RawMeta = cp
+	}
+	return c
+}
+
+func cloneCandidates(in []Candidate) []Candidate {
+	if in == nil {
+		return nil
+	}
+	out := make([]Candidate, len(in))
+	for i, c := range in {
+		out[i] = cloneCandidate(c)
+	}
+	return out
+}
+
 func (c *siteResultCache) get(key string) ([]Candidate, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -710,9 +917,7 @@ func (c *siteResultCache) get(key string) ([]Candidate, bool) {
 		delete(c.entries, key)
 		return nil, false
 	}
-	cp := make([]Candidate, len(ent.items))
-	copy(cp, ent.items)
-	return cp, true
+	return cloneCandidates(ent.items), true
 }
 
 func (c *siteResultCache) set(key string, items []Candidate) {
@@ -732,23 +937,13 @@ func (c *siteResultCache) set(key string, items []Candidate) {
 			}
 		}
 	}
-	cp := make([]Candidate, len(items))
-	copy(cp, items)
-	c.entries[key] = siteCacheEntry{expires: now.Add(c.ttl), items: cp}
+	c.entries[key] = siteCacheEntry{expires: now.Add(c.ttl), items: cloneCandidates(items)}
 }
 
 func (c *siteResultCache) clear() {
 	c.mu.Lock()
 	c.entries = make(map[string]siteCacheEntry)
 	c.mu.Unlock()
-}
-
-func stripHTMLTags(raw string) string {
-	doc, err := html.Parse(strings.NewReader("<div>" + raw + "</div>"))
-	if err != nil {
-		return strings.TrimSpace(raw)
-	}
-	return innerText(doc, false)
 }
 
 func dedupeCandidates(in []Candidate) []Candidate {
@@ -766,14 +961,38 @@ func dedupeCandidates(in []Candidate) []Candidate {
 			key = c.Fingerprint
 		}
 		if idx, exists := seenIdx[key]; exists {
+			recordCandidateOrigin(&out[idx], c.Origin)
+			if c.RawMeta != nil {
+				if rawOrigins, ok := c.RawMeta["origins"].([]string); ok {
+					for _, o := range rawOrigins {
+						recordCandidateOrigin(&out[idx], o)
+					}
+				} else if anyOrigins, ok := c.RawMeta["origins"].([]any); ok {
+					for _, o := range anyOrigins {
+						if s, ok2 := o.(string); ok2 {
+							recordCandidateOrigin(&out[idx], s)
+						}
+					}
+				}
+			}
 			if out[idx].PassCode == "" && c.PassCode != "" {
 				out[idx].PassCode = c.PassCode
 			}
+			if out[idx].SizeBytes == 0 && c.SizeBytes > 0 {
+				out[idx].SizeBytes = c.SizeBytes
+			}
 			if c.Seeds > out[idx].Seeds {
-				out[idx].Seeds = c.Seeds
+				src := c.Origin
+				if c.RawMeta != nil {
+					if s, ok := c.RawMeta["activitySource"].(string); ok && s != "" {
+						src = s
+					}
+				}
+				setCandidateSeeds(&out[idx], c.Seeds, src)
 			}
 			continue
 		}
+		recordCandidateOrigin(&c, c.Origin)
 		seenIdx[key] = len(out)
 		out = append(out, c)
 	}

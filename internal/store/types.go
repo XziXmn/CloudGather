@@ -2,35 +2,35 @@ package store
 
 // StorageConfig holds connection metadata for any storage driver.
 type StorageConfig struct {
-	RootPath   string `json:"root_path"`
-	Host       string `json:"host,omitempty"`
-	Username   string `json:"username,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Token      string `json:"token,omitempty"`
-	MountFile  string `json:"mount_file,omitempty"`
-	TimeoutSec int    `json:"timeout_sec,omitempty"`
-	PublicURL  string `json:"public_url,omitempty"`
+	RootPath   string         `json:"root_path"`
+	Host       string         `json:"host,omitempty"`
+	Username   string         `json:"username,omitempty"`
+	Password   string         `json:"password,omitempty"`
+	Token      string         `json:"token,omitempty"`
+	MountFile  string         `json:"mount_file,omitempty"`
+	TimeoutSec int            `json:"timeout_sec,omitempty"`
+	PublicURL  string         `json:"public_url,omitempty"`
 	Extra      map[string]any `json:"extra,omitempty"`
 }
 
 // Storage mirrors the storages table for API/MCP responses (secret fields masked on output).
 type Storage struct {
-	ID          string        `json:"id"`
-	Name        string        `json:"name"`
-	DriverType  string        `json:"type"`
-	TypeLabel   string        `json:"typeLabel"`
-	Config      StorageConfig `json:"config"`
-	Enabled     bool          `json:"enabled"`
-	Status      string        `json:"status"` // online|limited|offline
-	LatencyMs   int64         `json:"latencyMs"`
-	Latency     string        `json:"latency"`
-	UsedPct     int           `json:"usedPct"`
-	UsedLabel   string        `json:"usedLabel"`
-	MountGuard  bool          `json:"mountGuard"`
-	RootPath    string        `json:"rootPath"`
-	Host        string        `json:"host"`
-	LastError   string        `json:"lastError,omitempty"`
-	UpdatedAt   string        `json:"updatedAt"`
+	ID         string        `json:"id"`
+	Name       string        `json:"name"`
+	DriverType string        `json:"type"`
+	TypeLabel  string        `json:"typeLabel"`
+	Config     StorageConfig `json:"config"`
+	Enabled    bool          `json:"enabled"`
+	Status     string        `json:"status"` // online|limited|offline
+	LatencyMs  int64         `json:"latencyMs"`
+	Latency    string        `json:"latency"`
+	UsedPct    int           `json:"usedPct"`
+	UsedLabel  string        `json:"usedLabel"`
+	MountGuard bool          `json:"mountGuard"`
+	RootPath   string        `json:"rootPath"`
+	Host       string        `json:"host"`
+	LastError  string        `json:"lastError,omitempty"`
+	UpdatedAt  string        `json:"updatedAt"`
 }
 
 // BackupOptions configures the backup building block.
@@ -225,23 +225,25 @@ type RunRecord struct {
 	Detail        string `json:"detail"`
 	ErrorMessage  string `json:"errorMessage,omitempty"`
 	Start         string `json:"start"`
+	Timestamp     int64  `json:"ts,omitempty"`
 	FinishedAt    string `json:"finishedAt,omitempty"`
 	Duration      string `json:"duration"`
 }
 
 // LiveLogLine is a structured execution log row.
 type LiveLogLine struct {
-	ID       int64  `json:"id"`
-	RunID    string `json:"runId,omitempty"`
-	TaskID   string `json:"taskId,omitempty"`
-	Task     string `json:"task"`
-	Level    string `json:"lvl"`
-	Msg      string `json:"msg"`
-	Time     string `json:"t"`
-	FullTime string `json:"fullTime"`
+	ID        int64  `json:"id"`
+	RunID     string `json:"runId,omitempty"`
+	TaskID    string `json:"taskId,omitempty"`
+	Task      string `json:"task"`
+	Level     string `json:"lvl"`
+	Msg       string `json:"msg"`
+	Time      string `json:"t"`
+	FullTime  string `json:"fullTime"`
+	Timestamp int64  `json:"ts,omitempty"`
 }
 
-	// CleanupItem is a delayed source cleanup candidate awaiting verification.
+// CleanupItem is a delayed source cleanup candidate awaiting verification.
 type CleanupItem struct {
 	ID           int64  `json:"id"`
 	TaskID       string `json:"taskId"`
@@ -268,11 +270,11 @@ type PluginField struct {
 
 // PluginItem represents a pipeline middleware extension.
 type PluginItem struct {
-	ID      string        `json:"id"`
-	Name    string        `json:"name"`
-	Desc    string        `json:"desc"`
-	Enabled bool          `json:"enabled"`
-	Fields  []PluginField `json:"fields"`
+	ID      string         `json:"id"`
+	Name    string         `json:"name"`
+	Desc    string         `json:"desc"`
+	Enabled bool           `json:"enabled"`
+	Fields  []PluginField  `json:"fields"`
 	Config  map[string]any `json:"config,omitempty"`
 }
 
@@ -321,11 +323,29 @@ type AuditEntry struct {
 	Actor      string `json:"actor"`
 	Kind       string `json:"kind"` // human|ai|system
 	Time       string `json:"time"`
+	Timestamp  int64  `json:"ts,omitempty"`
 	Action     string `json:"action"`
 	Scope      string `json:"scope"`
 	UndoID     string `json:"undoId,omitempty"`
 	Reversible bool   `json:"reversible"`
 	Undone     bool   `json:"undone"`
+}
+
+// ProxyLogRecord is a persisted STRM 302 / playback reverse-proxy / cache event.
+type ProxyLogRecord struct {
+	ID         int64  `json:"id"`
+	Timestamp  int64  `json:"ts,omitempty"`
+	Time       string `json:"time"`
+	Level      string `json:"level"`
+	Kind       string `json:"kind"`
+	Instance   string `json:"instance"`
+	Method     string `json:"method"`
+	Path       string `json:"path"`
+	Client     string `json:"client,omitempty"`
+	Status     int    `json:"status"`
+	Cache      string `json:"cache,omitempty"`
+	DurationMs int64  `json:"durationMs"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 // BackupSnapshot represents a verified SQLite hot backup file.
@@ -391,10 +411,10 @@ type MediaWarpSettings struct {
 	ProxyUpstream    string          `json:"proxyUpstream"`
 	ProxyInstances   []ProxyInstance `json:"proxyInstances,omitempty"`
 	DisableTranscode bool            `json:"disableTranscode"`
-	ForceDirectPlay  bool          `json:"forceDirectPlay"`
-	Prewarm          bool          `json:"prewarm"`
-	InfuseIsoFix     bool          `json:"infuseIsoFix"`
-	PathMappings     []PathMapping `json:"pathMappings"`
+	ForceDirectPlay  bool            `json:"forceDirectPlay"`
+	Prewarm          bool            `json:"prewarm"`
+	InfuseIsoFix     bool            `json:"infuseIsoFix"`
+	PathMappings     []PathMapping   `json:"pathMappings"`
 
 	// Client filter
 	ClientFilterMode string   `json:"clientFilterMode"` // off|whitelist|blacklist
@@ -435,42 +455,50 @@ func DefaultSubtitleASSStyle() []string {
 
 // SystemSettings stores global scheduler, STRM, metadata, webhook, concurrency and appearance prefs.
 type SystemSettings struct {
-	SchedulerRunning   bool          `json:"schedulerRunning"`
-	MaxRetries         int           `json:"maxRetries"`
-	MaxStorages        int           `json:"maxStorages"`
-	MaxTasks           int           `json:"maxTasks"`
-	HeartbeatGuard     bool          `json:"heartbeatGuard"`
-	GlobalCleanup      bool          `json:"globalCleanup"`
-	ProxyURL           string        `json:"proxyUrl"`
-	StrmRootDir        string        `json:"strmRootDir"`
-	MediaExts          []string      `json:"mediaExts"`
-	MediaMinSizeMB     int           `json:"mediaMinSizeMb"`
-	CopyExts           []string      `json:"copyExts"`
-	URLEncode          bool          `json:"urlEncode"`
-	SubExts            []string      `json:"subExts"`
-	ImgExts            []string      `json:"imgExts"`
-	NfoExts            []string      `json:"nfoExts"`
-	OtherExts          []string      `json:"otherExts"`
-	TmdbAPIKey         string        `json:"tmdbApiKey,omitempty"`
-	TmdbLang           string        `json:"tmdbLang"`
-	BangumiToken       string        `json:"bangumiToken,omitempty"`
-	FanartAPIKey       string        `json:"fanartApiKey,omitempty"`
-	MetaAIBaseURL      string        `json:"metaAiBaseUrl,omitempty"`
-	MetaAIAPIKey       string        `json:"metaAiApiKey,omitempty"`
-	MetaAIModel        string        `json:"metaAiModel,omitempty"`
-	AuthEnabled        bool          `json:"authEnabled"`
-	AdminPassword      string        `json:"adminPassword,omitempty"`
-	McpEnabled         bool          `json:"mcpEnabled"`
-	WebhookToken       string        `json:"webhookToken"`
-	WebhookDebounceSec int           `json:"webhookDebounceSec"`
-	WebhookDelaySec    int           `json:"webhookDelaySec"`
-	EmbyStrmPrefix     string        `json:"embyStrmPrefix"`
-	Cd2Enabled         bool          `json:"cd2Enabled"`
-	Cd2Mappings        []PathMapping `json:"cd2Mappings"`
-	MpEnabled          bool          `json:"mpEnabled"`
-	MpMappings         []PathMapping `json:"mpMappings"`
-	EmbyDeleteSync     bool   `json:"embyDeleteSync"`
-	EmbyDeletePrefix   string `json:"embyDeletePrefix"`
+	SchedulerRunning       bool          `json:"schedulerRunning"`
+	MaxRetries             int           `json:"maxRetries"`
+	MaxStorages            int           `json:"maxStorages"`
+	MaxTasks               int           `json:"maxTasks"`
+	HeartbeatGuard         bool          `json:"heartbeatGuard"`
+	GlobalCleanup          bool          `json:"globalCleanup"`
+	ProxyURL               string        `json:"proxyUrl"`
+	StrmRootDir            string        `json:"strmRootDir"`
+	MediaExts              []string      `json:"mediaExts"`
+	MediaMinSizeMB         int           `json:"mediaMinSizeMb"`
+	CopyExts               []string      `json:"copyExts"`
+	URLEncode              bool          `json:"urlEncode"`
+	SubExts                []string      `json:"subExts"`
+	ImgExts                []string      `json:"imgExts"`
+	NfoExts                []string      `json:"nfoExts"`
+	OtherExts              []string      `json:"otherExts"`
+	TmdbAPIKey             string        `json:"tmdbApiKey,omitempty"`
+	TmdbLang               string        `json:"tmdbLang"`
+	TmdbAPIBaseURL         string        `json:"tmdbApiBaseUrl,omitempty"`
+	TmdbImgBaseURL         string        `json:"tmdbImgBaseUrl,omitempty"`
+	BangumiToken           string        `json:"bangumiToken,omitempty"`
+	FanartAPIKey           string        `json:"fanartApiKey,omitempty"`
+	MetaAIBaseURL          string        `json:"metaAiBaseUrl,omitempty"`
+	MetaAIAPIKey           string        `json:"metaAiApiKey,omitempty"`
+	MetaAIModel            string        `json:"metaAiModel,omitempty"`
+	MetaAITranslateEnabled bool          `json:"metaAiTranslateEnabled"`
+	MetaAIScrapeEnabled    bool          `json:"metaAiScrapeEnabled"`
+	MetaAISubReviewEnabled bool          `json:"metaAiSubReviewEnabled"`
+	MetaAIUseProxy         bool          `json:"metaAiUseProxy"`
+	MetaAIProxyURL         string        `json:"metaAiProxyUrl,omitempty"`
+	MetaAITimeoutSec       int           `json:"metaAiTimeoutSec,omitempty"`
+	AuthEnabled            bool          `json:"authEnabled"`
+	AdminPassword          string        `json:"adminPassword,omitempty"`
+	McpEnabled             bool          `json:"mcpEnabled"`
+	WebhookToken           string        `json:"webhookToken"`
+	WebhookDebounceSec     int           `json:"webhookDebounceSec"`
+	WebhookDelaySec        int           `json:"webhookDelaySec"`
+	EmbyStrmPrefix         string        `json:"embyStrmPrefix"`
+	Cd2Enabled             bool          `json:"cd2Enabled"`
+	Cd2Mappings            []PathMapping `json:"cd2Mappings"`
+	MpEnabled              bool          `json:"mpEnabled"`
+	MpMappings             []PathMapping `json:"mpMappings"`
+	EmbyDeleteSync         bool          `json:"embyDeleteSync"`
+	EmbyDeletePrefix       string        `json:"embyDeletePrefix"`
 	// Global default scan/filter & anti-accidental-deletion policies
 	DefaultScanConc          int    `json:"defaultScanConc"`
 	DefaultSubConc           int    `json:"defaultSubConc"`
@@ -483,13 +511,13 @@ type SystemSettings struct {
 	DefaultMinFileCount      int    `json:"defaultMinFileCount"`
 	DefaultGraceRuns         int    `json:"defaultGraceRuns"`
 	// Subscription discovery (TG bridge / hgeme) & outbound quiet notifier
-	TgBridgeURL      string `json:"tgBridgeUrl,omitempty"`
-	TgBridgeToken    string `json:"tgBridgeToken,omitempty"`
-	TgIngestSecret   string `json:"tgIngestSecret,omitempty"`
-	HgemeScriptPath  string `json:"hgemeScriptPath,omitempty"`
-	NotifyWebhookURL string `json:"notifyWebhookUrl,omitempty"`
-	NotifyMuseURL    string `json:"notifyMuseUrl,omitempty"`
-	NotifyMuseChatID string `json:"notifyMuseChatId,omitempty"`
+	TgBridgeURL             string                            `json:"tgBridgeUrl,omitempty"`
+	TgBridgeToken           string                            `json:"tgBridgeToken,omitempty"`
+	TgIngestSecret          string                            `json:"tgIngestSecret,omitempty"`
+	HgemeScriptPath         string                            `json:"hgemeScriptPath,omitempty"`
+	NotifyWebhookURL        string                            `json:"notifyWebhookUrl,omitempty"`
+	NotifyMuseURL           string                            `json:"notifyMuseUrl,omitempty"`
+	NotifyMuseChatID        string                            `json:"notifyMuseChatId,omitempty"`
 	NotifyTGBotToken        string                            `json:"notifyTgBotToken,omitempty"`
 	NotifyTGChatID          string                            `json:"notifyTgChatId,omitempty"`
 	DefaultSubscribeConfigs map[string]DefaultSubscribeConfig `json:"defaultSubscribeConfigs,omitempty"`
@@ -542,33 +570,35 @@ func DefaultMediaWarpSettings() MediaWarpSettings {
 // DefaultSystemSettings returns sane defaults for global settings.
 func DefaultSystemSettings() SystemSettings {
 	return SystemSettings{
-		SchedulerRunning:   true,
-		MaxRetries:         3,
-		MaxStorages:        2,
-		MaxTasks:           4,
-		HeartbeatGuard:     true,
-		GlobalCleanup:      true,
-		ProxyURL:           DefaultProxyURL,
-		StrmRootDir:        "/strm",
-		MediaExts:          []string{"mkv", "mp4", "mov", "avi", "ts", "m2ts", "iso", "flv", "wmv", "webm", "rmvb"},
-		MediaMinSizeMB:     0,
-		CopyExts:           []string{"srt", "ass", "ssa", "vtt", "jpg", "jpeg", "png", "webp", "nfo"},
-		URLEncode:          true,
-		SubExts:            []string{"srt", "ass", "ssa", "vtt"},
-		ImgExts:            []string{"jpg", "jpeg", "png", "webp"},
-		NfoExts:            []string{"nfo"},
-		OtherExts:          []string{"xml"},
-		TmdbLang:           "zh-CN",
-		AuthEnabled:        false,
-		McpEnabled:         true,
-		WebhookToken:       "",
-		WebhookDebounceSec: 2,
-		WebhookDelaySec:    0,
-		EmbyStrmPrefix:     "/strm",
-		Cd2Enabled:         false,
-		Cd2Mappings:        []PathMapping{},
-		MpEnabled:          false,
-		MpMappings:         []PathMapping{},
+		SchedulerRunning:         true,
+		MaxRetries:               3,
+		MaxStorages:              2,
+		MaxTasks:                 4,
+		HeartbeatGuard:           true,
+		GlobalCleanup:            true,
+		ProxyURL:                 DefaultProxyURL,
+		StrmRootDir:              "/strm",
+		MediaExts:                []string{"mkv", "mp4", "mov", "avi", "ts", "m2ts", "iso", "flv", "wmv", "webm", "rmvb"},
+		MediaMinSizeMB:           0,
+		CopyExts:                 []string{"srt", "ass", "ssa", "vtt", "jpg", "jpeg", "png", "webp", "nfo"},
+		URLEncode:                true,
+		SubExts:                  []string{"srt", "ass", "ssa", "vtt"},
+		ImgExts:                  []string{"jpg", "jpeg", "png", "webp"},
+		NfoExts:                  []string{"nfo"},
+		OtherExts:                []string{"xml"},
+		TmdbLang:                 "zh-CN",
+		MetaAIUseProxy:           true,
+		MetaAITimeoutSec:         30,
+		AuthEnabled:              false,
+		McpEnabled:               true,
+		WebhookToken:             "",
+		WebhookDebounceSec:       2,
+		WebhookDelaySec:          0,
+		EmbyStrmPrefix:           "/strm",
+		Cd2Enabled:               false,
+		Cd2Mappings:              []PathMapping{},
+		MpEnabled:                false,
+		MpMappings:               []PathMapping{},
 		EmbyDeleteSync:           false,
 		EmbyDeletePrefix:         "/strm/",
 		DefaultScanConc:          3,

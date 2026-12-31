@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,13 +18,7 @@ import (
 )
 
 func cfgExtraStr(cfg store.StorageConfig, key, def string) string {
-	if cfg.Extra == nil {
-		return def
-	}
-	if s, ok := cfg.Extra[key].(string); ok && strings.TrimSpace(s) != "" {
-		return strings.TrimSpace(s)
-	}
-	return def
+	return ExtraStr(cfg.Extra, key, def)
 }
 
 func parseAnyTimeNs(raw string) int64 {
@@ -64,17 +59,17 @@ func newTraceparent() string {
 /* ---------------- QR / OAuth Session Manager ---------------- */
 
 type AuthSession struct {
-	ID           string            `json:"id"`
-	DriverType   string            `json:"driverType"`
-	Name         string            `json:"name"`
-	Status       string            `json:"status"` // pending | scanned | authorized | cancelled | expired | failed
-	Message      string            `json:"message"`
-	QRContent    string            `json:"qrContent"`
-	QRImage      string            `json:"qrImage,omitempty"`
-	Token        string            `json:"token,omitempty"`
-	RefreshToken string            `json:"refreshToken,omitempty"`
-	Extra        map[string]any    `json:"extra,omitempty"`
-	ExpiresAt    time.Time         `json:"expiresAt"`
+	ID           string         `json:"id"`
+	DriverType   string         `json:"driverType"`
+	Name         string         `json:"name"`
+	Status       string         `json:"status"` // pending | scanned | authorized | cancelled | expired | failed
+	Message      string         `json:"message"`
+	QRContent    string         `json:"qrContent"`
+	QRImage      string         `json:"qrImage,omitempty"`
+	Token        string         `json:"token,omitempty"`
+	RefreshToken string         `json:"refreshToken,omitempty"`
+	Extra        map[string]any `json:"extra,omitempty"`
+	ExpiresAt    time.Time      `json:"expiresAt"`
 	state        map[string]string
 	useProvider  bool
 	failCount    int
@@ -112,24 +107,56 @@ func encodeQRDataURL(content string) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
 }
 
+func isTerminalSessionStatus(st string) bool {
+	return st == "authorized" || st == "cancelled" || st == "expired" || st == "failed"
+}
+
 func (m *AuthSessionManager) storeSession(sess *AuthSession) {
 	m.mu.Lock()
 	now := time.Now()
 	for k, v := range m.sessions {
-		if now.After(v.ExpiresAt.Add(time.Minute)) {
+		if now.After(v.ExpiresAt.Add(time.Minute)) && !m.inFlight[k] {
 			delete(m.sessions, k)
 		}
 	}
 	if len(m.sessions) >= 200 {
-		for k := range m.sessions {
-			delete(m.sessions, k)
+		type cand struct {
+			id       string
+			terminal bool
+			exp      time.Time
+		}
+		cands := make([]cand, 0, len(m.sessions))
+		for k, v := range m.sessions {
+			if m.inFlight[k] {
+				continue
+			}
+			cands = append(cands, cand{id: k, terminal: isTerminalSessionStatus(v.Status), exp: v.ExpiresAt})
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].terminal != cands[j].terminal {
+				return cands[i].terminal
+			}
+			return cands[i].exp.Before(cands[j].exp)
+		})
+		for _, c := range cands {
 			if len(m.sessions) < 150 {
 				break
 			}
+			delete(m.sessions, c.id)
 		}
 	}
 	m.sessions[sess.ID] = sess
 	m.mu.Unlock()
+}
+
+func consumeAuthorizedClone(s *AuthSession) *AuthSession {
+	cp := cloneAuthSession(s)
+	if s.Status == "authorized" && (s.Token != "" || s.RefreshToken != "" || len(s.Extra) > 0) {
+		s.Token = ""
+		s.RefreshToken = ""
+		s.Extra = nil
+	}
+	return cp
 }
 
 func cloneAuthSession(s *AuthSession) *AuthSession {
@@ -214,7 +241,7 @@ func (m *AuthSessionManager) Poll(id string) (*AuthSession, bool) {
 		s.Status = "expired"
 		s.Message = "授权会话已过期，请重新生成"
 	}
-	return cloneAuthSession(s), true
+	return consumeAuthorizedClone(s), true
 }
 
 // PollContext polls the upstream CloudAuthProvider when the session uses real QR auth.
@@ -233,7 +260,7 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 		return cp, true
 	}
 	if !s.useProvider || s.Status == "authorized" || s.Status == "cancelled" || s.Status == "expired" || s.Status == "failed" {
-		cp := cloneAuthSession(s)
+		cp := consumeAuthorizedClone(s)
 		m.mu.Unlock()
 		return cp, true
 	}
@@ -267,9 +294,6 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				m.mu.Lock()
-				delete(m.inFlight, id)
-				m.mu.Unlock()
 				err = fmt.Errorf("扫码轮询异常：%v", r)
 			}
 		}()
@@ -284,7 +308,7 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 	}
 	// Never overwrite a terminal state reached concurrently while PollQRLogin was in flight.
 	if s.Status == "authorized" || s.Status == "cancelled" || s.Status == "expired" {
-		return cloneAuthSession(s), true
+		return consumeAuthorizedClone(s), true
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -322,5 +346,5 @@ func (m *AuthSessionManager) PollContext(ctx context.Context, id string) (*AuthS
 			}
 		}
 	}
-	return cloneAuthSession(s), true
+	return consumeAuthorizedClone(s), true
 }

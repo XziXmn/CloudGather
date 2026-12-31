@@ -70,15 +70,15 @@ type SearchProvider interface {
 }
 
 var (
-	reZhCNKeywords  = regexp.MustCompile(`(?:中字|简中|繁中|双字|双语|简体|繁体|中英|中文|简繁|特效字幕|内嵌中字|内封中字|国语|粤语|国粤|官中|汉化)`)
+	reZhCNKeywords = regexp.MustCompile(`(?:中字|简中|繁中|双字|双语|简体|繁体|中英|中文|简繁|特效字幕|内嵌中字|内封中字|国语|粤语|国粤|官中|汉化)`)
 	// Exclude file-size tokens like "2.4GB" / "10GB" from matching "GB" (Chinese subtitle encoding).
 	// Exclude standalone telecine "TC" release tags unless paired with subtitle markers.
-	reZhENBoundary  = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/+])(?:chs|cht|chi|sc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb)(?:$|[\s._\-\)\]】/+])`)
-	reZhTCMarker    = regexp.MustCompile(`(?i)(?:(?:sc|chs|cht|繁|简)[\s._\-&+/]*tc\b|\btc[\s._\-&+/]*(?:sc|chs|cht|sub|srt|ass)\b|(?:\.|\b)tc\.(?:srt|ass|ssa|vtt|sub)\b)`)
-	reQuality4K     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:2160p|4k|uhd)(?:$|[^A-Za-z0-9])`)
-	reQuality1080P  = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
-	reQuality720P   = regexp.MustCompile(`(?i)(?:720p)`)
-	reJunkName      = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
+	reZhENBoundary      = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/+])(?:chs|cht|chi|sc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb)(?:$|[\s._\-\)\]】/+])`)
+	reZhTCMarker        = regexp.MustCompile(`(?i)(?:(?:sc|chs|cht|繁|简)[\s._\-&+/]*tc\b|\btc[\s._\-&+/]*(?:sc|chs|cht|sub|srt|ass)\b|(?:\.|\b)tc\.(?:srt|ass|ssa|vtt|sub)\b)`)
+	reQuality4K         = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:2160p|4k|uhd)(?:$|[^A-Za-z0-9])`)
+	reQuality1080P      = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
+	reQuality720P       = regexp.MustCompile(`(?i)(?:720p)`)
+	reJunkName          = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
 	reEpRange           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（])(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*(?:EP?|第)?\s*0*(\d{1,4})\s*([季部卷]?)(?:[集话話期])?`)
 	reEpSE              = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*(?:[-~]\s*(?:E[Pp]?)?|E[Pp]?)\s*0*(\d{1,4}))?`)
 	reEpX               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
@@ -93,7 +93,7 @@ var (
 	reTargetHasNumEnd   = regexp.MustCompile(`(?i)(?:\d+|(?:ii|iii|iv|v|vi|vii|viii|ix|x)|part\s*\d+|第\s*[一二三四五六七八九十\d]+\s*[部季辑]|前传|外传|番外|续集)$`)
 	reTitleYearPrefix   = regexp.MustCompile(`^(?:19|20)\d{2}(?:$|[\s._\-\(\[【（/\\])`)
 	reTitleTechPrefix   = regexp.MustCompile(`(?i)^(?:2160p|1080p|1080i|720p|480p|4k|8k|60fps|120fps|10bit|8bit|x264|x265|h264|h265|hdr10\+?|hdr)(?:$|[\s._\-\(\[【（/\\])`)
-	reVideoFileExts = map[string]bool{
+	reVideoFileExts     = map[string]bool{
 		".mkv": true, ".mp4": true, ".mov": true, ".avi": true, ".ts": true,
 		".m2ts": true, ".iso": true, ".flv": true, ".wmv": true, ".webm": true, ".rmvb": true,
 	}
@@ -263,12 +263,6 @@ func ExtractSeasonHintExplicit(text string) (int, bool) {
 		return 0, true
 	}
 	return 0, false
-}
-
-// ExtractSeasonHint parses a season number from a post or filename, returning 0 when unspecified.
-func ExtractSeasonHint(text string) int {
-	n, _ := ExtractSeasonHintExplicit(text)
-	return n
 }
 
 // ExtractEpisodes extracts deduplicated ascending episode numbers from filenames or TG post text.
@@ -457,7 +451,7 @@ func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) fl
 	titleHit := false
 	isMovie := strings.EqualFold(sub.MediaType, "movie")
 	matchTitle := func(target string) bool {
-		if isMovie {
+		if isMovie || isShortASCII(target) {
 			return matchTitleBoundary(c.Title, target)
 		}
 		return strings.Contains(hay, normalizeMatchText(target))
@@ -579,11 +573,6 @@ func MatchSourceSiteFilter(sourceSites []string, c Candidate) bool {
 	return false
 }
 
-// ScoreAndRankCandidates filters candidates against subscription preferences and sorts deterministically.
-func ScoreAndRankCandidates(sub store.Subscription, missingEps []int, cands []Candidate) []Candidate {
-	return ScoreAndRankCandidatesWithRules(sub, missingEps, cands, nil, "")
-}
-
 // ScoreAndRankCandidatesWithRules applies custom_words, source_sites, hard filters, and optional FilterRuleGroup scoring.
 func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, cands []Candidate, rules *CompiledRuleSet, origLang string) []Candidate {
 	maxQR := minQualityMaxRank(sub.MinQuality)
@@ -689,6 +678,9 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 			}
 		}
 		c.Score = float64(c.RulePriority)*2.0 + originScore + zhBonus + seedScore + float64(epHitCount)*5.0 + c.Confidence*10.0
+		if c.Score < 35.0 {
+			continue
+		}
 		out = append(out, c)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

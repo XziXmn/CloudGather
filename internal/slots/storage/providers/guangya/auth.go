@@ -51,14 +51,18 @@ func normalizePhoneE164(phone string) string {
 	return p
 }
 
+var sharedGuangyaAuthClient = storage.NewHTTPClient(20)
+
 func newTempAccountDriver(extra map[string]string) *Driver {
 	cfgExtra := make(map[string]any, len(extra))
 	for k, v := range extra {
 		cfgExtra[k] = v
 	}
 	return New(storage.DriverConfig{
-		DriverType: "guangya",
-		Extra:      cfgExtra,
+		DriverType:   "guangya",
+		HTTPClient:   sharedGuangyaAuthClient,
+		StreamClient: sharedGuangyaAuthClient,
+		Extra:        cfgExtra,
 	})
 }
 
@@ -78,7 +82,7 @@ func (a *authProvider) postAccount(ctx context.Context, d *Driver, endpoint stri
 	if err != nil {
 		return 0, nil, storage.SanitizeNetErr(err)
 	}
-	defer resp.Body.Close()
+	defer storage.DrainAndClose(resp.Body)
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return resp.StatusCode, nil, err

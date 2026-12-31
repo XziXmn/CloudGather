@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -88,11 +89,15 @@ func (m *StrmProtectionManager) load() {
 }
 
 func (m *StrmProtectionManager) save() error {
-	if err := os.MkdirAll(m.TargetDir, 0o755); err != nil {
+	return m.saveWithMap(m.Protected)
+}
+
+func (m *StrmProtectionManager) saveWithMap(prot map[string]int) error {
+	if err := os.MkdirAll(filepath.Dir(m.StateFile), 0o755); err != nil {
 		return err
 	}
 	payload, err := json.MarshalIndent(protectionState{
-		Protected:      m.Protected,
+		Protected:      prot,
 		Threshold:      m.Threshold,
 		GraceScans:     m.GraceScans,
 		MaxDeleteRatio: m.MaxDeleteRatio,
@@ -100,11 +105,31 @@ func (m *StrmProtectionManager) save() error {
 	if err != nil {
 		return err
 	}
-	tmp := m.StateFile + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+	tmpF, err := os.CreateTemp(filepath.Dir(m.StateFile), ".cirro-protect-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.StateFile)
+	tmp := tmpF.Name()
+	if _, err := tmpF.Write(payload); err != nil {
+		_ = tmpF.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpF.Sync(); err != nil {
+		_ = tmpF.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpF.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, 0o644)
+	if err := os.Rename(tmp, m.StateFile); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (m *StrmProtectionManager) toRel(p string) string {
@@ -141,7 +166,12 @@ func (m *StrmProtectionManager) ProcessScoped(toDelete, present []string, totalE
 			return true
 		}
 		cleanRel := strings.Trim(filepath.ToSlash(rel), "/")
-		return cleanRel == scope || strings.HasPrefix(cleanRel, scope+"/")
+		cmpScope, cmpRel := scope, cleanRel
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+			cmpScope = strings.ToLower(cmpScope)
+			cmpRel = strings.ToLower(cmpRel)
+		}
+		return cmpRel == cmpScope || strings.HasPrefix(cmpRel, cmpScope+"/")
 	}
 
 	presentSet := make(map[string]bool, len(present))
@@ -183,9 +213,9 @@ func (m *StrmProtectionManager) ProcessScoped(toDelete, present []string, totalE
 	if baseTotal > 0 {
 		ratio = float64(len(toDelete)) / float64(baseTotal)
 	}
-	// If MinFileCount is explicitly configured, skip ratio protection for tiny FULL-library scans,
-	// EXCEPT when running a partial subpath scope, deleting 100% of files, or wiping >50% (>=3 files) at once.
-	if scope == "" && m.MinFileCount > 0 && baseTotal < m.MinFileCount && len(toDelete) < baseTotal && !(ratio > 0.5 && len(toDelete) >= 3) {
+	// If MinFileCount is explicitly configured, skip ratio protection only for tiny FULL-library
+	// deletions (<=2 items or within MaxDeleteRatio), never allowing partial subpath wipes or 100%/large wipes.
+	if scope == "" && m.MinFileCount > 0 && baseTotal < m.MinFileCount && len(toDelete) < baseTotal && (len(toDelete) <= 2 || (m.MaxDeleteRatio > 0 && ratio <= m.MaxDeleteRatio)) {
 		released := false
 		for _, p := range toDelete {
 			rel := m.toRel(p)
@@ -219,22 +249,27 @@ func (m *StrmProtectionManager) ProcessScoped(toDelete, present []string, totalE
 		return append([]string{}, toDelete...), len(m.Protected), returnedCount
 	}
 
-	// 3. Protection engaged: increment confirmation count and release only those meeting graceScans within scope.
+	// 3. Protection engaged: mutate a clone and persist atomically before committing in-memory state.
+	nextProtected := make(map[string]int, len(m.Protected)+len(toDelete))
+	for k, v := range m.Protected {
+		nextProtected[k] = v
+	}
 	for _, p := range toDelete {
 		rel := m.toRel(p)
-		m.Protected[rel]++
+		nextProtected[rel]++
 	}
 	approved = make([]string, 0)
-	for rel, cnt := range m.Protected {
+	for rel, cnt := range nextProtected {
 		if cnt >= m.GraceScans && inScope(rel) {
 			approved = append(approved, m.toAbs(rel))
-			delete(m.Protected, rel)
+			delete(nextProtected, rel)
 		}
 	}
-	if err := m.save(); err != nil {
-		// Fail-closed: if grace-run counters cannot be persisted, do not release deletions.
+	if err := m.saveWithMap(nextProtected); err != nil {
+		// Fail-closed: if grace-run counters cannot be persisted, do not release deletions or mutate memory.
 		return nil, len(m.Protected), returnedCount
 	}
+	m.Protected = nextProtected
 	return approved, len(m.Protected), returnedCount
 }
 

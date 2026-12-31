@@ -204,7 +204,7 @@ func doubanGET(ctx context.Context, proxyURL, targetURL, ua, referer string) ([]
 		if err != nil {
 			return nil, 0, err
 		}
-		defer drainAndCloseMeta(resp.Body)
+		defer drainAndClose(resp.Body)
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		return body, resp.StatusCode, rerr
 	}
@@ -553,10 +553,87 @@ func IdentifyAllSources(ctx context.Context, db *store.DB, sys store.SystemSetti
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	hasTMDB := strings.TrimSpace(sys.TmdbAPIKey) != ""
-	cacheKey := fmt.Sprintf("all|%s|%s|%s|%s|%t", strings.ToLower(strings.TrimSpace(mediaType)), strings.ToLower(q), strings.TrimSpace(year), strings.ToLower(lang), hasTMDB)
+	opts := MetaRuntimeFromCtx(ctx)
+	doubanEnabled := true
+	tmdbEnabled := true
+	bangumiEnabled := true
+	if opts.MetaSourcesApplied {
+		doubanEnabled = opts.DoubanEnabled
+		tmdbEnabled = opts.TMDBEnabled
+		bangumiEnabled = opts.BangumiEnabled
+	}
+	hasTMDB := tmdbEnabled && strings.TrimSpace(sys.TmdbAPIKey) != ""
+	wantBangumi := bangumiEnabled && !strings.EqualFold(mediaType, "movie")
+	if !doubanEnabled && !hasTMDB && !wantBangumi {
+		return []MediaIdentifyResult{}, nil
+	}
+	cacheKey := fmt.Sprintf(
+		"all|%s|%s|%s|%s|%t|%t|%t|%t|%s",
+		strings.ToLower(strings.TrimSpace(mediaType)),
+		strings.ToLower(q),
+		strings.TrimSpace(year),
+		strings.ToLower(lang),
+		hasTMDB,
+		doubanEnabled,
+		tmdbEnabled,
+		bangumiEnabled,
+		opts.TMDBAPIBase,
+	)
 	if cached, ok := getIdentifyCache(cacheKey); ok {
 		return cached, nil
+	}
+	out, truncatedByGrace, err := identifyAllSourcesOnce(ctx, sys, opts, mediaType, q, year, lang)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 && opts.AIScrapeEnabled && strings.TrimSpace(opts.AIBaseURL) != "" && strings.TrimSpace(opts.AIAPIKey) != "" {
+		if hint, ok := IdentifyMediaWithAI(ctx, db, opts, q, q, mediaType); ok {
+			aiQ := strings.TrimSpace(hint.Title)
+			if aiQ == "" {
+				aiQ = strings.TrimSpace(hint.OriginalTitle)
+			}
+			aiYear := strings.TrimSpace(hint.Year)
+			if aiYear == "" {
+				aiYear = strings.TrimSpace(year)
+			}
+			if aiQ != "" && (!strings.EqualFold(aiQ, q) || aiYear != strings.TrimSpace(year)) {
+				if retryOut, retryTrunc, retryErr := identifyAllSourcesOnce(ctx, sys, opts, mediaType, aiQ, aiYear, lang); retryErr == nil && len(retryOut) > 0 {
+					out = retryOut
+					truncatedByGrace = retryTrunc
+				} else if aiYear != "" {
+					if retryOut2, retryTrunc2, retryErr2 := identifyAllSourcesOnce(ctx, sys, opts, mediaType, aiQ, "", lang); retryErr2 == nil && len(retryOut2) > 0 {
+						out = retryOut2
+						truncatedByGrace = retryTrunc2
+					}
+				}
+			}
+		}
+	}
+	if len(out) > 0 && !truncatedByGrace {
+		setIdentifyCache(cacheKey, out)
+	}
+	return out, nil
+}
+
+func identifyAllSourcesOnce(ctx context.Context, sys store.SystemSettings, opts MetaRuntimeOptions, mediaType, q, year, lang string) ([]MediaIdentifyResult, bool, error) {
+	doubanEnabled := true
+	tmdbEnabled := true
+	bangumiEnabled := true
+	doubanProxy := sys.ProxyURL
+	tmdbProxy := sys.ProxyURL
+	bangumiProxy := sys.ProxyURL
+	if opts.MetaSourcesApplied {
+		doubanEnabled = opts.DoubanEnabled
+		tmdbEnabled = opts.TMDBEnabled
+		bangumiEnabled = opts.BangumiEnabled
+		doubanProxy = opts.DoubanProxyURL
+		tmdbProxy = opts.TMDBProxyURL
+		bangumiProxy = opts.BangumiProxyURL
+	}
+	hasTMDB := tmdbEnabled && strings.TrimSpace(sys.TmdbAPIKey) != ""
+	wantBangumi := bangumiEnabled && !strings.EqualFold(mediaType, "movie")
+	if !doubanEnabled && !hasTMDB && !wantBangumi {
+		return []MediaIdentifyResult{}, false, nil
 	}
 
 	type srcResult struct {
@@ -568,28 +645,32 @@ func IdentifyAllSources(ctx context.Context, db *store.DB, sys store.SystemSetti
 	subCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	total := 1
+	total := 0
+	if doubanEnabled {
+		total++
+	}
 	if hasTMDB {
 		total++
 	}
-	wantBangumi := !strings.EqualFold(mediaType, "movie")
 	if wantBangumi {
 		total++
 	}
 	ch := make(chan srcResult, total)
 
-	go func() {
-		dCtx, dCancel := context.WithTimeout(subCtx, 4500*time.Millisecond)
-		defer dCancel()
-		items, err := IdentifyDouban(dCtx, sys.ProxyURL, mediaType, q, year)
-		ch <- srcResult{source: "douban", items: items, err: err}
-	}()
+	if doubanEnabled {
+		go func() {
+			dCtx, dCancel := context.WithTimeout(subCtx, 4500*time.Millisecond)
+			defer dCancel()
+			items, err := IdentifyDouban(dCtx, doubanProxy, mediaType, q, year)
+			ch <- srcResult{source: "douban", items: items, err: err}
+		}()
+	}
 
 	if hasTMDB {
 		go func() {
 			tCtx, tCancel := context.WithTimeout(subCtx, 3500*time.Millisecond)
 			defer tCancel()
-			items, err := IdentifyTMDB(tCtx, sys.TmdbAPIKey, lang, sys.ProxyURL, mediaType, q, year)
+			items, err := IdentifyTMDB(tCtx, sys.TmdbAPIKey, lang, tmdbProxy, mediaType, q, year)
 			ch <- srcResult{source: "tmdb", items: items, err: err}
 		}()
 	}
@@ -598,7 +679,7 @@ func IdentifyAllSources(ctx context.Context, db *store.DB, sys store.SystemSetti
 		go func() {
 			bCtx, bCancel := context.WithTimeout(subCtx, 2500*time.Millisecond)
 			defer bCancel()
-			items, err := IdentifyBangumiSmart(bCtx, sys.BangumiToken, sys.ProxyURL, q)
+			items, err := IdentifyBangumiSmart(bCtx, sys.BangumiToken, bangumiProxy, q)
 			ch <- srcResult{source: "bangumi", items: items, err: err}
 		}()
 	}
@@ -715,10 +796,13 @@ waitLoop:
 	appendOrMerge(bangumiRes)
 
 	if len(out) == 0 {
-		totalStarted := 1 // douban always runs
+		totalStarted := 0
 		errCount := 0
-		if doubanErr != nil {
-			errCount++
+		if doubanEnabled {
+			totalStarted++
+			if doubanErr != nil {
+				errCount++
+			}
 		}
 		if hasTMDB {
 			totalStarted++
@@ -732,17 +816,17 @@ waitLoop:
 				errCount++
 			}
 		}
-		if errCount == totalStarted {
-			if doubanErr != nil {
-				return nil, doubanErr
+		if totalStarted > 0 && errCount == totalStarted {
+			if doubanEnabled && doubanErr != nil {
+				return nil, false, doubanErr
 			}
-			if tmdbErr != nil {
-				return nil, tmdbErr
+			if hasTMDB && tmdbErr != nil {
+				return nil, false, tmdbErr
 			}
-			return nil, bangumiErr
+			if wantBangumi && bangumiErr != nil {
+				return nil, false, bangumiErr
+			}
 		}
-	} else if !truncatedByGrace {
-		setIdentifyCache(cacheKey, out)
 	}
-	return out, nil
+	return out, truncatedByGrace, nil
 }

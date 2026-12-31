@@ -8,12 +8,12 @@ import (
 	"time"
 )
 
-// Subscription represents one tracked TV/anime/variety/movie subscription.
+// Subscription represents one tracked TV/anime/variety/movie/adult/other/custom_* subscription.
 type Subscription struct {
 	ID                   string   `json:"id"`
 	Title                string   `json:"title"`
 	Aliases              []string `json:"aliases"`
-	MediaType            string   `json:"mediaType"` // tv|anime|variety|movie
+	MediaType            string   `json:"mediaType"` // tv|anime|variety|movie|adult|other|custom_*
 	Year                 int      `json:"year"`
 	SeasonNum            int      `json:"seasonNum"`
 	TMDBID               int      `json:"tmdbId"`
@@ -106,7 +106,7 @@ type SubscriptionEpisode struct {
 type FilterRuleGroup struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
-	MediaType        string `json:"mediaType"` // ''|movie|tv|anime|variety
+	MediaType        string `json:"mediaType"` // ''|movie|tv|anime|variety|adult|other|custom_*
 	Category         string `json:"category"`
 	RuleString       string `json:"ruleString"`
 	IsDefaultSub     bool   `json:"isDefaultSub"`
@@ -152,6 +152,7 @@ type SubscriptionHistory struct {
 
 // DefaultSubscribeConfig defines field-level defaults applied when creating a subscription of a given mediaType.
 type DefaultSubscribeConfig struct {
+	Label               string   `json:"label,omitempty"`
 	PrimaryStorageID    string   `json:"primaryStorageId"`
 	PrimaryDstPath      string   `json:"primaryDstPath"`
 	SecondaryStorageID  string   `json:"secondaryStorageId"`
@@ -328,7 +329,7 @@ func (d *DB) ListDueSubscriptions(nowISO string) ([]Subscription, error) {
 }
 
 func (d *DB) GetSubscription(id string) (Subscription, error) {
-	row := d.sql.QueryRow(`SELECT `+subSelectCols+` FROM subscriptions WHERE id=?`, id)
+	row := d.conn().QueryRow(`SELECT `+subSelectCols+` FROM subscriptions WHERE id=?`, id)
 	return scanSubscription(row)
 }
 
@@ -407,7 +408,7 @@ func (d *DB) SaveSubscription(s Subscription) (Subscription, error) {
 	if s.BestVersionFull {
 		fullInt = 1
 	}
-	_, err := d.sql.Exec(`INSERT INTO subscriptions(`+subSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := d.conn().Exec(`INSERT INTO subscriptions(`+subSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, aliases_json=excluded.aliases_json, media_type=excluded.media_type,
 			year=excluded.year, season_num=excluded.season_num, tmdb_id=excluded.tmdb_id, bgm_id=excluded.bgm_id, douban_id=excluded.douban_id, imdb_id=excluded.imdb_id,
@@ -478,6 +479,33 @@ func (d *DB) DeleteSubscription(id string) error {
 
 /* ---------------- Sources ---------------- */
 
+// RestoreDeletedSubscription atomically restores a deleted subscription alongside its sources and episodes.
+func (d *DB) RestoreDeletedSubscription(sub Subscription, sources []SubscriptionSource, episodes []SubscriptionEpisode) (Subscription, error) {
+	var saved Subscription
+	err := d.withTx(func(txd *DB) error {
+		var serr error
+		saved, serr = txd.SaveSubscription(sub)
+		if serr != nil {
+			return serr
+		}
+		for _, src := range sources {
+			if _, uerr := txd.UpsertSubscriptionSource(src); uerr != nil {
+				return fmt.Errorf("source %s: %w", src.ID, uerr)
+			}
+		}
+		for _, ep := range episodes {
+			if eerr := txd.UpsertSubscriptionEpisode(ep); eerr != nil {
+				return fmt.Errorf("episode S%dE%d: %w", ep.SeasonNum, ep.EpisodeNum, eerr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Subscription{}, err
+	}
+	return saved, nil
+}
+
 func (d *DB) ListSubscriptionSources(subID string) ([]SubscriptionSource, error) {
 	rows, err := d.sql.Query(`SELECT id,subscription_id,source_type,source_url,pass_code,label,snapshot_json,status,fail_count,last_checked_at,last_new_item_at,last_error,created_at,updated_at
 		FROM subscription_sources WHERE subscription_id=? ORDER BY created_at ASC`, subID)
@@ -511,7 +539,7 @@ func (d *DB) UpsertSubscriptionSource(s SubscriptionSource) (SubscriptionSource,
 		s.CreatedAt = now
 	}
 	s.UpdatedAt = now
-	_, err := d.sql.Exec(`INSERT INTO subscription_sources(id,subscription_id,source_type,source_url,pass_code,label,snapshot_json,status,fail_count,last_checked_at,last_new_item_at,last_error,created_at,updated_at)
+	_, err := d.conn().Exec(`INSERT INTO subscription_sources(id,subscription_id,source_type,source_url,pass_code,label,snapshot_json,status,fail_count,last_checked_at,last_new_item_at,last_error,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(subscription_id, source_type, source_url) DO UPDATE SET
 			pass_code=CASE WHEN excluded.pass_code!='' THEN excluded.pass_code ELSE subscription_sources.pass_code END,
@@ -584,7 +612,7 @@ func (d *DB) UpsertSubscriptionEpisode(e SubscriptionEpisode) error {
 	if e.HasZhSub {
 		zhInt = 1
 	}
-	_, err := d.sql.Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
+	_, err := d.conn().Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
 			title=CASE WHEN excluded.title!='' THEN excluded.title ELSE subscription_episodes.title END,
@@ -612,7 +640,7 @@ func (d *DB) MarkEpisodeVerifiedWithPriority(subID string, seasonNum, epNum int,
 		priority = 100
 	}
 	now := nowISO()
-	_, err := d.sql.Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
+	_, err := d.conn().Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
 		VALUES(?,?,?,?,'','','verified',?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
 			status='verified',
@@ -785,9 +813,14 @@ func (d *DB) ResetSubscriptionProgress(id string) error {
 }
 
 func (d *DB) SetEpisodeStatus(subID string, seasonNum, epNum int, status string) error {
+	id := fmt.Sprintf("ep_%s_%d_%d", subID, seasonNum, epNum)
 	_, err := d.sql.Exec(
-		`UPDATE subscription_episodes SET status=?, updated_at=? WHERE subscription_id=? AND season_num=? AND episode_num=? AND status!='verified'`,
-		status, nowISO(), subID, seasonNum, epNum,
+		`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
+		 VALUES(?,?,?,?,'','',?,'','','',0,9,0,0,'',?)
+		 ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
+		 status=CASE WHEN subscription_episodes.status='verified' THEN subscription_episodes.status ELSE excluded.status END,
+		 updated_at=excluded.updated_at`,
+		id, subID, seasonNum, epNum, status, nowISO(),
 	)
 	return err
 }
@@ -863,23 +896,52 @@ func (d *DB) UpsertSubscriptionCandidate(c SubscriptionCandidate) (SubscriptionC
 	if c.HasZhSub {
 		zhInt = 1
 	}
-	res, err := d.sql.Exec(`INSERT OR IGNORE INTO subscription_candidates(`+candSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		c.ID, c.SubscriptionID, c.Fingerprint, c.Origin, c.OriginRef, c.Kind,
-		c.Title, c.URL, c.PassCode, c.InfoHash, string(fidsRaw), string(epsRaw), zhInt,
-		c.QualityRank, c.SizeBytes, c.Seeds, c.ActivityLabel, c.Confidence, c.Score,
-		c.Status, c.DecisionNote, string(metaRaw), c.CreatedAt, c.UpdatedAt,
-	)
+	var outCand SubscriptionCandidate
+	var outInserted bool
+	err := d.withTx(func(txd *DB) error {
+		conn := txd.conn()
+		res, err := conn.Exec(`INSERT OR IGNORE INTO subscription_candidates(`+candSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			c.ID, c.SubscriptionID, c.Fingerprint, c.Origin, c.OriginRef, c.Kind,
+			c.Title, c.URL, c.PassCode, c.InfoHash, string(fidsRaw), string(epsRaw), zhInt,
+			c.QualityRank, c.SizeBytes, c.Seeds, c.ActivityLabel, c.Confidence, c.Score,
+			c.Status, c.DecisionNote, string(metaRaw), c.CreatedAt, c.UpdatedAt,
+		)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			existing, gerr := scanCandidate(conn.QueryRow(`SELECT `+candSelectCols+` FROM subscription_candidates WHERE subscription_id=? AND fingerprint=?`, c.SubscriptionID, c.Fingerprint))
+			if gerr == nil {
+				// When a previously failed candidate is re-submitted after cooldown, reset it to the new status
+				// and refresh updated_at so it re-enters review instead of staying stuck on failed forever.
+				if existing.Status == "failed" && c.Status != "" && c.Status != "failed" {
+					if ures, uerr := conn.Exec(
+						`UPDATE subscription_candidates SET status=?, decision_note=?, confidence=?, score=?, quality_rank=?, size_bytes=?, seeds=?, activity_label=?, episodes_json=?, has_zh_sub=?, raw_meta_json=?, updated_at=? WHERE id=? AND status='failed'`,
+						c.Status, c.DecisionNote, c.Confidence, c.Score, c.QualityRank, c.SizeBytes, c.Seeds, c.ActivityLabel, string(epsRaw), zhInt, string(metaRaw), now, existing.ID,
+					); uerr == nil {
+						if n, _ := ures.RowsAffected(); n > 0 {
+							if updated, uget := scanCandidate(conn.QueryRow(`SELECT `+candSelectCols+` FROM subscription_candidates WHERE id=?`, existing.ID)); uget == nil {
+								outCand = updated
+								outInserted = true
+								return nil
+							}
+						}
+					}
+				}
+				outCand = existing
+				outInserted = false
+				return nil
+			}
+		}
+		outCand = c
+		outInserted = affected > 0
+		return nil
+	})
 	if err != nil {
 		return SubscriptionCandidate{}, false, err
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		existing, gerr := scanCandidate(d.sql.QueryRow(`SELECT `+candSelectCols+` FROM subscription_candidates WHERE subscription_id=? AND fingerprint=?`, c.SubscriptionID, c.Fingerprint))
-		if gerr == nil {
-			return existing, false, nil
-		}
-	}
-	return c, affected > 0, nil
+	return outCand, outInserted, nil
 }
 
 func (d *DB) UpdateCandidateDecision(id, status, note string) error {
@@ -901,10 +963,6 @@ func scanOfflineJob(sc interface{ Scan(dest ...any) error }) (SubscriptionOfflin
 }
 
 const offlineSelectCols = `id,subscription_id,candidate_id,storage_id,provider,remote_task_id,magnet_url,target_dir,episodes_json,status,progress,last_error,created_at,updated_at`
-
-func (d *DB) ListOfflineJobs(limit int) ([]SubscriptionOfflineJob, error) {
-	return d.ListOfflineJobsBySubscription("", limit)
-}
 
 func (d *DB) ListOfflineJobsBySubscription(subID string, limit int) ([]SubscriptionOfflineJob, error) {
 	if limit <= 0 {
@@ -1560,13 +1618,15 @@ func (d *DB) GetDefaultSubscribeConfigs() (map[string]DefaultSubscribeConfig, er
 }
 
 func (d *DB) SaveDefaultSubscribeConfigs(cfgs map[string]DefaultSubscribeConfig) error {
-	sys, err := d.GetSystemSettings()
-	if err != nil {
-		return err
-	}
-	if cfgs == nil {
-		cfgs = map[string]DefaultSubscribeConfig{}
-	}
-	sys.DefaultSubscribeConfigs = cfgs
-	return d.SaveSystemSettings(sys)
+	return d.withTx(func(txd *DB) error {
+		sys, err := txd.GetSystemSettings()
+		if err != nil {
+			return err
+		}
+		if cfgs == nil {
+			cfgs = map[string]DefaultSubscribeConfig{}
+		}
+		sys.DefaultSubscribeConfigs = cfgs
+		return txd.SaveSystemSettings(sys)
+	})
 }

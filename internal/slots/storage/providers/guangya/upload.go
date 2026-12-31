@@ -147,7 +147,11 @@ func (g *Driver) ossDo(ctx context.Context, method, baseURL string, tok uploadTo
 	if body != nil {
 		req.ContentLength = int64(len(body))
 	}
-	return g.streamClient.Do(req)
+	resp, err := g.streamClient.Do(req)
+	if err != nil {
+		return nil, storage.SanitizeNetErr(err)
+	}
+	return resp, nil
 }
 
 func calcGuangyaPartSize(fileSize int64) int64 {
@@ -201,8 +205,7 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 		if err != nil {
 			return err
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
+		storage.DrainAndClose(resp.Body)
 		if resp.StatusCode >= 300 {
 			return fmt.Errorf("光鸭 OSS 空文件上传失败（HTTP %d）", resp.StatusCode)
 		}
@@ -217,7 +220,7 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 		return err
 	}
 	initBody, _ := io.ReadAll(io.LimitReader(initResp.Body, 1<<20))
-	_ = initResp.Body.Close()
+	storage.DrainAndClose(initResp.Body)
 	if initResp.StatusCode >= 300 {
 		return fmt.Errorf("光鸭初始化 OSS 分片上传失败（HTTP %d）", initResp.StatusCode)
 	}
@@ -271,8 +274,7 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 				if err != nil {
 					lastErr = err
 				} else {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-					_ = resp.Body.Close()
+					storage.DrainAndClose(resp.Body)
 					if resp.StatusCode >= 300 {
 						lastErr = fmt.Errorf("光鸭 OSS 分片 %d 上传失败（HTTP %d）", partNum, resp.StatusCode)
 						if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden {
@@ -387,16 +389,88 @@ func (g *Driver) waitUploadFileID(ctx context.Context, taskID string) (string, e
 	return "", fmt.Errorf("等待光鸭上传任务完成超时（taskId=%s）", taskID)
 }
 
-type ctxReaderGY struct {
-	ctx context.Context
-	r   io.Reader
+type countingReader struct {
+	r io.Reader
+	n *int64
 }
 
-func (c ctxReaderGY) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
+func (c *countingReader) Read(p []byte) (int, error) {
+	nr, err := c.r.Read(p)
+	if nr > 0 {
+		*c.n += int64(nr)
 	}
-	return c.r.Read(p)
+	return nr, err
+}
+
+// replaceOldAndRename deletes oldFileID, waits for completion, and renames the newly uploaded
+// temp file back to fileName (falling back to sanitized name on sensitive filename rejection).
+func (g *Driver) replaceOldAndRename(ctx context.Context, fid, oldFileID, uploadName, fileName, cleanRel, parentFull string) (string, string, error) {
+	outName := fileName
+	outPath := cleanRel
+	cleanupTempFile := func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = g.postAPI(cctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+			"fileIds": []string{fid},
+		}, nil)
+	}
+	var delOut struct {
+		Data struct {
+			TaskID string `json:"taskId"`
+		} `json:"data"`
+	}
+	var delCode int
+	if err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+		"fileIds": []string{oldFileID},
+	}, &delOut, &delCode, false); err != nil {
+		if ctx.Err() == nil && delCode != 0 {
+			cleanupTempFile()
+		}
+		return "", "", fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
+	}
+	if err := g.waitTaskDone(ctx, delOut.Data.TaskID); err != nil {
+		if errors.Is(err, errGuangyaTaskFailed) {
+			cleanupTempFile()
+		}
+		return "", "", fmt.Errorf("新文件已上传为临时名 %s，但等待旧文件删除完成失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
+	}
+	// Once the old file has been removed, always invalidate parent cache regardless of rename outcome.
+	defer g.invalidateCachePrefix(parentFull)
+	var renErr error
+	renBackoffs := []time.Duration{300 * time.Millisecond, 800 * time.Millisecond}
+	for attempt := 0; attempt <= len(renBackoffs); attempt++ {
+		renErr = g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
+			"fileId":  fid,
+			"newName": fileName,
+		}, nil)
+		if renErr == nil || errors.Is(renErr, storage.ErrSensitiveFilename) {
+			break
+		}
+		if attempt < len(renBackoffs) {
+			if werr := storage.WaitContext(ctx, renBackoffs[attempt]); werr != nil {
+				return "", "", fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, werr)
+			}
+		}
+	}
+	if renErr != nil {
+		if errors.Is(renErr, storage.ErrSensitiveFilename) {
+			safeName := SanitizeSensitiveName(fileName)
+			if safeName != "" && safeName != fileName {
+				if serr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
+					"fileId":  fid,
+					"newName": safeName,
+				}, nil); serr == nil {
+					outName = safeName
+					outPath = path.Clean(path.Join(path.Dir(cleanRel), safeName))
+					renErr = nil
+				}
+			}
+		}
+	}
+	if renErr != nil {
+		return "", "", fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, renErr)
+	}
+	return outName, outPath, nil
 }
 
 // fullWriteStream always attempts zero-traffic instant upload (MD5/GCID) first.
@@ -422,7 +496,14 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	var oldFileID string
 	var existingEntry *storage.Entry
 	uploadName := fileName
-	if existing, serr := g.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+	existing, serr := g.Stat(ctx, cleanRel)
+	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return storage.Entry{}, serr
+	}
+	if serr == nil && existing.IsDir {
+		return storage.Entry{}, fmt.Errorf("目标路径已是目录，无法覆盖写入文件：%s", cleanRel)
+	}
+	if serr == nil && existing.FileID != "" && !existing.IsDir {
 		if !overwrite {
 			return existing, nil
 		}
@@ -436,41 +517,67 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 
 	var file *os.File
 	var written int64
+	var md5Hex, gcidHex string
 	if f, ok := r.(*os.File); ok {
-		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
-			if fi, ferr := f.Stat(); ferr == nil {
+		if pos, serr := f.Seek(0, io.SeekCurrent); serr == nil && pos == 0 {
+			if fi, ferr := f.Stat(); ferr == nil && fi.Mode().IsRegular() {
 				file = f
 				written = fi.Size()
 			}
 		}
 	}
 	if file == nil {
-		tmp, err := os.CreateTemp("", "cirro-gy-up-*")
-		if err != nil {
-			return storage.Entry{}, err
-		}
-		tmpPath := tmp.Name()
-		defer func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}()
+		if !g.allowUpload {
+			// Zero-disk rapid-probe path when real uploads are disabled.
+			if size > 0 {
+				var count int64
+				counting := &countingReader{r: storage.NewContextReader(ctx, r), n: &count}
+				mHex, gHex, herr := storage.CalculateFileHashesContext(ctx, counting, size)
+				if herr != nil {
+					return storage.Entry{}, herr
+				}
+				md5Hex = mHex
+				gcidHex = gHex
+				written = count
+			} else {
+				h := md5.New()
+				n, cerr := io.Copy(h, storage.NewContextReader(ctx, r))
+				if cerr != nil {
+					return storage.Entry{}, cerr
+				}
+				md5Hex = hex.EncodeToString(h.Sum(nil))
+				written = n
+			}
+		} else {
+			tmp, err := os.CreateTemp("", "cirro-gy-up-*")
+			if err != nil {
+				return storage.Entry{}, err
+			}
+			tmpPath := tmp.Name()
+			defer func() {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+			}()
 
-		n, err := io.Copy(tmp, ctxReaderGY{ctx: ctx, r: r})
-		if err != nil {
-			return storage.Entry{}, err
+			n, err := io.Copy(tmp, storage.NewContextReader(ctx, r))
+			if err != nil {
+				return storage.Entry{}, err
+			}
+			written = n
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				return storage.Entry{}, err
+			}
+			file = tmp
 		}
-		written = n
-		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			return storage.Entry{}, err
-		}
-		file = tmp
 	}
 	if size <= 0 {
 		size = written
 	}
-	md5Hex, gcidHex, err := storage.CalculateFileHashesContext(ctx, file, written)
-	if err != nil {
-		return storage.Entry{}, err
+	if file != nil {
+		md5Hex, gcidHex, err = storage.CalculateFileHashesContext(ctx, file, written)
+		if err != nil {
+			return storage.Entry{}, err
+		}
 	}
 	if existingEntry != nil && existingEntry.SizeByte == written && existingEntry.Hash != "" &&
 		(strings.EqualFold(existingEntry.Hash, md5Hex) || (gcidHex != "" && strings.EqualFold(existingEntry.Hash, gcidHex))) {
@@ -485,72 +592,10 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		outName := fileName
 		outPath := cleanRel
 		if oldFileID != "" && fid != oldFileID {
-			cleanupTempFile := func() {
-				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = g.postAPI(cctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
-					"fileIds": []string{fid},
-				}, nil)
-			}
-			var delOut struct {
-				Data struct {
-					TaskID string `json:"taskId"`
-				} `json:"data"`
-			}
-			var delCode int
-			if err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
-				"fileIds": []string{oldFileID},
-			}, &delOut, &delCode, false); err != nil {
-				if ctx.Err() == nil && delCode != 0 {
-					cleanupTempFile()
-				}
-				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但删除旧文件失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
-			}
-			if err := g.waitTaskDone(ctx, delOut.Data.TaskID); err != nil {
-				if errors.Is(err, errGuangyaTaskFailed) {
-					cleanupTempFile()
-				}
-				return storage.Entry{}, fmt.Errorf("新文件已上传为临时名 %s，但等待旧文件删除完成失败（不确定状态时已保留临时文件防数据丢失）：%w", uploadName, err)
-			}
-			// Once the old file has been removed, always invalidate parent cache regardless of rename outcome.
-			defer g.invalidateCachePrefix(parentFull)
-			var renErr error
-			renBackoffs := []time.Duration{300 * time.Millisecond, 800 * time.Millisecond}
-			for attempt := 0; attempt <= len(renBackoffs); attempt++ {
-				renErr = g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
-					"fileId":  fid,
-					"newName": fileName,
-				}, nil)
-				if renErr == nil || errors.Is(renErr, storage.ErrSensitiveFilename) {
-					break
-				}
-				if attempt < len(renBackoffs) {
-					t := time.NewTimer(renBackoffs[attempt])
-					select {
-					case <-ctx.Done():
-						t.Stop()
-						return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, ctx.Err())
-					case <-t.C:
-					}
-				}
-			}
-			if renErr != nil {
-				if errors.Is(renErr, storage.ErrSensitiveFilename) {
-					safeName := SanitizeSensitiveName(fileName)
-					if safeName != "" && safeName != fileName {
-						if serr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/rename", map[string]any{
-							"fileId":  fid,
-							"newName": safeName,
-						}, nil); serr == nil {
-							outName = safeName
-							outPath = path.Clean(path.Join(path.Dir(cleanRel), safeName))
-							renErr = nil
-						}
-					}
-				}
-			}
-			if renErr != nil {
-				return storage.Entry{}, fmt.Errorf("旧文件已移除，但新文件 %s 改回原名失败：%w", uploadName, renErr)
+			var rerr error
+			outName, outPath, rerr = g.replaceOldAndRename(ctx, fid, oldFileID, uploadName, fileName, cleanRel, parentFull)
+			if rerr != nil {
+				return storage.Entry{}, rerr
 			}
 		} else {
 			g.invalidateCachePrefix(parentFull)

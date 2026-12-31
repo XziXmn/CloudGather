@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -109,19 +110,24 @@ type Server struct {
 	loginMu        sync.Mutex
 	loginFails     map[string]loginFailState
 	loginVerifySem chan struct{}
+	whFailMu       sync.Mutex
+	whFails        map[string][]time.Time
 
-	mwMu            sync.Mutex
-	settingsMu      sync.Mutex
-	msMu            sync.Mutex
-	restoreMu       sync.Mutex
-	restoring       atomic.Bool
+	mwMu              sync.Mutex
+	settingsMu        sync.Mutex
+	msMu              sync.Mutex
+	rewriteMu         sync.Mutex
+	restoreMu         sync.Mutex
+	restoring         atomic.Bool
 	posterClientMu    sync.Mutex
 	posterClients     map[string]*http.Client
 	posterClientOrder []string
-	posterCacheMu   sync.Mutex
-	posterCache     map[string]*list.Element
-	posterCacheList *list.List
-	posterCacheSz   int
+	posterCacheMu     sync.Mutex
+	posterCache       map[string]*list.Element
+	posterCacheList   *list.List
+	posterCacheSz     int
+	posterFlightMu    sync.Mutex
+	posterFlight      map[string]*posterFlightCall
 
 	fsListMu          sync.RWMutex
 	fsListGlobalEpoch uint64
@@ -151,22 +157,32 @@ func (s *Server) BeginShutdown() {
 
 // NewServer wires every subsystem together cleanly.
 func NewServer(db *store.DB, dataDir string, webFS fs.FS) *Server {
+	return NewServerWithOptions(db, dataDir, webFS, false)
+}
+
+// NewServerWithOptions wires every subsystem; headless=true skips MediaWarp cache side effects
+// for CLI, doctor, and MCP stdio companion processes.
+func NewServerWithOptions(db *store.DB, dataDir string, webFS fs.FS, headless bool) *Server {
 	s := &Server{
-		DB:         db,
-		Bus:        bus.NewRegistry(db),
-		MediaWarp:  mediawarp.NewService(db),
-		AuthSess:   storage.NewAuthSessionManager(),
-		DataDir:    dataDir,
-		WebFS:      webFS,
-		sseSubs:    make(map[*sseSubscriber]struct{}),
-		shutdownCh: make(chan struct{}),
+		DB:             db,
+		Bus:            bus.NewRegistry(db),
+		MediaWarp:      mediawarp.NewService(db),
+		AuthSess:       storage.NewAuthSessionManager(),
+		DataDir:        dataDir,
+		WebFS:          webFS,
+		Headless:       headless,
+		sseSubs:        make(map[*sseSubscriber]struct{}),
+		shutdownCh:     make(chan struct{}),
 		sessions:       make(map[string]time.Time),
 		loginFails:     make(map[string]loginFailState),
+		whFails:        make(map[string][]time.Time),
 		loginVerifySem: make(chan struct{}, 4),
 	}
 	s.MediaWarp.SetCacheDir(filepath.Join(dataDir, "mediawarp-cache"))
-	if mw, err := db.GetMediaWarpSettings(); err == nil {
-		s.MediaWarp.ConfigureCaches(mw)
+	if !headless {
+		if mw, err := db.GetMediaWarpSettings(); err == nil {
+			s.MediaWarp.ConfigureCaches(mw)
+		}
 	}
 	s.Runner = engine.NewRunner(db, s.Broadcast)
 	s.Scheduler = engine.NewScheduler(db, s.Runner)
@@ -241,7 +257,18 @@ func (s *Server) registerBusOps() {
 	s.Bus.Register(bus.Operation{
 		ID: "storage.list", Domain: "storage", Summary: "列出已配置的存储连接", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return s.DB.ListStorages(false)
+			list, err := s.DB.ListStorages(false)
+			if err != nil || p.Kind == "human" {
+				return list, err
+			}
+			for i := range list {
+				list[i].RootPath = ""
+				list[i].Config.RootPath = ""
+				list[i].Config.MountFile = ""
+				list[i].Config.Username = ""
+				list[i].LastError = store.SanitizeURLSecrets(list[i].LastError)
+			}
+			return list, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -355,6 +382,9 @@ func (s *Server) registerBusOps() {
 				if err := s.validatePipelineOutboundForAI(in, prev, sysCur); err != nil {
 					return nil, err
 				}
+				if err := validatePipelineSafetyAndCleanForAI(in, prev, sysCur, principalHasPerm(p, bus.PermClean)); err != nil {
+					return nil, err
+				}
 			}
 			engine.SyncLegacyFieldsFromWorkflow(&in)
 			saved, err := s.DB.SavePipeline(in)
@@ -372,7 +402,9 @@ func (s *Server) registerBusOps() {
 		ID: "pipeline.delete", Domain: "pipeline", Summary: "删除任务配置（保留已同步文件，支持一键撤销）", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -476,11 +508,40 @@ func (s *Server) registerBusOps() {
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &undoMap); err != nil {
 			return err
 		}
+		storages, _ := s.DB.ListStorages(false)
+		var allowedRoots []string
+		for _, st := range storages {
+			if st.DriverType != "local" || strings.TrimSpace(st.Config.RootPath) == "" {
+				continue
+			}
+			allowedRoots = append(allowedRoots, resolvePathForContainment(st.Config.RootPath))
+		}
+		isUnderAllowedRoot := func(fp string) bool {
+			if strings.ToLower(filepath.Ext(fp)) != ".strm" {
+				return false
+			}
+			realParent := resolvePathForContainment(filepath.Dir(fp))
+			for _, root := range allowedRoots {
+				rel, rerr := filepath.Rel(root, realParent)
+				if rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return true
+				}
+			}
+			return false
+		}
 		var errs []string
 		for fp, content := range undoMap {
-			if info, lerr := os.Lstat(fp); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-				errs = append(errs, filepath.Base(fp)+"（软链接已跳过）")
+			if !isUnderAllowedRoot(fp) {
+				errs = append(errs, filepath.Base(fp)+"（越界或非 STRM 文件已跳过）")
 				continue
+			}
+			perm := os.FileMode(0o644)
+			if info, lerr := os.Lstat(fp); lerr == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					errs = append(errs, filepath.Base(fp)+"（软链接已跳过）")
+					continue
+				}
+				perm = info.Mode().Perm()
 			}
 			dir := filepath.Dir(fp)
 			tmp, terr := os.CreateTemp(dir, ".cirro-undo-*.tmp")
@@ -500,7 +561,7 @@ func (s *Server) registerBusOps() {
 				errs = append(errs, filepath.Base(fp))
 				continue
 			}
-			_ = os.Chmod(tmpPath, 0o644)
+			_ = os.Chmod(tmpPath, perm)
 			if rerr := os.Rename(tmpPath, fp); rerr != nil {
 				_ = os.Remove(tmpPath)
 				errs = append(errs, filepath.Base(fp))
@@ -520,14 +581,23 @@ func (s *Server) registerBusOps() {
 	s.Bus.Register(bus.Operation{
 		ID: "cleanup.list", Domain: "cleanup", Summary: "查看待复核延迟清源队列", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			return s.DB.ListCleanupQueue()
+			list, err := s.DB.ListCleanupQueue()
+			if err != nil || p.Kind == "human" {
+				return list, err
+			}
+			for i := range list {
+				list[i].File = filepath.Base(list[i].File)
+			}
+			return list, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
 		ID: "cleanup.execute", Domain: "cleanup", Summary: "校验并执行选定的本地源文件清理", Perm: bus.PermClean,
 		InputSchema: json.RawMessage(`{"type":"object","required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"integer"}}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ IDs []int64 `json:"ids"` }
+			var in struct {
+				IDs []int64 `json:"ids"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, fmt.Errorf("参数格式无效：%w", err)
 			}
@@ -550,7 +620,7 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "library.audit", Domain: "library", Summary: "巡检本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRun,
+		ID: "library.audit", Domain: "library", Summary: "检查本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRun,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"storageId":{"type":"string","description":"可选，本地存储 ID（默认 local-default）"},"dir":{"type":"string","description":"相对于所选本地存储根目录的子目录，或位于根路径内的绝对路径；留空扫描根目录"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
@@ -566,7 +636,7 @@ func (s *Server) registerBusOps() {
 				for _, pl := range plugins {
 					if pl.ID == "ext_audit" {
 						if !pl.Enabled {
-							return nil, fmt.Errorf("「健康巡检」插件已停用，请先在插件页启用")
+							return nil, fmt.Errorf("「媒体库检查」插件已停用，请先在插件页启用")
 						}
 						if strings.TrimSpace(in.Dir) == "" {
 							if defDir, ok := pl.Config["auditDir"].(string); ok && strings.TrimSpace(defDir) != "" {
@@ -588,6 +658,9 @@ func (s *Server) registerBusOps() {
 			capped := capAuditAssets(assets, 200)
 			for i := range capped {
 				capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
+				if p.Kind != "human" && capped[i].LocalPath != "" {
+					capped[i].LocalPath = filepath.Base(capped[i].LocalPath)
+				}
 			}
 			return map[string]any{"stats": stats, "assets": capped, "truncated": len(assets) > len(capped)}, nil
 		},
@@ -596,7 +669,9 @@ func (s *Server) registerBusOps() {
 		ID: "backup.delete", Domain: "system", Summary: "删除指定备份快照（仅限人类管理员操作）", Perm: bus.PermConfig, HumanOnly: true,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -630,7 +705,9 @@ func (s *Server) registerBusOps() {
 			if !p.HasPerm(bus.PermRun) && !p.HasPerm(bus.PermConfig) && !p.HasPerm(bus.PermClean) {
 				return nil, fmt.Errorf("当前密钥权限不足，撤销操作至少需要 run / config / clean 之一")
 			}
-			var in struct{ ID string `json:"id"` }
+			var in struct {
+				ID string `json:"id"`
+			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
@@ -641,14 +718,28 @@ func (s *Server) registerBusOps() {
 		ID: "backup.create", Domain: "backup", Summary: "创建在线 SQLite 热备份快照", Perm: bus.PermConfig,
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"note":{"type":"string"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
-			var in struct{ Note string `json:"note"` }
-			_ = json.Unmarshal(raw, &in)
-			return engine.CreateBackup(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note)
+			var in struct {
+				Note string `json:"note"`
+			}
+			if len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+			}
+			snap, err := engine.CreateBackup(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note)
+			if err == nil {
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "安全与备份", "创建了热备份快照「"+snap.ID+"」", "backup.create", nil)
+				if p.Kind != "human" {
+					snap.Path = ""
+				}
+			}
+			return snap, err
 		},
 	})
 	s.registerExtendedBusOps()
 	s.registerSubscriptionBusOps()
 	s.registerCloudOpsBusOps()
+	s.registerAIMetadataBusOps()
 }
 
 // Handler builds the complete HTTP router for Cirro V2.
@@ -756,6 +847,22 @@ func (s *Server) Handler() http.Handler {
 	// Playback / MediaWarp / Media Servers / Library Audit
 	mux.HandleFunc("/api/v2/mediawarp", s.handleMediaWarp)
 	mux.HandleFunc("/api/v2/mediawarp/cache/clear", s.handleMediaWarpCacheClear)
+	mux.HandleFunc("/api/v2/mediawarp/logs", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			q := r.URL.Query()
+			limit := 300
+			if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
+				limit = v
+			}
+			writeJSON(w, 200, s.MediaWarp.ListLogs(q.Get("kind"), q.Get("level"), q.Get("q"), limit))
+		case http.MethodDelete:
+			s.MediaWarp.ClearLogs()
+			writeJSON(w, 200, map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
 	mux.HandleFunc("/api/v2/media-servers", s.handleMediaServers)
 	mux.HandleFunc("/api/v2/media-servers/upsert", s.handleMediaServerUpsert)
 	mux.HandleFunc("/api/v2/media-servers/refresh", s.handleMediaServerRefresh)
@@ -773,9 +880,10 @@ func (s *Server) Handler() http.Handler {
 	// System settings, webhooks, backups, migration & diagnostics
 	mux.HandleFunc("/api/v2/settings", s.handleSettings)
 	mux.HandleFunc("/api/v2/settings/test-proxy", s.handleSettingsTestProxy)
+	mux.HandleFunc("/api/v2/settings/ai/test", s.handleSettingsTestAI)
+	mux.HandleFunc("/api/v2/settings/ai/presets", s.handleSettingsAIPresets)
 	mux.HandleFunc("/api/v2/metadata/cache/clear", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		cleared, err := s.DB.ClearMetadataCache()
@@ -960,8 +1068,7 @@ func readJSONOptional(r *http.Request, dst any) error {
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	fl, ok := w.(http.Flusher)
@@ -1095,39 +1202,39 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	subscriptions, _ := s.DB.ListSubscriptions()
 	writeJSON(w, 200, map[string]any{
-		"version":         AppVersion,
-		"configPath":      s.DataDir,
-		"storages":        storages,
+		"version":             AppVersion,
+		"configPath":          s.DataDir,
+		"storages":            storages,
 		"storageCapabilities": storageCaps,
-		"subscriptions":   subscriptions,
-		"pipelines":       pipelines,
-		"plugins":         plugins,
-		"runs":            runs,
-		"logs":            logs,
-		"cleanup":         cleanup,
-		"audit":           audit,
-		"mcpClients":      mcpClients,
-		"backups":         backups,
-		"mediaServers":    servers,
-		"settings":        sys,
-		"webhookToken":    realWebhookToken,
-		"hasTmdbKey":         hasTmdbKey,
-		"hasBangumiToken":    hasBangumiToken,
-		"hasFanartKey":       hasFanartKey,
-		"hasMetaAiKey":       hasMetaAiKey,
-		"hasTgBridgeToken":   hasTgBridgeToken,
-		"hasTgIngestSecret":  hasTgIngestSecret,
-		"hasNotifyTgToken":   hasNotifyTgToken,
-		"metadataCacheCount": s.DB.CountMetadataCache(),
-		"hasAdminPass":       hasAdminPass,
-		"mediawarp":    mwPublic,
-		"mediawarpStats": s.MediaWarp.Stats(),
-		"sampleUrl":    s.MediaWarp.BuildSampleURL(mw),
-		"drivers":      storage.ListDrivers(),
-		"modules":      engine.ModuleCatalog(),
-		"capabilities": len(s.Bus.List()),
-		"assets":       assets,
-		"auditStats":   auditStats,
+		"subscriptions":       subscriptions,
+		"pipelines":           pipelines,
+		"plugins":             plugins,
+		"runs":                runs,
+		"logs":                logs,
+		"cleanup":             cleanup,
+		"audit":               audit,
+		"mcpClients":          mcpClients,
+		"backups":             backups,
+		"mediaServers":        servers,
+		"settings":            sys,
+		"webhookToken":        realWebhookToken,
+		"hasTmdbKey":          hasTmdbKey,
+		"hasBangumiToken":     hasBangumiToken,
+		"hasFanartKey":        hasFanartKey,
+		"hasMetaAiKey":        hasMetaAiKey,
+		"hasTgBridgeToken":    hasTgBridgeToken,
+		"hasTgIngestSecret":   hasTgIngestSecret,
+		"hasNotifyTgToken":    hasNotifyTgToken,
+		"metadataCacheCount":  s.DB.CountMetadataCache(),
+		"hasAdminPass":        hasAdminPass,
+		"mediawarp":           mwPublic,
+		"mediawarpStats":      s.MediaWarp.Stats(),
+		"sampleUrl":           s.MediaWarp.BuildSampleURL(mw),
+		"drivers":             storage.ListDrivers(),
+		"modules":             engine.ModuleCatalog(),
+		"capabilities":        len(s.Bus.List()),
+		"assets":              assets,
+		"auditStats":          auditStats,
 	})
 }
 
@@ -1138,14 +1245,13 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, list, err)
 	case http.MethodPost, http.MethodPut:
 		var in store.Storage
-		if err := readJSON(r, &in); err != nil {
-			writeResult(w, nil, err)
+		if !decodeJSON(w, r, &in) {
 			return
 		}
 		if in.Config.RootPath == "" && in.RootPath != "" {
 			in.Config.RootPath = in.RootPath
 		}
-		if in.Config.Host == "" && in.Host != "" {
+		if in.Config.Host == "" && !strings.EqualFold(in.DriverType, "local") && in.Host != "" && in.Host != "本地目录" && in.Host != store.DriverLabel(in.DriverType) {
 			in.Config.Host = in.Host
 		}
 		saved, err := s.DB.SaveStorage(in)
@@ -1300,12 +1406,6 @@ func (s *Server) refreshStorageQuota(ctx context.Context, storageID string) (int
 	return pct, label, true
 }
 
-func (s *Server) invalidateMediaWarpOnPersist(storageID string) {
-	if s.MediaWarp != nil {
-		s.MediaWarp.InvalidateStorage(storageID)
-	}
-}
-
 func (s *Server) makeTokenPersistFunc(storageID string) storage.TokenPersistFunc {
 	return func(accessToken, refreshToken string, extraPatch map[string]any) error {
 		if err := s.DB.PatchStorageTokens(storageID, "", "", accessToken, refreshToken, extraPatch); err == nil {
@@ -1329,8 +1429,7 @@ func (s *Server) openDriverByID(id string) (storage.Driver, error) {
 }
 
 func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	sid := r.URL.Query().Get("storageId")
@@ -1348,13 +1447,11 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct{ StorageID, Path string }
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if hasDotDotSegment(in.Path) {
@@ -1375,13 +1472,11 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct{ StorageID, Path, NewName string }
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if hasDotDotSegment(in.Path) {
@@ -1402,8 +1497,7 @@ func (s *Server) handleFSRename(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -1411,8 +1505,7 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 		Paths     []string `json:"paths"`
 		DstDir    string   `json:"dstDir"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if len(in.Paths) == 0 || strings.TrimSpace(in.DstDir) == "" {
@@ -1468,16 +1561,14 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSRemove(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost, http.MethodDelete) {
 		return
 	}
 	var in struct {
 		StorageID string   `json:"storageId"`
 		Paths     []string `json:"paths"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := storage.ValidateRemovePaths(in.Paths); err != nil {
@@ -1499,13 +1590,11 @@ func (s *Server) handleFSRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRenamePreview(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req engine.RenameRequest
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if req.Mode == "regex" && req.RegexFind != "" {
@@ -1535,26 +1624,36 @@ func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.Rena
 		lang = strings.TrimSpace(sys.TmdbLang)
 	}
 	proxyURL := strings.TrimSpace(sys.ProxyURL)
-	if tmdbKey == "" {
-		if plugs, err := s.DB.ListPlugins(); err == nil {
-			for _, pl := range plugs {
-				if pl.ID == "ext_scrape" && pl.Config != nil {
+	var scrapeCfg map[string]any
+	plugs, perr := s.DB.ListPlugins()
+	if perr == nil {
+		for _, pl := range plugs {
+			if pl.ID == "ext_scrape" && pl.Config != nil {
+				scrapeCfg = pl.Config
+				if tmdbKey == "" {
 					if v, ok := pl.Config["tmdbApiKey"].(string); ok && strings.TrimSpace(v) != "" {
 						tmdbKey = strings.TrimSpace(v)
 					}
-					if lang == "" {
-						if v, ok := pl.Config["lang"].(string); ok {
-							lang = strings.TrimSpace(v)
-						}
+				}
+				if lang == "" {
+					if v, ok := pl.Config["lang"].(string); ok {
+						lang = strings.TrimSpace(v)
 					}
-					if proxyURL == "" {
-						if v, ok := pl.Config["proxyUrl"].(string); ok {
-							proxyURL = strings.TrimSpace(v)
-						}
+				}
+				if proxyURL == "" {
+					if v, ok := pl.Config["proxyUrl"].(string); ok {
+						proxyURL = strings.TrimSpace(v)
 					}
 				}
 			}
 		}
+	}
+	opts := engine.BuildMetaRuntimeOptionsWithPlugins(sys, scrapeCfg, plugs)
+	if opts.MetaSourcesApplied && !opts.TMDBEnabled {
+		return
+	}
+	if opts.MetaSourcesApplied {
+		proxyURL = opts.TMDBProxyURL
 	}
 	if tmdbKey == "" {
 		return
@@ -1601,7 +1700,7 @@ func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.Rena
 	if len(seasons) == 0 {
 		return
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	fetchCtx, cancel := context.WithTimeout(engine.WithMetaRuntimeOptions(ctx, opts), 4*time.Second)
 	defer cancel()
 	titles := make(map[string]string)
 	for _, sn := range seasons {
@@ -1621,13 +1720,11 @@ func (s *Server) enrichRenameEpisodeTitles(ctx context.Context, req *engine.Rena
 }
 
 func (s *Server) handleRenameApply(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req engine.RenameRequest
-	if err := readJSON(r, &req); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	res, err := s.applyBatchRename(r.Context(), "我", "human", req)
@@ -1644,8 +1741,7 @@ func (s *Server) handlePipelines(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, list, err)
 	case http.MethodPost, http.MethodPut:
 		var in store.Pipeline
-		if err := readJSON(r, &in); err != nil {
-			writeResult(w, nil, err)
+		if !decodeJSON(w, r, &in) {
 			return
 		}
 		engine.SyncLegacyFieldsFromWorkflow(&in)
@@ -1667,8 +1763,7 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(rest, "/")
 	id := parts[0]
 	if len(parts) == 2 {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(405)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		switch parts[1] {
@@ -1713,8 +1808,7 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			return
 		case "replace-strm":
 			var in struct{ Find, Replace string }
-			if err := readJSON(r, &in); err != nil {
-				writeResult(w, nil, err)
+			if !decodeJSON(w, r, &in) {
 				return
 			}
 			payload, _ := json.Marshal(map[string]string{"id": id, "find": in.Find, "replace": in.Replace})
@@ -1722,19 +1816,19 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			writeResult(w, res, err)
 			return
 		case "clear-output":
-		n, err := s.clearPipelineOutput(r.Context(), "我", "human", id)
-		writeResult(w, map[string]any{"cleared": n}, err)
-		return
+			n, err := s.clearPipelineOutput(r.Context(), "我", "human", id)
+			writeResult(w, map[string]any{"cleared": n}, err)
+			return
 		case "reconstruct-cache":
-		p, err := s.DB.GetPipeline(id)
-		if err != nil {
-			writeResult(w, nil, err)
+			p, err := s.DB.GetPipeline(id)
+			if err != nil {
+				writeResult(w, nil, err)
+				return
+			}
+			n, err := engine.ReconstructStrmCache(s.DB, p)
+			writeResult(w, map[string]any{"reconstructed": n}, err)
 			return
 		}
-		n, err := engine.ReconstructStrmCache(s.DB, p)
-		writeResult(w, map[string]any{"reconstructed": n}, err)
-		return
-	}
 	}
 	if r.Method == http.MethodDelete && len(parts) == 1 && id != "" {
 		prev, err := s.DB.GetPipeline(id)
@@ -1766,11 +1860,12 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCleanupDismiss(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ ID int64 `json:"id"` }
+	var in struct {
+		ID int64 `json:"id"`
+	}
 	if err := readJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
 		return
@@ -1788,11 +1883,12 @@ func (s *Server) handleCleanupDismiss(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ IDs []int64 `json:"ids"` }
+	var in struct {
+		IDs []int64 `json:"ids"`
+	}
 	if err := readJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
 		return
@@ -1801,19 +1897,23 @@ func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "请选择至少一项待清理文件"})
 		return
 	}
+	if len(in.IDs) > 200 {
+		writeJSON(w, 400, map[string]string{"error": "单次最多清理 200 项文件，请分批提交"})
+		return
+	}
 	del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "延迟清理", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 	writeJSON(w, 200, map[string]int{"deleted": del, "blocked": blk})
 }
 
 func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ ID string `json:"id"` }
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if strings.TrimSpace(in.ID) == "" {
@@ -1824,8 +1924,7 @@ func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPut && r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPut, http.MethodPost) {
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/v2/plugins/")
@@ -1833,13 +1932,19 @@ func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
 		Enabled bool           `json:"enabled"`
 		Config  map[string]any `json:"config"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := validatePluginEndpoints(id, in.Config); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if err := s.DB.SavePlugin(id, in.Enabled, in.Config); err != nil {
 		writeResult(w, nil, err)
 		return
+	}
+	if strings.HasPrefix(id, "ext_meta_") || id == "ext_scrape" {
+		engine.ClearIdentifyCache()
 	}
 	if strings.HasPrefix(id, "ext_src_") || id == "ext_scrape" {
 		if s.SubEngine != nil {
@@ -1874,8 +1979,7 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"settings": sanitizeMediaWarpPublic(mw), "stats": s.MediaWarp.Stats(), "sampleUrl": s.MediaWarp.BuildSampleURL(mw)})
 		return
 	}
-	if r.Method != http.MethodPut && r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPut, http.MethodPost) {
 		return
 	}
 	defer r.Body.Close()
@@ -1891,9 +1995,15 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
+	mediaServers, _ := s.DB.ListMediaServers()
+	patchRaw = resolveMediaWarpPatchServers(patchRaw, mediaServers)
 	merged, err := mergeMediaWarpPatch(cur, patchRaw, true)
 	if err != nil {
 		writeResult(w, nil, err)
+		return
+	}
+	if err := validateMediaWarpCacheDir(merged.CacheDir, s.DataDir); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if merged.BaseURLAuto || strings.TrimSpace(merged.BaseURL) == "" {
@@ -1928,8 +2038,7 @@ func (s *Server) handleMediaWarp(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMediaWarpCacheClear(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -1965,14 +2074,18 @@ func (s *Server) handleMediaServers(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, list, err)
 		return
 	}
-	if r.Method != http.MethodPut && r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPut, http.MethodPost) {
 		return
 	}
 	var list []store.MediaServer
-	if err := readJSON(r, &list); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &list) {
 		return
+	}
+	for _, srv := range list {
+		if err := validateSafeEndpointURL(srv.Host, "媒体服务器地址"); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	s.msMu.Lock()
 	if err := s.DB.SaveMediaServers(list); err != nil {
@@ -2006,13 +2119,11 @@ func maskMediaServersPublic(list []store.MediaServer) []store.MediaServer {
 }
 
 func (s *Server) handleMediaServerUpsert(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodPut {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost, http.MethodPut) {
 		return
 	}
 	var item store.MediaServer
-	if err := readJSON(r, &item); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &item) {
 		return
 	}
 	item.Host = strings.TrimSpace(item.Host)
@@ -2048,10 +2159,9 @@ func (s *Server) handleMediaServerUpsert(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	u, uerr := url.Parse(item.Host)
-	if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err := validateSafeEndpointURL(item.Host, "媒体服务器地址"); err != nil {
 		s.msMu.Unlock()
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务器地址须以 http:// 或 https:// 开头"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if item.ID == "" {
@@ -2083,8 +2193,7 @@ func (s *Server) handleMediaServerUpsert(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleMediaServerDelete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodDelete) {
 		return
 	}
 	id := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v2/media-servers/"))
@@ -2164,16 +2273,14 @@ func (s *Server) syncProxyWithMediaServers() {
 }
 
 func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
 		ID   string `json:"id"`
 		Path string `json:"path"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if in.ID == "" {
@@ -2229,8 +2336,7 @@ func capAuditAssets(assets []store.MediaAsset, limit int) []store.MediaAsset {
 }
 
 func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
@@ -2238,7 +2344,7 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 		for _, pl := range plugins {
 			if pl.ID == "ext_audit" {
 				if !pl.Enabled {
-					writeJSON(w, 403, map[string]string{"error": "「健康巡检」插件已停用，请先在插件页启用"})
+					writeJSON(w, 403, map[string]string{"error": "「媒体库检查」插件已停用，请先在插件页启用"})
 					return
 				}
 				if dir == "" {
@@ -2277,16 +2383,14 @@ func (s *Server) handleMcpClients(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, list, err)
 		return
 	}
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
 		Name  string   `json:"name"`
 		Perms []string `json:"perms"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	allowed := map[string]bool{bus.PermRead: true, bus.PermRun: true, bus.PermConfig: true, bus.PermClean: true}
@@ -2309,8 +2413,7 @@ func (s *Server) handleMcpClients(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMcpClientDelete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodDelete) {
 		return
 	}
 	id := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v2/mcp/clients/"))
@@ -2330,6 +2433,12 @@ func (s *Server) handleMcpClientDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
+type settingsResponse struct {
+	store.SystemSettings
+	HasMetaAIKey     bool `json:"hasMetaAiKey"`
+	HasTgBridgeToken bool `json:"hasTgBridgeToken"`
+}
+
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		sys, err := s.DB.GetSystemSettings()
@@ -2337,17 +2446,21 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取系统配置失败"})
 			return
 		}
+		hasAI := strings.TrimSpace(sys.MetaAIAPIKey) != ""
+		hasTG := strings.TrimSpace(sys.TgBridgeToken) != ""
 		sys = store.SanitizeSystemSettings(sys, "")
-		writeJSON(w, 200, sys)
+		writeJSON(w, 200, settingsResponse{
+			SystemSettings:   sys,
+			HasMetaAIKey:     hasAI,
+			HasTgBridgeToken: hasTG,
+		})
 		return
 	}
-	if r.Method != http.MethodPut && r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPut, http.MethodPost) {
 		return
 	}
 	var patch map[string]json.RawMessage
-	if err := readJSON(r, &patch); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &patch) {
 		return
 	}
 	s.settingsMu.Lock()
@@ -2360,31 +2473,49 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	baseRaw, _ := json.Marshal(prev)
 	var merged map[string]json.RawMessage
 	_ = json.Unmarshal(baseRaw, &merged)
+	hasNewMetaAIKey := false
+	hasNewTgBridgeToken := false
 	for k, v := range patch {
 		// Use strings.EqualFold to defeat Unicode case-folding bypasses (e.g. U+017F 'ſ' -> 's').
 		if strings.EqualFold(k, "adminPassword") || strings.EqualFold(k, "tmdbApiKey") || strings.EqualFold(k, "bangumiToken") ||
 			strings.EqualFold(k, "fanartApiKey") || strings.EqualFold(k, "metaAiApiKey") ||
 			strings.EqualFold(k, "tgBridgeToken") || strings.EqualFold(k, "tgIngestSecret") || strings.EqualFold(k, "notifyTgBotToken") {
 			var strVal string
-			if err := json.Unmarshal(v, &strVal); err != nil || strings.TrimSpace(strVal) == "" {
+			if err := json.Unmarshal(v, &strVal); err != nil || store.IsRedactedPlaceholder(strVal) {
 				continue
+			}
+			if strings.EqualFold(k, "metaAiApiKey") && strings.TrimSpace(strVal) != "" {
+				hasNewMetaAIKey = true
+			}
+			if strings.EqualFold(k, "tgBridgeToken") && strings.TrimSpace(strVal) != "" {
+				hasNewTgBridgeToken = true
 			}
 			for mk := range merged {
 				if strings.EqualFold(mk, k) {
 					delete(merged, mk)
 				}
 			}
-		} else if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") {
+		} else if strings.EqualFold(k, "proxyUrl") || strings.EqualFold(k, "tgBridgeUrl") || strings.EqualFold(k, "metaAiBaseUrl") || strings.EqualFold(k, "metaAiProxyUrl") ||
+			strings.EqualFold(k, "tmdbApiBaseUrl") || strings.EqualFold(k, "tmdbImgBaseUrl") {
 			var strVal string
 			prevVal := prev.ProxyURL
 			if strings.EqualFold(k, "tgBridgeUrl") {
 				prevVal = prev.TgBridgeURL
 			} else if strings.EqualFold(k, "metaAiBaseUrl") {
 				prevVal = prev.MetaAIBaseURL
+			} else if strings.EqualFold(k, "metaAiProxyUrl") {
+				prevVal = prev.MetaAIProxyURL
+			} else if strings.EqualFold(k, "tmdbApiBaseUrl") {
+				prevVal = prev.TmdbAPIBaseURL
+			} else if strings.EqualFold(k, "tmdbImgBaseUrl") {
+				prevVal = prev.TmdbImgBaseURL
 			}
-			if err := json.Unmarshal(v, &strVal); err == nil && prevVal != "" &&
-				(strVal == store.SanitizeURLSecrets(prevVal) || strings.Contains(strVal, "<redacted>")) {
-				continue
+			if err := json.Unmarshal(v, &strVal); err == nil {
+				low := strings.ToLower(strVal)
+				if strings.Contains(low, "<redacted>") || strings.Contains(low, "%3credacted%3e") || strings.Contains(low, "[redacted") ||
+					(prevVal != "" && store.ShouldPreserveURL(prevVal, strVal)) {
+					continue
+				}
 			}
 			for mk := range merged {
 				if strings.EqualFold(mk, k) && mk != k {
@@ -2393,7 +2524,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if strings.EqualFold(k, "webhookToken") {
 			var strVal string
-			if err := json.Unmarshal(v, &strVal); err != nil || strings.TrimSpace(strVal) == "" || strVal == "[REDACTED]" || strings.Contains(strings.ToLower(strVal), "<redacted>") {
+			if err := json.Unmarshal(v, &strVal); err != nil || store.IsRedactedPlaceholder(strVal) {
 				continue
 			}
 			for mk := range merged {
@@ -2408,7 +2539,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				prevVal = prev.NotifyMuseURL
 			}
 			if err := json.Unmarshal(v, &strVal); err == nil && prevVal != "" &&
-				(strVal == store.SanitizeEndpointURL(prevVal) || strings.Contains(strVal, "<redacted>")) {
+				(strVal == store.SanitizeEndpointURL(prevVal) || store.ContainsRedactedURLMarker(strVal)) {
 				continue
 			}
 			for mk := range merged {
@@ -2444,6 +2575,65 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ProxyURL = normProxy
+	normAIProxy, aperr := store.ValidateProxyURL(in.MetaAIProxyURL)
+	if aperr != nil {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "AI 代理地址无效：" + aperr.Error()})
+		return
+	}
+	in.MetaAIProxyURL = normAIProxy
+	if strings.TrimSpace(in.MetaAIBaseURL) != "" {
+		_, normAIBase, berr := engine.ValidateAIBaseURL(in.MetaAIBaseURL)
+		if berr != nil {
+			s.settingsMu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": berr.Error()})
+			return
+		}
+		in.MetaAIBaseURL = normAIBase
+	}
+	for _, ep := range []struct{ val, label string }{
+		{in.NotifyWebhookURL, "Webhook 通知地址"},
+		{in.NotifyMuseURL, "Muse 通知地址"},
+		{in.TgBridgeURL, "TG Bridge 地址"},
+	} {
+		if err := validateSafeEndpointURL(ep.val, ep.label); err != nil {
+			s.settingsMu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	if strings.TrimSpace(in.TmdbAPIBaseURL) != "" {
+		cleanBase, verr := store.ValidateTMDBEndpointURL(in.TmdbAPIBaseURL)
+		if verr != nil {
+			s.settingsMu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "替代 TMDB API 地址无效：" + verr.Error()})
+			return
+		}
+		in.TmdbAPIBaseURL = cleanBase
+	}
+	if strings.TrimSpace(in.TmdbImgBaseURL) != "" {
+		cleanImg, verr := store.ValidateTMDBEndpointURL(in.TmdbImgBaseURL)
+		if verr != nil {
+			s.settingsMu.Unlock()
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "替代 TMDB 图片地址无效：" + verr.Error()})
+			return
+		}
+		in.TmdbImgBaseURL = cleanImg
+	}
+	hasAITimeoutPatch := false
+	hasAITranslatePatch := false
+	for k := range patch {
+		if strings.EqualFold(k, "metaAiTimeoutSec") {
+			hasAITimeoutPatch = true
+		} else if strings.EqualFold(k, "metaAiTranslateEnabled") {
+			hasAITranslatePatch = true
+		}
+	}
+	if hasAITimeoutPatch && in.MetaAITimeoutSec != 0 && (in.MetaAITimeoutSec < 5 || in.MetaAITimeoutSec > 120) {
+		s.settingsMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "AI 请求超时时间必须在 5 到 120 秒之间"})
+		return
+	}
 	in.AdminPassword = strings.TrimSpace(in.AdminPassword)
 	if store.IsRedactedPlaceholder(in.AdminPassword) {
 		in.AdminPassword = prev.AdminPassword
@@ -2453,7 +2643,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pwChanged := in.AdminPassword != "" && in.AdminPassword != prev.AdminPassword
-	if pwChanged {
+	if pwChanged || (in.AdminPassword != "" && !strings.HasPrefix(in.AdminPassword, "pbkdf2v1$")) {
 		in.AdminPassword = store.HashPassword(in.AdminPassword)
 	}
 	if in.AuthEnabled && in.AdminPassword == "" {
@@ -2461,11 +2651,20 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启用管理端登录保护前请先设置管理密码"})
 		return
 	}
+	if prev.MetaAIBaseURL != "" && !store.SameURLOrigin(prev.MetaAIBaseURL, in.MetaAIBaseURL) && !hasNewMetaAIKey {
+		in.MetaAIAPIKey = ""
+	}
+	if prev.TgBridgeURL != "" && !store.SameURLOrigin(prev.TgBridgeURL, in.TgBridgeURL) && !hasNewTgBridgeToken {
+		in.TgBridgeToken = ""
+	}
 	err = s.DB.SaveSystemSettings(in)
 	s.settingsMu.Unlock()
 	if err != nil {
 		writeResult(w, nil, err)
 		return
+	}
+	if hasAITranslatePatch {
+		_ = s.DB.SyncExtZhAIFallback(in.MetaAITranslateEnabled)
 	}
 	if pwChanged || (in.AuthEnabled && !prev.AuthEnabled) {
 		s.clearSessions()
@@ -2486,8 +2685,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.SubEngine.ResetProviderStates()
 	}
 	_ = s.Scheduler.Reload()
+	hasAI := strings.TrimSpace(in.MetaAIAPIKey) != ""
+	hasTG := strings.TrimSpace(in.TgBridgeToken) != ""
 	in = store.SanitizeSystemSettings(in, "")
-	writeJSON(w, 200, in)
+	writeJSON(w, 200, settingsResponse{
+		SystemSettings:   in,
+		HasMetaAIKey:     hasAI,
+		HasTgBridgeToken: hasTG,
+	})
 }
 
 func redactProxySecretInMsg(msg string, pu *url.URL) string {
@@ -2503,9 +2708,139 @@ func redactProxySecretInMsg(msg string, pu *url.URL) string {
 	return out
 }
 
+func canonicalAIOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else if scheme == "http" {
+			port = "80"
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func (s *Server) handleSettingsAIPresets(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sys, _ := s.DB.GetSystemSettings()
+	proxyURL := engine.ResolveAIProxyURL(sys)
+	refreshRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+	forceRefresh := refreshRaw == "1" || refreshRaw == "true"
+	catalog := engine.GetAIPresetCatalog(r.Context(), s.DB, proxyURL, forceRefresh)
+	writeJSON(w, 200, catalog)
+}
+
+func (s *Server) handleSettingsTestAI(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		BaseURL       string `json:"baseUrl"`
+		APIKey        string `json:"apiKey"`
+		Model         string `json:"model"`
+		UseProxy      *bool  `json:"useProxy"`
+		ProxyURL      string `json:"proxyUrl"`
+		UseSavedProxy bool   `json:"useSavedProxy"`
+		TimeoutSec    int    `json:"timeoutSec"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
+		return
+	}
+	sys, err := s.DB.GetSystemSettings()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "读取系统配置失败"})
+		return
+	}
+	rawBase := strings.TrimSpace(req.BaseURL)
+	if rawBase == "" || store.ContainsRedactedURLMarker(rawBase) ||
+		(sys.MetaAIBaseURL != "" && rawBase == store.SanitizeURLSecrets(sys.MetaAIBaseURL)) {
+		rawBase = strings.TrimSpace(sys.MetaAIBaseURL)
+	}
+	parsedBase, normBase, verr := engine.ValidateAIBaseURL(rawBase)
+	if verr != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": verr.Error()})
+		return
+	}
+
+	useProxy := sys.MetaAIUseProxy
+	if req.UseProxy != nil {
+		useProxy = *req.UseProxy
+	}
+	rawProxy := strings.TrimSpace(req.ProxyURL)
+	if rawProxy == "" && req.UseSavedProxy {
+		rawProxy = strings.TrimSpace(sys.MetaAIProxyURL)
+	} else if rawProxy != "" {
+		if store.ContainsRedactedURLMarker(rawProxy) ||
+			(sys.MetaAIProxyURL != "" && rawProxy == store.SanitizeURLSecrets(sys.MetaAIProxyURL)) {
+			rawProxy = strings.TrimSpace(sys.MetaAIProxyURL)
+		}
+	}
+	effectiveProxy := ""
+	if rawProxy != "" {
+		normProxy, perr := store.ValidateProxyURL(rawProxy)
+		if perr != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "AI 代理地址无效：" + perr.Error()})
+			return
+		}
+		if pu, perr2 := url.Parse(normProxy); perr2 == nil && store.IsBlockedProxyHost(pu.Hostname()) {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "出于安全限制，禁止将云元数据或保留地址作为代理服务器"})
+			return
+		}
+		effectiveProxy = normProxy
+	} else if useProxy {
+		effectiveProxy = strings.TrimSpace(sys.ProxyURL)
+	}
+
+	apiKey := strings.TrimSpace(req.APIKey)
+	if store.IsRedactedPlaceholder(apiKey) {
+		prevBase := strings.TrimSpace(sys.MetaAIBaseURL)
+		sameOrigin := false
+		if prevBase != "" {
+			if prevParsed, _, perr := engine.ValidateAIBaseURL(prevBase); perr == nil {
+				sameOrigin = canonicalAIOrigin(parsedBase) == canonicalAIOrigin(prevParsed)
+			}
+		}
+		normEffProxy := strings.TrimRight(strings.ToLower(strings.TrimSpace(effectiveProxy)), "/")
+		normSavedProxy := strings.TrimRight(strings.ToLower(strings.TrimSpace(engine.ResolveAIProxyURL(sys))), "/")
+		normGlobalProxy := strings.TrimRight(strings.ToLower(strings.TrimSpace(sys.ProxyURL)), "/")
+		sameProxy := normEffProxy == normSavedProxy || normEffProxy == "" || (normGlobalProxy != "" && normEffProxy == normGlobalProxy)
+		if sameOrigin && sameProxy && strings.TrimSpace(sys.MetaAIAPIKey) != "" {
+			apiKey = strings.TrimSpace(sys.MetaAIAPIKey)
+		} else if prevBase != "" && !sameOrigin {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "修改接口地址后请填写新的 API 密钥再测试"})
+			return
+		} else if !sameProxy && strings.TrimSpace(sys.MetaAIAPIKey) != "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "修改代理地址后请填写新的 API 密钥再测试"})
+			return
+		} else {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "请先填写 API 密钥"})
+			return
+		}
+	}
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(sys.MetaAIModel)
+	}
+
+	timeout := engine.ResolveAITimeout(sys)
+	if req.TimeoutSec > 0 {
+		timeout = engine.ClampAITimeout(req.TimeoutSec)
+	}
+	res := engine.TestAIConnection(r.Context(), normBase, apiKey, model, effectiveProxy, timeout)
+	writeJSON(w, 200, res)
+}
+
 func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var req struct {
@@ -2517,8 +2852,7 @@ func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request)
 	}
 	raw := strings.TrimSpace(req.ProxyURL)
 	if raw != "" {
-		low := strings.ToLower(raw)
-		if strings.Contains(low, "<redacted>") || strings.Contains(low, "[redacted") {
+		if store.ContainsRedactedURLMarker(raw) {
 			if sys, err := s.DB.GetSystemSettings(); err == nil && strings.TrimSpace(sys.ProxyURL) != "" {
 				raw = strings.TrimSpace(sys.ProxyURL)
 			}
@@ -2561,10 +2895,41 @@ func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 
-	// Step 1: fast TCP reachability check against proxy host:port (3s timeout)
+	// Step 1: resolve and verify proxy host IPs before TCP dialing (blocks metadata/link-local/CGNAT rebinding).
 	start := time.Now()
+	ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if lerr != nil || len(ips) == 0 {
+		writeJSON(w, 200, map[string]any{
+			"ok":    false,
+			"tcpOk": false,
+			"error": fmt.Sprintf("无法解析代理服务器域名（%s）", host),
+		})
+		return
+	}
+	for _, ip := range ips {
+		if a, ok := netip.AddrFromSlice(ip.IP); ok {
+			if store.IsBlockedProxyHost(a.Unmap().String()) {
+				writeJSON(w, 200, map[string]any{"ok": false, "tcpOk": false, "error": "出于安全限制，禁止将云元数据或保留地址作为代理服务器"})
+				return
+			}
+		}
+	}
 	tcpDialer := &net.Dialer{Timeout: 3 * time.Second}
-	conn, derr := tcpDialer.DialContext(ctx, "tcp", addr)
+	var conn net.Conn
+	var derr error
+	var pinnedAddr string
+	for _, ip := range ips {
+		hostIP := ip.IP.String()
+		if ip.Zone != "" {
+			hostIP += "%" + ip.Zone
+		}
+		candidateAddr := net.JoinHostPort(hostIP, port)
+		conn, derr = tcpDialer.DialContext(ctx, "tcp", candidateAddr)
+		if derr == nil {
+			pinnedAddr = candidateAddr
+			break
+		}
+	}
 	if derr != nil {
 		writeJSON(w, 200, map[string]any{
 			"ok":    false,
@@ -2575,9 +2940,12 @@ func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request)
 	}
 	_ = conn.Close()
 
-	// Step 2: real outbound probe through the proxy
+	// Step 2: real outbound probe through the proxy using the pinned IP from Step 1 (prevents DNS rebinding TOCTOU).
+	pinnedDialer := &net.Dialer{Timeout: 4 * time.Second}
 	tr := &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
+			return pinnedDialer.DialContext(dctx, network, pinnedAddr)
+		},
 		TLSHandshakeTimeout: 4 * time.Second,
 		DisableKeepAlives:   true,
 	}
@@ -2590,7 +2958,7 @@ func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request)
 			pwd, _ := pu.User.Password()
 			auth = &proxy.Auth{User: pu.User.Username(), Password: pwd}
 		}
-		sd, serr := proxy.SOCKS5("tcp", addr, auth, &net.Dialer{Timeout: 4 * time.Second})
+		sd, serr := proxy.SOCKS5("tcp", pinnedAddr, auth, pinnedDialer)
 		if serr != nil {
 			writeJSON(w, 200, map[string]any{
 				"ok":    false,
@@ -2609,7 +2977,13 @@ func (s *Server) handleSettingsTestProxy(w http.ResponseWriter, r *http.Request)
 	}
 	defer tr.CloseIdleConnections()
 
-	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	probeReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.gstatic.com/generate_204", nil)
 	if rerr != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "tcpOk": true, "error": "创建探测请求失败"})
@@ -2658,20 +3032,27 @@ func hasNonEmptyCI(cfg map[string]any, key string) bool {
 
 func maskPluginItem(item *store.PluginItem) {
 	var hasPassword, hasCookie, hasTgBridgeToken, hasTgIngestSecret bool
+	var hasTmdbKey, hasBangumiToken, hasFanartKey bool
 	if item.Config != nil {
 		// Capture boolean presence hints before masking clears secret values (note MaskExtra also strips "hasCookie").
 		if item.ID == "ext_src_gying" {
 			hasPassword = hasNonEmptyCI(item.Config, "password")
 			hasCookie = hasNonEmptyCI(item.Config, "cookie")
-		} else if item.ID == "ext_src_seedhub" {
+		} else if item.ID == "ext_src_seedhub" || item.ID == "ext_src_aipan" {
 			hasCookie = hasNonEmptyCI(item.Config, "cookie")
 		} else if item.ID == "ext_src_tg" {
 			hasTgBridgeToken = hasNonEmptyCI(item.Config, "tgBridgeToken")
 			hasTgIngestSecret = hasNonEmptyCI(item.Config, "tgIngestSecret")
+		} else if item.ID == "ext_meta_tmdb" {
+			hasTmdbKey = hasNonEmptyCI(item.Config, "tmdbApiKey")
+		} else if item.ID == "ext_meta_bangumi" {
+			hasBangumiToken = hasNonEmptyCI(item.Config, "bangumiToken")
+		} else if item.ID == "ext_meta_fanart" {
+			hasFanartKey = hasNonEmptyCI(item.Config, "fanartApiKey")
 		}
 	}
 	item.Config = store.MaskExtra(item.Config)
-	if hasPassword || hasCookie || hasTgBridgeToken || hasTgIngestSecret {
+	if hasPassword || hasCookie || hasTgBridgeToken || hasTgIngestSecret || hasTmdbKey || hasBangumiToken || hasFanartKey {
 		if item.Config == nil {
 			item.Config = map[string]any{}
 		}
@@ -2687,12 +3068,21 @@ func maskPluginItem(item *store.PluginItem) {
 		if hasTgIngestSecret {
 			item.Config["hasTgIngestSecret"] = true
 		}
+		if hasTmdbKey {
+			item.Config["hasTmdbKey"] = true
+		}
+		if hasBangumiToken {
+			item.Config["hasBangumiToken"] = true
+		}
+		if hasFanartKey {
+			item.Config["hasFanartKey"] = true
+		}
 	}
 	for i := range item.Fields {
 		k := strings.ToLower(strings.TrimSpace(item.Fields[i].Key))
 		if strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "password") || strings.Contains(k, "apikey") || strings.Contains(k, "api_key") || strings.Contains(k, "cookie") || k == "passwd" || k == "passcode" {
 			item.Fields[i].Val = ""
-		} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "host" || k == "baseurl" || k == "base_url" || k == "tgbridgeurl" || k == "tg_bridge_url" || k == "endpoint" || k == "upstream" {
+		} else if k == "proxyurl" || k == "proxy_url" || k == "aibaseurl" || k == "ai_base_url" || k == "cfsolverurl" || k == "cf_solver_url" || k == "tmdbapibaseurl" || k == "tmdb_api_base_url" || k == "tmdbimgbaseurl" || k == "tmdb_img_base_url" || k == "host" || k == "baseurl" || k == "base_url" || k == "tgbridgeurl" || k == "tg_bridge_url" || k == "endpoint" || k == "upstream" {
 			if sv, ok := item.Fields[i].Val.(string); ok && sv != "" {
 				item.Fields[i].Val = store.SanitizeURLSecrets(sv)
 			}
@@ -2701,8 +3091,7 @@ func maskPluginItem(item *store.PluginItem) {
 }
 
 func (s *Server) handleWebhookReset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	s.settingsMu.Lock()
@@ -2717,8 +3106,7 @@ func (s *Server) handleWebhookReset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthQRStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -2753,8 +3141,7 @@ func (s *Server) handleAuthQRPoll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSStrmURL(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	sid := strings.TrimSpace(r.URL.Query().Get("storageId"))
@@ -2790,8 +3177,7 @@ func (s *Server) handleFSStrmURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -2801,32 +3187,42 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 		Year      string `json:"year"`
 		Lang      string `json:"lang"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if strings.TrimSpace(in.Query) == "" {
 		writeJSON(w, 400, map[string]string{"error": "请输入要搜索的片名关键词"})
 		return
 	}
-	if plugins, perr := s.DB.ListPlugins(); perr == nil {
+	var scrapeCfg map[string]any
+	plugins, perr := s.DB.ListPlugins()
+	if perr == nil {
 		for _, pl := range plugins {
-			if pl.ID == "ext_scrape" && !pl.Enabled {
-				writeJSON(w, 403, map[string]string{"error": "「媒体刮削」插件已停用，请先在插件页启用"})
-				return
+			if pl.ID == "ext_scrape" {
+				if !pl.Enabled {
+					writeJSON(w, 403, map[string]string{"error": "「元数据管理」插件已停用，请先在插件页启用"})
+					return
+				}
+				scrapeCfg = pl.Config
 			}
 		}
 	}
 	start := time.Now()
 	sys, _ := s.DB.GetSystemSettings()
+	opts := engine.BuildMetaRuntimeOptionsWithPlugins(sys, scrapeCfg, plugins)
+	idCtx := engine.WithMetaRuntimeOptions(r.Context(), opts)
 	lang := in.Lang
 	if lang == "" {
 		lang = sys.TmdbLang
 	}
 	switch strings.ToLower(strings.TrimSpace(in.Source)) {
 	case "bangumi":
-		bCtx, bCancel := context.WithTimeout(r.Context(), 8*time.Second)
-		res, err := engine.IdentifyBangumiSmart(bCtx, sys.BangumiToken, sys.ProxyURL, in.Query)
+		if opts.MetaSourcesApplied && !opts.BangumiEnabled {
+			writeJSON(w, 403, map[string]string{"error": "「Bangumi」数据源插件已停用，请先在插件页启用"})
+			return
+		}
+		bCtx, bCancel := context.WithTimeout(idCtx, 8*time.Second)
+		res, err := engine.IdentifyBangumiSmart(bCtx, sys.BangumiToken, engine.MetaSourceProxy(idCtx, "bangumi", sys.ProxyURL), in.Query)
 		bCancel()
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
@@ -2838,7 +3234,11 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
 		return
 	case "douban":
-		res, err := engine.IdentifyDouban(r.Context(), sys.ProxyURL, in.MediaType, in.Query, in.Year)
+		if opts.MetaSourcesApplied && !opts.DoubanEnabled {
+			writeJSON(w, 403, map[string]string{"error": "「豆瓣」数据源插件已停用，请先在插件页启用"})
+			return
+		}
+		res, err := engine.IdentifyDouban(idCtx, engine.MetaSourceProxy(idCtx, "douban", sys.ProxyURL), in.MediaType, in.Query, in.Year)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 			return
@@ -2849,7 +3249,7 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
 		return
 	case "all", "hybrid":
-		res, err := engine.IdentifyAllSources(r.Context(), s.DB, sys, in.MediaType, in.Query, in.Year, lang)
+		res, err := engine.IdentifyAllSources(idCtx, s.DB, sys, in.MediaType, in.Query, in.Year, lang)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 			return
@@ -2860,7 +3260,11 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"results": res, "elapsedMs": time.Since(start).Milliseconds()})
 		return
 	}
-	res, err := engine.IdentifyTMDB(r.Context(), sys.TmdbAPIKey, lang, sys.ProxyURL, in.MediaType, in.Query, in.Year)
+	if opts.MetaSourcesApplied && !opts.TMDBEnabled {
+		writeJSON(w, 403, map[string]string{"error": "「TMDB」数据源插件已停用，请先在插件页启用"})
+		return
+	}
+	res, err := engine.IdentifyTMDB(idCtx, sys.TmdbAPIKey, lang, engine.MetaSourceProxy(idCtx, "tmdb", sys.ProxyURL), in.MediaType, in.Query, in.Year)
 	if err != nil {
 		if strings.Contains(err.Error(), "missing_tmdb_key") {
 			writeJSON(w, 200, map[string]any{"missingKey": true, "error": err.Error(), "results": []any{}, "elapsedMs": time.Since(start).Milliseconds()})
@@ -2873,8 +3277,7 @@ func (s *Server) handleFSIdentify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSIdentifyDetail(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var in struct {
@@ -2886,26 +3289,41 @@ func (s *Server) handleFSIdentifyDetail(w http.ResponseWriter, r *http.Request) 
 		Title     string `json:"title"`
 		Year      string `json:"year"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeResult(w, nil, err)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	sys, _ := s.DB.GetSystemSettings()
+	var scrapeCfg map[string]any
+	plugins, perr := s.DB.ListPlugins()
+	if perr == nil {
+		for _, pl := range plugins {
+			if pl.ID == "ext_scrape" {
+				scrapeCfg = pl.Config
+				break
+			}
+		}
+	}
+	opts := engine.BuildMetaRuntimeOptionsWithPlugins(sys, scrapeCfg, plugins)
+	detailCtx := engine.WithMetaRuntimeOptions(r.Context(), opts)
 	lang := sys.TmdbLang
 	if lang == "" {
 		lang = "zh-CN"
 	}
 
 	if strings.TrimSpace(in.DoubanID) != "" {
-		detail, err := engine.FetchDoubanDetail(r.Context(), s.DB, sys.ProxyURL, in.DoubanID, in.MediaType)
+		if opts.MetaSourcesApplied && !opts.DoubanEnabled {
+			writeJSON(w, 403, map[string]string{"error": "「豆瓣」数据源插件已停用，请先在插件页启用"})
+			return
+		}
+		detail, err := engine.FetchDoubanDetail(detailCtx, s.DB, engine.MetaSourceProxy(detailCtx, "douban", sys.ProxyURL), in.DoubanID, in.MediaType)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 			return
 		}
 		if in.TMDBID > 0 {
 			detail.TMDBID = in.TMDBID
-		} else if strings.TrimSpace(sys.TmdbAPIKey) != "" && detail.Title != "" {
-			if tRes, terr := engine.IdentifyTMDB(r.Context(), sys.TmdbAPIKey, lang, sys.ProxyURL, detail.MediaType, detail.Title, detail.Year); terr == nil && len(tRes) > 0 {
+		} else if (!opts.MetaSourcesApplied || opts.TMDBEnabled) && strings.TrimSpace(sys.TmdbAPIKey) != "" && detail.Title != "" {
+			if tRes, terr := engine.IdentifyTMDB(detailCtx, sys.TmdbAPIKey, lang, engine.MetaSourceProxy(detailCtx, "tmdb", sys.ProxyURL), detail.MediaType, detail.Title, detail.Year); terr == nil && len(tRes) > 0 {
 				detail.TMDBID = tRes[0].TMDBID
 				if detail.BackdropURL == "" {
 					detail.BackdropURL = tRes[0].BackdropURL
@@ -2919,9 +3337,10 @@ func (s *Server) handleFSIdentifyDetail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if in.TMDBID > 0 && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+	if in.TMDBID > 0 && (!opts.MetaSourcesApplied || opts.TMDBEnabled) && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+		tmdbProxy := engine.MetaSourceProxy(detailCtx, "tmdb", sys.ProxyURL)
 		if strings.EqualFold(in.MediaType, "movie") {
-			mMeta, err := engine.FetchTMDBMovieFull(r.Context(), s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+			mMeta, err := engine.FetchTMDBMovieFull(detailCtx, s.DB, sys.TmdbAPIKey, lang, tmdbProxy, "w500", in.TMDBID, 0)
 			if err != nil {
 				writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 				return
@@ -2946,7 +3365,7 @@ func (s *Server) handleFSIdentifyDetail(w http.ResponseWriter, r *http.Request) 
 			}})
 			return
 		}
-		tvMeta, err := engine.FetchTMDBTVFull(r.Context(), s.DB, sys.TmdbAPIKey, lang, sys.ProxyURL, "w500", in.TMDBID, 0)
+		tvMeta, err := engine.FetchTMDBTVFull(detailCtx, s.DB, sys.TmdbAPIKey, lang, tmdbProxy, "w500", in.TMDBID, 0)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": engine.SanitizeErrForLog(err)})
 			return
@@ -2993,7 +3412,7 @@ func (s *Server) resolveAuditTarget(storageID, rawDir string) (string, bool, err
 		return "", false, fmt.Errorf("未找到指定的本地存储：%s", sid)
 	}
 	if !strings.EqualFold(localSt.DriverType, "local") {
-		return "", false, fmt.Errorf("健康巡检仅支持 local 本地存储（当前：%s）", localSt.DriverType)
+		return "", false, fmt.Errorf("媒体库检查仅支持 local 本地存储（当前：%s）", localSt.DriverType)
 	}
 	absRoot, err := filepath.Abs(localSt.Config.RootPath)
 	if err != nil {
@@ -3013,10 +3432,10 @@ func (s *Server) resolveAuditTarget(storageID, rawDir string) (string, bool, err
 				rel = r
 			} else if filepath.IsAbs(d) || strings.HasPrefix(d, "/") {
 				// Reject explicit absolute paths outside root (Windows drive or Unix '/') instead of double-joining.
-				return "", false, fmt.Errorf("巡检目录必须在本地存储根路径之内")
+				return "", false, fmt.Errorf("检查目录必须在本地存储根路径之内")
 			}
 		} else {
-			return "", false, fmt.Errorf("巡检目录必须在本地存储根路径之内")
+			return "", false, fmt.Errorf("检查目录必须在本地存储根路径之内")
 		}
 	}
 	if rel == "." || rel == "" {
@@ -3024,10 +3443,25 @@ func (s *Server) resolveAuditTarget(storageID, rawDir string) (string, bool, err
 	}
 	safe, serr := storage.SafeJoin(absRoot, rel)
 	if serr != nil {
-		return "", false, fmt.Errorf("巡检目录必须在本地存储根路径之内")
+		return "", false, fmt.Errorf("检查目录必须在本地存储根路径之内")
 	}
 	safeClean := filepath.Clean(safe)
 	return safeClean, safeClean != absRoot, nil
+}
+
+func validateSafeEndpointURL(raw, label string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Hostname() == "" {
+		return fmt.Errorf("%s必须为合法的 http:// 或 https:// 地址", label)
+	}
+	if store.IsBlockedProxyHost(u.Hostname()) {
+		return fmt.Errorf("出于安全限制，%s禁止指向云元数据或保留地址", label)
+	}
+	return nil
 }
 
 func (s *Server) deleteBackupByID(actor, actorKind, id string) (store.BackupSnapshot, error) {
@@ -3043,6 +3477,9 @@ func (s *Server) deleteBackupByID(actor, actorKind, id string) (store.BackupSnap
 	if err != nil {
 		return store.BackupSnapshot{}, err
 	}
+	if evalDir, e1 := filepath.EvalSymlinks(backupsDir); e1 == nil {
+		backupsDir = evalDir
+	}
 	target := strings.TrimSpace(b.Path)
 	if target != "" {
 		if !filepath.IsAbs(target) {
@@ -3050,6 +3487,12 @@ func (s *Server) deleteBackupByID(actor, actorKind, id string) (store.BackupSnap
 		}
 		absTarget, aerr := filepath.Abs(target)
 		if aerr == nil {
+			if fi, lerr := os.Lstat(absTarget); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return store.BackupSnapshot{}, fmt.Errorf("备份文件为符号链接，已拒绝删除")
+			}
+			if evalTarget, e2 := filepath.EvalSymlinks(absTarget); e2 == nil {
+				absTarget = evalTarget
+			}
 			rel, rerr := filepath.Rel(backupsDir, absTarget)
 			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || !strings.EqualFold(filepath.Ext(absTarget), ".db") {
 				return store.BackupSnapshot{}, fmt.Errorf("备份文件路径越界，已拒绝删除")
@@ -3073,8 +3516,7 @@ func (s *Server) handleBackupByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到备份快照路由"})
 		return
 	}
-	if r.Method != http.MethodDelete {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodDelete) {
 		return
 	}
 	deleted, err := s.deleteBackupByID("我", "human", id)
@@ -3095,11 +3537,12 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, list, err)
 		return
 	}
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ Note string `json:"note"` }
+	var in struct {
+		Note string `json:"note"`
+	}
 	if err := readJSONOptional(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
 		return
@@ -3109,8 +3552,7 @@ func (s *Server) handleBackups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBackupVerify(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	id := r.URL.Query().Get("id")
@@ -3146,8 +3588,7 @@ func isSafeRelativeMigrateDir(from string) bool {
 }
 
 func (s *Server) handleMigratePreview(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	from := r.URL.Query().Get("from")
@@ -3163,11 +3604,12 @@ func (s *Server) handleMigratePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMigrateApply(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	var in struct{ From string `json:"from"` }
+	var in struct {
+		From string `json:"from"`
+	}
 	if err := readJSONOptional(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求参数 JSON 格式无效"})
 		return
@@ -3187,8 +3629,7 @@ func (s *Server) handleMigrateApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	raw, err := engine.ExportDiagnostics(s.DB, AppVersion, s.DataDir)

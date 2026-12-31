@@ -504,6 +504,9 @@ func RenderMagicTemplate(tpl string, vars map[string]string) string {
 		if idx := strings.Index(body, ":"); idx >= 0 {
 			name = strings.TrimSpace(body[:idx])
 			if n, err := strconv.Atoi(strings.TrimSpace(body[idx+1:])); err == nil && n > 0 {
+				if n > 16 {
+					n = 16
+				}
 				pad = n
 			}
 		}
@@ -512,7 +515,7 @@ func RenderMagicTemplate(tpl string, vars map[string]string) string {
 			return ""
 		}
 		if pad > 0 && len(val) < pad {
-			if _, err := strconv.Atoi(val); err == nil {
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
 				val = strings.Repeat("0", pad-len(val)) + val
 			}
 		}
@@ -617,19 +620,19 @@ type RenamePreviewRow struct {
 
 // RenameRequest configures batch rename preview/apply.
 type RenameRequest struct {
-	StorageID           string   `json:"storageId"`
-	DirPath             string   `json:"dirPath"`
-	Mode                string   `json:"mode"` // meta|template|regex|seq
-	Template            string   `json:"template"`
-	RegexFind           string   `json:"regexFind"`
-	RegexRep            string   `json:"regexRep"`
-	SeqPrefix           string   `json:"seqPrefix"`
-	SeqSuffix           string   `json:"seqSuffix"`
-	SeqStart            int      `json:"seqStart"`
-	SeqStep             int      `json:"seqStep"`
-	SeqPad              int      `json:"seqPad"`
-	PickedTitle         string   `json:"pickedTitle,omitempty"`
-	PickedOriginalTitle string   `json:"pickedOriginalTitle,omitempty"`
+	StorageID           string            `json:"storageId"`
+	DirPath             string            `json:"dirPath"`
+	Mode                string            `json:"mode"` // meta|template|regex|seq
+	Template            string            `json:"template"`
+	RegexFind           string            `json:"regexFind"`
+	RegexRep            string            `json:"regexRep"`
+	SeqPrefix           string            `json:"seqPrefix"`
+	SeqSuffix           string            `json:"seqSuffix"`
+	SeqStart            int               `json:"seqStart"`
+	SeqStep             int               `json:"seqStep"`
+	SeqPad              int               `json:"seqPad"`
+	PickedTitle         string            `json:"pickedTitle,omitempty"`
+	PickedOriginalTitle string            `json:"pickedOriginalTitle,omitempty"`
 	PickedYear          string            `json:"pickedYear,omitempty"`
 	PickedTMDBID        int               `json:"pickedTmdbId,omitempty"`
 	Lang                string            `json:"lang,omitempty"`
@@ -693,6 +696,8 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 	pad := req.SeqPad
 	if pad <= 0 {
 		pad = 2
+	} else if pad > 16 {
+		pad = 16
 	}
 	var compiled *regexp.Regexp
 	if req.Mode == "regex" && req.RegexFind != "" {
@@ -722,7 +727,35 @@ func ComputeRenamePreview(req RenameRequest) []RenamePreviewRow {
 						break
 					}
 				}
-				if !isAllDigit && !strings.HasPrefix(lowExt, "s0") && lowExt != "strange" {
+				isEpToken := len(lowExt) >= 2 && (lowExt[0] == 'e' || lowExt[0] == 's') && func() bool {
+					rest := lowExt[1:]
+					if lowExt[0] == 's' {
+						if idx := strings.IndexByte(rest, 'e'); idx > 0 {
+							sPart, ePart := rest[:idx], rest[idx+1:]
+							for i := 0; i < len(sPart); i++ {
+								if sPart[i] < '0' || sPart[i] > '9' {
+									return false
+								}
+							}
+							if len(ePart) == 0 {
+								return false
+							}
+							for i := 0; i < len(ePart); i++ {
+								if ePart[i] < '0' || ePart[i] > '9' {
+									return false
+								}
+							}
+							return true
+						}
+					}
+					for i := 0; i < len(rest); i++ {
+						if rest[i] < '0' || rest[i] > '9' {
+							return false
+						}
+					}
+					return true
+				}()
+				if !isAllDigit && !isEpToken && !strings.HasPrefix(lowExt, "s0") && lowExt != "strange" {
 					ext = rawExt
 					stem = strings.TrimSuffix(f.Name, rawExt)
 				}

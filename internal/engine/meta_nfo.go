@@ -70,6 +70,7 @@ type RichSeasonMeta struct {
 	Premiered    string
 	Year         string
 	PosterURL    string
+	Actors       []RichActor
 	Episodes     map[int]RichEpisodeMeta
 }
 
@@ -373,6 +374,10 @@ func MarshalMovieNFO(m RichMediaMeta) ([]byte, error) {
 	if m.FanartURL != "" {
 		fanart = &xmlFanart{Thumb: []xmlThumb{{Preview: m.FanartURL, URL: m.FanartURL}}}
 	}
+	imdbID := ""
+	if !isDirtyID(m.IMDBID) {
+		imdbID = m.IMDBID
+	}
 	n := xmlMovieNFO{
 		Title:         m.Title,
 		OriginalTitle: m.OriginalTitle,
@@ -389,7 +394,7 @@ func MarshalMovieNFO(m RichMediaMeta) ([]byte, error) {
 		Rating:        nonZeroRating(m.Rating),
 		Ratings:       buildRatings(m.Provider, m.Rating, m.Votes),
 		TMDBID:        m.TMDBID,
-		IMDBID:        m.IMDBID,
+		IMDBID:        imdbID,
 		UniqueIDs:     buildUniqueIDs(m.TMDBID, m.IMDBID, m.TVDBID, m.BangumiID),
 		Set:           set,
 		Genres:        dedupStrings(m.Genres),
@@ -443,6 +448,14 @@ func MarshalTVShowNFO(m RichMediaMeta) ([]byte, error) {
 	if m.TMDBID > 0 {
 		epGuide = fmt.Sprintf(`{"tmdb": "%d"}`, m.TMDBID)
 	}
+	tvIMDB := ""
+	if !isDirtyID(m.IMDBID) {
+		tvIMDB = m.IMDBID
+	}
+	tvTVDB := ""
+	if !isDirtyID(m.TVDBID) {
+		tvTVDB = m.TVDBID
+	}
 	n := xmlTVShowNFO{
 		Title:         m.Title,
 		OriginalTitle: m.OriginalTitle,
@@ -462,8 +475,8 @@ func MarshalTVShowNFO(m RichMediaMeta) ([]byte, error) {
 		Season:        m.TotalSeasons,
 		Episode:       m.TotalEpisodes,
 		TMDBID:        m.TMDBID,
-		IMDBID:        m.IMDBID,
-		TVDBID:        m.TVDBID,
+		IMDBID:        tvIMDB,
+		TVDBID:        tvTVDB,
 		EpisodeGuide:  epGuide,
 		UniqueIDs:     buildUniqueIDs(m.TMDBID, m.IMDBID, m.TVDBID, m.BangumiID),
 		NamedSeasons:  named,
@@ -630,8 +643,10 @@ type ParsedNFOEx struct {
 }
 
 var (
-	reXMLDecl  = regexp.MustCompile(`(?i)<\?xml[^>]*\?>`)
 	reXXEGuard = regexp.MustCompile(`(?i)<!\s*(DOCTYPE|ENTITY)\b`)
+	reXMLTag   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]*$`)
+	reYear4    = regexp.MustCompile(`^\d{4}`)
+	reGenreTag = regexp.MustCompile(`(?is)^(<genre(?:\s[^>]*)?>)(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))(</genre>)`)
 )
 
 // ParseNFOExtended parses an NFO file safely (XXE guard, BOM removal, CDATA support,
@@ -732,21 +747,27 @@ func ParseNFOExtended(raw []byte) ParsedNFOEx {
 						out.Outline = val
 					}
 				case "year":
-					if out.Year == "" && len(val) >= 4 {
-						out.Year = val[:4]
+					if out.Year == "" {
+						if y := reYear4.FindString(val); y != "" {
+							out.Year = y
+						}
 					}
 				case "premiered":
 					if out.Premiered == "" && val != "" {
 						out.Premiered = val
-						if out.Year == "" && len(val) >= 4 {
-							out.Year = val[:4]
+						if out.Year == "" {
+							if y := reYear4.FindString(val); y != "" {
+								out.Year = y
+							}
 						}
 					}
 				case "aired":
 					if out.Aired == "" && val != "" {
 						out.Aired = val
-						if out.Year == "" && len(val) >= 4 {
-							out.Year = val[:4]
+						if out.Year == "" {
+							if y := reYear4.FindString(val); y != "" {
+								out.Year = y
+							}
 						}
 					}
 				case "tmdbid":
@@ -833,42 +854,42 @@ func ParseNFOExtended(raw []byte) ParsedNFOEx {
 
 // englishGenreMap translates standard TMDB/TVDB English genres into Simplified Chinese.
 var englishGenreMap = map[string]string{
-	"action":            "动作",
-	"adventure":         "冒险",
+	"action":             "动作",
+	"adventure":          "冒险",
 	"action & adventure": "动作冒险",
-	"animation":         "动画",
-	"anime":             "动画",
-	"comedy":            "喜剧",
-	"crime":             "犯罪",
-	"documentary":       "纪录",
-	"drama":             "剧情",
-	"family":            "家庭",
-	"fantasy":           "奇幻",
-	"history":           "历史",
-	"horror":            "恐怖",
-	"kids":              "儿童",
-	"music":             "音乐",
-	"musical":           "歌舞",
-	"mystery":           "悬疑",
-	"news":              "新闻",
-	"reality":           "真人秀",
-	"romance":           "爱情",
-	"science fiction":   "科幻",
-	"sci-fi":            "科幻",
-	"sci-fi & fantasy":  "科幻奇幻",
-	"soap":              "肥皂剧",
-	"talk":              "脱口秀",
-	"tv movie":          "电视电影",
-	"thriller":          "惊悚",
-	"war":               "战争",
-	"war & politics":    "战争政治",
-	"western":           "西部",
-	"biography":         "传记",
-	"sport":             "运动",
-	"short":             "短片",
-	"film-noir":         "黑色电影",
-	"suspense":          "悬疑",
-	"mini-series":       "迷你剧",
+	"animation":          "动画",
+	"anime":              "动画",
+	"comedy":             "喜剧",
+	"crime":              "犯罪",
+	"documentary":        "纪录",
+	"drama":              "剧情",
+	"family":             "家庭",
+	"fantasy":            "奇幻",
+	"history":            "历史",
+	"horror":             "恐怖",
+	"kids":               "儿童",
+	"music":              "音乐",
+	"musical":            "歌舞",
+	"mystery":            "悬疑",
+	"news":               "新闻",
+	"reality":            "真人秀",
+	"romance":            "爱情",
+	"science fiction":    "科幻",
+	"sci-fi":             "科幻",
+	"sci-fi & fantasy":   "科幻奇幻",
+	"soap":               "肥皂剧",
+	"talk":               "脱口秀",
+	"tv movie":           "电视电影",
+	"thriller":           "惊悚",
+	"war":                "战争",
+	"war & politics":     "战争政治",
+	"western":            "西部",
+	"biography":          "传记",
+	"sport":              "运动",
+	"short":              "短片",
+	"film-noir":          "黑色电影",
+	"suspense":           "悬疑",
+	"mini-series":        "迷你剧",
 }
 
 // TranslateEnglishGenre maps a standard English genre name to Chinese when known.
@@ -896,16 +917,48 @@ func isStrictXMLValid(b []byte) bool {
 // PatchNFOFields safely updates/inserts direct-child text tags and optionally translates English <genre> tags
 // without regex backreference hazards, preserving comments, BOM, actors, and custom tags.
 // Refuses structural field patching on multi-episode NFOs (>1 <episodedetails> block) to avoid corrupting sibling blocks.
+func countRootElement(raw []byte, tagName string) int {
+	src := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	dec := xml.NewDecoder(bytes.NewReader(src))
+	dec.Strict = false
+	depth := 0
+	count := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if depth == 1 && strings.EqualFold(t.Name.Local, tagName) {
+				count++
+			}
+		case xml.EndElement:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return count
+}
+
 func PatchNFOFields(raw []byte, patches map[string]string, translateGenres bool) ([]byte, bool) {
+	if len(raw) > 2<<20 {
+		return raw, false
+	}
+	if bytes.HasPrefix(raw, []byte{0xFF, 0xFE}) || bytes.HasPrefix(raw, []byte{0xFE, 0xFF}) {
+		return raw, false
+	}
 	if reXXEGuard.Match(raw) {
 		return raw, false
 	}
-	isMultiEp := bytes.Count(bytes.ToLower(raw), []byte("<episodedetails")) > 1
+	isMultiEp := countRootElement(raw, "episodedetails") > 1
 	out := raw
 	changed := false
 	if !isMultiEp {
 		for tag, val := range patches {
-			if strings.TrimSpace(val) == "" {
+			if strings.TrimSpace(val) == "" || !reXMLTag.MatchString(tag) {
 				continue
 			}
 			if next, c := replaceDirectXMLTag(out, tag, val); c {
@@ -1016,6 +1069,11 @@ func insertDirectXMLTag(raw []byte, tag, val string) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
+// IsNFOFieldLocked reports whether the NFO's <lockedfields> prevents editing field.
+func IsNFOFieldLocked(lockedFields string, field string) bool {
+	return isFieldLocked(lockedFields, field)
+}
+
 func isFieldLocked(lockedFields string, field string) bool {
 	if strings.TrimSpace(lockedFields) == "" {
 		return false
@@ -1027,8 +1085,12 @@ func isFieldLocked(lockedFields string, field string) bool {
 	for _, lf := range fields {
 		tok := strings.ToLower(strings.TrimSpace(lf))
 		switch tok {
-		case "name", "title", "originaltitle":
+		case "name", "title":
 			if target == "title" {
+				return true
+			}
+		case "originaltitle":
+			if target == "originaltitle" {
 				return true
 			}
 		case "overview", "plot", "outline":
@@ -1062,7 +1124,6 @@ func localizeGenresInXML(raw []byte) ([]byte, bool) {
 	if hasBOM {
 		src = raw[3:]
 	}
-	reGenre := regexp.MustCompile(`(?is)^(<genre(?:\s[^>]*)?>)(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))(</genre>)`)
 	var out bytes.Buffer
 	out.Grow(len(src))
 	changed := false
@@ -1091,7 +1152,11 @@ func localizeGenresInXML(raw []byte) ([]byte, bool) {
 			continue
 		}
 		if src[i] == '<' && len(src)-i >= 7 && strings.EqualFold(string(src[i:i+6]), "<genre") {
-			if sub := reGenre.FindSubmatch(src[i:]); len(sub) == 5 {
+			endWin := i + 512
+			if endWin > len(src) {
+				endWin = len(src)
+			}
+			if sub := reGenreTag.FindSubmatch(src[i:endWin]); len(sub) == 5 {
 				rawInner := sub[2]
 				if len(rawInner) == 0 {
 					rawInner = sub[3]

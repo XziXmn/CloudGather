@@ -129,47 +129,6 @@ var (
 	subCommonTrad = "這為發時經們個來對說麼點過還會動沒現著實給體測字幕繁語國學電視機開關無數進後關於與間處導產種當從應業應當問題經曆實際連結變係統並設讓將組別論運區強戰據聲報離確節傳研界驗斷難技備辦習響歷稱準值劃寫親院適屬調滿縣引聽該鐵簡"
 )
 
-func isLikelyWin1252Byte(b byte) bool {
-	return (b >= 0x80 && b <= 0x9F) || (b >= 0xC0 && b <= 0xFF)
-}
-
-func looksLikeWindows1252(sample []byte) bool {
-	if len(sample) == 0 {
-		return false
-	}
-	highCount := 0
-	isolatedHigh := 0
-	winPunct := 0
-	cjkTrail := func(b byte) bool {
-		return (b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFE)
-	}
-	for i := 0; i < len(sample); i++ {
-		b := sample[i]
-		if b < 0x80 {
-			continue
-		}
-		highCount++
-		if b >= 0x81 && b <= 0xFE && i+1 < len(sample) && cjkTrail(sample[i+1]) {
-			// Skip probable CJK double-byte pair so trail bytes 0x40-0x7E aren't misread as isolated ASCII neighbors.
-			highCount++
-			i++
-			continue
-		}
-		prevASCII := i == 0 || sample[i-1] < 0x80
-		nextASCII := i+1 >= len(sample) || sample[i+1] < 0x80
-		if b >= 0x91 && b <= 0x97 && (prevASCII || nextASCII) {
-			winPunct++
-		} else if isLikelyWin1252Byte(b) && prevASCII && nextASCII {
-			isolatedHigh++
-		}
-	}
-	if highCount == 0 {
-		return false
-	}
-	ratio := float64(highCount) / float64(len(sample))
-	return ratio < 0.20 && (isolatedHigh >= 1 || winPunct >= 1) && (isolatedHigh+winPunct)*2 >= highCount
-}
-
 func isWin1252Latin(r rune) bool {
 	if r >= 0x00C0 && r <= 0x00FF && r != 0x00D7 && r != 0x00F7 {
 		return true
@@ -354,9 +313,6 @@ func DecodeSubtitleUTF8(raw []byte) []byte {
 	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
 		raw = raw[3:]
 	}
-	if bytes.Contains(raw, []byte{0xEF, 0xBB, 0xBF}) {
-		raw = bytes.ReplaceAll(raw, []byte{0xEF, 0xBB, 0xBF}, nil)
-	}
 	if len(raw) >= 4 {
 		if raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0x00 && raw[3] == 0x00 {
 			return decodeUTF32(raw[4:], false)
@@ -390,7 +346,10 @@ func DecodeSubtitleUTF8(raw []byte) []byte {
 		}
 	}
 	if !utf8.Valid(raw) {
-		return decodeLegacySubtitleBytes(raw)
+		raw = decodeLegacySubtitleBytes(raw)
+	}
+	if bytes.Contains(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		raw = bytes.ReplaceAll(raw, []byte{0xEF, 0xBB, 0xBF}, nil)
 	}
 	return raw
 }

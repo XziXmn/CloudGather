@@ -19,6 +19,8 @@ import (
 
 const defaultLoginAPIBase = "https://login.123pan.com"
 
+var sharedPan123AuthClient = storage.NewHTTPClient(20)
+
 type authProvider struct{}
 
 func loginPasswordHTTP(ctx context.Context, hc *http.Client, loginBase, username, password string) (*storage.LoginResult, error) {
@@ -61,7 +63,7 @@ func loginPasswordHTTP(ctx context.Context, hc *http.Client, loginBase, username
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	defer resp.Body.Close()
+	defer storage.DrainAndClose(resp.Body)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err
@@ -99,7 +101,7 @@ func (a *authProvider) LoginPassword(ctx context.Context, username, password str
 	if extra != nil && strings.TrimSpace(extra["login_api_base"]) != "" {
 		loginBase = extra["login_api_base"]
 	}
-	return loginPasswordHTTP(ctx, storage.NewHTTPClient(20), loginBase, username, password)
+	return loginPasswordHTTP(ctx, sharedPan123AuthClient, loginBase, username, password)
 }
 
 func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) (*storage.QRStartResult, error) {
@@ -117,11 +119,11 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 	req.Header.Set("App-Version", "3")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
 
-	resp, err := storage.NewHTTPClient(15).Do(req)
+	resp, err := sharedPan123AuthClient.Do(req)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	defer drainAndClose(resp.Body)
+	defer storage.DrainAndClose(resp.Body)
 	rawQR, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if rerr != nil {
 		return nil, rerr
@@ -185,7 +187,7 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 	if err != nil {
 		return "", false, false, storage.SanitizeNetErr(err)
 	}
-	defer drainAndClose(resp1.Body)
+	defer storage.DrainAndClose(resp1.Body)
 	rawWX, rerr := io.ReadAll(io.LimitReader(resp1.Body, 1<<20))
 	if rerr != nil {
 		return "", false, false, rerr
@@ -232,7 +234,7 @@ func exchangeWechatQRToken(ctx context.Context, hc *http.Client, loginBase, uniI
 	if err != nil {
 		return "", false, false, storage.SanitizeNetErr(err)
 	}
-	defer drainAndClose(resp2.Body)
+	defer storage.DrainAndClose(resp2.Body)
 	rawSign, rerr := io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
 	if rerr != nil {
 		return "", false, false, rerr
@@ -273,7 +275,7 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if v := strings.TrimSpace(state["login_api_base"]); v != "" {
 		loginBase = strings.TrimRight(v, "/")
 	}
-	hc := storage.NewHTTPClient(15)
+	hc := sharedPan123AuthClient
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginBase+"/api/user/qr-code/result?uniID="+url.QueryEscape(uniID)+"&remember=true", nil)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
@@ -288,7 +290,7 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
-	defer drainAndClose(resp.Body)
+	defer storage.DrainAndClose(resp.Body)
 	rawPoll, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if rerr != nil {
 		return nil, rerr
@@ -385,11 +387,62 @@ func (a *authProvider) VerifySMSLogin(_ context.Context, _, _ string, _ map[stri
 }
 
 // webLoginPassword refreshes the driver's Web token using stored username/password and persists it.
-// Uses tokenMu singleflight double-check against failedTok without holding p.mu across HTTP or onPersist.
+// Uses singleflight refreshCall double-check against failedTok with an independent 15s context
+// so callers can cancel independently via ctx.Done() without aborting the shared login.
 func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string, error) {
 	if p.username == "" || p.password == "" {
 		return "", errors.New("未配置 123 云盘账号或密码")
 	}
+	p.refreshMu.Lock()
+	p.mu.RLock()
+	cur := strings.TrimSpace(p.webAuthToken)
+	if cur == "" && p.authMode == "web" {
+		cur = strings.TrimSpace(p.token)
+	}
+	dirty := p.persistDirty
+	p.mu.RUnlock()
+	if cur != "" && cur != failedTok {
+		p.refreshMu.Unlock()
+		if dirty {
+			p.tokenMu.Lock()
+			perr := p.flushPendingPersistLocked()
+			p.tokenMu.Unlock()
+			if perr != nil {
+				return "", perr
+			}
+		}
+		return cur, nil
+	}
+	if call := p.webRefresh; call != nil {
+		p.refreshMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", storage.SanitizeNetErr(ctx.Err())
+		case <-call.done:
+			if call.err != nil {
+				return "", call.err
+			}
+			return call.token, nil
+		}
+	}
+	call := &pan123RefreshCall{done: make(chan struct{})}
+	p.webRefresh = call
+	p.refreshMu.Unlock()
+
+	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	newTok, err := p.doWebLoginPassword(bgCtx, failedTok)
+	cancel()
+	call.token = newTok
+	call.err = err
+
+	p.refreshMu.Lock()
+	p.webRefresh = nil
+	close(call.done)
+	p.refreshMu.Unlock()
+	return newTok, err
+}
+
+func (p *Driver) doWebLoginPassword(ctx context.Context, failedTok string) (string, error) {
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	p.mu.RLock()
@@ -397,8 +450,14 @@ func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string
 	if cur == "" && p.authMode == "web" {
 		cur = strings.TrimSpace(p.token)
 	}
+	dirty := p.persistDirty
 	p.mu.RUnlock()
 	if cur != "" && cur != failedTok {
+		if dirty {
+			if perr := p.flushPendingPersistLocked(); perr != nil {
+				return "", perr
+			}
+		}
 		return cur, nil
 	}
 
@@ -409,21 +468,40 @@ func (p *Driver) webLoginPassword(ctx context.Context, failedTok string) (string
 	p.mu.Lock()
 	p.webAuthToken = res.Token
 	isWeb := p.authMode == "web"
+	extra := map[string]any{"web_auth_token": res.Token}
+	persistTok := ""
 	if isWeb {
 		p.token = res.Token
 		p.tokExp = time.Now().Add(25 * 24 * time.Hour)
+		extra["auth_mode"] = "web"
+		persistTok = res.Token
+	}
+	gen := p.persistGen
+	callTok := persistTok
+	callExtra := extra
+	if p.onPersist != nil {
+		p.recordPendingPersistLocked(persistTok, extra)
+		gen = p.persistGen
+		if p.pendingPersistTok != "" {
+			callTok = p.pendingPersistTok
+		}
+		if len(p.pendingPersistExtra) > 0 {
+			callExtra = make(map[string]any, len(p.pendingPersistExtra))
+			for k, v := range p.pendingPersistExtra {
+				callExtra[k] = v
+			}
+		}
 	}
 	p.mu.Unlock()
 	if p.onPersist != nil {
-		if isWeb {
-			_ = p.onPersist(res.Token, "", map[string]any{
-				"auth_mode":      "web",
-				"web_auth_token": res.Token,
-			})
-		} else {
-			_ = p.onPersist("", "", map[string]any{
-				"web_auth_token": res.Token,
-			})
+		if perr := p.onPersist(callTok, "", callExtra); perr == nil {
+			p.mu.Lock()
+			if p.persistGen == gen {
+				p.persistDirty = false
+				p.pendingPersistTok = ""
+				p.pendingPersistExtra = nil
+			}
+			p.mu.Unlock()
 		}
 	}
 	return res.Token, nil

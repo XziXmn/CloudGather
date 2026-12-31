@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XziXmn/CloudGather/v2/internal/bus"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
@@ -129,28 +130,25 @@ func isBlockedAIURL(raw string) bool {
 	return false
 }
 
-func isPrivateOrReservedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	return isPrivateOrReservedAddr(addr)
-}
-
 func isProtectedOutboundKey(k string) bool {
 	switch strings.ToLower(strings.TrimSpace(k)) {
 	case "api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
 		"proxyurl", "proxy_url", "aibaseurl", "ai_base_url", "metaaibaseurl", "meta_ai_base_url",
+		"metaaiproxyurl", "meta_ai_proxy_url", "metaaiuseproxy", "meta_ai_use_proxy",
+		"metaaitranslateenabled", "meta_ai_translate_enabled",
+		"metaaiscrapeenabled", "meta_ai_scrape_enabled",
+		"metaaisubreviewenabled", "meta_ai_sub_review_enabled",
+		"metaaitimeoutsec", "meta_ai_timeout_sec",
+		"aifallback", "ai_fallback", "useai", "use_ai", "aiscrape", "ai_scrape",
 		"aimodel", "ai_model", "metaaimodel", "meta_ai_model",
 		"custombase", "custom_base", "overrideserver", "override_server",
 		"tmdbapikey", "tmdb_api_key", "bangumitoken", "bangumi_token",
+		"tmdbapibaseurl", "tmdb_api_base_url", "tmdbimgbaseurl", "tmdb_img_base_url",
 		"fanartapikey", "fanart_api_key", "metaaiapikey", "meta_ai_api_key", "aiapikey", "ai_api_key",
-		"webhookurl", "webhook_url", "webhookurls", "notifywebhookurl", "notify_webhook_url",
+		"webhookurl", "webhook_url", "webhookurls", "webhook_urls", "notifywebhookurl", "notify_webhook_url",
 		"notifymuseurl", "notify_muse_url", "tgbridgeurl", "tg_bridge_url",
 		"tgbridgetoken", "tg_bridge_token", "tgingestsecret", "tg_ingest_secret",
+		"cfsolverurl", "cf_solver_url",
 		"cookie", "password", "mirrorurl", "mirror_url",
 		"refresh_token", "refreshtoken", "web_auth_token", "webauthtoken",
 		"client_secret", "clientsecret", "access_token", "accesstoken",
@@ -185,6 +183,76 @@ func validateSafePluginMapForAI(cur, prev map[string]any) error {
 	return validateSafeMapForAI(cur, prev, "出站代理或端点")
 }
 
+func isExtraProtectedStorageKey(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "allow_upload", "auth_mode", "share_mode":
+		return true
+	}
+	return isProtectedOutboundKey(k)
+}
+
+// preserveProtectedKeysForAI backfills protected outbound/storage keys omitted by an AI patch
+// so omitting a key never silently erases or resets an existing protected configuration.
+func preserveProtectedKeysForAI(cur, prev map[string]any, includeStorageMode bool) {
+	if cur == nil || prev == nil {
+		return
+	}
+	for pk, pv := range prev {
+		var curKey string
+		found := false
+		for ck := range cur {
+			if strings.EqualFold(ck, pk) {
+				curKey = ck
+				found = true
+				break
+			}
+		}
+		if pm, isMap := pv.(map[string]any); isMap {
+			if found {
+				if cm, ok := cur[curKey].(map[string]any); ok {
+					preserveProtectedKeysForAI(cm, pm, includeStorageMode)
+				}
+			}
+			continue
+		}
+		protected := isProtectedOutboundKey(pk)
+		if includeStorageMode {
+			protected = isExtraProtectedStorageKey(pk)
+		}
+		if !protected || found || pv == nil {
+			continue
+		}
+		if s, ok := pv.(string); ok && strings.TrimSpace(s) == "" {
+			continue
+		}
+		cur[pk] = pv
+	}
+}
+
+func preserveRewritePluginKeysForAI(cur, prev map[string]any) {
+	if cur == nil || prev == nil {
+		return
+	}
+	for _, k := range []string{"from", "to", "regex"} {
+		found := false
+		for ck := range cur {
+			if strings.EqualFold(ck, k) {
+				found = true
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		for pk, pv := range prev {
+			if strings.EqualFold(pk, k) && pv != nil {
+				cur[k] = pv
+				break
+			}
+		}
+	}
+}
+
 func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 	for k, v := range cur {
 		if sub, ok := v.(map[string]any); ok {
@@ -212,15 +280,21 @@ func validateSafeMapForAI(cur, prev map[string]any, label string) error {
 			if prev != nil {
 				for pk, pv := range prev {
 					if strings.EqualFold(pk, k) {
-						if pa, ok2 := pv.([]any); ok2 {
-							prevArr = pa
+						switch typed := pv.(type) {
+						case []any:
+							prevArr = typed
+						case []string:
+							prevArr = make([]any, len(typed))
+							for idx, s := range typed {
+								prevArr[idx] = s
+							}
 						}
 						break
 					}
 				}
 			}
 			if isProtectedOutboundKey(k) {
-				if !strings.EqualFold(k, "webhookurls") {
+				if !strings.EqualFold(k, "webhookurls") && !strings.EqualFold(k, "webhook_urls") {
 					return fmt.Errorf("安全保护：禁止 AI 客户端以数组类型覆写%s（%s）", label, k)
 				}
 				if len(arr) != len(prevArr) {
@@ -392,8 +466,25 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 				out[k] = v
 			}
 		}
-		if strings.EqualFold(plugID, "ext_scrape") && out["proxyUrl"] == nil && sys.ProxyURL != "" {
-			out["proxyUrl"] = sys.ProxyURL
+		if strings.EqualFold(plugID, "ext_scrape") || strings.EqualFold(plugID, "ext_meta_tmdb") {
+			if out["proxyUrl"] == nil && sys.ProxyURL != "" && strings.EqualFold(plugID, "ext_scrape") {
+				out["proxyUrl"] = sys.ProxyURL
+			}
+			if out["tmdbApiBaseUrl"] == nil && sys.TmdbAPIBaseURL != "" {
+				out["tmdbApiBaseUrl"] = sys.TmdbAPIBaseURL
+			}
+			if out["tmdbImgBaseUrl"] == nil && sys.TmdbImgBaseURL != "" {
+				out["tmdbImgBaseUrl"] = sys.TmdbImgBaseURL
+			}
+		}
+		if strings.EqualFold(plugID, "ext_meta_tmdb") && out["tmdbApiKey"] == nil && sys.TmdbAPIKey != "" {
+			out["tmdbApiKey"] = sys.TmdbAPIKey
+		}
+		if strings.EqualFold(plugID, "ext_meta_bangumi") && out["bangumiToken"] == nil && sys.BangumiToken != "" {
+			out["bangumiToken"] = sys.BangumiToken
+		}
+		if strings.EqualFold(plugID, "ext_meta_fanart") && out["fanartApiKey"] == nil && sys.FanartAPIKey != "" {
+			out["fanartApiKey"] = sys.FanartAPIKey
 		}
 		if strings.EqualFold(plugID, "ext_zh") && out["aiBaseUrl"] == nil && sys.MetaAIBaseURL != "" {
 			out["aiBaseUrl"] = sys.MetaAIBaseURL
@@ -510,10 +601,166 @@ func (s *Server) validatePipelineOutboundForAI(in store.Pipeline, prev *store.Pi
 					if err := validateRewritePluginForAI(md.Enabled, prevModifierEnByID[mk], md.Config, prevModifierByID[mk]); err != nil {
 						return err
 					}
+					if md.Config != nil {
+						preserveRewritePluginKeysForAI(md.Config, prevModifierByID[mk])
+					}
 				}
 				if len(md.Config) > 0 {
 					if err := validateSafePluginMapForAI(md.Config, prevModifierByID[mk]); err != nil {
 						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func principalHasPerm(p bus.Principal, want string) bool {
+	for _, perm := range p.Perms {
+		if perm == want {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePipelineSafetyAndCleanForAI blocks AI callers from weakening safety guardrails
+// or enabling destructive sync/cleanup modes without PermClean.
+func validatePipelineSafetyAndCleanForAI(in store.Pipeline, prev *store.Pipeline, sys store.SystemSettings, hasClean bool) error {
+	sysDefaults := store.SafetyOptions{
+		BlockOnError:      sys.DefaultBlockOnError,
+		BlockFlatConflict: sys.DefaultBlockFlatConflict,
+		MaxDeletePct:      sys.DefaultMaxDeletePct,
+		MinFileCount:      sys.DefaultMinFileCount,
+		GraceRuns:         sys.DefaultGraceRuns,
+	}
+	base := sysDefaults
+	if prev != nil && prev.Safety.Override {
+		base = prev.Safety
+	}
+	effectiveIn := in.Safety
+	if !in.Safety.Override {
+		effectiveIn = sysDefaults
+	}
+	if in.Safety.Override && !in.Safety.BlockOnError {
+		return fmt.Errorf("安全保护：禁止 AI 客户端关闭出错拦截（safety.blockOnError）")
+	}
+	if base.BlockOnError && !effectiveIn.BlockOnError {
+		return fmt.Errorf("安全保护：禁止 AI 客户端通过关闭 override 削弱出错拦截（safety.blockOnError）")
+	}
+	if base.BlockFlatConflict && !effectiveIn.BlockFlatConflict {
+		return fmt.Errorf("安全保护：禁止 AI 客户端关闭扁平冲突拦截（safety.blockFlatConflict）")
+	}
+	if base.MaxDeletePct > 0 && (effectiveIn.MaxDeletePct <= 0 || effectiveIn.MaxDeletePct > base.MaxDeletePct) {
+		return fmt.Errorf("安全保护：禁止 AI 客户端关闭或调高最大删除比例上限（safety.maxDeletePct）")
+	}
+	if base.GraceRuns > 0 && effectiveIn.GraceRuns < base.GraceRuns {
+		return fmt.Errorf("安全保护：禁止 AI 客户端缩短删除宽限轮次（safety.graceRuns）")
+	}
+	if base.MinFileCount > 0 && effectiveIn.MinFileCount < base.MinFileCount {
+		return fmt.Errorf("安全保护：禁止 AI 客户端降低最小文件数护栏（safety.minFileCount）")
+	}
+	checkForceNonEmpty := func(cfg map[string]any) error {
+		if cfg == nil {
+			return nil
+		}
+		if v, ok := findPrevKeyCI(cfg, "forceRemoveNonEmpty"); ok && strings.EqualFold(v, "true") {
+			return fmt.Errorf("安全保护：禁止 AI 客户端开启 forceRemoveNonEmpty")
+		}
+		return nil
+	}
+	if in.Backup.ForceRemoveNonEmpty && (prev == nil || !prev.Backup.ForceRemoveNonEmpty) {
+		return fmt.Errorf("安全保护：禁止 AI 客户端开启 backup.forceRemoveNonEmpty")
+	}
+	isSyncMode := func(mode string) bool {
+		return strings.EqualFold(strings.TrimSpace(mode), "sync")
+	}
+	if !hasClean {
+		prevClean := prev != nil && prev.Backup.CleanEnabled
+		if in.Backup.CleanEnabled && !prevClean {
+			return fmt.Errorf("权限不足：开启源文件清理（backup.cleanEnabled）需要 clean 权限")
+		}
+		prevStrmSync := prev != nil && isSyncMode(prev.Strm.UpdateMode)
+		if isSyncMode(in.Strm.UpdateMode) && !prevStrmSync {
+			return fmt.Errorf("权限不足：启用 STRM 同步删除模式（strm.updateMode=sync）需要 clean 权限")
+		}
+		prevDelLocal := prev != nil && prev.Strm.SyncDeleteLocal
+		if in.Strm.SyncDeleteLocal && !prevDelLocal {
+			return fmt.Errorf("权限不足：开启 strm.syncDeleteLocal 需要 clean 权限")
+		}
+		prevDelCloud := prev != nil && prev.Strm.SyncDeleteCloud
+		if in.Strm.SyncDeleteCloud && !prevDelCloud {
+			return fmt.Errorf("权限不足：开启 strm.syncDeleteCloud 需要 clean 权限")
+		}
+	}
+	prevModByID := map[string]store.TaskModule{}
+	if prev != nil {
+		for _, pm := range prev.Modules {
+			if pm.ID != "" {
+				prevModByID[pm.ID] = pm
+			}
+		}
+	}
+	for _, m := range in.Modules {
+		if m.Type == "source_cleanup" {
+			if err := checkForceNonEmpty(m.Config); err != nil {
+				return err
+			}
+			if !hasClean && m.Enabled {
+				pm, ok := prevModByID[m.ID]
+				if !ok || !pm.Enabled {
+					return fmt.Errorf("权限不足：启用源文件清理（source_cleanup）需要 clean 权限")
+				}
+			}
+		}
+		if (m.Type == "file_sync" || m.Type == "strm_gen") && !hasClean {
+			um, _ := findPrevKeyCI(m.Config, "updateMode")
+			if isSyncMode(um) {
+				pm, ok := prevModByID[m.ID]
+				pum, _ := findPrevKeyCI(pm.Config, "updateMode")
+				if !ok || !isSyncMode(pum) {
+					return fmt.Errorf("权限不足：将 %s 设为 sync 模式需要 clean 权限", m.Type)
+				}
+			}
+		}
+	}
+	if in.Workflow != nil {
+		prevNodes := map[string]store.WorkflowNode{}
+		prevMods := map[string]store.WorkflowModifier{}
+		if prev != nil && prev.Workflow != nil {
+			for _, pn := range prev.Workflow.Nodes {
+				if pn.ID != "" {
+					prevNodes[pn.ID] = pn
+				}
+				for _, pm := range pn.Modifiers {
+					if pm.ID != "" {
+						prevMods[pn.ID+"\x00"+pm.ID] = pm
+					}
+				}
+			}
+		}
+		for _, n := range in.Workflow.Nodes {
+			if (n.Type == "file_sync" || n.Type == "strm_gen") && !hasClean {
+				um, _ := findPrevKeyCI(n.Config, "updateMode")
+				if isSyncMode(um) {
+					pn, ok := prevNodes[n.ID]
+					pum, _ := findPrevKeyCI(pn.Config, "updateMode")
+					if !ok || !isSyncMode(pum) {
+						return fmt.Errorf("权限不足：将 %s 节点设为 sync 模式需要 clean 权限", n.Type)
+					}
+				}
+			}
+			for _, md := range n.Modifiers {
+				if md.Type == "source_cleanup" {
+					if err := checkForceNonEmpty(md.Config); err != nil {
+						return err
+					}
+					if !hasClean && md.Enabled {
+						pm, ok := prevMods[n.ID+"\x00"+md.ID]
+						if !ok || !pm.Enabled {
+							return fmt.Errorf("权限不足：启用源文件清理挂件（source_cleanup）需要 clean 权限")
+						}
 					}
 				}
 			}

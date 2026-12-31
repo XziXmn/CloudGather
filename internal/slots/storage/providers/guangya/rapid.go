@@ -5,23 +5,13 @@ package guangya
 import (
 	"context"
 	"errors"
+	"os"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 )
-
-func isHexLen(s string, want int) bool {
-	if len(s) != want {
-		return false
-	}
-	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
-}
 
 func (g *Driver) cleanupRapidTask(taskID string) {
 	if strings.TrimSpace(taskID) == "" {
@@ -46,7 +36,10 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	if g.authMode != modeFull {
 		return storage.RapidUploadResult{}, storage.ErrNotSupported
 	}
-	if strings.TrimSpace(probe.Name) == "" || probe.SizeByte <= 0 {
+	if err := storage.ValidateSafeFilename(probe.Name); err != nil {
+		return storage.RapidUploadResult{}, err
+	}
+	if probe.SizeByte <= 0 {
 		return storage.RapidUploadResult{}, errors.New("秒传探测需要有效的文件名与体积")
 	}
 	md5Clean := strings.ToLower(strings.TrimSpace(probe.MD5))
@@ -54,15 +47,29 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	if md5Clean == "" && gcidClean == "" {
 		return storage.RapidUploadResult{Matched: false}, nil
 	}
-	if md5Clean != "" && !isHexLen(md5Clean, 32) {
+	if md5Clean != "" && !storage.IsHexLen(md5Clean, 32) {
 		return storage.RapidUploadResult{}, errors.New("秒传探测需要 32 位十六进制 MD5")
 	}
-	if gcidClean != "" && !isHexLen(gcidClean, 40) {
+	if gcidClean != "" && !storage.IsHexLen(gcidClean, 40) {
 		return storage.RapidUploadResult{}, errors.New("秒传探测需要 40 位十六进制 GCID")
 	}
 	parentID, err := g.EnsureDir(ctx, probe.DstDirRel)
 	if err != nil {
 		return storage.RapidUploadResult{}, err
+	}
+	parentFull := storage.JoinRemote(g.root, probe.DstDirRel)
+	cleanDstRel := path.Clean(strings.TrimSuffix("/"+strings.TrimPrefix(strings.ReplaceAll(probe.DstDirRel, "\\", "/"), "/"), "/") + "/" + probe.Name)
+	uploadName := probe.Name
+	oldFileID := ""
+	if probe.Overwrite {
+		unlockOW := g.acquireOverwriteLock(parentID + "\x00" + probe.Name)
+		defer unlockOW()
+		if existing, serr := g.Stat(ctx, cleanDstRel); serr == nil && existing.FileID != "" && !existing.IsDir {
+			oldFileID = existing.FileID
+			uploadName = ".cirro_tmp_" + randomHex(5)
+		} else if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+			return storage.RapidUploadResult{}, serr
+		}
 	}
 	resBody := map[string]any{"fileSize": probe.SizeByte}
 	if md5Clean != "" {
@@ -79,7 +86,7 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	var code int
 	if err := g.postAPIRaw(ctx, "/nd.bizuserres.s/v1/get_res_center_token", map[string]any{
 		"capacity": 2,
-		"name":     probe.Name,
+		"name":     uploadName,
 		"res":      resBody,
 		"parentId": parentID,
 	}, &tokResp, &code, true); err != nil {
@@ -95,6 +102,13 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 		if strings.TrimSpace(fid) == "" {
 			g.cleanupRapidTask(taskID)
 			return storage.RapidUploadResult{}, errors.New("光鸭秒传返回成功但未确认落盘 fileId")
+		}
+		if oldFileID != "" && fid != oldFileID {
+			if _, _, rerr := g.replaceOldAndRename(ctx, fid, oldFileID, uploadName, probe.Name, cleanDstRel, parentFull); rerr != nil {
+				return storage.RapidUploadResult{}, rerr
+			}
+		} else {
+			g.invalidateCachePrefix(parentFull)
 		}
 		return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 	}
@@ -132,6 +146,13 @@ func (g *Driver) CheckRapidUpload(ctx context.Context, probe storage.RapidUpload
 	if strings.TrimSpace(fid) == "" {
 		g.cleanupRapidTask(taskID)
 		return storage.RapidUploadResult{}, errors.New("光鸭秒传探测命中但未确认落盘 fileId")
+	}
+	if oldFileID != "" && fid != oldFileID {
+		if _, _, rerr := g.replaceOldAndRename(ctx, fid, oldFileID, uploadName, probe.Name, cleanDstRel, parentFull); rerr != nil {
+			return storage.RapidUploadResult{}, rerr
+		}
+	} else {
+		g.invalidateCachePrefix(parentFull)
 	}
 	return storage.RapidUploadResult{Matched: true, FileID: fid}, nil
 }

@@ -1,16 +1,14 @@
 package engine
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html"
 	"io"
 	"math"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -156,7 +154,41 @@ func primaryLangCode(lang string) string {
 	return s
 }
 
+func effectiveTMDBAPIBase(ctx context.Context) string {
+	if opts := MetaRuntimeFromCtx(ctx); opts.TMDBAPIBase != "" {
+		return strings.TrimRight(opts.TMDBAPIBase, "/")
+	}
+	return strings.TrimRight(tmdbAPIBase, "/")
+}
+
+func effectiveTMDBImgBase(ctx context.Context) string {
+	if opts := MetaRuntimeFromCtx(ctx); opts.TMDBImgBase != "" {
+		return strings.TrimRight(opts.TMDBImgBase, "/")
+	}
+	return strings.TrimRight(tmdbImgBase, "/")
+}
+
+func metaBaseCacheSuffix(ctx context.Context) string {
+	opts := MetaRuntimeFromCtx(ctx)
+	if opts.TMDBAPIBase == "" && opts.TMDBImgBase == "" && !opts.PreferOriginalPoster {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(opts.TMDBAPIBase + "\x00" + opts.TMDBImgBase))
+	return fmt.Sprintf(":alt=%x:%d", sum[:4], boolToInt(opts.PreferOriginalPoster))
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func pickTMDBImage(items []tmdbImageItem, prefLang, origLang string, preferTextless bool) string {
+	return pickTMDBImageWithMode(items, prefLang, origLang, preferTextless, false)
+}
+
+func pickTMDBImageWithMode(items []tmdbImageItem, prefLang, origLang string, preferTextless, preferOriginal bool) string {
 	if len(items) == 0 {
 		return ""
 	}
@@ -171,6 +203,24 @@ func pickTMDBImage(items []tmdbImageItem, prefLang, origLang string, preferTextl
 				return 3
 			}
 			if prefMain != "" && li == prefMain {
+				return 2
+			}
+			if li == "en" {
+				return 1
+			}
+			return 0
+		}
+		if preferOriginal && origMain != "" {
+			if li == origMain {
+				return 5
+			}
+			if pref != "" && li == pref {
+				return 4
+			}
+			if prefMain != "" && li == prefMain {
+				return 3
+			}
+			if li == "" {
 				return 2
 			}
 			if li == "en" {
@@ -246,46 +296,106 @@ func chineseRegionPriority(targetLang string) []string {
 }
 
 func applyChineseTranslationFallback(m *RichMediaMeta, list []tmdbTranslation, targetLang string) {
-	if !strings.HasPrefix(strings.ToLower(targetLang), "zh") {
-		return
-	}
-	needTitle := !containsHan(m.Title) || NeedsChineseLocalization(m.Title)
-	needPlot := !IsUsefulPlot(m.Plot) || NeedsChineseLocalization(m.Plot)
-	needTag := strings.TrimSpace(m.Tagline) == "" || NeedsChineseLocalization(m.Tagline)
+	applyTranslationFallbackWithOpts(m, list, targetLang, DefaultMetaRuntimeOptions())
+}
+
+func applyTranslationFallbackWithOpts(m *RichMediaMeta, list []tmdbTranslation, targetLang string, opts MetaRuntimeOptions) {
+	wantZh := strings.HasPrefix(strings.ToLower(targetLang), "zh")
+	needTitle := wantZh && (!IsChineseText(m.Title) || NeedsChineseLocalization(m.Title))
+	needPlot := wantZh && (!IsUsefulPlot(m.Plot) || NeedsChineseLocalization(m.Plot))
+	needTag := wantZh && (strings.TrimSpace(m.Tagline) == "" || NeedsChineseLocalization(m.Tagline))
 	if !needTitle && !needPlot && !needTag {
+		if opts.ConvertToSimplified && (strings.HasPrefix(strings.ToLower(targetLang), "zh-cn") || strings.HasPrefix(strings.ToLower(targetLang), "zh-sg") || strings.EqualFold(targetLang, "zh")) {
+			m.Title = ConvertTraditionalToSimplified(m.Title)
+			m.Plot = ConvertTraditionalToSimplified(m.Plot)
+			m.Tagline = ConvertTraditionalToSimplified(m.Tagline)
+		}
+		if opts.BlockNonFallbackOverview && !IsOverviewAllowedByFallback(m.Plot, opts.FallbackLanguages) {
+			m.Plot = ""
+		}
 		return
 	}
-	priority := chineseRegionPriority(targetLang)
-	byRegion := make(map[string]tmdbTranslation, len(list))
-	for _, tr := range list {
-		if strings.EqualFold(tr.ISO6391, "zh") {
-			byRegion[strings.ToUpper(tr.ISO31661)] = tr
+	chain := opts.FallbackLanguages
+	if len(chain) == 0 {
+		for _, reg := range chineseRegionPriority(targetLang) {
+			chain = append(chain, "zh-"+reg)
 		}
 	}
-	for _, region := range priority {
-		tr, ok := byRegion[region]
+	byLangRegion := make(map[string]tmdbTranslation, len(list))
+	byLang := make(map[string]tmdbTranslation, len(list))
+	for _, tr := range list {
+		lg := strings.ToLower(strings.TrimSpace(tr.ISO6391))
+		rg := strings.ToUpper(strings.TrimSpace(tr.ISO31661))
+		if lg == "" {
+			continue
+		}
+		if rg != "" {
+			byLangRegion[lg+"-"+rg] = tr
+		}
+		if _, exists := byLang[lg]; !exists {
+			byLang[lg] = tr
+		}
+	}
+	for _, entry := range chain {
+		eLow := strings.ToLower(strings.TrimSpace(entry))
+		if eLow == "" {
+			continue
+		}
+		var tr tmdbTranslation
+		var ok bool
+		if idx := strings.IndexAny(eLow, "-_"); idx > 0 {
+			key := eLow[:idx] + "-" + strings.ToUpper(eLow[idx+1:])
+			tr, ok = byLangRegion[key]
+		}
+		if !ok {
+			tr, ok = byLang[primaryLangCode(eLow)]
+		}
 		if !ok {
 			continue
 		}
+		isZhEntry := primaryLangCode(eLow) == "zh"
 		candTitle := strings.TrimSpace(tr.Data.Title)
 		if candTitle == "" {
 			candTitle = strings.TrimSpace(tr.Data.Name)
 		}
-		if needTitle && containsHan(candTitle) && !NeedsChineseLocalization(candTitle) {
-			m.Title = candTitle
-			needTitle = false
+		if needTitle && candTitle != "" {
+			if isZhEntry && IsChineseText(candTitle) && !NeedsChineseLocalization(candTitle) {
+				m.Title = candTitle
+				needTitle = false
+			} else if !isZhEntry && m.Title == "" {
+				m.Title = candTitle
+				needTitle = false
+			}
 		}
-		if needPlot && IsUsefulPlot(tr.Data.Overview) && !NeedsChineseLocalization(tr.Data.Overview) {
-			m.Plot = strings.TrimSpace(tr.Data.Overview)
-			needPlot = false
+		if needPlot && IsUsefulPlot(tr.Data.Overview) {
+			if isZhEntry && !NeedsChineseLocalization(tr.Data.Overview) {
+				m.Plot = strings.TrimSpace(tr.Data.Overview)
+				needPlot = false
+			} else if !isZhEntry && !IsUsefulPlot(m.Plot) {
+				m.Plot = strings.TrimSpace(tr.Data.Overview)
+				needPlot = false
+			}
 		}
-		if needTag && strings.TrimSpace(tr.Data.Tagline) != "" && !NeedsChineseLocalization(tr.Data.Tagline) {
-			m.Tagline = strings.TrimSpace(tr.Data.Tagline)
-			needTag = false
+		if needTag && strings.TrimSpace(tr.Data.Tagline) != "" {
+			if isZhEntry && !NeedsChineseLocalization(tr.Data.Tagline) {
+				m.Tagline = strings.TrimSpace(tr.Data.Tagline)
+				needTag = false
+			} else if !isZhEntry && strings.TrimSpace(m.Tagline) == "" {
+				m.Tagline = strings.TrimSpace(tr.Data.Tagline)
+				needTag = false
+			}
 		}
 		if !needTitle && !needPlot && !needTag {
 			break
 		}
+	}
+	if opts.ConvertToSimplified && (strings.HasPrefix(strings.ToLower(targetLang), "zh-cn") || strings.HasPrefix(strings.ToLower(targetLang), "zh-sg") || strings.EqualFold(targetLang, "zh")) {
+		m.Title = ConvertTraditionalToSimplified(m.Title)
+		m.Plot = ConvertTraditionalToSimplified(m.Plot)
+		m.Tagline = ConvertTraditionalToSimplified(m.Tagline)
+	}
+	if opts.BlockNonFallbackOverview && !IsOverviewAllowedByFallback(m.Plot, opts.FallbackLanguages) {
+		m.Plot = ""
 	}
 }
 
@@ -330,11 +440,12 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	cacheKey := fmt.Sprintf("tmdb:movie:%d:%s:%s", tmdbID, strings.ToLower(lang), strings.ToLower(imgQuality))
+	opts := MetaRuntimeFromCtx(ctx)
+	cacheKey := fmt.Sprintf("tmdb:movie:%d:%s:%s%s", tmdbID, strings.ToLower(lang), strings.ToLower(imgQuality), metaBaseCacheSuffix(ctx))
 	if cached, ok := db.GetMetadataCache(cacheKey); ok {
 		var m RichMediaMeta
 		if json.Unmarshal([]byte(cached), &m) == nil && m.TMDBID > 0 {
-			applyMaxActors(&m, maxActors)
+			finalizeRichMeta(ctx, db, apiKey, proxyURL, lang, &m, opts, maxActors)
 			return m, nil
 		}
 	}
@@ -343,16 +454,16 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	}
 	imgLang := buildImageLangParam(lang, "")
 	u := fmt.Sprintf("%s/3/movie/%d?api_key=%s&language=%s&append_to_response=credits,release_dates,images,external_ids,translations&include_image_language=%s",
-		strings.TrimRight(tmdbAPIBase, "/"), tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(imgLang))
+		effectiveTMDBAPIBase(ctx), tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(imgLang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return RichMediaMeta{}, err
+		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichMediaMeta{}, fmt.Errorf("TMDB 电影详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -473,10 +584,10 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 		}
 		thumb := ""
 		if a.ProfilePath != "" {
-			thumb = tmdbImgBase + "/" + tmdbImageSize("profile", imgQuality) + a.ProfilePath
+			thumb = effectiveTMDBImgBase(ctx) + "/" + tmdbImageSize("profile", imgQuality) + a.ProfilePath
 		}
 		meta.Actors = append(meta.Actors, RichActor{
-			Name:   a.Name,
+			Name:   CleanPersonName(a.Name),
 			Role:   a.Character,
 			Thumb:  thumb,
 			TMDBID: a.ID,
@@ -502,11 +613,11 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 			}
 		}
 	}
-	// Zero-extra-request multi-region Chinese fallback.
-	applyChineseTranslationFallback(&meta, p.Translations.Translations, lang)
+	// Zero-extra-request multi-region fallback.
+	applyTranslationFallbackWithOpts(&meta, p.Translations.Translations, lang, opts)
 
-	imgRoot := strings.TrimRight(tmdbImgBase, "/")
-	if pp := pickTMDBImage(p.Images.Posters, lang, p.OriginalLanguage, false); pp != "" {
+	imgRoot := effectiveTMDBImgBase(ctx)
+	if pp := pickTMDBImageWithMode(p.Images.Posters, lang, p.OriginalLanguage, false, opts.PreferOriginalPoster); pp != "" {
 		meta.PosterURL = imgRoot + "/" + tmdbImageSize("poster", imgQuality) + pp
 	} else if p.PosterPath != "" {
 		meta.PosterURL = imgRoot + "/" + tmdbImageSize("poster", imgQuality) + p.PosterPath
@@ -523,7 +634,7 @@ func FetchTMDBMovieFull(ctx context.Context, db *store.DB, apiKey, lang, proxyUR
 	if raw, err := json.Marshal(meta); err == nil {
 		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), dynamicMetaTTL(meta.Premiered))
 	}
-	applyMaxActors(&meta, maxActors)
+	finalizeRichMeta(ctx, db, apiKey, proxyURL, lang, &meta, opts, maxActors)
 	return meta, nil
 }
 
@@ -535,11 +646,12 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	cacheKey := fmt.Sprintf("tmdb:tv:%d:%s:%s", tmdbID, strings.ToLower(lang), strings.ToLower(imgQuality))
+	opts := MetaRuntimeFromCtx(ctx)
+	cacheKey := fmt.Sprintf("tmdb:tv:%d:%s:%s%s", tmdbID, strings.ToLower(lang), strings.ToLower(imgQuality), metaBaseCacheSuffix(ctx))
 	if cached, ok := db.GetMetadataCache(cacheKey); ok {
 		var m RichMediaMeta
 		if json.Unmarshal([]byte(cached), &m) == nil && m.TMDBID > 0 {
-			applyMaxActors(&m, maxActors)
+			finalizeRichMeta(ctx, db, apiKey, proxyURL, lang, &m, opts, maxActors)
 			return m, nil
 		}
 	}
@@ -548,35 +660,35 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	}
 	imgLang := buildImageLangParam(lang, "")
 	u := fmt.Sprintf("%s/3/tv/%d?api_key=%s&language=%s&append_to_response=aggregate_credits,content_ratings,images,external_ids,translations&include_image_language=%s",
-		strings.TrimRight(tmdbAPIBase, "/"), tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(imgLang))
+		effectiveTMDBAPIBase(ctx), tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(imgLang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return RichMediaMeta{}, err
+		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichMediaMeta{}, fmt.Errorf("TMDB 剧集详情失败（HTTP %d）", resp.StatusCode)
 	}
 	var p struct {
-		ID               int     `json:"id"`
-		Name             string  `json:"name"`
-		OriginalName     string  `json:"original_name"`
-		OriginalLanguage string  `json:"original_language"`
-		Tagline          string  `json:"tagline"`
-		Overview         string  `json:"overview"`
-		FirstAirDate     string  `json:"first_air_date"`
-		Status           string  `json:"status"`
-		VoteAverage      float64 `json:"vote_average"`
-		VoteCount        int     `json:"vote_count"`
-		NumberOfSeasons  int     `json:"number_of_seasons"`
-		NumberOfEpisodes int     `json:"number_of_episodes"`
-		EpisodeRunTime   []int   `json:"episode_run_time"`
-		PosterPath       string  `json:"poster_path"`
-		BackdropPath     string  `json:"backdrop_path"`
+		ID               int      `json:"id"`
+		Name             string   `json:"name"`
+		OriginalName     string   `json:"original_name"`
+		OriginalLanguage string   `json:"original_language"`
+		Tagline          string   `json:"tagline"`
+		Overview         string   `json:"overview"`
+		FirstAirDate     string   `json:"first_air_date"`
+		Status           string   `json:"status"`
+		VoteAverage      float64  `json:"vote_average"`
+		VoteCount        int      `json:"vote_count"`
+		NumberOfSeasons  int      `json:"number_of_seasons"`
+		NumberOfEpisodes int      `json:"number_of_episodes"`
+		EpisodeRunTime   []int    `json:"episode_run_time"`
+		PosterPath       string   `json:"poster_path"`
+		BackdropPath     string   `json:"backdrop_path"`
 		OriginCountry    []string `json:"origin_country"`
 		CreatedBy        []struct {
 			Name string `json:"name"`
@@ -693,10 +805,10 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 		}
 		thumb := ""
 		if a.ProfilePath != "" {
-			thumb = tmdbImgBase + "/" + tmdbImageSize("profile", imgQuality) + a.ProfilePath
+			thumb = effectiveTMDBImgBase(ctx) + "/" + tmdbImageSize("profile", imgQuality) + a.ProfilePath
 		}
 		meta.Actors = append(meta.Actors, RichActor{
-			Name:   a.Name,
+			Name:   CleanPersonName(a.Name),
 			Role:   role,
 			Thumb:  thumb,
 			TMDBID: a.ID,
@@ -712,10 +824,10 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if meta.MPAA == "" && len(p.ContentRatings.Results) > 0 {
 		meta.MPAA = strings.TrimSpace(p.ContentRatings.Results[0].Rating)
 	}
-	applyChineseTranslationFallback(&meta, p.Translations.Translations, lang)
+	applyTranslationFallbackWithOpts(&meta, p.Translations.Translations, lang, opts)
 
-	imgRoot := strings.TrimRight(tmdbImgBase, "/")
-	if pp := pickTMDBImage(p.Images.Posters, lang, p.OriginalLanguage, false); pp != "" {
+	imgRoot := effectiveTMDBImgBase(ctx)
+	if pp := pickTMDBImageWithMode(p.Images.Posters, lang, p.OriginalLanguage, false, opts.PreferOriginalPoster); pp != "" {
 		meta.PosterURL = imgRoot + "/" + tmdbImageSize("poster", imgQuality) + pp
 	} else if p.PosterPath != "" {
 		meta.PosterURL = imgRoot + "/" + tmdbImageSize("poster", imgQuality) + p.PosterPath
@@ -740,7 +852,7 @@ func FetchTMDBTVFull(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, 
 	if raw, err := json.Marshal(meta); err == nil {
 		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), dynamicMetaTTL(meta.Premiered))
 	}
-	applyMaxActors(&meta, maxActors)
+	finalizeRichMeta(ctx, db, apiKey, proxyURL, lang, &meta, opts, maxActors)
 	return meta, nil
 }
 
@@ -753,7 +865,7 @@ func FetchTMDBSeasonFull(ctx context.Context, db *store.DB, apiKey, lang, proxyU
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	cacheKey := fmt.Sprintf("tmdb:season:%d:%d:%s:%s", showID, seasonNum, strings.ToLower(lang), strings.ToLower(imgQuality))
+	cacheKey := fmt.Sprintf("tmdb:season:%d:%d:%s:%s%s", showID, seasonNum, strings.ToLower(lang), strings.ToLower(imgQuality), metaBaseCacheSuffix(ctx))
 	if cached, ok := db.GetMetadataCache(cacheKey); ok {
 		var s RichSeasonMeta
 		if json.Unmarshal([]byte(cached), &s) == nil && s.Episodes != nil {
@@ -829,17 +941,17 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 	if err := tmdbLimiter.wait(ctx); err != nil {
 		return RichSeasonMeta{}, err
 	}
-	u := fmt.Sprintf("%s/3/tv/%d/season/%d?api_key=%s&language=%s",
-		strings.TrimRight(tmdbAPIBase, "/"), showID, seasonNum, url.QueryEscape(apiKey), url.QueryEscape(lang))
+	u := fmt.Sprintf("%s/3/tv/%d/season/%d?api_key=%s&language=%s&append_to_response=credits",
+		effectiveTMDBAPIBase(ctx), showID, seasonNum, url.QueryEscape(apiKey), url.QueryEscape(lang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return RichSeasonMeta{}, err
+		return RichSeasonMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return RichSeasonMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichSeasonMeta{}, fmt.Errorf("TMDB 季详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -850,7 +962,16 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 		AirDate      string `json:"air_date"`
 		SeasonNumber int    `json:"season_number"`
 		PosterPath   string `json:"poster_path"`
-		Episodes     []struct {
+		Credits      struct {
+			Cast []struct {
+				ID          int    `json:"id"`
+				Name        string `json:"name"`
+				Character   string `json:"character"`
+				Order       int    `json:"order"`
+				ProfilePath string `json:"profile_path"`
+			} `json:"cast"`
+		} `json:"credits"`
+		Episodes []struct {
 			ID            int     `json:"id"`
 			EpisodeNumber int     `json:"episode_number"`
 			SeasonNumber  int     `json:"season_number"`
@@ -881,7 +1002,7 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 	if len(p.AirDate) >= 4 {
 		year = p.AirDate[:4]
 	}
-	imgRoot := strings.TrimRight(tmdbImgBase, "/")
+	imgRoot := effectiveTMDBImgBase(ctx)
 	sm := RichSeasonMeta{
 		TMDBID:       p.ID,
 		SeasonNumber: p.SeasonNumber,
@@ -893,6 +1014,22 @@ func fetchTMDBSeasonRaw(ctx context.Context, apiKey, lang, proxyURL, imgQuality 
 	}
 	if p.PosterPath != "" {
 		sm.PosterURL = imgRoot + "/" + tmdbImageSize("poster", imgQuality) + p.PosterPath
+	}
+	for i, c := range p.Credits.Cast {
+		if i >= 30 {
+			break
+		}
+		thumb := ""
+		if c.ProfilePath != "" {
+			thumb = imgRoot + "/" + tmdbImageSize("profile", imgQuality) + c.ProfilePath
+		}
+		sm.Actors = append(sm.Actors, RichActor{
+			Name:   CleanPersonName(c.Name),
+			Role:   c.Character,
+			Thumb:  thumb,
+			TMDBID: c.ID,
+			Order:  c.Order,
+		})
 	}
 	for _, ep := range p.Episodes {
 		epYear := ""
@@ -968,7 +1105,7 @@ func FindTMDBByExternalID(ctx context.Context, db *store.DB, apiKey, lang, proxy
 	if strings.TrimSpace(lang) == "" {
 		lang = "zh-CN"
 	}
-	cacheKey := "tmdb:ext:" + src + ":" + id
+	cacheKey := "tmdb:ext:" + src + ":" + id + metaBaseCacheSuffix(ctx)
 	if db != nil {
 		if cached, ok := db.GetMetadataCache(cacheKey); ok {
 			var pair struct {
@@ -990,16 +1127,16 @@ func FindTMDBByExternalID(ctx context.Context, db *store.DB, apiKey, lang, proxy
 		return "", 0, err
 	}
 	u := fmt.Sprintf("%s/3/find/%s?api_key=%s&external_source=%s&language=%s",
-		strings.TrimRight(tmdbAPIBase, "/"), url.PathEscape(id), url.QueryEscape(apiKey), url.QueryEscape(src), url.QueryEscape(lang))
+		effectiveTMDBAPIBase(ctx), url.PathEscape(id), url.QueryEscape(apiKey), url.QueryEscape(src), url.QueryEscape(lang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return "", 0, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return "", 0, fmt.Errorf("TMDB find 失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1032,29 +1169,6 @@ func FindTMDBByExternalID(ctx context.Context, db *store.DB, apiKey, lang, proxy
 		_ = db.SetMetadataCache(cacheKey, "tmdb", string(raw), 30*24*time.Hour)
 	}
 	return mt, tid, nil
-}
-
-// FindTMDBByIMDB resolves an IMDb ID (tt...) to TMDB mediaType & ID via /3/find.
-func FindTMDBByIMDB(ctx context.Context, db *store.DB, apiKey, lang, proxyURL, imdbID string) (string, int, error) {
-	id := strings.ToLower(strings.TrimSpace(imdbID))
-	if db != nil && strings.HasPrefix(id, "tt") {
-		if cached, ok := db.GetMetadataCache("tmdb:imdb:" + id); ok {
-			var pair struct {
-				Type string `json:"type"`
-				ID   int    `json:"id"`
-			}
-			if json.Unmarshal([]byte(cached), &pair) == nil && pair.ID > 0 {
-				return pair.Type, pair.ID, nil
-			}
-		}
-	}
-	return FindTMDBByExternalID(ctx, db, apiKey, lang, proxyURL, "imdb_id", id)
-}
-
-// SearchTMDBMultiStep tries [chs+year, chs, eng+year, eng] and selects the best candidate by tiered scoring.
-func SearchTMDBMultiStep(ctx context.Context, apiKey, lang, proxyURL, mediaType, chsTitle, engTitle, year string) (MediaIdentifyResult, bool) {
-	best, ok, _ := SearchTMDBMultiStepErr(ctx, apiKey, lang, proxyURL, mediaType, chsTitle, engTitle, year)
-	return best, ok
 }
 
 // SearchTMDBMultiStepErr distinguishes genuine empty misses from network/provider errors
@@ -1114,7 +1228,7 @@ type fanartImageEntry struct {
 	Likes string `json:"likes"`
 }
 
-func pickFanartImage(list []fanartImageEntry, prefLang, origLang string) string {
+func pickFanartImageWithMode(list []fanartImageEntry, prefLang, origLang string, preferOriginal bool) string {
 	if len(list) == 0 {
 		return ""
 	}
@@ -1122,6 +1236,21 @@ func pickFanartImage(list []fanartImageEntry, prefLang, origLang string) string 
 	origMain := primaryLangCode(origLang)
 	rank := func(l string) int {
 		ll := strings.ToLower(strings.TrimSpace(l))
+		if preferOriginal && origMain != "" {
+			if ll == origMain {
+				return 5
+			}
+			if prefMain != "" && ll == prefMain {
+				return 4
+			}
+			if ll == "zh" {
+				return 3
+			}
+			if ll == "en" {
+				return 1
+			}
+			return 0
+		}
 		if prefMain != "" && ll == prefMain {
 			return 4
 		}
@@ -1185,7 +1314,7 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 		if err != nil {
 			return
 		}
-		defer drainAndCloseMeta(resp.Body)
+		defer drainAndClose(resp.Body)
 		if resp.StatusCode == http.StatusNotFound {
 			setNegCache(db, negKey, "fanart", 7*24*time.Hour)
 			return
@@ -1204,9 +1333,10 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 	if json.Unmarshal(body, &data) != nil {
 		return
 	}
-	pickFirst := func(keys ...string) string {
+	opts := MetaRuntimeFromCtx(ctx)
+	pickFirst := func(preferOrig bool, keys ...string) string {
 		for _, k := range keys {
-			if u := pickFanartImage(data[k], lang, m.OriginalLang); u != "" {
+			if u := pickFanartImageWithMode(data[k], lang, m.OriginalLang, preferOrig); u != "" {
 				return u
 			}
 		}
@@ -1214,39 +1344,39 @@ func EnrichWithFanart(ctx context.Context, db *store.DB, apiKey, proxyURL, lang 
 	}
 	// Fanart ClearLogo takes priority over TMDB (per MoviePilot module priority).
 	if m.MediaType == "movie" {
-		if u := pickFirst("hdmovielogo", "movielogo", "clearlogo"); u != "" {
+		if u := pickFirst(false, "hdmovielogo", "movielogo", "clearlogo"); u != "" {
 			m.ClearLogoURL = u
 		}
 		if m.BannerURL == "" {
-			m.BannerURL = pickFirst("moviebanner")
+			m.BannerURL = pickFirst(false, "moviebanner")
 		}
 		if m.ClearArtURL == "" {
-			m.ClearArtURL = pickFirst("hdmovieclearart", "movieart")
+			m.ClearArtURL = pickFirst(false, "hdmovieclearart", "movieart")
 		}
 		if m.DiscURL == "" {
-			m.DiscURL = pickFirst("moviedisc")
+			m.DiscURL = pickFirst(false, "moviedisc")
 		}
 		if m.FanartURL == "" {
-			m.FanartURL = pickFirst("moviebackground")
+			m.FanartURL = pickFirst(false, "moviebackground")
 		}
 		if m.PosterURL == "" {
-			m.PosterURL = pickFirst("movieposter")
+			m.PosterURL = pickFirst(opts.PreferOriginalPoster, "movieposter")
 		}
 	} else {
-		if u := pickFirst("hdtvlogo", "clearlogo"); u != "" {
+		if u := pickFirst(false, "hdtvlogo", "clearlogo"); u != "" {
 			m.ClearLogoURL = u
 		}
 		if m.BannerURL == "" {
-			m.BannerURL = pickFirst("tvbanner")
+			m.BannerURL = pickFirst(false, "tvbanner")
 		}
 		if m.ClearArtURL == "" {
-			m.ClearArtURL = pickFirst("hdclearart", "clearart")
+			m.ClearArtURL = pickFirst(false, "hdclearart", "clearart")
 		}
 		if m.FanartURL == "" {
-			m.FanartURL = pickFirst("showbackground")
+			m.FanartURL = pickFirst(false, "showbackground")
 		}
 		if m.PosterURL == "" {
-			m.PosterURL = pickFirst("tvposter")
+			m.PosterURL = pickFirst(opts.PreferOriginalPoster, "tvposter")
 		}
 	}
 }
@@ -1304,7 +1434,7 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 	if err != nil {
 		return RichMediaMeta{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return RichMediaMeta{}, fmt.Errorf("Bangumi 条目详情失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1434,7 +1564,7 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 		} else {
 			partialErr = true
 		}
-		drainAndCloseMeta(cr.Body)
+		drainAndClose(cr.Body)
 	} else {
 		partialErr = true
 	}
@@ -1464,7 +1594,7 @@ func FetchBangumiSubjectFull(ctx context.Context, db *store.DB, token, proxyURL 
 		} else {
 			partialErr = true
 		}
-		drainAndCloseMeta(pr.Body)
+		drainAndClose(pr.Body)
 	} else {
 		partialErr = true
 	}
@@ -1548,7 +1678,7 @@ func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjec
 		}
 		if resp.StatusCode >= 400 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			drainAndCloseMeta(resp.Body)
+			drainAndClose(resp.Body)
 			return normal, special, fmt.Errorf("bangumi episodes HTTP %d", resp.StatusCode)
 		}
 		var page struct {
@@ -1565,7 +1695,7 @@ func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjec
 			} `json:"data"`
 		}
 		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&page)
-		drainAndCloseMeta(resp.Body)
+		drainAndClose(resp.Body)
 		if derr != nil {
 			return normal, special, fmt.Errorf("bangumi episodes decode error: %w", derr)
 		}
@@ -1633,123 +1763,23 @@ func fetchBangumiEpisodesRaw(ctx context.Context, token, proxyURL string, subjec
 // TranslateViaOpenAI translates foreign plot/title/tagline to Simplified Chinese via an OpenAI-compatible API.
 // Returns an error instead of echoing original foreign text on failure.
 func isCloudMetadataHost(host string) bool {
-	h := strings.ToLower(strings.TrimRight(strings.Trim(strings.TrimSpace(host), "[]"), "."))
-	if h == "" {
-		return false
-	}
-	if h == "metadata.google.internal" || h == "metadata.goog" || h == "metadata.azure.com" {
-		return true
-	}
-	if z := strings.IndexByte(h, '%'); z > 0 {
-		h = h[:z]
-	}
-	if addr, err := netip.ParseAddr(h); err == nil {
-		addr = addr.Unmap()
-		if addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
-			return true
-		}
-		if addr.Is4() {
-			a := addr.As4()
-			if a[0] == 0 {
-				return true
-			}
-			if a[0] == 100 && a[1] == 100 && a[2] == 100 && a[3] == 200 {
-				return true
-			}
-		}
-		if addr == netip.MustParseAddr("fd00:ec2::254") {
-			return true
-		}
-		return false
-	}
-	return false
+	return store.IsBlockedProxyHost(host)
 }
 
 func TranslateViaOpenAI(ctx context.Context, baseURL, apiKey, model, proxyURL, text, kind string) (string, error) {
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if base == "" || strings.TrimSpace(apiKey) == "" || strings.TrimSpace(text) == "" {
-		return "", fmt.Errorf("missing AI translator config or text")
-	}
-	parsedBase, perr := url.Parse(base)
-	if perr != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
-		return "", fmt.Errorf("AI 接口地址须为有效的 http/https URL")
-	}
-	if isCloudMetadataHost(parsedBase.Hostname()) {
-		return "", fmt.Errorf("安全保护：禁止 AI 翻译请求访问云元数据地址")
-	}
-	if strings.TrimSpace(model) == "" {
-		model = "gpt-4o-mini"
-	}
-	endpoint := base + "/chat/completions"
-	if strings.HasSuffix(base, "/chat/completions") {
-		endpoint = base
-	}
-	prompt := "将以下外文影视简介翻译成简体中文。要求：1. 保留人名、地名等专有名词或采用通行官方译名；2. 表达自然流畅；3. 只返回翻译结果本身，不要添加任何解释或前缀。\n\n" + text
-	if kind == "title" {
-		prompt = "将以下外文影视标题翻译为简洁准确的简体中文片名/单集标题。只返回标题本身，不要加引号或解释。\n\n" + text
-	} else if kind == "tagline" {
-		prompt = "将以下外文影视宣传标语翻译成简洁有力的简体中文标语。只返回翻译结果本身。\n\n" + text
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"model":       model,
-		"temperature": 0.3,
-		"messages": []map[string]string{
-			{"role": "user", "content": prompt},
-		},
-	})
-	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(tctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
-	baseClient := metadataLongHTTPClient(proxyURL)
-	aiClient := *baseClient
-	aiClient.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if len(via) >= 3 {
-			return errors.New("AI 翻译重定向次数过多")
-		}
-		if r.URL.Scheme != parsedBase.Scheme || isCloudMetadataHost(r.URL.Hostname()) {
-			return errors.New("安全保护：禁止 AI 翻译重定向至不同协议或云元数据地址")
-		}
-		return nil
-	}
-	resp, err := aiClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("%s", SanitizeErrForLog(err))
-	}
-	defer drainAndCloseMeta(resp.Body)
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("AI 翻译请求失败（HTTP %d）", resp.StatusCode)
-	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-		return "", err
-	}
-	if len(out.Choices) == 0 {
-		return "", fmt.Errorf("AI 翻译返回为空")
-	}
-	translated := strings.TrimSpace(out.Choices[0].Message.Content)
-	if translated == "" || !containsHan(translated) {
-		return "", fmt.Errorf("AI 翻译未产出有效中文内容")
-	}
-	return translated, nil
+	return TranslateViaOpenAIWithTimeout(ctx, baseURL, apiKey, model, proxyURL, 30*time.Second, text, kind)
 }
 
 /* ---------------- Safe Artwork Downloader ---------------- */
 
 // DownloadArtworkChecked downloads an artwork image with magic-byte verification and returns canonical extension.
 func DownloadArtworkChecked(ctx context.Context, imageURL, proxyURL string) ([]byte, string, error) {
-	if !strings.HasPrefix(imageURL, "http://") && !strings.HasPrefix(imageURL, "https://") {
+	u, uerr := url.Parse(strings.TrimSpace(imageURL))
+	if uerr != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Hostname() == "" {
 		return nil, "", fmt.Errorf("不支持的图片地址协议")
+	}
+	if isCloudMetadataHost(u.Hostname()) {
+		return nil, "", fmt.Errorf("安全保护：禁止下载云元数据或保留地址图片")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
 	if err != nil {
@@ -1761,7 +1791,7 @@ func DownloadArtworkChecked(ctx context.Context, imageURL, proxyURL string) ([]b
 	if err != nil {
 		return nil, "", fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, "", fmt.Errorf("下载图片失败（HTTP %d）", resp.StatusCode)
 	}
@@ -1780,30 +1810,9 @@ func DownloadArtworkChecked(ctx context.Context, imageURL, proxyURL string) ([]b
 }
 
 func detectArtworkExt(data []byte, contentType, rawURL string) string {
-	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
-		return ".jpg"
-	}
-	if len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n" {
-		return ".png"
-	}
-	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
-		return ".webp"
-	}
-	// Reject HTML/JSON error bodies disguised as 200 OK.
-	ct := strings.ToLower(contentType)
-	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/json") {
-		return ""
-	}
-	if strings.Contains(ct, "png") || strings.HasSuffix(strings.ToLower(rawURL), ".png") {
-		return ".png"
-	}
-	if strings.Contains(ct, "webp") || strings.HasSuffix(strings.ToLower(rawURL), ".webp") {
-		return ".webp"
-	}
-	if strings.Contains(ct, "jpeg") || strings.HasSuffix(strings.ToLower(rawURL), ".jpg") {
-		return ".jpg"
-	}
-	return ""
+	_ = contentType
+	_ = rawURL
+	return detectStrictImageMagic(data)
 }
 
 // ScheduleEpisodeItem represents one episode's air date for subscription scheduling.
@@ -1847,7 +1856,7 @@ func tmdbFetchCachedJSON(ctx context.Context, db *store.DB, apiKey, proxyURL, ap
 			q.Set(k, v)
 		}
 	}
-	cacheKey := "tmdb_eg:" + apiPath + ":" + params["language"]
+	cacheKey := "tmdb_eg:" + apiPath + ":" + params["language"] + metaBaseCacheSuffix(ctx)
 	if db != nil {
 		if raw, ok := db.GetMetadataCache(cacheKey); ok && json.Unmarshal([]byte(raw), out) == nil {
 			return nil
@@ -1856,16 +1865,16 @@ func tmdbFetchCachedJSON(ctx context.Context, db *store.DB, apiKey, proxyURL, ap
 	if err := tmdbLimiter.wait(ctx); err != nil {
 		return err
 	}
-	u := fmt.Sprintf("%s/3%s?%s", strings.TrimRight(tmdbAPIBase, "/"), apiPath, q.Encode())
+	u := fmt.Sprintf("%s/3%s?%s", effectiveTMDBAPIBase(ctx), apiPath, q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
 	resp, err := doMetadataHTTPWithRetry(ctx, metadataLongHTTPClient(proxyURL), req)
 	if err != nil {
 		return fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("TMDB 请求失败（HTTP %d）", resp.StatusCode)
 	}
@@ -2038,7 +2047,7 @@ func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, prox
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	schedKey := fmt.Sprintf("schedule:tmdb:%d:s%d:%s", tmdbID, seasonNum, strings.ToLower(lang))
+	schedKey := fmt.Sprintf("schedule:tmdb:%d:s%d:%s%s", tmdbID, seasonNum, strings.ToLower(lang), metaBaseCacheSuffix(ctx))
 	if cached, ok := db.GetMetadataCache(schedKey); ok {
 		var info ShowScheduleInfo
 		if json.Unmarshal([]byte(cached), &info) == nil {
@@ -2060,7 +2069,7 @@ func FetchTMDBShowSchedule(ctx context.Context, db *store.DB, apiKey, lang, prox
 	if err != nil {
 		return ShowScheduleInfo{}, err
 	}
-	imgRoot := strings.TrimRight(tmdbImgBase, "/")
+	imgRoot := effectiveTMDBImgBase(ctx)
 	posterURL := ""
 	if tvBrief.PosterPath != "" {
 		posterURL = imgRoot + "/" + tmdbImageSize("poster", "balanced") + tvBrief.PosterPath

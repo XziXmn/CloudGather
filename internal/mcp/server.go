@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -374,7 +375,20 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				"content": []map[string]string{{"type": "text", "text": engine.SanitizeErrForLog(err)}},
 			}, nil
 		}
-		txt, _ := json.MarshalIndent(data, "", "  ")
+		const maxMCPToolRespBytes = 4 << 20 // 4 MiB hard cap per tool response
+		txt, merr := json.Marshal(data)
+		if merr != nil {
+			return map[string]any{
+				"isError": true,
+				"content": []map[string]string{{"type": "text", "text": engine.SanitizeErrForLog(merr)}},
+			}, nil
+		}
+		if len(txt) > maxMCPToolRespBytes {
+			return map[string]any{
+				"isError": true,
+				"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("响应体积超过限制（%d bytes > %d bytes），请缩小查询范围或分页读取", len(txt), maxMCPToolRespBytes)}},
+			}, nil
+		}
 		return map[string]any{
 			"content": []map[string]string{{"type": "text", "text": string(txt)}},
 		}, nil
@@ -387,10 +401,11 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				{"uri": "cirro://overview/pulse", "name": "运行概览", "description": "任务活跃数、存储健康与 MediaWarp 状态"},
 				{"uri": "cirro://storages/pool", "name": "存储列表", "description": "已连接存储状态与延时"},
 				{"uri": "cirro://pipelines/issues", "name": "异常任务", "description": "离线与失败任务摘要"},
-				{"uri": "cirro://library/audit", "name": "媒体库巡检", "description": "缺集、重片与失效 STRM 链接摘要"},
+				{"uri": "cirro://library/audit", "name": "媒体库检查", "description": "缺集、重片与失效 STRM 链接摘要"},
 				{"uri": "cirro://mediawarp/stats", "name": "MediaWarp 状态", "description": "302 缓存命中率、图片/字幕缓存与反代运行态"},
 				{"uri": "cirro://subscriptions/active", "name": "活跃订阅摘要", "description": "当前追更中、缺集告警与洗版升级订阅摘要（仅云盘三通道）"},
 				{"uri": "cirro://subscriptions/candidates", "name": "待裁决订阅候选", "description": "needs_ai_review / pending_approval 的待人工或 AI 裁决候选列表"},
+				{"uri": "cirro://ai/status", "name": "内置 AI 状态", "description": "内置 OpenAI 兼容 AI 服务配置状态（脱敏）、模型与插件场景开关"},
 			},
 		}, nil
 	case "resources/read":
@@ -408,6 +423,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			return nil, &rpcStatusError{code: -32002, msg: err.Error()}
 		}
 		txt, _ := json.Marshal(payload)
+		if len(txt) > 4<<20 {
+			return nil, &rpcStatusError{code: -32000, msg: "resource response exceeds 4MB limit"}
+		}
 		return map[string]any{
 			"contents": []map[string]string{{"uri": params.URI, "mimeType": "application/json", "text": string(txt)}},
 		}, nil
@@ -419,8 +437,9 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			"prompts": []map[string]string{
 				{"name": "diagnose_failed_runs", "description": "分析失败或离线任务并给出修复建议"},
 				{"name": "organize_messy_directory", "description": "识别乱名影视目录并预览批量重命名方案"},
-				{"name": "audit_media_library", "description": "巡检本地媒体库缺集、重片与死链 STRM"},
+				{"name": "audit_media_library", "description": "检查本地媒体库缺集、重片与死链 STRM"},
 				{"name": "review_subscription_candidates", "description": "依据规则组与云盘三通道（转存/离线/秒传）裁决待确认订阅候选"},
+				{"name": "scrape_and_localize_directory", "description": "端到端刮削、补全、读取并汉化指定影视目录元数据（支持内置 AI 或 MCP AI 亲自处理）"},
 			},
 		}, nil
 	case "prompts/get":
@@ -438,11 +457,13 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		case "diagnose_failed_runs":
 			msg = "请依次调用 runs_list、logs_list 和 storage_list，排查失败或离线任务的根因并给出最小修复方案。"
 		case "organize_messy_directory":
-			msg = "请先调用 fs_list 浏览目标目录，再调用 fs_identify 识别影片信息，最后调用 fs_rename_preview 展示前后对比，经确认后调用 fs_rename_apply。"
+			msg = "请先调用 fs_list 浏览目标目录，再调用 ai_identify_media（或自行识别）与 fs_identify 确认影片信息，最后调用 fs_rename_preview 展示前后对比，经确认后调用 fs_rename_apply；如需微调 NFO 可用 metadata_nfo_patch。"
 		case "audit_media_library":
 			msg = "请调用 library_audit 扫描本地媒体库并汇总缺集、重片、失效 STRM 链接与未识别项的整理建议。"
 		case "review_subscription_candidates":
-			msg = "请先读取 cirro://subscriptions/active 与 cirro://subscriptions/candidates，并调用 sub_rules_list 核对生效规则组；严格限定云盘三通道（分享转存/磁力离线/秒传，秒传未命中绝不实传），对比画质/字幕/洗版优先级后给出批准或忽略建议。"
+			msg = "请先读取 cirro://subscriptions/active 与 cirro://subscriptions/candidates，并调用 sub_rules_list 核对生效规则组；可调用 ai_review_candidate 参考内置 AI 裁决或由你直接调用 sub_approve_candidate / sub_reject_candidate（严格限定云盘三通道：分享转存/磁力离线/秒传，秒传未命中绝不实传）。"
+		case "scrape_and_localize_directory":
+			msg = "请先读取 cirro://ai/status 与调用 fs_list 浏览目标目录；可按需调用 metadata_scrape（刮削）/ metadata_complete（补缺）/ metadata_zh（汉化），或使用 metadata_nfo_read 读取单条 NFO、结合 fs_identify 与 ai_identify_media / ai_translate（或由你直接识别翻译），最后调用 metadata_nfo_patch 写回（支持一键撤销）。"
 		default:
 			return nil, &rpcStatusError{code: -32602, msg: fmt.Sprintf("unknown prompt: %s", params.Name)}
 		}
@@ -460,8 +481,14 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 func (s *Server) readResource(uri string) (any, error) {
 	switch uri {
 	case "cirro://overview/pulse":
-		ps, _ := s.db.ListPipelines()
-		st, _ := s.db.ListStorages(false)
+		ps, err := s.db.ListPipelines()
+		if err != nil {
+			return nil, err
+		}
+		st, err := s.db.ListStorages(false)
+		if err != nil {
+			return nil, err
+		}
 		active := 0
 		errored := 0
 		for _, pl := range ps {
@@ -489,9 +516,23 @@ func (s *Server) readResource(uri string) (any, error) {
 		}
 		return res, nil
 	case "cirro://storages/pool":
-		return s.db.ListStorages(false)
+		list, err := s.db.ListStorages(false)
+		if err != nil {
+			return nil, err
+		}
+		for i := range list {
+			list[i].RootPath = ""
+			list[i].Config.RootPath = ""
+			list[i].Config.MountFile = ""
+			list[i].Config.Username = ""
+			list[i].LastError = store.SanitizeURLSecrets(list[i].LastError)
+		}
+		return list, nil
 	case "cirro://pipelines/issues":
-		ps, _ := s.db.ListPipelines()
+		ps, err := s.db.ListPipelines()
+		if err != nil {
+			return nil, err
+		}
 		out := make([]store.Pipeline, 0)
 		for _, p := range ps {
 			if p.Status == "error" || p.Status == "offline" {
@@ -501,16 +542,27 @@ func (s *Server) readResource(uri string) (any, error) {
 		return out, nil
 	case "cirro://library/audit":
 		assets, err := s.db.ListMediaAssets("", "")
+		if err != nil {
+			return nil, err
+		}
+		const maxAuditItems = 200
+		if len(assets) > maxAuditItems {
+			assets = assets[:maxAuditItems]
+		}
 		for i := range assets {
 			assets[i].StrmTarget = store.SanitizeURLSecrets(assets[i].StrmTarget)
+			if assets[i].LocalPath != "" {
+				assets[i].LocalPath = filepath.Base(assets[i].LocalPath)
+			}
 		}
-		return assets, err
+		return assets, nil
 	case "cirro://mediawarp/stats":
 		mw, err := s.db.GetMediaWarpSettings()
 		if err != nil {
 			return nil, err
 		}
 		mw.SignSecret = ""
+		mw.CacheDir = ""
 		mw.BaseURL = store.SanitizeURLSecrets(mw.BaseURL)
 		mw.ProxyUpstream = store.SanitizeURLSecrets(mw.ProxyUpstream)
 		for i := range mw.ProxyInstances {
@@ -559,12 +611,19 @@ func (s *Server) readResource(uri string) (any, error) {
 			return nil, err
 		}
 		out := make([]map[string]any, 0)
+		const maxMCPCandidates = 200
 		for _, sub := range subs {
+			if len(out) >= maxMCPCandidates {
+				break
+			}
 			cands, cerr := s.db.ListSubscriptionCandidates(sub.ID, "")
 			if cerr != nil {
-				continue
+				return nil, cerr
 			}
 			for _, c := range cands {
+				if len(out) >= maxMCPCandidates {
+					break
+				}
 				if c.Status != "needs_ai_review" && c.Status != "pending_approval" {
 					continue
 				}
@@ -581,11 +640,48 @@ func (s *Server) readResource(uri string) (any, error) {
 					"hasZhSub":       c.HasZhSub,
 					"confidence":     c.Confidence,
 					"status":         c.Status,
-					"decisionNote":   c.DecisionNote,
+					"decisionNote":   store.SanitizeURLSecrets(c.DecisionNote),
 				})
 			}
 		}
 		return out, nil
+	case "cirro://ai/status":
+		sys, err := s.db.GetSystemSettings()
+		if err != nil {
+			return nil, err
+		}
+		strmRenameAI := false
+		if plugs, perr := s.db.ListPlugins(); perr == nil {
+			for _, pl := range plugs {
+				if pl.ID == "ext_name" && pl.Enabled {
+					if v, ok := pl.Config["useAi"].(bool); ok {
+						strmRenameAI = v
+					}
+					break
+				}
+			}
+		}
+		base := strings.TrimSpace(sys.MetaAIBaseURL)
+		hasKey := strings.TrimSpace(sys.MetaAIAPIKey) != ""
+		model := strings.TrimSpace(sys.MetaAIModel)
+		if model == "" {
+			model = "gpt-4o-mini"
+		}
+		return map[string]any{
+			"configured": base != "" && hasKey,
+			"hasApiKey":  hasKey,
+			"baseUrl":    store.SanitizeURLSecrets(base),
+			"model":      model,
+			"timeoutSec": int(engine.ResolveAITimeout(sys).Seconds()),
+			"useProxy":   sys.MetaAIUseProxy,
+			"proxyUrl":   store.SanitizeURLSecrets(sys.MetaAIProxyURL),
+			"scenarios": map[string]bool{
+				"translate":  sys.MetaAITranslateEnabled,
+				"scrape":     sys.MetaAIScrapeEnabled,
+				"subReview":  sys.MetaAISubReviewEnabled,
+				"strmRename": strmRenameAI,
+			},
+		}, nil
 	default:
 		return nil, fmt.Errorf("unknown resource: %s", uri)
 	}
@@ -784,13 +880,25 @@ func (s *Server) ServeStdioWithPrincipal(ctx context.Context, p bus.Principal, r
 				if _, werr := fmt.Fprintf(w, "%s\n", errResp); werr != nil {
 					return werr
 				}
+				if msg.err != nil {
+					if errors.Is(msg.err, io.EOF) {
+						return nil
+					}
+					return msg.err
+				}
 				continue
 			}
 			trimmed := bytes.TrimSpace(msg.line)
 			if len(trimmed) == 0 {
 				continue
 			}
-			resp := s.HandleRPC(ctx, p, trimmed)
+			timeout := s.rpcTimeout
+			if timeout <= 0 {
+				timeout = 60 * time.Second
+			}
+			rctx, rcancel := context.WithTimeout(ctx, timeout)
+			resp := s.HandleRPC(rctx, p, trimmed)
+			rcancel()
 			if len(resp) == 0 {
 				continue
 			}

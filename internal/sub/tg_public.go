@@ -232,7 +232,7 @@ func PollPublicChannels(ctx context.Context, db *store.DB, onMessage func(ctx co
 		cancel()
 		nowISO := time.Now().UTC().Format(time.RFC3339)
 		if ferr != nil {
-			_ = db.UpdateTGChannelPollState(ch.ID, "", nowISO, ferr.Error())
+			_ = db.UpdateTGChannelPollState(ch.ID, "", nowISO, store.SanitizeURLSecrets(ferr.Error()))
 			continue
 		}
 		var maxID int64
@@ -281,7 +281,7 @@ func PollPublicChannels(ctx context.Context, db *store.DB, onMessage func(ctx co
 			if onMessage != nil {
 				if merr := onMessage(ctx, m.ChatRef, m.MsgID, m.Text); merr != nil {
 					if firstErrMsg == "" {
-						firstErrMsg = merr.Error()
+						firstErrMsg = store.SanitizeURLSecrets(merr.Error())
 					}
 					break
 				}

@@ -112,6 +112,11 @@ func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, re
 			}
 			seenIDs[key] = true
 			added++
+			safeName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(it.Name, "/", "_"), "\\", "_"))
+			if safeName == "" || safeName == "." || safeName == ".." {
+				continue
+			}
+			it.Name = safeName
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
 			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + it.Name)
 			if it.IsDir {
@@ -153,8 +158,11 @@ func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, re
 		if !resp.Data.HasMore && (resp.Data.Total <= 0 || len(out) >= resp.Data.Total) {
 			break
 		}
-		if len(resp.Data.Items) == 0 || (page > 1 && added == 0) {
+		if len(resp.Data.Items) == 0 {
 			break
+		}
+		if page > 1 && added == 0 {
+			return nil, errors.New("光鸭云盘分页返回重复条目，为防漏项已中止扫描")
 		}
 		if page == maxPages {
 			return nil, fmt.Errorf("光鸭云盘目录条目过多（超过 %d 页），为防漏项已中止扫描", maxPages)
@@ -239,8 +247,11 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 				Kind:     storage.DetectKind(safeName, isDir),
 			})
 		}
-		if len(resp.Data.List) == 0 || added == 0 {
+		if len(resp.Data.List) == 0 {
 			break
+		}
+		if added == 0 {
+			return nil, errors.New("光鸭云盘分页返回重复条目，为防漏项已中止扫描")
 		}
 		if resp.Data.Total > 0 && len(out) >= resp.Data.Total {
 			break
@@ -263,6 +274,9 @@ func (g *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 }
 
 func (g *Driver) resolveDirID(ctx context.Context, relPath string) (string, error) {
+	if _, err := storage.ValidateRemotePath(relPath, true); err != nil {
+		return "", err
+	}
 	full := storage.JoinRemote(g.root, relPath)
 	if full == "/" || full == "" {
 		return "", nil
@@ -310,6 +324,9 @@ func (g *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 func (g *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) {
 	if g.authMode != modeFull {
 		return "", errors.New("光鸭云盘 openapi_readonly 模式不支持创建目录")
+	}
+	if _, err := storage.ValidateRemotePath(relPath, true); err != nil {
+		return "", err
 	}
 	full := storage.JoinRemote(g.root, relPath)
 	if full == "/" || full == "" {
@@ -593,7 +610,7 @@ func (g *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 		return nil, 0, storage.SanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		return nil, 0, fmt.Errorf("光鸭云盘下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil
@@ -648,7 +665,12 @@ func parseSignedURLTTL(rawURL string) time.Duration {
 func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
 	fileID = strings.TrimPrefix(strings.TrimSpace(fileID), "gy_")
 	if fileID == "" {
-		if st, err := g.Stat(ctx, relPath); err == nil && st.FileID != "" {
+		st, err := g.Stat(ctx, relPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", 0, err
+			}
+		} else if st.FileID != "" {
 			fileID = strings.TrimPrefix(strings.TrimSpace(st.FileID), "gy_")
 		}
 	}
@@ -672,6 +694,9 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 		if u == "" {
 			return "", 0, errors.New("光鸭云盘未返回有效直链")
 		}
+		if err := storage.ValidateDirectURL(ctx, u, storage.IsLocalOrPrivateOrigin(g.activeOrigin())); err != nil {
+			return "", 0, fmt.Errorf("光鸭云盘直链不安全：%w", err)
+		}
 		return u, parseSignedURLTTL(u), nil
 	}
 	var lastErr error
@@ -682,7 +707,11 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 			} `json:"data"`
 		}
 		if err := g.postOpenAPI(ctx, ep, map[string]any{"file_id": fileID}, &resp); err == nil && resp.Data.URL != "" {
-			return resp.Data.URL, parseSignedURLTTL(resp.Data.URL), nil
+			u := strings.TrimSpace(resp.Data.URL)
+			if verr := storage.ValidateDirectURL(ctx, u, storage.IsLocalOrPrivateOrigin(g.activeOrigin())); verr != nil {
+				return "", 0, fmt.Errorf("光鸭云盘直链不安全：%w", verr)
+			}
+			return u, parseSignedURLTTL(u), nil
 		} else if err != nil {
 			lastErr = err
 		}

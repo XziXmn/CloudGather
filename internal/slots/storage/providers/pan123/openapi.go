@@ -52,11 +52,15 @@ type Driver struct {
 	streamClient *http.Client
 	onPersist    storage.TokenPersistFunc
 
-	tokenMu sync.Mutex
-	mu      sync.RWMutex
-	token   string
-	tokExp  time.Time
-	idCache     map[string]cachedDirID
+	tokenMu             sync.Mutex
+	mu                  sync.RWMutex
+	token               string
+	tokExp              time.Time
+	persistDirty        bool
+	persistGen          uint64
+	pendingPersistTok   string
+	pendingPersistExtra map[string]any
+	idCache             map[string]cachedDirID
 
 	rateMu      sync.Mutex
 	nextAPITime time.Time
@@ -69,6 +73,16 @@ type Driver struct {
 
 	offlineResolveMu    sync.Mutex
 	offlineResolveCache map[string]cachedOfflineResolve
+
+	refreshMu   sync.Mutex
+	openRefresh *pan123RefreshCall
+	webRefresh  *pan123RefreshCall
+}
+
+type pan123RefreshCall struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 type cachedOfflineResolve struct {
@@ -90,14 +104,6 @@ type cachedDirID struct {
 
 const dirCacheTTL = 5 * time.Minute
 
-func drainAndClose(rc io.ReadCloser) {
-	if rc == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
-	_ = rc.Close()
-}
-
 func isIdempotentPan123Endpoint(method, endpoint string) bool {
 	if strings.EqualFold(method, http.MethodGet) || strings.EqualFold(method, http.MethodHead) {
 		return true
@@ -118,20 +124,6 @@ func isIdempotentPan123Endpoint(method, endpoint string) bool {
 		}
 	}
 	return true
-}
-
-func parseRetryAfter(val string) time.Duration {
-	s := strings.TrimSpace(val)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		if secs > 30 {
-			secs = 30
-		}
-		return time.Duration(secs) * time.Second
-	}
-	return 0
 }
 
 type cachedWebFileMeta struct {
@@ -223,7 +215,15 @@ func New(cfg storage.DriverConfig) *Driver {
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
-		sc = storage.NewStreamHTTPClient(cfg.TimeoutSec)
+		origin := base
+		if authMode == "web" {
+			origin = webBase
+		}
+		to := time.Duration(cfg.TimeoutSec) * time.Second
+		if to <= 0 {
+			to = 30 * time.Second
+		}
+		sc = storage.NewSafeDirectClient(origin, to)
 	}
 	webTok := storage.ExtraStr(cfg.Extra, "web_auth_token", "")
 	if authMode == "web" && webTok == "" {
@@ -245,6 +245,14 @@ func New(cfg storage.DriverConfig) *Driver {
 		externalURL:  strings.TrimRight(storage.ExtraStr(cfg.Extra, "external_share_url", ""), "/"),
 		allowUpload:  extraBool(cfg.Extra, "allow_upload", false),
 		token:        strings.TrimSpace(cfg.Token),
+		tokExp: func() time.Time {
+			if raw := strings.TrimSpace(storage.ExtraStr(cfg.Extra, "token_expires_at", "")); raw != "" {
+				if t, err := time.Parse(time.RFC3339, raw); err == nil {
+					return t
+				}
+			}
+			return time.Time{}
+		}(),
 		root:         cfg.RootPath,
 		client:       hc,
 		streamClient: sc,
@@ -255,22 +263,150 @@ func New(cfg storage.DriverConfig) *Driver {
 	}
 }
 
+func parsePan123DirID(raw string) (int64, error) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "p123_")
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("123 云盘目录 ID 非法：%q", raw)
+	}
+	return v, nil
+}
+
+func parsePan123FileID(raw string) (int64, error) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "p123_")
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("123 云盘文件 ID 非法：%q", raw)
+	}
+	return v, nil
+}
+
+func (p *Driver) recordPendingPersistLocked(tok string, extra map[string]any) {
+	p.persistDirty = true
+	p.persistGen++
+	if tok != "" {
+		p.pendingPersistTok = tok
+	}
+	if len(extra) > 0 {
+		if p.pendingPersistExtra == nil {
+			p.pendingPersistExtra = make(map[string]any, len(extra))
+		}
+		for k, v := range extra {
+			p.pendingPersistExtra[k] = v
+		}
+	}
+}
+
+func (p *Driver) flushPendingPersistLocked() error {
+	p.mu.RLock()
+	dirty := p.persistDirty
+	gen := p.persistGen
+	tok := p.pendingPersistTok
+	var extra map[string]any
+	if len(p.pendingPersistExtra) > 0 {
+		extra = make(map[string]any, len(p.pendingPersistExtra))
+		for k, v := range p.pendingPersistExtra {
+			extra[k] = v
+		}
+	}
+	p.mu.RUnlock()
+	if !dirty || p.onPersist == nil {
+		return nil
+	}
+	if err := p.onPersist(tok, "", extra); err != nil {
+		return fmt.Errorf("123 云盘令牌补写持久化失败：%w", err)
+	}
+	p.mu.Lock()
+	if p.persistGen == gen {
+		p.persistDirty = false
+		p.pendingPersistTok = ""
+		p.pendingPersistExtra = nil
+	}
+	p.mu.Unlock()
+	return nil
+}
+
 func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 	p.mu.RLock()
-	tok, exp := p.token, p.tokExp
+	tok, exp, dirty := p.token, p.tokExp, p.persistDirty
 	p.mu.RUnlock()
 	if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+		if dirty {
+			p.tokenMu.Lock()
+			perr := p.flushPendingPersistLocked()
+			p.tokenMu.Unlock()
+			if perr != nil {
+				return "", perr
+			}
+		}
 		return tok, nil
 	}
 	if p.clientID == "" || p.clientSecret == "" {
 		return tok, nil
 	}
+	for {
+		p.refreshMu.Lock()
+		p.mu.RLock()
+		tok, exp, dirty = p.token, p.tokExp, p.persistDirty
+		p.mu.RUnlock()
+		if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+			p.refreshMu.Unlock()
+			if dirty {
+				p.tokenMu.Lock()
+				perr := p.flushPendingPersistLocked()
+				p.tokenMu.Unlock()
+				if perr != nil {
+					return "", perr
+				}
+			}
+			return tok, nil
+		}
+		if call := p.openRefresh; call != nil {
+			p.refreshMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", storage.SanitizeNetErr(ctx.Err())
+			case <-call.done:
+				if call.err != nil {
+					return "", call.err
+				}
+				return call.token, nil
+			}
+		}
+		call := &pan123RefreshCall{done: make(chan struct{})}
+		p.openRefresh = call
+		p.refreshMu.Unlock()
+
+		// Use an independent bounded context so one caller timing out never cancels the shared refresh.
+		bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		newTok, rerr := p.fetchOpenAccessToken(bgCtx)
+		cancel()
+		call.token = newTok
+		call.err = rerr
+
+		p.refreshMu.Lock()
+		p.openRefresh = nil
+		close(call.done)
+		p.refreshMu.Unlock()
+		return newTok, rerr
+	}
+}
+
+func (p *Driver) fetchOpenAccessToken(ctx context.Context) (string, error) {
 	p.tokenMu.Lock()
 	defer p.tokenMu.Unlock()
 	p.mu.RLock()
-	tok, exp = p.token, p.tokExp
+	tok, exp, dirty := p.token, p.tokExp, p.persistDirty
 	p.mu.RUnlock()
 	if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+		if dirty {
+			if perr := p.flushPendingPersistLocked(); perr != nil {
+				return "", perr
+			}
+		}
 		return tok, nil
 	}
 	raw, _ := json.Marshal(map[string]string{"clientID": p.clientID, "clientSecret": p.clientSecret})
@@ -284,7 +420,7 @@ func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", storage.SanitizeNetErr(err)
 	}
-	defer drainAndClose(resp.Body)
+	defer storage.DrainAndClose(resp.Body)
 	rawTok, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if rerr != nil {
 		return "", rerr
@@ -313,12 +449,37 @@ func (p *Driver) ensureToken(ctx context.Context) (string, error) {
 			expTime = minExp
 		}
 	}
+	extra := map[string]any{"token_expires_at": expTime.Format(time.RFC3339)}
 	p.mu.Lock()
 	p.token = out.Data.AccessToken
 	p.tokExp = expTime
+	gen := p.persistGen
+	callTok := out.Data.AccessToken
+	callExtra := extra
+	if p.onPersist != nil {
+		p.recordPendingPersistLocked(out.Data.AccessToken, extra)
+		gen = p.persistGen
+		if p.pendingPersistTok != "" {
+			callTok = p.pendingPersistTok
+		}
+		if len(p.pendingPersistExtra) > 0 {
+			callExtra = make(map[string]any, len(p.pendingPersistExtra))
+			for k, v := range p.pendingPersistExtra {
+				callExtra[k] = v
+			}
+		}
+	}
 	p.mu.Unlock()
 	if p.onPersist != nil {
-		_ = p.onPersist(out.Data.AccessToken, "", nil)
+		if perr := p.onPersist(callTok, "", callExtra); perr == nil {
+			p.mu.Lock()
+			if p.persistGen == gen {
+				p.persistDirty = false
+				p.pendingPersistTok = ""
+				p.pendingPersistExtra = nil
+			}
+			p.mu.Unlock()
+		}
 	}
 	return out.Data.AccessToken, nil
 }
@@ -426,7 +587,7 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
@@ -453,7 +614,7 @@ func (p *Driver) call(ctx context.Context, method, endpoint string, body any, ou
 		canRetry := (resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransient123(resp.StatusCode, bizCode, status.Message))) && retries < len(backoffs)
 		if canRetry {
 			wait := backoffs[retries]
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			if ra := storage.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
 			}
 			retries++
@@ -525,6 +686,11 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 			if f.Trashed != 0 || f.Status > 100 || f.PunishFlag != 0 {
 				continue
 			}
+			safeName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(f.Filename, "/", "_"), "\\", "_"))
+			if safeName == "" || safeName == "." || safeName == ".." {
+				continue
+			}
+			f.Filename = safeName
 			isDir := f.Type == 1
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + f.Filename)
 			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + f.Filename)
@@ -563,6 +729,9 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 }
 
 func (p *Driver) resolveDirID(ctx context.Context, relPath string) (string, error) {
+	if _, err := storage.ValidateRemotePath(relPath, true); err != nil {
+		return "", err
+	}
 	full := storage.JoinRemote(p.root, relPath)
 	if full == "/" || full == "" {
 		return "0", nil
@@ -608,6 +777,9 @@ func (p *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 
 // EnsureDir creates missing nested directories and returns the final directory ID.
 func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) {
+	if _, err := storage.ValidateRemotePath(relPath, true); err != nil {
+		return "", err
+	}
 	full := storage.JoinRemote(p.root, relPath)
 	if full == "/" || full == "" {
 		return "0", nil
@@ -660,7 +832,10 @@ func (p *Driver) EnsureDir(ctx context.Context, relPath string) (string, error) 
 					found = fid
 				}
 			} else {
-				pidInt, _ := strconv.ParseInt(curID, 10, 64)
+				pidInt, perr := parsePan123DirID(curID)
+				if perr != nil {
+					return "", perr
+				}
 				var cr struct {
 					Data struct {
 						DirID int64 `json:"dirID"`
@@ -729,7 +904,10 @@ func (p *Driver) Mkdir(ctx context.Context, relPath string) error {
 		p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanRel))
 		return nil
 	}
-	pidInt, _ := strconv.ParseInt(parentID, 10, 64)
+	pidInt, perr := parsePan123DirID(parentID)
+	if perr != nil {
+		return perr
+	}
 	if err := p.call(ctx, http.MethodPost, "/upload/v1/file/mkdir", map[string]any{"name": path.Base(cleanRel), "parentID": pidInt}, nil); err != nil {
 		return err
 	}
@@ -758,7 +936,10 @@ func (p *Driver) Rename(ctx context.Context, relPath, newName string) error {
 		p.invalidateCachePrefix(storage.JoinRemote(p.root, path.Join(path.Dir(cleanRel), newName)))
 		return nil
 	}
-	fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
+	fidInt, ferr := parsePan123FileID(st.FileID)
+	if ferr != nil {
+		return ferr
+	}
 	if err := p.call(ctx, http.MethodPut, "/api/v1/file/name", map[string]any{"fileId": fidInt, "fileName": newName}, nil); err != nil {
 		return err
 	}
@@ -797,8 +978,14 @@ func (p *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 		p.invalidateCachePrefix(storage.JoinRemote(p.root, path.Join(cleanDst, path.Base(cleanSrc))))
 		return nil
 	}
-	fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
-	dstIDInt, _ := strconv.ParseInt(dstID, 10, 64)
+	fidInt, ferr := parsePan123FileID(st.FileID)
+	if ferr != nil {
+		return ferr
+	}
+	dstIDInt, derr := parsePan123DirID(dstID)
+	if derr != nil {
+		return derr
+	}
 	if err := p.call(ctx, http.MethodPost, "/api/v1/file/move", map[string]any{"fileIDs": []int64{fidInt}, "toParentFileID": dstIDInt}, nil); err != nil {
 		return err
 	}
@@ -824,7 +1011,10 @@ func (p *Driver) Remove(ctx context.Context, relPaths []string) error {
 		if err != nil || st.FileID == "" {
 			return fmt.Errorf("123 云盘未找到待删除文件：%s", cleanRP)
 		}
-		fidInt, _ := strconv.ParseInt(st.FileID, 10, 64)
+		fidInt, ferr := parsePan123FileID(st.FileID)
+		if ferr != nil {
+			return ferr
+		}
 		ids = append(ids, fidInt)
 		idStrs = append(idStrs, st.FileID)
 		cleanPaths = append(cleanPaths, cleanRP)
@@ -896,7 +1086,7 @@ func (p *Driver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, i
 		return nil, 0, storage.SanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		return nil, 0, fmt.Errorf("123 云盘下载失败（HTTP %d）", resp.StatusCode)
 	}
 	return resp.Body, resp.ContentLength, nil
@@ -933,10 +1123,14 @@ func (p *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 	if err := p.call(ctx, http.MethodGet, "/api/v1/file/download_info?fileId="+url.QueryEscape(fileID), nil, &resp); err != nil {
 		return "", 0, err
 	}
-	if resp.Data.DownloadURL == "" {
+	dlURL := strings.TrimSpace(resp.Data.DownloadURL)
+	if dlURL == "" {
 		return "", 0, fmt.Errorf("123 云盘未返回有效直链，请检查授权令牌是否已过期")
 	}
-	return resp.Data.DownloadURL, computeSignedURLTTL(resp.Data.DownloadURL, 10*time.Minute), nil
+	if verr := storage.ValidateDirectURL(ctx, dlURL, storage.IsLocalOrPrivateOrigin(p.base)); verr != nil {
+		return "", 0, fmt.Errorf("123 云盘直链不安全：%w", verr)
+	}
+	return dlURL, computeSignedURLTTL(dlURL, 10*time.Minute), nil
 }
 
 // GetQuota queries storage space usage via Web /b/api/user/info or OpenAPI /api/v1/user/info.

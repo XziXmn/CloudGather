@@ -153,28 +153,61 @@ func hgemeKindArg(mediaType string) string {
 }
 
 func parseSeedsAny(v any) int {
-	switch tv := v.(type) {
-	case float64:
-		return int(tv)
-	case int:
-		return tv
-	case string:
-		t := strings.TrimSpace(tv)
-		if t == "" || t == "未知" {
+	parseStr := func(raw string) int {
+		t := strings.TrimSpace(raw)
+		if t == "" || t == "未知" || t == "-" || t == "--" {
 			return -1
 		}
-		if n, err := strconv.Atoi(t); err == nil {
+		if n, ok := ExtractSeedsFromContext(t); ok {
 			return n
 		}
+		// Handle "45/12" (seeders/leechers) format
+		if idx := strings.IndexAny(t, "/|"); idx > 0 {
+			t = strings.TrimSpace(t[:idx])
+		}
+		t = strings.TrimRight(t, "+")
+		t = strings.ReplaceAll(t, ",", "")
+		t = strings.TrimSpace(t)
+		unit := ""
+		if len(t) > 0 {
+			lower := strings.ToLower(t)
+			for _, u := range []string{"万", "k", "w"} {
+				if strings.HasSuffix(lower, u) {
+					unit = u
+					t = strings.TrimSpace(t[:len(t)-len(u)])
+					break
+				}
+			}
+		}
+		if n, ok := parseScaledCount(t, unit); ok {
+			return n
+		}
+		return -1
+	}
+	switch tv := v.(type) {
+	case json.Number:
+		return parseStr(tv.String())
+	case float64:
+		if tv < 0 {
+			return -1
+		}
+		return int(tv)
+	case int:
+		if tv < 0 {
+			return -1
+		}
+		return tv
+	case string:
+		return parseStr(tv)
 	}
 	return -1
 }
 
 type hgemeJSONResult struct {
-	Title       string `json:"title"`
-	URL         string `json:"url"`
-	State       string `json:"state"`
-	PanItems    []struct {
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	State    string `json:"state"`
+	PanItems []struct {
 		Provider string `json:"provider"`
 		Name     string `json:"name"`
 		URL      string `json:"url"`
@@ -282,7 +315,7 @@ func (h *HgemeProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate,
 			lowU := strings.ToLower(u)
 			if lowP == "guangya" || strings.Contains(lowU, "guangyapan.com") {
 				kind = "share_guangya"
-			} else if lowP == "123" || strings.Contains(lowU, "123pan") || strings.Contains(lowU, "123684") || strings.Contains(lowU, "123865") || strings.Contains(lowU, "123912") {
+			} else if lowP == "123" || classifySupportedLink(u) == "share_123" || strings.Contains(lowU, "123pan") || strings.Contains(lowU, "123684") || strings.Contains(lowU, "123685") || strings.Contains(lowU, "123865") || strings.Contains(lowU, "123912") || strings.Contains(lowU, "123592") || strings.Contains(lowU, "123panfx") {
 				kind = "share_123"
 			} else {
 				continue

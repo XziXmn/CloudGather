@@ -422,3 +422,19 @@ CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_ty
 CREATE INDEX IF NOT EXISTS idx_sub_history_completed ON subscription_history(completed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+
+CREATE TABLE IF NOT EXISTS proxy_logs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts          INTEGER NOT NULL,
+  time_text   TEXT NOT NULL,
+  level       TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  instance    TEXT NOT NULL,
+  method      TEXT NOT NULL,
+  path        TEXT NOT NULL,
+  client      TEXT NOT NULL DEFAULT '',
+  status      INTEGER NOT NULL DEFAULT 0,
+  cache_tag   TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  detail      TEXT NOT NULL DEFAULT ''
+);

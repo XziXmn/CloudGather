@@ -24,15 +24,15 @@ var ErrMountOffline = errors.New("本地目录已掉盘：未检测到挂载标�
 
 // Entry represents a file or directory across any storage backend.
 type Entry struct {
-	ID       string `json:"id"`
-	FileID   string `json:"fileId,omitempty"`
-	Name     string `json:"name"`
-	Path     string `json:"path"`
-	IsDir    bool   `json:"isDir"`
-	SizeByte int64  `json:"sizeBytes"`
-	Size     string `json:"size"`
-	Mtime    string `json:"mtime"`
-	MtimeNs  int64  `json:"mtimeNs"`
+	ID        string `json:"id"`
+	FileID    string `json:"fileId,omitempty"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	IsDir     bool   `json:"isDir"`
+	SizeByte  int64  `json:"sizeBytes"`
+	Size      string `json:"size"`
+	Mtime     string `json:"mtime"`
+	MtimeNs   int64  `json:"mtimeNs"`
 	ThumbURL  string `json:"thumbUrl,omitempty"`
 	Hash      string `json:"hash,omitempty"`
 	S3KeyFlag string `json:"s3KeyFlag,omitempty"`
@@ -56,6 +56,11 @@ func IsReadOnlyDriver(driverType string) bool {
 		return driverType == "guangya"
 	}
 	return !CapabilitiesForConfig(DriverConfig{DriverType: driverType}).CanWrite
+}
+
+// IsBlockedMetadataHost reports whether host refers to a cloud metadata or reserved/unspecified endpoint.
+func IsBlockedMetadataHost(host string) bool {
+	return store.IsBlockedProxyHost(host)
 }
 
 // ConfigFromStorage converts a store.Storage into a decoupled DriverConfig.
@@ -232,7 +237,7 @@ func stableConfigFingerprint(s store.Storage) string {
 	filteredExtra := make(map[string]any, len(s.Config.Extra))
 	for k, v := range s.Config.Extra {
 		switch k {
-		case "refresh_token", "token_expires_at", "access_token", "web_auth_token":
+		case "refresh_token", "token_expires_at", "access_token", "web_auth_token", "device_id":
 			continue
 		default:
 			filteredExtra[k] = v
@@ -412,10 +417,7 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	realRoot := absRoot
-	if rr, err := filepath.EvalSymlinks(absRoot); err == nil {
-		realRoot = rr
-	}
+	realRoot := resolvePathWithExistingAncestor(absRoot)
 	cleanRel := filepath.Clean("/" + norm)
 	cleanRel = strings.TrimPrefix(cleanRel, string(filepath.Separator))
 	full := filepath.Join(absRoot, filepath.FromSlash(cleanRel))
@@ -457,6 +459,31 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 		probe = parent
 	}
 	return absFull, nil
+}
+
+// resolvePathWithExistingAncestor resolves symlinks on target or its nearest existing ancestor
+// so SafeJoin works correctly when rootDir does not exist yet (e.g. /var -> /private/var on macOS).
+func resolvePathWithExistingAncestor(absPath string) string {
+	if rr, err := filepath.EvalSymlinks(absPath); err == nil {
+		return rr
+	}
+	probe := absPath
+	suffix := ""
+	for {
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return absPath
+		}
+		if suffix == "" {
+			suffix = filepath.Base(probe)
+		} else {
+			suffix = filepath.Join(filepath.Base(probe), suffix)
+		}
+		probe = parent
+		if rr, err := filepath.EvalSymlinks(probe); err == nil {
+			return filepath.Join(rr, suffix)
+		}
+	}
 }
 
 // DetectKind classifies filename into folder|video|sub|other.

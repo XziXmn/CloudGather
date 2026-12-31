@@ -33,18 +33,6 @@ type webUploadResp struct {
 	} `json:"data"`
 }
 
-type ctxReader123 struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c ctxReader123) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
-}
-
 func is123RapidHit(data *webUploadResp) bool {
 	return data.Data.Reuse || (data.Data.Key == "" && data.Data.FileID > 0)
 }
@@ -58,7 +46,10 @@ func (p *Driver) webCheckRapidUpload(ctx context.Context, probe storage.RapidUpl
 	if err != nil {
 		return storage.RapidUploadResult{}, err
 	}
-	parentID, _ := strconv.ParseInt(parentIDStr, 10, 64)
+	parentID, perr := parsePan123DirID(parentIDStr)
+	if perr != nil {
+		return storage.RapidUploadResult{}, perr
+	}
 	dup := 1
 	if probe.Overwrite {
 		dup = 2
@@ -112,23 +103,31 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	}
 	fileName := path.Base(cleanRel)
 	parentDir := path.Dir(cleanRel)
-	if !overwrite {
-		if existing, serr := p.Stat(ctx, cleanRel); serr == nil && existing.FileID != "" && !existing.IsDir {
-			return existing, nil
-		}
+	existing, serr := p.Stat(ctx, cleanRel)
+	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return storage.Entry{}, serr
+	}
+	if serr == nil && existing.IsDir {
+		return storage.Entry{}, fmt.Errorf("目标路径已是目录，无法覆盖写入文件：%s", cleanRel)
+	}
+	if !overwrite && serr == nil && existing.FileID != "" && !existing.IsDir {
+		return existing, nil
 	}
 	parentIDStr, err := p.EnsureDir(ctx, parentDir)
 	if err != nil {
 		return storage.Entry{}, err
 	}
-	parentID, _ := strconv.ParseInt(parentIDStr, 10, 64)
+	parentID, perr := parsePan123DirID(parentIDStr)
+	if perr != nil {
+		return storage.Entry{}, perr
+	}
 
 	var file *os.File
 	var written int64
 	h := md5.New()
 	if f, ok := r.(*os.File); ok {
-		if _, serr := f.Seek(0, io.SeekStart); serr == nil {
-			n, cerr := io.Copy(h, ctxReader123{ctx: ctx, r: f})
+		if pos, serr := f.Seek(0, io.SeekCurrent); serr == nil && pos == 0 {
+			n, cerr := io.Copy(h, storage.NewContextReader(ctx, f))
 			if cerr != nil {
 				return storage.Entry{}, cerr
 			}
@@ -137,21 +136,29 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		}
 	}
 	if file == nil {
-		tmp, err := os.CreateTemp("", "cirro-p123-up-*")
-		if err != nil {
-			return storage.Entry{}, err
+		if !p.allowUpload {
+			n, cerr := io.Copy(h, storage.NewContextReader(ctx, r))
+			if cerr != nil {
+				return storage.Entry{}, cerr
+			}
+			written = n
+		} else {
+			tmp, err := os.CreateTemp("", "cirro-p123-up-*")
+			if err != nil {
+				return storage.Entry{}, err
+			}
+			tmpPath := tmp.Name()
+			defer func() {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+			}()
+			n, err := io.Copy(io.MultiWriter(tmp, h), storage.NewContextReader(ctx, r))
+			if err != nil {
+				return storage.Entry{}, err
+			}
+			written = n
+			file = tmp
 		}
-		tmpPath := tmp.Name()
-		defer func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}()
-		n, err := io.Copy(io.MultiWriter(tmp, h), ctxReader123{ctx: ctx, r: r})
-		if err != nil {
-			return storage.Entry{}, err
-		}
-		written = n
-		file = tmp
 	}
 	if size <= 0 {
 		size = written
@@ -240,8 +247,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 				}
 				return storage.SanitizeNetErr(err)
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
+			storage.DrainAndClose(resp.Body)
 			if resp.StatusCode < 300 {
 				return nil
 			}

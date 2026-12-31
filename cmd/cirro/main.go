@@ -135,11 +135,10 @@ func buildDoctorReport(dataDir string) (map[string]any, error) {
 		}, nil
 	}
 
-	srv, err := openServer(dataDir)
+	srv, err := openHeadlessServer(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	srv.SetHeadless(true)
 	defer func() {
 		stopServerQuietly(srv)
 		_ = srv.DB.Close()
@@ -242,6 +241,14 @@ func main() {
 }
 
 func openServer(dataDir string) (*api.Server, error) {
+	return openServerWithMode(dataDir, false)
+}
+
+func openHeadlessServer(dataDir string) (*api.Server, error) {
+	return openServerWithMode(dataDir, true)
+}
+
+func openServerWithMode(dataDir string, headless bool) (*api.Server, error) {
 	db, err := store.Open(filepath.Join(dataDir, "cirro.db"))
 	if err != nil {
 		return nil, err
@@ -250,7 +257,7 @@ func openServer(dataDir string) (*api.Server, error) {
 	if err != nil {
 		log.Printf("warning: embedded web dist unavailable: %v", err)
 	}
-	return api.NewServer(db, dataDir, distFS), nil
+	return api.NewServerWithOptions(db, dataDir, distFS, headless), nil
 }
 
 func runServe(args []string) {
@@ -324,7 +331,9 @@ func runServe(args []string) {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		_ = httpSrv.Close()
 	}
-	srv.MediaWarp.StopProxy()
+	mwStopCtx, mwStopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer mwStopCancel()
+	srv.MediaWarp.Shutdown(mwStopCtx)
 	// 2. Stop background dispatchers/schedulers/subscription engine
 	srv.WebhookDisp.Stop()
 	srv.Scheduler.Stop()
@@ -354,16 +363,20 @@ func stopServerQuietly(srv *api.Server) {
 	if srv.Scheduler != nil {
 		srv.Scheduler.Stop()
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if srv.SubEngine != nil {
-		srv.SubEngine.StopWithContext(stopCtx)
+		subCtx, subCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		srv.SubEngine.StopWithContext(subCtx)
+		subCancel()
 	}
 	if srv.MediaWarp != nil {
-		srv.MediaWarp.StopProxy()
+		mwCtx, mwCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		srv.MediaWarp.Shutdown(mwCtx)
+		mwCancel()
 	}
 	if srv.Runner != nil {
-		srv.Runner.Shutdown(stopCtx)
+		runCtx, runCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		srv.Runner.Shutdown(runCtx)
+		runCancel()
 	}
 }
 
@@ -415,11 +428,10 @@ func runMCP(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	srv, err := openServer(*dataDir)
+	srv, err := openHeadlessServer(*dataDir)
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}
-	srv.SetHeadless(true)
 	defer func() {
 		stopServerQuietly(srv)
 		_ = srv.DB.Close()
@@ -494,11 +506,10 @@ func runCLI(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv, err := openServer(*dataDir)
+	srv, err := openHeadlessServer(*dataDir)
 	if err != nil {
 		log.Fatalf("init failed: %v", err)
 	}
-	srv.SetHeadless(true)
 	defer func() {
 		stopServerQuietly(srv)
 		_ = srv.DB.Close()

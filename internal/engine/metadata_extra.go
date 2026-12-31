@@ -153,8 +153,8 @@ func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string
 	if mediaType == "tv" {
 		ep = "tv"
 	}
-	u := fmt.Sprintf("https://api.themoviedb.org/3/%s/%d?api_key=%s&language=%s",
-		ep, tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang))
+	u := fmt.Sprintf("%s/3/%s/%d?api_key=%s&language=%s",
+		effectiveTMDBAPIBase(ctx), ep, tmdbID, url.QueryEscape(apiKey), url.QueryEscape(lang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
@@ -163,7 +163,7 @@ func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string
 	if err != nil {
 		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return MediaIdentifyResult{}, fmt.Errorf("TMDB 请求失败（HTTP %d）", resp.StatusCode)
 	}
@@ -209,11 +209,12 @@ func fetchTMDBByID(ctx context.Context, apiKey, lang, proxyURL, mediaType string
 		Rating:        fmt.Sprintf("%.1f", payload.VoteAverage),
 		Overview:      payload.Overview,
 	}
+	imgRoot := effectiveTMDBImgBase(ctx)
 	if payload.PosterPath != "" {
-		res.PosterURL = "https://image.tmdb.org/t/p/w500" + payload.PosterPath
+		res.PosterURL = imgRoot + "/w500" + payload.PosterPath
 	}
 	if payload.BackdropPath != "" {
-		res.BackdropURL = "https://image.tmdb.org/t/p/w1280" + payload.BackdropPath
+		res.BackdropURL = imgRoot + "/w1280" + payload.BackdropPath
 	}
 	return res, nil
 }
@@ -225,8 +226,8 @@ func fetchTMDBEpisodeByID(ctx context.Context, apiKey, lang, proxyURL string, sh
 	if lang == "" {
 		lang = "zh-CN"
 	}
-	u := fmt.Sprintf("https://api.themoviedb.org/3/tv/%d/season/%d/episode/%d?api_key=%s&language=%s",
-		showID, season, episode, url.QueryEscape(apiKey), url.QueryEscape(lang))
+	u := fmt.Sprintf("%s/3/tv/%d/season/%d/episode/%d?api_key=%s&language=%s",
+		effectiveTMDBAPIBase(ctx), showID, season, episode, url.QueryEscape(apiKey), url.QueryEscape(lang))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
@@ -235,7 +236,7 @@ func fetchTMDBEpisodeByID(ctx context.Context, apiKey, lang, proxyURL string, sh
 	if err != nil {
 		return MediaIdentifyResult{}, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return MediaIdentifyResult{}, fmt.Errorf("TMDB 单集请求失败（HTTP %d）", resp.StatusCode)
 	}

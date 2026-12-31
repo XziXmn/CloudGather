@@ -105,6 +105,9 @@ func (c ctxReader) Read(p []byte) (int, error) {
 }
 
 func (l *LocalDriver) Ping(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	start := time.Now()
 	if err := l.checkMount(); err != nil {
 		return 0, err
@@ -133,17 +136,35 @@ func (l *LocalDriver) List(ctx context.Context, relPath string) ([]Entry, error)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		info, err := it.Info()
-		if err != nil {
-			continue
-		}
 		childRel := cleanBase + "/" + it.Name()
 		if childRel == "" {
 			childRel = "/" + it.Name()
 		}
+		var info os.FileInfo
+		var isDir bool
+		if it.Type()&os.ModeSymlink != 0 {
+			resolved, serr := SafeJoin(l.root, childRel)
+			if serr != nil {
+				// Skip symlinks pointing outside storage root or dangling.
+				continue
+			}
+			statInfo, serr := os.Stat(resolved)
+			if serr != nil {
+				continue
+			}
+			info = statInfo
+			isDir = statInfo.IsDir()
+		} else {
+			statInfo, serr := it.Info()
+			if serr != nil {
+				continue
+			}
+			info = statInfo
+			isDir = statInfo.IsDir()
+		}
 		sum := sha1.Sum([]byte(childRel))
 		sizeStr := store.FormatBytes(info.Size())
-		if it.IsDir() {
+		if isDir {
 			sizeStr = "-"
 		}
 		out = append(out, Entry{
@@ -151,12 +172,12 @@ func (l *LocalDriver) List(ctx context.Context, relPath string) ([]Entry, error)
 			FileID:   hex.EncodeToString(sum[:8]),
 			Name:     it.Name(),
 			Path:     childRel,
-			IsDir:    it.IsDir(),
+			IsDir:    isDir,
 			SizeByte: info.Size(),
 			Size:     sizeStr,
 			Mtime:    formatMtime(info.ModTime()),
 			MtimeNs:  info.ModTime().UnixNano(),
-			Kind:     DetectKind(it.Name(), it.IsDir()),
+			Kind:     DetectKind(it.Name(), isDir),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -169,6 +190,9 @@ func (l *LocalDriver) List(ctx context.Context, relPath string) ([]Entry, error)
 }
 
 func (l *LocalDriver) Mkdir(ctx context.Context, relPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := l.checkMount(); err != nil {
 		return err
 	}
@@ -180,6 +204,9 @@ func (l *LocalDriver) Mkdir(ctx context.Context, relPath string) error {
 }
 
 func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := l.checkMount(); err != nil {
 		return err
 	}
@@ -231,6 +258,9 @@ func (l *LocalDriver) Rename(ctx context.Context, relPath, newName string) error
 }
 
 func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := l.checkMount(); err != nil {
 		return err
 	}
@@ -248,21 +278,29 @@ func (l *LocalDriver) Move(ctx context.Context, srcRel, dstDirRel string) error 
 	if err != nil {
 		return err
 	}
-	// Disallow moving a directory into itself or any of its descendants.
-	if rel, rerr := filepath.Rel(src, dstDir); rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+	// Disallow moving a directory into itself or any of its descendants (case-folded on Windows/macOS).
+	cmpSrc, cmpDstDir := src, dstDir
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		cmpSrc = strings.ToLower(cmpSrc)
+		cmpDstDir = strings.ToLower(cmpDstDir)
+	}
+	if rel, rerr := filepath.Rel(cmpSrc, cmpDstDir); rerr == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
 		return fmt.Errorf("不能将目录移动到自身或其子目录内")
 	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
 	dst := filepath.Join(dstDir, filepath.Base(src))
-	if _, serr := os.Stat(dst); serr == nil {
+	if _, serr := os.Lstat(dst); serr == nil {
 		return fmt.Errorf("目标目录已存在同名文件或目录：%s", filepath.Base(src))
 	}
 	return os.Rename(src, dst)
 }
 
 func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := l.checkMount(); err != nil {
 		return err
 	}
@@ -292,6 +330,9 @@ func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 }
 
 func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, err
+	}
 	if err := l.checkMount(); err != nil {
 		return Entry{}, err
 	}
@@ -305,6 +346,10 @@ func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 		return Entry{}, err
 	}
 	sum := sha1.Sum([]byte(normRel))
+	szLabel := store.FormatBytes(info.Size())
+	if info.IsDir() {
+		szLabel = "-"
+	}
 	return Entry{
 		ID:       "f_" + hex.EncodeToString(sum[:6]),
 		FileID:   hex.EncodeToString(sum[:8]),
@@ -312,7 +357,7 @@ func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 		Path:     normRel,
 		IsDir:    info.IsDir(),
 		SizeByte: info.Size(),
-		Size:     store.FormatBytes(info.Size()),
+		Size:     szLabel,
 		Mtime:    formatMtime(info.ModTime()),
 		MtimeNs:  info.ModTime().UnixNano(),
 		Kind:     DetectKind(info.Name(), info.IsDir()),
@@ -320,6 +365,9 @@ func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 }
 
 func (l *LocalDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if err := l.checkMount(); err != nil {
 		return nil, 0, err
 	}
@@ -407,6 +455,9 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 }
 
 func (l *LocalDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	if err := l.checkMount(); err != nil {
 		return "", 0, err
 	}

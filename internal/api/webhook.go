@@ -27,6 +27,10 @@ const (
 	maxQASBatchTasks             = 16
 	maxCD2WebhookItems           = 128
 	maxWebhookRefreshConcurrency = 8
+	maxWebhookSyncConcurrency    = 32
+	webhookAuthFailWindow        = time.Minute
+	webhookAuthFailMax           = 20
+	webhookAuthFailMaxIPs        = 1024
 )
 
 // WebhookDispatcher handles delay and per-(task, subpath) debounce scheduling
@@ -37,6 +41,7 @@ type WebhookDispatcher struct {
 	paused     bool
 	timers     map[string]*time.Timer
 	refreshSem chan struct{}
+	syncSem    chan struct{}
 	runner     *engine.Runner
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -48,6 +53,7 @@ func NewWebhookDispatcher(runner *engine.Runner) *WebhookDispatcher {
 	return &WebhookDispatcher{
 		timers:     make(map[string]*time.Timer),
 		refreshSem: make(chan struct{}, maxWebhookRefreshConcurrency),
+		syncSem:    make(chan struct{}, maxWebhookSyncConcurrency),
 		runner:     runner,
 		baseCtx:    ctx,
 		baseCancel: cancel,
@@ -90,6 +96,23 @@ func (d *WebhookDispatcher) SubmitRefresh(fn func(ctx context.Context)) bool {
 	return true
 }
 
+func (d *WebhookDispatcher) drainWG(timeout time.Duration, label string) {
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		if label != "" {
+			log.Printf("[webhook] %s 等待在途 Webhook 排空超时（%s），保持暂停状态", label, timeout)
+		}
+	}
+}
+
 // PauseAndReset cancels pending timers, interrupts in-flight refresh callbacks,
 // and keeps paused=true until Resume() is called.
 func (d *WebhookDispatcher) PauseAndReset() {
@@ -109,15 +132,7 @@ func (d *WebhookDispatcher) PauseAndReset() {
 	if dropped > 0 {
 		log.Printf("[webhook] PauseAndReset 丢弃 %d 个待调度 Webhook 定时任务", dropped)
 	}
-	done := make(chan struct{})
-	go func() {
-		d.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-	}
+	d.drainWG(2*time.Second, "PauseAndReset")
 }
 
 // Resume restarts webhook intake after PauseAndReset.
@@ -150,15 +165,7 @@ func (d *WebhookDispatcher) Stop() {
 	if dropped > 0 {
 		log.Printf("[webhook] Stop 丢弃 %d 个待调度 Webhook 定时任务", dropped)
 	}
-	done := make(chan struct{})
-	go func() {
-		d.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-	}
+	d.drainWG(3*time.Second, "")
 }
 
 func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, delaySec, debounceSec int, overrides *engine.RunOverrides) bool {
@@ -172,6 +179,10 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 		if normSub == "." {
 			normSub = ""
 		}
+		if len(normSub) > 1024 {
+			log.Printf("[webhook] 拒绝超长 subpath 入队（len=%d）", len(normSub))
+			return false
+		}
 	}
 	if wait <= 0 {
 		d.mu.Lock()
@@ -179,11 +190,18 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 			d.mu.Unlock()
 			return false
 		}
-		ctx := d.baseCtx
+		select {
+		case d.syncSem <- struct{}{}:
+		default:
+			d.mu.Unlock()
+			return false
+		}
 		d.wg.Add(1)
 		d.mu.Unlock()
 		defer d.wg.Done()
-		_, err := d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
+		defer func() { <-d.syncSem }()
+		// Decouple running task lifetime from WebhookDisp.baseCtx so PauseAndReset never kills active runs.
+		_, err := d.runner.RunWithOverrides(context.Background(), pipelineID, triggerSource, normSub, false, false, overrides)
 		return err == nil
 	}
 	key := pipelineID + "|" + normSub
@@ -219,11 +237,10 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 			return
 		}
 		delete(d.timers, key)
-		ctx := d.baseCtx
 		d.wg.Add(1)
 		d.mu.Unlock()
 		defer d.wg.Done()
-		_, _ = d.runner.RunWithOverrides(ctx, pipelineID, triggerSource, normSub, false, false, overrides)
+		_, _ = d.runner.RunWithOverrides(context.Background(), pipelineID, triggerSource, normSub, false, false, overrides)
 	})
 	d.timers[key] = timer
 	d.mu.Unlock()
@@ -352,6 +369,25 @@ func matchesWebSaveDriveType(wantDrive, driverType string) bool {
 	}
 }
 
+func resolveWebhookDelay(payloadSec, sysSec int) int {
+	sysClamped := clampWebhookSec(sysSec)
+	if payloadSec <= 0 {
+		return sysClamped
+	}
+	maxAllowed := sysClamped
+	if maxAllowed < 60 {
+		maxAllowed = 60
+	}
+	if maxAllowed > 300 {
+		maxAllowed = 300
+	}
+	v := clampWebhookSec(payloadSec)
+	if v > maxAllowed {
+		return maxAllowed
+	}
+	return v
+}
+
 func clampWebhookSec(v int) int {
 	if v < 0 {
 		return 0
@@ -379,9 +415,96 @@ func (s *Server) matchPipelineByNameOrID(nameOrID string) (store.Pipeline, bool)
 	return store.Pipeline{}, false
 }
 
+func (s *Server) isWebhookAuthRateLimited(ip string, now time.Time) bool {
+	s.whFailMu.Lock()
+	defer s.whFailMu.Unlock()
+	list := s.whFails[ip]
+	if len(list) == 0 {
+		return false
+	}
+	cutoff := now.Add(-webhookAuthFailWindow)
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.whFails, ip)
+		return false
+	}
+	s.whFails[ip] = kept
+	return len(kept) >= webhookAuthFailMax
+}
+
+func (s *Server) recordWebhookAuthFail(ip string, now time.Time) {
+	s.whFailMu.Lock()
+	defer s.whFailMu.Unlock()
+	if s.whFails == nil {
+		s.whFails = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-webhookAuthFailWindow)
+	if len(s.whFails) >= webhookAuthFailMaxIPs {
+		for k, v := range s.whFails {
+			valid := v[:0]
+			for _, ts := range v {
+				if ts.After(cutoff) {
+					valid = append(valid, ts)
+				}
+			}
+			if len(valid) == 0 {
+				delete(s.whFails, k)
+			} else {
+				s.whFails[k] = valid
+			}
+		}
+		if len(s.whFails) >= webhookAuthFailMaxIPs {
+			evicted := false
+			for k, v := range s.whFails {
+				if len(v) < webhookAuthFailMax {
+					delete(s.whFails, k)
+					evicted = true
+					break
+				}
+			}
+			if !evicted {
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, v := range s.whFails {
+					var last time.Time
+					if len(v) > 0 {
+						last = v[len(v)-1]
+					}
+					if first || last.Before(oldestTime) {
+						first = false
+						oldestKey = k
+						oldestTime = last
+					}
+				}
+				if oldestKey != "" {
+					delete(s.whFails, oldestKey)
+				}
+			}
+		}
+	}
+	s.whFails[ip] = append(s.whFails[ip], now)
+}
+
+func (s *Server) clearWebhookAuthFail(ip string) {
+	s.whFailMu.Lock()
+	delete(s.whFails, ip)
+	s.whFailMu.Unlock()
+}
+
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	now := time.Now()
+	clientIP := resolveLoginClientIP(r)
+	if s.isWebhookAuthRateLimited(clientIP, now) {
+		http.Error(w, "too many failed webhook attempts", http.StatusTooManyRequests)
 		return
 	}
 	sys, err := s.DB.GetSystemSettings()
@@ -392,15 +515,20 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/webhook/")
 	parts := strings.Split(rest, "/")
 	if sys.WebhookToken == "" || len(parts) == 0 || !hmac.Equal([]byte(parts[0]), []byte(sys.WebhookToken)) {
+		s.recordWebhookAuthFail(clientIP, now)
 		http.Error(w, "invalid webhook token", http.StatusForbidden)
 		return
 	}
+	s.clearWebhookAuthFail(clientIP)
 
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Second))
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var p WebhookPayload
-	if err := readJSON(r, &p); err != nil {
+	readErr := readJSON(r, &p)
+	_ = rc.SetReadDeadline(time.Time{})
+	if readErr != nil {
 		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		if errors.As(readErr, &maxErr) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体超过 2MB 上限"})
 			return
 		}
@@ -443,12 +571,13 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 	if strings.TrimSpace(p.SavePath) == "" && strings.TrimSpace(p.Path) != "" {
 		p.SavePath = p.Path
 	}
-	if strings.TrimSpace(p.StrmTask) == "" && strings.TrimSpace(p.Name) != "" {
-		p.StrmTask = p.Name
-	}
 	event := strings.ToLower(strings.TrimSpace(p.Event))
 	if event == "" {
 		event = strings.ToLower(strings.TrimSpace(p.EventName))
+	}
+	if strings.TrimSpace(p.StrmTask) == "" && strings.TrimSpace(p.Name) != "" &&
+		(event == "qas_strm" || event == "cs_strm" || subEndpoint == "qas_strm" || subEndpoint == "cs_strm") {
+		p.StrmTask = p.Name
 	}
 
 	// 1. Direct pipelineId trigger
@@ -462,16 +591,10 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				return map[string]any{"accepted": false, "adapter": "direct", "error": "子目录包含非法穿越段"}
 			}
 		}
-		delay := clampWebhookSec(p.Delay)
-		if delay == 0 {
-			delay = clampWebhookSec(sys.WebhookDelaySec)
-		}
-		debounce := clampWebhookSec(p.Debounce)
-		if debounce == 0 {
-			debounce = clampWebhookSec(sys.WebhookDebounceSec)
-		}
+		delay := resolveWebhookDelay(p.Delay, sys.WebhookDelaySec)
+		debounce := resolveWebhookDelay(p.Debounce, sys.WebhookDebounceSec)
 		if !dryRun {
-			if !s.WebhookDisp.Schedule(pl.ID, "webhook", p.Subpath, delay, debounce, nil) {
+			if s.WebhookDisp == nil || !s.WebhookDisp.Schedule(pl.ID, "webhook", p.Subpath, delay, debounce, nil) {
 				return s.webhookBackpressureResult("direct", 1, map[string]any{"matched": []string{pl.Name}, "subpath": p.Subpath})
 			}
 		}
@@ -495,14 +618,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			}
 			sub = rel
 		}
-		delay := clampWebhookSec(p.Delay)
-		if delay == 0 {
-			delay = clampWebhookSec(sys.WebhookDelaySec)
-		}
-		debounce := clampWebhookSec(p.Debounce)
-		if debounce == 0 {
-			debounce = clampWebhookSec(sys.WebhookDebounceSec)
-		}
+		delay := resolveWebhookDelay(p.Delay, sys.WebhookDelaySec)
+		debounce := resolveWebhookDelay(p.Debounce, sys.WebhookDebounceSec)
 		ov := &engine.RunOverrides{
 			DirTimeCheck:   p.Task.DirTimeCheck,
 			Incremental:    p.Task.Incremental,
@@ -514,7 +631,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			MediaSizeMB:    p.Strm.MediaSize,
 		}
 		if !dryRun {
-			if !s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, delay, debounce, ov) {
+			if s.WebhookDisp == nil || !s.WebhookDisp.Schedule(pl.ID, "webhook:a_task", sub, delay, debounce, ov) {
 				return s.webhookBackpressureResult("a_task", 1, map[string]any{"matched": []string{pl.Name}, "subpath": sub})
 			}
 			_, _ = s.DB.AppendLog("", pl.ID, "Webhook", "info", fmt.Sprintf("收到 a_task 回调触发「%s」（子目录：%s）", pl.Name, sub))
@@ -525,6 +642,19 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 	// 3. Quark-Auto-Save (qas_strm) / CloudSaver (cs_strm)
 	if event == "qas_strm" || event == "cs_strm" || p.StrmTask != "" {
 		names := strings.Split(p.StrmTask, ",")
+		if len(names) > maxQASBatchTasks*4 {
+			names = names[:maxQASBatchTasks*4]
+		}
+		allPipelines, _ := s.DB.ListPipelines()
+		byID := make(map[string]store.Pipeline, len(allPipelines))
+		byName := make(map[string]store.Pipeline, len(allPipelines))
+		for _, item := range allPipelines {
+			byID[item.ID] = item
+			lowName := strings.ToLower(item.Name)
+			if _, exists := byName[lowName]; !exists {
+				byName[lowName] = item
+			}
+		}
 		fixedPath := applyXListFix(p.SavePath, p.XListPathFix)
 		matched := make([]string, 0)
 		seenIDs := make(map[string]bool)
@@ -533,7 +663,14 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			if len(matched) >= maxQASBatchTasks {
 				break
 			}
-			pl, ok := s.matchPipelineByNameOrID(nm)
+			q := strings.TrimSpace(nm)
+			if q == "" {
+				continue
+			}
+			pl, ok := byID[q]
+			if !ok {
+				pl, ok = byName[strings.ToLower(q)]
+			}
 			if !ok || !pl.Enabled || seenIDs[pl.ID] {
 				continue
 			}
@@ -549,31 +686,29 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			matched = append(matched, pl.Name)
 			if !dryRun {
 				// Force OpenList refresh asynchronously inside bounded dispatcher pool.
-				if st, err := s.DB.GetStorage(pl.SrcStorage, true); err == nil && st.DriverType == "openlist" {
-					stCopy := st
-					targetDir := pl.SrcPath
-					if sub != "" {
-						targetDir = filepath.ToSlash(filepath.Join(pl.SrcPath, sub))
+				if s.WebhookDisp != nil {
+					if st, err := s.DB.GetStorage(pl.SrcStorage, true); err == nil && st.DriverType == "openlist" {
+						stCopy := st
+						targetDir := pl.SrcPath
+						if sub != "" {
+							targetDir = path.Clean("/" + path.Join(strings.ReplaceAll(pl.SrcPath, "\\", "/"), sub))
+						}
+						s.WebhookDisp.SubmitRefresh(func(rCtx context.Context) {
+							drv, oerr := storage.OpenDriverWithDB(s.DB, stCopy)
+							if oerr != nil {
+								return
+							}
+							if rd, ok := drv.(interface {
+								RefreshDir(context.Context, string) error
+							}); ok {
+								_ = rd.RefreshDir(rCtx, targetDir)
+							}
+						})
 					}
-					s.WebhookDisp.SubmitRefresh(func(rCtx context.Context) {
-						drv, oerr := storage.OpenDriverWithDB(s.DB, stCopy)
-						if oerr != nil {
-							return
-						}
-						if rd, ok := drv.(interface{ RefreshDir(context.Context, string) error }); ok {
-							_ = rd.RefreshDir(rCtx, targetDir)
-						}
-					})
 				}
-				delay := clampWebhookSec(p.Delay)
-				if delay == 0 {
-					delay = clampWebhookSec(sys.WebhookDelaySec)
-				}
-				debounce := clampWebhookSec(p.Debounce)
-				if debounce == 0 {
-					debounce = clampWebhookSec(sys.WebhookDebounceSec)
-				}
-				if s.WebhookDisp.Schedule(pl.ID, "webhook:"+event, sub, delay, debounce, nil) {
+				delay := resolveWebhookDelay(p.Delay, sys.WebhookDelaySec)
+				debounce := resolveWebhookDelay(p.Debounce, sys.WebhookDebounceSec)
+				if s.WebhookDisp != nil && s.WebhookDisp.Schedule(pl.ID, "webhook:"+event, sub, delay, debounce, nil) {
 					scheduled++
 				} else {
 					dropped++
@@ -599,14 +734,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		scheduled, dropped := 0, 0
 		pipelines, _ := s.DB.ListPipelines()
 		dt := strings.ToLower(strings.TrimSpace(p.DriveType))
-		delay := clampWebhookSec(p.Delay)
-		if delay == 0 {
-			delay = clampWebhookSec(sys.WebhookDelaySec)
-		}
-		debounce := clampWebhookSec(p.Debounce)
-		if debounce == 0 {
-			debounce = clampWebhookSec(sys.WebhookDebounceSec)
-		}
+		delay := resolveWebhookDelay(p.Delay, sys.WebhookDelaySec)
+		debounce := resolveWebhookDelay(p.Debounce, sys.WebhookDebounceSec)
 		if strings.TrimSpace(p.SavePath) == "" {
 			return map[string]any{"accepted": false, "adapter": "web_save", "reason": "savepath 不能为空"}
 		}
@@ -623,7 +752,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			if rel, ok := relativeSubpath(pl.SrcPath, p.SavePath); ok {
 				matched = append(matched, pl.Name)
 				if !dryRun {
-					if s.WebhookDisp.Schedule(pl.ID, "webhook:web_save", rel, delay, debounce, nil) {
+					if s.WebhookDisp != nil && s.WebhookDisp.Schedule(pl.ID, "webhook:web_save", rel, delay, debounce, nil) {
 						scheduled++
 					} else {
 						dropped++
@@ -660,14 +789,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			items = items[:maxCD2WebhookItems]
 			truncated = true
 		}
-		delay := clampWebhookSec(p.Delay)
-		if delay == 0 {
-			delay = clampWebhookSec(sys.WebhookDelaySec)
-		}
-		debounce := clampWebhookSec(p.Debounce)
-		if debounce == 0 {
-			debounce = clampWebhookSec(sys.WebhookDebounceSec)
-		}
+		delay := resolveWebhookDelay(p.Delay, sys.WebhookDelaySec)
+		debounce := resolveWebhookDelay(p.Debounce, sys.WebhookDebounceSec)
 		matched := make([]string, 0)
 		seenTargets := make(map[string]bool)
 		scheduled, dropped := 0, 0
@@ -711,7 +834,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				if rel, ok := relativeSubpath(pl.SrcPath, mappedPath); ok {
 					matched = append(matched, pl.Name)
 					if !dryRun {
-						if s.WebhookDisp.Schedule(pl.ID, "webhook:cd2", rel, delay, debounce, nil) {
+						if s.WebhookDisp != nil && s.WebhookDisp.Schedule(pl.ID, "webhook:cd2", rel, delay, debounce, nil) {
 							scheduled++
 						} else {
 							dropped++
@@ -751,6 +874,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		}
 		prefix := strings.TrimRight(rawPrefix, "/")
 		itemPath := strings.ReplaceAll(strings.TrimSpace(p.Item.Path), "\\", "/")
+		if strings.ContainsRune(itemPath, 0) {
+			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "路径包含非法空字节"}
+		}
 		for _, seg := range strings.Split(itemPath, "/") {
 			if seg == ".." {
 				return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "路径包含非法穿越段"}
@@ -806,7 +932,15 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 			srcBasePath = best.SrcPath
 		}
 		cleanSrc := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(srcBasePath, "\\", "/"), "/"))
-		localStrmRoot := strings.TrimRight(strings.ReplaceAll(sys.StrmRootDir, "\\", "/"), "/")
+		localStrmRoot := ""
+		if bestTarget.StorageID != "" {
+			if dstSt, derr := s.DB.GetStorage(bestTarget.StorageID, true); derr == nil && strings.TrimSpace(dstSt.Config.RootPath) != "" {
+				localStrmRoot = strings.TrimRight(strings.ReplaceAll(dstSt.Config.RootPath, "\\", "/"), "/")
+			}
+		}
+		if localStrmRoot == "" {
+			localStrmRoot = strings.TrimRight(strings.ReplaceAll(sys.StrmRootDir, "\\", "/"), "/")
+		}
 		localStrmPath := ""
 		var remoteTarget string
 		if localStrmRoot != "" {
@@ -844,9 +978,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 								var foundRel string
 								if bestTarget.NodeID != "" {
 									_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id IN (?,?) AND remote_fid=? ORDER BY updated_at DESC LIMIT 1`, best.ID+"::"+bestTarget.NodeID, best.ID+"_"+bestTarget.NodeID, fid).Scan(&foundRel)
-								}
-								if foundRel == "" {
-									_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE (pipeline_id=? OR pipeline_id LIKE ? ESCAPE '\') AND remote_fid=? ORDER BY updated_at DESC LIMIT 1`, best.ID, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(best.ID)+"::%", fid).Scan(&foundRel)
+								} else {
+									_ = s.DB.SQL().QueryRow(`SELECT rel_path FROM file_states WHERE pipeline_id=? AND remote_fid=? ORDER BY updated_at DESC LIMIT 1`, best.ID, fid).Scan(&foundRel)
 								}
 								if foundRel != "" {
 									cleanDst := strings.TrimRight(strings.ReplaceAll(bestTarget.Path, "\\", "/"), "/")
@@ -874,6 +1007,9 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 		}
 		if remoteTarget == "" {
 			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "未找到该 .strm 的文件归属记录，出于安全保护拒绝盲拼远端路径删除"}
+		}
+		if strings.ContainsRune(remoteTarget, 0) {
+			return map[string]any{"accepted": false, "adapter": "emby_delete", "reason": "远端目标路径包含非法空字节"}
 		}
 		// Strictly ensure remoteTarget is a proper child inside cleanSrc (never equal to cleanSrc or root).
 		for _, seg := range strings.Split(strings.ReplaceAll(remoteTarget, "\\", "/"), "/") {
@@ -959,14 +1095,8 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 				if !okMap {
 					return map[string]any{"accepted": false, "adapter": "moviepilot", "reason": "未命中任何 MoviePilot 路径映射规则"}
 				}
-				delay := clampWebhookSec(p.Delay)
-				if delay == 0 {
-					delay = clampWebhookSec(sys.WebhookDelaySec)
-				}
-				debounce := clampWebhookSec(p.Debounce)
-				if debounce == 0 {
-					debounce = clampWebhookSec(sys.WebhookDebounceSec)
-				}
+				delay := resolveWebhookDelay(p.Delay, sys.WebhookDelaySec)
+				debounce := resolveWebhookDelay(p.Debounce, sys.WebhookDebounceSec)
 				if debounce == 0 {
 					debounce = 2
 				}
@@ -983,7 +1113,7 @@ func (s *Server) processWebhookPayload(ctx context.Context, sys store.SystemSett
 					if rel, ok := relativeSubpath(pl.SrcPath, mapped); ok {
 						matched = append(matched, pl.Name)
 						if !dryRun {
-							if s.WebhookDisp.Schedule(pl.ID, "webhook:moviepilot", rel, delay, debounce, nil) {
+							if s.WebhookDisp != nil && s.WebhookDisp.Schedule(pl.ID, "webhook:moviepilot", rel, delay, debounce, nil) {
 								scheduled++
 							} else {
 								dropped++
@@ -1054,8 +1184,7 @@ func mapWithMappings(rawPath string, mappings []store.PathMapping) (storageID st
 }
 
 func (s *Server) handleWebhookTest(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	var p WebhookPayload
@@ -1064,18 +1193,25 @@ func (s *Server) handleWebhookTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sub")))
-	sys, _ := s.DB.GetSystemSettings()
+	sys, err := s.DB.GetSystemSettings()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "读取系统设置失败"})
+		return
+	}
 	res := s.processWebhookPayload(r.Context(), sys, sub, p, true)
 	res["dryRun"] = true
 	writeJSON(w, 200, res)
 }
 
 func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(405)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	sys, _ := s.DB.GetSystemSettings()
+	sys, err := s.DB.GetSystemSettings()
+	if err != nil || strings.TrimSpace(sys.WebhookToken) == "" {
+		http.Error(w, "webhook token unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	mw := s.resolveAutoMediaWarp(r)
 	base := strings.TrimRight(mw.BaseURL, "/")
 	if base == "" {

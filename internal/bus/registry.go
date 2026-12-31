@@ -51,14 +51,14 @@ func (p Principal) HasPerm(perm string) bool {
 
 // Operation represents one single-source-of-truth capability exposed to REST, MCP & CLI.
 type Operation struct {
-	ID          string          `json:"id"`
-	Domain      string          `json:"domain"`
-	Summary     string          `json:"summary"`
-	Perm        string          `json:"perm"`
-	HumanOnly   bool            `json:"humanOnly,omitempty"`
-	Method      string          `json:"method"`
-	Path        string          `json:"path"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	ID          string                                                                       `json:"id"`
+	Domain      string                                                                       `json:"domain"`
+	Summary     string                                                                       `json:"summary"`
+	Perm        string                                                                       `json:"perm"`
+	HumanOnly   bool                                                                         `json:"humanOnly,omitempty"`
+	Method      string                                                                       `json:"method"`
+	Path        string                                                                       `json:"path"`
+	InputSchema json.RawMessage                                                              `json:"inputSchema"`
 	Handler     func(ctx context.Context, p Principal, rawArgs json.RawMessage) (any, error) `json:"-"`
 }
 

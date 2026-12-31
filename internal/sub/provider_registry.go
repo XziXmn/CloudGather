@@ -123,6 +123,7 @@ func (b *ProviderBudget) Acquire(ctx context.Context, id string, minInterval tim
 		}
 	}
 }
+
 // Allow reports whether provider id may be queried right now and records lastCall when allowed.
 func (b *ProviderBudget) Allow(id string, minInterval time.Duration, now time.Time) (bool, string) {
 	b.mu.Lock()
@@ -295,22 +296,12 @@ func providerOrderRank(id string) string {
 		return "00_tg"
 	case "gying":
 		return "01_gying"
-	case "aipan":
-		return "02_aipan"
-	case "jikepan":
-		return "03_jikepan"
-	case "pansearch":
-		return "04_pansearch"
-	case "hunhepan":
-		return "05_hunhepan"
-	case "btbtlb":
-		return "06_btbtlb"
 	case "seedhub":
-		return "07_seedhub"
-	case "erxiao":
-		return "08_erxiao"
+		return "02_seedhub"
+	case "btbtlb":
+		return "03_btbtlb"
 	case "nyaa":
-		return "09_nyaa"
+		return "04_nyaa"
 	default:
 		return "99_" + id
 	}

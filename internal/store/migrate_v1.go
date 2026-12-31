@@ -19,6 +19,19 @@ type MigrationReport struct {
 	Warnings               []string `json:"warnings,omitempty"`
 }
 
+func sanitizeV1ID(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+			if b.Len() >= 64 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
 func unwrapConfigObj(raw []byte) map[string]any {
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil || m == nil {
@@ -101,6 +114,21 @@ func migrateV1Internal(d *DB, fromDir string, dryRun bool) (MigrationReport, err
 
 		readV1File := func(filename string) ([]byte, bool) {
 			p := filepath.Join(fromDir, filename)
+			fi, serr := os.Lstat(p)
+			if serr != nil {
+				if !os.IsNotExist(serr) {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("检查 %s 失败：%v", filename, serr))
+				}
+				return nil, false
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s 为符号链接，出于安全考虑已跳过", filename))
+				return nil, false
+			}
+			if fi.Size() > 16<<20 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s 超过 16MB 安全上限，已跳过", filename))
+				return nil, false
+			}
 			raw, err := os.ReadFile(p)
 			if err != nil {
 				if !os.IsNotExist(err) {
@@ -276,8 +304,9 @@ func migrateV1Internal(d *DB, fromDir string, dryRun bool) (MigrationReport, err
 		if raw, ok := readV1File("tasks.json"); ok {
 			items := unwrapList(raw, "tasks")
 			for i, it := range items {
-				id := "v1_sync_" + firstStr(it, "id")
-				if id == "v1_sync_" {
+				rawID := sanitizeV1ID(firstStr(it, "id"))
+				id := "v1_sync_" + rawID
+				if rawID == "" {
 					id = fmt.Sprintf("v1_sync_%d", i+1)
 				}
 				if txd != nil {

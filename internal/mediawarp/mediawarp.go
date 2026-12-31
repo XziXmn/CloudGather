@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -62,21 +63,21 @@ type Stats struct {
 	ProxyUpstream      string                `json:"proxyUpstream"`
 	ProxyInstances     []ProxyInstanceStatus `json:"proxyInstances"`
 	SavedAPICalls      int64                 `json:"savedApiCalls"`
-	ImageMemHits       int64  `json:"imageMemHits"`
-	ImageDiskHits      int64  `json:"imageDiskHits"`
-	ImageMisses        int64  `json:"imageMisses"`
-	ImageHitRate       string `json:"imageHitRate"`
-	ImageMemBytes      int64  `json:"imageMemBytes"`
-	ImageDiskBytes     int64  `json:"imageDiskBytes"`
-	ImageEntries       int64  `json:"imageEntries"`
-	SubtitleMemHits    int64  `json:"subtitleMemHits"`
-	SubtitleDiskHits   int64  `json:"subtitleDiskHits"`
-	SubtitleMisses     int64  `json:"subtitleMisses"`
-	SubtitleHitRate    string `json:"subtitleHitRate"`
-	SubtitleTranscoded int64  `json:"subtitleTranscoded"`
-	SubtitleMemBytes   int64  `json:"subtitleMemBytes"`
-	SubtitleDiskBytes  int64  `json:"subtitleDiskBytes"`
-	SubtitleEntries    int64  `json:"subtitleEntries"`
+	ImageMemHits       int64                 `json:"imageMemHits"`
+	ImageDiskHits      int64                 `json:"imageDiskHits"`
+	ImageMisses        int64                 `json:"imageMisses"`
+	ImageHitRate       string                `json:"imageHitRate"`
+	ImageMemBytes      int64                 `json:"imageMemBytes"`
+	ImageDiskBytes     int64                 `json:"imageDiskBytes"`
+	ImageEntries       int64                 `json:"imageEntries"`
+	SubtitleMemHits    int64                 `json:"subtitleMemHits"`
+	SubtitleDiskHits   int64                 `json:"subtitleDiskHits"`
+	SubtitleMisses     int64                 `json:"subtitleMisses"`
+	SubtitleHitRate    string                `json:"subtitleHitRate"`
+	SubtitleTranscoded int64                 `json:"subtitleTranscoded"`
+	SubtitleMemBytes   int64                 `json:"subtitleMemBytes"`
+	SubtitleDiskBytes  int64                 `json:"subtitleDiskBytes"`
+	SubtitleEntries    int64                 `json:"subtitleEntries"`
 }
 
 type msPathEntry struct {
@@ -132,6 +133,9 @@ type Service struct {
 
 	proxyLifeMu    sync.Mutex
 	proxyMu        sync.Mutex
+	baseCtx        context.Context
+	baseCancel     context.CancelFunc
+	bgWG           sync.WaitGroup
 	proxyServers   map[string]*http.Server
 	proxyTrackers  map[string]*proxyConnTracker
 	proxyAddrs     map[string]string
@@ -141,6 +145,16 @@ type Service struct {
 	subTransSem    chan struct{}
 	prewarmSem     chan struct{}
 	upstreamSem    chan struct{}
+
+	logMu            sync.RWMutex
+	logs             []ProxyLogEntry
+	logSeq           uint64
+	logWorkerMu      sync.Mutex
+	logCh            chan store.ProxyLogRecord
+	logFlushCh       chan chan struct{}
+	logStopCh        chan struct{}
+	logWorkerRunning bool
+	logWorkerDone    chan struct{}
 }
 
 type proxyConnTracker struct {
@@ -286,7 +300,19 @@ func newSSRFSafeRedirectClient() *http.Client {
 				return nil, fmt.Errorf("blocked private or local redirect target")
 			}
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		var lastErr error
+		for _, ip := range ips {
+			hostIP := ip.IP.String()
+			if ip.Zone != "" {
+				hostIP += "%" + ip.Zone
+			}
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(hostIP, port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
 	}
 	return &http.Client{
 		Timeout:   6 * time.Second,
@@ -302,8 +328,43 @@ func NewService(db *store.DB) *Service {
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	tr.MaxIdleConns = 128
 	tr.MaxIdleConnsPerHost = 32
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if store.IsBlockedProxyHost(host) {
+			return nil, fmt.Errorf("出于安全限制，反代上游禁止连接云元数据或保留地址：%s", host)
+		}
+		ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if lerr != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("无法解析反代上游地址：%s", host)
+		}
+		for _, ip := range ips {
+			if a, ok := netip.AddrFromSlice(ip.IP); ok && store.IsBlockedProxyHost(a.Unmap().String()) {
+				return nil, fmt.Errorf("出于安全限制，反代上游禁止解析到云元数据或保留地址：%s", ip.IP.String())
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			hostIP := ip.IP.String()
+			if ip.Zone != "" {
+				hostIP += "%" + ip.Zone
+			}
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(hostIP, port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Service{
 		db:             db,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
 		cache:          make(map[string]cacheItem),
 		redirCache:     make(map[string]cacheItem),
 		credCache:      make(map[string]credCacheItem),
@@ -494,15 +555,23 @@ func (s *Service) Stats() Stats {
 	s.proxyMu.Lock()
 	anyRunning := len(s.proxyServers) > 0
 	addrs := make([]string, 0, len(s.proxyAddrs))
-	for _, a := range s.proxyAddrs {
+	addrIDs := make([]string, 0, len(s.proxyAddrs))
+	for id, a := range s.proxyAddrs {
 		if a != "" {
-			addrs = append(addrs, a)
+			addrIDs = append(addrIDs, id)
 		}
+	}
+	sort.Strings(addrIDs)
+	for _, id := range addrIDs {
+		addrs = append(addrs, s.proxyAddrs[id])
 	}
 	instStatuses := make([]ProxyInstanceStatus, 0, len(s.proxyStatus))
 	for _, st := range s.proxyStatus {
 		instStatuses = append(instStatuses, st)
 	}
+	sort.Slice(instStatuses, func(i, j int) bool {
+		return instStatuses[i].ID < instStatuses[j].ID
+	})
 	s.proxyMu.Unlock()
 	mw, _ := s.db.GetMediaWarpSettings()
 
@@ -600,8 +669,14 @@ func isTrustedDirectLAN(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != "" {
-		return false
+	for _, h := range []string{
+		"X-Forwarded-For", "X-Real-IP", "Forwarded",
+		"CF-Connecting-IP", "True-Client-IP", "X-Client-IP",
+		"X-Forwarded-Host", "X-Forwarded-Proto", "Via",
+	} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
 	}
 	return isPrivateIP(r.RemoteAddr)
 }
@@ -634,22 +709,28 @@ func (s *Service) verifySignature(r *http.Request, mw store.MediaWarpSettings, r
 //   - /play/s/{exp}/{sig}/id/{storageID}/{fileID}[/{name.iso}]
 //   - /play/s/{exp}/{sig}/path/{storageID}/{rel...}
 func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
+	t0 := time.Now()
+	clientLabel := summarizeClientUA(r.UserAgent())
 	s.totalReqs.Add(1)
 	mw, dbErr := s.db.GetMediaWarpSettings()
 	if dbErr != nil {
+		s.RecordLog(ProxyLogEntry{Level: "err", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusServiceUnavailable, DurationMs: time.Since(t0).Milliseconds(), Detail: "读取设置失败"})
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if !mw.Enabled {
+		s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusServiceUnavailable, DurationMs: time.Since(t0).Milliseconds(), Detail: "302 网关已停用"})
 		http.Error(w, "302 direct-link gateway disabled", http.StatusServiceUnavailable)
 		return
 	}
 	if mw.SignEnabled && strings.TrimSpace(mw.SignSecret) == "" {
+		s.RecordLog(ProxyLogEntry{Level: "err", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusServiceUnavailable, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名密钥未配置"})
 		http.Error(w, "play signing secret not configured", http.StatusServiceUnavailable)
 		return
 	}
 	if !ClientAllowed(r.UserAgent(), collectClientHeaderText(r), mw.ClientFilterMode, mw.ClientFilterList) {
 		s.blocked.Add(1)
+		s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "blocked", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "客户端被过滤策略拦截"})
 		http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 		return
 	}
@@ -659,16 +740,19 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/play/s/") {
 		segs := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/play/s/"), "/", 4)
 		if len(segs) < 4 {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名路径格式无效"})
 			http.Error(w, "invalid signed play path", http.StatusBadRequest)
 			return
 		}
 		expStr, sig, kind, rest := segs[0], segs[1], segs[2], segs[3]
 		if (kind != "id" && kind != "path") || strings.Contains(rest, "\\") {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名路径类型无效"})
 			http.Error(w, "invalid signed play kind", http.StatusBadRequest)
 			return
 		}
 		for _, seg := range strings.Split(rest, "/") {
 			if seg == ".." {
+				s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名路径包含非法片段"})
 				http.Error(w, "invalid signed play path", http.StatusBadRequest)
 				return
 			}
@@ -683,17 +767,20 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		}
 		canonical := path.Clean(innerPath)
 		if !strings.HasPrefix(canonical, "/play/"+kind+"/") {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名规范路径无效"})
 			http.Error(w, "invalid signed play canonical path", http.StatusBadRequest)
 			return
 		}
 		if mw.SignEnabled && !(mw.LanBypass && isTrustedDirectLAN(r)) {
 			exp, err := strconv.ParseInt(expStr, 10, 64)
 			if err != nil || time.Now().Unix() > exp {
+				s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名已过期"})
 				http.Error(w, "expired play signature", http.StatusForbidden)
 				return
 			}
 			expected := SignPlayPath(mw.SignSecret, canonical, exp)
 			if !hmac.Equal([]byte(sig), []byte(expected)) {
+				s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名无效"})
 				http.Error(w, "invalid play signature", http.StatusForbidden)
 				return
 			}
@@ -704,11 +791,13 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 
 	if !pathSigned {
 		if strings.Contains(effPath, "\\") || hasDotDotSegment(effPath) {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "播放路径格式非法"})
 			http.Error(w, "invalid play path", http.StatusBadRequest)
 			return
 		}
 		effPath = path.Clean(effPath)
 		if !s.verifySignature(r, mw, effPath) {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: r.URL.RequestURI(), Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "签名无效或已过期"})
 			http.Error(w, "invalid or expired play signature", http.StatusForbidden)
 			return
 		}
@@ -720,6 +809,7 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(effPath, "/play/id/")
 		parts := strings.SplitN(rest, "/", 2)
 		if len(parts) < 2 {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "play/id 参数缺失"})
 			http.Error(w, "invalid play/id path", http.StatusBadRequest)
 			return
 		}
@@ -728,35 +818,48 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(effPath, "/play/path/")
 		parts := strings.SplitN(rest, "/", 2)
 		if len(parts) < 2 {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusBadRequest, DurationMs: time.Since(t0).Milliseconds(), Detail: "play/path 参数缺失"})
 			http.Error(w, "invalid play/path path", http.StatusBadRequest)
 			return
 		}
 		storageID, relPath = parts[0], path.Clean("/"+parts[1])
 	default:
+		s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusNotFound, DurationMs: time.Since(t0).Milliseconds(), Detail: "未知播放路由"})
 		http.NotFound(w, r)
 		return
 	}
 
-	target, driverType, rootPath, err := s.resolveCachedURLWithMeta(r.Context(), storageID, relPath, fileID)
+	target, driverType, rootPath, cacheHit, err := s.resolveCachedURLWithMeta(r.Context(), storageID, relPath, fileID)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "media file not found", http.StatusNotFound)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
+			detail := "文件不存在"
+			msg := "media file not found"
+			if errors.Is(err, sql.ErrNoRows) {
+				detail = "存储不存在或已移除"
+				msg = "storage not found"
+			}
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusNotFound, DurationMs: time.Since(t0).Milliseconds(), Detail: detail})
+			http.Error(w, msg, http.StatusNotFound)
 			return
 		}
+		s.RecordLog(ProxyLogEntry{Level: "err", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusBadGateway, DurationMs: time.Since(t0).Milliseconds(), Detail: redactSensitiveURL(err.Error())})
 		http.Error(w, "resolve failed", http.StatusBadGateway)
 		return
 	}
 	if strings.HasPrefix(target, "file://") {
 		if driverType != "local" {
+			s.RecordLog(ProxyLogEntry{Level: "err", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusBadGateway, DurationMs: time.Since(t0).Milliseconds(), Detail: "远端驱动返回了非法的本地 file:// 协议"})
 			http.Error(w, "remote driver returned disallowed local file scheme", http.StatusBadGateway)
 			return
 		}
 		if strings.TrimSpace(rootPath) == "" {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "本地存储根目录为空"})
 			http.Error(w, "local storage root path is empty", http.StatusForbidden)
 			return
 		}
 		lp, ok := storage.ParseLocalFileURL(target)
 		if !ok {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "无效的本地文件地址"})
 			http.Error(w, "invalid local file url", http.StatusForbidden)
 			return
 		}
@@ -766,22 +869,26 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		}
 		relLocal, rerr := filepath.Rel(absRoot, lp)
 		if rerr != nil || relLocal == ".." || strings.HasPrefix(relLocal, ".."+string(filepath.Separator)) {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "本地文件越出根目录已被拦截"})
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
 		}
 		safe, err := storage.SafeJoin(absRoot, filepath.ToSlash(relLocal))
 		if err != nil {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "本地文件路径校验失败"})
 			http.Error(w, "invalid local play target", http.StatusForbidden)
 			return
 		}
 		info, serr := os.Stat(safe)
 		if serr != nil || info.IsDir() {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "本地目标不存在或为目录"})
 			http.Error(w, "local play target is not a file", http.StatusForbidden)
 			return
 		}
 		ext := strings.ToLower(filepath.Ext(safe))
 		switch ext {
 		case ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".js", ".mjs", ".css", ".swf":
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "禁止直出的活跃文件类型: " + ext})
 			http.Error(w, "disallowed active content type", http.StatusForbidden)
 			return
 		}
@@ -794,18 +901,22 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 			".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif":
 			// safe media/subtitle/raster image types
 		default:
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "不支持的本地文件类型: " + ext})
 			http.Error(w, "disallowed local file type", http.StatusForbidden)
 			return
 		}
+		s.RecordLog(ProxyLogEntry{Level: "ok", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusOK, Cache: "LOCAL", DurationMs: time.Since(t0).Milliseconds(), Detail: storageID + " · 本地文件直出"})
 		http.ServeFile(w, r, safe)
 		return
 	}
 	parsedTarget, perr := url.Parse(target)
 	if perr != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" || strings.ContainsAny(target, "\r\n") {
+		s.RecordLog(ProxyLogEntry{Level: "err", Kind: "302", Instance: "STRM 代理", Method: r.Method, Path: effPath, Client: clientLabel, Status: http.StatusBadGateway, DurationMs: time.Since(t0).Milliseconds(), Detail: "上游返回了无效的重定向目标"})
 		http.Error(w, "unsupported redirect target", http.StatusBadGateway)
 		return
 	}
 	finalTarget := parsedTarget.String()
+	followedFinal := false
 	if mw.StrmFinalURL {
 		followed, stale := s.followFinalRedirectWithUA(r.Context(), finalTarget, strings.TrimSpace(r.UserAgent()))
 		if stale {
@@ -818,9 +929,36 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 		}
 		if fu, ferr := url.Parse(followed); ferr == nil && (fu.Scheme == "http" || fu.Scheme == "https") && fu.Host != "" && !strings.ContainsAny(followed, "\r\n") {
 			finalTarget = fu.String()
+			followedFinal = finalTarget != parsedTarget.String()
 		}
 	}
+	finalHost := parsedTarget.Host
+	if fu, ferr := url.Parse(finalTarget); ferr == nil && fu.Host != "" {
+		finalHost = fu.Host
+	}
+	cacheLabel := "MISS"
+	detailParts := []string{storageID, "实时解析"}
+	if cacheHit {
+		cacheLabel = "HIT"
+		detailParts[1] = "缓存命中"
+	}
+	if followedFinal {
+		detailParts = append(detailParts, "已预跟随最终直链")
+	}
+	detailText := strings.Join(detailParts, " · ") + " → " + finalHost
 	s.redirected302.Add(1)
+	s.RecordLog(ProxyLogEntry{
+		Level:      "ok",
+		Kind:       "302",
+		Instance:   "STRM 代理",
+		Method:     r.Method,
+		Path:       effPath,
+		Client:     clientLabel,
+		Status:     http.StatusFound,
+		Cache:      cacheLabel,
+		DurationMs: time.Since(t0).Milliseconds(),
+		Detail:     detailText,
+	})
 	http.Redirect(w, r, finalTarget, http.StatusFound)
 }
 
@@ -864,22 +1002,27 @@ func directLinkCacheKey(storageID, relPath, fileID string) string {
 	return storageID + "\x00" + fileID + "\x00" + path.Clean("/"+strings.TrimPrefix(relPath, "/"))
 }
 
-func (s *Service) resolveCachedURLWithMeta(ctx context.Context, storageID, relPath, fileID string) (string, string, string, error) {
+func (s *Service) resolveCachedURLWithMeta(ctx context.Context, storageID, relPath, fileID string) (string, string, string, bool, error) {
 	st, err := s.db.GetStorage(storageID, false)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
-	u, err := s.resolveCachedURL(ctx, storageID, relPath, fileID)
-	return u, st.DriverType, st.Config.RootPath, err
+	u, hit, err := s.resolveCachedURLHit(ctx, storageID, relPath, fileID)
+	return u, st.DriverType, st.Config.RootPath, hit, err
 }
 
 func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, fileID string) (string, error) {
+	u, _, err := s.resolveCachedURLHit(ctx, storageID, relPath, fileID)
+	return u, err
+}
+
+func (s *Service) resolveCachedURLHit(ctx context.Context, storageID, relPath, fileID string) (string, bool, error) {
 	key := directLinkCacheKey(storageID, relPath, fileID)
 	s.cacheMu.RLock()
 	if item, ok := s.cache[key]; ok && time.Now().Before(item.expiresAt) {
 		s.cacheMu.RUnlock()
 		s.cacheHits.Add(1)
-		return item.url, nil
+		return item.url, true, nil
 	}
 	s.cacheMu.RUnlock()
 
@@ -937,14 +1080,14 @@ func (s *Service) resolveCachedURL(ctx context.Context, storageID, relPath, file
 		return directURL, nil
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if shared {
 		s.cacheHits.Add(1)
 	} else {
 		s.cacheMisses.Add(1)
 	}
-	return val.(string), nil
+	return val.(string), shared, nil
 }
 
 /* ---------------- MediaWarp Reverse Proxy ---------------- */
@@ -1154,6 +1297,10 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			delete(s.proxyConfigSig, id)
 		} else {
 			keepIDs[id] = true
+			if curSt, ok := s.proxyStatus[id]; ok && curSt.Name != dInst.Name {
+				curSt.Name = dInst.Name
+				s.proxyStatus[id] = curSt
+			}
 		}
 	}
 	for id := range s.proxyStatus {
@@ -1235,6 +1382,14 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			s.proxyMu.Unlock()
 			continue
 		}
+		if store.IsBlockedProxyHost(target.Hostname()) {
+			st.Error = fmt.Sprintf("出于安全限制，反代上游禁止指向云元数据或保留地址: %s", target.Hostname())
+			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.proxyMu.Lock()
+			s.proxyStatus[inst.ID] = st
+			s.proxyMu.Unlock()
+			continue
+		}
 		if inst.Port < 1 || inst.Port > 65535 {
 			st.Error = fmt.Sprintf("无效端口: %d", inst.Port)
 			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
@@ -1247,6 +1402,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 		if prevName, dup := findPortConflict(inst.Bind, inst.Port); dup {
 			st.Error = fmt.Sprintf("端口 %d 与「%s」冲突", inst.Port, prevName)
 			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.RecordLog(ProxyLogEntry{Level: "err", Kind: "system", Instance: inst.Name, Method: "START", Path: addr, Status: 0, Detail: st.Error})
 			s.proxyMu.Lock()
 			s.proxyStatus[inst.ID] = st
 			s.proxyMu.Unlock()
@@ -1256,6 +1412,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 		if err != nil {
 			st.Error = fmt.Sprintf("监听 %s 失败: %v", addr, err)
 			errs = append(errs, fmt.Sprintf("[%s] %s", inst.Name, st.Error))
+			s.RecordLog(ProxyLogEntry{Level: "err", Kind: "system", Instance: inst.Name, Method: "START", Path: addr, Status: 0, Detail: st.Error})
 			s.proxyMu.Lock()
 			s.proxyStatus[inst.ID] = st
 			s.proxyMu.Unlock()
@@ -1268,7 +1425,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 			conns:  make(map[net.Conn]struct{}),
 		}
 		srv := &http.Server{
-			Handler:           s.NewProxyHandler(target, mw),
+			Handler:           s.newProxyHandlerNamed(inst.Name, target, mw),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    1 << 20,
@@ -1295,6 +1452,7 @@ func (s *Service) startProxyLocked(mw store.MediaWarpSettings) error {
 		s.proxyStatus[inst.ID] = st
 		s.proxyConfigSig[inst.ID] = desiredSigs[inst.ID]
 		s.proxyMu.Unlock()
+		s.RecordLog(ProxyLogEntry{Level: "ok", Kind: "system", Instance: inst.Name, Method: "START", Path: actualAddr, Detail: "上游 " + target.Host})
 		instID := inst.ID
 		go func() {
 			serveErr := srv.Serve(ln)
@@ -1328,9 +1486,33 @@ func (s *Service) StopProxy() {
 	s.stopProxyLocked()
 }
 
+// Shutdown stops all proxy listeners, cancels background prewarm tasks, and waits for them
+// to exit (bounded by ctx). Do not call baseCancel from StopProxy because hot reloads call it.
+func (s *Service) Shutdown(ctx context.Context) {
+	s.StopProxy()
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+	} else {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	s.shutdownLogWriter(ctx)
+}
+
 func (s *Service) stopProxyLocked() {
 	s.proxyMu.Lock()
 	oldPairs := make([]serverStopPair, 0, len(s.proxyServers))
+	stoppedCount := len(s.proxyServers)
 	for id, srv := range s.proxyServers {
 		oldPairs = append(oldPairs, serverStopPair{srv: srv, tracker: s.proxyTrackers[id]})
 	}
@@ -1340,6 +1522,9 @@ func (s *Service) stopProxyLocked() {
 	s.proxyStatus = make(map[string]ProxyInstanceStatus)
 	s.proxyConfigSig = make(map[string]string)
 	s.proxyMu.Unlock()
+	if stoppedCount > 0 {
+		s.RecordLog(ProxyLogEntry{Level: "info", Kind: "system", Instance: "播放反代", Method: "STOP", Path: fmt.Sprintf("%d 个实例", stoppedCount), Detail: "已停止反代监听"})
+	}
 	shutdownServersParallel(oldPairs)
 	if s.upstreamClient != nil {
 		s.upstreamClient.CloseIdleConnections()
@@ -1422,6 +1607,9 @@ func stripTargetPath(fullPath, targetPath string) string {
 	tp := strings.TrimRight(targetPath, "/")
 	if tp == "" || tp == "/" {
 		return fullPath
+	}
+	if strings.EqualFold(fullPath, tp) {
+		return "/"
 	}
 	if strings.HasPrefix(strings.ToLower(fullPath), strings.ToLower(tp)+"/") {
 		return fullPath[len(tp):]
@@ -1633,9 +1821,18 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 
 type directLANCtxKey struct{}
 
+type proxyInstCtxKey struct{}
+
 // NewProxyHandler returns the full MediaWarp-compatible HTTP handler (Emby / Jellyfin / FNTV / Plex)
 // with 302 hijacking, L1/L2 image & subtitle caches, and dynamic SRT/VTT -> ASS subtitle transcoding.
 func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) http.Handler {
+	return s.newProxyHandlerNamed("播放反代", target, mw)
+}
+
+func (s *Service) newProxyHandlerNamed(instanceName string, target *url.URL, mw store.MediaWarpSettings) http.Handler {
+	if strings.TrimSpace(instanceName) == "" {
+		instanceName = "播放反代"
+	}
 	s.ConfigureCaches(mw)
 	ns := mediaWarpNamespace(target)
 	rp := httputil.NewSingleHostReverseProxy(target)
@@ -1644,6 +1841,10 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 	}
 	origDirector := rp.Director
 	rp.Director = func(outReq *http.Request) {
+		outReq.URL.Path = stripTargetPath(outReq.URL.Path, target.Path)
+		if outReq.URL.RawPath != "" {
+			outReq.URL.RawPath = stripTargetPath(outReq.URL.RawPath, target.Path)
+		}
 		origDirector(outReq)
 		relPath := stripTargetPath(outReq.URL.Path, target.Path)
 		// Narrow Accept-Encoding on paths modified by ModifyResponse so upstream never sends
@@ -1658,7 +1859,20 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			outReq.Header.Del("If-Modified-Since")
 		}
 	}
-	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if fl, ok := r.Context().Value(proxyLogFlagKey{}).(*proxyLogFlag); ok && fl != nil {
+			fl.logged = true
+		}
+		s.RecordLog(ProxyLogEntry{
+			Level:    "err",
+			Kind:     "proxy",
+			Instance: instanceName,
+			Method:   r.Method,
+			Path:     r.URL.RequestURI(),
+			Client:   summarizeClientUA(r.UserAgent()),
+			Status:   http.StatusBadGateway,
+			Detail:   "上游不可达：" + redactSensitiveURL(err.Error()),
+		})
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
@@ -1668,9 +1882,19 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		reqPath := stripTargetPath(resp.Request.URL.Path, target.Path)
+		markLogged := func() {
+			if fl, ok := resp.Request.Context().Value(proxyLogFlagKey{}).(*proxyLogFlag); ok && fl != nil {
+				fl.logged = true
+			}
+		}
 		// 1. Rewrite Emby/Jellyfin PlaybackInfo JSON (direct play, disable transcode, optional subtitle ASS rewrite)
 		if strings.Contains(ct, "application/json") && reEmbyPlaybackInfo.MatchString(reqPath) {
-			return s.rewritePlaybackInfo(resp, mw, ns, reqPath)
+			err := s.rewritePlaybackInfo(resp, mw, ns, reqPath)
+			if err == nil {
+				markLogged()
+				s.RecordLog(ProxyLogEntry{Level: "info", Kind: "proxy", Instance: instanceName, Method: resp.Request.Method, Path: reqPath, Client: summarizeClientUA(resp.Request.UserAgent()), Status: resp.StatusCode, Detail: "已改写 PlaybackInfo"})
+			}
+			return err
 		}
 		// 1b. Read-only detail/episodes peek to populate msPaths & trigger prewarm earlier
 		if strings.Contains(ct, "application/json") && (reEmbyUserItemDetail.MatchString(reqPath) || reEmbyEpisodesList.MatchString(reqPath)) {
@@ -1680,26 +1904,42 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 		if strings.Contains(ct, "application/json") && reFNTVStream.MatchString(reqPath) {
 			trustedLAN, _ := resp.Request.Context().Value(directLANCtxKey{}).(bool)
 			if hasMediaServerCredential(resp.Request) || (mw.LanBypass && trustedLAN) {
-				return s.rewriteFNTVStream(resp, mw)
+				err := s.rewriteFNTVStream(resp, mw)
+				if err == nil {
+					markLogged()
+					s.RecordLog(ProxyLogEntry{Level: "info", Kind: "proxy", Instance: instanceName, Method: resp.Request.Method, Path: reqPath, Client: summarizeClientUA(resp.Request.UserAgent()), Status: resp.StatusCode, Detail: "已改写飞牛直链"})
+				}
+				return err
 			}
 			return nil
 		}
 		// 3. Patch Emby Web basehtmlplayer.js & plugin.js to allow cross-origin 302 direct-link playback
 		if mw.ForceDirectPlay && strings.Contains(ct, "javascript") && reEmbyBaseHTMLPlayer.MatchString(reqPath) {
-			return rewriteBaseHTMLPlayer(resp)
+			err := rewriteBaseHTMLPlayer(resp)
+			if err == nil {
+				markLogged()
+				s.RecordLog(ProxyLogEntry{Level: "info", Kind: "proxy", Instance: instanceName, Method: resp.Request.Method, Path: reqPath, Client: summarizeClientUA(resp.Request.UserAgent()), Status: resp.StatusCode, Detail: "已注入 Web 直链兼容补丁"})
+			}
+			return err
 		}
 		return nil
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t0 := time.Now()
 		s.totalReqs.Add(1)
 		w.Header().Set("Referrer-Policy", "same-origin")
 		// Record direct-LAN status BEFORE ReverseProxy appends X-Forwarded-For to the outbound request.
 		directLAN := isTrustedDirectLAN(r)
-		r = r.WithContext(context.WithValue(r.Context(), directLANCtxKey{}, directLAN))
+		logFlag := &proxyLogFlag{}
+		ctx := context.WithValue(r.Context(), directLANCtxKey{}, directLAN)
+		ctx = context.WithValue(ctx, proxyInstCtxKey{}, instanceName)
+		ctx = context.WithValue(ctx, proxyLogFlagKey{}, logFlag)
+		r = r.WithContext(ctx)
 		ua := strings.Join(r.Header.Values("User-Agent"), " ")
 		if !ClientAllowed(ua, collectClientHeaderText(r), mw.ClientFilterMode, mw.ClientFilterList) {
 			s.blocked.Add(1)
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "blocked", Instance: instanceName, Method: r.Method, Path: r.URL.RequestURI(), Client: summarizeClientUA(ua), Status: http.StatusForbidden, DurationMs: time.Since(t0).Milliseconds(), Detail: "客户端被过滤策略拦截"})
 			http.Error(w, "client blocked by MediaWarp policy", http.StatusForbidden)
 			return
 		}
@@ -1719,34 +1959,98 @@ func (s *Service) NewProxyHandler(target *url.URL, mw store.MediaWarpSettings) h
 			}
 		}
 		// 3. 302 hijack ONLY for GET (never HEAD) with verified media server credentials or trusted direct LAN bypass.
+		// If a client explicitly presents credentials, they MUST pass verification even on direct LAN.
 		isStreamReq := r.Method == http.MethodGet && (reEmbyStream.MatchString(reqPath) || reEmbyDownload.MatchString(reqPath) || strings.Contains(strings.ToLower(reqPath), "/library/parts/"))
-		lanOK := mw.LanBypass && directLAN
+		hasCred := hasMediaServerCredential(r)
+		lanOK := mw.LanBypass && directLAN && !hasCred
 		credOK := false
-		if isStreamReq && !lanOK && hasMediaServerCredential(r) {
+		if isStreamReq && hasCred {
 			credOK = s.verifyUpstreamCred(r.Context(), target, r)
 		}
-		if isStreamReq && (lanOK || credOK) {
-			msID := queryParamFold(r.URL.Query(), "MediaSourceId")
-			itemID := extractVideoItemID(reqPath)
-			var candidate string
-			if msID != "" {
-				candidate = s.lookupMediaSource(ns+"|"+itemID+"|"+msID, ns+"|"+msID)
-			} else if itemID != "" {
-				candidate = s.lookupMediaSource(ns + "|" + itemID)
-			}
-			if candidate == "" && itemID != "" {
-				candidate = s.fetchMediaSourceFromUpstream(r.Context(), target, r, ns, itemID, msID)
-			}
-			if candidate != "" && !strings.Contains(candidate, "..") {
-				if u, ok := s.resolveStreamRedirectWithUA(r.Context(), candidate, mw, strings.TrimSpace(ua)); ok {
-					s.redirected302.Add(1)
-					http.Redirect(w, r, u, http.StatusFound)
-					return
+		streamPassReason := ""
+		if isStreamReq {
+			if lanOK || credOK {
+				msID := queryParamFold(r.URL.Query(), "MediaSourceId")
+				itemID := extractVideoItemID(reqPath)
+				var candidate string
+				if msID != "" {
+					candidate = s.lookupMediaSource(ns+"|"+itemID+"|"+msID, ns+"|"+msID)
+				} else if itemID != "" {
+					candidate = s.lookupMediaSource(ns + "|" + itemID)
 				}
+				if candidate == "" && itemID != "" {
+					candidate = s.fetchMediaSourceFromUpstream(r.Context(), target, r, ns, itemID, msID)
+				}
+				if candidate != "" && !hasDotDotSegment(strings.ReplaceAll(candidate, "\\", "/")) {
+					if u, ok := s.resolveStreamRedirectWithUA(r.Context(), candidate, mw, strings.TrimSpace(ua)); ok {
+						s.redirected302.Add(1)
+						targetHost := ""
+						if pu, perr := url.Parse(u); perr == nil {
+							targetHost = pu.Host
+						}
+						detail := "劫持直链跳转"
+						if targetHost != "" {
+							detail = "劫持直链跳转 → " + targetHost
+						}
+						s.RecordLog(ProxyLogEntry{
+							Level:      "ok",
+							Kind:       "proxy",
+							Instance:   instanceName,
+							Method:     r.Method,
+							Path:       reqPath,
+							Client:     summarizeClientUA(ua),
+							Status:     http.StatusFound,
+							Cache:      "302",
+							DurationMs: time.Since(t0).Milliseconds(),
+							Detail:     detail,
+						})
+						http.Redirect(w, r, u, http.StatusFound)
+						return
+					}
+					streamPassReason = "非直链资源或解析未命中，已透传上游"
+				} else {
+					streamPassReason = "未命中媒体源路径，已透传上游"
+				}
+			} else {
+				streamPassReason = "未携带认证且非内网免签，已透传上游"
 			}
 		}
+		cw := &statusCaptureResponseWriter{ResponseWriter: w}
 		r.Host = target.Host
-		rp.ServeHTTP(w, r)
+		rp.ServeHTTP(cw, r)
+		if !logFlag.logged {
+			statusCode := cw.StatusCode()
+			isErr := statusCode >= 400
+			if isStreamReq || isErr || !isStaticProxyAsset(reqPath) {
+				lvl := "info"
+				if statusCode >= 500 {
+					lvl = "err"
+				} else if statusCode >= 400 {
+					lvl = "warn"
+				} else if isStreamReq {
+					lvl = "info"
+				}
+				detail := streamPassReason
+				if detail == "" {
+					if statusCode >= 400 {
+						detail = fmt.Sprintf("上游返回 %d", statusCode)
+					} else {
+						detail = "透传上游"
+					}
+				}
+				s.RecordLog(ProxyLogEntry{
+					Level:      lvl,
+					Kind:       "proxy",
+					Instance:   instanceName,
+					Method:     r.Method,
+					Path:       r.URL.RequestURI(),
+					Client:     summarizeClientUA(ua),
+					Status:     statusCode,
+					DurationMs: time.Since(t0).Milliseconds(),
+					Detail:     detail,
+				})
+			}
+		}
 	})
 }
 
@@ -1963,6 +2267,12 @@ func hasAuthVaryHeader(h http.Header) bool {
 }
 
 func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
+	t0 := time.Now()
+	instName, _ := r.Context().Value(proxyInstCtxKey{}).(string)
+	if instName == "" {
+		instName = "播放反代"
+	}
+	clientLabel := summarizeClientUA(r.UserAgent())
 	rawQuery := r.URL.RawQuery
 	if mw.ImageOriginal {
 		rawQuery = stripImageResizeQuery(rawQuery)
@@ -1977,7 +2287,7 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 	if hit, status := s.imageCache.Get(cacheKey); hit != nil {
 		if hit.RequireAuth {
 			trustedLAN, _ := r.Context().Value(directLANCtxKey{}).(bool)
-			lanOK := mw.LanBypass && trustedLAN
+			lanOK := mw.LanBypass && trustedLAN && !hasMediaServerCredential(r)
 			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCredFor(r.Context(), target, r, r.URL.Path, rawQuery)) {
 				r.Host = target.Host
 				rp.ServeHTTP(w, r)
@@ -1985,6 +2295,7 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 			}
 		}
 		writeCachedHTTPResponse(w, r, hit, status)
+		s.RecordLog(ProxyLogEntry{Level: "ok", Kind: "image", Instance: instName, Method: r.Method, Path: r.URL.Path, Client: clientLabel, Status: hit.StatusCode, Cache: status, DurationMs: time.Since(t0).Milliseconds()})
 		return
 	}
 	ttl := ParseCacheDuration(mw.ImageCacheTTL, 72*time.Hour)
@@ -1995,7 +2306,14 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		// Always request identity/decompressed bytes so br/gzip never poisons other clients.
-		upResp, body, ferr := s.fetchUpstream(bgCtx, target, r, r.URL.Path, rawQuery, true)
+		// Normalize Accept to match the cache bucket so AVIF never pollutes WebP/non-WebP keys.
+		normReq := r.Clone(bgCtx)
+		if webpTag == "webp" {
+			normReq.Header.Set("Accept", "image/webp,*/*")
+		} else {
+			normReq.Header.Set("Accept", "*/*")
+		}
+		upResp, body, ferr := s.fetchUpstream(bgCtx, target, normReq, r.URL.Path, rawQuery, true)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -2025,35 +2343,51 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 			rp.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "image upstream failed: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
+		s.RecordLog(ProxyLogEntry{Level: "err", Kind: "image", Instance: instName, Method: r.Method, Path: r.URL.Path, Client: clientLabel, Status: http.StatusBadGateway, DurationMs: time.Since(t0).Milliseconds(), Detail: "图片上游失败：" + redactSensitiveURL(err.Error())})
+		http.Error(w, "image upstream failed", http.StatusBadGateway)
 		return
 	}
 	writeCachedHTTPResponse(w, r, val.(*CachedResponse), "MISS")
+	s.RecordLog(ProxyLogEntry{Level: "info", Kind: "image", Instance: instName, Method: r.Method, Path: r.URL.Path, Client: clientLabel, Status: val.(*CachedResponse).StatusCode, Cache: "MISS", DurationMs: time.Since(t0).Milliseconds()})
 }
 
-func (s *Service) rewriteUpstreamSubtitleTarget(r *http.Request, ns string) (upPath string, upQuery string) {
+func (s *Service) rewriteUpstreamSubtitleTarget(r *http.Request, ns string, mw store.MediaWarpSettings) (upPath string, upQuery string) {
 	upPath = r.URL.Path
 	q := r.URL.Query()
 	srcExt := strings.ToLower(strings.TrimSpace(q.Get(mwSrcExtQuery)))
 	if srcExt == "srt" || srcExt == "vtt" {
-		low := strings.ToLower(upPath)
-		if strings.HasSuffix(low, "/stream.ass") {
-			upPath = upPath[:len(upPath)-len(".ass")] + "." + srcExt
+		if mw.SubtitleTranscodeEnabled && ((srcExt == "srt" && mw.SubtitleSRT2ASS) || (srcExt == "vtt" && mw.SubtitleVTT2ASS)) {
+			low := strings.ToLower(upPath)
+			if strings.HasSuffix(low, "/stream.ass") {
+				upPath = upPath[:len(upPath)-len(".ass")] + "." + srcExt
+			}
 		}
 		q.Del(mwSrcExtQuery)
 		return upPath, q.Encode()
 	}
-	// Fallback lookup if player stripped _mw_src_ext query parameter.
-	if orig := s.lookupSubtitleOrigPath(ns + "|" + upPath); orig != "" {
-		return orig, q.Encode()
+	// Fallback lookup only while ASS transcoding is still enabled for that source format.
+	if mw.SubtitleTranscodeEnabled {
+		if orig := s.lookupSubtitleOrigPath(ns + "|" + upPath); orig != "" {
+			lowOrig := strings.ToLower(orig)
+			if (strings.HasSuffix(lowOrig, ".srt") && mw.SubtitleSRT2ASS) ||
+				(strings.HasSuffix(lowOrig, ".vtt") && mw.SubtitleVTT2ASS) {
+				return orig, q.Encode()
+			}
+		}
 	}
 	return upPath, q.Encode()
 }
 
 func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target *url.URL, rp *httputil.ReverseProxy, mw store.MediaWarpSettings) {
+	t0 := time.Now()
+	instName, _ := r.Context().Value(proxyInstCtxKey{}).(string)
+	if instName == "" {
+		instName = "播放反代"
+	}
+	clientLabel := summarizeClientUA(r.UserAgent())
 	origPath := r.URL.Path
 	ns := mediaWarpNamespace(target)
-	upPath, upQuery := s.rewriteUpstreamSubtitleTarget(r, ns)
+	upPath, upQuery := s.rewriteUpstreamSubtitleTarget(r, ns, mw)
 	normURL := *r.URL
 	normURL.Path = upPath
 	normURL.RawQuery = upQuery
@@ -2063,7 +2397,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	if mw.SubtitleCacheEnabled {
 		if hit, status := s.subtitleCache.Get(cacheKey); hit != nil {
 			trustedLAN, _ := r.Context().Value(directLANCtxKey{}).(bool)
-			lanOK := mw.LanBypass && trustedLAN
+			lanOK := mw.LanBypass && trustedLAN && !hasMediaServerCredential(r)
 			if !lanOK && (!hasMediaServerCredential(r) || !s.verifyUpstreamCredFor(r.Context(), target, r, upPath, upQuery)) {
 				// Do not leak cached private subtitles to unauthenticated callers; forward real upstream subtitle path for auth.
 				r.URL.Path = stripTargetPath(upPath, target.Path)
@@ -2073,6 +2407,11 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 				return
 			}
 			writeCachedHTTPResponse(w, r, hit, status)
+			cacheTag := status
+			if hit.Header != nil && hit.Header.Get("X-Cirro-Subtitle-Transcoded") != "" {
+				cacheTag = status + "+ASS"
+			}
+			s.RecordLog(ProxyLogEntry{Level: "ok", Kind: "subtitle", Instance: instName, Method: r.Method, Path: origPath, Client: clientLabel, Status: hit.StatusCode, Cache: cacheTag, DurationMs: time.Since(t0).Milliseconds()})
 			return
 		}
 	}
@@ -2087,7 +2426,13 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	}
 	rewrittenForASS := wantASS && !strings.EqualFold(upPath, origPath)
 
-	load := func() (*CachedResponse, error) {
+	type subFetchResult struct {
+		item             *CachedResponse
+		transcodeSkipped bool
+		transcodeChanged bool
+		isPlain          bool
+	}
+	load := func() (*subFetchResult, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		upResp, body, ferr := s.fetchUpstreamWithLimit(bgCtx, target, r, upPath, upQuery, true, 8<<20)
@@ -2128,13 +2473,6 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 				hdr.Set("X-Cirro-Cache", "BYPASS")
 			}
 		}
-		if transcodeSkipped && wantASS {
-			return nil, errSubtitleTranscodeBusy
-		}
-		wantTranscode := (srcExt == "srt" && mw.SubtitleSRT2ASS) || (srcExt == "vtt" && mw.SubtitleVTT2ASS)
-		if rewrittenForASS && isPlain && upResp.StatusCode == http.StatusOK && len(body) > 0 && wantTranscode && !transcodeChanged && !IsASS(body) {
-			return nil, errSubtitleTranscodeFailed
-		}
 		item := &CachedResponse{
 			StatusCode: upResp.StatusCode,
 			Header:     hdr,
@@ -2148,28 +2486,47 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			}
 			s.subtitleCache.Set(cacheKey, item, ttl)
 		}
-		return item, nil
+		return &subFetchResult{
+			item:             item,
+			transcodeSkipped: transcodeSkipped,
+			transcodeChanged: transcodeChanged,
+			isPlain:          isPlain,
+		}, nil
 	}
 
+	var fetched *subFetchResult
 	var item *CachedResponse
 	var err error
 	if sfKey != "" {
 		var val any
 		val, err, _ = s.cacheSF.Do(sfKey, func() (any, error) { return load() })
 		if err == nil {
-			item = val.(*CachedResponse)
+			fetched = val.(*subFetchResult)
 		}
 	} else {
-		item, err = load()
+		fetched, err = load()
+	}
+	if err == nil && fetched != nil {
+		item = fetched.item
+		if fetched.transcodeSkipped && wantASS {
+			err = errSubtitleTranscodeBusy
+		} else {
+			wantTranscode := (srcExt == "srt" && mw.SubtitleSRT2ASS) || (srcExt == "vtt" && mw.SubtitleVTT2ASS)
+			if rewrittenForASS && fetched.isPlain && item.StatusCode == http.StatusOK && len(item.Body) > 0 && wantTranscode && !fetched.transcodeChanged && !IsASS(item.Body) {
+				err = errSubtitleTranscodeFailed
+			}
+		}
 	}
 	if err != nil {
 		if err == errSubtitleTranscodeBusy {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "subtitle", Instance: instName, Method: r.Method, Path: origPath, Client: clientLabel, Status: http.StatusServiceUnavailable, Cache: "BYPASS", DurationMs: time.Since(t0).Milliseconds(), Detail: "字幕转码繁忙"})
 			w.Header().Set("X-Cirro-Cache", "BYPASS")
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "subtitle transcoder busy, retry shortly", http.StatusServiceUnavailable)
 			return
 		}
 		if err == errSubtitleTranscodeFailed {
+			s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "subtitle", Instance: instName, Method: r.Method, Path: origPath, Client: clientLabel, Status: http.StatusUnsupportedMediaType, Cache: "BYPASS", DurationMs: time.Since(t0).Milliseconds(), Detail: "字幕转 ASS 失败"})
 			w.Header().Set("X-Cirro-Cache", "BYPASS")
 			http.Error(w, "subtitle could not be transcoded to ASS", http.StatusUnsupportedMediaType)
 			return
@@ -2177,6 +2534,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		if err == errUpstreamTooLarge {
 			wantTranscode := (srcExt == "srt" && mw.SubtitleSRT2ASS) || (srcExt == "vtt" && mw.SubtitleVTT2ASS)
 			if rewrittenForASS && mw.SubtitleTranscodeEnabled && wantTranscode {
+				s.RecordLog(ProxyLogEntry{Level: "warn", Kind: "subtitle", Instance: instName, Method: r.Method, Path: origPath, Client: clientLabel, Status: http.StatusUnsupportedMediaType, Cache: "BYPASS", DurationMs: time.Since(t0).Milliseconds(), Detail: "字幕体积超过转码上限"})
 				w.Header().Set("X-Cirro-Cache", "BYPASS")
 				http.Error(w, "subtitle exceeds transcode limit", http.StatusUnsupportedMediaType)
 				return
@@ -2187,7 +2545,8 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 			rp.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "subtitle upstream failed: "+redactSensitiveURL(err.Error()), http.StatusBadGateway)
+		s.RecordLog(ProxyLogEntry{Level: "err", Kind: "subtitle", Instance: instName, Method: r.Method, Path: origPath, Client: clientLabel, Status: http.StatusBadGateway, DurationMs: time.Since(t0).Milliseconds(), Detail: "字幕上游失败：" + redactSensitiveURL(err.Error())})
+		http.Error(w, "subtitle upstream failed", http.StatusBadGateway)
 		return
 	}
 	hdrState := "BYPASS"
@@ -2196,6 +2555,15 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	} else if mw.SubtitleCacheEnabled {
 		hdrState = "MISS"
 	}
+	logCache := hdrState
+	logLevel := "info"
+	logDetail := ""
+	if item.Header.Get("X-Cirro-Subtitle-Transcoded") != "" {
+		logCache = hdrState + "+ASS"
+		logLevel = "ok"
+		logDetail = "已动态转码为 ASS"
+	}
+	s.RecordLog(ProxyLogEntry{Level: logLevel, Kind: "subtitle", Instance: instName, Method: r.Method, Path: origPath, Client: clientLabel, Status: item.StatusCode, Cache: logCache, DurationMs: time.Since(t0).Milliseconds(), Detail: logDetail})
 	writeCachedHTTPResponse(w, r, item, hdrState)
 }
 
@@ -2214,15 +2582,7 @@ func credCacheTag(r *http.Request) string {
 }
 
 func hasDotDotSegment(urlPath string) bool {
-	if strings.Contains(urlPath, "\\") {
-		return true
-	}
-	for _, seg := range strings.Split(urlPath, "/") {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(urlPath, "\\") || storage.HasDotDotSegment(urlPath)
 }
 
 func needsResponseRewrite(reqPath string, mw store.MediaWarpSettings) bool {
@@ -2319,7 +2679,7 @@ func (s *Service) rewriteFNTVStream(resp *http.Response, mw store.MediaWarpSetti
 		writeBody(resp, raw)
 		return nil
 	}
-	redirectURL, matched := s.resolveStreamRedirect(resp.Request.Context(), filePath, mw)
+	redirectURL, matched := s.resolveStreamRedirectWithUA(resp.Request.Context(), filePath, mw, strings.TrimSpace(resp.Request.UserAgent()))
 	if !matched || redirectURL == "" {
 		if qs, ok := data["direct_link_qualities"].([]any); ok && len(qs) > 0 {
 			if q0, ok := qs[0].(map[string]any); ok {
@@ -2349,7 +2709,7 @@ func (s *Service) rewriteFNTVStream(resp *http.Response, mw store.MediaWarpSetti
 
 func extractVideoItemID(urlPath string) string {
 	low := strings.ToLower(urlPath)
-	for _, marker := range []string{"/videos/", "/items/", "/library/parts/"} {
+	for _, marker := range []string{"/videos/", "/items/", "/library/parts/", "/audio/"} {
 		if idx := strings.Index(low, marker); idx >= 0 {
 			rest := urlPath[idx+len(marker):]
 			if slash := strings.Index(rest, "/"); slash > 0 {
@@ -2410,13 +2770,19 @@ func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store
 		return "", false
 	}
 	// Require matching own BaseURL host (or relative path) so external domains cannot trigger local storage lookups.
+	effPath := u.Path
 	if u.Host != "" {
 		baseU, berr := url.Parse(strings.TrimSpace(mw.BaseURL))
 		if berr != nil || baseU.Host == "" || !strings.EqualFold(u.Host, baseU.Host) {
 			return "", false
 		}
+		if basePrefix := strings.TrimRight(baseU.Path, "/"); basePrefix != "" {
+			if !strings.HasPrefix(effPath, basePrefix+"/") {
+				return "", false
+			}
+			effPath = strings.TrimPrefix(effPath, basePrefix)
+		}
 	}
-	effPath := u.Path
 	pathSigned := false
 	if strings.HasPrefix(effPath, "/play/s/") {
 		segs := strings.SplitN(strings.TrimPrefix(effPath, "/play/s/"), "/", 4)
@@ -2496,11 +2862,6 @@ func (s *Service) resolveOwnPlayURL(ctx context.Context, rawURL string, mw store
 	return "", false
 }
 
-func (s *Service) followFinalRedirect(ctx context.Context, rawURL string) string {
-	u, _ := s.followFinalRedirectWithUA(ctx, rawURL, "")
-	return u
-}
-
 type finalRedirectResult struct {
 	url   string
 	stale bool
@@ -2520,7 +2881,9 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 	}
 	s.redirMu.RUnlock()
 
-	val, _, _ := s.redirSF.Do(cacheKey, func() (any, error) {
+	ch := s.redirSF.DoChan(cacheKey, func() (any, error) {
+		sfCtx, sfCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer sfCancel()
 		localStale := false
 		lastSafe := rawURL
 		cur := rawURL
@@ -2534,7 +2897,7 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 			if err != nil || (curURL.Scheme != "http" && curURL.Scheme != "https") || curURL.User != nil {
 				break
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
+			req, err := http.NewRequestWithContext(sfCtx, http.MethodGet, cur, nil)
 			if err != nil {
 				break
 			}
@@ -2604,14 +2967,19 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 		}
 		return finalRedirectResult{url: lastSafe, stale: localStale}, nil
 	})
-	if res, ok := val.(finalRedirectResult); ok {
-		return res.url, res.stale
+	select {
+	case <-ctx.Done():
+		return rawURL, false
+	case resWrap := <-ch:
+		if res, ok := resWrap.Val.(finalRedirectResult); ok {
+			return res.url, res.stale
+		}
+		return rawURL, false
 	}
-	return rawURL, false
 }
 
 func readSafeStrmFirstLine(mediaPath string) (string, bool) {
-	if strings.Contains(mediaPath, "..") {
+	if hasDotDotSegment(strings.ReplaceAll(mediaPath, "\\", "/")) {
 		return "", false
 	}
 	info, err := os.Lstat(mediaPath)
@@ -2627,15 +2995,21 @@ func readSafeStrmFirstLine(mediaPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	firstLine := string(raw)
-	if idx := strings.IndexAny(firstLine, "\r\n"); idx >= 0 {
-		firstLine = firstLine[:idx]
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if idx := strings.IndexByte(line, '\r'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.ContainsRune(line, '\x00') {
+			return "", false
+		}
+		return line, true
 	}
-	firstLine = strings.TrimSpace(firstLine)
-	if firstLine == "" || strings.ContainsAny(firstLine, "\x00\r\n") {
-		return "", false
-	}
-	return firstLine, true
+	return "", false
 }
 
 func (s *Service) resolveStreamRedirect(ctx context.Context, mediaPath string, mw store.MediaWarpSettings) (string, bool) {
@@ -2751,11 +3125,20 @@ func (s *Service) rememberAndPrewarmSource(ns, itemID, msID, msPath string, mw s
 		s.rememberMediaSource(ns+"|"+itemID, msPath)
 	}
 	if mw.Prewarm && s.isPrewarmTarget(msPath, mw) {
+		parentCtx := s.baseCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		if parentCtx.Err() != nil {
+			return
+		}
 		select {
 		case s.prewarmSem <- struct{}{}:
+			s.bgWG.Add(1)
 			go func(mp string) {
+				defer s.bgWG.Done()
 				defer func() { <-s.prewarmSem }()
-				bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				bgCtx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 				defer cancel()
 				_, _ = s.resolveStreamRedirect(bgCtx, mp, mw)
 			}(msPath)
@@ -2855,12 +3238,15 @@ func (s *Service) fetchMediaSourceFromUpstream(ctx context.Context, target *url.
 			s.rememberMediaSource(ns+"|"+itemID+"|"+ms.ID, ms.Path)
 			s.rememberMediaSource(ns+"|"+ms.ID, ms.Path)
 			s.rememberMediaSource(ns+"|"+itemID, ms.Path)
-			if found == "" {
-				found = ms.Path
+			if msID == "" {
+				if found == "" {
+					found = ms.Path
+				}
+				continue
 			}
 			normReq := strings.TrimPrefix(strings.ToLower(msID), "mediasource_")
 			normCur := strings.TrimPrefix(strings.ToLower(ms.ID), "mediasource_")
-			if msID != "" && (strings.EqualFold(ms.ID, msID) || (normReq != "" && normReq == normCur)) {
+			if strings.EqualFold(ms.ID, msID) || (normReq != "" && normReq == normCur) {
 				found = ms.Path
 			}
 		}
@@ -2990,6 +3376,11 @@ func (s *Service) rewritePlaybackInfo(resp *http.Response, mw store.MediaWarpSet
 					if q.Get("api_key") == "" {
 						if ak := queryParamFold(resp.Request.URL.Query(), "api_key"); ak != "" {
 							q.Set("api_key", ak)
+						}
+					}
+					if q.Get("X-Emby-Token") == "" {
+						if tk := queryParamFold(resp.Request.URL.Query(), "X-Emby-Token"); tk != "" {
+							q.Set("X-Emby-Token", tk)
 						}
 					}
 					q.Set("MediaSourceId", msID)

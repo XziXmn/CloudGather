@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	rePan123ShareURL       = regexp.MustCompile(`(?i)(?:123pan\.(?:com|cn)|123684\.com|123685\.com|123865\.com|123912\.com|123panfx\.com)/s/([A-Za-z0-9_-]+)`)
+	rePan123ShareURL       = regexp.MustCompile(`(?i)(?:123pan\.(?:com|cn)|123684\.com|123685\.com|123865\.com|123912\.com|123592\.com|123panfx\.com)/s/([A-Za-z0-9_-]+)`)
 	rePan123OpenShareURL   = regexp.MustCompile(`(?i)[a-z0-9-]+\.share\.123pan\.(?:cn|com)/123pan/([A-Za-z0-9_-]+)`)
 	rePan123InlinePassCode = regexp.MustCompile(`(?i)(?:提取码|访问码|密码)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
 
@@ -206,7 +206,7 @@ func (p *Driver) webRequest(ctx context.Context, method, fullURL string, body an
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
@@ -228,7 +228,7 @@ func (p *Driver) webRequest(ctx context.Context, method, fullURL string, body an
 		canRetry := (resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransient123(resp.StatusCode, bizCode, status.Message))) && retries < len(backoffs)
 		if canRetry {
 			wait := backoffs[retries]
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			if ra := storage.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
 			}
 			retries++
@@ -368,7 +368,7 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 			}
 			nxt := strings.TrimSpace(string(resp.Data.Next))
 			noCursor := nxt == "" || nxt == "0" || nxt == "-1"
-			if len(resp.Data.InfoList) == 0 || nxt == "-1" || (!noCursor && seenNext[nxt]) || pageNewCount == 0 {
+			if len(resp.Data.InfoList) == 0 || nxt == "-1" || (!noCursor && seenNext[nxt]) || (pageNewCount == 0 && noCursor) {
 				if opts.MaxDepth == 0 {
 					out.NextCursor = ""
 				}
@@ -448,6 +448,9 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		if p.externalURL == "" {
 			return storage.ShareSaveResult{}, storage.ErrShareChannelNotConfigured
 		}
+		if err := storage.ValidateExternalAdapterURL(p.externalURL); err != nil {
+			return storage.ShareSaveResult{}, fmt.Errorf("外部 123 转存适配器地址不安全：%w", err)
+		}
 		raw, _ := json.Marshal(map[string]any{
 			"provider":  "pan123",
 			"shareId":   ref.ShareID,
@@ -460,11 +463,18 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 			return storage.ShareSaveResult{}, storage.SanitizeNetErr(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := p.client.Do(req)
+		extTimeout := 15 * time.Second
+		if p.client != nil && p.client.Timeout > 0 {
+			extTimeout = p.client.Timeout
+		}
+		extClient := storage.NewSafeAdapterClient(p.externalURL, extTimeout)
+		extClient.Timeout = extTimeout
+		defer extClient.CloseIdleConnections()
+		resp, err := extClient.Do(req)
 		if err != nil {
 			return storage.ShareSaveResult{}, storage.SanitizeNetErr(err)
 		}
-		defer resp.Body.Close()
+		defer storage.DrainAndClose(resp.Body)
 		if resp.StatusCode >= 400 {
 			return storage.ShareSaveResult{}, fmt.Errorf("外部 123 转存适配器失败（HTTP %d）", resp.StatusCode)
 		}
@@ -479,11 +489,25 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 	if p.readWebTokenLocked() == "" && (p.username == "" || p.password == "") {
 		return storage.ShareSaveResult{}, storage.ErrShareChannelNotConfigured
 	}
+	cleanIDs := make([]string, 0, len(fileIDs))
+	for _, rawFID := range fileIDs {
+		clean := strings.TrimPrefix(strings.TrimSpace(rawFID), "p123_")
+		if clean != "" {
+			cleanIDs = append(cleanIDs, clean)
+		}
+	}
+	if len(cleanIDs) == 0 {
+		return storage.ShareSaveResult{}, fmt.Errorf("未选择有效的待转存文件 ID")
+	}
+	fileIDs = cleanIDs
 	dstDirIDStr, err := p.EnsureDir(ctx, dstDirRel)
 	if err != nil {
 		return storage.ShareSaveResult{}, err
 	}
-	dstDirID, _ := strconv.ParseInt(dstDirIDStr, 10, 64)
+	dstDirID, derr := parsePan123DirID(dstDirIDStr)
+	if derr != nil {
+		return storage.ShareSaveResult{}, derr
+	}
 
 	// Cross-request resilience: if any selected fileID lacks cached metadata (file_name/etag/size), fetch share list once.
 	needFetchMeta := false
@@ -494,23 +518,26 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		}
 	}
 	if needFetchMeta {
-		_, _ = p.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 2000})
+		if _, lerr := p.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 2000}); lerr != nil {
+			return storage.ShareSaveResult{}, lerr
+		}
 	}
 
 	fileList := make([]map[string]any, 0, len(fileIDs))
 	for _, fid := range fileIDs {
 		meta := p.getShareMeta(ref.ShareID, fid)
+		if strings.TrimSpace(meta.FileName) == "" {
+			return storage.ShareSaveResult{}, fmt.Errorf("123 云盘分享文件元数据缺失（file_id=%s），已拒绝提交残缺转存请求", fid)
+		}
 		idVal, _ := strconv.ParseInt(fid, 10, 64)
 		item := map[string]any{
 			"file_id":        idVal,
 			"parent_file_id": dstDirID,
 			"drive_id":       0,
+			"file_name":      meta.FileName,
 		}
 		if idVal == 0 {
 			item["file_id"] = fid
-		}
-		if meta.FileName != "" {
-			item["file_name"] = meta.FileName
 		}
 		if meta.Etag != "" {
 			item["etag"] = meta.Etag
@@ -548,7 +575,10 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		}
 		taskID := ""
 		if resp.Data.TaskID != nil {
-			taskID = strings.TrimSpace(fmt.Sprint(resp.Data.TaskID))
+			cand := strings.TrimSpace(fmt.Sprint(resp.Data.TaskID))
+			if cand != "" && cand != "0" && cand != "<nil>" {
+				taskID = cand
+			}
 		}
 		if taskID != "" {
 			lastTaskID = taskID
@@ -558,6 +588,7 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 			}
 			if !done {
 				allCompleted = false
+				continue
 			}
 		}
 		savedCount += end - start
@@ -569,11 +600,11 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 	}, nil
 }
 
-// waitCopyAsyncDone polls 123pan's async share-copy result endpoint.
+// waitCopyAsyncDone polls 123pan's async share-copy result endpoint with stepped backoff (~35s max).
 // Returns (true, nil) when confirmed done, (false, nil) when still running/timed out/endpoint unavailable,
 // and (false, err) when the server reports an explicit copy failure.
 func (p *Driver) waitCopyAsyncDone(ctx context.Context, taskID string) (bool, error) {
-	const maxPolls = 12
+	const maxPolls = 30
 	for i := 0; i < maxPolls; i++ {
 		var resp struct {
 			Data struct {
@@ -601,7 +632,11 @@ func (p *Driver) waitCopyAsyncDone(ctx context.Context, taskID string) (bool, er
 			}
 			return false, errors.New(m)
 		}
-		if werr := waitCtx(ctx, 500*time.Millisecond); werr != nil {
+		delay := 500 * time.Millisecond
+		if i >= 10 {
+			delay = 1500 * time.Millisecond
+		}
+		if werr := storage.WaitContext(ctx, delay); werr != nil {
 			return false, werr
 		}
 	}

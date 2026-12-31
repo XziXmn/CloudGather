@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -21,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/mediawarp"
@@ -32,23 +35,23 @@ var _ = time.Now
 
 // StrmRunStats captures detailed per-run SmartStrm metrics.
 type StrmRunStats struct {
-	Total                int
-	Created              int
-	Skipped              int
-	Deleted              int
-	Failed               int
-	ExtraSynced          int
-	ExtraFailed          int
-	PrunedDirs           int
-	CoversExtracted      int
-	SanitizedNames       int
-	ScanIncomplete       bool
-	FlattenCollision     bool
-	DeletionSkipReason   string
-	ProtectedKept        int
-	ProtectedReturned    int
-	ScanErrors           []string
-	GeneratedLocalPaths  []string
+	Total               int
+	Created             int
+	Skipped             int
+	Deleted             int
+	Failed              int
+	ExtraSynced         int
+	ExtraFailed         int
+	PrunedDirs          int
+	CoversExtracted     int
+	SanitizedNames      int
+	ScanIncomplete      bool
+	FlattenCollision    bool
+	DeletionSkipReason  string
+	ProtectedKept       int
+	ProtectedReturned   int
+	ScanErrors          []string
+	GeneratedLocalPaths []string
 }
 
 // ProcessBDMVFiles merges /BDMV/STREAM/*.m2ts entries per movie root (case-insensitive),
@@ -111,7 +114,7 @@ func EncodeURLPath(rawPath string) string {
 // escapeMinimalPath escapes RFC 3986 delimiters (#, ?, %, space) even when full URL encoding is off
 // so url.Parse never truncates the path.
 func escapeMinimalPath(rawPath string) string {
-	r := strings.NewReplacer("%", "%25", "#", "%23", "?", "%3F")
+	r := strings.NewReplacer("%", "%25", "#", "%23", "?", "%3F", " ", "%20", "\t", "%09")
 	return r.Replace(strings.ReplaceAll(rawPath, "\\", "/"))
 }
 
@@ -847,10 +850,6 @@ func insertBeforeCloudSuffixBounded(outName, addition, cloud string, maxBytes in
 	return core + addition + cloudSfx + extPart
 }
 
-func insertBeforeCloudSuffix(outName, addition, cloud string) string {
-	return insertBeforeCloudSuffixBounded(outName, addition, cloud, 0, false)
-}
-
 func buildPlannedOutRel(structure, rel, outName string) string {
 	if structure == "flat" {
 		return outName
@@ -872,8 +871,28 @@ func disambiguateStrmOutputs(
 	cleanPlugin ResolvedPlugin,
 	remoteRenamed map[string]bool,
 ) (planned []plannedStrmOutput, outNameByPath map[string]string, flatCollision bool, disambigCount int) {
+	return disambiguateStrmOutputsWithAI(
+		context.Background(), nil, store.SystemSettings{},
+		videos, scanRoot, structure, srcSt, namePlugin, isoPlugin, cleanPlugin, remoteRenamed,
+	)
+}
+
+func disambiguateStrmOutputsWithAI(
+	aiCtx context.Context,
+	db *store.DB,
+	sys store.SystemSettings,
+	videos []storage.Entry,
+	scanRoot string,
+	structure string,
+	srcSt store.Storage,
+	namePlugin ResolvedPlugin,
+	isoPlugin ResolvedPlugin,
+	cleanPlugin ResolvedPlugin,
+	remoteRenamed map[string]bool,
+) (planned []plannedStrmOutput, outNameByPath map[string]string, flatCollision bool, disambigCount int) {
 	planned = make([]plannedStrmOutput, len(videos))
 	groups := make(map[string][]int)
+	aiFailCounter := new(atomic.Int32)
 	sanitizeLocal := func(name string) string {
 		return SanitizeFilenameText(
 			name,
@@ -895,7 +914,7 @@ func disambiguateStrmOutputs(
 		}
 		rel := relUnderRoot(logicalPath, scanRoot, f.Name)
 		ctx := StrmNameContext{StorageName: srcSt.Name, DriverType: srcSt.DriverType, RelPath: rel}
-		outName := BuildStrmFilenameWithContext(f.Name, ctx, namePlugin, isoPlugin)
+		outName := BuildStrmFilenameWithAI(aiCtx, db, sys, f.Name, ctx, namePlugin, isoPlugin, aiFailCounter)
 		wasRemoteRenamed := remoteRenamed[f.Path]
 		if cleanPlugin.Enabled {
 			outName = sanitizeLocal(outName)
@@ -1382,7 +1401,8 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		}
 	}
 
-	plannedOutputs, videoOutNameByPath, flatCollision, disambigCount := disambiguateStrmOutputs(
+	plannedOutputs, videoOutNameByPath, flatCollision, disambigCount := disambiguateStrmOutputsWithAI(
+		ctx, r.db, sys,
 		videos, scanRoot, p.Strm.Structure, srcSt, namePlugin, isoPlugin, cleanPlugin, remoteRenamed,
 	)
 	if flatCollision {
@@ -1723,7 +1743,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 					if strings.TrimSpace(stateBaseDir) != "" {
 						stateRootDir = stateBaseDir
 					}
-					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, effectiveScopeKey, 0, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
+					mgr := NewStrmProtectionManagerForPipeline(stateRootDir, effectiveScopeKey, 10, p.Safety.GraceRuns, float64(p.Safety.MaxDeletePct)/100.0)
 					mgr.SetMinFileCount(p.Safety.MinFileCount)
 					approved, protCnt, retCnt := mgr.ProcessScoped(toDelete, present, managedTotal, walkRes.complete, scopePrefix)
 					stats.ProtectedKept = protCnt
@@ -1782,7 +1802,11 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 							}
 							// Safely prune now-empty subdirectories strictly inside absTargetRoot.
 							curDir := filepath.Clean(delDir)
-							for curDir != absTargetRoot && strings.HasPrefix(curDir, absTargetRoot+string(filepath.Separator)) {
+							for {
+								relDir, rerr := filepath.Rel(absTargetRoot, curDir)
+								if rerr != nil || relDir == "." || relDir == ".." || strings.HasPrefix(relDir, ".."+string(filepath.Separator)) {
+									break
+								}
 								entries, rerr := os.ReadDir(curDir)
 								if rerr != nil || len(entries) > 0 {
 									break
@@ -1800,32 +1824,6 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 	}
 
 	return stats
-}
-
-func (r *Runner) syncDirSidecars(
-	ctx context.Context,
-	runID, taskID, taskName string,
-	srcDrv, dstDrv storage.Driver,
-	entries []storage.Entry,
-	dstDirRel string,
-	copyExts, mediaExts []string,
-	flatMode bool,
-	skipPlugin ResolvedPlugin,
-	taskKeywords []string,
-	namePlugin ResolvedPlugin,
-	isoPlugin ResolvedPlugin,
-	cleanPlugin ResolvedPlugin,
-	srcCtxBase StrmNameContext,
-	scanRoot string,
-	videoOutNameByPath map[string]string,
-	overwrite bool,
-	delayPlugin ResolvedPlugin,
-	fallbackDelayMs int,
-	jitter bool,
-) (okCount, failCount int) {
-	return r.syncDirSidecarsWithConc(ctx, runID, taskID, taskName, srcDrv, dstDrv, entries, dstDirRel,
-		copyExts, mediaExts, flatMode, skipPlugin, taskKeywords, namePlugin, isoPlugin, cleanPlugin,
-		srcCtxBase, scanRoot, videoOutNameByPath, overwrite, delayPlugin, fallbackDelayMs, jitter, 1)
 }
 
 func (r *Runner) syncDirSidecarsWithConc(
@@ -2066,14 +2064,10 @@ func (r *Runner) syncDirSidecarsWithConc(
 }
 
 var (
-	logURLQueryRe  = regexp.MustCompile(`(?:https?|socks5h?|ftp)://[^\s"'<>()（）,，;；]+`)
-	logUserInfoRe  = regexp.MustCompile(`://[^/@\s]+@`)
-	logPlaySignRe  = regexp.MustCompile(`/play/s/(\d+)/[^/\s"']+`)
+	logURLQueryRe = regexp.MustCompile(`(?:https?|socks5h?|ftp)://[^\s"'<>()（）,，;；]+`)
+	logUserInfoRe = regexp.MustCompile(`://[^/@\s]+@`)
+	logPlaySignRe = regexp.MustCompile(`/play/s/(\d+)/[^/\s"']+`)
 )
-
-func sanitizeErrForLog(err error) string {
-	return SanitizeErrForLog(err)
-}
 
 // SanitizeErrForLog strips Basic Auth credentials, signed query parameters,
 // and /play/s/<exp>/<sig>/ path signatures from HTTP/SOCKS/FTP error URLs before logging or returning to clients.
@@ -2292,19 +2286,103 @@ func metadataHTTPClientWithTimeout(proxyURL string, timeout time.Duration, cache
 				Timeout:   timeout,
 			}
 		}
+	} else {
+		// Pin validated resolved IPs in direct mode to prevent metadata SSRF and DNS rebinding.
+		dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, serr := net.SplitHostPort(addr)
+			if serr != nil {
+				return nil, serr
+			}
+			if store.IsBlockedProxyHost(host) {
+				return nil, fmt.Errorf("禁止连接云元数据或保留地址：%s", host)
+			}
+			ips, lerr := net.DefaultResolver.LookupIPAddr(dctx, host)
+			if lerr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("无法解析目标地址：%s", host)
+			}
+			for _, ip := range ips {
+				if a, ok := netip.AddrFromSlice(ip.IP); ok {
+					if store.IsBlockedProxyHost(a.Unmap().String()) {
+						return nil, fmt.Errorf("禁止连接云元数据或保留地址：%s", ip.IP.String())
+					}
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				hostIP := ip.IP.String()
+				if ip.Zone != "" {
+					hostIP += "%" + ip.Zone
+				}
+				conn, derr := dialer.DialContext(dctx, network, net.JoinHostPort(hostIP, port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
+		}
 	}
-	c := &http.Client{Transport: tr, Timeout: timeout}
+	c := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("禁止重定向至非 HTTP(S) 协议")
+			}
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+				return fmt.Errorf("禁止从 HTTPS 降级重定向至 HTTP")
+			}
+			if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+			dstHost := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(req.URL.Hostname(), ".")), "[]"))
+			if store.IsBlockedProxyHost(dstHost) {
+				return fmt.Errorf("禁止重定向至云元数据或保留地址")
+			}
+			origLocal := false
+			if len(via) > 0 {
+				origHost := strings.TrimSuffix(via[0].URL.Hostname(), ".")
+				origIP := net.ParseIP(origHost)
+				origLocal = strings.EqualFold(origHost, "localhost") || (origIP != nil && (origIP.IsLoopback() || origIP.IsPrivate()))
+			}
+			if dstIP := net.ParseIP(dstHost); dstIP != nil {
+				if len(via) > 0 && !origLocal && (dstIP.IsLoopback() || dstIP.IsPrivate()) {
+					return fmt.Errorf("禁止从公网重定向至内网或回环地址")
+				}
+				return nil
+			}
+			if len(via) > 0 && !origLocal {
+				if dstHost == "localhost" || strings.HasSuffix(dstHost, ".localhost") {
+					return fmt.Errorf("禁止从公网重定向至回环地址")
+				}
+				// Skip local DNS lookup when using an explicit proxy (Fake-IP / split DNS).
+				if key != "" {
+					return nil
+				}
+				ips, err := net.DefaultResolver.LookupIPAddr(req.Context(), dstHost)
+				if err != nil || len(ips) == 0 {
+					return fmt.Errorf("无法解析重定向目标地址：%s", dstHost)
+				}
+				for _, ip := range ips {
+					if a, ok := netip.AddrFromSlice(ip.IP); ok {
+						ua := a.Unmap()
+						if store.IsBlockedProxyHost(ua.String()) || ua.IsLoopback() || ua.IsPrivate() {
+							return fmt.Errorf("禁止从公网重定向至内网或保留地址")
+						}
+					}
+				}
+			}
+			return nil
+		},
+	}
 	cache[key] = c
 	*order = append(*order, key)
 	return c
-}
-
-func drainAndCloseMeta(body io.ReadCloser) {
-	if body == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
-	_ = body.Close()
 }
 
 func metadataHTTPClient(proxyURL string) *http.Client {
@@ -2328,7 +2406,7 @@ func DownloadPosterImage(ctx context.Context, imageURL, proxyURL string) ([]byte
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("下载海报失败 HTTP %d", resp.StatusCode)
 	}
@@ -2348,7 +2426,7 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 		endpointType = mediaType
 	}
 	u := fmt.Sprintf("%s/3/search/%s?api_key=%s&language=%s&query=%s",
-		strings.TrimRight(tmdbAPIBase, "/"), endpointType, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(query))
+		effectiveTMDBAPIBase(ctx), endpointType, url.QueryEscape(apiKey), url.QueryEscape(lang), url.QueryEscape(query))
 	if year != "" {
 		if endpointType == "tv" {
 			u += "&first_air_date_year=" + url.QueryEscape(year)
@@ -2367,7 +2445,7 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("TMDB 请求失败 HTTP %d", resp.StatusCode)
 	}
@@ -2412,13 +2490,14 @@ func IdentifyTMDB(ctx context.Context, apiKey, lang, proxyURL, mediaType, query,
 		if mt == "" {
 			mt = endpointType
 		}
+		imgRoot := effectiveTMDBImgBase(ctx)
 		poster := ""
 		if it.PosterPath != "" {
-			poster = strings.TrimRight(tmdbImgBase, "/") + "/w500" + it.PosterPath
+			poster = imgRoot + "/w500" + it.PosterPath
 		}
 		backdrop := ""
 		if it.BackdropPath != "" {
-			backdrop = strings.TrimRight(tmdbImgBase, "/") + "/w1280" + it.BackdropPath
+			backdrop = imgRoot + "/w1280" + it.BackdropPath
 		}
 		out = append(out, MediaIdentifyResult{
 			Provider:      "tmdb",
@@ -2473,7 +2552,7 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 		}
 		derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&v0)
 		sc := resp.StatusCode
-		drainAndCloseMeta(resp.Body)
+		drainAndClose(resp.Body)
 		if sc == http.StatusUnauthorized || sc == http.StatusTooManyRequests || sc >= 500 {
 			return nil, fmt.Errorf("Bangumi v0 请求失败 HTTP %d", sc)
 		}
@@ -2520,7 +2599,7 @@ func IdentifyBangumi(ctx context.Context, token, proxyURL, query string) ([]Medi
 	if err != nil {
 		return nil, fmt.Errorf("%s", SanitizeErrForLog(err))
 	}
-	defer drainAndCloseMeta(resp.Body)
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("Bangumi 请求失败 HTTP %d", resp.StatusCode)
 	}

@@ -17,7 +17,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +34,12 @@ const (
 	modeFull           = "api_full"
 )
 
+type refreshCall struct {
+	done chan struct{}
+	tok  string
+	err  error
+}
+
 // Driver supports both legacy openapi_readonly and full api_full modes.
 type Driver struct {
 	authMode     string
@@ -50,14 +55,17 @@ type Driver struct {
 	streamClient *http.Client
 	onPersist    storage.TokenPersistFunc
 
-	refreshMu sync.Mutex
-	owMu      sync.Mutex
-	owLocks   map[string]*owLockEntry
-	mu        sync.RWMutex
-	token     string
-	refresh   string
-	tokenExp  time.Time
-	idCache   map[string]cachedDirID
+	refreshMu       sync.Mutex
+	refreshCall     *refreshCall
+	owMu            sync.Mutex
+	owLocks         map[string]*owLockEntry
+	mu              sync.RWMutex
+	token           string
+	refresh         string
+	tokenExp        time.Time
+	persistDirty    bool
+	pendingExtra    map[string]any
+	idCache         map[string]cachedDirID
 
 	offlineResolveMu    sync.Mutex
 	offlineResolveCache map[string]cachedOfflineResolve
@@ -84,28 +92,6 @@ type cachedDirID struct {
 }
 
 const dirCacheTTL = 5 * time.Minute
-
-func drainAndClose(rc io.ReadCloser) {
-	if rc == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
-	_ = rc.Close()
-}
-
-func parseRetryAfter(val string) time.Duration {
-	s := strings.TrimSpace(val)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
-		if secs > 30 {
-			secs = 30
-		}
-		return time.Duration(secs) * time.Second
-	}
-	return 0
-}
 
 func isTokenAuthFailureMsg(msg string) bool {
 	low := strings.ToLower(strings.TrimSpace(msg))
@@ -143,7 +129,15 @@ func New(cfg storage.DriverConfig) *Driver {
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
-		sc = storage.NewStreamHTTPClient(cfg.TimeoutSec)
+		baseOrigin := openBase
+		if mode == modeFull {
+			baseOrigin = apiBase
+		}
+		to := time.Duration(cfg.TimeoutSec) * time.Second
+		if to <= 0 {
+			to = 30 * time.Second
+		}
+		sc = storage.NewSafeDirectClient(baseOrigin, to)
 	}
 	allowUpload := false
 	if cfg.Extra != nil {
@@ -312,24 +306,110 @@ func (g *Driver) applyAPIHeaders(h http.Header, tok string) {
 	}
 }
 
-func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (string, error) {
-	g.refreshMu.Lock()
-	defer g.refreshMu.Unlock()
+func (g *Driver) activeOrigin() string {
+	if g.authMode == modeFull {
+		return g.apiBase
+	}
+	return g.openAPIBase
+}
+
+func (g *Driver) flushPendingPersistLocked() error {
 	g.mu.RLock()
-	curTok, curRef, exp := g.token, g.refresh, g.tokenExp
+	dirty := g.persistDirty
+	tok := g.token
+	ref := g.refresh
+	var extraCopy map[string]any
+	if len(g.pendingExtra) > 0 {
+		extraCopy = make(map[string]any, len(g.pendingExtra))
+		for k, v := range g.pendingExtra {
+			extraCopy[k] = v
+		}
+	}
 	g.mu.RUnlock()
-	if curTok != "" && curTok != failedTok && (exp.IsZero() || time.Now().Before(exp)) {
-		return curTok, nil
+	if !dirty || g.onPersist == nil {
+		return nil
 	}
-	if curRef == "" {
-		return "", errors.New("光鸭云盘缺少 refresh_token，无法自动续期")
+	if err := g.onPersist(tok, ref, extraCopy); err != nil {
+		return fmt.Errorf("光鸭云盘令牌补写持久化失败：%w", err)
 	}
+	g.mu.Lock()
+	if g.token == tok && g.refresh == ref {
+		g.persistDirty = false
+		g.pendingExtra = nil
+	}
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (string, error) {
+	// Singleflight refresh with ctx-aware waiting so callers cancel immediately while an in-flight
+	// token rotation finishes cleanly without tearing server/DB state or triggering retry storms.
+	for {
+		g.refreshMu.Lock()
+		if call := g.refreshCall; call != nil {
+			g.refreshMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-call.done:
+			}
+			if call.err != nil {
+				return "", call.err
+			}
+			if call.tok != "" && call.tok != failedTok {
+				g.mu.RLock()
+				dirty := g.persistDirty
+				g.mu.RUnlock()
+				if !dirty {
+					return call.tok, nil
+				}
+			}
+			continue
+		}
+		g.mu.RLock()
+		curTok, curRef, exp, dirty := g.token, g.refresh, g.tokenExp, g.persistDirty
+		g.mu.RUnlock()
+		if curTok != "" && curTok != failedTok && (exp.IsZero() || time.Now().Before(exp)) {
+			if dirty {
+				err := g.flushPendingPersistLocked()
+				g.refreshMu.Unlock()
+				if err != nil {
+					return "", err
+				}
+				return curTok, nil
+			}
+			g.refreshMu.Unlock()
+			return curTok, nil
+		}
+		if curRef == "" {
+			g.refreshMu.Unlock()
+			return "", errors.New("光鸭云盘缺少 refresh_token，无法自动续期")
+		}
+		call := &refreshCall{done: make(chan struct{})}
+		g.refreshCall = call
+		g.refreshMu.Unlock()
+
+		newTok, err := g.doRefreshAccessToken(curRef)
+
+		g.refreshMu.Lock()
+		call.tok = newTok
+		call.err = err
+		g.refreshCall = nil
+		close(call.done)
+		g.refreshMu.Unlock()
+		return newTok, err
+	}
+}
+
+func (g *Driver) doRefreshAccessToken(curRef string) (string, error) {
 	body, _ := json.Marshal(map[string]string{
 		"client_id":     g.clientID,
 		"grant_type":    "refresh_token",
 		"refresh_token": curRef,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.accountBase+"/v1/auth/token", bytes.NewReader(body))
+	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, g.accountBase+"/v1/auth/token", bytes.NewReader(body))
 	if err != nil {
 		return "", storage.SanitizeNetErr(err)
 	}
@@ -339,7 +419,7 @@ func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (stri
 	if err != nil {
 		return "", storage.SanitizeNetErr(err)
 	}
-	defer resp.Body.Close()
+	defer storage.DrainAndClose(resp.Body)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return "", err
@@ -380,18 +460,36 @@ func (g *Driver) refreshAccessToken(ctx context.Context, failedTok string) (stri
 	g.token = out.AccessToken
 	g.refresh = newRef
 	g.tokenExp = newExp
+	if g.onPersist != nil {
+		g.persistDirty = true
+		g.pendingExtra = extraPatch
+	}
 	g.mu.Unlock()
 	if g.onPersist != nil {
-		_ = g.onPersist(out.AccessToken, newRef, extraPatch)
+		if perr := g.onPersist(out.AccessToken, newRef, extraPatch); perr != nil {
+			return "", fmt.Errorf("光鸭云盘令牌续期成功但持久化失败：%w", perr)
+		}
+		g.mu.Lock()
+		if g.token == out.AccessToken && g.refresh == newRef {
+			g.persistDirty = false
+			g.pendingExtra = nil
+		}
+		g.mu.Unlock()
 	}
 	return out.AccessToken, nil
 }
 
 func (g *Driver) ensureToken(ctx context.Context) (string, error) {
 	g.mu.RLock()
-	tok, ref, exp := g.token, g.refresh, g.tokenExp
+	tok, ref, exp, dirty := g.token, g.refresh, g.tokenExp, g.persistDirty
 	g.mu.RUnlock()
 	if tok != "" && (exp.IsZero() || time.Now().Before(exp)) {
+		if dirty {
+			// Serialize dirty token flush through refreshAccessToken so we never race an in-flight refreshCall.
+			if _, err := g.refreshAccessToken(ctx, ""); err != nil {
+				return "", err
+			}
+		}
 		return tok, nil
 	}
 	if ref != "" {
@@ -455,13 +553,13 @@ func (g *Driver) postOpenAPI(ctx context.Context, endpoint string, body any, out
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
 		if (resp.StatusCode == http.StatusTooManyRequests || isTransientGuangya(resp.StatusCode)) && retries < len(backoffs) && ctx.Err() == nil {
 			wait := backoffs[retries]
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			if ra := storage.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
 			}
 			retries++
@@ -480,17 +578,14 @@ func (g *Driver) postOpenAPI(ctx context.Context, endpoint string, body any, out
 		if !json.Valid(rawResp) {
 			return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
 		}
-		var status struct {
-			Code    *int   `json:"code"`
-			Message string `json:"message"`
-			Msg     string `json:"msg"`
-		}
-		if json.Unmarshal(rawResp, &status) == nil && status.Code != nil && *status.Code != 0 {
-			msg := status.Message
-			if msg == "" {
-				msg = status.Msg
+		bizCode, errField, errMsg, rawMsg, parsed := parseGuangyaJSONStatus(rawResp)
+		if parsed {
+			if errField != "" {
+				return fmt.Errorf("光鸭云盘接口错误（%s）：%s", errField, errMsg)
 			}
-			return classifyCode(*status.Code, msg)
+			if bizCode != 0 {
+				return classifyCode(bizCode, rawMsg)
+			}
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
@@ -608,7 +703,7 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
@@ -635,7 +730,7 @@ func (g *Driver) postAPIRaw(ctx context.Context, endpoint string, body any, out 
 		canRetryStatus := resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransientGuangya(resp.StatusCode))
 		if canRetryStatus && retries < len(backoffs) && ctx.Err() == nil {
 			wait := backoffs[retries]
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			if ra := storage.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
 			}
 			retries++
@@ -701,13 +796,13 @@ func (g *Driver) postPublic(ctx context.Context, endpoint string, body any, out 
 			return storage.SanitizeNetErr(err)
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
 		if (resp.StatusCode == http.StatusTooManyRequests || isTransientGuangya(resp.StatusCode)) && retries < len(backoffs) && ctx.Err() == nil {
 			wait := backoffs[retries]
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			if ra := storage.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
 			}
 			retries++

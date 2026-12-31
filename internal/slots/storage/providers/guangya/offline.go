@@ -121,17 +121,8 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	if err != nil {
 		return storage.OfflineTask{}, err
 	}
-	if len(targetURL) == 40 {
-		isHex := true
-		for _, c := range targetURL {
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				isHex = false
-				break
-			}
-		}
-		if isHex {
-			targetURL = "magnet:?xt=urn:btih:" + strings.ToLower(targetURL)
-		}
+	if storage.IsHexLen(targetURL, 40) {
+		targetURL = "magnet:?xt=urn:btih:" + strings.ToLower(targetURL)
 	}
 	body := map[string]any{
 		"url":      targetURL,
@@ -140,7 +131,18 @@ func (g *Driver) CreateOfflineTask(ctx context.Context, req storage.OfflineCreat
 	newName := strings.TrimSpace(req.NewName)
 	fileIndexes := req.FileIndexes
 	if strings.HasPrefix(strings.ToLower(targetURL), "magnet:") && (len(fileIndexes) == 0 || newName == "") {
-		if rsv, rerr := g.ResolveOffline(ctx, targetURL); rerr == nil {
+		rsv, rerr := g.ResolveOffline(ctx, targetURL)
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return storage.OfflineTask{}, ctx.Err()
+			}
+			// Fail fast on definitive auth/policy errors when caller did not specify fileIndexes;
+			// allow transient timeout/parse misses to proceed with raw magnet creation.
+			lowErr := strings.ToLower(rerr.Error())
+			if len(fileIndexes) == 0 && (strings.Contains(lowErr, "401") || strings.Contains(lowErr, "unauthorized") || strings.Contains(lowErr, "登录失效") || strings.Contains(lowErr, "凭证失效") || strings.Contains(lowErr, "非法")) {
+				return storage.OfflineTask{}, rerr
+			}
+		} else {
 			if newName == "" && strings.TrimSpace(rsv.Title) != "" {
 				newName = strings.TrimSpace(rsv.Title)
 			}
@@ -213,10 +215,10 @@ func (g *Driver) queryOfflineTasks(ctx context.Context, taskIDs []string, page, 
 			Total  int    `json:"total"`
 			Cursor string `json:"cursor"`
 			List   []struct {
-				TaskID     string `json:"taskId"`
-				FileName   string `json:"fileName"`
-				Status     int    `json:"status"`
-				CreateTime int64  `json:"createTime"`
+				TaskID     string  `json:"taskId"`
+				FileName   string  `json:"fileName"`
+				Status     int     `json:"status"`
+				CreateTime int64   `json:"createTime"`
 				Res        string  `json:"res"`
 				Progress   float64 `json:"progress"`
 				FileID     string  `json:"fileId"`
@@ -299,6 +301,12 @@ func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, delete
 		return nil
 	}
 	const batchSize = 50
+	cacheDirty := false
+	defer func() {
+		if cacheDirty {
+			g.invalidateCachePrefix("/")
+		}
+	}()
 	for start := 0; start < len(taskIDs); start += batchSize {
 		end := start + batchSize
 		if end > len(taskIDs) {
@@ -325,7 +333,7 @@ func (g *Driver) DeleteOfflineTask(ctx context.Context, taskIDs []string, delete
 				if derr := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{"fileIds": fids}, &delResp); derr != nil {
 					return fmt.Errorf("删除离线关联文件失败：%w", derr)
 				}
-				defer g.invalidateCachePrefix("/")
+				cacheDirty = true
 				if werr := g.waitTaskDone(ctx, delResp.Data.TaskID); werr != nil {
 					return fmt.Errorf("等待删除离线关联文件完成失败：%w", werr)
 				}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -304,8 +306,39 @@ func JoinRemote(root, rel string) string { return joinRemote(root, rel) }
 // NewHTTPClient returns a bounded-timeout HTTP client for metadata/JSON API calls.
 func NewHTTPClient(timeoutSec int) *http.Client { return httpClient(timeoutSec) }
 
-// NewStreamHTTPClient returns a pooled streaming HTTP client with native HTTP/2 enabled.
-func NewStreamHTTPClient(timeoutSec int) *http.Client { return streamHTTPClient(timeoutSec) }
-
 // MaxInt64 returns the larger of a and b.
 func MaxInt64(a, b int64) int64 { return maxInt64(a, b) }
+
+// DrainAndClose discards up to 64 KiB from rc so HTTP keep-alive connections can be reused, then closes rc.
+func DrainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64<<10))
+	_ = rc.Close()
+}
+
+// ParseRetryAfter parses an integer Retry-After header value in seconds, capped at 30s.
+func ParseRetryAfter(val string) time.Duration {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+		if secs > 30 {
+			secs = 30
+		}
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+// HasDotDotSegment reports whether p contains any ".." path segment after normalizing backslashes.
+func HasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}

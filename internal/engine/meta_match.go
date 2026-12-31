@@ -162,6 +162,7 @@ type MediaPathContext struct {
 	ShowRootRel  string // relative directory path for tvshow.nfo (empty if flat root)
 	SeasonDirRel string // relative directory path for season.nfo (empty if no season dir)
 	FileDirRel   string
+	RawRelPath   string
 	IDs          ExplicitIDs
 }
 
@@ -189,6 +190,7 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 
 	ctx := MediaPathContext{
 		FileDirRel: fileDir,
+		RawRelPath: relPath,
 		IDs:        ExtractExplicitIDs(clean),
 	}
 

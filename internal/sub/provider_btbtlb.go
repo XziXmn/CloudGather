@@ -58,6 +58,7 @@ func (p *BtbtlbProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate
 	if err != nil {
 		return nil, err
 	}
+	baseParsed, _ := url.Parse(cfg.BaseURL)
 	searchURL := cfg.BaseURL + "/search/" + url.PathEscape(kw)
 	body, status, err := siteGET(ctx, client, searchURL, cfg.BaseURL+"/", defaultSiteMaxBodySize)
 	if err != nil {
@@ -81,7 +82,8 @@ func (p *BtbtlbProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate
 		return n.Type == html.ElementNode && strings.EqualFold(n.Data, "a") && strings.Contains(attrVal(n, "href"), "/detail/")
 	}) {
 		href := resolveAbsURL(cfg.BaseURL, attrVal(n, "href"))
-		if href == "" || seenHref[href] {
+		pu, perr := url.Parse(href)
+		if href == "" || perr != nil || !isSameOrigin(baseParsed, pu) || seenHref[href] {
 			continue
 		}
 		title := strings.TrimSpace(attrVal(n, "title"))
@@ -133,7 +135,8 @@ func (p *BtbtlbProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate
 				return strings.Contains(h, "/pdown/") || strings.Contains(h, "/tdown/")
 			}) {
 				h := resolveAbsURL(cfg.BaseURL, attrVal(a, "href"))
-				if h == "" {
+				pu, perr := url.Parse(h)
+				if h == "" || perr != nil || !isSameOrigin(baseParsed, pu) {
 					continue
 				}
 				t := strings.TrimSpace(attrVal(a, "title"))

@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	reGuangyaShareURL      = regexp.MustCompile(`(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)`)
+	reGuangyaShareURL       = regexp.MustCompile(`(?i)guangyapan\.com/s/([A-Za-z0-9_-]+)`)
 	reGuangyaInlinePassCode = regexp.MustCompile(`(?i)(?:提取码|访问码|密码)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
 )
 
@@ -164,18 +164,20 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 				if safeName == "" {
 					continue
 				}
-				if it.FileID != "" && seenIDs[it.FileID] {
+				isDir := it.ResType == 2
+				dedupeKey := it.FileID
+				if dedupeKey == "" {
+					dedupeKey = fmt.Sprintf("noid:%s|%s|%t", cur.parentID, safeName, isDir)
+				}
+				if seenIDs[dedupeKey] {
 					continue
 				}
-				if it.FileID != "" {
-					seenIDs[it.FileID] = true
-				}
+				seenIDs[dedupeKey] = true
 				added++
 				if len(out.Entries) >= maxItems {
 					out.Truncated = true
 					return out, nil
 				}
-				isDir := it.ResType == 2
 				rel := path.Clean("/" + strings.TrimPrefix(cur.prefix+"/"+safeName, "/"))
 				mt := ""
 				if it.UTime > 0 {
@@ -190,11 +192,11 @@ func (g *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					SizeByte: it.FileSize,
 					Mtime:    mt,
 				})
-				if isDir && maxDepth > 0 && cur.depth < maxDepth {
+				if isDir && it.FileID != "" && maxDepth > 0 && cur.depth < maxDepth {
 					queue = append(queue, node{parentID: it.FileID, prefix: rel, depth: cur.depth + 1})
 				}
 			}
-			if len(resp.Data.List) == 0 || added == 0 {
+			if len(resp.Data.List) == 0 || (added == 0 && (resp.Data.Total <= 0 || (page+1)*pageSize >= resp.Data.Total)) {
 				break
 			}
 			if maxDepth == 0 && opts.PageSize > 0 {

@@ -22,12 +22,6 @@ type TGBridgeMessage struct {
 	DateISO string `json:"date"`
 }
 
-// TGBridgeChannel represents one synced Telegram channel from tgcli.
-type TGBridgeChannel struct {
-	ChatRef string `json:"chatRef"`
-	Title   string `json:"title"`
-}
-
 // TGBridgeClient communicates with the Tailscale-only tg-search-bridge service.
 type TGBridgeClient struct {
 	base   string
@@ -52,7 +46,11 @@ func (c *TGBridgeClient) getJSON(ctx context.Context, pathWithQuery string, out 
 	if c.base == "" {
 		return fmt.Errorf("未配置 tg-search-bridge 服务地址")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+pathWithQuery, nil)
+	targetURL := c.base + pathWithQuery
+	if err := validateOutboundTargetURL(targetURL); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return err
 	}
@@ -87,14 +85,6 @@ func (c *TGBridgeClient) Health(ctx context.Context) (bool, string) {
 		return false, err.Error()
 	}
 	return resp.OK, resp.Detail
-}
-
-func (c *TGBridgeClient) Channels(ctx context.Context) ([]TGBridgeChannel, error) {
-	var out []TGBridgeChannel
-	if err := c.getJSON(ctx, "/api/tg/channels", &out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func (c *TGBridgeClient) Search(ctx context.Context, query string, chats []string, afterISO string, limit int) ([]TGBridgeMessage, error) {

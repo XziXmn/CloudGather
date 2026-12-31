@@ -115,32 +115,31 @@ func (s *Server) listDirCached(ctx context.Context, storageID, rawPath string, f
 		}
 	}
 	sfKey := fmt.Sprintf("%s\x00%d\x00%d", cacheKey, startGlobal, startEpoch)
-	if !forceRefresh {
-		if inflight, ok := s.fsListInflight[sfKey]; ok {
-			s.fsListMu.Unlock()
-			select {
-			case <-inflight.done:
-				if inflight.err != nil {
-					return nil, inflight.err
-				}
-				return cloneEntries(inflight.entries), nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
+	if forceRefresh {
+		sfKey = "force\x00" + sfKey
+	}
+	if inflight, ok := s.fsListInflight[sfKey]; ok {
+		s.fsListMu.Unlock()
+		select {
+		case <-inflight.done:
+			if inflight.err != nil {
+				return nil, inflight.err
 			}
+			return cloneEntries(inflight.entries), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
 	call := &fsListCall{done: make(chan struct{})}
-	if !forceRefresh {
-		s.fsListInflight[sfKey] = call
-	}
+	s.fsListInflight[sfKey] = call
 	s.fsListMu.Unlock()
 
-	var (
-		items     []storage.Entry
-		normItems []storage.Entry
-		lerr      error
-	)
-	func() {
+	go func() {
+		var (
+			items     []storage.Entry
+			normItems []storage.Entry
+			lerr      error
+		)
 		defer func() {
 			if rec := recover(); rec != nil {
 				lerr = fmt.Errorf("internal panic during dir listing: %v", rec)
@@ -150,7 +149,7 @@ func (s *Server) listDirCached(ctx context.Context, storageID, rawPath string, f
 			call.err = lerr
 
 			s.fsListMu.Lock()
-			if !forceRefresh && s.fsListInflight[sfKey] == call {
+			if s.fsListInflight[sfKey] == call {
 				delete(s.fsListInflight, sfKey)
 			}
 			if lerr == nil && s.fsListGlobalEpoch == startGlobal && s.fsListEpoch[storageID] == startEpoch {
@@ -180,8 +179,13 @@ func (s *Server) listDirCached(ctx context.Context, storageID, rawPath string, f
 		items, lerr = drv.List(bgCtx, cleanPath)
 	}()
 
-	if lerr != nil {
-		return nil, lerr
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		return cloneEntries(call.entries), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return cloneEntries(normItems), nil
 }

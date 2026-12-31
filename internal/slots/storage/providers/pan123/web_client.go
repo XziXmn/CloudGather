@@ -44,8 +44,7 @@ func (fi *flexInt64) UnmarshalJSON(data []byte) error {
 		*fi = flexInt64(f)
 		return nil
 	}
-	*fi = 0
-	return nil
+	return fmt.Errorf("invalid flexInt64 value: %q", s)
 }
 
 func (p *Driver) readWebTokenLocked() string {
@@ -150,6 +149,17 @@ func (p *Driver) getFileMeta(fid string) (webFileObj, bool) {
 
 func (p *Driver) activeWebToken(ctx context.Context) (string, error) {
 	if tok := p.readWebTokenLocked(); tok != "" {
+		p.mu.RLock()
+		dirty := p.persistDirty
+		p.mu.RUnlock()
+		if dirty {
+			p.tokenMu.Lock()
+			perr := p.flushPendingPersistLocked()
+			p.tokenMu.Unlock()
+			if perr != nil {
+				return "", perr
+			}
+		}
 		return tok, nil
 	}
 	if p.username != "" && p.password != "" {
@@ -242,7 +252,7 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 		}
 		rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		traceID := strings.TrimSpace(resp.Header.Get("x-traceID"))
-		drainAndClose(resp.Body)
+		storage.DrainAndClose(resp.Body)
 		if rerr != nil {
 			return rerr
 		}
@@ -265,7 +275,7 @@ func (p *Driver) webAPICall(ctx context.Context, method, fullURL string, body an
 		canRetry := (resp.StatusCode == http.StatusTooManyRequests || (idempotent && isTransient123(resp.StatusCode, bizCode, status.Message))) && retries < len(backoffs)
 		if canRetry {
 			wait := backoffs[retries]
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
+			if ra := storage.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
 				wait = ra
 			} else if resp.StatusCode == http.StatusTooManyRequests {
 				jitter := time.Duration(time.Now().UnixNano()%250) * time.Millisecond
@@ -389,6 +399,11 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 				seenNoIDNames[nameKey] = true
 			}
 			p.rememberFileMeta(f)
+			safeName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(f.FileName, "/", "_"), "\\", "_"))
+			if safeName == "" || safeName == "." || safeName == ".." {
+				continue
+			}
+			f.FileName = safeName
 			isDir := f.Type == 1
 			childPath := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + f.FileName)
 			cacheKey := path.Clean(strings.TrimSuffix(fullPath, "/") + "/" + f.FileName)
@@ -539,19 +554,18 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 			}
 		}
 	}
+	allowLocal := storage.IsLocalOrPrivateOrigin(p.webOrigin())
+	safeTr := storage.NewSafeDirectTransport(target, p.webOrigin(), 10*time.Second)
+	defer safeTr.CloseIdleConnections()
 	noRedirClient := &http.Client{
 		Timeout:   10 * time.Second,
-		Transport: p.client.Transport,
+		Transport: safeTr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	if tu, uerr := url.Parse(target); uerr != nil || (tu.Scheme != "http" && tu.Scheme != "https") {
-		sc := ""
-		if tu != nil {
-			sc = tu.Scheme
-		}
-		return "", 0, fmt.Errorf("123 云盘直链协议非法：%s", sc)
+	if err := storage.ValidateDirectURL(ctx, target, allowLocal); err != nil {
+		return "", 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -565,9 +579,12 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 		if ctx.Err() != nil {
 			return "", 0, ctx.Err()
 		}
+		if errors.Is(err, storage.ErrBlockedDirectURL) {
+			return "", 0, err
+		}
 		return target, computeSignedURLTTL(target, 10*time.Minute), nil
 	}
-	defer drainAndClose(res.Body)
+	defer storage.DrainAndClose(res.Body)
 	if res.StatusCode >= 400 {
 		if f.FileID > 0 {
 			p.deleteFileMeta(strconv.FormatInt(f.FileID, 10))
@@ -579,12 +596,8 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 			if lu, lerr := url.Parse(loc); lerr == nil && res.Request != nil && res.Request.URL != nil {
 				loc = res.Request.URL.ResolveReference(lu).String()
 			}
-			if lu, lerr := url.Parse(loc); lerr != nil || (lu.Scheme != "http" && lu.Scheme != "https") {
-				sc := ""
-				if lu != nil {
-					sc = lu.Scheme
-				}
-				return "", 0, fmt.Errorf("123 云盘直链重定向协议非法：%s", sc)
+			if err := storage.ValidateDirectURL(ctx, loc, allowLocal); err != nil {
+				return "", 0, err
 			}
 			return loc, computeSignedURLTTL(loc, 20*time.Minute), nil
 		}
@@ -597,8 +610,8 @@ func (p *Driver) webResolveDirectURL(ctx context.Context, relPath, fileID string
 		}
 		if json.Unmarshal(rawBody, &redirResp) == nil && redirResp.Data.RedirectURL != "" {
 			rurl := strings.TrimSpace(redirResp.Data.RedirectURL)
-			if ru, rerr := url.Parse(rurl); rerr != nil || (ru.Scheme != "http" && ru.Scheme != "https") {
-				return "", 0, fmt.Errorf("123 云盘直链返回协议非法：%s", rurl)
+			if err := storage.ValidateDirectURL(ctx, rurl, allowLocal); err != nil {
+				return "", 0, err
 			}
 			return rurl, computeSignedURLTTL(rurl, 20*time.Minute), nil
 		}
@@ -668,7 +681,10 @@ func (p *Driver) webMkdirByParent(ctx context.Context, parentID, dirName string)
 			FileID int64 `json:"FileId"`
 		} `json:"data"`
 	}
-	pidVal, _ := strconv.ParseInt(parentID, 10, 64)
+	pidVal, perr := parsePan123DirID(parentID)
+	if perr != nil {
+		return "", perr
+	}
 	if err := p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/upload_request", map[string]any{
 		"driveId":      0,
 		"etag":         "",
@@ -690,7 +706,10 @@ func (p *Driver) webMkdirByParent(ctx context.Context, parentID, dirName string)
 }
 
 func (p *Driver) webRename(ctx context.Context, fileID, newName string) error {
-	fidVal, _ := strconv.ParseInt(fileID, 10, 64)
+	fidVal, ferr := parsePan123FileID(fileID)
+	if ferr != nil {
+		return ferr
+	}
 	return p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/rename", map[string]any{
 		"driveId":  0,
 		"fileId":   fidVal,
@@ -699,8 +718,14 @@ func (p *Driver) webRename(ctx context.Context, fileID, newName string) error {
 }
 
 func (p *Driver) webMove(ctx context.Context, fileID, dstDirID string) error {
-	fidVal, _ := strconv.ParseInt(fileID, 10, 64)
-	dstVal, _ := strconv.ParseInt(dstDirID, 10, 64)
+	fidVal, ferr := parsePan123FileID(fileID)
+	if ferr != nil {
+		return ferr
+	}
+	dstVal, derr := parsePan123DirID(dstDirID)
+	if derr != nil {
+		return derr
+	}
 	return p.webAPICall(ctx, http.MethodPost, p.webBase+"/b/api/file/mod_pid", map[string]any{
 		"fileIdList":   []map[string]any{{"FileId": fidVal}},
 		"parentFileId": dstVal,
@@ -712,7 +737,10 @@ func (p *Driver) webRemove(ctx context.Context, fileIDs []string) error {
 	for _, fid := range fileIDs {
 		f, err := p.webGetFileInfoByID(ctx, fid)
 		if err != nil {
-			fidVal, _ := strconv.ParseInt(fid, 10, 64)
+			fidVal, ferr := parsePan123FileID(fid)
+			if ferr != nil {
+				return ferr
+			}
 			f = webFileObj{FileID: fidVal}
 		}
 		list = append(list, f)
@@ -889,10 +917,6 @@ func (p *Driver) webResolveOfflineRaw(ctx context.Context, rawURL string, bypass
 	}
 	resolvedURL := rawURL
 	lowURL := strings.ToLower(strings.TrimSpace(resolvedURL))
-	if reInfoHash40.MatchString(strings.TrimSpace(resolvedURL)) {
-		resolvedURL = "magnet:?xt=urn:btih:" + strings.TrimSpace(resolvedURL)
-		lowURL = strings.ToLower(resolvedURL)
-	}
 	resType := "url"
 	if strings.HasPrefix(lowURL, "magnet:") {
 		resType = "magnet"

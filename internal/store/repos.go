@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -109,6 +110,36 @@ func sameStorageFamily(a, b string) bool {
 	return false
 }
 
+var storageExtraEndpointKeys = []string{
+	"api_base", "account_base", "web_api_base", "login_api_base", "external_share_url",
+}
+
+func validateStorageEndpointURL(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if !strings.Contains(s, "://") {
+		return fmt.Errorf("存储服务地址必须使用 http:// 或 https://：%s", s)
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("存储服务地址格式无效：%w", err)
+	}
+	sc := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if sc != "http" && sc != "https" {
+		return fmt.Errorf("存储服务地址仅允许 http/https 协议：%s", sc)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("存储服务地址缺少主机名")
+	}
+	if IsBlockedProxyHost(host) {
+		return fmt.Errorf("禁止使用保留地址或云元数据地址作为存储端点：%s", host)
+	}
+	return nil
+}
+
 func (d *DB) SaveStorage(s Storage) (Storage, error) {
 	if s.ID == "" {
 		s.ID = "st_" + randomHex(5)
@@ -141,12 +172,53 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 				if shouldPreserveURL(prev.Config.PublicURL, s.Config.PublicURL) {
 					s.Config.PublicURL = prev.Config.PublicURL
 				}
+				if s.Config.Extra != nil && prev.Config.Extra != nil {
+					for _, ek := range storageExtraEndpointKeys {
+						prevVal, _ := prev.Config.Extra[ek].(string)
+						if newVal, ok := s.Config.Extra[ek].(string); ok && shouldPreserveURL(prevVal, newVal) {
+							s.Config.Extra[ek] = prevVal
+						}
+					}
+				}
 				normOrigin := func(u string) string {
 					return strings.TrimRight(strings.TrimSpace(strings.ToLower(u)), "/")
 				}
 				hostChanged := normOrigin(prev.Config.Host) != normOrigin(s.Config.Host) ||
 					(normOrigin(s.Config.PublicURL) != "" && normOrigin(s.Config.PublicURL) != normOrigin(prev.Config.PublicURL))
+				if !hostChanged && s.Config.Extra != nil {
+					for _, ek := range storageExtraEndpointKeys {
+						newRaw, hasNew := s.Config.Extra[ek]
+						if !hasNew || newRaw == nil {
+							continue
+						}
+						newStr := normOrigin(fmt.Sprint(newRaw))
+						if newStr == "" {
+							continue
+						}
+						var prevStr string
+						if prev.Config.Extra != nil {
+							if pv, ok := prev.Config.Extra[ek]; ok && pv != nil {
+								prevStr = normOrigin(fmt.Sprint(pv))
+							}
+						}
+						if newStr != prevStr {
+							hostChanged = true
+							break
+						}
+					}
+				}
 				if !hostChanged {
+					tokenChanged := false
+					newTok := strings.TrimSpace(s.Config.Token)
+					if newTok != "" && !isRedactedPlaceholder(newTok) && newTok != strings.TrimSpace(prev.Config.Token) {
+						tokenChanged = true
+					}
+					explicitNewExp := false
+					if s.Config.Extra != nil {
+						if ev, ok := s.Config.Extra["token_expires_at"].(string); ok && strings.TrimSpace(ev) != "" && !isRedactedPlaceholder(ev) {
+							explicitNewExp = true
+						}
+					}
 					if isRedactedPlaceholder(s.Config.Password) {
 						s.Config.Password = prev.Config.Password
 					}
@@ -154,8 +226,13 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 						s.Config.Token = prev.Config.Token
 					}
 					s.Config.Extra = MergeExtraSecrets(prev.Config.Extra, s.Config.Extra)
+					if tokenChanged && !explicitNewExp {
+						if s.Config.Extra != nil {
+							delete(s.Config.Extra, "token_expires_at")
+						}
+					}
 				} else {
-					// Security: when target host/publicURL changes, never carry over old credentials,
+					// Security: when target host/publicURL/extra API base changes, never carry over old credentials,
 					// but preserve newly entered plaintext credentials submitted alongside the new host.
 					if isRedactedPlaceholder(s.Config.Password) {
 						s.Config.Password = ""
@@ -163,8 +240,65 @@ func (d *DB) SaveStorage(s Storage) (Storage, error) {
 					if isRedactedPlaceholder(s.Config.Token) {
 						s.Config.Token = ""
 					}
+					if containsRedactedURLMarker(s.Config.Host) {
+						s.Config.Host = ""
+					}
+					if containsRedactedURLMarker(s.Config.PublicURL) {
+						s.Config.PublicURL = ""
+					}
 					if s.Config.Extra != nil {
 						s.Config.Extra = stripRedactedExtraValues(s.Config.Extra)
+					}
+				}
+			} else {
+				// Cross-family driver change: do not keep dangling redacted placeholders.
+				if isRedactedPlaceholder(s.Config.Password) {
+					s.Config.Password = ""
+				}
+				if isRedactedPlaceholder(s.Config.Token) {
+					s.Config.Token = ""
+				}
+				if containsRedactedURLMarker(s.Config.Host) {
+					s.Config.Host = ""
+				}
+				if containsRedactedURLMarker(s.Config.PublicURL) {
+					s.Config.PublicURL = ""
+				}
+				if s.Config.Extra != nil {
+					s.Config.Extra = stripRedactedExtraValues(s.Config.Extra)
+				}
+			}
+		} else {
+			// Fresh storage: never persist dangling redacted placeholders.
+			if isRedactedPlaceholder(s.Config.Password) {
+				s.Config.Password = ""
+			}
+			if isRedactedPlaceholder(s.Config.Token) {
+				s.Config.Token = ""
+			}
+			if containsRedactedURLMarker(s.Config.Host) {
+				s.Config.Host = ""
+			}
+			if containsRedactedURLMarker(s.Config.PublicURL) {
+				s.Config.PublicURL = ""
+			}
+			if s.Config.Extra != nil {
+				s.Config.Extra = stripRedactedExtraValues(s.Config.Extra)
+			}
+		}
+		if !strings.EqualFold(s.DriverType, "local") {
+			if err := validateStorageEndpointURL(s.Config.Host); err != nil {
+				return err
+			}
+		}
+		if err := validateStorageEndpointURL(s.Config.PublicURL); err != nil {
+			return err
+		}
+		if s.Config.Extra != nil {
+			for _, ek := range storageExtraEndpointKeys {
+				if rawVal, ok := s.Config.Extra[ek].(string); ok && strings.TrimSpace(rawVal) != "" {
+					if err := validateStorageEndpointURL(rawVal); err != nil {
+						return err
 					}
 				}
 			}
@@ -659,13 +793,6 @@ func (d *DB) UpdatePipelineStatus(id, status, activeStep, lastRun, nextRun strin
 	return err
 }
 
-func escapeSQLLike(s string) string {
-	r := strings.ReplaceAll(s, `\`, `\\`)
-	r = strings.ReplaceAll(r, `%`, `\%`)
-	r = strings.ReplaceAll(r, `_`, `\_`)
-	return r
-}
-
 func extractWorkflowNodeIDs(optionsJSON string) []string {
 	if strings.TrimSpace(optionsJSON) == "" {
 		return nil
@@ -691,7 +818,9 @@ func (d *DB) DeletePipeline(id string) error {
 	return d.withTx(func(txd *DB) error {
 		tx := txd.conn()
 		var optRaw string
-		_ = tx.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, id).Scan(&optRaw)
+		if err := tx.QueryRow(`SELECT options_json FROM pipelines WHERE id=?`, id).Scan(&optRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM file_states WHERE pipeline_id=? OR (pipeline_id>=? AND pipeline_id<?)`, id, id+"::", id+":;"); err != nil {
 			return err
 		}
@@ -757,6 +886,20 @@ func (d *DB) FinishRun(r RunRecord) error {
 	return err
 }
 
+func parseISOToUnixMilli(iso string) int64 {
+	s := strings.TrimSpace(iso)
+	if s == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UnixMilli()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UnixMilli()
+	}
+	return 0
+}
+
 // FormatRunRecordForDisplay populates derived display fields (Empty, Bytes, Start, Duration)
 // so SSE live events match SQLite ListRuns rows 1:1.
 func FormatRunRecordForDisplay(r RunRecord) RunRecord {
@@ -765,6 +908,9 @@ func FormatRunRecordForDisplay(r RunRecord) RunRecord {
 	}
 	r.Bytes = FormatBytes(r.BytesTotal)
 	if strings.Contains(r.Start, "T") {
+		if r.Timestamp == 0 {
+			r.Timestamp = parseISOToUnixMilli(r.Start)
+		}
 		r.Start = shortTime(r.Start)
 	}
 	if r.Duration == "" {
@@ -817,14 +963,15 @@ func (d *DB) AppendLog(runID, pipelineID, taskLabel, level, msg string) (LiveLog
 		st = st[len(st)-5:]
 	}
 	return LiveLogLine{
-		ID:       id,
-		RunID:    runID,
-		TaskID:   pipelineID,
-		Task:     taskLabel,
-		Level:    level,
-		Msg:      msg,
-		Time:     st,
-		FullTime: now,
+		ID:        id,
+		RunID:     runID,
+		TaskID:    pipelineID,
+		Task:      taskLabel,
+		Level:     level,
+		Msg:       msg,
+		Time:      st,
+		FullTime:  now,
+		Timestamp: parseISOToUnixMilli(now),
 	}, nil
 }
 
@@ -843,6 +990,7 @@ func (d *DB) ListLogs(limit int) ([]LiveLogLine, error) {
 		if err := rows.Scan(&l.ID, &l.RunID, &l.TaskID, &l.Task, &l.Level, &l.Msg, &l.FullTime); err != nil {
 			return nil, err
 		}
+		l.Timestamp = parseISOToUnixMilli(l.FullTime)
 		st := shortTime(l.FullTime)
 		if len(st) >= 5 {
 			l.Time = st[len(st)-5:]
@@ -1148,6 +1296,8 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 			if sys.TmdbLang != "" {
 				p.Config["lang"] = sys.TmdbLang
 			}
+			p.Config["tmdbApiBaseUrl"] = sys.TmdbAPIBaseURL
+			p.Config["tmdbImgBaseUrl"] = sys.TmdbImgBaseURL
 			p.Config["proxyUrl"] = sys.ProxyURL
 			p.Config["tmdbApiKey"] = sys.TmdbAPIKey
 			p.Config["bangumiToken"] = sys.BangumiToken
@@ -1156,10 +1306,21 @@ func (d *DB) ListPlugins() ([]PluginItem, error) {
 			p.Config["aiBaseUrl"] = sys.MetaAIBaseURL
 			p.Config["aiModel"] = sys.MetaAIModel
 			p.Config["aiApiKey"] = sys.MetaAIAPIKey
+			if sys.MetaAITranslateEnabled {
+				p.Config["aiFallback"] = true
+			}
 		} else if p.ID == "ext_src_tg" {
 			p.Config["tgBridgeUrl"] = sys.TgBridgeURL
 			p.Config["tgBridgeToken"] = sys.TgBridgeToken
 			p.Config["tgIngestSecret"] = sys.TgIngestSecret
+		} else if p.ID == "ext_meta_tmdb" {
+			p.Config["tmdbApiKey"] = sys.TmdbAPIKey
+			p.Config["tmdbApiBaseUrl"] = sys.TmdbAPIBaseURL
+			p.Config["tmdbImgBaseUrl"] = sys.TmdbImgBaseURL
+		} else if p.ID == "ext_meta_bangumi" {
+			p.Config["bangumiToken"] = sys.BangumiToken
+		} else if p.ID == "ext_meta_fanart" {
+			p.Config["fanartApiKey"] = sys.FanartAPIKey
 		}
 		p.Fields = buildPluginFields(p.ID, p.Config)
 		out = append(out, p)
@@ -1174,17 +1335,20 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 	switch id {
 	case "ext_audit":
 		return []PluginField{
-			{Key: "auditDir", Label: "默认巡检子目录（留空扫根目录）", Val: strDefault(cfg["auditDir"], "")},
+			{Key: "auditDir", Label: "默认检查子目录（留空扫根目录）", Val: strDefault(cfg["auditDir"], "")},
 		}
 	case "ext_scrape":
 		return []PluginField{
 			{Key: "source", Label: "默认识别源（tmdb / douban / bangumi / hybrid）", Val: strDefault(cfg["source"], "tmdb")},
 			{Key: "lang", Label: "默认匹配语言", Val: strDefault(cfg["lang"], "zh-CN")},
 			{Key: "tmdbApiKey", Label: "TMDB API 密钥", Val: strDefault(cfg["tmdbApiKey"], "")},
+			{Key: "tmdbApiBaseUrl", Label: "替代 TMDB API 地址（可选，如 https://api.tmdb.org）", Val: strDefault(cfg["tmdbApiBaseUrl"], "")},
+			{Key: "tmdbImgBaseUrl", Label: "替代 TMDB 图片地址（可选，如 https://image.tmdb.org/t/p）", Val: strDefault(cfg["tmdbImgBaseUrl"], "")},
 			{Key: "bangumiToken", Label: "Bangumi 访问令牌（可选）", Val: strDefault(cfg["bangumiToken"], "")},
 			{Key: "fanartApiKey", Label: "Fanart.tv API 密钥（可选，增强 ClearLogo/Banner）", Val: strDefault(cfg["fanartApiKey"], "")},
 			{Key: "proxyUrl", Label: "全局网络代理地址（与设置 → 常规同步）", Val: strDefault(cfg["proxyUrl"], "")},
 			{Key: "imageQuality", Label: "图片清晰度档位（original 原图 / balanced 均衡）", Val: strDefault(cfg["imageQuality"], "original")},
+			{Key: "fallbackLanguages", Label: "备选语言链（逗号分隔）", Val: strDefault(cfg["fallbackLanguages"], "zh-CN,zh-SG,zh-HK,zh-TW,ja-JP")},
 			{Key: "writeNfo", Label: "默认写入标准全字段 NFO 文件", Type: "bool", Val: boolDefault(cfg["writeNfo"], true)},
 			{Key: "downloadPoster", Label: "下载海报（poster.jpg）", Type: "bool", Val: boolDefault(cfg["downloadPoster"], true)},
 			{Key: "downloadFanart", Label: "下载背景图（fanart.jpg）", Type: "bool", Val: boolDefault(cfg["downloadFanart"], true)},
@@ -1192,6 +1356,18 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "downloadSeasonPoster", Label: "下载季海报（seasonXX-poster.jpg）", Type: "bool", Val: boolDefault(cfg["downloadSeasonPoster"], true)},
 			{Key: "downloadEpisodeThumb", Label: "下载单集剧照（-thumb.jpg）", Type: "bool", Val: boolDefault(cfg["downloadEpisodeThumb"], true)},
 			{Key: "keepExisting", Label: "保留已有刮削不覆盖", Type: "bool", Val: boolDefault(cfg["keepExisting"], true)},
+			{Key: "convertToSimplified", Label: "繁体中文自动转简体", Type: "bool", Val: boolDefault(cfg["convertToSimplified"], true)},
+			{Key: "blockNonFallbackOverview", Label: "屏蔽非备选语言简介", Type: "bool", Val: boolDefault(cfg["blockNonFallbackOverview"], false)},
+			{Key: "preferOriginalPoster", Label: "优先原语言海报", Type: "bool", Val: boolDefault(cfg["preferOriginalPoster"], false)},
+			{Key: "pinyinSortTitle", Label: "拼音首字母排序标题", Type: "bool", Val: boolDefault(cfg["pinyinSortTitle"], false)},
+			{Key: "cleanCollectionSuffix", Label: "清理合集「（系列）」后缀", Type: "bool", Val: boolDefault(cfg["cleanCollectionSuffix"], true)},
+			{Key: "enhancePerson", Label: "演职人员中文别名增强（TMDB）", Type: "bool", Val: boolDefault(cfg["enhancePerson"], false)},
+			{Key: "mergeSeasonCast", Label: "合并各季演职人员至剧集", Type: "bool", Val: boolDefault(cfg["mergeSeasonCast"], false)},
+			{Key: "hideNoImageActors", Label: "隐藏无头像演职人员", Type: "bool", Val: boolDefault(cfg["hideNoImageActors"], false)},
+			{Key: "doubanFallback", Label: "缺中文时用豆瓣补充", Type: "bool", Val: boolDefault(cfg["doubanFallback"], true)},
+			{Key: "enableEpisodeGroup", Label: "支持 TMDB 剧集组刮削", Type: "bool", Val: boolDefault(cfg["enableEpisodeGroup"], false)},
+			{Key: "localEpisodeGroup", Label: "启用本地剧集组 JSON", Type: "bool", Val: boolDefault(cfg["localEpisodeGroup"], false)},
+			{Key: "cleanEpisodeName", Label: "清理分集标题残留季集号", Type: "bool", Val: boolDefault(cfg["cleanEpisodeName"], true)},
 			{Key: "maxActors", Label: "演员表最大数量（0 不写演员）", Val: strDefault(cfg["maxActors"], "15")},
 			{Key: "concurrency", Label: "并发刮削线程数（1–8）", Val: strDefault(cfg["concurrency"], "4")},
 		}
@@ -1206,6 +1382,9 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "fillSeasonPoster", Label: "仅补缺季海报（seasonXX-poster.jpg）", Type: "bool", Val: boolDefault(cfg["fillSeasonPoster"], true)},
 			{Key: "fillEpisodeThumb", Label: "仅补缺单集剧照（-thumb.jpg）", Type: "bool", Val: boolDefault(cfg["fillEpisodeThumb"], true)},
 			{Key: "fillMissingFields", Label: "补齐已有 NFO 的占位标题与空简介", Type: "bool", Val: boolDefault(cfg["fillMissingFields"], true)},
+			{Key: "episodeRefreshScope", Label: "剧集刷新范围（NoOverview,NoImage,NonChineseOverview,DefaultEpisodeName）", Val: strDefault(cfg["episodeRefreshScope"], "NoOverview,NoImage")},
+			{Key: "episodeRefreshLookbackDays", Label: "剧集刷新回溯天数（0 不限）", Val: strDefault(cfg["episodeRefreshLookbackDays"], "365")},
+			{Key: "cleanEpisodeName", Label: "清理分集标题残留季集号", Type: "bool", Val: boolDefault(cfg["cleanEpisodeName"], true)},
 			{Key: "concurrency", Label: "并发补全线程数（1–8）", Val: strDefault(cfg["concurrency"], "4")},
 		}
 	case "ext_zh":
@@ -1217,10 +1396,36 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "translateTagline", Label: "汉化宣传标语（tagline）", Type: "bool", Val: boolDefault(cfg["translateTagline"], true)},
 			{Key: "onlyNonChinese", Label: "仅处理外文条目（含日文假名检测）", Type: "bool", Val: boolDefault(cfg["onlyNonChinese"], true)},
 			{Key: "fallbackBangumi", Label: "番剧缺中文时自动回退 Bangumi", Type: "bool", Val: boolDefault(cfg["fallbackBangumi"], true)},
-			{Key: "aiFallback", Label: "启用 OpenAI 兼容 AI 翻译兜底", Type: "bool", Val: boolDefault(cfg["aiFallback"], false)},
-			{Key: "aiBaseUrl", Label: "AI 接口地址（如 https://api.openai.com/v1）", Val: strDefault(cfg["aiBaseUrl"], "")},
-			{Key: "aiApiKey", Label: "AI API 密钥（可选，加密留空保秘）", Val: strDefault(cfg["aiApiKey"], "")},
-			{Key: "aiModel", Label: "AI 模型名（如 gpt-4o-mini / deepseek-chat）", Val: strDefault(cfg["aiModel"], "")},
+			{Key: "convertToSimplified", Label: "繁体中文自动转简体", Type: "bool", Val: boolDefault(cfg["convertToSimplified"], true)},
+			{Key: "blockNonFallbackOverview", Label: "屏蔽非备选语言简介", Type: "bool", Val: boolDefault(cfg["blockNonFallbackOverview"], false)},
+			{Key: "doubanFallback", Label: "缺中文时用豆瓣补充", Type: "bool", Val: boolDefault(cfg["doubanFallback"], true)},
+			{Key: "aiFallback", Label: "启用内置 AI 翻译兜底（复用「设置 → AI 设置」）", Type: "bool", Val: boolDefault(cfg["aiFallback"], false)},
+		}
+	case "ext_meta_tmdb":
+		return []PluginField{
+			{Key: "tmdbApiKey", Label: "TMDB API 密钥", Val: strDefault(cfg["tmdbApiKey"], "")},
+			{Key: "tmdbApiBaseUrl", Label: "替代 TMDB API 地址（可选，如 https://api.tmdb.org）", Val: strDefault(cfg["tmdbApiBaseUrl"], "")},
+			{Key: "tmdbImgBaseUrl", Label: "替代 TMDB 图片地址（可选，如 https://image.tmdb.org/t/p）", Val: strDefault(cfg["tmdbImgBaseUrl"], "")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+		}
+	case "ext_meta_bangumi":
+		return []PluginField{
+			{Key: "bangumiToken", Label: "Bangumi 访问令牌（可选）", Val: strDefault(cfg["bangumiToken"], "")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+		}
+	case "ext_meta_douban":
+		return []PluginField{
+			{Key: "fallbackOnMissingZh", Label: "缺中文时自动使用豆瓣补充", Type: "bool", Val: boolDefault(cfg["fallbackOnMissingZh"], true)},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], false)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+		}
+	case "ext_meta_fanart":
+		return []PluginField{
+			{Key: "fanartApiKey", Label: "Fanart.tv API 密钥", Val: strDefault(cfg["fanartApiKey"], "")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
 		}
 	case "ext_name":
 		return []PluginField{
@@ -1228,6 +1433,7 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "cloudLabel", Label: "自定义网盘标签（留空自动识别来源存储，如 123pan / 光鸭）", Val: strDefault(cfg["cloudLabel"], "")},
 			{Key: "maxTitleLen", Label: "片名最大字数（0 不截断）", Val: strDefault(cfg["maxTitleLen"], "24")},
 			{Key: "stripEnglishAlias", Label: "中文片名去除附带英文译名（纯英文自动保留）", Type: "bool", Val: boolDefault(cfg["stripEnglishAlias"], true)},
+			{Key: "useAi", Label: "命名不规范时调用内置 AI 识别片名（复用「设置 → AI 设置」）", Type: "bool", Val: boolDefault(cfg["useAi"], false)},
 		}
 	case "ext_clean":
 		return []PluginField{
@@ -1287,7 +1493,7 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
 			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
 			{Key: "monitorEnabled", Label: "开启公开频道定时增量监控", Type: "bool", Val: boolDefault(cfg["monitorEnabled"], true)},
-			{Key: "monitorIntervalMin", Label: "增量巡检间隔（分钟）", Val: strDefault(cfg["monitorIntervalMin"], "15")},
+			{Key: "monitorIntervalMin", Label: "自动检查间隔（分钟）", Val: strDefault(cfg["monitorIntervalMin"], "15")},
 			{Key: "requestTimeoutSec", Label: "单频道请求超时（秒）", Val: strDefault(cfg["requestTimeoutSec"], "10")},
 			{Key: "maxPages", Label: "单次翻页深度（1–3）", Val: strDefault(cfg["maxPages"], "1")},
 			{Key: "tgBridgeUrl", Label: "外置桥接地址（bridge 模式）", Val: strDefault(cfg["tgBridgeUrl"], "")},
@@ -1296,8 +1502,8 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 		}
 	case "ext_src_gying":
 		return []PluginField{
-			{Key: "baseUrl", Label: "观影站点地址", Val: strDefault(cfg["baseUrl"], "https://www.xn--wcv59z.com")},
-			{Key: "username", Label: "账号用户名（支持 PoW 自动登录）", Val: strDefault(cfg["username"], "")},
+			{Key: "baseUrl", Label: "观影站点地址", Val: strDefault(cfg["baseUrl"], "https://www.hgeme.com")},
+			{Key: "username", Label: "账号用户名", Val: strDefault(cfg["username"], "")},
 			{Key: "password", Label: "账号密码", Val: strDefault(cfg["password"], "")},
 			{Key: "cookie", Label: "登录 Cookie（可选，填账密后自动获取）", Val: strDefault(cfg["cookie"], "")},
 			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
@@ -1305,28 +1511,32 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},
 			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "6")},
 		}
-	case "ext_src_aipan":
-		return buildSitePluginFields(cfg, "https://www.aipan.me", false, "2", "8")
-	case "ext_src_jikepan":
-		return buildSitePluginFields(cfg, "https://api.jikepan.xyz", false, "2", "10")
-	case "ext_src_pansearch":
-		return buildSitePluginFields(cfg, "https://www.pansearch.me", true, "2", "10")
-	case "ext_src_hunhepan":
-		return buildSitePluginFields(cfg, "https://hunhepan.com", false, "2", "10")
 	case "ext_src_btbtlb":
 		return buildSitePluginFields(cfg, "https://www.btbtlb.com", false, "3", "6")
 	case "ext_src_seedhub":
 		return []PluginField{
 			{Key: "baseUrl", Label: "SeedHub 站点地址", Val: strDefault(cfg["baseUrl"], "https://sidhub.cc")},
-			{Key: "cookie", Label: "访问 Cookie（可选，遇 Cloudflare 验证时粘贴）", Val: strDefault(cfg["cookie"], "")},
-			{Key: "userAgent", Label: "自定义 User-Agent（可选，建议与浏览器一致）", Val: strDefault(cfg["userAgent"], "")},
+			{Key: "cfSolverUrl", Label: "无头浏览器过盾地址（Byparr / FlareSolverr）", Val: strDefault(cfg["cfSolverUrl"], "")},
+			{Key: "autoSolveCf", Label: "遇 Cloudflare 验证时自动过盾并复用 Cookie", Type: "bool", Val: boolDefault(cfg["autoSolveCf"], true)},
+			{Key: "cookie", Label: "访问 Cookie（自动过盾后写入，也可手动粘贴）", Val: strDefault(cfg["cookie"], "")},
+			{Key: "userAgent", Label: "自定义 User-Agent（自动过盾后同步，建议与浏览器一致）", Val: strDefault(cfg["userAgent"], "")},
 			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
 			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
 			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},
 			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "6")},
 		}
-	case "ext_src_erxiao":
-		return buildSitePluginFields(cfg, "https://www.2xiaopan.one", false, "3", "6")
+	case "ext_src_aipan":
+		return []PluginField{
+			{Key: "baseUrl", Label: "爱盘站点地址", Val: strDefault(cfg["baseUrl"], "https://www.aipan.me")},
+			{Key: "cfSolverUrl", Label: "无头浏览器过盾地址（Byparr / FlareSolverr）", Val: strDefault(cfg["cfSolverUrl"], "")},
+			{Key: "autoSolveCf", Label: "遇 Cloudflare 验证时自动过盾并复用 Cookie", Type: "bool", Val: boolDefault(cfg["autoSolveCf"], true)},
+			{Key: "cookie", Label: "访问 Cookie（自动过盾后写入，也可手动粘贴）", Val: strDefault(cfg["cookie"], "")},
+			{Key: "userAgent", Label: "自定义 User-Agent（自动过盾后同步，建议与浏览器一致）", Val: strDefault(cfg["userAgent"], "")},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "2")},
+			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "4")},
+		}
 	case "ext_src_nyaa":
 		return buildSitePluginFields(cfg, "https://nyaa.si", true, "3", "12")
 	default:
@@ -1372,6 +1582,11 @@ func boolDefault(v any, def bool) bool {
 	return def
 }
 
+// SameURLOrigin compares scheme + host case-insensitively (empty or unparseable falls back to trimmed literal compare).
+func SameURLOrigin(a, b string) bool {
+	return sameURLOrigin(a, b)
+}
+
 func sameURLOrigin(a, b string) bool {
 	ua, errA := url.Parse(strings.TrimSpace(a))
 	ub, errB := url.Parse(strings.TrimSpace(b))
@@ -1388,11 +1603,14 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 	// For ext_scrape & ext_zh, SystemSettings is the single source of truth for secrets & endpoints.
 	// Never keep stale plaintext secret copies in plugins.config_json to prevent rollback overwrites.
 	var newTmdbKey, newBangumiTok, newFanartKey, newLang, newProxy string
+	var newTmdbAPIBase, newTmdbImgBase string
 	var newAIBase, newAIKey, newAIModel string
+	var newAIFallback bool
 	var newTgBridgeURL, newTgBridgeTok, newTgIngestSec string
 	hasTgBridgeURL := false
 	hasProxyField := false
-	hasAIBase, hasAIModel := false, false
+	hasTmdbAPIBase, hasTmdbImgBase := false, false
+	hasAIBase, hasAIModel, hasAIKey, hasAIFallback := false, false, false, false
 	if id == "ext_scrape" {
 		clean := make(map[string]any, len(cfg))
 		for k, v := range cfg {
@@ -1400,6 +1618,16 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 			switch lk {
 			case "tmdbapikey", "tmdb_api_key":
 				newTmdbKey = strings.TrimSpace(strDefault(v, ""))
+			case "tmdbapibaseurl", "tmdb_api_base_url":
+				if s, isStr := v.(string); isStr {
+					hasTmdbAPIBase = true
+					newTmdbAPIBase = strings.TrimSpace(s)
+				}
+			case "tmdbimgbaseurl", "tmdb_img_base_url":
+				if s, isStr := v.(string); isStr {
+					hasTmdbImgBase = true
+					newTmdbImgBase = strings.TrimSpace(s)
+				}
 			case "bangumitoken", "bangumi_token":
 				newBangumiTok = strings.TrimSpace(strDefault(v, ""))
 			case "fanartapikey", "fanart_api_key":
@@ -1423,7 +1651,10 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 			lk := strings.ToLower(strings.TrimSpace(k))
 			switch lk {
 			case "aiapikey", "ai_api_key", "metaaiapikey", "meta_ai_api_key":
-				newAIKey = strings.TrimSpace(strDefault(v, ""))
+				if s, isStr := v.(string); isStr {
+					hasAIKey = true
+					newAIKey = strings.TrimSpace(s)
+				}
 			case "aibaseurl", "ai_base_url", "metaaibaseurl", "meta_ai_base_url":
 				if s, isStr := v.(string); isStr {
 					hasAIBase = true
@@ -1435,9 +1666,74 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 					newAIModel = strings.TrimSpace(s)
 				}
 				clean[k] = v
+			case "aifallback", "ai_fallback":
+				if b, isBool := v.(bool); isBool {
+					hasAIFallback = true
+					newAIFallback = b
+				}
+				clean[k] = v
 			default:
 				clean[k] = v
 			}
+		}
+		cfg = clean
+	} else if id == "ext_meta_tmdb" || id == "ext_meta_bangumi" || id == "ext_meta_douban" || id == "ext_meta_fanart" {
+		clean := make(map[string]any, len(cfg))
+		for k, v := range cfg {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "tmdbapikey", "tmdb_api_key":
+				if id == "ext_meta_tmdb" {
+					newTmdbKey = strings.TrimSpace(strDefault(v, ""))
+					continue
+				}
+			case "tmdbapibaseurl", "tmdb_api_base_url":
+				if id == "ext_meta_tmdb" {
+					if s, isStr := v.(string); isStr {
+						hasTmdbAPIBase = true
+						newTmdbAPIBase = strings.TrimSpace(s)
+					}
+					continue
+				}
+			case "tmdbimgbaseurl", "tmdb_img_base_url":
+				if id == "ext_meta_tmdb" {
+					if s, isStr := v.(string); isStr {
+						hasTmdbImgBase = true
+						newTmdbImgBase = strings.TrimSpace(s)
+					}
+					continue
+				}
+			case "bangumitoken", "bangumi_token":
+				if id == "ext_meta_bangumi" {
+					newBangumiTok = strings.TrimSpace(strDefault(v, ""))
+					continue
+				}
+			case "fanartapikey", "fanart_api_key":
+				if id == "ext_meta_fanart" {
+					newFanartKey = strings.TrimSpace(strDefault(v, ""))
+					continue
+				}
+			case "proxyurl", "proxy_url":
+				if s, isStr := v.(string); isStr {
+					hasProxyField = true
+					newProxy = strings.TrimSpace(s)
+					if newProxy != "" && !isRedactedPlaceholder(newProxy) && !containsRedactedURLMarker(newProxy) {
+						cleanProxy, verr := ValidateProxyURL(newProxy)
+						if verr != nil {
+							return verr
+						}
+						clean["proxyUrl"] = cleanProxy
+					} else if containsRedactedURLMarker(newProxy) {
+						// Preserve marker so MergeExtraSecrets restores the stored URL via shouldPreserveURL
+						// (and wipes any dangling marker when no previous URL existed).
+						clean["proxyUrl"] = newProxy
+					} else if newProxy == "" {
+						clean["proxyUrl"] = ""
+					}
+					continue
+				}
+			}
+			clean[k] = v
 		}
 		cfg = clean
 	} else if id == "ext_src_tg" {
@@ -1481,16 +1777,47 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		if rawCk, ok := cfg["cookie"].(string); ok && strings.TrimSpace(rawCk) != "" && !isRedactedPlaceholder(rawCk) {
 			incomingNonEmptyCookie = true
 		}
-		if strings.HasPrefix(id, "ext_src_") && prev != nil && !incomingNonEmptyCookie {
-			if newBase, ok := cfg["baseUrl"].(string); ok && strings.TrimSpace(newBase) != "" {
-				oldBase := strDefault(prev["baseUrl"], "")
-				if oldBase != "" && !sameURLOrigin(oldBase, newBase) {
-					clearCookie = true
+		pluginOriginChanged := false
+		if prev != nil {
+			for _, ek := range []string{"baseUrl", "host", "aiBaseUrl"} {
+				if newBase, ok := cfg[ek].(string); ok && strings.TrimSpace(newBase) != "" {
+					oldBase := strDefault(prev[ek], "")
+					if oldBase != "" && !sameURLOrigin(oldBase, newBase) {
+						pluginOriginChanged = true
+						break
+					}
 				}
 			}
 		}
+		if strings.HasPrefix(id, "ext_src_") && pluginOriginChanged && !incomingNonEmptyCookie {
+			clearCookie = true
+		}
 		if prev != nil {
-			cfg = MergeExtraSecrets(prev, cfg)
+			if pluginOriginChanged {
+				// Do not inherit old sensitive credentials when plugin endpoint origin changes,
+				// but preserve unchanged URL fields (e.g. proxyUrl / cfSolverUrl) sent back redacted.
+				prevClean := make(map[string]any, len(prev))
+				for pk, pv := range prev {
+					if isSensitiveKey(pk) {
+						continue
+					}
+					prevClean[pk] = pv
+				}
+				cfgClean := make(map[string]any, len(cfg))
+				for ck, cv := range cfg {
+					if isSensitiveKey(ck) {
+						if sv, ok := cv.(string); ok && isRedactedPlaceholder(sv) {
+							continue
+						}
+					}
+					cfgClean[ck] = cv
+				}
+				cfg = MergeExtraSecrets(prevClean, cfgClean)
+			} else {
+				cfg = MergeExtraSecrets(prev, cfg)
+			}
+		} else {
+			cfg = MergeExtraSecrets(nil, cfg)
 		}
 		if clearCookie {
 			cfg["cookie"] = ""
@@ -1511,17 +1838,22 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 			if serr != nil {
 				return serr
 			}
-			if !isRedactedPlaceholder(newTmdbKey) {
+			dirty := false
+			if newTmdbKey != "" && !isRedactedPlaceholder(newTmdbKey) {
 				sys.TmdbAPIKey = newTmdbKey
+				dirty = true
 			}
-			if !isRedactedPlaceholder(newBangumiTok) {
+			if newBangumiTok != "" && !isRedactedPlaceholder(newBangumiTok) {
 				sys.BangumiToken = newBangumiTok
+				dirty = true
 			}
-			if !isRedactedPlaceholder(newFanartKey) {
+			if newFanartKey != "" && !isRedactedPlaceholder(newFanartKey) {
 				sys.FanartAPIKey = newFanartKey
+				dirty = true
 			}
 			if newLang != "" {
 				sys.TmdbLang = newLang
+				dirty = true
 			}
 			if hasProxyField && !shouldPreserveURL(sys.ProxyURL, newProxy) && !containsRedactedURLMarker(newProxy) {
 				cleanProxy, verr := ValidateProxyURL(newProxy)
@@ -1529,9 +1861,87 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 					return verr
 				}
 				sys.ProxyURL = cleanProxy
+				dirty = true
 			}
-			if serr := txd.SaveSystemSettings(sys); serr != nil {
+			if hasTmdbAPIBase && !shouldPreserveURL(sys.TmdbAPIBaseURL, newTmdbAPIBase) && !containsRedactedURLMarker(newTmdbAPIBase) {
+				if newTmdbAPIBase != "" {
+					cleanBase, verr := validateTMDBEndpointURL(newTmdbAPIBase)
+					if verr != nil {
+						return fmt.Errorf("替代 TMDB API 地址无效：%w", verr)
+					}
+					sys.TmdbAPIBaseURL = cleanBase
+				} else {
+					sys.TmdbAPIBaseURL = ""
+				}
+				dirty = true
+			}
+			if hasTmdbImgBase && !shouldPreserveURL(sys.TmdbImgBaseURL, newTmdbImgBase) && !containsRedactedURLMarker(newTmdbImgBase) {
+				if newTmdbImgBase != "" {
+					cleanImg, verr := validateTMDBEndpointURL(newTmdbImgBase)
+					if verr != nil {
+						return fmt.Errorf("替代 TMDB 图片地址无效：%w", verr)
+					}
+					sys.TmdbImgBaseURL = cleanImg
+				} else {
+					sys.TmdbImgBaseURL = ""
+				}
+				dirty = true
+			}
+			if dirty {
+				if serr := txd.SaveSystemSettings(sys); serr != nil {
+					return serr
+				}
+			}
+		} else if id == "ext_meta_tmdb" || id == "ext_meta_bangumi" || id == "ext_meta_fanart" {
+			sys, serr := txd.GetSystemSettings()
+			if serr != nil {
 				return serr
+			}
+			dirty := false
+			if id == "ext_meta_tmdb" {
+				if newTmdbKey != "" && !isRedactedPlaceholder(newTmdbKey) {
+					sys.TmdbAPIKey = newTmdbKey
+					dirty = true
+				}
+				if hasTmdbAPIBase && !shouldPreserveURL(sys.TmdbAPIBaseURL, newTmdbAPIBase) && !containsRedactedURLMarker(newTmdbAPIBase) {
+					if newTmdbAPIBase != "" {
+						cleanBase, verr := validateTMDBEndpointURL(newTmdbAPIBase)
+						if verr != nil {
+							return fmt.Errorf("替代 TMDB API 地址无效：%w", verr)
+						}
+						sys.TmdbAPIBaseURL = cleanBase
+					} else {
+						sys.TmdbAPIBaseURL = ""
+					}
+					dirty = true
+				}
+				if hasTmdbImgBase && !shouldPreserveURL(sys.TmdbImgBaseURL, newTmdbImgBase) && !containsRedactedURLMarker(newTmdbImgBase) {
+					if newTmdbImgBase != "" {
+						cleanImg, verr := validateTMDBEndpointURL(newTmdbImgBase)
+						if verr != nil {
+							return fmt.Errorf("替代 TMDB 图片地址无效：%w", verr)
+						}
+						sys.TmdbImgBaseURL = cleanImg
+					} else {
+						sys.TmdbImgBaseURL = ""
+					}
+					dirty = true
+				}
+			} else if id == "ext_meta_bangumi" {
+				if newBangumiTok != "" && !isRedactedPlaceholder(newBangumiTok) {
+					sys.BangumiToken = newBangumiTok
+					dirty = true
+				}
+			} else if id == "ext_meta_fanart" {
+				if newFanartKey != "" && !isRedactedPlaceholder(newFanartKey) {
+					sys.FanartAPIKey = newFanartKey
+					dirty = true
+				}
+			}
+			if dirty {
+				if serr := txd.SaveSystemSettings(sys); serr != nil {
+					return serr
+				}
 			}
 		} else if id == "ext_zh" {
 			sys, serr := txd.GetSystemSettings()
@@ -1539,16 +1949,23 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 				return serr
 			}
 			dirty := false
-			if !isRedactedPlaceholder(newAIKey) {
+			if hasAIKey && !isRedactedPlaceholder(newAIKey) {
 				sys.MetaAIAPIKey = newAIKey
 				dirty = true
 			}
 			if hasAIBase && !shouldPreserveURL(sys.MetaAIBaseURL, newAIBase) && !containsRedactedURLMarker(newAIBase) {
+				if sys.MetaAIBaseURL != "" && !sameURLOrigin(sys.MetaAIBaseURL, newAIBase) && (!hasAIKey || newAIKey == "" || isRedactedPlaceholder(newAIKey)) {
+					sys.MetaAIAPIKey = ""
+				}
 				sys.MetaAIBaseURL = newAIBase
 				dirty = true
 			}
 			if hasAIModel {
 				sys.MetaAIModel = newAIModel
+				dirty = true
+			}
+			if hasAIFallback {
+				sys.MetaAITranslateEnabled = newAIFallback
 				dirty = true
 			}
 			if dirty {
@@ -1563,6 +1980,9 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 			}
 			dirty := false
 			if hasTgBridgeURL && !shouldPreserveURL(sys.TgBridgeURL, newTgBridgeURL) && !containsRedactedURLMarker(newTgBridgeURL) {
+				if sys.TgBridgeURL != "" && !sameURLOrigin(sys.TgBridgeURL, newTgBridgeURL) && (newTgBridgeTok == "" || isRedactedPlaceholder(newTgBridgeTok)) {
+					sys.TgBridgeToken = ""
+				}
 				sys.TgBridgeURL = newTgBridgeURL
 				dirty = true
 			}
@@ -1581,6 +2001,59 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 			}
 		}
 		return nil
+	})
+}
+
+// PatchPluginConfigKeys atomically updates specific keys in a plugin's config_json without
+// clobbering concurrent admin changes to other fields or enabled state.
+func (d *DB) PatchPluginConfigKeys(id string, patch map[string]any) error {
+	if len(patch) == 0 {
+		return nil
+	}
+	return d.withTx(func(txd *DB) error {
+		var prevRaw string
+		if err := txd.conn().QueryRow(`SELECT config_json FROM plugins WHERE id=?`, id).Scan(&prevRaw); err != nil {
+			return err
+		}
+		cfg := map[string]any{}
+		if strings.TrimSpace(prevRaw) != "" {
+			if err := json.Unmarshal([]byte(prevRaw), &cfg); err != nil {
+				return fmt.Errorf("插件 %s 配置 JSON 已损坏，拒绝覆盖：%w", id, err)
+			}
+		}
+		for k, v := range patch {
+			cfg[k] = v
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		_, err = txd.conn().Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id=?`, string(raw), nowISO(), id)
+		return err
+	})
+}
+
+// SyncExtZhAIFallback updates only the aiFallback field inside ext_zh plugin config_json.
+func (d *DB) SyncExtZhAIFallback(enabled bool) error {
+	return d.withTx(func(txd *DB) error {
+		var raw string
+		if err := txd.conn().QueryRow(`SELECT config_json FROM plugins WHERE id='ext_zh'`).Scan(&raw); err != nil {
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			return err
+		}
+		cfg := map[string]any{}
+		if strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &cfg)
+		}
+		cfg["aiFallback"] = enabled
+		out, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		_, err = txd.conn().Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_zh'`, string(out), nowISO())
+		return err
 	})
 }
 
@@ -2043,6 +2516,7 @@ func (d *DB) ListAuditLogs(limit int) ([]AuditEntry, error) {
 			return nil, err
 		}
 		a.Time = shortTime(created)
+		a.Timestamp = parseISOToUnixMilli(created)
 		a.Undone = undone != 0
 		trimmedPayload := strings.TrimSpace(payloadJSON)
 		a.Reversible = a.UndoID != "" && !a.Undone && trimmedPayload != "" && trimmedPayload != "{}" && trimmedPayload != "null"
@@ -2237,13 +2711,19 @@ func (d *DB) pruneOldBackups(keep int) {
 	for _, sb := range stale {
 		if derr == nil && sb.path != "" && strings.ToLower(filepath.Ext(sb.path)) == ".db" {
 			if absPath, perr := filepath.Abs(sb.path); perr == nil {
-				parent := filepath.Dir(absPath)
-				if evalParent, eerr := filepath.EvalSymlinks(parent); eerr == nil {
-					absPath = filepath.Join(evalParent, filepath.Base(absPath))
+				isSym := false
+				if fi, lerr := os.Lstat(absPath); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+					isSym = true
 				}
-				if rel, rerr := filepath.Rel(absDir, absPath); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-					if rerr := os.Remove(absPath); rerr != nil && !os.IsNotExist(rerr) {
-						continue
+				if !isSym {
+					parent := filepath.Dir(absPath)
+					if evalParent, eerr := filepath.EvalSymlinks(parent); eerr == nil {
+						absPath = filepath.Join(evalParent, filepath.Base(absPath))
+					}
+					if rel, rerr := filepath.Rel(absDir, absPath); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+						if rerr := os.Remove(absPath); rerr != nil && !os.IsNotExist(rerr) {
+							continue
+						}
 					}
 				}
 			}
@@ -2308,4 +2788,116 @@ func (d *DB) DeleteBackupByID(id string) (BackupSnapshot, error) {
 		return BackupSnapshot{}, err
 	}
 	return b, nil
+}
+
+/* ---------------- Proxy & 302 Logs ---------------- */
+
+func (d *DB) AppendProxyLog(rec ProxyLogRecord) (int64, error) {
+	if rec.Timestamp == 0 {
+		rec.Timestamp = time.Now().UnixMilli()
+	}
+	res, err := d.sql.Exec(
+		`INSERT INTO proxy_logs(ts,time_text,level,kind,instance,method,path,client,status,cache_tag,duration_ms,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		rec.Timestamp, rec.Time, rec.Level, rec.Kind, rec.Instance, rec.Method, rec.Path, rec.Client, rec.Status, rec.Cache, rec.DurationMs, rec.Detail,
+	)
+	if err != nil {
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	if id > 0 && id%100 == 0 {
+		_, _ = d.sql.Exec(`DELETE FROM proxy_logs WHERE id < (SELECT id FROM proxy_logs ORDER BY id DESC LIMIT 1 OFFSET 1999)`)
+	}
+	return id, nil
+}
+
+// AppendProxyLogsBatch inserts multiple proxy logs inside a single SQLite transaction
+// and trims stale rows periodically to keep table size bounded.
+func (d *DB) AppendProxyLogsBatch(records []ProxyLogRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	return d.withTx(func(txd *DB) error {
+		var lastID int64
+		for _, rec := range records {
+			ts := rec.Timestamp
+			if ts == 0 {
+				ts = time.Now().UnixMilli()
+			}
+			res, ierr := txd.conn().Exec(
+				`INSERT INTO proxy_logs(ts,time_text,level,kind,instance,method,path,client,status,cache_tag,duration_ms,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+				ts, rec.Time, rec.Level, rec.Kind, rec.Instance, rec.Method, rec.Path, rec.Client, rec.Status, rec.Cache, rec.DurationMs, rec.Detail,
+			)
+			if ierr != nil {
+				return ierr
+			}
+			if id, _ := res.LastInsertId(); id > lastID {
+				lastID = id
+			}
+		}
+		if lastID > 0 && (len(records) >= 50 || lastID%100 < int64(len(records))) {
+			_, _ = txd.conn().Exec(`DELETE FROM proxy_logs WHERE id < (SELECT id FROM proxy_logs ORDER BY id DESC LIMIT 1 OFFSET 1999)`)
+		}
+		return nil
+	})
+}
+
+func (d *DB) ListProxyLogs(kind, level, query string, limit int) ([]ProxyLogRecord, error) {
+	if limit <= 0 {
+		limit = 300
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	var conds []string
+	var args []any
+
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k != "" && k != "all" {
+		switch k {
+		case "alert":
+			conds = append(conds, `(LOWER(kind) IN ('blocked','system'))`)
+		case "302":
+			conds = append(conds, `(LOWER(kind) = '302' OR UPPER(cache_tag) = '302')`)
+		default:
+			conds = append(conds, `LOWER(kind) = ?`)
+			args = append(args, k)
+		}
+	}
+	lv := strings.ToLower(strings.TrimSpace(level))
+	if lv != "" && lv != "all" {
+		conds = append(conds, `LOWER(level) = ?`)
+		args = append(args, lv)
+	}
+	if q := strings.ToLower(strings.TrimSpace(query)); q != "" {
+		like := "%" + escapeSQLiteLike(q) + "%"
+		conds = append(conds, `(LOWER(path) LIKE ? ESCAPE '\' OR LOWER(instance) LIKE ? ESCAPE '\' OR LOWER(client) LIKE ? ESCAPE '\' OR LOWER(detail) LIKE ? ESCAPE '\' OR LOWER(cache_tag) LIKE ? ESCAPE '\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like, like, like)
+	}
+
+	sqlStr := `SELECT id,ts,time_text,level,kind,instance,method,path,client,status,cache_tag,duration_ms,detail FROM proxy_logs`
+	if len(conds) > 0 {
+		sqlStr += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	sqlStr += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := d.sql.Query(sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ProxyLogRecord, 0)
+	for rows.Next() {
+		var r ProxyLogRecord
+		if err := rows.Scan(&r.ID, &r.Timestamp, &r.Time, &r.Level, &r.Kind, &r.Instance, &r.Method, &r.Path, &r.Client, &r.Status, &r.Cache, &r.DurationMs, &r.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) ClearProxyLogs() error {
+	_, err := d.sql.Exec(`DELETE FROM proxy_logs`)
+	return err
 }

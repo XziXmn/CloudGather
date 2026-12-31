@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,7 +53,6 @@ type DB struct {
 	sysCache      SystemSettings
 	sysCacheValid bool
 	sysCacheGen   uint64
-	root          *DB
 	sysDirty      bool
 }
 
@@ -72,7 +72,7 @@ func (d *DB) withTx(fn func(txd *DB) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	txd := &DB{sql: d.sql, tx: tx, path: d.path, root: d}
+	txd := &DB{sql: d.sql, tx: tx, path: d.path}
 	if err := fn(txd); err != nil {
 		return err
 	}
@@ -160,54 +160,43 @@ func Open(path string) (*DB, error) {
 
 func (d *DB) runIncrementalMigrations() error {
 	// Ensure remote_path exists on older file_states tables.
-	var hasRemotePath bool
-	if rows, err := d.sql.Query(`PRAGMA table_info(file_states)`); err == nil {
-		for rows.Next() {
-			var cid int
-			var name, ctype string
-			var notnull, pk int
-			var dflt sql.NullString
-			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "remote_path" {
-				hasRemotePath = true
-			}
-		}
-		_ = rows.Close()
+	if err := d.ensureColumn("file_states", "remote_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
 	}
-	if !hasRemotePath {
-		if _, err := d.sql.Exec(`ALTER TABLE file_states ADD COLUMN remote_path TEXT NOT NULL DEFAULT ''`); err != nil {
-			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-				return err
-			}
+	idxStmts := []string{
+		`DROP INDEX IF EXISTS idx_run_logs_id`,
+		`CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid)`,
+		`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_status ON file_states(pipeline_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_media_assets_state_title ON media_assets(state, title)`,
+		`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_updated ON deletion_queue(status, updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_undo_journal_created ON undo_journal(created_at)`,
+		// Re-ensure subscription indexes on upgraded databases (schemaSQL already executes CREATE TABLE IF NOT EXISTS).
+		`CREATE INDEX IF NOT EXISTS idx_subs_due ON subscriptions(status, next_check_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_sources_sub ON subscription_sources(subscription_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_cand_status_updated ON subscription_candidates(status, updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_offline_sub_updated ON subscription_offline_jobs(subscription_id, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_offline_updated ON subscription_offline_jobs(updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_filter_rule_groups_sort ON filter_rule_groups(sort_order, name)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_history_completed ON subscription_history(completed_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_file_states_fid ON file_states(remote_fid)`,
+		`CREATE INDEX IF NOT EXISTS idx_file_states_rel ON file_states(rel_path)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_created_asc ON audit_logs(created_at ASC)`,
+	}
+	for _, stmt := range idxStmts {
+		if _, err := d.sql.Exec(stmt); err != nil {
+			log.Printf("migration index warning (%s): %v", stmt, err)
 		}
 	}
-	_, _ = d.sql.Exec(`DROP INDEX IF EXISTS idx_run_logs_id`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_fid ON file_states(pipeline_id, remote_fid)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_pipeline_status ON file_states(pipeline_id, status)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_media_assets_state_title ON media_assets(state, title)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_updated ON deletion_queue(status, updated_at)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_undo_journal_created ON undo_journal(created_at)`)
-
-	// Re-ensure subscription indexes on upgraded databases (schemaSQL already executes CREATE TABLE IF NOT EXISTS).
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_subs_due ON subscriptions(status, next_check_at)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_sources_sub ON subscription_sources(subscription_id, status)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_eps_lookup ON subscription_episodes(subscription_id, status, air_date)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_sub ON subscription_candidates(subscription_id, status, score DESC)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_cand_status_updated ON subscription_candidates(status, updated_at)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_active ON subscription_offline_jobs(status, updated_at)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_sub_updated ON subscription_offline_jobs(subscription_id, updated_at DESC)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_offline_updated ON subscription_offline_jobs(updated_at DESC)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_filter_rule_groups_sort ON filter_rule_groups(sort_order, name)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_time ON subscription_history(media_type, completed_at DESC)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_completed ON subscription_history(completed_at DESC)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_sub_history_orig_completed ON subscription_history(original_sub_id, completed_at DESC)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_fid ON file_states(remote_fid)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_file_states_rel ON file_states(rel_path)`)
-	_, _ = d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_audit_created_asc ON audit_logs(created_at ASC)`)
 
 	// Idempotent column upgrades for MoviePilot-style subscription enhancements.
 	subNewCols := [][2]string{
@@ -315,6 +304,7 @@ func (d *DB) ensureColumn(table, colName, ddlDef string) error {
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	exists := false
 	for rows.Next() {
 		var cid, notnull, pk int
@@ -324,7 +314,9 @@ func (d *DB) ensureColumn(table, colName, ddlDef string) error {
 			exists = true
 		}
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	if exists {
 		return nil
 	}
@@ -515,12 +507,16 @@ var sensitiveExtraKeys = map[string]bool{
 	"rmkey": true, "sid": true, "mobile_url": true,
 	"cookie": true, "cookies": true, "set_cookie": true, "phpsessid": true, "cf_clearance": true,
 	"token": true, "secret": true, "auth": true, "authorization": true, "bearer": true,
-	"client_secret": true, "refresh_token": true, "passcode": true, "private_key": true, "access_key": true,
-	"password": true, "passwd": true, "pwd": true, "apikey": true, "api_key": true, "access_token": true,
+	"client_secret": true, "refresh_token": true, "passcode": true, "pass_code": true, "private_key": true, "access_key": true,
+	"password": true, "passwd": true, "pwd": true, "apikey": true, "api_key": true, "api-key": true, "x-api-key": true, "access_token": true,
+	"credential": true, "session_id": true,
 }
 
 func isSensitiveKey(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "token_expires_at" || lk == "tokenexpiresat" {
+		return false
+	}
 	if sensitiveExtraKeys[lk] {
 		return true
 	}
@@ -541,6 +537,13 @@ func SanitizeURLSecrets(raw string) string {
 	}
 	u, err := url.Parse(parseTarget)
 	if err != nil {
+		if at := strings.LastIndexByte(s, '@'); at >= 0 {
+			if sc := strings.Index(s[:at], "://"); sc >= 0 {
+				s = s[:sc+3] + "<redacted>" + s[at:]
+			} else {
+				s = "<redacted>" + s[at:]
+			}
+		}
 		if idx := strings.IndexByte(s, '?'); idx >= 0 {
 			s = s[:idx] + "?<redacted>"
 		}
@@ -648,13 +651,7 @@ func MaskExtra(extra map[string]any) map[string]any {
 				continue
 			}
 		}
-		if strings.Contains(lk, "proxyurl") || lk == "proxy_url" ||
-			lk == "aibaseurl" || lk == "ai_base_url" || lk == "metaaibaseurl" || lk == "meta_ai_base_url" ||
-			lk == "host" || lk == "endpoint" || lk == "baseurl" || lk == "base_url" ||
-			lk == "mirrorurl" || lk == "mirror_url" || lk == "public_url" || lk == "publicurl" ||
-			lk == "url" || lk == "custombase" || lk == "overrideserver" ||
-			lk == "upstream" || lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
-			lk == "api_base" || lk == "account_base" || lk == "web_api_base" || lk == "login_api_base" {
+		if isURLSecretKey(k) {
 			if s, ok := v.(string); ok && s != "" {
 				out[k] = SanitizeURLSecrets(s)
 				continue
@@ -744,8 +741,11 @@ func SanitizeSystemSettings(sys SystemSettings, secretPlaceholder string) System
 	sys.TgIngestSecret = redact(sys.TgIngestSecret)
 	sys.NotifyTGBotToken = redact(sys.NotifyTGBotToken)
 	sys.ProxyURL = SanitizeURLSecrets(sys.ProxyURL)
+	sys.TmdbAPIBaseURL = SanitizeURLSecrets(sys.TmdbAPIBaseURL)
+	sys.TmdbImgBaseURL = SanitizeURLSecrets(sys.TmdbImgBaseURL)
 	sys.TgBridgeURL = SanitizeURLSecrets(sys.TgBridgeURL)
 	sys.MetaAIBaseURL = SanitizeURLSecrets(sys.MetaAIBaseURL)
+	sys.MetaAIProxyURL = SanitizeURLSecrets(sys.MetaAIProxyURL)
 	sys.NotifyWebhookURL = SanitizeEndpointURL(sys.NotifyWebhookURL)
 	sys.NotifyMuseURL = SanitizeEndpointURL(sys.NotifyMuseURL)
 	return sys
@@ -767,11 +767,16 @@ func isRedactedPlaceholder(raw string) bool {
 
 func isURLSecretKey(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
-	return lk == "host" || lk == "public_url" || lk == "publicurl" ||
-		lk == "proxyurl" || lk == "proxy_url" || lk == "upstream" ||
+	return strings.Contains(lk, "proxyurl") || strings.Contains(lk, "proxy_url") ||
+		lk == "host" || lk == "public_url" || lk == "publicurl" ||
+		lk == "upstream" || lk == "url" || lk == "custombase" || lk == "overrideserver" ||
 		lk == "aibaseurl" || lk == "ai_base_url" ||
 		lk == "metaaibaseurl" || lk == "meta_ai_base_url" ||
-		lk == "webhookurl" || lk == "webhook_url" || lk == "webhookurls" ||
+		lk == "metaaiproxyurl" || lk == "meta_ai_proxy_url" ||
+		lk == "cfsolverurl" || lk == "cf_solver_url" ||
+		lk == "tmdbapibaseurl" || lk == "tmdb_api_base_url" ||
+		lk == "tmdbimgbaseurl" || lk == "tmdb_img_base_url" ||
+		lk == "webhookurl" || lk == "webhook_url" || lk == "webhookurls" || lk == "webhook_urls" ||
 		lk == "mirrorurl" || lk == "mirror_url" ||
 		lk == "tgbridgeurl" || lk == "tg_bridge_url" ||
 		lk == "notifywebhookurl" || lk == "notify_webhook_url" ||
@@ -784,6 +789,11 @@ func isURLSecretKey(k string) bool {
 // ShouldPreserveURL reports whether curVal is a masked/redacted form of prevVal that must not overwrite it.
 func ShouldPreserveURL(prevVal, curVal string) bool {
 	return shouldPreserveURL(prevVal, curVal)
+}
+
+// ContainsRedactedURLMarker reports whether raw contains any redacted URL placeholder (raw or percent-encoded).
+func ContainsRedactedURLMarker(raw string) bool {
+	return containsRedactedURLMarker(raw)
 }
 
 func containsRedactedURLMarker(raw string) bool {
@@ -802,6 +812,148 @@ func shouldPreserveURL(prevVal, curVal string) bool {
 		return true
 	}
 	return curVal == SanitizeURLSecrets(prevVal) || curVal == SanitizeEndpointURL(prevVal)
+}
+
+func scrubDanglingRedactedSlice(key string, list []any) []any {
+	urlKey := isURLSecretKey(key)
+	out := make([]any, 0, len(list))
+	for _, it := range list {
+		switch tv := it.(type) {
+		case map[string]any:
+			scrubDanglingRedacted(tv)
+			out = append(out, tv)
+		case []any:
+			out = append(out, scrubDanglingRedactedSlice(key, tv))
+		case string:
+			if urlKey && containsRedactedURLMarker(tv) {
+				continue
+			}
+			out = append(out, tv)
+		default:
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func scrubDanglingRedacted(m map[string]any) {
+	for k, v := range m {
+		switch tv := v.(type) {
+		case map[string]any:
+			scrubDanglingRedacted(tv)
+		case []any:
+			m[k] = scrubDanglingRedactedSlice(k, tv)
+		case []string:
+			if isURLSecretKey(k) {
+				cleaned := make([]string, 0, len(tv))
+				for _, s := range tv {
+					if containsRedactedURLMarker(s) {
+						continue
+					}
+					cleaned = append(cleaned, s)
+				}
+				m[k] = cleaned
+			}
+		case string:
+			if isSensitiveKey(k) && isRedactedPlaceholder(tv) {
+				m[k] = ""
+			} else if isURLSecretKey(k) && containsRedactedURLMarker(tv) {
+				m[k] = ""
+			}
+		}
+	}
+}
+
+func mergeRedactedURLSlice(prevSlice, curSlice []any) []any {
+	out := make([]any, 0, len(curSlice))
+	used := make([]bool, len(prevSlice))
+	resolved := make([]string, len(curSlice))
+	isResolved := make([]bool, len(curSlice))
+
+	matchesMasked := func(ps, cs string) bool {
+		if cs == "" || ps == "" {
+			return false
+		}
+		if cs == SanitizeEndpointURL(ps) || cs == SanitizeURLSecrets(ps) {
+			return true
+		}
+		return sameURLOrigin(ps, cs) && shouldPreserveURL(ps, cs)
+	}
+
+	// Phase 1: match same-index entries first so multiple webhooks on the same host keep distinct secrets.
+	for i, cv := range curSlice {
+		cs, ok := cv.(string)
+		if !ok || !containsRedactedURLMarker(cs) {
+			continue
+		}
+		if i < len(prevSlice) {
+			if ps, okP := prevSlice[i].(string); okP && ps != "" && matchesMasked(ps, cs) {
+				resolved[i] = ps
+				isResolved[i] = true
+				used[i] = true
+			}
+		}
+	}
+
+	// Phase 2: build FIFO index queues for remaining prevSlice entries keyed by masked forms.
+	// Storing indices avoids consuming the same secret twice when masked formats are mixed.
+	byMasked := make(map[string][]int, len(prevSlice)*2)
+	for i, pv := range prevSlice {
+		if used[i] {
+			continue
+		}
+		ps, ok := pv.(string)
+		if !ok || strings.TrimSpace(ps) == "" {
+			continue
+		}
+		m1 := SanitizeEndpointURL(ps)
+		m2 := SanitizeURLSecrets(ps)
+		if m1 != "" {
+			byMasked[m1] = append(byMasked[m1], i)
+		}
+		if m2 != "" && m2 != m1 {
+			byMasked[m2] = append(byMasked[m2], i)
+		}
+	}
+	popMasked := func(cs string) (string, bool) {
+		q := byMasked[cs]
+		for len(q) > 0 {
+			idx := q[0]
+			q = q[1:]
+			if used[idx] {
+				continue
+			}
+			used[idx] = true
+			byMasked[cs] = q
+			if ps, ok := prevSlice[idx].(string); ok {
+				return ps, true
+			}
+		}
+		byMasked[cs] = q
+		return "", false
+	}
+
+	for i, cv := range curSlice {
+		cs, ok := cv.(string)
+		if !ok {
+			out = append(out, cv)
+			continue
+		}
+		if isResolved[i] {
+			out = append(out, resolved[i])
+			continue
+		}
+		if orig, okM := popMasked(cs); okM {
+			out = append(out, orig)
+			continue
+		}
+		if containsRedactedURLMarker(cs) {
+			// Unmatched redacted placeholder must never be persisted.
+			continue
+		}
+		out = append(out, cs)
+	}
+	return out
 }
 
 // MergeExtraSecrets preserves existing secret keys in Extra when incoming omits, blanks, or redacts them.
@@ -827,7 +979,9 @@ func MergeExtraSecretsRecursive(prev, cur map[string]any) map[string]any {
 				continue
 			}
 			if !exists || cv == nil {
-				out[k] = MergeExtraSecretsRecursive(pm, nil)
+				if sub := MergeExtraSecretsRecursive(pm, nil); len(sub) > 0 {
+					out[k] = sub
+				}
 				continue
 			}
 		}
@@ -835,6 +989,22 @@ func MergeExtraSecretsRecursive(prev, cur map[string]any) map[string]any {
 			if ps, ok := pv.(string); ok && ps != "" {
 				if cs, ok2 := cv.(string); ok2 && shouldPreserveURL(ps, cs) {
 					out[k] = ps
+					continue
+				}
+			}
+			if pSlice, ok := pv.([]any); ok {
+				if cSlice, ok2 := cv.([]any); ok2 {
+					out[k] = mergeRedactedURLSlice(pSlice, cSlice)
+					continue
+				}
+			}
+			if pStrs, ok := pv.([]string); ok {
+				pAny := make([]any, len(pStrs))
+				for i, s := range pStrs {
+					pAny[i] = s
+				}
+				if cSlice, ok2 := cv.([]any); ok2 {
+					out[k] = mergeRedactedURLSlice(pAny, cSlice)
 					continue
 				}
 			}
@@ -846,18 +1016,8 @@ func MergeExtraSecretsRecursive(prev, cur map[string]any) map[string]any {
 			out[k] = pv
 		}
 	}
-	// Never persist dangling "<redacted>" URL placeholders when no previous URL existed.
-	for k, v := range out {
-		if isURLSecretKey(k) {
-			if sv, ok := v.(string); ok && containsRedactedURLMarker(sv) {
-				if prev == nil {
-					out[k] = ""
-				} else if _, hadPrev := prev[k]; !hadPrev {
-					out[k] = ""
-				}
-			}
-		}
-	}
+	// Recursively strip any dangling redacted URL/secret placeholders even if prev lacked the key.
+	scrubDanglingRedacted(out)
 	return out
 }
 
@@ -868,21 +1028,47 @@ func stripRedactedExtraValues(cur map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(cur))
 	for k, v := range cur {
-		if sub, ok := v.(map[string]any); ok {
-			out[k] = stripRedactedExtraValues(sub)
-			continue
-		}
-		if sv, ok := v.(string); ok {
-			low := strings.ToLower(strings.TrimSpace(sv))
-			if isSensitiveKey(k) && isRedactedPlaceholder(sv) {
+		switch tv := v.(type) {
+		case map[string]any:
+			out[k] = stripRedactedExtraValues(tv)
+		case []any:
+			if isURLSecretKey(k) {
+				cleaned := make([]any, 0, len(tv))
+				for _, elem := range tv {
+					if es, ok := elem.(string); ok && containsRedactedURLMarker(es) {
+						continue
+					}
+					cleaned = append(cleaned, elem)
+				}
+				out[k] = cleaned
+			} else {
+				out[k] = tv
+			}
+		case []string:
+			if isURLSecretKey(k) {
+				cleaned := make([]string, 0, len(tv))
+				for _, es := range tv {
+					if containsRedactedURLMarker(es) {
+						continue
+					}
+					cleaned = append(cleaned, es)
+				}
+				out[k] = cleaned
+			} else {
+				out[k] = tv
+			}
+		case string:
+			if isSensitiveKey(k) && isRedactedPlaceholder(tv) {
 				continue
 			}
-			if isURLSecretKey(k) && containsRedactedURLMarker(low) {
+			if isURLSecretKey(k) && containsRedactedURLMarker(strings.ToLower(strings.TrimSpace(tv))) {
 				out[k] = ""
 				continue
 			}
+			out[k] = tv
+		default:
+			out[k] = v
 		}
-		out[k] = v
 	}
 	return out
 }
@@ -987,20 +1173,6 @@ func (d *DB) seedDefaults() error {
 				cfg["pattern"] = "{short}{(,cloud,)}.strm"
 				if upgraded, merr := json.Marshal(cfg); merr == nil {
 					_, _ = d.sql.Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_name' AND enabled=0`, string(upgraded), nowISO())
-				}
-			}
-		}
-	}
-
-	// Smoothly upgrade legacy ext_src_erxiao baseUrl (wexwp.cc -> 2xiaopan.one) only when untouched.
-	var erxiaoCfgRaw string
-	if err := d.sql.QueryRow(`SELECT config_json FROM plugins WHERE id='ext_src_erxiao'`).Scan(&erxiaoCfgRaw); err == nil {
-		var cfg map[string]any
-		if json.Unmarshal([]byte(erxiaoCfgRaw), &cfg) == nil {
-			if base, _ := cfg["baseUrl"].(string); strings.TrimRight(strings.TrimSpace(base), "/") == "https://www.wexwp.cc" {
-				cfg["baseUrl"] = "https://www.2xiaopan.one"
-				if upgraded, merr := json.Marshal(cfg); merr == nil {
-					_, _ = d.sql.Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_src_erxiao'`, string(upgraded), nowISO())
 				}
 			}
 		}
@@ -1115,6 +1287,13 @@ func (d *DB) GetSystemSettings() (SystemSettings, error) {
 	if out.DefaultGraceRuns <= 0 {
 		out.DefaultGraceRuns = 3
 	}
+	if out.MetaAITimeoutSec <= 0 {
+		out.MetaAITimeoutSec = 30
+	} else if out.MetaAITimeoutSec < 5 {
+		out.MetaAITimeoutSec = 5
+	} else if out.MetaAITimeoutSec > 120 {
+		out.MetaAITimeoutSec = 120
+	}
 	if d.tx == nil {
 		d.sysCacheMu.Lock()
 		if d.sysCacheGen == startGen {
@@ -1181,9 +1360,20 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 	if s.MaxTasks < 1 {
 		s.MaxTasks = 1
 	}
+	if s.MetaAITimeoutSec <= 0 {
+		s.MetaAITimeoutSec = 30
+	} else if s.MetaAITimeoutSec < 5 {
+		s.MetaAITimeoutSec = 5
+	} else if s.MetaAITimeoutSec > 120 {
+		s.MetaAITimeoutSec = 120
+	}
 	err := d.withTx(func(txd *DB) error {
 		// Preserve existing secrets & redacted URLs if caller passes a masked/blank struct.
-		if prev, gerr := txd.GetSystemSettings(); gerr == nil {
+		prev, gerr := txd.GetSystemSettings()
+		if gerr != nil {
+			return fmt.Errorf("读取既有系统设置失败：%w", gerr)
+		}
+		{
 			if isRedactedPlaceholder(s.AdminPassword) && prev.AdminPassword != "" && s.AuthEnabled {
 				s.AdminPassword = prev.AdminPassword
 			}
@@ -1196,21 +1386,6 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 			if isRedactedPlaceholder(s.FanartAPIKey) && prev.FanartAPIKey != "" {
 				s.FanartAPIKey = prev.FanartAPIKey
 			}
-			if isRedactedPlaceholder(s.MetaAIAPIKey) && prev.MetaAIAPIKey != "" {
-				s.MetaAIAPIKey = prev.MetaAIAPIKey
-			}
-			if isRedactedPlaceholder(s.TgBridgeToken) && prev.TgBridgeToken != "" {
-				s.TgBridgeToken = prev.TgBridgeToken
-			}
-			if isRedactedPlaceholder(s.TgIngestSecret) && prev.TgIngestSecret != "" {
-				s.TgIngestSecret = prev.TgIngestSecret
-			}
-			if isRedactedPlaceholder(s.NotifyTGBotToken) && prev.NotifyTGBotToken != "" {
-				s.NotifyTGBotToken = prev.NotifyTGBotToken
-			}
-			if isRedactedPlaceholder(s.WebhookToken) && prev.WebhookToken != "" {
-				s.WebhookToken = prev.WebhookToken
-			}
 			if shouldPreserveURL(prev.ProxyURL, s.ProxyURL) {
 				s.ProxyURL = prev.ProxyURL
 			}
@@ -1220,11 +1395,41 @@ func (d *DB) SaveSystemSettings(s SystemSettings) error {
 			if shouldPreserveURL(prev.MetaAIBaseURL, s.MetaAIBaseURL) {
 				s.MetaAIBaseURL = prev.MetaAIBaseURL
 			}
+			if shouldPreserveURL(prev.MetaAIProxyURL, s.MetaAIProxyURL) {
+				s.MetaAIProxyURL = prev.MetaAIProxyURL
+			}
 			if shouldPreserveURL(prev.NotifyWebhookURL, s.NotifyWebhookURL) {
 				s.NotifyWebhookURL = prev.NotifyWebhookURL
 			}
 			if shouldPreserveURL(prev.NotifyMuseURL, s.NotifyMuseURL) {
 				s.NotifyMuseURL = prev.NotifyMuseURL
+			}
+			if shouldPreserveURL(prev.TmdbAPIBaseURL, s.TmdbAPIBaseURL) {
+				s.TmdbAPIBaseURL = prev.TmdbAPIBaseURL
+			}
+			if shouldPreserveURL(prev.TmdbImgBaseURL, s.TmdbImgBaseURL) {
+				s.TmdbImgBaseURL = prev.TmdbImgBaseURL
+			}
+			aiOriginChanged := prev.MetaAIBaseURL != "" && !sameURLOrigin(prev.MetaAIBaseURL, s.MetaAIBaseURL)
+			if isRedactedPlaceholder(s.MetaAIAPIKey) && prev.MetaAIAPIKey != "" && !aiOriginChanged {
+				s.MetaAIAPIKey = prev.MetaAIAPIKey
+			} else if aiOriginChanged && isRedactedPlaceholder(s.MetaAIAPIKey) {
+				s.MetaAIAPIKey = ""
+			}
+			tgOriginChanged := prev.TgBridgeURL != "" && !sameURLOrigin(prev.TgBridgeURL, s.TgBridgeURL)
+			if isRedactedPlaceholder(s.TgBridgeToken) && prev.TgBridgeToken != "" && !tgOriginChanged {
+				s.TgBridgeToken = prev.TgBridgeToken
+			} else if tgOriginChanged && isRedactedPlaceholder(s.TgBridgeToken) {
+				s.TgBridgeToken = ""
+			}
+			if isRedactedPlaceholder(s.TgIngestSecret) && prev.TgIngestSecret != "" {
+				s.TgIngestSecret = prev.TgIngestSecret
+			}
+			if isRedactedPlaceholder(s.NotifyTGBotToken) && prev.NotifyTGBotToken != "" {
+				s.NotifyTGBotToken = prev.NotifyTGBotToken
+			}
+			if isRedactedPlaceholder(s.WebhookToken) && prev.WebhookToken != "" {
+				s.WebhookToken = prev.WebhookToken
 			}
 		}
 		if isRedactedPlaceholder(s.WebhookToken) {
@@ -1321,7 +1526,10 @@ func (d *DB) SaveMediaWarpSettings(s MediaWarpSettings) error {
 		s.SubtitleASSStyle = DefaultSubtitleASSStyle()
 	}
 	return d.withTx(func(txd *DB) error {
-		prev, _ := txd.GetMediaWarpSettings()
+		prev, perr := txd.GetMediaWarpSettings()
+		if perr != nil {
+			return fmt.Errorf("读取既有反代配置失败：%w", perr)
+		}
 		if isRedactedPlaceholder(s.SignSecret) {
 			s.SignSecret = prev.SignSecret
 		}
@@ -1362,7 +1570,9 @@ func (d *DB) ListMediaServers() ([]MediaServer, error) {
 		return []MediaServer{}, nil
 	}
 	var list []MediaServer
-	_ = json.Unmarshal([]byte(raw), &list)
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil, fmt.Errorf("解析媒体服务器列表失败：%w", err)
+	}
 	if list == nil {
 		list = []MediaServer{}
 	}
@@ -1394,7 +1604,10 @@ func (d *DB) SaveMediaServers(list []MediaServer) error {
 		return strings.TrimRight(strings.ToLower(s), "/")
 	}
 	return d.withTx(func(txd *DB) error {
-		prev, _ := txd.ListMediaServers()
+		prev, perr := txd.ListMediaServers()
+		if perr != nil {
+			return fmt.Errorf("读取既有媒体服务器列表失败：%w", perr)
+		}
 		prevByID := make(map[string]MediaServer, len(prev))
 		for _, s := range prev {
 			if s.ID != "" {
@@ -1422,30 +1635,31 @@ func (d *DB) SaveMediaServers(list []MediaServer) error {
 // without overwriting existing user-configured enabled flags or plugin configs.
 func (d *DB) EnsureDefaultPlugins() error {
 	defaults := []PluginItem{
-		{ID: "ext_audit", Name: "健康巡检", Desc: "一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件", Enabled: true, Config: map[string]any{"auditDir": ""}},
-		{ID: "ext_scrape", Name: "媒体刮削", Desc: "统一配置 TMDB / Bangumi / Fanart.tv 识别密钥、语言、代理、图片质量与默认刮削规则", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "tmdbApiKey": "", "bangumiToken": "", "fanartApiKey": "", "proxyUrl": "", "imageQuality": "original", "writeNfo": true, "downloadPoster": true, "downloadFanart": true, "downloadClearlogo": true, "downloadSeasonPoster": true, "downloadEpisodeThumb": true, "keepExisting": true, "maxActors": "15", "concurrency": "4"}},
-		{ID: "ext_complete", Name: "刮削补全", Desc: "优先复用已有 NFO 的 TMDB/Bangumi ID 精准补缺三层 NFO、海报、Logo、剧照与缺失字段", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "fillNfo": true, "fillPoster": true, "fillFanart": false, "fillClearlogo": true, "fillSeasonPoster": true, "fillEpisodeThumb": true, "fillMissingFields": true, "concurrency": "4"}},
-		{ID: "ext_zh", Name: "元数据汉化", Desc: "多级中文回退（zh-CN→SG→TW→HK）+ 英文类型汉化 + 番剧 Bangumi 补全 + 可选 AI 翻译兜底", Enabled: true, Config: map[string]any{"lang": "zh-CN", "translateTitle": true, "translatePlot": true, "translateGenre": true, "translateTagline": true, "onlyNonChinese": true, "fallbackBangumi": true, "aiFallback": false, "aiBaseUrl": "", "aiApiKey": "", "aiModel": ""}},
+		{ID: "ext_audit", Name: "媒体库检查", Desc: "一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件", Enabled: true, Config: map[string]any{"auditDir": ""}},
+		{ID: "ext_scrape", Name: "元数据管理", Desc: "统一管理影视刮削、剧集补全、演职人员整理、备选语言回退、繁转简与剧集组规则", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "tmdbApiKey": "", "tmdbApiBaseUrl": "", "tmdbImgBaseUrl": "", "bangumiToken": "", "fanartApiKey": "", "proxyUrl": "", "imageQuality": "original", "writeNfo": true, "downloadPoster": true, "downloadFanart": true, "downloadClearlogo": true, "downloadSeasonPoster": true, "downloadEpisodeThumb": true, "keepExisting": true, "maxActors": "15", "concurrency": "4", "fallbackLanguages": "zh-CN,zh-SG,zh-HK,zh-TW,ja-JP", "convertToSimplified": true, "blockNonFallbackOverview": false, "preferOriginalPoster": false, "pinyinSortTitle": false, "cleanCollectionSuffix": true, "enhancePerson": false, "mergeSeasonCast": false, "hideNoImageActors": false, "doubanFallback": true, "enableEpisodeGroup": false, "localEpisodeGroup": false, "cleanEpisodeName": true}},
+		{ID: "ext_complete", Name: "刮削补全", Desc: "优先复用已有 NFO 的 TMDB/Bangumi ID，按刷新范围补缺三层 NFO、海报、Logo、剧照与缺失字段", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "fillNfo": true, "fillPoster": true, "fillFanart": false, "fillClearlogo": true, "fillSeasonPoster": true, "fillEpisodeThumb": true, "fillMissingFields": true, "episodeRefreshScope": "NoOverview,NoImage", "episodeRefreshLookbackDays": "365", "cleanEpisodeName": true, "concurrency": "4"}},
+		{ID: "ext_zh", Name: "元数据汉化", Desc: "多级备选语言回退 + 繁转简 + 英文类型汉化 + 番剧 Bangumi / 豆瓣补全 + 内置 AI 翻译兜底", Enabled: true, Config: map[string]any{"lang": "zh-CN", "translateTitle": true, "translatePlot": true, "translateGenre": true, "translateTagline": true, "onlyNonChinese": true, "fallbackBangumi": true, "convertToSimplified": true, "blockNonFallbackOverview": false, "doubanFallback": true, "aiFallback": false, "aiBaseUrl": "", "aiApiKey": "", "aiModel": ""}},
+		// 元数据数据源（4 款独立内置插件，便于后续扩展 JAVDB / DMM / TVDB 等新源）
+		{ID: "ext_meta_tmdb", Name: "TMDB", Desc: "电影与剧集主元数据来源，支持自定义 API/图片镜像地址与独立代理", Enabled: true, Config: map[string]any{"tmdbApiKey": "", "tmdbApiBaseUrl": "", "tmdbImgBaseUrl": "", "useProxy": true, "proxyUrl": ""}},
+		{ID: "ext_meta_bangumi", Name: "Bangumi", Desc: "番剧与动画元数据来源，支持分集信息与中文条目补全，免令牌即可搜索公开条目", Enabled: true, Config: map[string]any{"bangumiToken": "", "useProxy": true, "proxyUrl": ""}},
+		{ID: "ext_meta_douban", Name: "豆瓣", Desc: "免密钥中文影视搜索与缺失中文标题/简介补充，适合华语与热门剧集识别", Enabled: true, Config: map[string]any{"fallbackOnMissingZh": true, "useProxy": false, "proxyUrl": ""}},
+		{ID: "ext_meta_fanart", Name: "Fanart.tv", Desc: "高清透明标题 Logo（ClearLogo）、横幅与艺术图补充来源，需配置个人密钥", Enabled: true, Config: map[string]any{"fanartApiKey": "", "useProxy": true, "proxyUrl": ""}},
 		{ID: "ext_rewrite", Name: "STRM 内容替换", Desc: "生成 STRM 时在签名前替换 URL 或路径内容，支持普通/正则替换", Enabled: false, Config: map[string]any{"from": "", "to": "", "regex": false}},
 		{ID: "ext_clean", Name: "非法文件名修正", Desc: "去除非法字符，支持 230 字节兼容性截断并保留 -poster/-thumb/.zh-CN 后缀", Enabled: false, Config: map[string]any{"replace": "_", "trim": true, "compatTruncate": true}},
 		{ID: "ext_fnos", Name: "飞牛影视刷新", Desc: "任务完成后通知飞牛影视增量扫描指定媒体库目录", Enabled: true, Config: map[string]any{"debounce": "8", "host": "", "token": ""}},
 		{ID: "ext_iso", Name: "Infuse ISO 兼容", Desc: "将蓝光原盘镜像输出为 .iso.strm，避免签名参数干扰 Infuse 识别", Enabled: true, Config: map[string]any{"suffix": ".iso.strm", "stripSignQuery": true}},
 		{ID: "ext_skip", Name: "文件名关键词过滤", Desc: "支持过滤/筛选双模式与正则匹配，作用于目录、视频和附属文件", Enabled: true, Config: map[string]any{"mode": "exclude", "words": "预告片, 花絮, Sample, 广告, QQ群", "useRegex": false}},
-		{ID: "ext_name", Name: "STRM 重命名", Desc: "缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm），支持自定义模板", Enabled: false, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "", "maxTitleLen": "24", "stripEnglishAlias": true}},
+		{ID: "ext_name", Name: "STRM 重命名", Desc: "缩短冗长影视文件名并在末尾追加网盘名称（如 龙门镖局S01E01(123pan).strm），支持自定义模板与内置 AI 乱名识别", Enabled: false, Config: map[string]any{"pattern": "{short}{(,cloud,)}.strm", "cloudLabel": "", "maxTitleLen": "24", "stripEnglishAlias": true, "useAi": false}},
 		{ID: "ext_delay", Name: "任务请求延时", Desc: "在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控", Enabled: true, Config: map[string]any{"minMs": "180", "maxMs": "420"}},
-		{ID: "ext_scan", Name: "高级扫描过滤设置", Desc: "覆盖全局媒体后缀、复制后缀与文件大小上下限（支持 .cas 自动豁免）", Enabled: false, Config: map[string]any{"mediaExts": "", "copyExts": "", "minSizeMB": "0", "maxSizeMB": "0", "ignoreRegex": "(^|/)@eaDir($|/)"}},
-		{ID: "ext_thumb", Name: "提取视频封面", Desc: "优先下载网盘预览图，否则调用 ffmpeg 带 UA 抽帧保存到同目录", Enabled: false, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": true, "sec": "12", "width": "640", "template": "{name}.jpg", "userAgent": ""}},
-		// 资源搜索（10 款独立内置插件）
-		{ID: "ext_src_tg", Name: "Telegram频道", Desc: "直连公开 Telegram 频道检索与增量监控，覆盖光鸭、123盘、磁力与秒传，免登录零风控", Enabled: true, Config: map[string]any{"mode": "", "baseUrl": "https://t.me/s", "useProxy": true, "proxyUrl": "", "monitorEnabled": true, "monitorIntervalMin": "15", "requestTimeoutSec": "10", "maxPages": "1", "tgBridgeUrl": "", "tgBridgeToken": "", "tgIngestSecret": ""}},
-		{ID: "ext_src_gying", Name: "观影", Desc: "内置观影影视检索，支持 123盘、光鸭与磁力资源解析、PoW 自动登录、Cookie 持久化与反爬熔断", Enabled: true, Config: map[string]any{"baseUrl": "https://www.xn--wcv59z.com", "username": "", "password": "", "cookie": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
-		{ID: "ext_src_aipan", Name: "爱盘", Desc: "聚合检索爱盘（aipan.me）影视网盘资源，免登录覆盖 123盘、光鸭与磁力链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.aipan.me", "useProxy": false, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "8"}},
-		{ID: "ext_src_jikepan", Name: "即刻盘", Desc: "通过即刻盘接口快速检索 123盘分享与磁力资源，免登录即开即用", Enabled: true, Config: map[string]any{"baseUrl": "https://api.jikepan.xyz", "useProxy": false, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "10"}},
-		{ID: "ext_src_pansearch", Name: "PanSearch", Desc: "检索 PanSearch（pansearch.me）公开网盘索引，自动同步站点构建版本并提取 123盘链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.pansearch.me", "useProxy": true, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "10"}},
-		{ID: "ext_src_hunhepan", Name: "混合盘", Desc: "通过混合盘开放检索接口查找 123盘影视分享与合集资源，免登录稳定解析", Enabled: true, Config: map[string]any{"baseUrl": "https://hunhepan.com", "useProxy": false, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "10"}},
-		{ID: "ext_src_btbtlb", Name: "两个BT", Desc: "检索两个BT（btbtlb.com）高清电影与剧集条目，同时提取 123盘分享与磁力链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.btbtlb.com", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
-		{ID: "ext_src_seedhub", Name: "SeedHub", Desc: "检索 SeedHub（sidhub.cc）影视与动漫资源，提取磁力与 123盘/光鸭链接（支持自定义镜像与 Cookie）", Enabled: true, Config: map[string]any{"baseUrl": "https://sidhub.cc", "cookie": "", "userAgent": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
-		{ID: "ext_src_erxiao", Name: "二小影视", Desc: "检索二小网盘影视站，支持自动镜像切换并提取 123盘分享与磁力链接", Enabled: false, Config: map[string]any{"baseUrl": "https://www.2xiaopan.one", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
-		{ID: "ext_src_nyaa", Name: "Nyaa 动漫", Desc: "检索 Nyaa（nyaa.si）番剧与日漫磁力种子，提取做种数与文件体积用于番剧追更离线", Enabled: false, Config: map[string]any{"baseUrl": "https://nyaa.si", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "12"}},
+		{ID: "ext_scan", Name: "高级扫描过滤设置", Desc: "覆盖全局媒体后缀、伴随后缀与文件大小上下限", Enabled: false, Config: map[string]any{"mediaExts": "", "copyExts": "", "minSizeMB": "0", "maxSizeMB": "0", "ignoreRegex": "(^|/)@eaDir($|/)"}},
+		{ID: "ext_thumb", Name: "提取视频封面", Desc: "优先下载网盘预览图，否则自动截取视频画面保存到同目录", Enabled: false, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": true, "sec": "12", "width": "640", "template": "{name}.jpg", "userAgent": ""}},
+		// 资源搜索（6 款独立内置插件）
+		{ID: "ext_src_tg", Name: "Telegram频道", Desc: "公开 Telegram 频道检索与增量监控，覆盖网盘、磁力与秒传", Enabled: true, Config: map[string]any{"mode": "", "baseUrl": "https://t.me/s", "useProxy": true, "proxyUrl": "", "monitorEnabled": true, "monitorIntervalMin": "15", "requestTimeoutSec": "10", "maxPages": "1", "tgBridgeUrl": "", "tgBridgeToken": "", "tgIngestSecret": ""}},
+		{ID: "ext_src_gying", Name: "观影", Desc: "检索观影站点影视资源，支持 123盘、光鸭与磁力链接解析", Enabled: true, Config: map[string]any{"baseUrl": "https://www.hgeme.com", "username": "", "password": "", "cookie": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_seedhub", Name: "SeedHub", Desc: "检索 SeedHub 影视与动漫资源，支持自动验证访问并提取链接", Enabled: true, Config: map[string]any{"baseUrl": "https://sidhub.cc", "cfSolverUrl": "", "autoSolveCf": true, "cookie": "", "userAgent": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_aipan", Name: "爱盘", Desc: "检索爱盘 4K 磁力与网盘影视资源，支持自动验证访问", Enabled: true, Config: map[string]any{"baseUrl": "https://www.aipan.me", "cfSolverUrl": "", "autoSolveCf": true, "cookie": "", "userAgent": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "4"}},
+		{ID: "ext_src_btbtlb", Name: "两个BT", Desc: "检索两个BT高清电影与剧集，提取 123盘分享与磁力链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.btbtlb.com", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_nyaa", Name: "Nyaa 动漫", Desc: "检索 Nyaa 番剧与日漫磁力种子，提取做种数与文件体积", Enabled: false, Config: map[string]any{"baseUrl": "https://nyaa.si", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "12"}},
 	}
 	for _, p := range defaults {
 		raw, _ := json.Marshal(p.Config)
@@ -1456,6 +1670,21 @@ func (d *DB) EnsureDefaultPlugins() error {
 		)
 		if err != nil {
 			return err
+		}
+	}
+	// Remove retired unreachable resource search plugins idempotently.
+	_, _ = d.sql.Exec(`DELETE FROM plugins WHERE id IN ('ext_src_jikepan','ext_src_pansearch','ext_src_hunhepan','ext_src_erxiao')`)
+	// Migrate legacy default gying baseUrl to verified hgeme mirror while preserving credentials/cookie.
+	var rawGying string
+	if err := d.sql.QueryRow(`SELECT config_json FROM plugins WHERE id = 'ext_src_gying'`).Scan(&rawGying); err == nil && rawGying != "" {
+		var cfg map[string]any
+		if json.Unmarshal([]byte(rawGying), &cfg) == nil {
+			if strings.TrimRight(strings.ToLower(strDefault(cfg["baseUrl"], "")), "/") == "https://www.xn--wcv59z.com" {
+				cfg["baseUrl"] = "https://www.hgeme.com"
+				if b, merr := json.Marshal(cfg); merr == nil {
+					_, _ = d.sql.Exec(`UPDATE plugins SET config_json=?, updated_at=? WHERE id='ext_src_gying'`, string(b), nowISO())
+				}
+			}
 		}
 	}
 	return nil

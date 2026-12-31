@@ -32,15 +32,16 @@ type SubscriptionHooks struct {
 // Scheduler manages Cron schedules, periodic due cleanups, offline storage recovery probes,
 // subscription hooks, and recursive debounced fsnotify local folder watchers.
 type Scheduler struct {
-	db          *store.DB
-	runner      *Runner
-	reloadMu    sync.Mutex
-	mu          sync.Mutex
+	db               *store.DB
+	runner           *Runner
+	reloadMu         sync.Mutex
+	mu               sync.Mutex
 	started          bool
 	stopped          bool
 	paused           bool
 	pauseGen         uint64
 	cron             *cron.Cron
+	cronCtx          context.Context
 	cronCancel       context.CancelFunc
 	watchCancel      context.CancelFunc
 	watchWG          *sync.WaitGroup
@@ -57,6 +58,22 @@ func (s *Scheduler) SetSubscriptionHooks(h SubscriptionHooks) {
 	cp := h
 	s.subHooks = &cp
 	s.mu.Unlock()
+}
+
+func newSchedulerCron() *cron.Cron {
+	return cron.New(cron.WithChain(cron.Recover(cron.DefaultLogger)))
+}
+
+type schedWarn struct {
+	pipelineID   string
+	pipelineName string
+	msg          string
+}
+
+func (s *Scheduler) flushSchedWarns(warns []schedWarn) {
+	for _, w := range warns {
+		_, _ = s.db.AppendLog("", w.pipelineID, w.pipelineName, "warn", w.msg)
+	}
 }
 
 func NewScheduler(db *store.DB, runner *Runner) *Scheduler {
@@ -76,6 +93,7 @@ func (s *Scheduler) Start(parent context.Context) error {
 	oldCronCancel := s.cronCancel
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCtx = nil
 	s.cronCancel = nil
 	s.drainingCronDone = nil
 	s.drainingWG = nil
@@ -93,19 +111,55 @@ func (s *Scheduler) Start(parent context.Context) error {
 		oldCronCancel()
 	}
 	if oldCron != nil {
-		<-oldCron.Stop().Done()
+		cronDone := oldCron.Stop().Done()
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-cronDone:
+			t.Stop()
+		case <-t.C:
+			t.Stop()
+			s.mu.Lock()
+			s.started = false
+			s.drainingCronDone = cronDone
+			if oldWG != nil {
+				wgDone := make(chan struct{})
+				go func() {
+					oldWG.Wait()
+					close(wgDone)
+				}()
+				s.drainingWG = wgDone
+			}
+			s.mu.Unlock()
+			return errors.New("旧调度器尚未排空，启动已中止")
+		}
 	}
 	if oldWG != nil {
-		oldWG.Wait()
+		wgDone := make(chan struct{})
+		go func() {
+			oldWG.Wait()
+			close(wgDone)
+		}()
+		t := time.NewTimer(3 * time.Second)
+		select {
+		case <-wgDone:
+			t.Stop()
+		case <-t.C:
+			t.Stop()
+			s.mu.Lock()
+			s.started = false
+			s.drainingWG = wgDone
+			s.mu.Unlock()
+			return errors.New("旧监听协程尚未排空，启动已中止")
+		}
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.stopped = false
 	s.started = true
 	s.ctx, s.cancel = context.WithCancel(parent)
-	s.cron = cron.New()
-	if err := s.reloadLocked(); err != nil {
+	s.cron = newSchedulerCron()
+	warns, err := s.reloadLocked()
+	if err != nil {
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -113,9 +167,13 @@ func (s *Scheduler) Start(parent context.Context) error {
 		s.ctx = nil
 		s.cron = nil
 		s.started = false
+		s.mu.Unlock()
+		s.flushSchedWarns(warns)
 		return err
 	}
 	s.cron.Start()
+	s.mu.Unlock()
+	s.flushSchedWarns(warns)
 	return nil
 }
 
@@ -141,6 +199,7 @@ func (s *Scheduler) Pause() error {
 	prevWGDone := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCtx = nil
 	s.cronCancel = nil
 	s.cron = nil
 	s.mu.Unlock()
@@ -222,8 +281,8 @@ func (s *Scheduler) ScheduleResumeAfterDrain() {
 		s.reloadMu.Lock()
 		defer s.reloadMu.Unlock()
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if s.pauseGen != gen || !s.paused || !s.started || s.stopped {
+			s.mu.Unlock()
 			return
 		}
 		if s.drainingCronDone == cd {
@@ -238,13 +297,15 @@ func (s *Scheduler) ScheduleResumeAfterDrain() {
 			s.ctx, s.cancel = context.WithCancel(context.Background())
 		}
 		if s.cron == nil {
-			s.cron = cron.New()
+			s.cron = newSchedulerCron()
 			s.cron.Start()
 		}
 		for _, entry := range s.cron.Entries() {
 			s.cron.Remove(entry.ID)
 		}
-		_ = s.reloadLocked()
+		warns, _ := s.reloadLocked()
+		s.mu.Unlock()
+		s.flushSchedWarns(warns)
 	}()
 }
 
@@ -332,8 +393,8 @@ func (s *Scheduler) Reload() error {
 				s.reloadMu.Lock()
 				defer s.reloadMu.Unlock()
 				s.mu.Lock()
-				defer s.mu.Unlock()
 				if s.pauseGen != gen || !s.started || s.stopped || s.paused {
+					s.mu.Unlock()
 					return
 				}
 				if s.drainingWG == wgDone {
@@ -341,48 +402,62 @@ func (s *Scheduler) Reload() error {
 				}
 				if s.cronCancel != nil {
 					s.cronCancel()
+					s.cronCtx = nil
 					s.cronCancel = nil
 				}
 				if s.ctx == nil {
 					s.ctx, s.cancel = context.WithCancel(context.Background())
 				}
 				if s.cron == nil {
-					s.cron = cron.New()
+					s.cron = newSchedulerCron()
 					s.cron.Start()
 				}
 				for _, entry := range s.cron.Entries() {
 					s.cron.Remove(entry.ID)
 				}
-				_ = s.reloadLocked()
+				warns, _ := s.reloadLocked()
+				s.mu.Unlock()
+				s.flushSchedWarns(warns)
 			}()
 			return errors.New("旧监听协程尚未排空，暂缓重启新监听实例（排空后自动重载）")
 		}
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cronCancel != nil {
-		s.cronCancel()
-		s.cronCancel = nil
-	}
 	if !s.started || s.stopped {
+		if s.cronCancel != nil {
+			s.cronCancel()
+			s.cronCtx = nil
+			s.cronCancel = nil
+		}
+		s.mu.Unlock()
 		return nil
+	}
+	if sys, serr := s.db.GetSystemSettings(); serr == nil && !sys.SchedulerRunning {
+		if s.cronCancel != nil {
+			s.cronCancel()
+			s.cronCtx = nil
+			s.cronCancel = nil
+		}
 	}
 	s.paused = false
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
 	if s.cron == nil {
-		s.cron = cron.New()
+		s.cron = newSchedulerCron()
 		s.cron.Start()
 	}
 	for _, entry := range s.cron.Entries() {
 		s.cron.Remove(entry.ID)
 	}
-	return s.reloadLocked()
+	warns, err := s.reloadLocked()
+	s.mu.Unlock()
+	s.flushSchedWarns(warns)
+	return err
 }
 
-func (s *Scheduler) reloadLocked() error {
+func (s *Scheduler) reloadLocked() ([]schedWarn, error) {
 	if s.watchCancel != nil {
 		s.watchCancel()
 		s.watchCancel = nil
@@ -393,19 +468,21 @@ func (s *Scheduler) reloadLocked() error {
 	})
 	sys, err := s.db.GetSystemSettings()
 	if err != nil || !sys.SchedulerRunning {
-		return err
+		return nil, err
 	}
 	pipelines, err := s.db.ListPipelines()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	wCtx, wCancel := context.WithCancel(s.ctx)
-	cronCtx, cronCancel := context.WithCancel(s.ctx)
-	runCtx := cronCtx
+	if s.cronCancel == nil || s.cronCtx == nil {
+		s.cronCtx, s.cronCancel = context.WithCancel(s.ctx)
+	}
+	cronCtx := s.cronCtx
 	wg := &sync.WaitGroup{}
 	s.watchCancel = wCancel
-	s.cronCancel = cronCancel
 	s.watchWG = wg
+	var warns []schedWarn
 	for _, p := range pipelines {
 		if !p.Enabled {
 			continue
@@ -415,9 +492,13 @@ func (s *Scheduler) reloadLocked() error {
 			pName := p.Name
 			mode := p.ScheduleMode
 			if _, err := s.cron.AddFunc(p.CronExpr, func() {
-				_, _ = s.runner.Run(runCtx, pid, mode, "", false, false)
+				_, _ = s.runner.Run(context.Background(), pid, mode, "", false, false)
 			}); err != nil {
-				_, _ = s.db.AppendLog("", pid, pName, "warn", "定时表达式无效，已跳过调度："+p.CronExpr+" ("+err.Error()+")")
+				warns = append(warns, schedWarn{
+					pipelineID:   pid,
+					pipelineName: pName,
+					msg:          "定时表达式无效，已跳过调度：" + p.CronExpr + " (" + err.Error() + ")",
+				})
 			}
 		} else if p.ScheduleMode == "watch" {
 			if st, err := s.db.GetStorage(p.SrcStorage, false); err == nil && st.DriverType == "local" {
@@ -458,7 +539,7 @@ func (s *Scheduler) reloadLocked() error {
 									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听路径无效，将每 15 秒重试："+serr.Error())
 								}
 							} else if werr := StartWatchPath(wCtx, dir, func() {
-								_, _ = s.runner.Run(runCtx, pid, "watch", "", false, false)
+								_, _ = s.runner.Run(context.Background(), pid, "watch", "", false, false)
 							}); werr != nil {
 								if !warned {
 									warned = true
@@ -498,7 +579,7 @@ func (s *Scheduler) reloadLocked() error {
 				}
 			}
 			if len(dueIDs) > 0 {
-				_, _ = VerifyAndDeleteCleanup(s.db, dueIDs)
+				_, _ = VerifyAndDeleteCleanupContext(cronCtx, s.db, dueIDs)
 			}
 		})
 	}
@@ -507,19 +588,19 @@ func (s *Scheduler) reloadLocked() error {
 	if h := s.subHooks; h != nil {
 		if h.CheckDue != nil {
 			fn := h.CheckDue
-			_, _ = s.cron.AddFunc("*/10 * * * *", func() { fn(runCtx) })
+			_, _ = s.cron.AddFunc("*/10 * * * *", func() { fn(cronCtx) })
 		}
 		if h.PollOffline != nil {
 			fn := h.PollOffline
-			_, _ = s.cron.AddFunc("*/3 * * * *", func() { fn(runCtx) })
+			_, _ = s.cron.AddFunc("*/3 * * * *", func() { fn(cronCtx) })
 		}
 		if h.SyncSchedules != nil {
 			fn := h.SyncSchedules
-			_, _ = s.cron.AddFunc("30 4 * * *", func() { fn(runCtx) })
+			_, _ = s.cron.AddFunc("30 4 * * *", func() { fn(cronCtx) })
 		}
 		if h.HealthAudit != nil {
 			fn := h.HealthAudit
-			_, _ = s.cron.AddFunc("0 */6 * * *", func() { fn(runCtx) })
+			_, _ = s.cron.AddFunc("0 */6 * * *", func() { fn(cronCtx) })
 		}
 		if h.PollTGChannels != nil {
 			intervalMin := 15
@@ -556,7 +637,7 @@ func (s *Scheduler) reloadLocked() error {
 					intervalMin = 180
 				}
 				spec := fmt.Sprintf("@every %dm", intervalMin)
-				_, _ = s.cron.AddFunc(spec, func() { fn(runCtx) })
+				_, _ = s.cron.AddFunc(spec, func() { fn(cronCtx) })
 			}
 		}
 	}
@@ -572,7 +653,7 @@ func (s *Scheduler) reloadLocked() error {
 				continue
 			}
 			if drv, err := storage.OpenDriverWithDB(s.db, st); err == nil {
-				probeCtx, cancel := context.WithTimeout(runCtx, 8*time.Second)
+				probeCtx, cancel := context.WithTimeout(cronCtx, 8*time.Second)
 				ms, perr := drv.Ping(probeCtx)
 				cancel()
 				if perr == nil {
@@ -581,7 +662,7 @@ func (s *Scheduler) reloadLocked() error {
 			}
 		}
 	})
-	return nil
+	return warns, nil
 }
 
 // Stop halts cron jobs and watchers cleanly and waits for in-flight cron callbacks.
@@ -601,6 +682,7 @@ func (s *Scheduler) Stop() {
 	drainWG := s.drainingWG
 	s.watchCancel = nil
 	s.watchWG = nil
+	s.cronCtx = nil
 	s.cronCancel = nil
 	s.drainingCronDone = nil
 	s.drainingWG = nil
@@ -804,7 +886,7 @@ func StartWatchPath(ctx context.Context, dir string, onChange func()) error {
 				continue
 			}
 			if ev.Has(fsnotify.Create) {
-				if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() && !shouldIgnoreWatchDir(info.Name()) {
+				if info, serr := os.Lstat(ev.Name); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() && !shouldIgnoreWatchDir(info.Name()) {
 					select {
 					case opCh <- watchOp{add: true, path: ev.Name}:
 					default:

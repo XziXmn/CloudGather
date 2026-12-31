@@ -107,7 +107,8 @@ func isDisallowedNotifyIP(ip net.IP, allowLoopback bool) bool {
 	}
 	if notifyPrefixZeroNet.Contains(addr) || notifyPrefixCGNAT.Contains(addr) ||
 		notifyPrefixLinkLocal4.Contains(addr) || notifyPrefixLinkLocal6.Contains(addr) ||
-		notifyPrefixNAT64.Contains(addr) || addr == notifyAWSMetaV6 {
+		notifyPrefixNAT64.Contains(addr) || notifyPrefixNAT64Local.Contains(addr) ||
+		addr == notifyAWSMetaV6 {
 		return true
 	}
 	if !allowLoopback && addr.IsLoopback() {
@@ -173,6 +174,7 @@ func isNonCanonicalNumericHost(host string) bool {
 func isMetadataHostname(host string) bool {
 	return host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") ||
 		host == "metadata.goog" || strings.HasSuffix(host, ".metadata.goog") ||
+		host == "metadata.azure.com" || strings.HasSuffix(host, ".metadata.azure.com") ||
 		host == "instance-data" || strings.HasSuffix(host, ".instance-data")
 }
 
@@ -217,11 +219,14 @@ func validateHTTPURL(raw string, allowLoopback bool) error {
 	if isMetadataHostname(host) {
 		return fmt.Errorf("出于安全限制禁止通知元数据地址：%s", redactURL(raw))
 	}
+	if strings.Contains(host, "%") {
+		return fmt.Errorf("出于安全限制禁止含 zone ID 的通知地址：%s", redactURL(raw))
+	}
 	if !allowLoopback && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
 		return fmt.Errorf("出于安全限制禁止通知回环地址：%s", redactURL(raw))
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isDisallowedNotifyIP(ip, allowLoopback) {
+	if addr, aerr := netip.ParseAddr(host); aerr == nil {
+		if isDisallowedNotifyIP(addr.AsSlice(), allowLoopback) {
 			return fmt.Errorf("出于安全限制禁止通知目标地址：%s", redactURL(raw))
 		}
 	} else if isNonCanonicalNumericHost(host) {
@@ -239,7 +244,7 @@ func validateTargetDNSForProxy(ctx context.Context, raw string, allowLoopback bo
 		return err
 	}
 	host := strings.TrimSpace(u.Hostname())
-	if net.ParseIP(host) != nil {
+	if _, err := netip.ParseAddr(host); err == nil {
 		return nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -587,6 +592,11 @@ func SendAsync(cfg Config, ev Event) {
 	case asyncSem <- struct{}{}:
 		go func() {
 			defer func() { <-asyncSem }()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("notify.SendAsync panic (%s): %v", ev.Type, r)
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if errs := Send(ctx, cfg, ev); len(errs) > 0 {

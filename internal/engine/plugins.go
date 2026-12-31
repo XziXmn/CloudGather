@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -91,13 +95,36 @@ func isBlockedWebhookOverrideKey(k string) bool {
 
 // Blocked webhook plugin IDs cannot be modified (enabled flag or config) by external webhook callers.
 var blockedWebhookPluginIDs = map[string]bool{
-	"ext_rewrite":  true,
-	"ext_clean":    true,
-	"ext_fnos":     true,
-	"ext_thumb":    true,
-	"ext_zh":       true,
-	"ext_scrape":   true,
-	"ext_complete": true,
+	"ext_rewrite":      true,
+	"ext_clean":        true,
+	"ext_fnos":         true,
+	"ext_thumb":        true,
+	"ext_zh":           true,
+	"ext_scrape":       true,
+	"ext_complete":     true,
+	"ext_meta_tmdb":    true,
+	"ext_meta_bangumi": true,
+	"ext_meta_douban":  true,
+	"ext_meta_fanart":  true,
+	"ext_skip":         true,
+	"ext_scan":         true,
+	"ext_name":         true,
+}
+
+func hasWebhookFilterOverride(ov *RunOverrides) bool {
+	if ov == nil {
+		return false
+	}
+	if len(ov.MediaExts) > 0 || ov.MediaSizeMB != nil {
+		return true
+	}
+	for k := range ov.Plugins {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "ext_skip", "ext_scan", "ext_name", "ext_iso":
+			return true
+		}
+	}
+	return false
 }
 
 func clampDelayOverrideVal(v any) (int, bool) {
@@ -243,6 +270,43 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+var (
+	reIllegalFilenameChars = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+	kwRegexCacheMu         sync.RWMutex
+	kwRegexCache           = make(map[string]*regexp.Regexp)
+)
+
+const maxKwRegexCacheEntries = 512
+
+func getCachedKeywordRegex(pattern string) (*regexp.Regexp, error) {
+	return getCachedRegex("(?i)" + pattern)
+}
+
+func getCachedExactRegex(pattern string) (*regexp.Regexp, error) {
+	return getCachedRegex(pattern)
+}
+
+func getCachedRegex(expr string) (*regexp.Regexp, error) {
+	key := "exact:" + expr
+	kwRegexCacheMu.RLock()
+	re, ok := kwRegexCache[key]
+	kwRegexCacheMu.RUnlock()
+	if ok {
+		return re, nil
+	}
+	compiled, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
+	kwRegexCacheMu.Lock()
+	if len(kwRegexCache) >= maxKwRegexCacheEntries {
+		kwRegexCache = make(map[string]*regexp.Regexp)
+	}
+	kwRegexCache[key] = compiled
+	kwRegexCacheMu.Unlock()
+	return compiled, nil
+}
+
 // ApplyDelay pauses for a randomized duration configured by ext_delay (or task filter delay).
 func ApplyDelay(ctx context.Context, delayPlugin ResolvedPlugin, fallbackMs int, jitter bool) {
 	minMs := 0
@@ -258,6 +322,15 @@ func ApplyDelay(ctx context.Context, delayPlugin ResolvedPlugin, fallbackMs int,
 			minMs = fallbackMs
 			maxMs = fallbackMs
 		}
+	}
+	if minMs < 0 {
+		minMs = 0
+	}
+	if minMs > 600000 {
+		minMs = 600000
+	}
+	if maxMs > 600000 {
+		maxMs = 600000
 	}
 	if maxMs <= 0 {
 		return
@@ -367,7 +440,7 @@ func ShouldKeepByKeywordFilter(name string, skipPlugin ResolvedPlugin, taskKeywo
 	matched := false
 	for _, w := range words {
 		if useRegex {
-			if re, err := regexp.Compile("(?i)" + w); err == nil && re.MatchString(name) {
+			if re, err := getCachedKeywordRegex(w); err == nil && re.MatchString(name) {
 				matched = true
 				break
 			}
@@ -403,9 +476,8 @@ func guardWindowsReservedName(stem string) string {
 }
 
 func SanitizeFilenameText(name, replace string, trim, compatTruncate bool) string {
-	illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
-	safeRep := illegal.ReplaceAllString(replace, "")
-	clean := illegal.ReplaceAllString(name, safeRep)
+	safeRep := reIllegalFilenameChars.ReplaceAllString(replace, "")
+	clean := reIllegalFilenameChars.ReplaceAllString(name, safeRep)
 	if trim {
 		clean = strings.TrimSpace(clean)
 	}
@@ -671,10 +743,9 @@ func BuildStrmFilenameWithContext(videoName string, ctx StrmNameContext, namePlu
 	isISO := extNoDot == "iso"
 
 	sanitizeOut := func(raw string) string {
-		illegal := regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
-		pre := strings.TrimSpace(illegal.ReplaceAllString(raw, "_"))
+		pre := strings.TrimSpace(reIllegalFilenameChars.ReplaceAllString(raw, "_"))
 		if pre == "" || pre == "." || pre == ".." {
-			pre = strings.TrimSpace(illegal.ReplaceAllString(stem, "_"))
+			pre = strings.TrimSpace(reIllegalFilenameChars.ReplaceAllString(stem, "_"))
 			if pre == "" || pre == "." || pre == ".." {
 				return "unnamed.strm"
 			}
@@ -816,7 +887,7 @@ func ApplyContentRewrite(rawURL string, rewritePlugin ResolvedPlugin) string {
 		return rawURL
 	}
 	if cfgBool(rewritePlugin.Config, "regex", false) {
-		if re, err := regexp.Compile(from); err == nil {
+		if re, err := getCachedExactRegex(from); err == nil {
 			return re.ReplaceAllString(rawURL, to)
 		}
 		return rawURL
@@ -824,10 +895,338 @@ func ApplyContentRewrite(rawURL string, rewritePlugin ResolvedPlugin) string {
 	return strings.ReplaceAll(rawURL, from, to)
 }
 
-// ExtractVideoCover saves a cover image next to a .strm file using cloud thumbnail or ffmpeg.
-// Returns (coverPath, created, err) where created is true only when a new image file was written.
-func ExtractVideoCover(ctx context.Context, drv storage.Driver, entry storage.Entry, dstDir string, thumbPlugin ResolvedPlugin) (string, bool, error) {
-	return ExtractVideoCoverWithStem(ctx, drv, entry, dstDir, "", thumbPlugin)
+func detectStrictImageMagic(data []byte) string {
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return ".jpg"
+	}
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}) {
+		return ".png"
+	}
+	if len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		return ".webp"
+	}
+	return ""
+}
+
+func validateCoverRemoteURL(ctx context.Context, rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("无效的封面地址")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("不支持的封面协议：%s", scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("封面地址不允许包含用户凭据")
+	}
+	host := u.Hostname()
+	if host == "" || store.IsBlockedProxyHost(host) {
+		return fmt.Errorf("禁止访问云元数据或保留地址：%s", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if a, ok := netip.AddrFromSlice(ip); ok && store.IsBlockedProxyHost(a.Unmap().String()) {
+			return fmt.Errorf("禁止访问云元数据或保留地址：%s", host)
+		}
+		return nil
+	}
+	if pu, perr := http.ProxyFromEnvironment(&http.Request{URL: u}); perr == nil && pu != nil {
+		ph := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(pu.Hostname(), ".")), "[]"))
+		if ph != "" && !store.IsBlockedProxyHost(ph) {
+			return nil
+		}
+	}
+	ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if lerr != nil || len(ips) == 0 {
+		return fmt.Errorf("无法解析封面地址主机：%s", host)
+	}
+	for _, ip := range ips {
+		if a, ok := netip.AddrFromSlice(ip.IP); ok && store.IsBlockedProxyHost(a.Unmap().String()) {
+			return fmt.Errorf("禁止访问云元数据或保留地址：%s", ip.IP.String())
+		}
+	}
+	return nil
+}
+
+type coverApprovedProxyCtxKey struct{}
+
+type safeCoverRoundTripper struct {
+	base *http.Transport
+}
+
+func (rt *safeCoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil {
+		approved := ""
+		if pu, perr := http.ProxyFromEnvironment(req); perr == nil && pu != nil {
+			ph := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(pu.Hostname(), ".")), "[]"))
+			pp := pu.Port()
+			if pp == "" {
+				switch strings.ToLower(pu.Scheme) {
+				case "https":
+					pp = "443"
+				case "socks5", "socks5h":
+					pp = "1080"
+				default:
+					pp = "80"
+				}
+			}
+			if ph != "" && pp != "" && !store.IsBlockedProxyHost(ph) {
+				approved = net.JoinHostPort(ph, pp)
+			}
+		}
+		req = req.Clone(context.WithValue(req.Context(), coverApprovedProxyCtxKey{}, approved))
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func (rt *safeCoverRoundTripper) CloseIdleConnections() {
+	rt.base.CloseIdleConnections()
+}
+
+var (
+	sharedSafeCoverPubTrOnce sync.Once
+	sharedSafeCoverPubTr     http.RoundTripper
+	sharedSafeCoverLocTrOnce sync.Once
+	sharedSafeCoverLocTr     http.RoundTripper
+)
+
+func isPublicCoverIP(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	a = a.Unmap()
+	if !a.IsValid() || a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
+		return false
+	}
+	return !store.IsBlockedProxyHost(a.String())
+}
+
+func isSelfHostedDriverType(t string) bool {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "local", "webdav", "openlist", "alist":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildSafeCoverTransport(allowLocal bool) http.RoundTripper {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 60 * time.Second
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		sc := strings.ToLower(req.URL.Scheme)
+		if sc != "http" && sc != "https" {
+			return nil, fmt.Errorf("不支持的封面协议：%s", sc)
+		}
+		h := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(req.URL.Hostname(), ".")), "[]"))
+		if h == "" || store.IsBlockedProxyHost(h) {
+			return nil, fmt.Errorf("禁止访问云元数据或保留地址：%s", h)
+		}
+		if !allowLocal && (h == "localhost" || strings.HasSuffix(h, ".localhost")) {
+			return nil, fmt.Errorf("禁止公网封面请求访问回环地址：%s", h)
+		}
+		if ip := net.ParseIP(h); ip != nil && !allowLocal && !isPublicCoverIP(ip) {
+			return nil, fmt.Errorf("禁止公网封面请求访问内网或回环地址：%s", ip.String())
+		}
+		return http.ProxyFromEnvironment(req)
+	}
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, serr := net.SplitHostPort(addr)
+		if serr != nil {
+			return nil, serr
+		}
+		normHost := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(host, ".")), "[]"))
+		if store.IsBlockedProxyHost(normHost) {
+			return nil, fmt.Errorf("禁止连接云元数据或保留地址：%s", host)
+		}
+		approved, _ := dctx.Value(coverApprovedProxyCtxKey{}).(string)
+		isEnvProxy := approved != "" && approved == net.JoinHostPort(normHost, port)
+		ips, lerr := net.DefaultResolver.LookupIPAddr(dctx, normHost)
+		if lerr != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("无法解析目标地址：%s", host)
+		}
+		for _, ip := range ips {
+			a, ok := netip.AddrFromSlice(ip.IP)
+			if !ok {
+				return nil, fmt.Errorf("无效的目标地址：%s", ip.IP.String())
+			}
+			a = a.Unmap()
+			if store.IsBlockedProxyHost(a.String()) {
+				return nil, fmt.Errorf("禁止连接云元数据或保留地址：%s", ip.IP.String())
+			}
+			if !isEnvProxy && !allowLocal && !isPublicCoverIP(ip.IP) {
+				return nil, fmt.Errorf("禁止公网封面请求解析到内网或回环地址：%s", ip.IP.String())
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			hostIP := ip.IP.String()
+			if ip.Zone != "" {
+				hostIP += "%" + ip.Zone
+			}
+			conn, derr := dialer.DialContext(dctx, network, net.JoinHostPort(hostIP, port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	return &safeCoverRoundTripper{base: tr}
+}
+
+func getSharedSafeCoverPublicTransport() http.RoundTripper {
+	sharedSafeCoverPubTrOnce.Do(func() {
+		sharedSafeCoverPubTr = buildSafeCoverTransport(false)
+	})
+	return sharedSafeCoverPubTr
+}
+
+func getSharedSafeCoverLocalTransport() http.RoundTripper {
+	sharedSafeCoverLocTrOnce.Do(func() {
+		sharedSafeCoverLocTr = buildSafeCoverTransport(true)
+	})
+	return sharedSafeCoverLocTr
+}
+
+var (
+	ffmpegMaxRedirMu    sync.Mutex
+	ffmpegMaxRedirCache = map[string]bool{}
+)
+
+func ffmpegSupportsMaxRedirects(ffmpegBin string) bool {
+	ffmpegMaxRedirMu.Lock()
+	if ok, exists := ffmpegMaxRedirCache[ffmpegBin]; exists {
+		ffmpegMaxRedirMu.Unlock()
+		return ok
+	}
+	ffmpegMaxRedirMu.Unlock()
+
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, ffmpegBin, "-h", "protocol=http").CombinedOutput()
+	supported := strings.Contains(string(out), "max_redirects")
+	var exitErr *exec.ExitError
+	// Only cache definitive results; transient timeout or launch failure may retry later.
+	if cctx.Err() == nil && (err == nil || errors.As(err, &exitErr)) {
+		ffmpegMaxRedirMu.Lock()
+		ffmpegMaxRedirCache[ffmpegBin] = supported
+		ffmpegMaxRedirMu.Unlock()
+	}
+	return supported
+}
+
+func drainCoverPreflightResp(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength <= 4096 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	}
+	_ = resp.Body.Close()
+}
+
+// resolveSafeCoverDirectURL follows redirects with SSRF validation (via safeCoverHTTPClientForOrigin)
+// and returns the final safe direct URL so ffmpeg never follows untrusted redirects itself.
+func resolveSafeCoverDirectURL(ctx context.Context, rawURL, ua string) (string, error) {
+	return resolveSafeCoverDirectURLWithLocal(ctx, rawURL, ua, storage.IsLocalOrPrivateOrigin(rawURL))
+}
+
+func resolveSafeCoverDirectURLWithLocal(ctx context.Context, rawURL, ua string, allowLocal bool) (string, error) {
+	if err := storage.ValidateDirectURL(ctx, rawURL, allowLocal); err != nil {
+		return "", err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cleanUA := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(ua))
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	if cleanUA != "" {
+		req.Header.Set("User-Agent", cleanUA)
+	}
+	c := newSafeCoverHTTPClientWithLocal(allowLocal, 10*time.Second)
+	resp, err := c.Do(req)
+	if err != nil {
+		return "", err
+	}
+	status := resp.StatusCode
+	finalURL := rawURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	drainCoverPreflightResp(resp)
+	// Fallback to HEAD when server rejects ranged GET without redirecting.
+	if finalURL == rawURL && (status == http.StatusMethodNotAllowed || status == http.StatusRequestedRangeNotSatisfiable || status == http.StatusNotImplemented) {
+		hreq, herr := http.NewRequestWithContext(pctx, http.MethodHead, rawURL, nil)
+		if herr == nil {
+			if cleanUA != "" {
+				hreq.Header.Set("User-Agent", cleanUA)
+			}
+			hresp, hderr := c.Do(hreq)
+			if hderr != nil {
+				return "", hderr
+			}
+			if hresp.Request != nil && hresp.Request.URL != nil {
+				finalURL = hresp.Request.URL.String()
+			}
+			drainCoverPreflightResp(hresp)
+		}
+	}
+	if err := validateCoverRemoteURL(ctx, finalURL); err != nil {
+		return "", err
+	}
+	if err := storage.ValidateDirectURL(ctx, finalURL, allowLocal); err != nil {
+		return "", err
+	}
+	return finalURL, nil
+}
+
+func newSafeCoverHTTPClient(timeout time.Duration) *http.Client {
+	return newSafeCoverHTTPClientForOrigin("", timeout)
+}
+
+func newSafeCoverHTTPClientForOrigin(origURL string, timeout time.Duration) *http.Client {
+	return newSafeCoverHTTPClientWithLocal(storage.IsLocalOrPrivateOrigin(origURL), timeout)
+}
+
+func newSafeCoverHTTPClientWithLocal(allowLocal bool, timeout time.Duration) *http.Client {
+	tr := getSharedSafeCoverPublicTransport()
+	if allowLocal {
+		tr = getSharedSafeCoverLocalTransport()
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+				return fmt.Errorf("安全保护：禁止从 HTTPS 降级重定向至 HTTP")
+			}
+			if err := validateCoverRemoteURL(req.Context(), req.URL.String()); err != nil {
+				return err
+			}
+			if err := storage.ValidateDirectURL(req.Context(), req.URL.String(), allowLocal); err != nil {
+				return err
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+			return nil
+		},
+	}
 }
 
 // ExtractVideoCoverWithStem saves a cover image using targetStem (when non-empty) so the cover
@@ -860,48 +1259,55 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 		return "", false, err
 	}
 	ua := strings.TrimSpace(cfgStr(thumbPlugin.Config, "userAgent", ""))
+	driverAllowLocal := drv != nil && isSelfHostedDriverType(drv.Type())
 
-	// 1. Prefer cloud preview thumbnail URL when available (atomic temp + magic-byte validation).
+	// 1. Prefer cloud preview thumbnail URL when available (atomic temp + strict magic-byte validation).
 	if cfgBool(thumbPlugin.Config, "preferCloudThumb", true) && (strings.HasPrefix(entry.ThumbURL, "http://") || strings.HasPrefix(entry.ThumbURL, "https://")) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.ThumbURL, nil)
-		if err == nil {
-			if ua != "" {
-				req.Header.Set("User-Agent", ua)
-			}
-			c := &http.Client{Timeout: 15 * time.Second}
-			if resp, err := c.Do(req); err == nil {
-				func() {
-					defer resp.Body.Close()
-					if resp.StatusCode >= 400 {
-						return
-					}
-					data, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-					if rerr != nil || len(data) == 0 {
-						return
-					}
-					if detectArtworkExt(data, resp.Header.Get("Content-Type"), entry.ThumbURL) == "" {
-						return
-					}
-					ext := filepath.Ext(coverPath)
-					tmpF, terr := os.CreateTemp(dstDir, ".cirro-cover-*"+ext)
-					if terr != nil {
-						return
-					}
-					tmpPath := tmpF.Name()
-					if _, werr := tmpF.Write(data); werr != nil {
+		thumbAllowLocal := storage.IsLocalOrPrivateOrigin(entry.ThumbURL)
+		if drv != nil {
+			thumbAllowLocal = driverAllowLocal
+		}
+		if verr := validateCoverRemoteURL(ctx, entry.ThumbURL); verr == nil && storage.ValidateDirectURL(ctx, entry.ThumbURL, thumbAllowLocal) == nil {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.ThumbURL, nil)
+			if err == nil {
+				if ua != "" {
+					req.Header.Set("User-Agent", ua)
+				}
+				c := newSafeCoverHTTPClientWithLocal(thumbAllowLocal, 15*time.Second)
+				if resp, err := c.Do(req); err == nil {
+					func() {
+						defer resp.Body.Close()
+						if resp.StatusCode >= 400 {
+							return
+						}
+						data, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+						if rerr != nil || len(data) == 0 {
+							return
+						}
+						if detectStrictImageMagic(data) == "" {
+							return
+						}
+						ext := filepath.Ext(coverPath)
+						tmpF, terr := os.CreateTemp(dstDir, ".cirro-cover-*"+ext)
+						if terr != nil {
+							return
+						}
+						tmpPath := tmpF.Name()
+						if _, werr := tmpF.Write(data); werr != nil {
+							_ = tmpF.Close()
+							_ = os.Remove(tmpPath)
+							return
+						}
+						_ = tmpF.Sync()
 						_ = tmpF.Close()
-						_ = os.Remove(tmpPath)
-						return
+						_ = os.Chmod(tmpPath, 0o644)
+						if rerr := os.Rename(tmpPath, coverPath); rerr != nil {
+							_ = os.Remove(tmpPath)
+						}
+					}()
+					if _, serr := os.Stat(coverPath); serr == nil {
+						return coverPath, true, nil
 					}
-					_ = tmpF.Sync()
-					_ = tmpF.Close()
-					_ = os.Chmod(tmpPath, 0o644)
-					if rerr := os.Rename(tmpPath, coverPath); rerr != nil {
-						_ = os.Remove(tmpPath)
-					}
-				}()
-				if _, serr := os.Stat(coverPath); serr == nil {
-					return coverPath, true, nil
 				}
 			}
 		}
@@ -919,7 +1325,7 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if err != nil || srcURL == "" {
 		return "", false, err
 	}
-	protoWhitelist := "http,https,tcp,tls,crypto"
+	protoWhitelist := "http,https,tcp,tls"
 	if strings.HasPrefix(srcURL, "file://") {
 		if drv.Type() != "local" {
 			return "", false, fmt.Errorf("安全保护：禁止远端驱动返回 file:// 协议提取封面")
@@ -949,6 +1355,18 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 		protoWhitelist = "file"
 	} else if !strings.HasPrefix(srcURL, "http://") && !strings.HasPrefix(srcURL, "https://") {
 		return "", false, fmt.Errorf("不支持的封面提取源协议")
+	} else if err := validateCoverRemoteURL(ctx, srcURL); err != nil {
+		return "", false, fmt.Errorf("安全保护：拒绝访问不安全的封面提取源地址: %w", err)
+	} else {
+		srcAllowLocal := storage.IsLocalOrPrivateOrigin(srcURL)
+		if drv != nil {
+			srcAllowLocal = driverAllowLocal
+		}
+		resolvedURL, rerr := resolveSafeCoverDirectURLWithLocal(ctx, srcURL, ua, srcAllowLocal)
+		if rerr != nil {
+			return "", false, fmt.Errorf("安全保护：封面提取源地址预检失败: %w", rerr)
+		}
+		srcURL = resolvedURL
 	}
 	secInt := cfgInt(thumbPlugin.Config, "sec", 12)
 	if secInt < 0 {
@@ -976,7 +1394,11 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	args := []string{"-y", "-protocol_whitelist", protoWhitelist, "-ss", strconv.Itoa(secInt)}
+	args := []string{"-y", "-protocol_whitelist", protoWhitelist}
+	if (strings.HasPrefix(srcURL, "http://") || strings.HasPrefix(srcURL, "https://")) && ffmpegSupportsMaxRedirects(ffmpegBin) {
+		args = append(args, "-max_redirects", "0")
+	}
+	args = append(args, "-ss", strconv.Itoa(secInt))
 	if ua != "" && (strings.HasPrefix(srcURL, "http://") || strings.HasPrefix(srcURL, "https://")) {
 		args = append(args, "-user_agent", ua)
 	}
@@ -996,9 +1418,9 @@ func ExtractVideoCoverWithStem(ctx context.Context, drv storage.Driver, entry st
 	if oerr != nil {
 		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
 	}
-	data, rerr := io.ReadAll(io.LimitReader(tf, 8<<20))
+	hdr, rerr := io.ReadAll(io.LimitReader(tf, 32))
 	_ = tf.Close()
-	if rerr != nil || len(data) == 0 || detectArtworkExt(data, "", tmpPath) == "" {
+	if rerr != nil || detectStrictImageMagic(hdr) == "" {
 		return "", false, fmt.Errorf("ffmpeg 产出封面无效")
 	}
 	_ = os.Chmod(tmpPath, 0o644)
@@ -1052,6 +1474,9 @@ func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackS
 	if host == "" {
 		return fmt.Errorf("未配置飞牛影视服务地址")
 	}
+	if _, err := validateMediaServerBaseURL(host); err != nil {
+		return fmt.Errorf("飞牛影视服务地址不合法：%w", err)
+	}
 	hostChanged := fbHost == "" && cfgHost != ""
 	debounceSec := cfgInt(fnosPlugin.Config, "debounce", 8)
 	debKey := strings.ToLower(host) + "|" + targetPath
@@ -1100,11 +1525,20 @@ func NotifyFnosRefresh(ctx context.Context, fnosPlugin ResolvedPlugin, fallbackS
 		return fmt.Errorf("飞牛影视刷新失败（HTTP %d）", resp.StatusCode)
 	}
 	if debounceSec > 0 {
+		now := time.Now()
+		expireBefore := now.Add(-max(time.Duration(debounceSec)*time.Second, 10*time.Minute))
 		fnosDebounceMu.Lock()
 		if len(fnosLastRefresh) > 1024 {
-			fnosLastRefresh = make(map[string]time.Time)
+			for k, ts := range fnosLastRefresh {
+				if ts.Before(expireBefore) {
+					delete(fnosLastRefresh, k)
+				}
+			}
+			if len(fnosLastRefresh) > 1024 {
+				fnosLastRefresh = make(map[string]time.Time)
+			}
 		}
-		fnosLastRefresh[debKey] = time.Now()
+		fnosLastRefresh[debKey] = now
 		fnosDebounceMu.Unlock()
 	}
 	return nil

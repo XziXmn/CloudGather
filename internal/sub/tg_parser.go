@@ -10,7 +10,7 @@ import (
 
 var (
 	reTGGuangyaURL = regexp.MustCompile(`(?i)https?://(?:www\.)?guangyapan\.com/s/[A-Za-z0-9_-]+(?:\?[^\s"'<>()\[\]{}【】（）]*)?`)
-	reTG123URL     = regexp.MustCompile(`(?i)https?://(?:[a-z0-9-]+\.)?(?:123pan\.(?:com|cn)|123684\.com|123685\.com|123865\.com|123912\.com|123592\.com)/s/[A-Za-z0-9_-]+(?:\?[^\s"'<>()\[\]{}【】（）]*)?`)
+	reTG123URL     = regexp.MustCompile(`(?i)https?://(?:(?:[a-z0-9-]+\.)?(?:123pan\.(?:com|cn)|123684\.com|123685\.com|123865\.com|123912\.com|123592\.com|123panfx\.com)/s/[A-Za-z0-9_-]+|[a-z0-9-]+\.share\.123pan\.(?:cn|com)/123pan/[A-Za-z0-9_-]+)(?:\?[^\s"'<>()\[\]{}【】（）]*)?`)
 	reTGMagnetURL  = regexp.MustCompile(`(?i)magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s"'<>()\[\]{}【】（）]*`)
 	reTGRapidURL   = regexp.MustCompile(`(?i)(?:123fastlink://[^\s"'<>]+|(?:123|pan123)://[^\s"'<>]+\|\d+\|[0-9a-f]{32}(?:\?[^\s"'<>]*)?)`)
 	reTGRapidLine  = regexp.MustCompile(`(?m)^([0-9a-fA-F]{32,40}#\d+#[^\r\n]+)$`)
@@ -141,6 +141,30 @@ func ParseTGMessage(chatRef, msgID, text string) []Candidate {
 			}
 			seenURL[cleanedURL] = true
 			fp := "tg:" + chatRef + ":" + msgID + ":" + ShortHash8(cleanedURL)
+			seeds := -1
+			actLabel := ActivityLabel(-1)
+			var rawMeta map[string]any
+			if kind == "magnet" {
+				sStart := loc[0] - 80
+				if sStart < 0 {
+					sStart = 0
+				}
+				sEnd := loc[1] + 120
+				if sEnd > len(text) {
+					sEnd = len(text)
+				}
+				for sStart > 0 && sStart < loc[0] && (text[sStart]&0xC0) == 0x80 {
+					sStart++
+				}
+				for sEnd < len(text) && (text[sEnd]&0xC0) == 0x80 {
+					sEnd--
+				}
+				if s, ok := ExtractSeedsFromContext(text[sStart:sEnd]); ok {
+					seeds = s
+					actLabel = ActivityLabel(s)
+					rawMeta = map[string]any{"activitySource": "page_text"}
+				}
+			}
 			out = append(out, Candidate{
 				Fingerprint:   fp,
 				Origin:        "tg",
@@ -155,8 +179,9 @@ func ParseTGMessage(chatRef, msgID, text string) []Candidate {
 				HasSeasonHint: hasSeasonHint,
 				HasChineseSub: hasZh,
 				QualityRank:   qr,
-				Seeds:         -1,
-				ActivityLabel: ActivityLabel(-1),
+				Seeds:         seeds,
+				ActivityLabel: actLabel,
+				RawMeta:       rawMeta,
 			})
 		}
 	}
