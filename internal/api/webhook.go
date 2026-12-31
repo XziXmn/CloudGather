@@ -1224,7 +1224,7 @@ func (s *Server) handleUserscript(w http.ResponseWriter, r *http.Request) {
 	script := fmt.Sprintf(`// ==UserScript==
 // @name         Cirro 助手 - 网盘转存自动触发任务
 // @namespace    https://github.com/XziXmn/CloudGather
-// @version      2.0.0
+// @version      0.1.0
 // @description  在夸克 / 115 / 天翼网页端转存后自动通知 Cirro 触发任务（可配合 OpenList 挂载使用）
 // @match        *://pan.quark.cn/*
 // @match        *://115.com/*

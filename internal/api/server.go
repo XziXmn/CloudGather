@@ -38,7 +38,7 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const AppVersion = "v2.0.0-beta.5"
+const AppVersion = "v0.1.0"
 
 type sseSubscriber struct {
 	ch           chan string

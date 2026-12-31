@@ -253,7 +253,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [auditStats, setAuditStats] = useState<LibraryAuditStats>({ total: 0, ok: 0, duplicate: 0, deadLink: 0, unmatched: 0, missing: 0 })
   const [backendOnline, setBackendOnline] = useState(false)
   const [bootstrapped, setBootstrapped] = useState(false)
-  const [appVersion, setAppVersion] = useState('v2.0.0-beta.5')
+  const [appVersion, setAppVersion] = useState('v0.1.0')
   const [configPath, setConfigPath] = useState('v2-data')
   const [capabilitiesCount, setCapabilitiesCount] = useState(46)
   const [hasAdminPass, setHasAdminPass] = useState(false)

@@ -47,7 +47,7 @@ func NewServer(reg *bus.Registry, db *store.DB) *Server {
 	return &Server{
 		bus:        reg,
 		db:         db,
-		version:    "2.0.0",
+		version:    "v0.1.0",
 		httpSem:    make(chan struct{}, defaultMCPHTTPConcurrency),
 		authFails:  make(map[string][]time.Time),
 		rpcTimeout: defaultMCPRPCTimeout,
