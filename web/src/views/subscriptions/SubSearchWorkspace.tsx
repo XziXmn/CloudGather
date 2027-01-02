@@ -17,6 +17,7 @@ import {
   type SubscriptionItem,
 } from '@/lib/api'
 import { useApp, type StorageConn } from '@/data/store'
+import { invalidateDirCache } from '@/lib/pathPredict'
 import { cn } from '@/lib/utils'
 import {
   DEFAULT_DST_PATH_BY_TYPE,
@@ -104,8 +105,6 @@ export function SubSearchWorkspace({
   const [zhOnlyFilter, setZhOnlyFilter] = useState(false)
   const [sortOrder, setSortOrder] = useState<ResourceSort>('default')
   const [viewMode, setViewMode] = useState<ResourceView>('card')
-  const [targetStorageId, setTargetStorageId] = useState(defaultStorageId)
-  const [targetDstPath, setTargetDstPath] = useState('/分享')
   const [activePostJob, setActivePostJob] = useState<ActiveCloudPostJob | null>(null)
   const [postDialogOpen, setPostDialogOpen] = useState(false)
   const [actingResKey, setActingResKey] = useState<string | null>(null)
@@ -118,12 +117,6 @@ export function SubSearchWorkspace({
   const lastHandledTriggerRef = useRef('')
 
   const hasCloudStorage = cloudStorages.length > 0
-
-  useEffect(() => {
-    if (!cloudStorages.some(s => s.id === targetStorageId)) {
-      setTargetStorageId(defaultStorageId || cloudStorages[0]?.id || '')
-    }
-  }, [cloudStorages, defaultStorageId, targetStorageId])
 
   useEffect(() => {
     if (!metaSearching) return
@@ -521,50 +514,42 @@ export function SubSearchWorkspace({
     requiredLabel?: string
     autoSwitched: boolean
   } => {
-    const selected = cloudStorages.find(s => s.id === targetStorageId) || null
+    const preferred = cloudStorages.find(s => s.id === defaultStorageId) || cloudStorages[0] || null
     const canShare = (s: StorageConn) => {
       const cap = storageCapabilities[s.id]
       return cap ? Boolean(cap.canShare) : true
     }
     if (c.kind === 'share_123') {
-      if (selected && isPan123Type(selected) && canShare(selected)) return { storage: selected, mismatch: false, autoSwitched: false }
       const alt = cloudStorages.find(s => isPan123Type(s) && canShare(s)) || null
       if (!alt) return { storage: null, mismatch: true, requiredLabel: '支持转存的 123 云盘', autoSwitched: false }
-      return { storage: alt, mismatch: false, autoSwitched: Boolean(selected && selected.id !== alt.id) }
+      return { storage: alt, mismatch: false, autoSwitched: false }
     }
     if (c.kind === 'share_guangya') {
-      if (selected?.type === 'guangya' && canShare(selected)) return { storage: selected, mismatch: false, autoSwitched: false }
       const alt = cloudStorages.find(s => s.type === 'guangya' && canShare(s)) || null
       if (!alt) return { storage: null, mismatch: true, requiredLabel: '支持转存的光鸭云盘', autoSwitched: false }
-      return { storage: alt, mismatch: false, autoSwitched: Boolean(selected && selected.id !== alt.id) }
+      return { storage: alt, mismatch: false, autoSwitched: false }
     }
     if (c.kind === 'rapid') {
       const canRapid = (s: StorageConn) => {
         const cap = storageCapabilities[s.id]
         return cap ? Boolean(cap.canRapidUpload) : (isPan123Type(s) || s.type === 'guangya')
       }
-      if (selected && canRapid(selected)) return { storage: selected, mismatch: false, autoSwitched: false }
+      if (preferred && canRapid(preferred)) return { storage: preferred, mismatch: false, autoSwitched: false }
       const alt = cloudStorages.find(canRapid) || null
       if (!alt) return { storage: null, mismatch: true, requiredLabel: '支持秒传的云盘', autoSwitched: false }
-      return { storage: alt, mismatch: false, autoSwitched: Boolean(selected && selected.id !== alt.id) }
+      return { storage: alt, mismatch: false, autoSwitched: false }
     }
     if (c.kind === 'magnet') {
       const canOff = (s: StorageConn) => {
         const cap = storageCapabilities[s.id]
         return cap ? Boolean(cap.canOffline) : (isPan123Type(s) || s.type === 'guangya')
       }
-      if (selected && canOff(selected)) return { storage: selected, mismatch: false, autoSwitched: false }
+      if (preferred && canOff(preferred)) return { storage: preferred, mismatch: false, autoSwitched: false }
       const alt = cloudStorages.find(canOff) || null
       if (!alt) return { storage: null, mismatch: true, requiredLabel: '支持离线的云盘', autoSwitched: false }
-      return { storage: alt, mismatch: false, autoSwitched: Boolean(selected && selected.id !== alt.id) }
+      return { storage: alt, mismatch: false, autoSwitched: false }
     }
-    const fallback = selected || cloudStorages[0] || null
-    return { storage: fallback, mismatch: !fallback, autoSwitched: false }
-  }
-
-  const normalizeDstPath = (p: string) => {
-    const raw = p.trim().replace(/\\/g, '/') || '/'
-    return ('/' + raw).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
+    return { storage: preferred, mismatch: !preferred, autoSwitched: false }
   }
 
   const unlockCandidateInPlace = async (c: SubscriptionCandidateItem, key: string): Promise<SubscriptionCandidateItem | null> => {
@@ -599,13 +584,9 @@ export function SubSearchWorkspace({
   }
 
   const handleResourceAction = async (c: SubscriptionCandidateItem, key: string) => {
-    if (/(^|[/\\])\.\.([/\\]|$)/.test(targetDstPath)) {
-      toast.error('保存目录不能包含非法路径片段（..）')
-      return
-    }
     const targetInfo = resolveCandidateStorage(c)
     const sid = targetInfo.storage?.id || ''
-    const dst = normalizeDstPath(targetDstPath)
+    const dst = '/分享'
     const doneKey = `${sid}:${dst}:${key}`
     if (resActionBusyRef.current || actingResKey || doneResKeys.has(doneKey)) return
     if (!targetInfo.storage) {
@@ -628,6 +609,7 @@ export function SubSearchWorkspace({
       if (activeCand.kind === 'share_123' || activeCand.kind === 'share_guangya') {
         const res = await api.quickSaveShare(sid, { url: activeCand.url, passCode: activeCand.passCode, dstDirRel: dst, title: activeCand.title })
         if (!mountedRef.current) return
+        invalidateDirCache(sid)
         setDoneResKeys(prev => new Set(prev).add(doneKey))
         if (res.postJobId) {
           setActivePostJob({
@@ -664,6 +646,7 @@ export function SubSearchWorkspace({
           title: activeCand.title,
         })
         if (!mountedRef.current) return
+        invalidateDirCache(sid)
         setDoneResKeys(prev => new Set(prev).add(doneKey))
         if (offRes?.postJobId) {
           setActivePostJob({
@@ -911,12 +894,6 @@ export function SubSearchWorkspace({
       {/* ---------------- RESOURCE MODE ---------------- */}
       {mode === 'resource' && (
         <SubResourceSearchPanel
-          cloudStorages={cloudStorages}
-          hasCloudStorage={hasCloudStorage}
-          targetStorageId={targetStorageId}
-          setTargetStorageId={setTargetStorageId}
-          targetDstPath={targetDstPath}
-          onTargetDstPathChange={setTargetDstPath}
           activeKw={activeKw}
           resSearching={resSearching}
           resSearched={resSearched}
@@ -955,7 +932,6 @@ export function SubSearchWorkspace({
           actingResKey={actingResKey}
           doneResKeys={doneResKeys}
           candidateKey={candidateKey}
-          normalizeDstPath={normalizeDstPath}
           resolveCandidateStorage={resolveCandidateStorage}
           onRunResourceSearch={kw => void runResourceSearch(kw)}
           onResourceAction={(c, key) => void handleResourceAction(c, key)}
@@ -967,6 +943,7 @@ export function SubSearchWorkspace({
         open={postDialogOpen}
         onOpenChange={setPostDialogOpen}
         job={activePostJob}
+        onFinished={prog => invalidateDirCache(prog.storageId)}
       />
     </div>
   )

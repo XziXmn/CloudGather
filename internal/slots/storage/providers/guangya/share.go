@@ -320,5 +320,6 @@ func (g *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 		}
 		res.SavedCount += len(batch)
 	}
+	g.invalidateCachePrefix(storage.JoinRemote(g.root, dstDirRel))
 	return res, nil
 }

@@ -9,7 +9,6 @@ import {
 } from '@/components/icons/AppIcons'
 import {
   KButton,
-  KPathInput,
   KProgress,
   KSelect,
 } from '@/components/kit/KitPrimitives'
@@ -40,12 +39,6 @@ export interface CandidateStorageInfo {
 }
 
 export function SubResourceSearchPanel({
-  cloudStorages,
-  hasCloudStorage,
-  targetStorageId,
-  setTargetStorageId,
-  targetDstPath,
-  onTargetDstPathChange,
   activeKw,
   resSearching,
   resSearched,
@@ -77,18 +70,11 @@ export function SubResourceSearchPanel({
   actingResKey,
   doneResKeys,
   candidateKey,
-  normalizeDstPath,
   resolveCandidateStorage,
   onRunResourceSearch,
   onResourceAction,
   onUnlockResource,
 }: {
-  cloudStorages: StorageConn[]
-  hasCloudStorage: boolean
-  targetStorageId: string
-  setTargetStorageId: (id: string) => void
-  targetDstPath: string
-  onTargetDstPathChange: (v: string) => void
   activeKw: string
   resSearching: boolean
   resSearched: boolean
@@ -120,7 +106,6 @@ export function SubResourceSearchPanel({
   actingResKey: string | null
   doneResKeys: Set<string>
   candidateKey: (c: SubscriptionCandidateItem) => string
-  normalizeDstPath: (p: string) => string
   resolveCandidateStorage: (c: SubscriptionCandidateItem) => CandidateStorageInfo
   onRunResourceSearch: (kw: string) => void
   onResourceAction: (c: SubscriptionCandidateItem, key: string) => void
@@ -128,28 +113,6 @@ export function SubResourceSearchPanel({
 }) {
   return (
     <>
-      <div className="soft-card grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-[220px_minmax(0,1fr)]">
-        <KSelect
-          aria-label="转存目标网盘"
-          className="h-9 rounded-lg"
-          value={cloudStorages.some(s => s.id === targetStorageId) ? targetStorageId : '__none__'}
-          onValueChange={v => setTargetStorageId(v === '__none__' ? '' : v)}
-          options={
-            hasCloudStorage
-              ? cloudStorages.map(s => ({ value: s.id, label: s.name }))
-              : [{ value: '__none__', label: '暂无可用网盘' }]
-          }
-        />
-        <KPathInput
-          aria-label="资源保存目录"
-          className="h-9 rounded-lg font-mono text-[12.5px]"
-          value={targetDstPath}
-          onChange={onTargetDstPathChange}
-          storageId={cloudStorages.some(s => s.id === targetStorageId) ? targetStorageId : ''}
-          scene="subscription"
-          placeholder="/分享"
-        />
-      </div>
 
       {(resSearching || resSearched) && (
         <div className="soft-card space-y-3 p-4">
@@ -379,14 +342,12 @@ export function SubResourceSearchPanel({
             const isActing = actingResKey === key
             const targetInfo = resolveCandidateStorage(c)
             const matchedStorageId = targetInfo.storage?.id || ''
-            const isDone = !lockMeta.locked && doneResKeys.has(`${matchedStorageId}:${normalizeDstPath(targetDstPath)}:${key}`)
+            const isDone = !lockMeta.locked && doneResKeys.has(`${matchedStorageId}:/分享:${key}`)
             const actionTitle = targetInfo.mismatch && targetInfo.requiredLabel
               ? `需先添加${targetInfo.requiredLabel}`
-              : targetInfo.autoSwitched && targetInfo.storage
-                ? `将自动路由至「${targetInfo.storage.name}」`
-                : targetInfo.storage
-                  ? `目标网盘：${targetInfo.storage.name}`
-                  : undefined
+              : targetInfo.storage
+                ? `默认落盘至「${targetInfo.storage.name}」/分享 并自动整理刮削`
+                : undefined
             return (
               <div
                 key={key}
@@ -501,8 +462,8 @@ export function SubResourceSearchPanel({
                                 : isRapid
                                   ? '一键秒传'
                                   : isMagnet
-                                    ? '投递离线'
-                                    : targetInfo.autoSwitched && targetInfo.storage
+                                    ? (targetInfo.storage ? `离线至 ${targetInfo.storage.name}` : '投递离线')
+                                    : targetInfo.storage
                                       ? `转存至 ${targetInfo.storage.name}`
                                       : '一键转存'}
                       </span>

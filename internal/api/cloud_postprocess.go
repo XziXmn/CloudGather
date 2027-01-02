@@ -6,10 +6,12 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/XziXmn/CloudGather/v2/internal/engine"
 	"github.com/XziXmn/CloudGather/v2/internal/notify"
@@ -83,6 +85,7 @@ type CloudLandingRequest struct {
 	TargetDir    string
 	TitleHint    string
 	PreSnapshot  []string
+	PreScopedDir bool
 	SourceKind   string // share_save | rapid_import | offline_done
 	AutoOrganize bool
 	AutoScrape   bool
@@ -409,25 +412,128 @@ func (s *Server) snapshotDirChildNames(ctx context.Context, drv storage.Driver, 
 	return out
 }
 
-func deriveOrganizeFolderName(titleHint string, firstVideoName string) string {
-	source := strings.TrimSpace(firstVideoName)
+var (
+	reHintBookTitle = regexp.MustCompile(`《([^》]{1,80})》`)
+	reHintYearParen = regexp.MustCompile(`[（(\[【]\s*((?:19|20)\d{2})\s*[）)\]】]`)
+	reHintYearAny   = regexp.MustCompile(`(?:^|[^0-9])((?:19|20)\d{2})(?:$|[^0-9])`)
+	reHintBrackets  = regexp.MustCompile(`【[^】]*】`)
+	reHintUpdateTag = regexp.MustCompile(`(?i)(?:更新?至|更至|首更|全)\s*(?:第|S\d{1,2}E|E[Pp]?)?\s*\d{1,4}(?:[-.~至到]\d{1,4})?\s*[集期话話部季]?`)
+	reHintSeasonCN  = regexp.MustCompile(`(?i)\s*(?:第\s*[一二三四五六七八九十两\d]+\s*[季部]|S0*\d{1,2})\s*$`)
+	reHintNoiseTail = regexp.MustCompile(`(?i)\s*(?:4k|2160p|1080[pi]|720p|60fps|120fps|web-?dl|webrip|remux|hdr\d*\+?|sdr|dv|hevc|h\.?26[45]|aac|ddp|atmos|中字|简中|繁中|国语|粤语|双语|双字|内嵌|内封|外挂|无水印|超高清|高码|附前\d+季).*$`)
+)
+
+func stripDecorativeRunes(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsSpace(r) {
+			b.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '(', ')', '（', '）', '[', ']', '【', '】', '《', '》', '-', '_', '.', '·', ':', '：', '!', '！', '?', '？', '/', '&', '+', ',':
+			b.WriteRune(r)
+		default:
+			b.WriteByte(' ')
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func isPromoBracketContent(inner string) bool {
+	low := strings.ToLower(strings.TrimSpace(inner))
+	if low == "" {
+		return true
+	}
+	for _, tok := range []string{
+		"更新", "更至", "首更", "全", "4k", "2160", "1080", "720", "fps", "hdr", "sdr",
+		"中字", "字幕", "简中", "繁中", "国语", "粤语", "双语", "无水印", "超高清", "高码",
+		"类型", "附前", "附", "完结", "连载", "web", "remux", "bluray", "蓝光", "原盘",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractCleanTitleAndYearFromHint pulls a clean show/movie title and optional year
+// from noisy resource-site titles such as "👑【更新至12.26集】【喜人奇妙夜 第三季（2026）】【4K】".
+func extractCleanTitleAndYearFromHint(titleHint string) (string, string) {
+	raw := strings.TrimSpace(titleHint)
+	if raw == "" {
+		return "", ""
+	}
+	year := ""
+	if m := reHintYearParen.FindStringSubmatch(raw); len(m) == 2 {
+		year = m[1]
+	} else if m := reHintYearAny.FindStringSubmatch(raw); len(m) == 2 {
+		year = m[1]
+	}
+
+	if m := reHintBookTitle.FindStringSubmatch(raw); len(m) == 2 {
+		t := strings.TrimSpace(stripDecorativeRunes(m[1]))
+		t = strings.TrimSpace(reHintYearParen.ReplaceAllString(t, ""))
+		if t != "" {
+			return t, year
+		}
+	}
+
+	// Prefer the first non-promo 【...】 segment when sites wrap the title in brackets.
+	for _, seg := range reHintBrackets.FindAllString(raw, -1) {
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(seg, "【"), "】"))
+		if isPromoBracketContent(inner) {
+			continue
+		}
+		cleaned := stripDecorativeRunes(inner)
+		cleaned = strings.TrimSpace(reHintYearParen.ReplaceAllString(cleaned, ""))
+		cleaned = strings.TrimSpace(reHintNoiseTail.ReplaceAllString(cleaned, ""))
+		if cleaned != "" {
+			return strings.Trim(cleaned, " -_.·:："), year
+		}
+	}
+
+	cleaned := stripDecorativeRunes(raw)
+	cleaned = reHintBrackets.ReplaceAllString(cleaned, " ")
+	cleaned = reHintUpdateTag.ReplaceAllString(cleaned, " ")
+	cleaned = reHintYearParen.ReplaceAllString(cleaned, " ")
+	cleaned = reHintNoiseTail.ReplaceAllString(cleaned, " ")
+	cleaned = strings.TrimSpace(strings.Join(strings.Fields(cleaned), " "))
+	if cleaned == "" {
+		return "", year
+	}
+	info := engine.ParseMediaInfoFull(cleaned)
+	t := strings.TrimSpace(info.Title)
+	if year == "" {
+		year = strings.TrimSpace(info.Year)
+	}
+	if t == "" {
+		t = cleaned
+	}
+	return strings.Trim(t, " -_.·:："), year
+}
+
+// deriveOrganizeTitleYear strongly prefers the resource titleHint over individual episode filenames
+// so episode subtitles (e.g. "毕业派对：...") never become the folder or series name.
+func deriveOrganizeTitleYear(titleHint, fallbackFileName string) (string, string) {
+	if t, y := extractCleanTitleAndYearFromHint(titleHint); t != "" {
+		return t, y
+	}
+	source := strings.TrimSpace(fallbackFileName)
+	if source == "" {
+		return "", ""
+	}
 	info := engine.ParseMediaInfoFull(source)
 	title := strings.TrimSpace(info.Title)
 	year := strings.TrimSpace(info.Year)
-	if title == "" && strings.TrimSpace(titleHint) != "" {
-		hi := engine.ParseMediaInfoFull(titleHint)
-		title = strings.TrimSpace(hi.Title)
-		if year == "" {
-			year = strings.TrimSpace(hi.Year)
-		}
-	}
-	if title == "" {
-		title = strings.TrimSpace(titleHint)
-	}
 	if title == "" {
 		ext := path.Ext(source)
 		title = strings.TrimSuffix(source, ext)
 	}
+	return strings.TrimSpace(title), year
+}
+
+func deriveOrganizeFolderName(titleHint string, firstVideoName string) string {
+	title, year := deriveOrganizeTitleYear(titleHint, firstVideoName)
 	safeTitle := sanitizeDirSegment(title)
 	if safeTitle == "" {
 		return ""
@@ -562,7 +668,9 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 	}
 
 	scopeDir := targetDir
-	if len(newDirs) == 1 && len(newMediaFiles) == 0 {
+	if req.PreScopedDir {
+		scopeDir = targetDir
+	} else if len(newDirs) == 1 && len(newMediaFiles) == 0 {
 		scopeDir = normalizeVirtualDir(newDirs[0].Path)
 	} else if req.AutoOrganize && caps.CanWrite && (len(newMediaFiles) > 0 || len(newDirs) > 1) {
 		firstHintName := ""
@@ -626,17 +734,44 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		})
 	}
 
-	// Standardized rename inside the dedicated scope directory (never rename unrelated files in targetDir).
-	if req.AutoOrganize && caps.CanWrite && scopeDir != targetDir {
-		if scopeEntries, serr := drv.List(ctx, scopeDir); serr == nil {
+	// Standardized rename inside the dedicated scope directory and its immediate season subdirs.
+	// Never rename unrelated files in targetDir when not pre-scoped; never rename extras without episode numbers.
+	canRenameInScope := req.AutoOrganize && caps.CanWrite && (req.PreScopedDir || scopeDir != targetDir)
+	if canRenameInScope {
+		pickedTitle, pickedYear := deriveOrganizeTitleYear(req.TitleHint, "")
+		// Keep base show title free of trailing season marker when renaming multi-season packs.
+		pickedTitleBase := strings.TrimSpace(reHintSeasonCN.ReplaceAllString(pickedTitle, ""))
+		if pickedTitleBase == "" {
+			pickedTitleBase = pickedTitle
+		}
+		renameOneDir := func(dir string) {
+			scopeEntries, serr := drv.List(ctx, dir)
+			if serr != nil || len(scopeEntries) == 0 {
+				return
+			}
+			videoCount := 0
+			for _, se := range scopeEntries {
+				if !se.IsDir && sub.IsVideoFileName(se.Name) && !sub.IsJunkMediaName(se.Name) {
+					videoCount++
+				}
+			}
 			rreq := engine.RenameRequest{
-				StorageID: req.StorageID,
-				DirPath:   scopeDir,
-				Mode:      "meta",
+				StorageID:   req.StorageID,
+				DirPath:     dir,
+				Mode:        "meta",
+				PickedTitle: pickedTitleBase,
+				PickedYear:  pickedYear,
 			}
 			for _, se := range scopeEntries {
 				if se.IsDir || !isMediaOrSubForOrganize(se.Name) || sub.IsJunkMediaName(se.Name) {
 					continue
+				}
+				// Skip ambiguous extras/bonus clips without episode numbers in multi-video folders.
+				if videoCount > 1 {
+					info := engine.ParseMediaInfoWithDir(normalizeVirtualDir(se.Path), dir)
+					if info.Episode <= 0 {
+						continue
+					}
 				}
 				rreq.Files = append(rreq.Files, struct {
 					ID   string `json:"id"`
@@ -663,6 +798,14 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 					} else {
 						log.Printf("[postprocess] rename skipped (%s -> %s): %v", row.Path, row.NewName, rerr)
 					}
+				}
+			}
+		}
+		renameOneDir(scopeDir)
+		if topItems, terr := drv.List(ctx, scopeDir); terr == nil {
+			for _, ti := range topItems {
+				if ti.IsDir {
+					renameOneDir(normalizeVirtualDir(ti.Path))
 				}
 			}
 		}
@@ -733,7 +876,7 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 			ScrapeDetail:       scrapeDetail,
 			LogLine:            scrapeDetail,
 		})
-	} else if req.AutoScrape && caps.CanWrite && scopeDir != targetDir {
+	} else if req.AutoScrape && caps.CanWrite && (req.PreScopedDir || scopeDir != targetDir) {
 		scrapeEnabled := false
 		scrapeCfg := map[string]any{}
 		if plugs, perr := s.DB.ListPlugins(); perr == nil {
@@ -758,18 +901,24 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 				LogLine:      "开始刮削元数据...",
 			})
 			sys, _ := s.DB.GetSystemSettings()
+			firstWarn := ""
 			okCnt, skipCnt, failCnt := engine.RunMetadataScrape(ctx, s.DB, drv, scopeDir, drv, scopeDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, func(level, msg string) {
-				if strings.TrimSpace(msg) != "" {
-					emit(CloudPostProgressEvent{
-						Phase:        "scraping",
-						Stage:        "正在刮削海报与 NFO 元数据",
-						Progress:     scrapeStartPct + 12,
-						ScopeDir:     scopeDir,
-						ScrapeStatus: "active",
-						ScrapeDetail: "刮削中",
-						LogLine:      msg,
-					})
+				trimmed := strings.TrimSpace(msg)
+				if trimmed == "" {
+					return
 				}
+				if (level == "warn" || level == "err") && firstWarn == "" {
+					firstWarn = trimmed
+				}
+				emit(CloudPostProgressEvent{
+					Phase:        "scraping",
+					Stage:        "正在刮削海报与 NFO 元数据",
+					Progress:     scrapeStartPct + 12,
+					ScopeDir:     scopeDir,
+					ScrapeStatus: "active",
+					ScrapeDetail: "刮削中",
+					LogLine:      trimmed,
+				})
 			})
 			out.ScrapedCount = okCnt
 			scrapeStatus = "done"
@@ -779,6 +928,9 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 				scrapeDetail = fmt.Sprintf("已跳过 %d 项", skipCnt)
 			} else if failCnt > 0 {
 				scrapeDetail = fmt.Sprintf("失败 %d 项", failCnt)
+			} else if firstWarn != "" {
+				scrapeStatus = "skipped"
+				scrapeDetail = firstWarn
 			} else {
 				scrapeDetail = "已完成"
 			}
@@ -788,7 +940,7 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		} else {
 			scrapeDetail = "刮削插件未启用"
 		}
-	} else if req.AutoScrape && scopeDir == targetDir {
+	} else if req.AutoScrape && !req.PreScopedDir && scopeDir == targetDir {
 		scrapeDetail = "未生成独立目录，已跳过原地刮削"
 	}
 

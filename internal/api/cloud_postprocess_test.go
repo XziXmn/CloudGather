@@ -159,7 +159,7 @@ func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
 	// Disable ext_scrape to keep this unit test offline & deterministic while verifying organize + post-job lifecycle.
 	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
 
-	// 1. Quick-save queues post-process and organizes ONLY the newly saved video into its own folder.
+	// 1. Quick-save now directly scopes into /电影/沙丘 (2021) without touching /电影/老电影.mkv.
 	res, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
 		StorageID: "st_fake_post",
 		URL:       "https://example.com/s/abc",
@@ -169,14 +169,20 @@ func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("execStorageShareQuickSave failed: %v", err)
 	}
-	if !res.PostProcessQueued {
-		t.Fatal("expected PostProcessQueued=true on quick-save")
+	if !res.PostProcessQueued || res.DstDir != "/电影/沙丘 (2021)" {
+		t.Fatalf("expected PostProcessQueued=true and dstDir=/电影/沙丘 (2021), got %+v", res)
 	}
 	srv.postProcWG.Wait()
 
 	drv.mu.Lock()
 	_, oldStillAtRoot := drv.entries["/电影/老电影.mkv"]
-	movedCnt := len(drv.moves)
+	landedInTitleDir := false
+	for p := range drv.entries {
+		if strings.HasPrefix(p, "/电影/沙丘 (2021)/") && strings.HasSuffix(p, ".mkv") {
+			landedInTitleDir = true
+			break
+		}
+	}
 	mkDirs := append([]string(nil), drv.mkDirs...)
 	drv.mu.Unlock()
 	if !oldStillAtRoot {
@@ -189,8 +195,8 @@ func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
 			break
 		}
 	}
-	if movedCnt != 1 || !hasTitleDir {
-		t.Fatalf("expected newly saved video moved into title folder, mkDirs=%v moved=%d", mkDirs, movedCnt)
+	if !hasTitleDir || !landedInTitleDir {
+		t.Fatalf("expected newly saved video placed directly in title folder, mkDirs=%v landed=%v", mkDirs, landedInTitleDir)
 	}
 
 	// 2. Offline add creates an independent cloud_offline_post_jobs row and does NOT run organize until completed.
@@ -270,8 +276,8 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("quick-save default dir failed: %v", err)
 	}
-	if qres.DstDir != "/分享" || qres.PostJobID == "" {
-		t.Fatalf("expected dstDir=/分享 and postJobId set, got %+v", qres)
+	if qres.DstDir != "/分享/沙丘 (2021)" || qres.PostJobID == "" {
+		t.Fatalf("expected dstDir=/分享/沙丘 (2021) and postJobId set, got %+v", qres)
 	}
 	// ListActiveCloudOfflinePostJobs must exclude share_save jobs.
 	activeJobs, err := db.ListActiveCloudOfflinePostJobs()
@@ -355,5 +361,99 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_def/post-jobs", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), ores.PostJobID) || !strings.Contains(rec.Body.String(), qres.PostJobID) {
 		t.Fatalf("expected post-jobs list to contain both jobs, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+type fakeSeasonTreeDriver struct {
+	*fakeCloudPostDriver
+	savedIDs []string
+	savedDst string
+}
+
+func (f *fakeSeasonTreeDriver) ListShare(_ context.Context, _ storage.ShareRef, opts storage.ShareListOptions) (storage.ShareListResult, error) {
+	if opts.ParentID == "wrap_root" {
+		return storage.ShareListResult{
+			Entries: []storage.ShareEntry{
+				{FileID: "dir_s1", Name: "第一季", IsDir: true, RelPath: "/第一季"},
+				{FileID: "dir_s2", Name: "第二季", IsDir: true, RelPath: "/第二季"},
+			},
+		}, nil
+	}
+	return storage.ShareListResult{
+		Entries: []storage.ShareEntry{
+			{FileID: "wrap_root", Name: "喜人奇妙夜合集", IsDir: true, RelPath: "/喜人奇妙夜合集"},
+		},
+	}, nil
+}
+
+func (f *fakeSeasonTreeDriver) SaveShare(_ context.Context, _ storage.ShareRef, fileIDs []string, dstDirRel string) (storage.ShareSaveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.savedIDs = append([]string(nil), fileIDs...)
+	f.savedDst = dstDirRel
+	d1 := normalizeVirtualDir(path.Join(dstDirRel, "第一季"))
+	d2 := normalizeVirtualDir(path.Join(dstDirRel, "第二季"))
+	f.entries[d1] = storage.Entry{FileID: "d1", Name: "第一季", Path: d1, IsDir: true}
+	f.entries[d2] = storage.Entry{FileID: "d2", Name: "第二季", Path: d2, IsDir: true}
+	f.entries[d1+"/毕业派对：黄渤天放女团舞 - S01E23 [2160p].mp4"] = storage.Entry{
+		FileID: "ep1", Name: "毕业派对：黄渤天放女团舞 - S01E23 [2160p].mp4",
+		Path: d1 + "/毕业派对：黄渤天放女团舞 - S01E23 [2160p].mp4", SizeByte: 1000,
+	}
+	f.entries[d1+"/第2季 主题纯享.mp4"] = storage.Entry{
+		FileID: "ext1", Name: "第2季 主题纯享.mp4",
+		Path: d1 + "/第2季 主题纯享.mp4", SizeByte: 500,
+	}
+	f.entries[d1+"/花絮幕后.mp4"] = storage.Entry{
+		FileID: "ext2", Name: "花絮幕后.mp4",
+		Path: d1 + "/花絮幕后.mp4", SizeByte: 400,
+	}
+	return storage.ShareSaveResult{SavedCount: len(fileIDs), Completed: true}, nil
+}
+
+func TestCloudPostProcess_TitleHintAndPreserveSeasonFolders(t *testing.T) {
+	if got := deriveOrganizeFolderName("《喜人奇妙夜3》(2026)【更至01-02期】【4K 超高清】【内置中文字幕】", "毕业派对：黄渤天放女团舞PK.mp4"); got != "喜人奇妙夜3 (2026)" {
+		t.Fatalf("unexpected folder from book title hint: %q", got)
+	}
+	if got := deriveOrganizeFolderName("👑👑👑【更新至 12.26 集】【喜人奇妙夜 第三季（2026）】【4K 60FPS】", "毕业派对：黄渤天放女团舞PK.mp4"); got != "喜人奇妙夜 第三季 (2026)" {
+		t.Fatalf("unexpected folder from bracket title hint: %q", got)
+	}
+
+	base := newFakeCloudPostDriver()
+	drv := &fakeSeasonTreeDriver{fakeCloudPostDriver: base}
+	const dt = "fake_season_tree_test"
+	storage.RegisterDriverFactory(dt, 998, storage.DriverDescriptor{ID: dt, Name: "分季测试云盘"}, func(storage.DriverConfig) (storage.Driver, error) {
+		return drv, nil
+	}, func(storage.DriverConfig) storage.Capabilities {
+		return drv.Capabilities()
+	})
+	srv, db, _ := newP5TestServer(t)
+	if _, err := db.SaveStorage(store.Storage{ID: "st_season_tree", Name: "分季测试云盘", DriverType: dt, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
+
+	res, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
+		StorageID: "st_season_tree",
+		URL:       "https://example.com/s/seasonpack",
+		DstDirRel: "",
+		Title:     "《喜人奇妙夜3》(2026)【更至01-02期】【4K 超高清】",
+	})
+	if err != nil {
+		t.Fatalf("quick-save season tree failed: %v", err)
+	}
+	if res.DstDir != "/分享/喜人奇妙夜3 (2026)" {
+		t.Fatalf("expected direct landing at /分享/喜人奇妙夜3 (2026), got %q", res.DstDir)
+	}
+	srv.postProcWG.Wait()
+
+	drv.mu.Lock()
+	ids := append([]string(nil), drv.savedIDs...)
+	renames := append([][2]string(nil), drv.renames...)
+	drv.mu.Unlock()
+	if len(ids) != 2 || ids[0] != "dir_s1" || ids[1] != "dir_s2" {
+		t.Fatalf("expected unwrapped season folder IDs [dir_s1 dir_s2], got %v", ids)
+	}
+	if len(renames) != 1 || !strings.Contains(renames[0][1], "喜人奇妙夜3 (2026) - S01E23") {
+		t.Fatalf("expected ONLY episode file renamed with show title (extras untouched), got renames=%v", renames)
 	}
 }

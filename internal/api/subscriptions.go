@@ -1622,7 +1622,13 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if hasDotDotSegment(req.DstDirRel) {
 		return shareQuickSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
-	dst := resolveManualCloudDstDir(req.DstDirRel)
+	baseDst := resolveManualCloudDstDir(req.DstDirRel)
+	saveDst := baseDst
+	preScoped := false
+	if folder := deriveOrganizeFolderName(req.Title, ""); folder != "" && !strings.EqualFold(path.Base(baseDst), folder) {
+		saveDst = normalizeVirtualDir(path.Join(baseDst, folder))
+		preScoped = true
+	}
 	st, err := s.DB.GetStorage(sid, false)
 	if err != nil {
 		return shareQuickSaveResult{}, fmt.Errorf("目标存储不存在：%s", sid)
@@ -1645,25 +1651,76 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if err != nil {
 		return shareQuickSaveResult{}, err
 	}
-	listRes, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 500})
+	// Preserve original share folder hierarchy (season subdirs etc.) whenever possible.
+	listRes, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 1, MaxItems: 500})
 	if err != nil {
 		return shareQuickSaveResult{}, err
 	}
-	var mediaIDs []string
-	var fallbackIDs []string
-	for _, f := range listRes.Entries {
-		if f.IsDir || strings.TrimSpace(f.FileID) == "" || sub.IsJunkMediaName(f.Name) {
-			continue
+	pickTopLevel := func(entries []storage.ShareEntry) (dirs, media, fallback []storage.ShareEntry) {
+		for _, f := range entries {
+			if strings.TrimSpace(f.FileID) == "" || sub.IsJunkMediaName(f.Name) {
+				continue
+			}
+			if f.IsDir {
+				dirs = append(dirs, f)
+				continue
+			}
+			fallback = append(fallback, f)
+			ext := strings.ToLower(path.Ext(strings.TrimSpace(f.Name)))
+			if sub.IsVideoFileName(f.Name) || quickSaveSubtitleExts[ext] {
+				media = append(media, f)
+			}
 		}
-		fallbackIDs = append(fallbackIDs, f.FileID)
-		ext := strings.ToLower(path.Ext(strings.TrimSpace(f.Name)))
-		if sub.IsVideoFileName(f.Name) || quickSaveSubtitleExts[ext] {
-			mediaIDs = append(mediaIDs, f.FileID)
-		}
+		return
 	}
-	picked := mediaIDs
-	if len(picked) == 0 {
-		picked = fallbackIDs
+	topDirs, topMedia, topFallback := pickTopLevel(listRes.Entries)
+	var picked []string
+	// If share root wraps everything inside a single folder, unwrap one level to avoid double nesting.
+	if len(topDirs) == 1 && len(topMedia) == 0 && len(topFallback) == 0 {
+		if innerRes, ierr := sd.ListShare(ctx, ref, storage.ShareListOptions{ParentID: topDirs[0].FileID, MaxDepth: 1, MaxItems: 500}); ierr == nil {
+			inDirs, inMedia, inFallback := pickTopLevel(innerRes.Entries)
+			if len(inDirs) > 0 || len(inMedia) > 0 {
+				for _, d := range inDirs {
+					picked = append(picked, d.FileID)
+				}
+				for _, m := range inMedia {
+					picked = append(picked, m.FileID)
+				}
+			} else if len(inFallback) > 0 {
+				for _, f := range inFallback {
+					picked = append(picked, f.FileID)
+				}
+			}
+		}
+		if len(picked) == 0 {
+			picked = append(picked, topDirs[0].FileID)
+		}
+	} else if len(topDirs) > 0 || len(topMedia) > 0 {
+		for _, d := range topDirs {
+			picked = append(picked, d.FileID)
+		}
+		for _, m := range topMedia {
+			picked = append(picked, m.FileID)
+		}
+	} else {
+		// Fallback recursive scan for deeply nested or unconventional shares.
+		deepRes, derr := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 500})
+		if derr == nil {
+			_, dMedia, dFallback := pickTopLevel(deepRes.Entries)
+			if len(dMedia) > 0 {
+				for _, m := range dMedia {
+					picked = append(picked, m.FileID)
+				}
+			} else {
+				for _, f := range dFallback {
+					picked = append(picked, f.FileID)
+				}
+			}
+		} else {
+			for _, f := range topFallback {
+				picked = append(picked, f.FileID)
+			}
+		}
 	}
 	if len(picked) > 200 {
 		picked = picked[:200]
@@ -1672,10 +1729,10 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 		return shareQuickSaveResult{}, fmt.Errorf("该分享链接中未找到可转存的有效文件")
 	}
 	if storage.CapabilitiesOf(drv).CanWrite {
-		_ = drv.Mkdir(ctx, dst)
+		_ = drv.Mkdir(ctx, saveDst)
 	}
-	preSnap := s.snapshotDirChildNames(ctx, drv, dst)
-	saveRes, err := sd.SaveShare(ctx, ref, picked, dst)
+	preSnap := s.snapshotDirChildNames(ctx, drv, saveDst)
+	saveRes, err := sd.SaveShare(ctx, ref, picked, saveDst)
 	if err != nil {
 		return shareQuickSaveResult{}, err
 	}
@@ -1695,14 +1752,15 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	out := shareQuickSaveResult{
 		SavedCount: savedCount,
 		TotalFound: len(listRes.Entries),
-		DstDir:     dst,
+		DstDir:     saveDst,
 	}
 	if autoOrg || autoScrape {
 		out.PostJobID = s.startTrackedSharePostProcess(CloudLandingRequest{
 			StorageID:    sid,
-			TargetDir:    dst,
+			TargetDir:    saveDst,
 			TitleHint:    strings.TrimSpace(req.Title),
 			PreSnapshot:  preSnap,
+			PreScopedDir: preScoped,
 			SourceKind:   "share_save",
 			AutoOrganize: autoOrg,
 			AutoScrape:   autoScrape,
