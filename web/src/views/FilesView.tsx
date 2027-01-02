@@ -44,6 +44,7 @@ import {
 import { LibraryAuditPanel } from './files/LibraryAuditPanel'
 import { ShareTransferDialog } from './files/ShareTransferDialog'
 import { OfflineDownloadDialog } from './files/OfflineDownloadDialog'
+import { CloudPostProgressDialog, type ActiveCloudPostJob } from '@/components/CloudPostProgressDialog'
 import { RapidToolDialog } from './files/RapidToolDialog'
 import { BatchRenameDialog } from './files/BatchRenameDialog'
 import { cn } from '@/lib/utils'
@@ -118,6 +119,8 @@ export function FilesView() {
   const [viewMode, setViewMode] = useState<'list' | 'grid'>(savedBrowse.viewMode === 'grid' ? 'grid' : 'list')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set())
+  const [activePostJob, setActivePostJob] = useState<ActiveCloudPostJob | null>(null)
+  const [postDialogOpen, setPostDialogOpen] = useState(false)
   const [mkdirOpen, setMkdirOpen] = useState(false)
   const [mkdirName, setMkdirName] = useState('')
   const [singleRenameTarget, setSingleRenameTarget] = useState<FileEntry | null>(null)
@@ -1289,6 +1292,10 @@ export function FilesView() {
         storageName={curStorageObj?.name || ''}
         pathSegs={pathSegs}
         onTransferred={() => void reloadLiveDir()}
+        onPostJobStarted={job => {
+          setActivePostJob(job)
+          setPostDialogOpen(true)
+        }}
       />
 
       <OfflineDownloadDialog
@@ -1298,6 +1305,17 @@ export function FilesView() {
         storageName={curStorageObj?.name || ''}
         pathSegs={pathSegs}
         canOffline={canOfflineCur}
+        onPostJobStarted={job => {
+          setActivePostJob(job)
+          setPostDialogOpen(true)
+        }}
+      />
+
+      <CloudPostProgressDialog
+        open={postDialogOpen}
+        onOpenChange={setPostDialogOpen}
+        job={activePostJob}
+        onFinished={() => void reloadLiveDir()}
       />
 
       <RapidToolDialog

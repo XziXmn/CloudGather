@@ -182,7 +182,14 @@ func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
 	if !oldStillAtRoot {
 		t.Fatal("expected pre-existing file /电影/老电影.mkv untouched")
 	}
-	if movedCnt != 1 || len(mkDirs) == 0 || !strings.Contains(mkDirs[0], "沙丘") {
+	hasTitleDir := false
+	for _, d := range mkDirs {
+		if strings.Contains(d, "沙丘") {
+			hasTitleDir = true
+			break
+		}
+	}
+	if movedCnt != 1 || !hasTitleDir {
 		t.Fatalf("expected newly saved video moved into title folder, mkDirs=%v moved=%d", mkDirs, movedCnt)
 	}
 
@@ -241,5 +248,112 @@ func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_post/offline/post-jobs", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), offRes.PostJobID) {
 		t.Fatalf("expected 200 post-jobs containing %s, got %d body=%s", offRes.PostJobID, rec.Code, rec.Body.String())
+	}
+}
+
+func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
+	drv := newFakeCloudPostDriver()
+	dt := registerFakeCloudPostDriver(t, drv)
+	srv, db, _ := newP5TestServer(t)
+	if _, err := db.SaveStorage(store.Storage{ID: "st_fake_def", Name: "默认测试云盘", DriverType: dt, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
+
+	// 1. Empty dstDirRel on quick-save defaults to "/分享", creates it, and exposes 3-step progress via API.
+	qres, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
+		StorageID: "st_fake_def",
+		URL:       "https://example.com/s/def1",
+		DstDirRel: "",
+		Title:     "沙丘 (2021)",
+	})
+	if err != nil {
+		t.Fatalf("quick-save default dir failed: %v", err)
+	}
+	if qres.DstDir != "/分享" || qres.PostJobID == "" {
+		t.Fatalf("expected dstDir=/分享 and postJobId set, got %+v", qres)
+	}
+	// ListActiveCloudOfflinePostJobs must exclude share_save jobs.
+	activeJobs, err := db.ListActiveCloudOfflinePostJobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, aj := range activeJobs {
+		if aj.ID == qres.PostJobID {
+			t.Fatalf("share_save job %s must not appear in ListActiveCloudOfflinePostJobs", qres.PostJobID)
+		}
+	}
+	srv.postProcWG.Wait()
+
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_def/post-jobs/"+qres.PostJobID, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"progress":100`) || !strings.Contains(rec.Body.String(), `"status":"completed"`) {
+		t.Fatalf("expected completed share post-job progress, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Root "/" on manual SaveShare also defaults to "/分享" and returns PostJobID.
+	sres, err := srv.execStorageShareSave(context.Background(), shareSaveReq{
+		StorageID: "st_fake_def",
+		URL:       "https://example.com/s/def2",
+		FileIDs:   []string{"f1"},
+		DstDirRel: "/",
+		Title:     "沙丘 (2021)",
+	})
+	if err != nil {
+		t.Fatalf("manual save default dir failed: %v", err)
+	}
+	if sres.DstDir != "/分享" || sres.PostJobID == "" {
+		t.Fatalf("expected manual save dstDir=/分享 and postJobId set, got %+v", sres)
+	}
+	srv.postProcWG.Wait()
+
+	// 3. Offline add with "/" defaults to "/分享", ?refresh=1 updates downloadProgress, then completes organize.
+	drv.mu.Lock()
+	drv.mkDirs = nil
+	drv.moves = nil
+	drv.mu.Unlock()
+	ores, err := srv.execStorageOfflineAdd(context.Background(), offlineAddReq{
+		StorageID: "st_fake_def",
+		URL:       "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		DstDirRel: "/",
+		Title:     "星际穿越 (2014)",
+	})
+	if err != nil {
+		t.Fatalf("offline add default dir failed: %v", err)
+	}
+	if ores.DstDir != "/分享" || ores.PostJobID == "" {
+		t.Fatalf("expected offline dstDir=/分享 and postJobId set, got %+v", ores)
+	}
+	drv.mu.Lock()
+	drv.offTask.Status = "running"
+	drv.offTask.Progress = 50
+	drv.mu.Unlock()
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_def/post-jobs/"+ores.PostJobID+"?refresh=1", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"downloadProgress":50`) {
+		t.Fatalf("expected offline downloadProgress=50 via refresh=1, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate completion + landed file + bypass 2s debounce via direct poll.
+	drv.mu.Lock()
+	drv.offTask.Status = "completed"
+	drv.offTask.Progress = 100
+	drv.entries["/分享/Interstellar.2014.1080p.mkv"] = storage.Entry{FileID: "off2", Name: "Interstellar.2014.1080p.mkv", Path: "/分享/Interstellar.2014.1080p.mkv", SizeByte: 4096}
+	drv.mu.Unlock()
+	srv.pollSingleCloudOfflinePostJob(context.Background(), ores.PostJobID, true)
+	srv.postProcWG.Wait()
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_def/post-jobs/"+ores.PostJobID, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"completed"`) || !strings.Contains(rec.Body.String(), `"progress":100`) {
+		t.Fatalf("expected offline job completed via async organize, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. List endpoint returns jobs for this storage.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_def/post-jobs", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), ores.PostJobID) || !strings.Contains(rec.Body.String(), qres.PostJobID) {
+		t.Fatalf("expected post-jobs list to contain both jobs, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }

@@ -177,11 +177,47 @@ interface StorageShareListResult {
   truncated?: boolean
 }
 
+export interface CloudPostStep {
+  key: string
+  label: string
+  status: 'pending' | 'active' | 'done' | 'skipped' | 'error' | string
+  detail?: string
+}
+
+export interface CloudPostProgress {
+  id: string
+  kind: 'share_save' | 'offline' | string
+  storageId: string
+  storageName?: string
+  title: string
+  targetDir: string
+  scopeDir?: string
+  status: 'pending' | 'downloading' | 'saving' | 'organizing' | 'scraping' | 'completed' | 'failed' | string
+  stage: string
+  progress: number
+  downloadProgress?: number
+  savedCount?: number
+  movedCount?: number
+  renamedCount?: number
+  scrapedCount?: number
+  triggeredPipelines?: string[]
+  steps: CloudPostStep[]
+  logs?: string[]
+  summary?: string
+  error?: string
+  createdAt?: string
+  updatedAt?: string
+}
+
 interface StorageShareSaveResult {
   taskId?: string
   savedCount: number
   renamedMap?: Record<string, string>
   completed: boolean
+  dstDir?: string
+  postJobId?: string
+  postProcessQueued?: boolean
+  postProcessNote?: string
 }
 
 export interface StorageOfflineTask {
@@ -661,10 +697,12 @@ export const api = {
   getStorageCapabilities: (id: string) => reqJSON<StorageCapabilities>(`/api/v2/storages/${encodeURIComponent(id)}/capabilities`),
   listStorageShare: (id: string, body: { url: string; passCode?: string; parentId?: string; maxDepth?: number; maxItems?: number }) =>
     reqJSON<StorageShareListResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
-  saveStorageShare: (id: string, body: { url: string; passCode?: string; fileIds: string[]; dstDirRel: string }) =>
+  saveStorageShare: (id: string, body: { url: string; passCode?: string; fileIds: string[]; dstDirRel: string; title?: string; autoOrganize?: boolean; autoScrape?: boolean }) =>
     reqJSON<StorageShareSaveResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
   addStorageOffline: (id: string, body: { url: string; dstDirRel: string; newName?: string; fileIndexes?: number[]; title?: string; autoOrganize?: boolean; autoScrape?: boolean }) =>
-    reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
+    reqJSON<{ taskId?: string; name?: string; status?: string; progress?: number; dstDir?: string; postJobId?: string; autoPostProcess?: boolean; postProcessNote?: string }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
+  getStoragePostJob: (id: string, jobId: string, refresh = false) =>
+    reqJSON<CloudPostProgress>(`/api/v2/storages/${encodeURIComponent(id)}/post-jobs/${encodeURIComponent(jobId)}${refresh ? '?refresh=1' : ''}`),
   listStorageOfflineTasks: (id: string, page = 1, pageSize = 50) =>
     reqJSON<{ tasks: StorageOfflineTask[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
   resolveStorageOffline: (id: string, url: string) =>
@@ -981,7 +1019,7 @@ export const api = {
     }
   },
   quickSaveShare: (storageId: string, body: { url: string; passCode?: string; dstDirRel: string; title?: string; autoOrganize?: boolean; autoScrape?: boolean }) =>
-    reqJSON<{ savedCount: number; totalFound: number; dstDir: string; postProcessQueued?: boolean; postProcessNote?: string }>(
+    reqJSON<{ savedCount: number; totalFound: number; dstDir: string; postJobId?: string; postProcessQueued?: boolean; postProcessNote?: string }>(
       `/api/v2/storages/${encodeURIComponent(storageId)}/share/quick-save`,
       { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),

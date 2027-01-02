@@ -18,6 +18,65 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/sub"
 )
 
+const (
+	defaultCloudShareDir    = "/分享"
+	maxCloudPostTrackers    = 200
+	maxCloudPostLogs        = 16
+	cloudPostRefreshMinWait = 2 * time.Second
+)
+
+// CloudPostStep represents one step inside a tracked cloud share-save or offline post-process dialog.
+type CloudPostStep struct {
+	Key    string `json:"key"`
+	Label  string `json:"label"`
+	Status string `json:"status"` // pending|active|done|skipped|error
+	Detail string `json:"detail,omitempty"`
+}
+
+// CloudPostProgress holds live UI progress for one share-save or offline organize+scrape workflow.
+type CloudPostProgress struct {
+	ID                 string          `json:"id"`
+	Kind               string          `json:"kind"` // share_save|offline
+	StorageID          string          `json:"storageId"`
+	StorageName        string          `json:"storageName,omitempty"`
+	Title              string          `json:"title"`
+	TargetDir          string          `json:"targetDir"`
+	ScopeDir           string          `json:"scopeDir,omitempty"`
+	Status             string          `json:"status"` // pending|downloading|saving|organizing|scraping|completed|failed
+	Stage              string          `json:"stage"`
+	Progress           int             `json:"progress"`
+	DownloadProgress   int             `json:"downloadProgress,omitempty"`
+	SavedCount         int             `json:"savedCount,omitempty"`
+	MovedCount         int             `json:"movedCount,omitempty"`
+	RenamedCount       int             `json:"renamedCount,omitempty"`
+	ScrapedCount       int             `json:"scrapedCount,omitempty"`
+	TriggeredPipelines []string        `json:"triggeredPipelines,omitempty"`
+	Steps              []CloudPostStep `json:"steps"`
+	Logs               []string        `json:"logs,omitempty"`
+	Summary            string          `json:"summary,omitempty"`
+	Error              string          `json:"error,omitempty"`
+	CreatedAt          string          `json:"createdAt"`
+	UpdatedAt          string          `json:"updatedAt"`
+}
+
+// CloudPostProgressEvent reports intermediate progress from runCloudPostProcess.
+type CloudPostProgressEvent struct {
+	Phase              string // organizing|scraping|done
+	Stage              string
+	Progress           int
+	ScopeDir           string
+	MovedCount         int
+	RenamedCount       int
+	ScrapedCount       int
+	TriggeredPipelines []string
+	LogLine            string
+	OrganizeDone       bool
+	OrganizeDetail     string
+	ScrapeStatus       string // active|done|skipped|error
+	ScrapeDetail       string
+	Summary            string
+}
+
 // CloudLandingRequest describes a newly landed cloud batch (share save or completed offline job).
 type CloudLandingRequest struct {
 	StorageID    string
@@ -27,6 +86,7 @@ type CloudLandingRequest struct {
 	SourceKind   string // share_save | rapid_import | offline_done
 	AutoOrganize bool
 	AutoScrape   bool
+	OnProgress   func(CloudPostProgressEvent)
 }
 
 // CloudPostProcessSummary summarizes what automated organize/scrape performed.
@@ -49,6 +109,16 @@ func normalizeVirtualDir(raw string) string {
 		return "/"
 	}
 	return p
+}
+
+// resolveManualCloudDstDir defaults empty or root paths to "/分享" so manual saves/offline
+// never scatter loose media files into the cloud drive root.
+func resolveManualCloudDstDir(raw string) string {
+	norm := normalizeVirtualDir(raw)
+	if norm == "/" {
+		return defaultCloudShareDir
+	}
+	return norm
 }
 
 func cleanChildName(raw string) string {
@@ -74,6 +144,247 @@ func sanitizeDirSegment(raw string) string {
 		return ""
 	}
 	return s
+}
+
+func cloneCloudPostProgress(p *CloudPostProgress) *CloudPostProgress {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Steps != nil {
+		cp.Steps = make([]CloudPostStep, len(p.Steps))
+		copy(cp.Steps, p.Steps)
+	}
+	if p.Logs != nil {
+		cp.Logs = make([]string, len(p.Logs))
+		copy(cp.Logs, p.Logs)
+	}
+	if p.TriggeredPipelines != nil {
+		cp.TriggeredPipelines = make([]string, len(p.TriggeredPipelines))
+		copy(cp.TriggeredPipelines, p.TriggeredPipelines)
+	}
+	return &cp
+}
+
+func setStepState(steps []CloudPostStep, key, status, detail string) {
+	for i := range steps {
+		if steps[i].Key == key {
+			steps[i].Status = status
+			if detail != "" {
+				steps[i].Detail = detail
+			}
+			return
+		}
+	}
+}
+
+func appendPostLog(p *CloudPostProgress, line string) {
+	line = strings.TrimSpace(line)
+	if line == "" || p == nil {
+		return
+	}
+	if len(p.Logs) > 0 && p.Logs[len(p.Logs)-1] == line {
+		return
+	}
+	p.Logs = append(p.Logs, line)
+	if len(p.Logs) > maxCloudPostLogs {
+		p.Logs = p.Logs[len(p.Logs)-maxCloudPostLogs:]
+	}
+}
+
+func isTerminalPostStatus(status string) bool {
+	return status == "completed" || status == "failed"
+}
+
+func (s *Server) initCloudPostTracker(p CloudPostProgress) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if p.CreatedAt == "" {
+		p.CreatedAt = now
+	}
+	p.UpdatedAt = now
+	s.postTrackMu.Lock()
+	defer s.postTrackMu.Unlock()
+	if s.postTrackers == nil {
+		s.postTrackers = make(map[string]*CloudPostProgress)
+	}
+	if s.postRefreshAt == nil {
+		s.postRefreshAt = make(map[string]time.Time)
+	}
+	if _, exists := s.postTrackers[p.ID]; !exists {
+		s.postTrackOrder = append(s.postTrackOrder, p.ID)
+	}
+	s.postTrackers[p.ID] = cloneCloudPostProgress(&p)
+	// Evict oldest terminal entries once over capacity.
+	for len(s.postTrackOrder) > maxCloudPostTrackers {
+		evicted := false
+		for i, id := range s.postTrackOrder {
+			cur := s.postTrackers[id]
+			if cur == nil || isTerminalPostStatus(cur.Status) {
+				delete(s.postTrackers, id)
+				delete(s.postRefreshAt, id)
+				s.postTrackOrder = append(s.postTrackOrder[:i], s.postTrackOrder[i+1:]...)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			oldest := s.postTrackOrder[0]
+			s.postTrackOrder = s.postTrackOrder[1:]
+			delete(s.postTrackers, oldest)
+			delete(s.postRefreshAt, oldest)
+		}
+	}
+}
+
+func (s *Server) updateCloudPostTracker(jobID string, fn func(*CloudPostProgress)) {
+	if jobID == "" || fn == nil {
+		return
+	}
+	s.postTrackMu.Lock()
+	defer s.postTrackMu.Unlock()
+	cur, ok := s.postTrackers[jobID]
+	if !ok || cur == nil {
+		return
+	}
+	fn(cur)
+	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+}
+
+func (s *Server) storageNameByID(storageID string) string {
+	if s.DB == nil || storageID == "" {
+		return ""
+	}
+	if st, err := s.DB.GetStorage(storageID, false); err == nil {
+		return st.Name
+	}
+	return ""
+}
+
+func buildCloudPostProgressFromDB(job store.CloudOfflinePostJob, storageName string) CloudPostProgress {
+	kind := "offline"
+	firstKey, firstLabel := "download", "云盘离线下载"
+	if job.RemoteTaskID == "share_save" {
+		kind = "share_save"
+		firstKey, firstLabel = "transfer", "转存至网盘"
+	}
+	steps := []CloudPostStep{
+		{Key: firstKey, Label: firstLabel, Status: "pending"},
+		{Key: "organize", Label: "归档并重命名", Status: "pending"},
+		{Key: "scrape", Label: "元数据刮削", Status: "pending"},
+	}
+	if !job.AutoOrganize {
+		setStepState(steps, "organize", "skipped", "未开启")
+	}
+	if !job.AutoScrape {
+		setStepState(steps, "scrape", "skipped", "未开启")
+	}
+
+	status := job.Status
+	stage := "等待处理"
+	progress := job.Progress
+	dlPct := 0
+	switch job.Status {
+	case "pending":
+		if kind == "offline" {
+			status = "downloading"
+			stage = "等待云盘离线下载"
+			setStepState(steps, firstKey, "active", "排队中")
+			if progress < 5 {
+				progress = 5
+			}
+		} else {
+			status = "organizing"
+			stage = "等待整理刮削"
+			setStepState(steps, firstKey, "done", "已转存")
+			if job.AutoOrganize {
+				setStepState(steps, "organize", "active", "处理中")
+			}
+			if progress < 25 {
+				progress = 25
+			}
+		}
+	case "running":
+		status = "downloading"
+		dlPct = job.Progress
+		if dlPct < 0 {
+			dlPct = 0
+		} else if dlPct > 100 {
+			dlPct = 100
+		}
+		stage = fmt.Sprintf("正在离线下载 (%d%%)", dlPct)
+		setStepState(steps, firstKey, "active", fmt.Sprintf("%d%%", dlPct))
+		progress = 5 + int(float64(dlPct)*0.65)
+	case "organizing":
+		stage = "正在整理与刮削"
+		dlPct = 100
+		setStepState(steps, firstKey, "done", "已完成")
+		if job.AutoOrganize {
+			setStepState(steps, "organize", "active", "整理中")
+		}
+		if progress < 75 {
+			progress = 75
+		}
+	case "completed":
+		stage = "已完成整理与刮削"
+		dlPct = 100
+		progress = 100
+		setStepState(steps, firstKey, "done", "已完成")
+		if job.AutoOrganize {
+			setStepState(steps, "organize", "done", "已完成")
+		}
+		if job.AutoScrape {
+			setStepState(steps, "scrape", "done", "已完成")
+		}
+	case "failed":
+		stage = "处理失败"
+		setStepState(steps, firstKey, "error", "失败")
+	}
+
+	return CloudPostProgress{
+		ID:               job.ID,
+		Kind:             kind,
+		StorageID:        job.StorageID,
+		StorageName:      storageName,
+		Title:            job.Title,
+		TargetDir:        normalizeVirtualDir(job.TargetDir),
+		Status:           status,
+		Stage:            stage,
+		Progress:         progress,
+		DownloadProgress: dlPct,
+		Steps:            steps,
+		Summary:          job.ResultSummary,
+		Error:            job.LastError,
+		CreatedAt:        job.CreatedAt,
+		UpdatedAt:        job.UpdatedAt,
+	}
+}
+
+func (s *Server) getCloudPostProgress(storageID, jobID string) (*CloudPostProgress, error) {
+	s.postTrackMu.RLock()
+	cur, ok := s.postTrackers[jobID]
+	var cp *CloudPostProgress
+	if ok && cur != nil {
+		cp = cloneCloudPostProgress(cur)
+	}
+	s.postTrackMu.RUnlock()
+	if cp != nil {
+		if storageID != "" && cp.StorageID != storageID {
+			return nil, fmt.Errorf("未找到任务")
+		}
+		return cp, nil
+	}
+	if s.DB == nil {
+		return nil, fmt.Errorf("未找到任务")
+	}
+	job, err := s.DB.GetCloudOfflinePostJob(jobID)
+	if err != nil {
+		return nil, err
+	}
+	if storageID != "" && job.StorageID != storageID {
+		return nil, fmt.Errorf("未找到任务")
+	}
+	built := buildCloudPostProgressFromDB(job, s.storageNameByID(job.StorageID))
+	return &built, nil
 }
 
 func (s *Server) snapshotDirChildNames(ctx context.Context, drv storage.Driver, dir string) []string {
@@ -177,6 +488,16 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 	if !req.AutoOrganize && !req.AutoScrape {
 		return out, nil
 	}
+	emit := func(ev CloudPostProgressEvent) {
+		if req.OnProgress != nil {
+			req.OnProgress(ev)
+		}
+	}
+	orgStartPct, orgDonePct, scrapeStartPct := 35, 65, 72
+	if req.SourceKind == "offline_done" {
+		orgStartPct, orgDonePct, scrapeStartPct = 74, 86, 90
+	}
+
 	st, err := s.DB.GetStorage(req.StorageID, false)
 	if err != nil {
 		return out, fmt.Errorf("后处理存储不存在：%s", req.StorageID)
@@ -189,6 +510,13 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		return out, err
 	}
 	caps := storage.CapabilitiesOf(drv)
+	emit(CloudPostProgressEvent{
+		Phase:    "organizing",
+		Stage:    fmt.Sprintf("正在扫描「%s」中的新增文件", targetDir),
+		Progress: orgStartPct,
+		ScopeDir: targetDir,
+		LogLine:  fmt.Sprintf("扫描目录：%s", targetDir),
+	})
 	entries, err := drv.List(ctx, targetDir)
 	if err != nil {
 		return out, err
@@ -208,6 +536,18 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		newEntries = append(newEntries, entries...)
 	}
 	if len(newEntries) == 0 {
+		emit(CloudPostProgressEvent{
+			Phase:          "done",
+			Stage:          "未发现新增媒体文件",
+			Progress:       100,
+			ScopeDir:       targetDir,
+			OrganizeDone:   true,
+			OrganizeDetail: "无新增文件",
+			ScrapeStatus:   "skipped",
+			ScrapeDetail:   "无新增文件",
+			Summary:        fmt.Sprintf("已扫描「%s」（无新增文件）", targetDir),
+		})
+		out.Summary = fmt.Sprintf("已扫描「%s」（无新增文件）", targetDir)
 		return out, nil
 	}
 
@@ -224,16 +564,21 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 	scopeDir := targetDir
 	if len(newDirs) == 1 && len(newMediaFiles) == 0 {
 		scopeDir = normalizeVirtualDir(newDirs[0].Path)
-	} else if req.AutoOrganize && caps.CanWrite && len(newMediaFiles) > 0 {
-		// Group newly landed loose video/subtitle files into a dedicated title folder without touching older files.
-		firstVid := newMediaFiles[0].Name
+	} else if req.AutoOrganize && caps.CanWrite && (len(newMediaFiles) > 0 || len(newDirs) > 1) {
+		firstHintName := ""
 		for _, mf := range newMediaFiles {
 			if sub.IsVideoFileName(mf.Name) {
-				firstVid = mf.Name
+				firstHintName = mf.Name
 				break
 			}
 		}
-		if folder := deriveOrganizeFolderName(req.TitleHint, firstVid); folder != "" {
+		if firstHintName == "" && len(newMediaFiles) > 0 {
+			firstHintName = newMediaFiles[0].Name
+		}
+		if firstHintName == "" && len(newDirs) > 0 {
+			firstHintName = newDirs[0].Name
+		}
+		if folder := deriveOrganizeFolderName(req.TitleHint, firstHintName); folder != "" {
 			destDir := normalizeVirtualDir(path.Join(targetDir, folder))
 			_ = drv.Mkdir(ctx, destDir)
 			existingDest := make(map[string]bool)
@@ -253,12 +598,33 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 					log.Printf("[postprocess] move skipped (%s -> %s): %v", srcPath, destDir, merr)
 				}
 			}
-			if out.MovedCount > 0 || existingDest[strings.ToLower(cleanChildName(firstVid))] {
+			if len(newMediaFiles) == 0 && len(newDirs) > 1 {
+				for _, nd := range newDirs {
+					srcPath := normalizeVirtualDir(nd.Path)
+					if srcPath == destDir || existingDest[strings.ToLower(cleanChildName(nd.Name))] {
+						continue
+					}
+					if merr := drv.Move(ctx, srcPath, destDir); merr == nil {
+						out.MovedCount++
+					}
+				}
+			}
+			if out.MovedCount > 0 || (firstHintName != "" && existingDest[strings.ToLower(cleanChildName(firstHintName))]) {
 				scopeDir = destDir
 			}
 		}
 	}
 	out.ScopeDir = scopeDir
+	if out.MovedCount > 0 {
+		emit(CloudPostProgressEvent{
+			Phase:      "organizing",
+			Stage:      fmt.Sprintf("已归档 %d 项至「%s」，准备标准化命名", out.MovedCount, scopeDir),
+			Progress:   orgStartPct + 14,
+			ScopeDir:   scopeDir,
+			MovedCount: out.MovedCount,
+			LogLine:    fmt.Sprintf("已归档 %d 项至 %s", out.MovedCount, scopeDir),
+		})
+	}
 
 	// Standardized rename inside the dedicated scope directory (never rename unrelated files in targetDir).
 	if req.AutoOrganize && caps.CanWrite && scopeDir != targetDir {
@@ -302,6 +668,30 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		}
 	}
 
+	orgDetail := "目录已规整"
+	if out.MovedCount > 0 && out.RenamedCount > 0 {
+		orgDetail = fmt.Sprintf("归档 %d · 命名 %d", out.MovedCount, out.RenamedCount)
+	} else if out.MovedCount > 0 {
+		orgDetail = fmt.Sprintf("归档 %d 项", out.MovedCount)
+	} else if out.RenamedCount > 0 {
+		orgDetail = fmt.Sprintf("命名 %d 项", out.RenamedCount)
+	} else if !req.AutoOrganize {
+		orgDetail = "未开启"
+	}
+	emit(CloudPostProgressEvent{
+		Phase:          "scraping",
+		Stage:          "正在检查工作流与执行元数据刮削",
+		Progress:       orgDonePct,
+		ScopeDir:       scopeDir,
+		MovedCount:     out.MovedCount,
+		RenamedCount:   out.RenamedCount,
+		OrganizeDone:   true,
+		OrganizeDetail: orgDetail,
+		ScrapeStatus:   "active",
+		ScrapeDetail:   "准备中",
+		LogLine:        fmt.Sprintf("整理完成：%s", orgDetail),
+	})
+
 	// Trigger matching enabled pipelines covering this cloud storage/path.
 	coveredByScrapePipeline := false
 	if s.Runner != nil {
@@ -328,8 +718,22 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		}
 	}
 
-	// Direct in-cloud metadata scrape when requested and no covering scrape pipeline was triggered.
-	if req.AutoScrape && caps.CanWrite && !coveredByScrapePipeline && scopeDir != targetDir {
+	scrapeStatus := "skipped"
+	scrapeDetail := "未开启"
+	if len(out.TriggeredPipelines) > 0 && coveredByScrapePipeline {
+		scrapeStatus = "done"
+		scrapeDetail = fmt.Sprintf("已联动 %s", strings.Join(out.TriggeredPipelines, "、"))
+		emit(CloudPostProgressEvent{
+			Phase:              "scraping",
+			Stage:              "已联动关联工作流执行刮削",
+			Progress:           scrapeStartPct + 16,
+			ScopeDir:           scopeDir,
+			TriggeredPipelines: out.TriggeredPipelines,
+			ScrapeStatus:       "done",
+			ScrapeDetail:       scrapeDetail,
+			LogLine:            scrapeDetail,
+		})
+	} else if req.AutoScrape && caps.CanWrite && scopeDir != targetDir {
 		scrapeEnabled := false
 		scrapeCfg := map[string]any{}
 		if plugs, perr := s.DB.ListPlugins(); perr == nil {
@@ -344,13 +748,48 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 			}
 		}
 		if scrapeEnabled {
+			emit(CloudPostProgressEvent{
+				Phase:        "scraping",
+				Stage:        "正在刮削海报与 NFO 元数据",
+				Progress:     scrapeStartPct,
+				ScopeDir:     scopeDir,
+				ScrapeStatus: "active",
+				ScrapeDetail: "刮削中",
+				LogLine:      "开始刮削元数据...",
+			})
 			sys, _ := s.DB.GetSystemSettings()
-			okCnt, _, failCnt := engine.RunMetadataScrape(ctx, s.DB, drv, scopeDir, drv, scopeDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, nil)
+			okCnt, skipCnt, failCnt := engine.RunMetadataScrape(ctx, s.DB, drv, scopeDir, drv, scopeDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, func(level, msg string) {
+				if strings.TrimSpace(msg) != "" {
+					emit(CloudPostProgressEvent{
+						Phase:        "scraping",
+						Stage:        "正在刮削海报与 NFO 元数据",
+						Progress:     scrapeStartPct + 12,
+						ScopeDir:     scopeDir,
+						ScrapeStatus: "active",
+						ScrapeDetail: "刮削中",
+						LogLine:      msg,
+					})
+				}
+			})
 			out.ScrapedCount = okCnt
+			scrapeStatus = "done"
+			if okCnt > 0 {
+				scrapeDetail = fmt.Sprintf("已刮削 %d 部", okCnt)
+			} else if skipCnt > 0 {
+				scrapeDetail = fmt.Sprintf("已跳过 %d 项", skipCnt)
+			} else if failCnt > 0 {
+				scrapeDetail = fmt.Sprintf("失败 %d 项", failCnt)
+			} else {
+				scrapeDetail = "已完成"
+			}
 			if failCnt > 0 {
 				log.Printf("[postprocess] cloud scrape finished with %d failures in %s", failCnt, scopeDir)
 			}
+		} else {
+			scrapeDetail = "刮削插件未启用"
 		}
+	} else if req.AutoScrape && scopeDir == targetDir {
+		scrapeDetail = "未生成独立目录，已跳过原地刮削"
 	}
 
 	s.invalidateFSListCache(req.StorageID)
@@ -380,6 +819,23 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 		label = "秒传后处理"
 	}
 	_, _ = s.DB.AppendLog("", "cloud_postprocess", label, "info", out.Summary)
+
+	emit(CloudPostProgressEvent{
+		Phase:              "done",
+		Stage:              "已完成整理与刮削",
+		Progress:           100,
+		ScopeDir:           scopeDir,
+		MovedCount:         out.MovedCount,
+		RenamedCount:       out.RenamedCount,
+		ScrapedCount:       out.ScrapedCount,
+		TriggeredPipelines: out.TriggeredPipelines,
+		OrganizeDone:       true,
+		OrganizeDetail:     orgDetail,
+		ScrapeStatus:       scrapeStatus,
+		ScrapeDetail:       scrapeDetail,
+		Summary:            out.Summary,
+		LogLine:            out.Summary,
+	})
 	return out, nil
 }
 
@@ -398,6 +854,136 @@ func (s *Server) startPostProcTask(fn func(context.Context)) {
 		defer rcancel()
 		fn(runCtx)
 	}()
+}
+
+func (s *Server) applyPostProgressEvent(jobID string, ev CloudPostProgressEvent) {
+	s.updateCloudPostTracker(jobID, func(p *CloudPostProgress) {
+		if ev.ScopeDir != "" {
+			p.ScopeDir = ev.ScopeDir
+		}
+		if ev.Progress > p.Progress {
+			p.Progress = ev.Progress
+		}
+		if ev.Stage != "" {
+			p.Stage = ev.Stage
+		}
+		if ev.MovedCount > 0 {
+			p.MovedCount = ev.MovedCount
+		}
+		if ev.RenamedCount > 0 {
+			p.RenamedCount = ev.RenamedCount
+		}
+		if ev.ScrapedCount > 0 {
+			p.ScrapedCount = ev.ScrapedCount
+		}
+		if len(ev.TriggeredPipelines) > 0 {
+			p.TriggeredPipelines = append([]string(nil), ev.TriggeredPipelines...)
+		}
+		if ev.OrganizeDone {
+			setStepState(p.Steps, "organize", "done", ev.OrganizeDetail)
+		} else if ev.Phase == "organizing" {
+			setStepState(p.Steps, "organize", "active", "处理中")
+		}
+		if ev.ScrapeStatus != "" {
+			setStepState(p.Steps, "scrape", ev.ScrapeStatus, ev.ScrapeDetail)
+		}
+		if ev.Phase == "done" {
+			p.Status = "completed"
+			p.Progress = 100
+			p.Summary = ev.Summary
+		} else if ev.Phase == "scraping" {
+			p.Status = "scraping"
+		} else if ev.Phase == "organizing" {
+			p.Status = "organizing"
+		}
+		if ev.LogLine != "" {
+			appendPostLog(p, ev.LogLine)
+		}
+	})
+}
+
+func (s *Server) startTrackedSharePostProcess(req CloudLandingRequest, savedCount int) string {
+	targetDir := normalizeVirtualDir(req.TargetDir)
+	title := strings.TrimSpace(req.TitleHint)
+	if title == "" {
+		title = "分享转存资源"
+	}
+	jobID := ""
+	if s.DB != nil {
+		if rec, err := s.DB.CreateCloudOfflinePostJob(store.CloudOfflinePostJob{
+			StorageID:    req.StorageID,
+			RemoteTaskID: "share_save",
+			Title:        title,
+			TargetDir:    targetDir,
+			PreFiles:     req.PreSnapshot,
+			AutoOrganize: req.AutoOrganize,
+			AutoScrape:   req.AutoScrape,
+			Status:       "organizing",
+			Progress:     25,
+		}); err == nil {
+			jobID = rec.ID
+		}
+	}
+	if jobID == "" {
+		jobID = fmt.Sprintf("sp_%d", time.Now().UnixNano())
+	}
+	steps := []CloudPostStep{
+		{Key: "transfer", Label: "转存至网盘", Status: "done", Detail: fmt.Sprintf("已转存 %d 项", savedCount)},
+		{Key: "organize", Label: "归档并重命名", Status: "active", Detail: "等待扫描"},
+		{Key: "scrape", Label: "元数据刮削", Status: "pending"},
+	}
+	if !req.AutoOrganize {
+		setStepState(steps, "organize", "skipped", "未开启")
+	}
+	if !req.AutoScrape {
+		setStepState(steps, "scrape", "skipped", "未开启")
+	}
+	s.initCloudPostTracker(CloudPostProgress{
+		ID:          jobID,
+		Kind:        "share_save",
+		StorageID:   req.StorageID,
+		StorageName: s.storageNameByID(req.StorageID),
+		Title:       title,
+		TargetDir:   targetDir,
+		ScopeDir:    targetDir,
+		Status:      "organizing",
+		Stage:       fmt.Sprintf("已转存 %d 项至「%s」，正在整理", savedCount, targetDir),
+		Progress:    25,
+		SavedCount:  savedCount,
+		Steps:       steps,
+		Logs:        []string{fmt.Sprintf("已转存 %d 项至 %s", savedCount, targetDir)},
+	})
+	req.OnProgress = func(ev CloudPostProgressEvent) {
+		s.applyPostProgressEvent(jobID, ev)
+	}
+	s.startPostProcTask(func(bgCtx context.Context) {
+		sum, err := s.runCloudPostProcess(bgCtx, req)
+		if err != nil {
+			errMsg := store.SanitizeURLSecrets(err.Error())
+			log.Printf("[postprocess] share async error (%s %s): %v", req.StorageID, targetDir, err)
+			s.updateCloudPostTracker(jobID, func(p *CloudPostProgress) {
+				p.Status = "failed"
+				p.Stage = "整理或刮削失败"
+				p.Error = errMsg
+				for i := range p.Steps {
+					if p.Steps[i].Status == "active" {
+						p.Steps[i].Status = "error"
+						p.Steps[i].Detail = "失败"
+					}
+				}
+				appendPostLog(p, "失败："+errMsg)
+			})
+			if s.DB != nil {
+				_ = s.DB.UpdateCloudOfflinePostJob(jobID, "failed", 100, errMsg, "")
+				_, _ = s.DB.AppendLog("", "cloud_postprocess", "网盘自动整理刮削", "warn", fmt.Sprintf("后处理失败（%s）：%s", targetDir, errMsg))
+			}
+			return
+		}
+		if s.DB != nil {
+			_ = s.DB.UpdateCloudOfflinePostJob(jobID, "completed", 100, "", sum.Summary)
+		}
+	})
+	return jobID
 }
 
 func (s *Server) triggerCloudPostProcessAsync(req CloudLandingRequest) {
@@ -422,6 +1008,208 @@ func lockCloudPostJob(id string) func() {
 	}
 }
 
+func (s *Server) ensureOfflineTracker(job store.CloudOfflinePostJob) {
+	s.postTrackMu.RLock()
+	_, ok := s.postTrackers[job.ID]
+	s.postTrackMu.RUnlock()
+	if ok {
+		return
+	}
+	s.initCloudPostTracker(buildCloudPostProgressFromDB(job, s.storageNameByID(job.StorageID)))
+}
+
+func (s *Server) runOfflineOrganizeAndScrape(ctx context.Context, job store.CloudOfflinePostJob) {
+	s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+		p.Status = "organizing"
+		p.DownloadProgress = 100
+		if p.Progress < 72 {
+			p.Progress = 72
+		}
+		p.Stage = "离线已完成，正在整理归档"
+		setStepState(p.Steps, "download", "done", "已完成")
+		if job.AutoOrganize {
+			setStepState(p.Steps, "organize", "active", "处理中")
+		}
+		appendPostLog(p, "离线下载完成，开始自动整理刮削")
+	})
+	sum, perr := s.runCloudPostProcess(ctx, CloudLandingRequest{
+		StorageID:    job.StorageID,
+		TargetDir:    job.TargetDir,
+		TitleHint:    job.Title,
+		PreSnapshot:  job.PreFiles,
+		SourceKind:   "offline_done",
+		AutoOrganize: job.AutoOrganize,
+		AutoScrape:   job.AutoScrape,
+		OnProgress: func(ev CloudPostProgressEvent) {
+			s.applyPostProgressEvent(job.ID, ev)
+		},
+	})
+	if perr != nil {
+		errMsg := store.SanitizeURLSecrets(perr.Error())
+		_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", 99, errMsg, "")
+		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+			p.Status = "failed"
+			p.Stage = "整理或刮削失败"
+			p.Error = errMsg
+			for i := range p.Steps {
+				if p.Steps[i].Status == "active" {
+					p.Steps[i].Status = "error"
+					p.Steps[i].Detail = "失败"
+				}
+			}
+			appendPostLog(p, "失败："+errMsg)
+		})
+		return
+	}
+	_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "completed", 100, "", sum.Summary)
+	sys, _ := s.DB.GetSystemSettings()
+	notify.SendAsync(notify.Config{
+		WebhookURL: sys.NotifyWebhookURL,
+		MuseURL:    sys.NotifyMuseURL,
+		MuseChatID: sys.NotifyMuseChatID,
+		TGBotToken: sys.NotifyTGBotToken,
+		TGChatID:   sys.NotifyTGChatID,
+		ProxyURL:   sys.ProxyURL,
+	}, notify.Event{
+		Type:  "offline_postprocess_done",
+		Title: "离线下载已完成并自动整理",
+		Items: []string{sum.Summary},
+	})
+}
+
+func (s *Server) pollSingleCloudOfflinePostJob(ctx context.Context, jobID string, asyncOrganize bool) {
+	if s.DB == nil || jobID == "" {
+		return
+	}
+	unlock := lockCloudPostJob(jobID)
+	defer unlock()
+	job, gerr := s.DB.GetCloudOfflinePostJob(jobID)
+	if gerr != nil || job.RemoteTaskID == "" || job.RemoteTaskID == "share_save" {
+		return
+	}
+	if job.Status != "pending" && job.Status != "running" {
+		return
+	}
+	s.ensureOfflineTracker(job)
+
+	drv, derr := s.openDriverByID(job.StorageID)
+	if derr != nil {
+		return
+	}
+	od, ok := drv.(storage.OfflineDriver)
+	if !ok {
+		const msg = "存储驱动不支持离线查询"
+		_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", job.Progress, msg, "")
+		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+			p.Status = "failed"
+			p.Stage = "离线查询失败"
+			p.Error = msg
+			setStepState(p.Steps, "download", "error", "不支持")
+		})
+		return
+	}
+	tk, terr := od.GetOfflineTask(ctx, job.RemoteTaskID)
+	if terr != nil {
+		if list, _, lerr := od.ListOfflineTasks(ctx, 1, 50); lerr == nil {
+			for _, it := range list {
+				if it.TaskID == job.RemoteTaskID {
+					tk = it
+					terr = nil
+					break
+				}
+			}
+		}
+	}
+	if terr != nil {
+		return
+	}
+	if tk.Status == "failed" || tk.Status == "deleted" {
+		reason := store.SanitizeURLSecrets(tk.ErrorMsg)
+		if reason == "" {
+			reason = "云盘离线任务已失败或被移除"
+		}
+		_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", tk.Progress, reason, "")
+		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+			p.Status = "failed"
+			p.Stage = "离线下载失败"
+			p.Error = reason
+			setStepState(p.Steps, "download", "error", "失败")
+			appendPostLog(p, "离线失败："+reason)
+		})
+		_, _ = s.DB.AppendLog("", "cloud_postprocess", "离线完成后处理", "warn", fmt.Sprintf("离线任务「%s」失败：%s", job.Title, reason))
+		return
+	}
+	if tk.Status != "completed" {
+		dlPct := tk.Progress
+		if dlPct < 0 {
+			dlPct = 0
+		} else if dlPct > 100 {
+			dlPct = 100
+		}
+		_ = s.DB.UpdateCloudOfflinePostJob(job.ID, tk.Status, dlPct, store.SanitizeURLSecrets(tk.ErrorMsg), "")
+		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+			p.Status = "downloading"
+			p.DownloadProgress = dlPct
+			p.Progress = 5 + int(float64(dlPct)*0.65)
+			p.Stage = fmt.Sprintf("正在离线下载 (%d%%)", dlPct)
+			setStepState(p.Steps, "download", "active", fmt.Sprintf("%d%%", dlPct))
+		})
+		return
+	}
+
+	// Remote download completed: verify new entries appeared before organizing & scraping.
+	entries, lerr := drv.List(ctx, normalizeVirtualDir(job.TargetDir))
+	if lerr != nil {
+		return
+	}
+	preSet := make(map[string]bool, len(job.PreFiles))
+	for _, n := range job.PreFiles {
+		preSet[cleanChildName(n)] = true
+	}
+	hasNew := false
+	for _, e := range entries {
+		if !preSet[cleanChildName(e.Name)] {
+			hasNew = true
+			break
+		}
+	}
+	if !hasNew {
+		const gracePrefix = "等待目录对账|"
+		if strings.HasPrefix(job.LastError, gracePrefix) {
+			if sinceT, perr := time.Parse(time.RFC3339, strings.TrimPrefix(job.LastError, gracePrefix)); perr == nil && time.Since(sinceT) > 10*time.Minute {
+				const timeoutMsg = "离线完成但超过 10 分钟未在目标目录发现新文件"
+				_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", 99, timeoutMsg, "")
+				s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+					p.Status = "failed"
+					p.Stage = "等待文件落盘超时"
+					p.Error = timeoutMsg
+					setStepState(p.Steps, "download", "error", "超时")
+				})
+				return
+			}
+			return
+		}
+		_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "running", 99, gracePrefix+time.Now().UTC().Format(time.RFC3339), "")
+		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
+			p.Status = "downloading"
+			p.DownloadProgress = 100
+			p.Progress = 70
+			p.Stage = "离线已完成，等待目录同步..."
+			setStepState(p.Steps, "download", "done", "等待同步")
+		})
+		return
+	}
+
+	_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "organizing", 72, "", "")
+	if asyncOrganize {
+		s.startPostProcTask(func(bgCtx context.Context) {
+			s.runOfflineOrganizeAndScrape(bgCtx, job)
+		})
+		return
+	}
+	s.runOfflineOrganizeAndScrape(ctx, job)
+}
+
 // PollCloudOfflinePostJobs checks standalone cloud offline jobs and triggers organize+scrape upon completion.
 func (s *Server) PollCloudOfflinePostJobs(ctx context.Context) {
 	if s.DB == nil {
@@ -435,109 +1223,7 @@ func (s *Server) PollCloudOfflinePostJobs(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		unlock := lockCloudPostJob(snap.ID)
-		func() {
-			defer unlock()
-			job, gerr := s.DB.GetCloudOfflinePostJob(snap.ID)
-			if gerr != nil || (job.Status != "pending" && job.Status != "running" && job.Status != "organizing") {
-				return
-			}
-			drv, derr := s.openDriverByID(job.StorageID)
-			if derr != nil {
-				return
-			}
-			od, ok := drv.(storage.OfflineDriver)
-			if !ok {
-				_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", job.Progress, "存储驱动不支持离线查询", "")
-				return
-			}
-			tk, terr := od.GetOfflineTask(ctx, job.RemoteTaskID)
-			if terr != nil {
-				if list, _, lerr := od.ListOfflineTasks(ctx, 1, 50); lerr == nil {
-					for _, it := range list {
-						if it.TaskID == job.RemoteTaskID {
-							tk = it
-							terr = nil
-							break
-						}
-					}
-				}
-			}
-			if terr != nil {
-				return
-			}
-			if tk.Status == "failed" || tk.Status == "deleted" {
-				reason := store.SanitizeURLSecrets(tk.ErrorMsg)
-				if reason == "" {
-					reason = "云盘离线任务已失败或被移除"
-				}
-				_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", tk.Progress, reason, "")
-				_, _ = s.DB.AppendLog("", "cloud_postprocess", "离线完成后处理", "warn", fmt.Sprintf("离线任务「%s」失败：%s", job.Title, reason))
-				return
-			}
-			if tk.Status != "completed" {
-				_ = s.DB.UpdateCloudOfflinePostJob(job.ID, tk.Status, tk.Progress, store.SanitizeURLSecrets(tk.ErrorMsg), "")
-				return
-			}
-
-			// Remote download completed: verify new entries appeared before organizing & scraping.
-			entries, lerr := drv.List(ctx, normalizeVirtualDir(job.TargetDir))
-			if lerr != nil {
-				return
-			}
-			preSet := make(map[string]bool, len(job.PreFiles))
-			for _, n := range job.PreFiles {
-				preSet[cleanChildName(n)] = true
-			}
-			hasNew := false
-			for _, e := range entries {
-				if !preSet[cleanChildName(e.Name)] {
-					hasNew = true
-					break
-				}
-			}
-			if !hasNew {
-				const gracePrefix = "等待目录对账|"
-				if strings.HasPrefix(job.LastError, gracePrefix) {
-					if sinceT, perr := time.Parse(time.RFC3339, strings.TrimPrefix(job.LastError, gracePrefix)); perr == nil && time.Since(sinceT) > 10*time.Minute {
-						_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", 99, "离线完成但超过 10 分钟未在目标目录发现新文件", "")
-						return
-					}
-					return
-				}
-				_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "running", 99, gracePrefix+time.Now().UTC().Format(time.RFC3339), "")
-				return
-			}
-
-			_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "organizing", 99, "", "")
-			sum, perr := s.runCloudPostProcess(ctx, CloudLandingRequest{
-				StorageID:    job.StorageID,
-				TargetDir:    job.TargetDir,
-				TitleHint:    job.Title,
-				PreSnapshot:  job.PreFiles,
-				SourceKind:   "offline_done",
-				AutoOrganize: job.AutoOrganize,
-				AutoScrape:   job.AutoScrape,
-			})
-			if perr != nil {
-				_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "failed", 99, store.SanitizeURLSecrets(perr.Error()), "")
-				return
-			}
-			_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "completed", 100, "", sum.Summary)
-			sys, _ := s.DB.GetSystemSettings()
-			notify.SendAsync(notify.Config{
-				WebhookURL: sys.NotifyWebhookURL,
-				MuseURL:    sys.NotifyMuseURL,
-				MuseChatID: sys.NotifyMuseChatID,
-				TGBotToken: sys.NotifyTGBotToken,
-				TGChatID:   sys.NotifyTGChatID,
-				ProxyURL:   sys.ProxyURL,
-			}, notify.Event{
-				Type:  "offline_postprocess_done",
-				Title: "离线下载已完成并自动整理",
-				Items: []string{sum.Summary},
-			})
-		}()
+		s.pollSingleCloudOfflinePostJob(ctx, snap.ID, false)
 	}
 }
 
@@ -547,4 +1233,50 @@ func (s *Server) handleStorageOfflinePostJobs(w http.ResponseWriter, r *http.Req
 	}
 	list, err := s.DB.ListCloudOfflinePostJobsByStorage(storageID, 30)
 	writeResult(w, list, err)
+}
+
+func (s *Server) handleStoragePostJobsList(w http.ResponseWriter, r *http.Request, storageID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	jobs, err := s.DB.ListCloudOfflinePostJobsByStorage(storageID, 30)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	out := make([]*CloudPostProgress, 0, len(jobs))
+	for _, j := range jobs {
+		if prog, perr := s.getCloudPostProgress(storageID, j.ID); perr == nil && prog != nil {
+			out = append(out, prog)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleStoragePostJobDetail(w http.ResponseWriter, r *http.Request, storageID, jobID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if r.URL.Query().Get("refresh") == "1" {
+		shouldPoll := false
+		s.postTrackMu.Lock()
+		if s.postRefreshAt == nil {
+			s.postRefreshAt = make(map[string]time.Time)
+		}
+		last := s.postRefreshAt[jobID]
+		if time.Since(last) >= cloudPostRefreshMinWait {
+			s.postRefreshAt[jobID] = time.Now()
+			shouldPoll = true
+		}
+		s.postTrackMu.Unlock()
+		if shouldPoll {
+			s.pollSingleCloudOfflinePostJob(r.Context(), jobID, true)
+		}
+	}
+	prog, err := s.getCloudPostProgress(storageID, jobID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到后处理进度记录"})
+		return
+	}
+	writeJSON(w, http.StatusOK, prog)
 }

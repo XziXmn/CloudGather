@@ -8,6 +8,7 @@ import {
   IconWarning,
 } from '@/components/icons/AppIcons'
 import { KButton, KTabs } from '@/components/kit/KitPrimitives'
+import { CloudPostProgressDialog, type ActiveCloudPostJob } from '@/components/CloudPostProgressDialog'
 import {
   api,
   type DefaultSubscribeConfig,
@@ -104,15 +105,9 @@ export function SubSearchWorkspace({
   const [sortOrder, setSortOrder] = useState<ResourceSort>('default')
   const [viewMode, setViewMode] = useState<ResourceView>('card')
   const [targetStorageId, setTargetStorageId] = useState(defaultStorageId)
-  const [targetDstPath, setTargetDstPath] = useState(
-    defaultConfigs['movie']?.primaryDstPath || defaultConfigs['tv']?.primaryDstPath || '/电影/',
-  )
-  const dstPathTouchedRef = useRef(false)
-  useEffect(() => {
-    if (dstPathTouchedRef.current) return
-    const next = defaultConfigs['movie']?.primaryDstPath || defaultConfigs['tv']?.primaryDstPath
-    if (next) setTargetDstPath(next)
-  }, [defaultConfigs])
+  const [targetDstPath, setTargetDstPath] = useState('/分享')
+  const [activePostJob, setActivePostJob] = useState<ActiveCloudPostJob | null>(null)
+  const [postDialogOpen, setPostDialogOpen] = useState(false)
   const [actingResKey, setActingResKey] = useState<string | null>(null)
   const [doneResKeys, setDoneResKeys] = useState<Set<string>>(new Set())
   const resAbortRef = useRef<AbortController | null>(null)
@@ -634,7 +629,19 @@ export function SubSearchWorkspace({
         const res = await api.quickSaveShare(sid, { url: activeCand.url, passCode: activeCand.passCode, dstDirRel: dst, title: activeCand.title })
         if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
-        toast.success(`已转存 ${res.savedCount} 个文件至 ${res.dstDir}${res.postProcessQueued ? '，已联动后台整理刮削' : ''}`)
+        if (res.postJobId) {
+          setActivePostJob({
+            storageId: sid,
+            storageName: targetInfo.storage.name,
+            jobId: res.postJobId,
+            kind: 'share_save',
+            title: activeCand.title,
+            targetDir: res.dstDir || dst,
+          })
+          setPostDialogOpen(true)
+        } else {
+          toast.success(`已转存 ${res.savedCount} 个文件至 ${res.dstDir}${res.postProcessQueued ? '，已联动后台整理刮削' : ''}`)
+        }
       } else if (activeCand.kind === 'rapid') {
         const res = await api.importRapidFiles(sid, { dstDirRel: dst, manifest: activeCand.url })
         if (!mountedRef.current) return
@@ -650,7 +657,7 @@ export function SubSearchWorkspace({
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 180)
-        await api.addStorageOffline(sid, {
+        const offRes = await api.addStorageOffline(sid, {
           url: activeCand.url,
           dstDirRel: dst,
           newName: !safeName || safeName === '.' || safeName === '..' ? undefined : safeName,
@@ -658,7 +665,19 @@ export function SubSearchWorkspace({
         })
         if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
-        toast.success('已投递至云盘离线，下载完成后将自动整理刮削')
+        if (offRes?.postJobId) {
+          setActivePostJob({
+            storageId: sid,
+            storageName: targetInfo.storage.name,
+            jobId: offRes.postJobId,
+            kind: 'offline',
+            title: activeCand.title,
+            targetDir: offRes.dstDir || dst,
+          })
+          setPostDialogOpen(true)
+        } else {
+          toast.success('已投递至云盘离线，下载完成后将自动整理刮削')
+        }
       }
     } catch (e: any) {
       if (mountedRef.current) toast.error(`操作失败：${e?.message || '未知错误'}`)
@@ -798,6 +817,16 @@ export function SubSearchWorkspace({
           </div>
         ) : (
           <div className="flex items-center gap-2">
+            {activePostJob && !postDialogOpen && (
+              <KButton
+                variant="outline"
+                size="sm"
+                className="h-8 rounded-lg px-2.5"
+                onClick={() => setPostDialogOpen(true)}
+              >
+                整理进度
+              </KButton>
+            )}
             <KButton
               variant="outline"
               size="sm"
@@ -887,10 +916,7 @@ export function SubSearchWorkspace({
           targetStorageId={targetStorageId}
           setTargetStorageId={setTargetStorageId}
           targetDstPath={targetDstPath}
-          onTargetDstPathChange={v => {
-            dstPathTouchedRef.current = true
-            setTargetDstPath(v)
-          }}
+          onTargetDstPathChange={setTargetDstPath}
           activeKw={activeKw}
           resSearching={resSearching}
           resSearched={resSearched}
@@ -936,6 +962,12 @@ export function SubSearchWorkspace({
           onUnlockResource={(c, key) => void handleUnlockOnly(c, key)}
         />
       )}
+
+      <CloudPostProgressDialog
+        open={postDialogOpen}
+        onOpenChange={setPostDialogOpen}
+        job={activePostJob}
+      />
     </div>
   )
 }

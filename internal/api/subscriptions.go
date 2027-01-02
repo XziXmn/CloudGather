@@ -820,7 +820,7 @@ func (s *Server) registerSubscriptionBusOps() {
 			}
 			res, err := s.execStorageShareSave(ctx, in)
 			if err == nil {
-				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘转存", fmt.Sprintf("定向转存了 %d 个分享文件至「%s」", res.SavedCount, in.DstDirRel), "storage.share_save", nil)
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘转存", fmt.Sprintf("定向转存了 %d 个分享文件至「%s」", res.SavedCount, res.DstDir), "storage.share_save", nil)
 			}
 			return res, err
 		},
@@ -836,7 +836,7 @@ func (s *Server) registerSubscriptionBusOps() {
 			}
 			res, err := s.execStorageShareQuickSave(ctx, in)
 			if err == nil {
-				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘转存", fmt.Sprintf("一键转存了 %d 个分享文件至「%s」", res.SavedCount, in.DstDirRel), "storage.share_quick_save", nil)
+				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "云盘转存", fmt.Sprintf("一键转存了 %d 个分享文件至「%s」", res.SavedCount, res.DstDir), "storage.share_quick_save", nil)
 			}
 			return res, err
 		},
@@ -1486,19 +1486,30 @@ func (s *Server) execStorageShareList(ctx context.Context, req shareListReq) (st
 }
 
 type shareSaveReq struct {
-	StorageID string   `json:"storageId"`
-	URL       string   `json:"url"`
-	PassCode  string   `json:"passCode"`
-	FileIDs   []string `json:"fileIds"`
-	DstDirRel string   `json:"dstDirRel"`
+	StorageID    string   `json:"storageId"`
+	URL          string   `json:"url"`
+	PassCode     string   `json:"passCode"`
+	FileIDs      []string `json:"fileIds"`
+	DstDirRel    string   `json:"dstDirRel"`
+	Title        string   `json:"title,omitempty"`
+	AutoOrganize *bool    `json:"autoOrganize,omitempty"`
+	AutoScrape   *bool    `json:"autoScrape,omitempty"`
 }
 
-func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (storage.ShareSaveResult, error) {
+type shareSaveResult struct {
+	storage.ShareSaveResult
+	DstDir            string `json:"dstDir"`
+	PostJobID         string `json:"postJobId,omitempty"`
+	PostProcessQueued bool   `json:"postProcessQueued,omitempty"`
+	PostProcessNote   string `json:"postProcessNote,omitempty"`
+}
+
+func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (shareSaveResult, error) {
 	if strings.TrimSpace(req.StorageID) == "" || strings.TrimSpace(req.URL) == "" {
-		return storage.ShareSaveResult{}, fmt.Errorf("storageId 和 url 不能为空")
+		return shareSaveResult{}, fmt.Errorf("storageId 和 url 不能为空")
 	}
 	if len(req.FileIDs) == 0 {
-		return storage.ShareSaveResult{}, fmt.Errorf("fileIds 不能为空")
+		return shareSaveResult{}, fmt.Errorf("fileIds 不能为空")
 	}
 	dedup := make([]string, 0, len(req.FileIDs))
 	seen := make(map[string]bool, len(req.FileIDs))
@@ -1511,35 +1522,72 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (st
 		dedup = append(dedup, fid)
 	}
 	if len(dedup) == 0 {
-		return storage.ShareSaveResult{}, fmt.Errorf("fileIds 不能为空")
+		return shareSaveResult{}, fmt.Errorf("fileIds 不能为空")
 	}
 	if len(dedup) > 500 {
-		return storage.ShareSaveResult{}, fmt.Errorf("单次批量转存最多支持 500 个文件（当前 %d 个）", len(dedup))
+		return shareSaveResult{}, fmt.Errorf("单次批量转存最多支持 500 个文件（当前 %d 个）", len(dedup))
 	}
 	req.FileIDs = dedup
 	if hasDotDotSegment(req.DstDirRel) {
-		return storage.ShareSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
+		return shareSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
+	dst := resolveManualCloudDstDir(req.DstDirRel)
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
-		return storage.ShareSaveResult{}, err
+		return shareSaveResult{}, err
 	}
 	sd, ok := drv.(storage.ShareDriver)
 	if !ok {
-		return storage.ShareSaveResult{}, storage.ErrNotSupported
+		return shareSaveResult{}, storage.ErrNotSupported
 	}
 	if !storage.CapabilitiesOf(drv).CanShare {
-		return storage.ShareSaveResult{}, storage.ErrShareChannelNotConfigured
+		return shareSaveResult{}, storage.ErrShareChannelNotConfigured
 	}
 	ref, err := sd.ParseShareURL(req.URL, req.PassCode)
 	if err != nil {
-		return storage.ShareSaveResult{}, err
+		return shareSaveResult{}, err
 	}
-	res, err := sd.SaveShare(ctx, ref, req.FileIDs, req.DstDirRel)
-	if err == nil {
-		s.invalidateFSListCache(req.StorageID)
+	if storage.CapabilitiesOf(drv).CanWrite {
+		_ = drv.Mkdir(ctx, dst)
 	}
-	return res, err
+	preSnap := s.snapshotDirChildNames(ctx, drv, dst)
+	res, err := sd.SaveShare(ctx, ref, req.FileIDs, dst)
+	if err != nil {
+		return shareSaveResult{}, err
+	}
+	s.invalidateFSListCache(req.StorageID)
+	savedCount := res.SavedCount
+	if savedCount <= 0 {
+		savedCount = len(req.FileIDs)
+	}
+	out := shareSaveResult{
+		ShareSaveResult: res,
+		DstDir:          dst,
+	}
+	autoOrg := true
+	if req.AutoOrganize != nil {
+		autoOrg = *req.AutoOrganize
+	}
+	autoScrape := true
+	if req.AutoScrape != nil {
+		autoScrape = *req.AutoScrape
+	}
+	if autoOrg || autoScrape {
+		if st, serr := s.DB.GetStorage(req.StorageID, false); serr == nil && !strings.EqualFold(st.DriverType, "local") {
+			out.PostJobID = s.startTrackedSharePostProcess(CloudLandingRequest{
+				StorageID:    req.StorageID,
+				TargetDir:    dst,
+				TitleHint:    strings.TrimSpace(req.Title),
+				PreSnapshot:  preSnap,
+				SourceKind:   "share_save",
+				AutoOrganize: autoOrg,
+				AutoScrape:   autoScrape,
+			}, savedCount)
+			out.PostProcessQueued = true
+			out.PostProcessNote = "已联动后台整理与刮削"
+		}
+	}
+	return out, nil
 }
 
 type shareQuickSaveReq struct {
@@ -1556,6 +1604,7 @@ type shareQuickSaveResult struct {
 	SavedCount        int    `json:"savedCount"`
 	TotalFound        int    `json:"totalFound"`
 	DstDir            string `json:"dstDir"`
+	PostJobID         string `json:"postJobId,omitempty"`
 	PostProcessQueued bool   `json:"postProcessQueued,omitempty"`
 	PostProcessNote   string `json:"postProcessNote,omitempty"`
 }
@@ -1570,13 +1619,10 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if sid == "" || rawURL == "" {
 		return shareQuickSaveResult{}, fmt.Errorf("storageId 和 url 不能为空")
 	}
-	dst := strings.TrimSpace(req.DstDirRel)
-	if dst == "" {
-		dst = "/"
-	}
-	if hasDotDotSegment(dst) {
+	if hasDotDotSegment(req.DstDirRel) {
 		return shareQuickSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
+	dst := resolveManualCloudDstDir(req.DstDirRel)
 	st, err := s.DB.GetStorage(sid, false)
 	if err != nil {
 		return shareQuickSaveResult{}, fmt.Errorf("目标存储不存在：%s", sid)
@@ -1625,6 +1671,9 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if len(picked) == 0 {
 		return shareQuickSaveResult{}, fmt.Errorf("该分享链接中未找到可转存的有效文件")
 	}
+	if storage.CapabilitiesOf(drv).CanWrite {
+		_ = drv.Mkdir(ctx, dst)
+	}
 	preSnap := s.snapshotDirChildNames(ctx, drv, dst)
 	saveRes, err := sd.SaveShare(ctx, ref, picked, dst)
 	if err != nil {
@@ -1649,7 +1698,7 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 		DstDir:     dst,
 	}
 	if autoOrg || autoScrape {
-		s.triggerCloudPostProcessAsync(CloudLandingRequest{
+		out.PostJobID = s.startTrackedSharePostProcess(CloudLandingRequest{
 			StorageID:    sid,
 			TargetDir:    dst,
 			TitleHint:    strings.TrimSpace(req.Title),
@@ -1657,7 +1706,7 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 			SourceKind:   "share_save",
 			AutoOrganize: autoOrg,
 			AutoScrape:   autoScrape,
-		})
+		}, savedCount)
 		out.PostProcessQueued = true
 		out.PostProcessNote = "已联动后台整理与刮削"
 	}
@@ -1677,6 +1726,7 @@ type offlineAddReq struct {
 
 type offlineAddResult struct {
 	storage.OfflineTask
+	DstDir          string `json:"dstDir,omitempty"`
 	PostJobID       string `json:"postJobId,omitempty"`
 	AutoPostProcess bool   `json:"autoPostProcess,omitempty"`
 	PostProcessNote string `json:"postProcessNote,omitempty"`
@@ -1713,6 +1763,7 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 	if hasDotDotSegment(req.DstDirRel) {
 		return offlineAddResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
+	dst := resolveManualCloudDstDir(req.DstDirRel)
 	if strings.TrimSpace(req.NewName) != "" {
 		if err := storage.ValidateSafeFilename(req.NewName); err != nil {
 			return offlineAddResult{}, err
@@ -1734,10 +1785,13 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 	if !ok || !storage.CapabilitiesOf(drv).CanOffline {
 		return offlineAddResult{}, storage.ErrNotSupported
 	}
-	preSnap := s.snapshotDirChildNames(ctx, drv, req.DstDirRel)
+	if storage.CapabilitiesOf(drv).CanWrite {
+		_ = drv.Mkdir(ctx, dst)
+	}
+	preSnap := s.snapshotDirChildNames(ctx, drv, dst)
 	task, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
 		URL:         req.URL,
-		DstDirRel:   req.DstDirRel,
+		DstDirRel:   dst,
 		NewName:     req.NewName,
 		FileIndexes: req.FileIndexes,
 	})
@@ -1745,7 +1799,7 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 		return offlineAddResult{}, err
 	}
 	s.invalidateFSListCache(req.StorageID)
-	out := offlineAddResult{OfflineTask: task}
+	out := offlineAddResult{OfflineTask: task, DstDir: dst}
 	autoOrg := true
 	if req.AutoOrganize != nil {
 		autoOrg = *req.AutoOrganize
@@ -1767,12 +1821,14 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 			RemoteTaskID: task.TaskID,
 			Title:        titleHint,
 			SourceURL:    store.SanitizeURLSecrets(req.URL),
-			TargetDir:    normalizeVirtualDir(req.DstDirRel),
+			TargetDir:    dst,
 			PreFiles:     preSnap,
 			AutoOrganize: autoOrg,
 			AutoScrape:   autoScrape,
 			Status:       "pending",
+			Progress:     5,
 		}); perr == nil {
+			s.initCloudPostTracker(buildCloudPostProgressFromDB(postJob, s.storageNameByID(req.StorageID)))
 			out.PostJobID = postJob.ID
 			out.AutoPostProcess = true
 			out.PostProcessNote = "下载完成后将自动在网盘整理与刮削"
@@ -2412,7 +2468,7 @@ func (s *Server) handleStorageShareSave(w http.ResponseWriter, r *http.Request, 
 	req.StorageID = storageID
 	res, err := s.execStorageShareSave(r.Context(), req)
 	if err == nil {
-		_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘转存", fmt.Sprintf("定向转存了 %d 个分享文件至「%s」", res.SavedCount, req.DstDirRel), "storage.share_save", nil)
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘转存", fmt.Sprintf("定向转存了 %d 个分享文件至「%s」", res.SavedCount, res.DstDir), "storage.share_save", nil)
 	}
 	writeResult(w, res, err)
 }
@@ -2428,7 +2484,7 @@ func (s *Server) handleStorageShareQuickSave(w http.ResponseWriter, r *http.Requ
 	req.StorageID = storageID
 	res, err := s.execStorageShareQuickSave(r.Context(), req)
 	if err == nil {
-		_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘转存", fmt.Sprintf("一键转存了 %d 个分享文件至「%s」", res.SavedCount, req.DstDirRel), "storage.share_quick_save", nil)
+		_, _ = s.DB.RecordAuditAndUndo("我", "human", "云盘转存", fmt.Sprintf("一键转存了 %d 个分享文件至「%s」", res.SavedCount, res.DstDir), "storage.share_quick_save", nil)
 	}
 	writeResult(w, res, err)
 }

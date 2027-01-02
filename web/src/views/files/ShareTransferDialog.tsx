@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { api, type StorageShareEntry } from '@/lib/api'
 import { cn, isVideoFilename } from '@/lib/utils'
 import { KButton, KCheckbox, KDialog, KInput } from '@/components/kit/KitPrimitives'
+import type { ActiveCloudPostJob } from '@/components/CloudPostProgressDialog'
 
 export function ShareTransferDialog({
   open,
@@ -11,6 +12,7 @@ export function ShareTransferDialog({
   storageName,
   pathSegs,
   onTransferred,
+  onPostJobStarted,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
@@ -18,7 +20,9 @@ export function ShareTransferDialog({
   storageName: string
   pathSegs: string[]
   onTransferred: () => void
+  onPostJobStarted?: (job: ActiveCloudPostJob) => void
 }) {
+  const effectiveDstDir = pathSegs.length === 0 ? '/分享' : '/' + pathSegs.join('/')
   const [shareUrl, setShareUrl] = useState('')
   const [sharePassCode, setSharePassCode] = useState('')
   const [shareParsedUrl, setShareParsedUrl] = useState('')
@@ -133,7 +137,7 @@ export function ShareTransferDialog({
       className="!w-[min(680px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
       footer={
         <>
-          <span className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground">转存至当前目录：/{pathSegs.join('/')}</span>
+          <span className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground">转存至：{effectiveDstDir}</span>
           <div className="flex items-center gap-2">
             <KButton variant="outline" disabled={shareWriting} onClick={() => closeModal()}>关闭</KButton>
             <KButton
@@ -150,6 +154,10 @@ export function ShareTransferDialog({
                 const sid = storageId
                 const reqId = ++reqRef.current
                 const tok = ++activeWriteTokRef.current
+                const firstPicked = shareEntries.find(e => shareSelected.has(e.fileId))
+                const titleHint = sharePathStack.length > 0
+                  ? sharePathStack[sharePathStack.length - 1].name
+                  : (firstPicked?.name || '分享转存资源')
                 writeCountRef.current += 1
                 setShareBusy(true)
                 setShareWriting(true)
@@ -158,13 +166,26 @@ export function ShareTransferDialog({
                     url: shareParsedUrl,
                     passCode: shareParsedPassCode || undefined,
                     fileIds: [...shareSelected],
-                    dstDirRel: '/' + pathSegs.join('/'),
+                    dstDirRel: effectiveDstDir,
+                    title: titleHint,
                   })
                   if (!mountedRef.current || storageIdRef.current !== sid || reqRef.current !== reqId) return
-                  toast.success(`已转存 ${res.savedCount ?? shareSelected.size} 项至当前目录`)
+                  const landedDir = res.dstDir || effectiveDstDir
                   setShareSelected(new Set())
                   closeModal(true)
                   onTransferred()
+                  if (res.postJobId && onPostJobStarted) {
+                    onPostJobStarted({
+                      storageId: sid,
+                      storageName,
+                      jobId: res.postJobId,
+                      kind: 'share_save',
+                      title: titleHint,
+                      targetDir: landedDir,
+                    })
+                  } else {
+                    toast.success(`已转存 ${res.savedCount ?? shareSelected.size} 项至 ${landedDir}`)
+                  }
                 } catch (e: any) {
                   if (mountedRef.current && storageIdRef.current === sid && reqRef.current === reqId) toast.error(`转存失败：${e.message}`)
                 } finally {

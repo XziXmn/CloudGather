@@ -2017,7 +2017,7 @@ func (d *DB) CreateCloudOfflinePostJob(j CloudOfflinePostJob) (CloudOfflinePostJ
 }
 
 func (d *DB) ListActiveCloudOfflinePostJobs() ([]CloudOfflinePostJob, error) {
-	rows, err := d.sql.Query(`SELECT `+cloudOfflinePostCols+` FROM cloud_offline_post_jobs WHERE status IN ('pending','running','organizing') ORDER BY updated_at ASC LIMIT 200`)
+	rows, err := d.sql.Query(`SELECT ` + cloudOfflinePostCols + ` FROM cloud_offline_post_jobs WHERE status IN ('pending','running','organizing') AND remote_task_id != '' AND remote_task_id != 'share_save' ORDER BY updated_at ASC LIMIT 200`)
 	if err != nil {
 		return nil, err
 	}

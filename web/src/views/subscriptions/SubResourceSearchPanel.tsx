@@ -147,7 +147,7 @@ export function SubResourceSearchPanel({
           onChange={onTargetDstPathChange}
           storageId={cloudStorages.some(s => s.id === targetStorageId) ? targetStorageId : ''}
           scene="subscription"
-          placeholder="/电影/"
+          placeholder="/分享"
         />
       </div>
 

@@ -121,9 +121,13 @@ type Server struct {
 
 	sseMu        sync.Mutex
 	sseSubs      map[*sseSubscriber]struct{}
-	shutdownCh   chan struct{}
-	shutdownOnce sync.Once
-	postProcWG   sync.WaitGroup
+	shutdownCh     chan struct{}
+	shutdownOnce   sync.Once
+	postProcWG     sync.WaitGroup
+	postTrackMu    sync.RWMutex
+	postTrackers   map[string]*CloudPostProgress
+	postTrackOrder []string
+	postRefreshAt  map[string]time.Time
 
 	sessMu         sync.Mutex
 	sessions       map[string]time.Time
@@ -1412,6 +1416,14 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "post-jobs" {
 		s.handleStorageOfflinePostJobs(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "post-jobs" {
+		s.handleStoragePostJobsList(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "post-jobs" {
+		s.handleStoragePostJobDetail(w, r, id, parts[2])
 		return
 	}
 	if len(parts) == 3 && parts[1] == "rapid" && parts[2] == "import" {

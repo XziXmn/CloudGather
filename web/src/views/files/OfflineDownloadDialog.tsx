@@ -13,6 +13,7 @@ import {
   StatusText,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
+import type { ActiveCloudPostJob } from '@/components/CloudPostProgressDialog'
 
 export function OfflineDownloadDialog({
   open,
@@ -21,6 +22,7 @@ export function OfflineDownloadDialog({
   storageName,
   pathSegs,
   canOffline,
+  onPostJobStarted,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
@@ -28,7 +30,9 @@ export function OfflineDownloadDialog({
   storageName: string
   pathSegs: string[]
   canOffline: boolean
+  onPostJobStarted?: (job: ActiveCloudPostJob) => void
 }) {
+  const effectiveDstDir = pathSegs.length === 0 ? '/分享' : '/' + pathSegs.join('/')
   const [offlineTab, setOfflineTab] = useState<'new' | 'list'>('new')
   const [offlineUrl, setOfflineUrl] = useState('')
   const [offlineResolvedUrl, setOfflineResolvedUrl] = useState('')
@@ -186,7 +190,7 @@ export function OfflineDownloadDialog({
         className="!w-[min(640px,calc(100vw-24px))] sm:h-[min(580px,calc(100vh-48px))]"
         footer={
           <>
-            <span className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground">目标目录：/{pathSegs.join('/')}</span>
+            <span className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground">目标目录：{effectiveDstDir}</span>
             <KButton variant="primary" disabled={offlineWriting} onClick={() => closeModal()}>关闭</KButton>
           </>
         }
@@ -290,21 +294,35 @@ export function OfflineDownloadDialog({
                     actionBusyRef.current = true
                     const wTok = beginWrite()
                     try {
-                      await api.addStorageOffline(sid, {
+                      const res = await api.addStorageOffline(sid, {
                         url: targetUrl,
-                        dstDirRel: '/' + pathSegs.join('/'),
+                        dstDirRel: effectiveDstDir,
                         newName: trimmedName || undefined,
                         fileIndexes: offlineResolved.length > 0 ? [...offlineSelectedIdx] : undefined,
+                        title: trimmedName || undefined,
                       })
                       if (!mountedRef.current || storageIdRef.current !== sid || openGenRef.current !== openGen || actionReqRef.current !== reqId) return
-                      toast.success('离线任务已提交')
+                      const landedDir = res?.dstDir || effectiveDstDir
                       setOfflineUrl('')
                       setOfflineResolvedUrl('')
                       setOfflineName('')
                       setOfflineResolved([])
                       setOfflineSelectedIdx(new Set())
-                      setOfflineTab('list')
-                      await refreshTasks(1, false, false)
+                      if (res?.postJobId && onPostJobStarted) {
+                        closeModal(true)
+                        onPostJobStarted({
+                          storageId: sid,
+                          storageName,
+                          jobId: res.postJobId,
+                          kind: 'offline',
+                          title: trimmedName || res.name || '离线下载任务',
+                          targetDir: landedDir,
+                        })
+                      } else {
+                        toast.success(`离线任务已提交至 ${landedDir}`)
+                        setOfflineTab('list')
+                        await refreshTasks(1, false, false)
+                      }
                     } catch (e: any) {
                       if (mountedRef.current && storageIdRef.current === sid && openGenRef.current === openGen && actionReqRef.current === reqId) toast.error(`投递失败：${e.message}`)
                     } finally {
@@ -313,7 +331,7 @@ export function OfflineDownloadDialog({
                     }
                   }}
                 >
-                  <IconCloudDownload className="h-3.5 w-3.5" /> 投递至当前目录
+                  <IconCloudDownload className="h-3.5 w-3.5" /> {pathSegs.length === 0 ? '投递至 /分享' : '投递至当前目录'}
                 </KButton>
               </div>
               {offlineResolved.length > 0 && (
@@ -397,7 +415,7 @@ export function OfflineDownloadDialog({
                                 try {
                                   await api.addStorageOffline(sid, {
                                     url: tk.url!,
-                                    dstDirRel: '/' + pathSegs.join('/'),
+                                    dstDirRel: effectiveDstDir,
                                     newName: safeRetryName,
                                   })
                                   if (!mountedRef.current || storageIdRef.current !== sid || openGenRef.current !== openGen || actionReqRef.current !== reqId) return
