@@ -861,7 +861,7 @@ func TestWaveL1RapidUploadOverrideDoesNotPolluteSharedDriver(t *testing.T) {
 		t.Fatal("one-shot allow_upload=true override must NOT replace or evict the shared driver instance")
 	}
 	// Verify shared driver still refuses real upload (was not mutated).
-	if _, werr := sharedAfter.WriteStream(context.Background(), "/check.mkv", 5, bytes.NewReader([]byte("hello")), true); werr == nil || !strings.Contains(werr.Error(), "默认拒绝实传") {
+	if _, werr := sharedAfter.WriteStream(context.Background(), "/check.mkv", 5, bytes.NewReader([]byte("hello")), true); werr == nil || !strings.Contains(werr.Error(), "已关闭光鸭实传") {
 		t.Fatalf("expected shared driver without allow_upload to reject real upload, got: %v", werr)
 	}
 }

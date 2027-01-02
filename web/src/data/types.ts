@@ -261,7 +261,7 @@ export interface CleanupItem {
   size: string
   due: string
   dueAtIso?: string
-  status: 'ready' | 'blocked'
+  status: 'ready' | 'verifying' | 'deleting' | 'blocked'
   reason: string
 }
 

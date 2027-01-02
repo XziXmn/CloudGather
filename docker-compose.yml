@@ -15,10 +15,13 @@ services:
       - TZ=Asia/Shanghai
       - CIRRO_ADDR=0.0.0.0:8086
       - CIRRO_DATA=/data
+      # 可选：自定义运行用户 UID/GID（必须为正整数，如 NAS 常见 1000/1000）
+      # - PUID=1000
+      # - PGID=1000
     restart: unless-stopped
     healthcheck:
-      test: ['CMD', '/usr/local/bin/cirro', 'healthcheck']
+      test: ['CMD-SHELL', 'if [ "$(id -u)" = "0" ]; then exec su-exec "${PUID:-1000}:${PGID:-1000}" /usr/local/bin/cirro healthcheck; else exec /usr/local/bin/cirro healthcheck; fi']
       interval: 30s
-      timeout: 3s
+      timeout: 5s
       start_period: 5s
       retries: 3

@@ -81,10 +81,10 @@ export const PALETTES: Array<{ id: PaletteId; label: string; desc: string; swatc
   { id: 'dark', label: '墨砚', desc: '深空暗色', swatch: 'linear-gradient(135deg, #334155 0%, #0F172A 100%)' },
 ]
 
-export const DEFAULT_GLOBAL_PROXY_URL = 'http://192.168.31.233:7890'
+export const DEFAULT_GLOBAL_PROXY_URL = ''
 
 export const initialExtensions: ExtensionItem[] = [
-  { id: 'ext_audit', name: '媒体库检查', desc: '一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件', enabled: true, fields: [{ k: 'auditDir', label: '默认检查子目录（留空扫根目录）', val: '' }] },
+  { id: 'ext_audit', name: '媒体库检查', desc: '一键排查所选媒体库缺集、1080p/4K 重片、失效链接与未识别文件', enabled: true, fields: [{ k: 'auditDir', label: '默认检查子目录（留空扫根目录）', val: '' }] },
   { id: 'ext_scrape', name: '元数据管理', desc: '统一管理影视刮削、剧集补全、演职人员整理、备选语言自动补充、繁转简与剧集组规则', enabled: true, fields: [{ k: 'source', label: '默认识别源', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'fallbackLanguages', label: '备选语言链', val: 'zh-CN,zh-SG,zh-HK,zh-TW,ja-JP' }, { k: 'writeNfo', label: '默认写入标准 NFO 文件', type: 'bool', val: true }, { k: 'downloadPoster', label: '默认下载海报封面', type: 'bool', val: true }, { k: 'keepExisting', label: '保留已有刮削不覆盖', type: 'bool', val: true }] },
   { id: 'ext_complete', name: '刮削补全', desc: '仅补齐缺失的 NFO、海报或背景图，绝不覆盖已有刮削文件', enabled: true, fields: [{ k: 'source', label: '默认补全源', val: 'tmdb' }, { k: 'lang', label: '默认匹配语言', val: 'zh-CN' }, { k: 'fillNfo', label: '仅补缺 NFO 文件', type: 'bool', val: true }, { k: 'fillPoster', label: '仅补缺海报（poster.jpg）', type: 'bool', val: true }, { k: 'fillFanart', label: '仅补缺背景图（fanart.jpg）', type: 'bool', val: false }] },
   { id: 'ext_zh', name: '元数据汉化', desc: '将已有英文 NFO 的标题与剧情简介替换为中文，保留原有评分与结构', enabled: true, fields: [{ k: 'lang', label: '目标中文区域', val: 'zh-CN' }, { k: 'translateTitle', label: '汉化影片标题', type: 'bool', val: true }, { k: 'translatePlot', label: '汉化剧情简介', type: 'bool', val: true }, { k: 'onlyNonChinese', label: '仅处理非中文条目', type: 'bool', val: true }] },

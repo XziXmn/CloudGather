@@ -40,6 +40,7 @@ import { StrmRenamePreviewBox } from './tasks/ModifierInspector'
 const SOURCE_PLUGIN_ORDER = [
   'ext_src_tg',
   'ext_src_gying',
+  'ext_src_zy4k',
   'ext_src_seedhub',
   'ext_src_aipan',
   'ext_src_btbtlb',
@@ -49,6 +50,7 @@ const SOURCE_PLUGIN_IDS = new Set(SOURCE_PLUGIN_ORDER)
 const SOURCE_PLUGIN_TAGS: Record<string, string[]> = {
   ext_src_tg: ['光鸭', '123盘', '磁力', '秒传'],
   ext_src_gying: ['123盘', '光鸭', '磁力'],
+  ext_src_zy4k: ['光鸭', '123盘', '自动签到'],
   ext_src_seedhub: ['磁力', '123盘', '光鸭'],
   ext_src_aipan: ['磁力', '光鸭', '123盘'],
   ext_src_btbtlb: ['123盘', '磁力'],
@@ -89,6 +91,7 @@ function PluginIcon(id: string): AppIconComponent {
   switch (id) {
     case 'ext_src_tg': return IconTelegram
     case 'ext_src_gying': return IconVideoFile
+    case 'ext_src_zy4k': return IconVideoFile
     case 'ext_src_btbtlb': return IconMagnet
     case 'ext_src_seedhub': return IconWorldSearch
     case 'ext_src_aipan': return IconSearch

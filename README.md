@@ -6,7 +6,7 @@
 
 集可视化工作流、SmartStrm 完整 STRM 生成与重命名、MediaWarp 302 播放反代、13 款内置插件与 AI 原生 MCP 能力于一体。
 
-[![Version](https://img.shields.io/badge/version-v2.0.0--beta.5-55B7F5)](https://github.com/XziXmn/CloudGather)
+[![Version](https://img.shields.io/badge/version-v0.1.0-55B7F5)](https://github.com/XziXmn/CloudGather)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-orange)](LICENSE)
 
 </div>

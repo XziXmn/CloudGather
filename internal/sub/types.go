@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
@@ -69,22 +70,60 @@ type SearchProvider interface {
 	Health(ctx context.Context) ProviderHealth
 }
 
+// CheckinResult describes one site daily check-in execution result.
+type CheckinResult struct {
+	ProviderID  string `json:"providerId"`
+	PluginID    string `json:"pluginId,omitempty"`
+	SiteName    string `json:"siteName,omitempty"`
+	OK          bool   `json:"ok"`
+	Already     bool   `json:"already,omitempty"`
+	Points      int    `json:"points,omitempty"`
+	Streak      int    `json:"streak,omitempty"`
+	TotalPoints int    `json:"totalPoints,omitempty"`
+	Message     string `json:"message"`
+	CheckedAt   string `json:"checkedAt"`
+	DurationMs  int64  `json:"durationMs,omitempty"`
+}
+
+// CheckinProvider may be implemented by discovery providers that support daily check-in.
+type CheckinProvider interface {
+	Checkin(ctx context.Context) (CheckinResult, error)
+	AutoCheckinDue(now time.Time) bool
+}
+
 var (
-	reZhCNKeywords = regexp.MustCompile(`(?:中字|简中|繁中|双字|双语|简体|繁体|中英|中文|简繁|特效字幕|内嵌中字|内封中字|国语|粤语|国粤|官中|汉化)`)
-	// Exclude file-size tokens like "2.4GB" / "10GB" from matching "GB" (Chinese subtitle encoding).
+	reZhCNKeywords = regexp.MustCompile(`(?i)(?:中字|简中|繁中|双字|双语|简体|繁体|中英|中文|简繁|繁简|简英|繁英|简日|繁日|简韩|繁韩|简西|繁西|简法|繁法|简德|繁德|简俄|繁俄|简中日|繁中日|(?:中韩|中日|中法|中德)(?:双语|双字|字幕|特效|ASS|SRT|SUP|内封|内嵌|外挂|配音|音轨)|简繁英|繁简英|特效字幕|内嵌中字|内封中字|内封简|内封繁|内嵌简|内嵌繁|外挂简|外挂繁|国语|粤语|国粤|官中|汉化|台配|普通话)`)
+	reNoSubExplicit = regexp.MustCompile(`(?i)(?:无字片源|无字幕|无中字|纯生肉|(?:^|[\s._\-\(\[【（/])生肉(?:$|[\s._\-\)\]】）/]))`)
+	// Exclude file-size tokens like "2.4GB" / "10 GB" from matching "GB" (Chinese subtitle encoding).
 	// Exclude standalone telecine "TC" release tags unless paired with subtitle markers.
-	reZhENBoundary      = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/+])(?:chs|cht|chi|sc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb)(?:$|[\s._\-\)\]】/+])`)
+	reZhENBoundary      = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/+])(?:chs|cht|chi|sc|zh[-_](?:cn|tw|hk|hans|hant)|chinese|big5|gb|jpsc|jptc|scjp|tcjp|chsjp|chtjp)(?:$|[\s._\-\)\]】/+])`)
 	reZhTCMarker        = regexp.MustCompile(`(?i)(?:(?:sc|chs|cht|繁|简)[\s._\-&+/]*tc\b|\btc[\s._\-&+/]*(?:sc|chs|cht|sub|srt|ass)\b|(?:\.|\b)tc\.(?:srt|ass|ssa|vtt|sub)\b)`)
-	reQuality4K         = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:2160p|4k|uhd)(?:$|[^A-Za-z0-9])`)
-	reQuality1080P      = regexp.MustCompile(`(?i)(?:1080p|1080i|remux|bluray|blu-ray|bdrip|高码|hq)`)
+	reQuality4K         = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:2160p|4k|hd4k|uhd|ultrahd)(?:$|[^A-Za-z0-9])`)
+	reQuality1080P      = regexp.MustCompile(`(?i)(?:1080p|1080i|fhd|hd1080|remux|bluray|blu-ray|bdrip|蓝光|原盘|高码|臻彩|菁彩|hq)`)
 	reQuality720P       = regexp.MustCompile(`(?i)(?:720p)`)
-	reJunkName          = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
+	reJunkName          = regexp.MustCompile(`(?i)(?:sample|trailer|preview|广告|福利|加群|公众号|二维码|关注|解压密码|安装|有声小说|有声书|有声剧|广播剧|电子书|漫画合集|电影解说|影视解说|抢先版|枪版|TC版|TS版|CAM版|\.(?:txt|url|apk|exe|bat|cmd|scr|nfo|jpg|jpeg|png|webp|gif|zip|rar|7z|pdf|docx?|html?)$)`)
 	reEpRange           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（])(?:EP?|第)\s*0*(\d{1,4})\s*[-~至到]\s*(?:EP?|第)?\s*0*(\d{1,4})\s*([季部卷]?)(?:[集话話期])?`)
+	reEpBracketRange    = regexp.MustCompile(`(?i)(?:\[|【)\s*0*(\d{1,4})\s*[-_~]\s*0*(\d{1,4})(?:\s*(?:TV全集|全集|END|FIN|完结)[^\]】]*)?(?:\]|】)`)
 	reEpSE              = regexp.MustCompile(`(?i)S(\d{1,2})\s*E(\d{1,4})(?:\s*(?:[-~]\s*(?:E[Pp]?)?|E[Pp]?)\s*0*(\d{1,4}))?`)
 	reEpX               = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{2,4})(?:[-~](\d{2,4}))?(?:$|[\s._\-\)\]])`)
-	reEpUpdateTo        = regexp.MustCompile(`(?i)(?:更新?至|更至|全)\s*(?:第|E[Pp]?)?\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|kb|tb|k|p|d|x)\b|(秒|分|分钟|小时|时|天|年|月|日|周|版|声道|帧|位|兆|倍|季|部|卷)|([集话話期]?))`)
+	reEpDateIssue       = regexp.MustCompile(`(?i)(?:更(?:新)?至?|更新)\s*0*\d{1,2}[-.]\d{1,2}\s*[期集]`)
+	reEpUpdateToSE      = regexp.MustCompile(`(?i)(?:更新?至|更至|更新)\s*S(\d{1,2})\s*E0*(\d{1,4})`)
+	reEpUpdateTo        = regexp.MustCompile(`(?i)(?:(?:更新?至|更至|首更|全)\s*(?:第|E[Pp]?)?\s*0*(\d{1,4})\s*(?:(fps|bit|hz|gb|mb|kb|tb|g|m|k|p|d|x)\b|(秒|分|分钟|小时|时|天|年|月|日|周|版|声道|帧|位|兆|倍|季|部|卷)|([集话話期]?))|更新\s*(?:第|E[Pp]?)?\s*0*(\d{1,4})\s*[集话話期])`)
+	reEpNFull           = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（/])0*(\d{1,4})\s*(?:集全|集完结|集已完结)`)
+	reEpCNNum           = regexp.MustCompile(`第\s*([零一二三四五六七八九十百]+)\s*[集话話期]`)
 	reEpSingle          = regexp.MustCompile(`(?i)(?:第\s*0*(\d{1,4})\s*[集话話期]|(?:^|[\s._\-\(\[【（])E[Pp]?\s*0*(\d{1,4})(?:$|[\s._\-\)\]】）]))`)
-	reSeasonHint        = regexp.MustCompile(`(?i)(?:(?:^|[\s._\-\(\[【（/\\])S(\d{1,2})(?:E\d|$|[\s._\-\)\]】）/\\])|第\s*([一二三四五六七八九十两\d]+)\s*[季部]|Season\s*0*(\d{1,2})|(?:^|[\s._\-\(\[【（/\\])(\d{1,2})x\d{2,4}(?:$|[\s._\-\)\]】）/\\]))`)
+	reSeasonHint        = regexp.MustCompile(`(?i)(?:(?:^|[\s._\-\(\[【（/\\]|至)S(\d{1,2})(?:E\d|$|[\s._\-\)\]】）/\\])|第\s*([一二三四五六七八九十两\d]+)\s*[季部]|Season\s*0*(\d{1,2})|(?:^|[\s._\-\(\[【（/\\])(\d{1,2})x\d{2,4}(?:$|[\s._\-\)\]】）/\\]))`)
+	reSeasonRangeSE     = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（/\\])S0*(\d{1,2})\s*[-~]\s*S?0*(\d{1,2})(?:$|[\s._\-\)\]】）/\\])`)
+	reSeasonRangeCN     = regexp.MustCompile(`(?:全|第)?\s*0*(\d{1,2})\s*[-~]\s*0*(\d{1,2})\s*[季部]`)
+	reSeasonAllCN       = regexp.MustCompile(`全\s*([两二三四五六七八九十\d]+)\s*[季部]`)
+	reSeasonParenRange  = regexp.MustCompile(`(?i)[\(（]\s*(?:S0*1\s*[-~]\s*S0*(\d{1,2})|0*1\s*[-~]\s*0*(\d{1,2})\s*[季部])\s*[\)）]`)
+	reSeasonParenShort  = regexp.MustCompile(`(?i)[\(（]\s*0*1\s*[-~]\s*0*([2-6])\s*[\)）]`)
+	reFileVarietySeq    = regexp.MustCompile(`^0*(\d{1,3})\s*-\s*第\s*\d+\s*期[上下]?`)
+	reFileBareEp        = regexp.MustCompile(`(?i)^0*(\d{1,4})(?:$|\s+(?:4k|2160p|1080[pi]|720p|hdr|sdr|dv|hevc|h\.?26[45]|web|mp4|mkv)|\s*-\s*)`)
+	reFileBracketEp     = regexp.MustCompile(`(?i)(?:\[|【)\s*0*(\d{1,4})(?:v\d)?\s*(?:\]|】)`)
+	reFileSuffixJi      = regexp.MustCompile(`0*(\d{1,4})集$`)
+	reFileHanTailNum    = regexp.MustCompile(`[\p{Han}]0*(\d{2,3})$`)
+	reHQBonusTag        = regexp.MustCompile(`(?i)(?:高码率?|臻彩|菁彩|最优版本|\bHQ\b)`)
 	reSpecialSeasonHint = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【/\\])(?:Specials?|OVA|OAD|SP\d*)(?:$|[\s._\-\)\]】/\\])`)
 	reFileSizeGB        = regexp.MustCompile(`(?i)\d+(?:\.\d+)?\s*gb\b`)
 	reAudioChannels     = regexp.MustCompile(`(?i)(?:dts|ac3|eac3|ddp|ddplus|truehd|atmos|aac|flac)[.\s_-]*[257]\.[01]`)
@@ -115,9 +154,17 @@ func IsJunkMediaName(name string) bool {
 	return reJunkName.MatchString(t)
 }
 
+// HasExplicitNoSub reports whether text explicitly marks a raw/subtitle-free release.
+func HasExplicitNoSub(text string) bool {
+	return reNoSubExplicit.MatchString(text)
+}
+
 // DetectChineseSub checks Chinese subtitle/audio markers while ignoring file-size tokens like "2.4GB"
-// and standalone telecine "TC" release tags.
+// and standalone telecine "TC" release tags. Explicit subtitle-free markers short-circuit to false.
 func DetectChineseSub(text string) bool {
+	if HasExplicitNoSub(text) {
+		return false
+	}
 	if reZhCNKeywords.MatchString(text) {
 		return true
 	}
@@ -265,10 +312,121 @@ func ExtractSeasonHintExplicit(text string) (int, bool) {
 	return 0, false
 }
 
+// ExtractSeasonRange detects multi-season collection ranges (e.g. S01-S08, 1-8季, 全两季, (1-2)).
+func ExtractSeasonRange(text string) (start, end int, ok bool) {
+	if m := reSeasonRangeSE.FindStringSubmatch(text); len(m) == 3 {
+		a, e1 := strconv.Atoi(m[1])
+		b, e2 := strconv.Atoi(m[2])
+		if e1 == nil && e2 == nil && a >= 1 && b > a && b <= 40 {
+			return a, b, true
+		}
+	}
+	if m := reSeasonRangeCN.FindStringSubmatch(text); len(m) == 3 {
+		a, e1 := strconv.Atoi(m[1])
+		b, e2 := strconv.Atoi(m[2])
+		if e1 == nil && e2 == nil && a >= 1 && b > a && b <= 40 {
+			return a, b, true
+		}
+	}
+	if m := reSeasonAllCN.FindStringSubmatch(text); len(m) == 2 {
+		n := parseCNSeason(m[1])
+		if n >= 2 && n <= 30 {
+			return 1, n, true
+		}
+	}
+	if m := reSeasonParenRange.FindStringSubmatch(text); len(m) >= 3 {
+		raw := m[1]
+		if raw == "" {
+			raw = m[2]
+		}
+		b, err := strconv.Atoi(raw)
+		if err == nil && b >= 2 && b <= 20 {
+			return 1, b, true
+		}
+	}
+	return 0, 0, false
+}
+
+// SeasonCovers checks whether text covers wantSeason (explicit single season wins over range endpoints,
+// otherwise explicit multi-season range, then short parenthesized season range like "(1-2)" unless followed by quality/video tags).
+func SeasonCovers(text string, wantSeason int) (matched bool, hasExplicit bool) {
+	if s1, s2, ok := ExtractSeasonRange(text); ok {
+		// Strip the matched multi-season range itself before checking for a standalone single-season hint
+		// (so "S01-S08" stays a range, while "S01-S03.S01" resolves to explicit single season 1).
+		stripped := reSeasonRangeSE.ReplaceAllString(text, " ")
+		stripped = reSeasonRangeCN.ReplaceAllString(stripped, " ")
+		stripped = reSeasonParenRange.ReplaceAllString(stripped, " ")
+		if s, sok := ExtractSeasonHintExplicit(stripped); sok {
+			return s == wantSeason, true
+		}
+		return wantSeason >= s1 && wantSeason <= s2, true
+	}
+	if s, ok := ExtractSeasonHintExplicit(text); ok {
+		return s == wantSeason, true
+	}
+	if loc := reSeasonParenShort.FindStringSubmatchIndex(text); len(loc) >= 4 && loc[2] >= 0 {
+		tail := strings.TrimLeft(text[loc[1]:], " \t._-[【")
+		if tail != "" && reSeasonParenEpTail.MatchString(tail) {
+			return false, false
+		}
+		if b, err := strconv.Atoi(text[loc[2]:loc[3]]); err == nil && b >= 2 && b <= 6 {
+			return wantSeason >= 1 && wantSeason <= b, true
+		}
+	}
+	return false, false
+}
+
+var reSeasonParenEpTail = regexp.MustCompile(`(?i)^(?:4k|2160p|1080[pi]|720p|hdr|dv|dovi|web[-_.]?dl|webrip|bluray|hevc|x26[45]|h\.?26[45]|av1|mp4|mkv|更至|更新|集|话|話|期|end|fin|完结)`)
+
+func isYearOrResEp(n int) bool {
+	if n >= 1900 && n <= 2099 {
+		return true
+	}
+	switch n {
+	case 480, 576, 720, 1080, 2160, 4320:
+		return true
+	}
+	return false
+}
+
+func parseCNEpisodeNum(s string) int {
+	if n := parseCNSeason(s); n > 0 {
+		return n
+	}
+	digits := map[rune]int{'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	total, cur := 0, 0
+	for _, r := range []rune(strings.TrimSpace(s)) {
+		switch r {
+		case '百':
+			if cur == 0 {
+				cur = 1
+			}
+			total += cur * 100
+			cur = 0
+		case '十':
+			if cur == 0 {
+				cur = 1
+			}
+			total += cur * 10
+			cur = 0
+		case '零':
+			cur = 0
+		default:
+			if d, ok := digits[r]; ok {
+				cur = d
+			} else {
+				return 0
+			}
+		}
+	}
+	return total + cur
+}
+
 // ExtractEpisodes extracts deduplicated ascending episode numbers from filenames or TG post text.
 func ExtractEpisodes(text string) []int {
-	// Strip audio channel tags (e.g. DTS5.1 / DDP5.1) before parsing episode tokens.
+	// Strip audio channel tags (e.g. DTS5.1 / DDP5.1) and date-style issue tags (e.g. 更至12-28期) before parsing.
 	text = reAudioChannels.ReplaceAllString(text, " ")
+	text = reEpDateIssue.ReplaceAllString(text, " ")
 	seen := make(map[int]bool)
 	add := func(n int) {
 		if n > 0 && n <= 2000 {
@@ -276,11 +434,16 @@ func ExtractEpisodes(text string) []int {
 		}
 	}
 	addRange := func(a, b int) {
-		if a <= 0 || b < a || b-a > 200 {
+		if a <= 0 || b < a || b-a > 2000 {
 			return
 		}
 		for i := a; i <= b; i++ {
 			add(i)
+		}
+	}
+	for _, m := range reEpUpdateToSE.FindAllStringSubmatch(text, -1) {
+		if e, err := strconv.Atoi(m[2]); err == nil && e > 0 {
+			addRange(1, e)
 		}
 	}
 	for _, m := range reEpSE.FindAllStringSubmatch(text, -1) {
@@ -309,13 +472,42 @@ func ExtractEpisodes(text string) []int {
 		b, _ := strconv.Atoi(m[2])
 		addRange(a, b)
 	}
-	for _, m := range reEpUpdateTo.FindAllStringSubmatch(text, -1) {
-		// Ignore technical/duration labels like "全4K", "全1080P", "全3D", "全60fps", "全10bit", "全60帧", "全120分钟".
-		if m[2] != "" || m[3] != "" {
+	for _, m := range reEpBracketRange.FindAllStringSubmatch(text, -1) {
+		a, _ := strconv.Atoi(m[1])
+		b, _ := strconv.Atoi(m[2])
+		if !isYearOrResEp(a) && !isYearOrResEp(b) && b >= a && b <= 2000 {
+			addRange(a, b)
+		}
+	}
+	for _, m := range reEpNFull.FindAllStringSubmatch(text, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			addRange(1, n)
+		}
+	}
+	for _, idx := range reEpUpdateTo.FindAllStringSubmatchIndex(text, -1) {
+		m0 := text[idx[0]:idx[1]]
+		if idx[4] >= 0 || idx[6] >= 0 {
+			// Ignore technical/duration labels like "全4K", "全1080P", "全5G", "全60fps", "全120分钟".
 			continue
 		}
-		if n, err := strconv.Atoi(m[1]); err == nil {
-			if strings.Contains(m[0], "全") || strings.Contains(m[0], "更") {
+		// Skip date-style ranges such as "更新 05-08", decimal file sizes like "10.5GB", and WxH resolutions like "1280x720".
+		if idx[1] < len(text) && (text[idx[1]] == '-' || text[idx[1]] == '~') {
+			continue
+		}
+		rawNum := ""
+		numEnd := idx[1]
+		if idx[2] >= 0 {
+			rawNum = text[idx[2]:idx[3]]
+			numEnd = idx[3]
+		} else if len(idx) >= 12 && idx[10] >= 0 {
+			rawNum = text[idx[10]:idx[11]]
+			numEnd = idx[11]
+		}
+		if numEnd < len(text) && (text[numEnd] == '.' || text[numEnd] == 'x' || text[numEnd] == 'X') && numEnd+1 < len(text) && text[numEnd+1] >= '0' && text[numEnd+1] <= '9' {
+			continue
+		}
+		if n, err := strconv.Atoi(rawNum); err == nil && n > 0 && !isYearOrResEp(n) {
+			if strings.Contains(m0, "全") || strings.Contains(m0, "更") {
 				addRange(1, n)
 			} else {
 				add(n)
@@ -334,6 +526,13 @@ func ExtractEpisodes(text string) []int {
 		}
 	}
 	if len(seen) == 0 {
+		for _, m := range reEpCNNum.FindAllStringSubmatch(text, -1) {
+			if n := parseCNEpisodeNum(m[1]); n > 0 {
+				add(n)
+			}
+		}
+	}
+	if len(seen) == 0 {
 		return nil
 	}
 	out := make([]int, 0, len(seen))
@@ -342,6 +541,48 @@ func ExtractEpisodes(text string) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// ExtractFileEpisodes parses episode numbers from a single video filename inside a cloud dir/share package,
+// supporting relaxed cloud naming such as "194 4K.mp4", "01.mkv", "[05].mkv", and variety "01 - 第1期上".
+func ExtractFileEpisodes(fileName string) []int {
+	base := strings.TrimSpace(path.Base(strings.ReplaceAll(fileName, "\\", "/")))
+	if base == "" {
+		return nil
+	}
+	if m := reFileVarietySeq.FindStringSubmatch(base); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 2000 {
+			return []int{n}
+		}
+	}
+	if eps := ExtractEpisodes(base); len(eps) > 0 {
+		return eps
+	}
+	stem := base
+	if ext := path.Ext(base); ext != "" {
+		stem = strings.TrimSpace(strings.TrimSuffix(base, ext))
+	}
+	if m := reFileBareEp.FindStringSubmatch(stem); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 2000 && !isYearOrResEp(n) {
+			return []int{n}
+		}
+	}
+	if m := reFileBracketEp.FindStringSubmatch(stem); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 2000 && !isYearOrResEp(n) {
+			return []int{n}
+		}
+	}
+	if m := reFileSuffixJi.FindStringSubmatch(stem); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 2000 && !isYearOrResEp(n) {
+			return []int{n}
+		}
+	}
+	if m := reFileHanTailNum.FindStringSubmatch(stem); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 2000 && !isYearOrResEp(n) {
+			return []int{n}
+		}
+	}
+	return nil
 }
 
 func minQualityMaxRank(minQ string) int {
@@ -393,7 +634,21 @@ func extractTitleYears(text string) []int {
 func matchTitleBoundary(haystack, target string) bool {
 	h := normalizeMatchText(haystack)
 	t := normalizeMatchText(target)
-	if h == "" || len([]rune(t)) < 2 {
+	if h == "" || t == "" {
+		return false
+	}
+	if len([]rune(t)) < 2 {
+		// Single-char titles (e.g. "她"): strip media extension and match exact path segments.
+		for _, seg := range strings.Split(strings.ReplaceAll(h, `\`, "/"), "/") {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			base := strings.TrimSpace(strings.TrimSuffix(seg, path.Ext(seg)))
+			if strings.EqualFold(seg, t) || strings.EqualFold(base, t) {
+				return true
+			}
+		}
 		return false
 	}
 	tokens := strings.FieldsFunc(t, func(r rune) bool {
@@ -449,7 +704,7 @@ func matchTitleBoundary(haystack, target string) bool {
 func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) float64 {
 	hay := normalizeMatchText(c.Title)
 	titleHit := false
-	isMovie := strings.EqualFold(sub.MediaType, "movie")
+	isMovie := isSingleVideoMediaType(sub.MediaType)
 	matchTitle := func(target string) bool {
 		if isMovie || isShortASCII(target) {
 			return matchTitleBoundary(c.Title, target)
@@ -480,11 +735,19 @@ func ComputeConfidence(sub store.Subscription, missingEps []int, c Candidate) fl
 		return 0.25
 	}
 	conf := 0.72
-	if sub.SeasonNum > 0 && (c.HasSeasonHint || c.SeasonHint > 0) {
-		if c.SeasonHint == sub.SeasonNum {
-			conf += 0.12
-		} else {
-			return 0.30
+	if sub.SeasonNum > 0 {
+		if ok, hasExp := SeasonCovers(c.Title, sub.SeasonNum); hasExp {
+			if ok {
+				conf += 0.12
+			} else {
+				return 0.30
+			}
+		} else if c.HasSeasonHint || c.SeasonHint > 0 {
+			if c.SeasonHint == sub.SeasonNum {
+				conf += 0.12
+			} else {
+				return 0.30
+			}
 		}
 	}
 	if sub.Year > 0 {
@@ -622,7 +885,10 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 		if c.ActivityLabel == "" {
 			c.ActivityLabel = ActivityLabel(c.Seeds)
 		}
-		if sub.ZhOnly && !c.HasChineseSub && c.Origin != "old_share" {
+		ol := strings.ToLower(strings.TrimSpace(origLang))
+		isZhOrig := ol == "zh" || ol == "cn" || strings.HasPrefix(ol, "zh-")
+		zhOK := c.HasChineseSub || (isZhOrig && !HasExplicitNoSub(matchTitle))
+		if sub.ZhOnly && !zhOK && c.Origin != "old_share" {
 			continue
 		}
 		if c.QualityRank > maxQR {
@@ -677,7 +943,11 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 				seedScore = float64(c.Seeds) / 10.0
 			}
 		}
-		c.Score = float64(c.RulePriority)*2.0 + originScore + zhBonus + seedScore + float64(epHitCount)*5.0 + c.Confidence*10.0
+		hqBonus := 0.0
+		if reHQBonusTag.MatchString(matchTitle) {
+			hqBonus = 3.0
+		}
+		c.Score = float64(c.RulePriority)*2.0 + originScore + zhBonus + seedScore + hqBonus + float64(epHitCount)*5.0 + c.Confidence*10.0
 		if c.Score < 35.0 {
 			continue
 		}

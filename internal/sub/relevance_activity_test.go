@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
@@ -148,9 +149,9 @@ func TestEnrichMagnetActivityFourLevelsAndSearchStream(t *testing.T) {
 		},
 	}
 	eng.SetProviders(gyingStub)
-	probeCalls := 0
+	var probeCalls atomic.Int32
 	eng.SetMagnetProbeFn(func(_ context.Context, infoHash, _ string) (MagnetScrapeResult, bool) {
-		probeCalls++
+		probeCalls.Add(1)
 		if infoHash == hashScrape {
 			return MagnetScrapeResult{Seeds: 120, Leechers: 8, Source: "tracker_scrape"}, true
 		}
@@ -190,12 +191,12 @@ func TestEnrichMagnetActivityFourLevelsAndSearchStream(t *testing.T) {
 	}
 
 	// Second call hits 30m cache for hashScrape
-	prevCalls := probeCalls
+	prevCalls := probeCalls.Load()
 	_ = eng.EnrichMagnetActivity(context.Background(), SearchQuery{Keyword: "沙丘2"}, []Candidate{
 		{Fingerprint: "c4b", Origin: "tg", Kind: "magnet", Title: "沙丘2 1080p", URL: "magnet:?xt=urn:btih:" + hashScrape, InfoHash: hashScrape, Seeds: -1},
 	}, map[string]bool{"gying": true})
-	if probeCalls != prevCalls {
-		t.Fatalf("expected scrape cache hit for %s, got prev=%d now=%d", hashScrape, prevCalls, probeCalls)
+	if probeCalls.Load() != prevCalls {
+		t.Fatalf("expected scrape cache hit for %s, got prev=%d now=%d", hashScrape, prevCalls, probeCalls.Load())
 	}
 
 	// End-to-end SearchSourcesStreamFiltered removes irrelevant candidates and orders by Score DESC

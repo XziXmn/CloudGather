@@ -3,7 +3,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
@@ -12,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -39,10 +42,19 @@ func tryAtomicLocalLink(ctx context.Context, dstSt store.Storage, dstDrv storage
 	if _, pingErr := dstDrv.Ping(ctx); pingErr != nil {
 		return false, false, nil, "目标存储挂载校验失败，跳过硬链/软链写入"
 	}
+	srcLinfo, slErr := os.Lstat(resolvedSrc)
+	if slErr != nil {
+		return false, false, fmt.Errorf("读取源文件状态失败：%w", slErr), ""
+	}
+	if srcLinfo.IsDir() || srcLinfo.Mode()&os.ModeSymlink != 0 {
+		return false, false, fmt.Errorf("源文件为目录或软链接，拒绝创建链接：%s", filepath.Base(resolvedSrc)), ""
+	}
 	resolvedDst, derr := storage.SafeJoin(dstSt.Config.RootPath, dstRel)
 	if derr != nil {
 		return false, false, derr, ""
 	}
+	unlockDst := storage.LockLocalPath(resolvedDst)
+	defer unlockDst()
 	absRoot, rerr := filepath.Abs(dstSt.Config.RootPath)
 	if rerr != nil {
 		return false, false, rerr, ""
@@ -52,8 +64,12 @@ func tryAtomicLocalLink(ctx context.Context, dstSt store.Storage, dstDrv storage
 	}
 	if dstSt.MountGuard && strings.TrimSpace(dstSt.Config.MountFile) != "" {
 		if marker, merr := storage.SafeJoin(dstSt.Config.RootPath, dstSt.Config.MountFile); merr == nil {
-			cleanDst := filepath.Clean(resolvedDst)
-			cleanMarker := filepath.Clean(marker)
+			cleanDst := storage.ResolvePathWithExistingAncestor(filepath.Clean(resolvedDst))
+			cleanMarker := storage.ResolvePathWithExistingAncestor(filepath.Clean(marker))
+			if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+				cleanDst = strings.ToLower(cleanDst)
+				cleanMarker = strings.ToLower(cleanMarker)
+			}
 			if cleanDst == cleanMarker {
 				return false, false, fmt.Errorf("安全保护：禁止覆写防掉盘标识文件"), ""
 			}
@@ -63,13 +79,14 @@ func tryAtomicLocalLink(ctx context.Context, dstSt store.Storage, dstDrv storage
 		}
 	}
 	if dstInfo, serr := os.Lstat(resolvedDst); serr == nil {
+		if dstInfo.IsDir() {
+			return false, false, fmt.Errorf("目标路径是目录，拒绝覆盖写入：%s", dstRel), ""
+		}
 		if !allowOverwrite {
 			return true, true, nil, ""
 		}
-		if writeMode == "hardlink" {
-			if srcInfo, siErr := os.Stat(resolvedSrc); siErr == nil && os.SameFile(srcInfo, dstInfo) {
-				return true, false, nil, ""
-			}
+		if writeMode == "hardlink" && os.SameFile(srcLinfo, dstInfo) {
+			return true, false, nil, ""
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(resolvedDst), 0o755); err != nil {
@@ -94,6 +111,591 @@ func tryAtomicLocalLink(ctx context.Context, dstSt store.Storage, dstDrv storage
 		_ = os.Remove(tmpDst)
 	}
 	return true, false, nil, ""
+}
+
+func isCtxCancelled(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func isHexSHA256(s string) bool {
+	t := strings.TrimSpace(s)
+	if len(t) != 64 {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrongContentAlg(alg string) bool {
+	switch strings.ToLower(strings.TrimSpace(alg)) {
+	case "sha256", "sha1", "md5", "gcid":
+		return true
+	default:
+		return false
+	}
+}
+
+func rpcCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, 25*time.Second)
+}
+
+func deleteRPCCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	// Cover async cloud deletion polling windows (e.g. Guangya waitTaskDone ~58s).
+	return context.WithTimeout(parent, 65*time.Second)
+}
+
+type gcidCalcWriter struct {
+	chunkSize int64
+	inChunk   int64
+	outer     io.Writer
+	chunkHash interface {
+		io.Writer
+		Sum([]byte) []byte
+		Reset()
+	}
+}
+
+func newGCIDCalcWriter(fileSize int64) *gcidCalcWriter {
+	return &gcidCalcWriter{
+		chunkSize: storage.GCIDBlockSize(fileSize),
+		outer:     sha1.New(),
+		chunkHash: sha1.New(),
+	}
+}
+
+func (g *gcidCalcWriter) Write(p []byte) (int, error) {
+	pos := 0
+	for pos < len(p) {
+		rem := int(g.chunkSize - g.inChunk)
+		take := len(p) - pos
+		if take > rem {
+			take = rem
+		}
+		_, _ = g.chunkHash.Write(p[pos : pos+take])
+		g.inChunk += int64(take)
+		pos += take
+		if g.inChunk == g.chunkSize {
+			_, _ = g.outer.Write(g.chunkHash.Sum(nil))
+			g.chunkHash.Reset()
+			g.inChunk = 0
+		}
+	}
+	return len(p), nil
+}
+
+func (g *gcidCalcWriter) Hex() string {
+	if g.inChunk > 0 {
+		_, _ = g.outer.Write(g.chunkHash.Sum(nil))
+		g.inChunk = 0
+	}
+	type sum interface{ Sum([]byte) []byte }
+	return strings.ToUpper(hex.EncodeToString(g.outer.(sum).Sum(nil)))
+}
+
+type boundHashReader struct {
+	r     io.Reader
+	h256  io.Writer
+	h1    io.Writer
+	hmd5  io.Writer
+	hgcid io.Writer
+	bytes int64
+}
+
+func (b *boundHashReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if n > 0 {
+		b.bytes += int64(n)
+		chunk := p[:n]
+		_, _ = b.h256.Write(chunk)
+		_, _ = b.h1.Write(chunk)
+		_, _ = b.hmd5.Write(chunk)
+		if b.hgcid != nil {
+			_, _ = b.hgcid.Write(chunk)
+		}
+	}
+	return n, err
+}
+
+type boundUploadResult struct {
+	written         storage.Entry
+	size            int64
+	srcHash         string
+	targetHash      string
+	targetHashAlg   string
+	streamOK        bool
+	skippedExisting bool
+	err             error
+	warnMsg         string
+}
+
+// copyStreamWithBinding uploads one entry while binding content digests to the actual opened handle/stream.
+// Seekable *os.File fast-path is preserved for pan123/guangya (no outer io.TeeReader wrapper).
+func copyStreamWithBinding(
+	ctx context.Context,
+	srcSt, dstSt store.Storage,
+	srcDrv, dstDrv storage.Driver,
+	f storage.Entry,
+	dstRel string,
+	shouldOv, needHash bool,
+	precond storage.WritePrecondition,
+	maxRetries int,
+	onAttempt func(int),
+) boundUploadResult {
+	var res boundUploadResult
+	var firstErr error
+	useSeekableFastPath := dstSt.DriverType == "pan123" || dstSt.DriverType == "guangya"
+	trackDigests := needHash || shouldOv || precond.ExpectTargetVersion
+	var srcFull string
+	if srcSt.DriverType == "local" {
+		if j, jerr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); jerr == nil {
+			srcFull = j
+		}
+	}
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if ctx.Err() != nil {
+			res.err = ctx.Err()
+			return res
+		}
+		if onAttempt != nil {
+			onAttempt(attempt)
+		}
+		var (
+			rc          io.ReadCloser
+			fileSize    int64
+			oerr        error
+			linfoBefore os.FileInfo
+			h256        = sha256.New()
+			h1          = sha1.New()
+			hmd5        = md5.New()
+			hgcid       *gcidCalcWriter
+			streamBytes int64
+			preHashed   bool
+			bhr         *boundHashReader
+			uploadBody  io.Reader
+			localFile   *os.File
+		)
+		if srcFull != "" && (needHash || trackDigests) {
+			linfoBefore, oerr = os.Lstat(srcFull)
+			if oerr == nil && (linfoBefore.IsDir() || linfoBefore.Mode()&os.ModeSymlink != 0) {
+				oerr = errors.New("源文件为目录或软链接，拒绝读取上传")
+			}
+			if oerr == nil {
+				localFile, oerr = os.Open(srcFull)
+				if oerr == nil {
+					fi, ferr := localFile.Stat()
+					if ferr != nil || fi.IsDir() || !os.SameFile(linfoBefore, fi) {
+						_ = localFile.Close()
+						localFile = nil
+						oerr = errors.New("打开源文件前发生替换（TOCTOU）")
+					} else {
+						fileSize = fi.Size()
+						rc = localFile
+					}
+				}
+			}
+		} else {
+			rc, fileSize, oerr = srcDrv.OpenRead(ctx, f.Path)
+			if oerr == nil && fileSize < 0 && f.SizeByte > 0 {
+				fileSize = f.SizeByte
+			}
+		}
+		if oerr != nil {
+			if firstErr == nil {
+				firstErr = oerr
+			}
+			res.err = oerr
+		} else {
+			if dstSt.DriverType == "guangya" || trackDigests {
+				hgcid = newGCIDCalcWriter(fileSize)
+			}
+			if trackDigests && useSeekableFastPath && localFile != nil {
+				// Pre-hash on the exact opened *os.File and seek back to 0 so pan123/guangya keep *os.File fast-path.
+				writers := []io.Writer{h256, h1, hmd5}
+				if hgcid != nil {
+					writers = append(writers, hgcid)
+				}
+				n, herr := io.Copy(io.MultiWriter(writers...), ctxReader{ctx: ctx, r: localFile})
+				if herr != nil {
+					_ = rc.Close()
+					res.err = herr
+					goto retryWait
+				}
+				if _, serr := localFile.Seek(0, io.SeekStart); serr != nil {
+					_ = rc.Close()
+					res.err = serr
+					goto retryWait
+				}
+				streamBytes = n
+				preHashed = true
+				uploadBody = localFile
+			} else if trackDigests {
+				var gw io.Writer
+				if hgcid != nil {
+					gw = hgcid
+				}
+				bhr = &boundHashReader{r: rc, h256: h256, h1: h1, hmd5: hmd5, hgcid: gw}
+				uploadBody = bhr
+			} else {
+				uploadBody = rc
+			}
+			var (
+				srcSHA256, srcSHA1, srcMD5, srcGCID string
+				digestsReady                        bool
+			)
+			computeDigests := func() {
+				if digestsReady {
+					return
+				}
+				srcSHA256 = hex.EncodeToString(h256.Sum(nil))
+				srcSHA1 = hex.EncodeToString(h1.Sum(nil))
+				srcMD5 = hex.EncodeToString(hmd5.Sum(nil))
+				if hgcid != nil {
+					srcGCID = hgcid.Hex()
+				}
+				digestsReady = true
+			}
+			attemptPrecond := precond
+			if trackDigests {
+				attemptPrecond.VerifyContent = func(e storage.Entry) error {
+					alg := strings.ToLower(strings.TrimSpace(e.HashAlg))
+					got := strings.TrimSpace(e.Hash)
+					if got == "" || alg == "" || alg == "etag" {
+						return nil
+					}
+					computeDigests()
+					switch alg {
+					case "sha256":
+						if !strings.EqualFold(got, srcSHA256) {
+							return fmt.Errorf("%w: sha256 不一致", storage.ErrContentMismatch)
+						}
+					case "sha1":
+						if !strings.EqualFold(got, srcSHA1) {
+							return fmt.Errorf("%w: sha1 不一致", storage.ErrContentMismatch)
+						}
+					case "md5":
+						if !strings.EqualFold(got, srcMD5) {
+							return fmt.Errorf("%w: md5 不一致", storage.ErrContentMismatch)
+						}
+					case "gcid":
+						if srcGCID == "" || !strings.EqualFold(got, srcGCID) {
+							return fmt.Errorf("%w: gcid 不一致", storage.ErrContentMismatch)
+						}
+					}
+					return nil
+				}
+			}
+			var ent storage.Entry
+			var werr error
+			if cw, ok := dstDrv.(storage.ConditionalWriter); ok {
+				ent, werr = cw.WriteStreamConditional(ctx, dstRel, fileSize, uploadBody, shouldOv, attemptPrecond)
+			} else {
+				ent, werr = dstDrv.WriteStream(ctx, dstRel, fileSize, uploadBody, shouldOv)
+			}
+			_ = rc.Close()
+			if errors.Is(werr, storage.ErrPreconditionFailed) {
+				res.skippedExisting = true
+				res.err = nil
+				res.warnMsg = "上传期间目标已被并发更新，已拒绝条件覆盖"
+				return res
+			}
+			if errors.Is(werr, storage.ErrContentMismatch) {
+				res.err = werr
+				res.streamOK = false
+				res.warnMsg = "目标内容摘要与本次上传流不一致，已判定失败并保留源/备份"
+				return res
+			}
+			if errors.Is(werr, storage.ErrAlreadyExists) {
+				if attempt == 0 {
+					res.skippedExisting = true
+					res.err = nil
+					return res
+				}
+				// Never mask an earlier failed upload attempt as a successful skip.
+				res.skippedExisting = false
+				base := firstErr
+				if base == nil {
+					base = werr
+				}
+				res.err = fmt.Errorf("重试上传时目标已存在（前次上传已失败）：%w", base)
+				return res
+			}
+			if werr == nil {
+				res.written = ent
+				res.size = fileSize
+				if res.size < 0 && ent.SizeByte >= 0 {
+					res.size = ent.SizeByte
+				}
+				if trackDigests {
+					if bhr != nil {
+						streamBytes = bhr.bytes
+					}
+					computeDigests()
+					// Verify explicit returned content digest ALWAYS (even when cleanup disabled) so mismatch never records OK/SYNCED.
+					if alg := strings.ToLower(strings.TrimSpace(ent.HashAlg)); alg != "" && alg != "etag" && strings.TrimSpace(ent.Hash) != "" {
+						gotH := strings.TrimSpace(ent.Hash)
+						mismatch := (alg == "sha256" && !strings.EqualFold(gotH, srcSHA256)) ||
+							(alg == "sha1" && !strings.EqualFold(gotH, srcSHA1)) ||
+							(alg == "md5" && !strings.EqualFold(gotH, srcMD5)) ||
+							(alg == "gcid" && (srcGCID == "" || !strings.EqualFold(gotH, srcGCID)))
+						if mismatch {
+							res.err = fmt.Errorf("%w: 目标 %s 摘要与上传流不一致", storage.ErrContentMismatch, alg)
+							res.streamOK = false
+							res.warnMsg = "目标内容摘要与本次上传流不一致，已拒绝登记成功并保留源/备份"
+							return res
+						}
+					}
+				}
+				if needHash {
+					res.srcHash = srcSHA256
+					sourceStable := true
+					if srcFull != "" && linfoBefore != nil {
+						if linfoAfter, aerr := os.Lstat(srcFull); aerr != nil || linfoAfter.IsDir() || !os.SameFile(linfoBefore, linfoAfter) || linfoAfter.Size() != linfoBefore.Size() || !linfoAfter.ModTime().Equal(linfoBefore.ModTime()) {
+							sourceStable = false
+							res.warnMsg = "上传期间源文件被修改或替换，已跳过延迟清源"
+						}
+					}
+					if sourceStable && fileSize >= 0 && streamBytes != fileSize {
+						sourceStable = false
+						res.warnMsg = "上传流实际读取字节数与预期不符，已跳过延迟清源"
+					}
+					if sourceStable && preHashed && ent.SizeByte >= 0 && ent.SizeByte != streamBytes {
+						sourceStable = false
+						res.warnMsg = "直传目标字节数与源文件不符，已跳过延迟清源"
+					}
+					if sourceStable {
+						alg := strings.ToLower(strings.TrimSpace(ent.HashAlg))
+						gotH := strings.TrimSpace(ent.Hash)
+						if dstSt.DriverType == "local" {
+							if alg == "sha256" && strings.EqualFold(gotH, srcSHA256) {
+								res.targetHash = gotH
+								res.targetHashAlg = "sha256"
+								res.streamOK = true
+							} else {
+								res.warnMsg = "本地目标内容摘要与上传流不一致，已跳过延迟清源"
+							}
+						} else {
+							switch alg {
+							case "sha256":
+								if gotH != "" && strings.EqualFold(gotH, srcSHA256) {
+									res.targetHash = gotH
+									res.targetHashAlg = "sha256"
+									res.streamOK = true
+								} else {
+									res.warnMsg = "目标内容摘要与本次上传流不一致，已拒绝入队清源"
+								}
+							case "sha1":
+								if gotH != "" && strings.EqualFold(gotH, srcSHA1) {
+									res.targetHash = gotH
+									res.targetHashAlg = "sha1"
+									res.streamOK = true
+								} else {
+									res.warnMsg = "目标内容摘要与本次上传流不一致，已拒绝入队清源"
+								}
+							case "md5":
+								if gotH != "" && strings.EqualFold(gotH, srcMD5) {
+									res.targetHash = gotH
+									res.targetHashAlg = "md5"
+									res.streamOK = true
+								} else {
+									res.warnMsg = "目标内容摘要与本次上传流不一致，已拒绝入队清源"
+								}
+							case "gcid":
+								if srcGCID != "" && gotH != "" && strings.EqualFold(gotH, srcGCID) && strings.TrimSpace(ent.FileID) != "" && (ent.SizeByte == streamBytes || fileSize < 0) {
+									res.targetHash = gotH
+									res.targetHashAlg = "gcid"
+									res.streamOK = true
+								} else {
+									res.warnMsg = "目标 GCID 与本次上传流不一致或缺少可靠 FileID 证明，已拒绝入队清源"
+								}
+							default:
+								// Strictly reject opaque "etag" and empty HashAlg.
+								res.warnMsg = "目标未提供可靠内容摘要算法，已拒绝入队清源"
+							}
+						}
+					}
+				}
+				res.err = nil
+				return res
+			}
+			if firstErr == nil {
+				firstErr = werr
+			}
+			res.err = werr
+		}
+	retryWait:
+		if attempt < maxRetries {
+			t := time.NewTimer(time.Duration(attempt+1) * 400 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				res.err = ctx.Err()
+				return res
+			case <-t.C:
+			}
+		}
+	}
+	return res
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, c.ctx.Err()
+	}
+	return c.r.Read(p)
+}
+
+var (
+	testAfterQuarantineHook   func(targetPath, quarantinePath string)
+	testPostDeleteCleanupHook func()
+)
+
+func quarantineAndVerifyDeleteLocal(ctx context.Context, targetPath string, expectedLinfo os.FileInfo, expectedSize int64, expectedHash string) (deleted bool, cancelled bool, reason string) {
+	return quarantineAndVerifyDeleteLocalWithDigest(ctx, targetPath, expectedLinfo, expectedSize, expectedHash, "", "")
+}
+
+func quarantineAndVerifyDeleteLocalWithDigest(ctx context.Context, targetPath string, expectedLinfo os.FileInfo, expectedSize int64, expectedHash, extraAlg, extraWant string) (deleted bool, cancelled bool, reason string) {
+	// Warm Windows FileIndex inside expectedLinfo before Rename invalidates its path (no-op on POSIX).
+	if expectedLinfo != nil {
+		_ = os.SameFile(expectedLinfo, expectedLinfo)
+	}
+	dir := filepath.Dir(targetPath)
+	quarantinePath := filepath.Join(dir, fmt.Sprintf(".cirro-del-%d-%s.tmp", time.Now().UnixNano(), newRunID()[:8]))
+	if err := os.Rename(targetPath, quarantinePath); err != nil {
+		return false, false, "删除前原子隔离失败：" + SanitizeErrForLog(err)
+	}
+	if testAfterQuarantineHook != nil {
+		testAfterQuarantineHook(targetPath, quarantinePath)
+	}
+	restore := func() (bool, string) {
+		if runtime.GOOS != "windows" {
+			if lerr := os.Link(quarantinePath, targetPath); lerr == nil {
+				if rerr := os.Remove(quarantinePath); rerr != nil {
+					return true, "已安全还原原文件（残留隔离硬链：" + quarantinePath + "）"
+				}
+				return true, "已安全还原原文件"
+			} else if errors.Is(lerr, os.ErrExist) {
+				return false, "原路径已被新文件占用，已保留隔离文件：" + quarantinePath
+			} else {
+				return false, "还原隔离文件失败：" + SanitizeErrForLog(lerr) + "；已保留隔离文件：" + quarantinePath
+			}
+		}
+		if _, serr := os.Lstat(targetPath); errors.Is(serr, os.ErrNotExist) {
+			if rerr := os.Rename(quarantinePath, targetPath); rerr == nil {
+				return true, "已安全还原原文件"
+			} else {
+				return false, "还原隔离文件失败：" + SanitizeErrForLog(rerr) + "；已保留隔离文件：" + quarantinePath
+			}
+		} else if serr != nil {
+			return false, "检查原路径状态失败：" + SanitizeErrForLog(serr) + "；已保留隔离文件：" + quarantinePath
+		}
+		return false, "原路径已被新文件占用，已保留隔离文件：" + quarantinePath
+	}
+	qInfo, err := os.Lstat(quarantinePath)
+	if err != nil {
+		return false, false, "读取隔离文件状态失败：" + SanitizeErrForLog(err)
+	}
+	if qInfo.IsDir() || qInfo.Mode()&os.ModeSymlink != 0 {
+		_, msg := restore()
+		return false, false, "隔离目标为目录或软链接，已拦截删除；" + msg
+	}
+	if expectedLinfo != nil && !os.SameFile(expectedLinfo, qInfo) {
+		_, msg := restore()
+		return false, false, "隔离文件与核验文件并非同一实体（TOCTOU 替换），已拦截删除；" + msg
+	}
+	if expectedSize >= 0 && qInfo.Size() != expectedSize {
+		_, msg := restore()
+		return false, false, "隔离文件大小与预期不符（TOCTOU 替换），已拦截删除；" + msg
+	}
+	gotHash, gotExtra, herr := fileDigestsVerified(ctx, quarantinePath, qInfo, extraAlg)
+	if herr != nil {
+		restored, msg := restore()
+		if isCtxCancelled(ctx, herr) && restored {
+			return false, true, "任务取消或服务停机，已还原并退回待核验队列；" + msg
+		}
+		if isCtxCancelled(ctx, herr) && !restored {
+			return false, false, "任务取消且还原隔离文件失败，需人工核实；" + msg
+		}
+		return false, false, "隔离文件内容哈希读取失败，已拦截删除；" + msg
+	}
+	if !strings.EqualFold(gotHash, expectedHash) {
+		_, msg := restore()
+		return false, false, "隔离文件内容哈希不符（TOCTOU 替换），已拦截删除；" + msg
+	}
+	if strings.TrimSpace(extraAlg) != "" && strings.TrimSpace(extraWant) != "" && !strings.EqualFold(gotExtra, strings.TrimSpace(extraWant)) {
+		_, msg := restore()
+		return false, false, fmt.Sprintf("隔离文件 %s 摘要与目标不符，已拦截删除；%s", extraAlg, msg)
+	}
+	if err := os.Remove(quarantinePath); err != nil {
+		_, msg := restore()
+		return false, false, "移除隔离文件失败：" + SanitizeErrForLog(err) + "；" + msg
+	}
+	return true, false, ""
+}
+
+func fileDigestsVerified(ctx context.Context, p string, expectedLinfo os.FileInfo, extraAlg string) (sha256Hex, extraHex string, err error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	fi, serr := f.Stat()
+	if serr != nil {
+		return "", "", serr
+	}
+	if expectedLinfo != nil && (fi.IsDir() || !os.SameFile(expectedLinfo, fi)) {
+		return "", "", errors.New("file identity changed before hashing (TOCTOU)")
+	}
+	h256 := sha256.New()
+	alg := strings.ToLower(strings.TrimSpace(extraAlg))
+	var extraW io.Writer
+	var h1 = sha1.New()
+	var hmd5 = md5.New()
+	var hgcid *gcidCalcWriter
+	switch alg {
+	case "sha1":
+		extraW = h1
+	case "md5":
+		extraW = hmd5
+	case "gcid":
+		hgcid = newGCIDCalcWriter(fi.Size())
+		extraW = hgcid
+	}
+	mw := io.Writer(h256)
+	if extraW != nil {
+		mw = io.MultiWriter(h256, extraW)
+	}
+	if _, cerr := io.Copy(mw, ctxReader{ctx: ctx, r: f}); cerr != nil {
+		return "", "", cerr
+	}
+	sha256Hex = hex.EncodeToString(h256.Sum(nil))
+	switch alg {
+	case "sha1":
+		extraHex = hex.EncodeToString(h1.Sum(nil))
+	case "md5":
+		extraHex = hex.EncodeToString(hmd5.Sum(nil))
+	case "gcid":
+		extraHex = hgcid.Hex()
+	}
+	return sha256Hex, extraHex, nil
 }
 
 func joinMappedServerPath(serverPrefix, suffix string) string {
@@ -353,11 +955,29 @@ func (r *Runner) Run(ctx context.Context, pipelineID, triggerSource, subpath str
 	return r.RunWithOverrides(ctx, pipelineID, triggerSource, subpath, forceOverwrite, syncMode, nil)
 }
 
+func isAutoTriggerSource(src string) bool {
+	s := strings.ToLower(strings.TrimSpace(src))
+	if s == "webhook" || strings.HasPrefix(s, "webhook:") {
+		return true
+	}
+	switch s {
+	case "cron", "interval", "watch", "watcher", "subscription":
+		return true
+	default:
+		return false
+	}
+}
+
 // RunWithOverrides triggers a pipeline run with optional per-run Webhook parameter overrides.
 func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource, subpath string, forceOverwrite, syncMode bool, overrides *RunOverrides) (store.RunRecord, error) {
 	p, err := r.db.GetPipeline(pipelineID)
 	if err != nil {
 		return store.RunRecord{}, err
+	}
+	if !p.Enabled && isAutoTriggerSource(triggerSource) {
+		msg := fmt.Sprintf("任务「%s」已暂停，已跳过自动触发（%s）", p.Name, triggerSource)
+		r.log("", p.ID, p.Name, "info", msg)
+		return store.RunRecord{}, errors.New(msg)
 	}
 	rec := store.RunRecord{
 		ID:            newRunID(),
@@ -446,7 +1066,8 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 		delete(r.running, pid)
 		return rem
 	}
-	drainNext := func() {
+	var drainNext func()
+	drainNext = func() {
 		r.mu.Lock()
 		if r.stopping || r.restoring {
 			rem := cancelQueuedLocked(pipelineID)
@@ -490,6 +1111,70 @@ func (r *Runner) RunWithOverrides(ctx context.Context, pipelineID, triggerSource
 			r.wg.Done()
 			return
 		}
+		if !nextP.Enabled && isAutoTriggerSource(next.triggerSource) {
+			next.rec.Status = "cancelled"
+			next.rec.Detail = "任务已暂停，已跳过排队的自动触发"
+			_ = r.db.FinishRun(next.rec)
+			r.emitRun(next.rec)
+			var autoCancelled []queuedRun
+			var keepManual []queuedRun
+			stoppedNow := false
+			r.mu.Lock()
+			if r.stopping || r.restoring {
+				stoppedNow = true
+				autoCancelled = cancelQueuedLocked(pipelineID)
+			} else {
+				for _, rq := range r.queues[pipelineID] {
+					if isAutoTriggerSource(rq.triggerSource) {
+						autoCancelled = append(autoCancelled, rq)
+					} else {
+						keepManual = append(keepManual, rq)
+					}
+				}
+				if len(keepManual) > 0 {
+					r.queues[pipelineID] = keepManual
+				} else {
+					delete(r.queues, pipelineID)
+					delete(r.running, pipelineID)
+				}
+			}
+			r.mu.Unlock()
+			for _, rq := range autoCancelled {
+				rq.rec.Status = "cancelled"
+				if stoppedNow {
+					rq.rec.Detail = "服务停止或维护中，排队任务已取消"
+				} else {
+					rq.rec.Detail = "任务已暂停，已跳过排队的自动触发"
+				}
+				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
+			}
+			nextCancel()
+			r.wg.Done()
+			if !stoppedNow && len(keepManual) > 0 {
+				drainNext()
+			}
+			return
+		}
+		r.mu.Lock()
+		if r.stopping || r.restoring {
+			rem := cancelQueuedLocked(pipelineID)
+			r.mu.Unlock()
+			next.rec.Status = "cancelled"
+			next.rec.Detail = "服务停止或维护中，排队任务已取消"
+			_ = r.db.FinishRun(next.rec)
+			r.emitRun(next.rec)
+			for _, rq := range rem {
+				rq.rec.Status = "cancelled"
+				rq.rec.Detail = "服务停止或维护中，排队任务已取消"
+				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
+			}
+			nextCancel()
+			r.wg.Done()
+			return
+		}
+		r.mu.Unlock()
 		next.rec.Status = "running"
 		_ = r.db.MarkRunRunning(next.rec.ID)
 		r.emitRun(next.rec)
@@ -582,6 +1267,90 @@ func (r *Runner) runLoop(ctx context.Context, cancel context.CancelFunc, p store
 				r.emitRun(rq.rec)
 			}
 			cancel()
+			return
+		}
+		if !nextP.Enabled && isAutoTriggerSource(next.triggerSource) {
+			next.rec.Status = "cancelled"
+			next.rec.Detail = "任务已暂停，已跳过排队的自动触发"
+			_ = r.db.FinishRun(next.rec)
+			r.emitRun(next.rec)
+			var autoCancelled []queuedRun
+			var promoted *queuedRun
+			r.mu.Lock()
+			var keepManual []queuedRun
+			for _, rq := range r.queues[p.ID] {
+				if isAutoTriggerSource(rq.triggerSource) {
+					autoCancelled = append(autoCancelled, rq)
+				} else {
+					keepManual = append(keepManual, rq)
+				}
+			}
+			if len(keepManual) > 0 {
+				pr := keepManual[0]
+				promoted = &pr
+				if len(keepManual) > 1 {
+					r.queues[p.ID] = keepManual[1:]
+				} else {
+					delete(r.queues, p.ID)
+				}
+			} else {
+				delete(r.queues, p.ID)
+				delete(r.running, p.ID)
+			}
+			r.mu.Unlock()
+			for _, rq := range autoCancelled {
+				rq.rec.Status = "cancelled"
+				rq.rec.Detail = "任务已暂停，已跳过排队的自动触发"
+				_ = r.db.FinishRun(rq.rec)
+				r.emitRun(rq.rec)
+			}
+			cancel()
+			if promoted != nil {
+				nextP2, err2 := r.db.GetPipeline(p.ID)
+				if err2 == nil {
+					r.mu.Lock()
+					if r.stopping || r.restoring {
+						rem := r.queues[p.ID]
+						delete(r.queues, p.ID)
+						delete(r.running, p.ID)
+						r.mu.Unlock()
+						promoted.rec.Status = "cancelled"
+						promoted.rec.Detail = "服务停止或维护中，排队任务已取消"
+						_ = r.db.FinishRun(promoted.rec)
+						r.emitRun(promoted.rec)
+						for _, rq := range rem {
+							rq.rec.Status = "cancelled"
+							rq.rec.Detail = "服务停止或维护中，排队任务已取消"
+							_ = r.db.FinishRun(rq.rec)
+							r.emitRun(rq.rec)
+						}
+						return
+					}
+					p, rec, subpath, forceOverwrite, overrides = nextP2, promoted.rec, promoted.subpath, promoted.forceOverwrite, promoted.overrides
+					ctx, cancel = context.WithCancel(promoted.ctx)
+					r.running[p.ID] = cancel
+					r.mu.Unlock()
+					rec.Status = "running"
+					_ = r.db.MarkRunRunning(rec.ID)
+					r.emitRun(rec)
+					continue
+				}
+				r.mu.Lock()
+				rem := r.queues[p.ID]
+				delete(r.queues, p.ID)
+				delete(r.running, p.ID)
+				r.mu.Unlock()
+				promoted.rec.Status = "error"
+				promoted.rec.Detail = "任务已不存在"
+				_ = r.db.FinishRun(promoted.rec)
+				r.emitRun(promoted.rec)
+				for _, rq := range rem {
+					rq.rec.Status = "cancelled"
+					rq.rec.Detail = "任务已不存在"
+					_ = r.db.FinishRun(rq.rec)
+					r.emitRun(rq.rec)
+				}
+			}
 			return
 		}
 		p, rec, subpath, forceOverwrite, overrides = nextP, next.rec, next.subpath, next.forceOverwrite, next.overrides
@@ -1011,47 +1780,50 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 							// Keep file_states key stable relative to p.SrcPath even for subpath runs.
 							stateKey := relUnderRoot(f.Path, p.SrcPath, f.Name)
 							dstRel := filepath.ToSlash(filepath.Join(targetRoot, rel))
-							prevSize, prevMtime, seen := r.db.GetFileState(p.ID, stateKey)
-							shouldSync := forceOverwrite || p.Backup.ForceOverwrite
-							if !shouldSync {
-								if p.Backup.IfMissing {
-									if _, serr := dstDrv.Stat(ctx, dstRel); serr != nil {
-										shouldSync = true
-									}
-								}
-								if !shouldSync && !seen {
-									shouldSync = true
-								}
-								if !shouldSync && seen {
-									if p.Backup.IfSizeDiff && prevSize != f.SizeByte {
-										shouldSync = true
-									}
-									if p.Backup.IfNewer && f.MtimeNs > prevMtime {
-										shouldSync = true
-									}
-								}
+							defIfMissing := p.Backup.IfMissing
+							if !p.Backup.IfMissing && !p.Backup.IfSizeDiff && !p.Backup.IfNewer && !p.Backup.ForceOverwrite && !forceOverwrite {
+								defIfMissing = true
 							}
-							if !shouldSync {
+							act, observedDst, warnMsg, derr := decideSyncAction(ctx, dstDrv, dstRel, f, syncDecisionOpts{
+								ifMissing:      defIfMissing,
+								ifSizeDiff:     p.Backup.IfSizeDiff,
+								ifNewer:        p.Backup.IfNewer,
+								forceOverwrite: forceOverwrite || p.Backup.ForceOverwrite,
+							})
+							if derr != nil {
+								r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+SanitizeErrForLog(derr)+")")
+								resMu.Lock()
+								total.fail++
+								resMu.Unlock()
+								continue
+							}
+							if warnMsg != "" {
+								r.log(rec.ID, p.ID, p.Name, "warn", warnMsg+"："+f.Name)
+							}
+							if act == syncSkip {
 								resMu.Lock()
 								total.skip++
 								resMu.Unlock()
 								continue
 							}
 							var sz int64
-							var localHash string
+							var localHash, targetHash, targetHashAlg string
+							var streamOK bool
 							var done bool
 							var lastErr error
-							allowOverwrite := forceOverwrite || p.Backup.ForceOverwrite || p.Backup.IfSizeDiff || p.Backup.IfNewer
+							allowOverwrite := act == syncOverwrite
+							var precond storage.WritePrecondition
+							if allowOverwrite && !(forceOverwrite || p.Backup.ForceOverwrite) && (observedDst.FileID != "" || observedDst.SizeByte > 0 || observedDst.MtimeNs > 0 || observedDst.Hash != "") {
+								precond = storage.WritePrecondition{
+									ExpectTargetVersion: true,
+									ExpectedFileID:      observedDst.FileID,
+									ExpectedSize:        observedDst.SizeByte,
+									ExpectedMtimeNs:     observedDst.MtimeNs,
+									ExpectedHash:        observedDst.Hash,
+								}
+							}
 							if srcSt.DriverType == "local" {
 								if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-									// Only hash local file when deferred cleanup verification is enabled.
-									var hashErr error
-									if p.Backup.CleanEnabled {
-										localHash, hashErr = fileSHA256Ctx(ctx, resolvedSrc)
-										if hashErr != nil {
-											r.log(rec.ID, p.ID, p.Name, "warn", "计算源文件校验哈希失败，已跳过延迟清理入队："+f.Name)
-										}
-									}
 									// Atomic temp-link + rename when both sides are local (re-verify MountGuard).
 									if dstSt.DriverType == "local" && (p.Backup.WriteMode == "hardlink" || p.Backup.WriteMode == "symlink") {
 										linked, skippedEx, blockedErr, warnMsg := tryAtomicLocalLink(ctx, dstSt, dstDrv, resolvedSrc, dstRel, p.Backup.WriteMode, allowOverwrite)
@@ -1078,40 +1850,37 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 									}
 								}
 							}
+							var skippedExisting bool
+							var writtenEntry storage.Entry
 							if !done {
-								for attempt := 0; attempt <= maxRetries; attempt++ {
-									if ctx.Err() != nil {
-										lastErr = ctx.Err()
-										break
+								needHash := p.Backup.CleanEnabled && srcSt.DriverType == "local" && p.Backup.WriteMode != "symlink" && p.Backup.WriteMode != "hardlink"
+								upRes := copyStreamWithBinding(ctx, srcSt, dstSt, srcDrv, dstDrv, f, dstRel, allowOverwrite, needHash, precond, maxRetries, func(attempt int) {
+									if attempt > 0 {
+										ApplyDelay(ctx, effPlugins["ext_delay"], p.Filter.DelayMs, p.Filter.Jitter)
 									}
-									rc, readSz, err := srcDrv.OpenRead(ctx, f.Path)
-									if err != nil {
-										lastErr = err
-									} else {
-										if readSz <= 0 {
-											readSz = f.SizeByte
-										}
-										sz = readSz
-										_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, allowOverwrite)
-										_ = rc.Close()
-										lastErr = werr
-									}
-									ApplyDelay(ctx, effPlugins["ext_delay"], p.Filter.DelayMs, p.Filter.Jitter)
-									if lastErr == nil {
-										done = true
-										break
-									}
-									if attempt < maxRetries {
-										timer := time.NewTimer(time.Duration(attempt+1) * 300 * time.Millisecond)
-										select {
-										case <-ctx.Done():
-											timer.Stop()
-											lastErr = ctx.Err()
-											attempt = maxRetries + 1
-										case <-timer.C:
-										}
-									}
+								})
+								if upRes.warnMsg != "" {
+									r.log(rec.ID, p.ID, p.Name, "warn", upRes.warnMsg+"："+f.Name)
 								}
+								if upRes.skippedExisting {
+									skippedExisting = true
+								} else if upRes.err == nil {
+									writtenEntry = upRes.written
+									sz = upRes.size
+									localHash = upRes.srcHash
+									targetHash = upRes.targetHash
+									targetHashAlg = upRes.targetHashAlg
+									streamOK = upRes.streamOK
+									done = true
+								} else {
+									lastErr = upRes.err
+								}
+							}
+							if skippedExisting {
+								resMu.Lock()
+								total.skip++
+								resMu.Unlock()
+								continue
 							}
 							if !done {
 								r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+SanitizeErrForLog(lastErr)+")")
@@ -1124,8 +1893,8 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 							if p.Backup.CleanEnabled && srcSt.DriverType == "local" {
 								if p.Backup.WriteMode == "symlink" || p.Backup.WriteMode == "hardlink" {
 									r.log(rec.ID, p.ID, p.Name, "warn", "软/硬链接模式下已跳过源盘延迟清理入队，防止生成死链或误删："+f.Name)
-								} else if localHash == "" {
-									r.log(rec.ID, p.ID, p.Name, "warn", "缺少源文件校验哈希，已拒绝入队延迟清理："+f.Name)
+								} else if !streamOK || localHash == "" || targetHash == "" || targetHashAlg == "" {
+									r.log(rec.ID, p.ID, p.Name, "warn", "缺少可靠内容摘要一致性证明，已拒绝入队延迟清理："+f.Name)
 								} else {
 									baseTime := time.Now()
 									if p.Backup.CleanBase == "created" && f.MtimeNs > 0 {
@@ -1134,15 +1903,22 @@ func (r *Runner) execute(ctx context.Context, p store.Pipeline, rec store.RunRec
 									dueAt := baseTime.Add(time.Duration(max(0, p.Backup.CleanDays)) * 24 * time.Hour)
 									if srcFull, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
 										_, _ = r.db.EnqueueCleanup(store.CleanupItem{
-											TaskID:       p.ID,
-											Task:         p.Name,
-											File:         srcFull,
-											TargetRef:    targetStID + ":" + dstRel,
-											ExpectedSize: sz,
-											ExpectedHash: localHash,
-											Due:          dueAt.Format(time.RFC3339),
-											Status:       "ready",
-											Reason:       "远端落盘完成，到期并双校验后安全清理",
+											TaskID:        p.ID,
+											Task:          p.Name,
+											File:          srcFull,
+											TargetRef:     targetStID + ":" + dstRel,
+											ExpectedSize:  sz,
+											ExpectedHash:  localHash,
+											SourceSize:    f.SizeByte,
+											SourceMtimeNs: f.MtimeNs,
+											SourceHash:    localHash,
+											SourceHashAlg: "sha256",
+											TargetFileID:  writtenEntry.FileID,
+											TargetHash:    targetHash,
+											TargetHashAlg: targetHashAlg,
+											Due:           dueAt.Format(time.RFC3339),
+											Status:        "ready",
+											Reason:        "远端落盘完成，到期并双校验后安全清理",
 										})
 									}
 								}
@@ -1591,16 +2367,33 @@ func relUnderRoot(fullPath, scanRoot, fallbackName string) string {
 	return relUnderRootStrm(fullPath, scanRoot, fallbackName)
 }
 
+type canonicalDirKeyProvider interface {
+	CanonicalDirKey(relPath string) (string, bool)
+}
+
+func walkDirVisitKey(d storage.Driver, relPath string) string {
+	if cp, ok := d.(canonicalDirKeyProvider); ok {
+		if k, ok2 := cp.CanonicalDirKey(relPath); ok2 && k != "" {
+			return k
+		}
+	}
+	return cleanSlashPath(relPath)
+}
+
 func walkStorage(ctx context.Context, d storage.Driver, root string) ([]storage.Entry, error) {
 	visited := make(map[string]bool)
 	return walkStorageDepth(ctx, d, root, 0, visited)
 }
 
 func walkStorageDepth(ctx context.Context, d storage.Driver, root string, depth int, visited map[string]bool) ([]storage.Entry, error) {
-	if depth > 24 || visited[root] {
+	if depth > 24 {
+		return nil, fmt.Errorf("目录层级超过安全上限（24 层），已中止扫描：%s", root)
+	}
+	key := walkDirVisitKey(d, root)
+	if visited[key] {
 		return nil, nil
 	}
-	visited[root] = true
+	visited[key] = true
 	items, err := d.List(ctx, root)
 	if err != nil {
 		return nil, err
@@ -1693,62 +2486,108 @@ func verifyOneCleanupItem(parentCtx context.Context, db *store.DB, id int64, now
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, 20*time.Second)
-	defer cancel()
+	ctx := parentCtx
+
+	claimed, cerr := db.ClaimCleanupForVerify(id)
+	if cerr != nil || !claimed {
+		return false, false
+	}
+	phase := "verifying"
+	finishChecked := func(from, to, reason string) bool {
+		ok, ferr := db.FinishCleanupStatus(id, from, to, reason)
+		if ferr != nil {
+			log.Printf("cleanup status transition error (id=%d %s->%s): %v", id, from, to, ferr)
+			return false
+		}
+		if !ok {
+			log.Printf("cleanup status transition skipped (id=%d %s->%s): state changed concurrently", id, from, to)
+		}
+		return ok
+	}
+	block := func(reason string) (bool, bool) {
+		finishChecked("verifying", "blocked", reason)
+		return false, true
+	}
+	deferReady := func(reason string) (bool, bool) {
+		finishChecked("verifying", "ready", reason)
+		return false, false
+	}
+	markDeletedFromVerify := func(reason string) (bool, bool) {
+		finishChecked("verifying", "deleted", reason)
+		return false, false
+	}
+	defer func() {
+		if rv := recover(); rv != nil {
+			log.Printf("cleanup panic recovered (id=%d phase=%s): %v", id, phase, rv)
+			switch phase {
+			case "deleted":
+				// Post-delete empty parent cleanup panicked; explicitly keep terminal success state.
+				deleted = true
+				blocked = false
+				return
+			case "deleting":
+				finishChecked("deleting", "blocked", fmt.Sprintf("物理删除阶段异常中断，结果未知，需人工核实：%v", rv))
+				deleted = false
+				blocked = true
+			default:
+				finishChecked("verifying", "blocked", fmt.Sprintf("核验异常中断：%v", rv))
+				deleted = false
+				blocked = true
+			}
+		}
+	}()
 
 	item, err := db.GetCleanupItem(id)
 	if err != nil {
-		return false, false
-	}
-	if item.Status != "ready" {
-		return false, false
+		return deferReady("读取清理记录失败")
 	}
 	if item.Origin == "v1_legacy_frozen" {
-		_ = db.UpdateCleanupStatus(id, "blocked", "来自旧版暂缓队列，需先人工确认")
-		return false, true
+		return block("来自旧版暂缓队列，需先人工确认")
 	}
 	// Cloud subscription upgrade cleanup branch (fail-closed verification via storage drivers).
 	if item.Origin == "sub_upgrade" {
 		allowedPairs := make([][2]string, 0, 2)
+		mediaType := ""
 		if subObj, serr := db.GetSubscription(item.TaskID); serr == nil {
+			mediaType = subObj.MediaType
 			allowedPairs = append(allowedPairs,
 				[2]string{subObj.PrimaryStorageID, subObj.PrimaryDstPath},
 				[2]string{subObj.SecondaryStorageID, subObj.SecondaryDstPath},
 			)
 		} else if hist, herr := db.GetLatestSubscriptionHistoryByOriginalID(item.TaskID); herr == nil {
+			mediaType = hist.MediaType
 			// Fall back to archived history snapshot so deferred cleanup still verifies allowed roots after archive-remove.
 			allowedPairs = append(allowedPairs,
 				[2]string{hist.PrimaryStorageID, hist.PrimaryDstPath},
 				[2]string{hist.SecondaryStorageID, hist.SecondaryDstPath},
 			)
 		} else {
-			_ = db.UpdateCleanupStatus(id, "blocked", "所属订阅及历史快照均不存在，已拦截删除")
-			return false, true
+			return block("所属订阅及历史快照均不存在，已拦截删除")
 		}
 		if strings.TrimSpace(item.DueAtISO) == "" {
-			_ = db.UpdateCleanupStatus(id, "blocked", "到期时间缺失（fail-closed），已拦截删除")
-			return false, true
+			return block("到期时间缺失（fail-closed），已拦截删除")
 		}
 		dueTime, derr := time.Parse(time.RFC3339, item.DueAtISO)
 		if derr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "到期时间格式非法（fail-closed），已拦截删除")
-			return false, true
+			return block("到期时间格式非法（fail-closed），已拦截删除")
 		}
 		if now.Before(dueTime) {
-			_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
+			finishChecked("verifying", "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
 			return false, true
+		}
+		// Require an explicit old-file identity snapshot so reused paths can never be mis-deleted.
+		if item.SourceFileID == "" && item.SourceSize < 0 && item.SourceMtimeNs == 0 && item.SourceHash == "" {
+			return block("缺少旧版本文件身份快照（fail-closed），已拦截删除")
 		}
 		srcParts := strings.SplitN(item.File, ":", 2)
 		dstParts := strings.SplitN(item.TargetRef, ":", 2)
 		if len(srcParts) != 2 || len(dstParts) != 2 || strings.TrimSpace(srcParts[0]) == "" || strings.TrimSpace(dstParts[0]) == "" {
-			_ = db.UpdateCleanupStatus(id, "blocked", "订阅洗版清理引用信息格式非法，已拦截删除")
-			return false, true
+			return block("订阅洗版清理引用信息格式非法，已拦截删除")
 		}
 		oldSID, oldPath := strings.TrimSpace(srcParts[0]), path.Clean("/"+strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(srcParts[1]), "\\", "/"), "/"))
 		newSID, newPath := strings.TrimSpace(dstParts[0]), path.Clean("/"+strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(dstParts[1]), "\\", "/"), "/"))
 		if oldPath == "/" || strings.Contains(oldPath, "..") || newPath == "/" || strings.Contains(newPath, "..") || (oldSID == newSID && oldPath == newPath) {
-			_ = db.UpdateCleanupStatus(id, "blocked", "待清理路径非法或与新文件相同，已拦截删除")
-			return false, true
+			return block("待清理路径非法或与新文件相同，已拦截删除")
 		}
 		allowedRoot := func(sid, p string) bool {
 			for _, pair := range allowedPairs {
@@ -1762,176 +2601,309 @@ func verifyOneCleanupItem(parentCtx context.Context, db *store.DB, id int64, now
 			return false
 		}
 		if !allowedRoot(oldSID, oldPath) {
-			_ = db.UpdateCleanupStatus(id, "blocked", "旧文件路径超出订阅目标目录范围，已拦截删除")
-			return false, true
+			return block("旧文件路径超出订阅目标目录范围，已拦截删除")
 		}
-		newSt, nerr := db.GetStorage(newSID, true)
-		if nerr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "新版本目标存储不存在，已拦截删除")
-			return false, true
+		isMovie := mediaType == "movie" || mediaType == "adult"
+
+		// Parse optional multi-replacement metadata from meta_json.
+		var upMeta store.UpgradeCleanupMeta
+		if strings.TrimSpace(item.MetaJSON) != "" {
+			_ = json.Unmarshal([]byte(item.MetaJSON), &upMeta)
 		}
-		newDrv, nerr := storage.OpenDriverWithDB(db, newSt)
-		if nerr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法打开新版本目标存储，已拦截删除："+SanitizeErrForLog(nerr))
-			return false, true
+		verifyOneReplacement := func(ref store.UpgradeReplacementRef) (bool, string) {
+			rSID := strings.TrimSpace(ref.StorageID)
+			rPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ref.Path), "\\", "/"), "/"))
+			if rSID == "" || rPath == "/" || strings.Contains(rPath, "..") || (rSID == oldSID && rPath == oldPath) {
+				return false, "新版本替代引用路径非法"
+			}
+			if !allowedRoot(rSID, rPath) {
+				return false, "新版本替代引用超出订阅目标目录范围"
+			}
+			rSt, rerr := db.GetStorage(rSID, true)
+			if rerr != nil {
+				return false, "新版本目标存储不存在"
+			}
+			rDrv, rerr := storage.OpenDriverWithDB(db, rSt)
+			if rerr != nil {
+				return false, "无法打开新版本目标存储：" + SanitizeErrForLog(rerr)
+			}
+			sCtx, sCancel := rpcCtx(ctx)
+			rInfo, rerr := rDrv.Stat(sCtx, rPath)
+			sCancel()
+			if rerr != nil {
+				if isCtxCancelled(ctx, rerr) {
+					return false, "__CANCEL__"
+				}
+				return false, "无法确认新版本替代文件存在：" + path.Base(rPath)
+			}
+			if rInfo.IsDir {
+				return false, "无法确认新版本替代文件存在：" + path.Base(rPath)
+			}
+			if ref.Size <= 0 || rInfo.SizeByte <= 0 || rInfo.SizeByte < ref.Size {
+				return false, "新版本替代文件体积非法（<=0）或小于预期：" + path.Base(rPath)
+			}
+			if strings.TrimSpace(ref.FileID) == "" && strings.TrimSpace(ref.Hash) == "" {
+				return false, "新版本替代文件缺少强指纹（FileID/Hash），已拦截删除：" + path.Base(rPath)
+			}
+			if ref.FileID != "" && rInfo.FileID != ref.FileID {
+				return false, "新版本替代文件编号缺失或已变更：" + path.Base(rPath)
+			}
+			if rSt.DriverType == "local" {
+				if strings.TrimSpace(ref.Hash) == "" {
+					return false, "本地新版本替代文件缺少 SHA-256 指纹：" + path.Base(rPath)
+				}
+				rLocal, jerr := storage.SafeJoin(rSt.Config.RootPath, rPath)
+				if jerr != nil {
+					return false, "新版本本地路径校验失败"
+				}
+				rLinfo, lerr := os.Lstat(rLocal)
+				if lerr != nil || rLinfo.IsDir() || rLinfo.Mode()&os.ModeSymlink != 0 {
+					return false, "新版本本地路径为目录或软链接，已拦截删除：" + path.Base(rPath)
+				}
+				gotH, herr := fileSHA256Verified(ctx, rLocal, rLinfo)
+				if herr != nil {
+					if isCtxCancelled(ctx, herr) {
+						return false, "__CANCEL__"
+					}
+					return false, "新版本本地文件哈希读取失败：" + path.Base(rPath)
+				}
+				if !strings.EqualFold(gotH, ref.Hash) {
+					return false, "新版本本地文件哈希不一致：" + path.Base(rPath)
+				}
+			} else if ref.Hash != "" && (rInfo.Hash == "" || !strings.EqualFold(rInfo.Hash, ref.Hash)) {
+				return false, "新版本远端文件哈希缺失或不一致：" + path.Base(rPath)
+			}
+			return true, ""
 		}
-		newInfo, nerr := newDrv.Stat(ctx, newPath)
-		if nerr != nil || newInfo.IsDir {
-			// Strict fallback: match ONLY the exact same single episode (never another episode of the same show).
-			if subObj, serr := db.GetSubscription(item.TaskID); serr == nil {
-				oldParsed := ParseMediaInfoFull(path.Base(oldPath))
-				if !oldParsed.HasExplicitSeason {
-					if ps, ok := ParseSeasonDirName(path.Base(path.Dir(oldPath))); ok {
-						oldParsed.Season = ps
+
+		if len(upMeta.ReplacementRefs) > 0 {
+			for _, ref := range upMeta.ReplacementRefs {
+				if ok, why := verifyOneReplacement(ref); !ok {
+					if why == "__CANCEL__" {
+						return deferReady("任务取消或服务停机，已退回待核验队列")
 					}
-				}
-				targetSeason := oldParsed.Season
-				if targetSeason <= 0 && subObj.SeasonNum > 0 {
-					targetSeason = subObj.SeasonNum
-				}
-				if targetSeason <= 0 {
-					targetSeason = 1
-				}
-				isMovie := subObj.MediaType == "movie"
-				isSingleEp := !isMovie && oldParsed.Episode > 0 && (oldParsed.EpisodeEnd == 0 || oldParsed.EpisodeEnd == oldParsed.Episode)
-				if isMovie || isSingleEp {
-					targetEp := 1
-					if isSingleEp {
-						targetEp = oldParsed.Episode
-					}
-					if eps, eerr := db.ListSubscriptionEpisodes(item.TaskID); eerr == nil {
-						for _, ep := range eps {
-							if ep.Status != "verified" || strings.TrimSpace(ep.LandedPath) == "" || strings.TrimSpace(ep.TargetStorageID) == "" {
-								continue
-							}
-							if !isMovie && (ep.SeasonNum != targetSeason || ep.EpisodeNum != targetEp) {
-								continue
-							}
-							if isMovie && ep.EpisodeNum != 1 {
-								continue
-							}
-							candSID := strings.TrimSpace(ep.TargetStorageID)
-							candPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep.LandedPath), "\\", "/"), "/"))
-							if candPath == "/" || strings.Contains(candPath, "..") || (candSID == oldSID && candPath == oldPath) {
-								continue
-							}
-							if !allowedRoot(candSID, candPath) {
-								continue
-							}
-							if !isMovie {
-								candParsed := ParseMediaInfoFull(path.Base(candPath))
-								if !candParsed.HasExplicitSeason {
-									if ps, ok := ParseSeasonDirName(path.Base(path.Dir(candPath))); ok {
-										candParsed.Season = ps
-									}
-								}
-								if candParsed.Episode != targetEp || (candParsed.EpisodeEnd > 0 && candParsed.EpisodeEnd != targetEp) {
-									continue
-								}
-								if candParsed.HasExplicitSeason && candParsed.Season != targetSeason {
-									continue
-								}
-							}
-							cSt, cerr := db.GetStorage(candSID, true)
-							if cerr != nil {
-								continue
-							}
-							cDrv, cerr := storage.OpenDriverWithDB(db, cSt)
-							if cerr != nil {
-								continue
-							}
-							if ci, cerr := cDrv.Stat(ctx, candPath); cerr == nil && !ci.IsDir {
-								if item.ExpectedSize <= 0 || ci.SizeByte >= item.ExpectedSize {
-									newSID, newPath, newInfo, nerr = candSID, candPath, ci, nil
-									break
-								}
-							}
-						}
-					}
+					return block(why + "，已拦截删除")
 				}
 			}
+		} else {
+			if !allowedRoot(newSID, newPath) {
+				return block("新版本替代引用超出订阅目标目录范围，已拦截删除")
+			}
+			newSt, nerr := db.GetStorage(newSID, true)
+			if nerr != nil {
+				return block("新版本目标存储不存在，已拦截删除")
+			}
+			newDrv, nerr := storage.OpenDriverWithDB(db, newSt)
+			if nerr != nil {
+				return block("无法打开新版本目标存储，已拦截删除：" + SanitizeErrForLog(nerr))
+			}
+			nsCtx, nsCancel := rpcCtx(ctx)
+			newInfo, nerr := newDrv.Stat(nsCtx, newPath)
+			nsCancel()
+			if nerr != nil && isCtxCancelled(ctx, nerr) {
+				return deferReady("任务取消或服务停机，已退回待核验队列")
+			}
+			if nerr != nil || newInfo.IsDir {
+				return block("无法确认新版本文件已落盘存在，已拦截删除")
+			}
+			if item.ExpectedSize <= 0 || newInfo.SizeByte <= 0 || newInfo.SizeByte < item.ExpectedSize {
+				return block("新版本文件体积非法（<=0）或小于预期，已拦截删除")
+			}
+			if strings.TrimSpace(item.TargetFileID) == "" && strings.TrimSpace(item.TargetHash) == "" {
+				return block("新版本替代文件缺少强指纹（FileID/Hash），已拦截删除")
+			}
+			if item.TargetFileID != "" && newInfo.FileID != item.TargetFileID {
+				return block("新版本文件编号缺失或已变更，已拦截删除")
+			}
+			if newSt.DriverType == "local" {
+				if strings.TrimSpace(item.TargetHash) == "" {
+					return block("本地新版本文件缺少 SHA-256 指纹，已拦截删除")
+				}
+				newLocal, jerr := storage.SafeJoin(newSt.Config.RootPath, newPath)
+				if jerr != nil {
+					return block("新版本本地路径校验失败，已拦截删除")
+				}
+				newLinfo, lerr := os.Lstat(newLocal)
+				if lerr != nil || newLinfo.IsDir() || newLinfo.Mode()&os.ModeSymlink != 0 {
+					return block("新版本本地路径为目录或软链接，已拦截删除")
+				}
+				gotH, herr := fileSHA256Verified(ctx, newLocal, newLinfo)
+				if herr != nil {
+					if isCtxCancelled(ctx, herr) {
+						return deferReady("任务取消或服务停机，已退回待核验队列")
+					}
+					return block("新版本本地文件哈希读取失败，已拦截删除")
+				}
+				if !strings.EqualFold(gotH, item.TargetHash) {
+					return block("新版本本地文件哈希已变更，已拦截删除")
+				}
+			} else if item.TargetHash != "" && (newInfo.Hash == "" || !strings.EqualFold(newInfo.Hash, item.TargetHash)) {
+				return block("新版本文件哈希缺失或已变更，已拦截删除")
+			}
 		}
-		if nerr != nil || newInfo.IsDir {
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法确认新版本文件已落盘存在，已拦截删除")
-			return false, true
-		}
-		if item.ExpectedSize > 0 && newInfo.SizeByte < item.ExpectedSize {
-			_ = db.UpdateCleanupStatus(id, "blocked", "新版本文件体积小于预期，已拦截删除")
-			return false, true
-		}
+
 		oldSt, oerr := db.GetStorage(oldSID, true)
 		if oerr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "旧版本存储不存在，已拦截删除")
-			return false, true
+			return block("旧版本存储不存在，已拦截删除")
 		}
 		oldDrv, oerr := storage.OpenDriverWithDB(db, oldSt)
 		if oerr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法打开旧版本存储，已拦截删除："+SanitizeErrForLog(oerr))
-			return false, true
+			return block("无法打开旧版本存储，已拦截删除：" + SanitizeErrForLog(oerr))
 		}
-		oldInfo, oerr := oldDrv.Stat(ctx, oldPath)
+		osCtx, osCancel := rpcCtx(ctx)
+		oldInfo, oerr := oldDrv.Stat(osCtx, oldPath)
+		osCancel()
 		if oerr != nil {
-			if errors.Is(oerr, os.ErrNotExist) {
-				_ = db.UpdateCleanupStatus(id, "deleted", "旧版本云盘文件已不存在")
-				return false, false
+			if isCtxCancelled(ctx, oerr) {
+				return deferReady("任务取消或服务停机，已退回待核验队列")
 			}
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法确认旧版本文件状态，已拦截删除："+SanitizeErrForLog(oerr))
-			return false, true
+			if errors.Is(oerr, os.ErrNotExist) {
+				return markDeletedFromVerify("旧版本云盘文件已不存在")
+			}
+			return block("无法确认旧版本文件状态，已拦截删除：" + SanitizeErrForLog(oerr))
 		}
 		if oldInfo.IsDir {
-			_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：拒绝将整个目录作为洗版旧文件删除")
-			return false, true
+			return block("安全保护：拒绝将整个目录作为洗版旧文件删除")
 		}
-		eps, eerr := db.ListSubscriptionEpisodes(item.TaskID)
-		if eerr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法校验订阅分集引用，已拦截删除："+SanitizeErrForLog(eerr))
-			return false, true
+		// Verify old file identity snapshot has NOT drifted (prevents deleting a newly reused file at the same path).
+		if item.SourceFileID != "" && oldInfo.FileID != item.SourceFileID {
+			return block("旧路径文件编号与洗版快照不符，疑似路径已被复用，已拦截删除")
 		}
-		for _, ep := range eps {
-			if ep.Status != "verified" || strings.TrimSpace(ep.LandedPath) == "" {
-				continue
+		if item.SourceSize >= 0 && oldInfo.SizeByte != item.SourceSize {
+			return block("旧路径文件大小与洗版快照不符，疑似路径已被复用，已拦截删除")
+		}
+		if item.SourceMtimeNs > 0 && oldInfo.MtimeNs != item.SourceMtimeNs {
+			return block("旧路径修改时间缺失或与洗版快照不符，疑似路径已被复用，已拦截删除")
+		}
+		var oldLocalPath string
+		var oldLocalInfo os.FileInfo
+		if oldSt.DriverType == "local" {
+			var jerr error
+			oldLocalPath, jerr = storage.SafeJoin(oldSt.Config.RootPath, oldPath)
+			if jerr != nil {
+				return block("旧路径本地校验失败，已拦截删除")
 			}
-			epPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(ep.LandedPath), "\\", "/"), "/"))
-			if strings.TrimSpace(ep.TargetStorageID) == oldSID && epPath == oldPath {
-				_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：旧版本文件仍被其他已入库集数引用，已拦截删除")
+			oldLocalInfo, jerr = os.Lstat(oldLocalPath)
+			if jerr != nil {
+				return block("旧路径本地状态读取失败，已拦截删除")
+			}
+			if oldLocalInfo.IsDir() || oldLocalInfo.Mode()&os.ModeSymlink != 0 {
+				return block("旧路径为目录或软链接，已拦截删除")
+			}
+		}
+		if item.SourceHash != "" {
+			if oldSt.DriverType == "local" {
+				gotH, herr := fileSHA256Verified(ctx, oldLocalPath, oldLocalInfo)
+				if herr != nil {
+					if isCtxCancelled(ctx, herr) {
+						return deferReady("任务取消或服务停机，已退回待核验队列")
+					}
+					return block("旧路径文件内容哈希读取失败，已拦截删除")
+				}
+				if !strings.EqualFold(gotH, item.SourceHash) {
+					return block("旧路径文件内容哈希与洗版快照不符，已拦截删除")
+				}
+			} else if oldInfo.Hash == "" || !strings.EqualFold(oldInfo.Hash, item.SourceHash) {
+				return block("旧路径远端文件哈希与洗版快照不符或缺失，已拦截删除")
+			} else if item.SourceHashAlg != "" && oldInfo.HashAlg != "" && !strings.EqualFold(oldInfo.HashAlg, item.SourceHashAlg) {
+				return block("旧路径远端文件哈希算法与洗版快照不符，已拦截删除")
+			}
+		}
+		// Cross-subscription reference guard: block deletion if ANY subscription still references this path.
+		if inUse, herr := db.HasAnyVerifiedEpisodeAtPath(oldSID, oldPath); herr != nil {
+			return block("无法校验全库订阅分集引用，已拦截删除：" + SanitizeErrForLog(herr))
+		} else if inUse {
+			return block("安全保护：旧版本文件仍被已入库集数引用，已拦截删除")
+		}
+		if !isMovie {
+			oldParsed := ParseMediaInfoFull(path.Base(oldPath))
+			if oldParsed.Episode > 0 && oldParsed.EpisodeEnd > oldParsed.Episode {
+				covered := make(map[int]bool)
+				for _, ep := range upMeta.CoveredEpisodes {
+					covered[ep] = true
+				}
+				if len(upMeta.ReplacementRefs) > 0 {
+					for _, ref := range upMeta.ReplacementRefs {
+						if ref.Episode > 0 {
+							covered[ref.Episode] = true
+						}
+						rp := ParseMediaInfoFull(path.Base(ref.Path))
+						if rp.Episode > 0 {
+							end := rp.EpisodeEnd
+							if end < rp.Episode {
+								end = rp.Episode
+							}
+							for e := rp.Episode; e <= end; e++ {
+								covered[e] = true
+							}
+						}
+					}
+				} else {
+					np := ParseMediaInfoFull(path.Base(newPath))
+					if np.Episode > 0 {
+						end := np.EpisodeEnd
+						if end < np.Episode {
+							end = np.Episode
+						}
+						for e := np.Episode; e <= end; e++ {
+							covered[e] = true
+						}
+					}
+				}
+				for e := oldParsed.Episode; e <= oldParsed.EpisodeEnd; e++ {
+					if !covered[e] {
+						return block("安全保护：旧版本为多集合集文件而新版本未覆盖全部集数，已拦截删除")
+					}
+				}
+			}
+		}
+		if oldSt.DriverType == "local" && oldLocalPath != "" && item.SourceHash == "" {
+			return block("本地洗版旧文件缺少 SHA-256 快照（fail-closed），已拦截删除")
+		}
+		if ctx.Err() != nil {
+			return deferReady("任务取消或服务停机，已退回待核验队列")
+		}
+		if ok, cerr := db.CommitCleanupDelete(id); cerr != nil || !ok {
+			if cerr != nil {
+				log.Printf("cleanup commit delete error (id=%d): %v", id, cerr)
+			}
+			return false, false
+		}
+		phase = "deleting"
+		if oldSt.DriverType == "local" && oldLocalPath != "" {
+			if ok, cancelled, why := quarantineAndVerifyDeleteLocal(ctx, oldLocalPath, oldLocalInfo, item.SourceSize, item.SourceHash); !ok {
+				if cancelled {
+					finishChecked("deleting", "ready", why)
+					return false, false
+				}
+				finishChecked("deleting", "blocked", why)
+				return false, true
+			}
+		} else if idRem, ok := oldDrv.(storage.IdentityRemover); ok && item.SourceFileID != "" {
+			rCtx, rCancel := deleteRPCCtx(ctx)
+			rerr := idRem.RemoveByID(rCtx, oldPath, item.SourceFileID)
+			rCancel()
+			if rerr != nil {
+				finishChecked("deleting", "blocked", "身份绑定移入回收站失败："+SanitizeErrForLog(rerr))
+				return false, true
+			}
+		} else {
+			rCtx, rCancel := deleteRPCCtx(ctx)
+			rerr := oldDrv.Remove(rCtx, []string{oldPath})
+			rCancel()
+			if rerr != nil {
+				finishChecked("deleting", "blocked", "移入回收站失败："+SanitizeErrForLog(rerr))
 				return false, true
 			}
 		}
-		mediaType := ""
-		if subObj, serr := db.GetSubscription(item.TaskID); serr == nil {
-			mediaType = subObj.MediaType
-		} else if hist, herr := db.GetLatestSubscriptionHistoryByOriginalID(item.TaskID); herr == nil {
-			mediaType = hist.MediaType
-		} else {
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法确认订阅类型（防止误删合集文件），已拦截删除")
-			return false, true
-		}
-		if mediaType != "movie" {
-			oldParsed := ParseMediaInfoFull(path.Base(oldPath))
-			newParsed := ParseMediaInfoFull(path.Base(newPath))
-			if oldParsed.Episode > 0 && oldParsed.EpisodeEnd > oldParsed.Episode {
-				newEnd := newParsed.EpisodeEnd
-				if newEnd < newParsed.Episode {
-					newEnd = newParsed.Episode
-				}
-				if newParsed.Episode <= 0 || newParsed.Episode > oldParsed.Episode || newEnd < oldParsed.EpisodeEnd {
-					_ = db.UpdateCleanupStatus(id, "blocked", "安全保护：旧版本为多集合集文件而新版本未覆盖全部集数，已拦截删除")
-					return false, true
-				}
-			}
-		}
-		if rerr := oldDrv.Remove(ctx, []string{oldPath}); rerr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "移入回收站失败："+SanitizeErrForLog(rerr))
-			return false, true
-		}
-		_ = db.UpdateCleanupStatus(id, "deleted", "已安全核验新版本并移除旧版本文件")
+		finishChecked("deleting", "deleted", "已安全核验新版本及旧文件快照并移除旧版本文件")
+		phase = "deleted"
 		return true, false
 	}
 	// Verify item.File is strictly contained inside its pipeline's local source storage root (FAIL-CLOSED).
 	pl, perr := db.GetPipeline(item.TaskID)
 	if perr != nil {
-		_ = db.UpdateCleanupStatus(id, "blocked", "所属任务不存在或已删除，已拦截删除")
-		return false, true
+		return block("所属任务不存在或已删除，已拦截删除")
 	}
 	type srcCandidate struct {
 		storageID string
@@ -2026,97 +2998,168 @@ func verifyOneCleanupItem(parentCtx context.Context, db *store.DB, id int64, now
 		}
 	}
 	if matchedSrcStorageID == "" {
-		_ = db.UpdateCleanupStatus(id, "blocked", "本地待清理文件路径超出任务源存储根目录或源存储掉盘，已拦截删除")
-		return false, true
+		return block("本地待清理文件路径超出任务源存储根目录或源存储掉盘，已拦截删除")
 	}
 	// Enforce real RFC3339 due_at gating fail-closed while keeping status "ready" so scheduler can execute once due.
 	if strings.TrimSpace(item.DueAtISO) == "" {
-		_ = db.UpdateCleanupStatus(id, "blocked", "到期时间缺失（fail-closed），已拦截删除")
-		return false, true
+		return block("到期时间缺失（fail-closed），已拦截删除")
 	}
 	dueTime, dueErr := time.Parse(time.RFC3339, item.DueAtISO)
 	if dueErr != nil {
-		_ = db.UpdateCleanupStatus(id, "blocked", "到期时间格式非法（fail-closed），已拦截删除")
-		return false, true
+		return block("到期时间格式非法（fail-closed），已拦截删除")
 	}
 	if now.Before(dueTime) {
-		_ = db.UpdateCleanupStatus(id, "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
+		finishChecked("verifying", "ready", fmt.Sprintf("尚未到期（将于 %s 到期）", dueTime.Format("2006-01-02 15:04")))
 		return false, true
+	}
+	if item.ExpectedSize < 0 {
+		return block("预期文件体积未知（fail-closed），已拦截删除")
 	}
 	linfo, err := os.Lstat(item.File)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			_ = db.UpdateCleanupStatus(id, "deleted", "本地文件已不存在")
-			return false, false
+			return markDeletedFromVerify("本地文件已不存在")
 		}
-		_ = db.UpdateCleanupStatus(id, "blocked", "无法读取本地文件："+SanitizeErrForLog(err))
-		return false, true
+		return block("无法读取本地文件：" + SanitizeErrForLog(err))
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		_ = db.UpdateCleanupStatus(id, "blocked", "本地文件为软链接，已拦截删除")
-		return false, true
+		return block("本地文件为软链接，已拦截删除")
 	}
-	if item.ExpectedSize > 0 && linfo.Size() != item.ExpectedSize {
-		_ = db.UpdateCleanupStatus(id, "blocked", "本地文件大小已变化，疑似被替换，已拦截删除")
-		return false, true
+	if linfo.Size() != item.ExpectedSize {
+		return block("本地文件大小已变化，疑似被替换，已拦截删除")
 	}
 	if strings.TrimSpace(item.ExpectedHash) == "" {
-		_ = db.UpdateCleanupStatus(id, "blocked", "缺少源文件哈希校验（fail-closed），已拦截删除")
-		return false, true
+		return block("缺少源文件哈希校验（fail-closed），已拦截删除")
 	}
-	h, err := fileSHA256Ctx(ctx, item.File)
-	if err != nil || h != item.ExpectedHash {
-		_ = db.UpdateCleanupStatus(id, "blocked", "本地文件校验失败或哈希不符，已拦截删除")
-		return false, true
+	h, err := fileSHA256Verified(ctx, item.File, linfo)
+	if err != nil {
+		if isCtxCancelled(ctx, err) {
+			return deferReady("任务取消或服务停机，已退回待核验队列")
+		}
+		return block("本地文件校验失败或实体已变化，已拦截删除")
 	}
-	// Verify remote target exists and matches size — FAIL CLOSED on any error or malformed TargetRef.
+	if !strings.EqualFold(h, item.ExpectedHash) {
+		return block("本地文件校验失败或哈希不符，已拦截删除")
+	}
+	// Verify remote/local target exists, matches exact size AND content proof — FAIL CLOSED on any gap.
 	if parts := strings.SplitN(item.TargetRef, ":", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
 		dstSt, err := db.GetStorage(parts[0], true)
 		if err != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "目标存储不存在或已移除，已拦截删除")
-			return false, true
+			return block("目标存储不存在或已移除，已拦截删除")
 		}
 		drv, err := storage.OpenDriverWithDB(db, dstSt)
 		if err != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "无法打开目标存储驱动，已拦截删除："+SanitizeErrForLog(err))
-			return false, true
+			return block("无法打开目标存储驱动，已拦截删除：" + SanitizeErrForLog(err))
 		}
-		remoteEntry, serr := drv.Stat(ctx, parts[1])
+		pCtx, pCancel := rpcCtx(ctx)
+		remoteEntry, serr := drv.Stat(pCtx, parts[1])
+		pCancel()
 		if serr != nil {
-			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件无法确认存在，已拦截删除："+SanitizeErrForLog(serr))
-			return false, true
+			if isCtxCancelled(ctx, serr) {
+				return deferReady("任务取消或服务停机，已退回待核验队列")
+			}
+			return block("远端目标文件无法确认存在，已拦截删除：" + SanitizeErrForLog(serr))
 		}
 		if remoteEntry.IsDir {
-			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标为目录而非文件，已拦截删除")
-			return false, true
+			return block("远端目标为目录而非文件，已拦截删除")
+		}
+		if remoteEntry.SizeByte != item.ExpectedSize {
+			return block("目标文件大小与预期不一致，已拦截删除")
 		}
 		if dstSt.DriverType == "local" {
-			if dstLocal, jerr := storage.SafeJoin(dstSt.Config.RootPath, parts[1]); jerr == nil {
-				if dinfo, dlerr := os.Lstat(dstLocal); dlerr == nil {
-					if dinfo.Mode()&os.ModeSymlink != 0 {
-						_ = db.UpdateCleanupStatus(id, "blocked", "目标路径为软链接，已拦截删除")
-						return false, true
-					}
-					if os.SameFile(linfo, dinfo) {
-						_ = db.UpdateCleanupStatus(id, "blocked", "目标路径指向源文件本身，已拦截删除")
-						return false, true
-					}
+			dstLocal, jerr := storage.SafeJoin(dstSt.Config.RootPath, parts[1])
+			if jerr != nil {
+				return block("目标路径越界或非法，已拦截删除")
+			}
+			dinfo, dlerr := os.Lstat(dstLocal)
+			if dlerr != nil {
+				return block("无法读取本地目标文件，已拦截删除：" + SanitizeErrForLog(dlerr))
+			}
+			if dinfo.Mode()&os.ModeSymlink != 0 {
+				return block("目标路径为软链接，已拦截删除")
+			}
+			if os.SameFile(linfo, dinfo) {
+				return block("目标路径指向源文件本身，已拦截删除")
+			}
+			wantDstHash := strings.TrimSpace(item.TargetHash)
+			if wantDstHash == "" {
+				wantDstHash = strings.TrimSpace(item.ExpectedHash)
+			}
+			if wantDstHash == "" {
+				return block("缺少目标文件哈希校验（fail-closed），已拦截删除")
+			}
+			gotDstHash, herr := fileSHA256Verified(ctx, dstLocal, dinfo)
+			if herr != nil {
+				if isCtxCancelled(ctx, herr) {
+					return deferReady("任务取消或服务停机，已退回待核验队列")
 				}
+				return block("本地目标文件内容读取失败或实体已变化，已拦截删除")
+			}
+			if !strings.EqualFold(gotDstHash, wantDstHash) {
+				return block("本地目标文件内容已被替换或哈希不符，已拦截删除")
+			}
+		} else {
+			if item.TargetFileID != "" && remoteEntry.FileID != item.TargetFileID {
+				return block("远端目标文件编号缺失或已变化，疑似被替换，已拦截删除")
+			}
+			alg := strings.ToLower(strings.TrimSpace(item.TargetHashAlg))
+			if alg == "etag" {
+				return block("不透明 ETag 不作为内容摘要证明（fail-closed），已拦截删除")
+			}
+			if isStrongContentAlg(alg) {
+				if strings.TrimSpace(item.TargetHash) == "" || strings.TrimSpace(remoteEntry.Hash) == "" || !strings.EqualFold(remoteEntry.Hash, item.TargetHash) {
+					return block("远端目标文件哈希不一致或缺失，已拦截删除")
+				}
+				if remoteEntry.HashAlg != "" && !strings.EqualFold(remoteEntry.HashAlg, alg) {
+					return block("远端目标文件哈希算法与记录不符，已拦截删除")
+				}
+				if alg == "sha256" && strings.TrimSpace(item.ExpectedHash) != "" && !strings.EqualFold(item.TargetHash, item.ExpectedHash) {
+					return block("远端目标 SHA-256 与源文件预期哈希不符，已拦截删除")
+				}
+			} else if alg == "" {
+				// Legacy queue compatibility (extra_engine_test.go:44-67): allow ONLY when source,
+				// enqueued target snapshot, and live remote hash are ALL the exact same 64-hex SHA-256.
+				if !isHexSHA256(item.ExpectedHash) ||
+					!strings.EqualFold(strings.TrimSpace(item.TargetHash), strings.TrimSpace(item.ExpectedHash)) ||
+					!strings.EqualFold(strings.TrimSpace(remoteEntry.Hash), strings.TrimSpace(item.ExpectedHash)) {
+					return block("历史队列缺少内容算法且三方 SHA-256 不一致（fail-closed），已拦截删除")
+				}
+			} else {
+				return block("远端目标哈希算法不受信任（fail-closed），已拦截删除")
 			}
 		}
-		if item.ExpectedSize > 0 && remoteEntry.SizeByte != item.ExpectedSize {
-			_ = db.UpdateCleanupStatus(id, "blocked", "远端目标文件大小与源文件不一致（或为 0 字节），已拦截删除")
-			return false, true
-		}
 	} else {
-		_ = db.UpdateCleanupStatus(id, "blocked", "远端目标引用信息缺失或格式非法，已拦截删除")
+		return block("远端目标引用信息缺失或格式非法，已拦截删除")
+	}
+	if ctx.Err() != nil {
+		return deferReady("任务取消或服务停机，已退回待核验队列")
+	}
+	if ok, cerr := db.CommitCleanupDelete(id); cerr != nil || !ok {
+		if cerr != nil {
+			log.Printf("cleanup commit delete error (id=%d): %v", id, cerr)
+		}
+		return false, false
+	}
+	phase = "deleting"
+	extraAlg := ""
+	extraWant := ""
+	if strings.ToLower(strings.TrimSpace(item.TargetHashAlg)) != "sha256" && isStrongContentAlg(item.TargetHashAlg) && strings.TrimSpace(item.TargetHash) != "" {
+		extraAlg = strings.ToLower(strings.TrimSpace(item.TargetHashAlg))
+		extraWant = strings.TrimSpace(item.TargetHash)
+	}
+	if ok, cancelled, why := quarantineAndVerifyDeleteLocalWithDigest(ctx, item.File, linfo, item.ExpectedSize, item.ExpectedHash, extraAlg, extraWant); !ok {
+		if cancelled {
+			finishChecked("deleting", "ready", why)
+			return false, false
+		}
+		finishChecked("deleting", "blocked", why)
 		return false, true
 	}
-	if err := os.Remove(item.File); err != nil {
-		_ = db.UpdateCleanupStatus(id, "blocked", "删除失败："+SanitizeErrForLog(err))
-		return false, true
+	finishChecked("deleting", "deleted", "已完成到期与双校验并安全清理")
+	phase = "deleted"
+	if testPostDeleteCleanupHook != nil {
+		testPostDeleteCleanupHook()
 	}
-	_ = db.UpdateCleanupStatus(id, "deleted", "已完成到期与双校验并安全清理")
 
 	// Optionally remove empty parent directories up to maxParentDepth strictly inside task's source directory.
 	if p, err := db.GetPipeline(item.TaskID); err == nil {
@@ -2211,7 +3254,46 @@ func verifyOneCleanupItem(parentCtx context.Context, db *store.DB, id int64, now
 	return true, false
 }
 
-var cleanupInFlight sync.Map
+var (
+	cleanupInFlight    sync.Map
+	activeCleanupMu    sync.Mutex
+	activeCleanupCond  = sync.NewCond(&activeCleanupMu)
+	activeCleanupCount int
+	cleanupMaintenance atomic.Bool
+)
+
+// SetCleanupMaintenance toggles the process-wide guard preventing new cleanups during backup restore.
+func SetCleanupMaintenance(enabled bool) {
+	cleanupMaintenance.Store(enabled)
+}
+
+// HasActiveCleanups reports whether any delayed cleanup verification/deletion is currently executing.
+func HasActiveCleanups() bool {
+	activeCleanupMu.Lock()
+	n := activeCleanupCount
+	activeCleanupMu.Unlock()
+	return n > 0
+}
+
+// WaitActiveCleanups waits until all active cleanups finish or ctx expires (WaitGroup-free, leak-free).
+func WaitActiveCleanups(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stop := context.AfterFunc(ctx, func() {
+		activeCleanupMu.Lock()
+		activeCleanupCond.Broadcast()
+		activeCleanupMu.Unlock()
+	})
+	defer stop()
+	activeCleanupMu.Lock()
+	for activeCleanupCount > 0 && ctx.Err() == nil {
+		activeCleanupCond.Wait()
+	}
+	done := activeCleanupCount == 0
+	activeCleanupMu.Unlock()
+	return done
+}
 
 // ResetCleanupInFlight clears the process-wide in-flight cleanup guard (e.g. after backup restore).
 func ResetCleanupInFlight() {
@@ -2226,16 +3308,39 @@ func VerifyAndDeleteCleanup(db *store.DB, ids []int64) (deleted int, blocked int
 }
 
 func VerifyAndDeleteCleanupContext(ctx context.Context, db *store.DB, ids []int64) (deleted int, blocked int) {
+	if cleanupMaintenance.Load() {
+		return 0, 0
+	}
 	now := time.Now()
 	for _, id := range ids {
+		if cleanupMaintenance.Load() {
+			break
+		}
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
 		if _, loaded := cleanupInFlight.LoadOrStore(id, struct{}{}); loaded {
 			continue
 		}
+		activeCleanupMu.Lock()
+		if cleanupMaintenance.Load() {
+			activeCleanupMu.Unlock()
+			cleanupInFlight.Delete(id)
+			break
+		}
+		activeCleanupCount++
+		activeCleanupMu.Unlock()
 		d, b := func() (bool, bool) {
-			defer cleanupInFlight.Delete(id)
+			defer func() {
+				cleanupInFlight.Delete(id)
+				activeCleanupMu.Lock()
+				activeCleanupCount--
+				if activeCleanupCount <= 0 {
+					activeCleanupCount = 0
+					activeCleanupCond.Broadcast()
+				}
+				activeCleanupMu.Unlock()
+			}()
 			return verifyOneCleanupItem(ctx, db, id, now)
 		}()
 		if d {
@@ -2248,16 +3353,25 @@ func VerifyAndDeleteCleanupContext(ctx context.Context, db *store.DB, ids []int6
 	return deleted, blocked
 }
 
-func fileSHA256Ctx(ctx context.Context, p string) (string, error) {
+func fileSHA256Verified(ctx context.Context, p string, expectedLinfo os.FileInfo) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	if expectedLinfo != nil {
+		fi, serr := f.Stat()
+		if serr != nil {
+			return "", serr
+		}
+		if fi.IsDir() || !os.SameFile(expectedLinfo, fi) {
+			return "", errors.New("file identity changed before hashing (TOCTOU)")
+		}
+	}
 	h := sha256.New()
 	buf := make([]byte, 64*1024)
 	for {
-		if ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		n, rerr := f.Read(buf)
@@ -2272,6 +3386,10 @@ func fileSHA256Ctx(ctx context.Context, p string) (string, error) {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileSHA256Ctx(ctx context.Context, p string) (string, error) {
+	return fileSHA256Verified(ctx, p, nil)
 }
 
 func fileSHA256(p string) (string, error) {
@@ -2438,18 +3556,40 @@ func AuditLocalLibraryContext(ctx context.Context, db *store.DB, rootDir string)
 // BDMV/VIDEO_TS collapsing, season directory inheritance, STRM BOM/UNC/single-decode checks,
 // and optional prefix-scoped DB replacement (so auditing a subdir never wipes sibling dirs).
 func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, replaceScopedOnly bool) ([]store.MediaAsset, map[string]int, error) {
+	out, err := AuditLocalLibraryDetailed(ctx, db, rootDir, replaceScopedOnly)
+	if err != nil {
+		return out.Assets, out.Stats, err
+	}
+		if out.ScanIncomplete {
+			if out.Stats == nil {
+				out.Stats = map[string]int{}
+			}
+			out.Stats["scanIncomplete"] = 1
+			reason := strings.TrimSpace(out.IncompleteReason)
+			if reason == "" {
+				reason = fmt.Sprintf("失败目录 %d 个", len(out.FailedDirs))
+			}
+			return out.Assets, out.Stats, fmt.Errorf("媒体库扫描不完整（%s），已保留原有检查记录未覆盖", reason)
+		}
+	return out.Assets, out.Stats, nil
+}
+
+// AuditLocalLibraryDetailed runs local library audit returning explicit completeness diagnostics.
+func AuditLocalLibraryDetailed(ctx context.Context, db *store.DB, rootDir string, replaceScopedOnly bool) (AuditOutcome, error) {
 	stats := map[string]int{"total": 0, "ok": 0, "duplicate": 0, "deadLink": 0, "unmatched": 0, "missing": 0}
+	out := AuditOutcome{Stats: stats, ScannedRoot: rootDir}
 	if rootDir == "" {
-		return []store.MediaAsset{}, stats, nil
+		out.Assets = []store.MediaAsset{}
+		return out, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, stats, err
+		return out, err
 	}
 	if _, err := os.Stat(rootDir); err != nil {
-		return nil, stats, fmt.Errorf("媒体库目录不可访问: %w", err)
+		return out, fmt.Errorf("媒体库目录不可访问: %w", err)
 	}
 	if !auditRunning.CompareAndSwap(false, true) {
-		return nil, stats, fmt.Errorf("媒体库检查正在进行中，请稍候再试")
+		return out, fmt.Errorf("媒体库检查正在进行中，请稍候再试")
 	}
 	defer auditRunning.Store(false)
 
@@ -2466,16 +3606,10 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 			allowedExts[ne] = true
 		}
 	}
-	type auditEpGroup struct {
-		title  string
-		year   int
-		season int
-		dir    string
-		eps    []int
-	}
 	assets := make([]store.MediaAsset, 0)
 	byTitleKey := make(map[string][]int)
 	epTracker := make(map[string]*auditEpGroup)
+	dirEntries := make([]auditDirEntry, 0)
 	seenDiscDirs := make(map[string]bool)
 	skipDirs := map[string]bool{
 		"@eadir": true, "#recycle": true, ".git": true,
@@ -2484,11 +3618,15 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		".trickplay": true,
 	}
 
+	var failedDirs []string
+	scanIncomplete := false
 	walkErr := filepath.WalkDir(rootDir, func(p string, d os.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
+			scanIncomplete = true
+			failedDirs = append(failedDirs, p)
 			if d != nil && d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -2535,6 +3673,17 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 			if skipDirs[lowName] || IsExcludedMetaDir(d.Name()) {
 				return filepath.SkipDir
 			}
+			if !sameCleanDir(p, rootDir) {
+				normT, y, tid := normalizeAuditDirTitle(d.Name())
+				dirEntries = append(dirEntries, auditDirEntry{
+					parentCat: filepath.Dir(p),
+					dirName:   d.Name(),
+					fullPath:  p,
+					tmdbID:    tid,
+					normTitle: normT,
+					year:      y,
+				})
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -2543,9 +3692,16 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		}
 		normName := normalizeMediaFilenameForParse(d.Name())
 		info := ParseMediaInfoFull(normName)
+		e0Season, isE0 := parseAuditExplicitE0(normName)
+		if info.Episode == 0 && !isE0 {
+			if fep, ok := parseAuditFallbackEp(normName); ok {
+				info.Episode = fep
+			}
+		}
 		relFromRoot, _ := filepath.Rel(rootDir, p)
 		parentDir := filepath.Dir(p)
 		parentDirName := filepath.Base(parentDir)
+		seriesDir := parentDir
 		trimTitle := strings.TrimSpace(info.Title)
 		isMinimalTitle := trimTitle == "" ||
 			pureEpTitleRe.MatchString(trimTitle) ||
@@ -2556,19 +3712,54 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 					info.Season = sNum
 					info.HasExplicitSeason = true
 				}
-				if info.Episode == 0 && reAllDigitsName.MatchString(trimTitle) {
+				if info.Episode == 0 && !isE0 && reAllDigitsName.MatchString(trimTitle) {
 					if n, nerr := strconv.Atoi(trimTitle); nerr == nil && n > 0 && n < 2000 && !isYearOrResolutionNum(n) {
 						info.Episode = n
 					}
 				}
 				gpPath := filepath.Dir(parentDir)
 				gpDir := filepath.Base(gpPath)
-				if gpDir != "." && gpDir != "" && (replaceScopedOnly || !sameCleanDir(gpPath, rootDir)) {
+				if gpDir != "." && gpDir != "" && !sameCleanDir(gpPath, rootDir) && !isGenericAuditDir(gpDir) {
+					seriesDir = gpPath
+				}
+				if gpDir != "." && gpDir != "" && (replaceScopedOnly || !sameCleanDir(gpPath, rootDir)) && !isGenericAuditDir(gpDir) {
 					gpInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(gpDir + ".mkv"))
 					if isMinimalTitle && gpInfo.Title != "" {
 						info.Title = gpInfo.Title
 					}
 					if info.Year == "" && gpInfo.Year != "" {
+						info.Year = gpInfo.Year
+					}
+				}
+			} else if sNum, isRel := ExtractSeasonFromReleaseDir(parentDirName); isRel {
+				if !info.HasExplicitSeason {
+					info.Season = sNum
+					info.HasExplicitSeason = true
+				}
+				gpPath := filepath.Dir(parentDir)
+				gpDir := filepath.Base(gpPath)
+				if gpDir != "." && gpDir != "" && !sameCleanDir(gpPath, rootDir) && !isGenericAuditDir(gpDir) {
+					seriesDir = gpPath
+					gpInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(gpDir + ".mkv"))
+					if isMinimalTitle && gpInfo.Title != "" {
+						info.Title = gpInfo.Title
+					}
+					if info.Year == "" && gpInfo.Year != "" {
+						info.Year = gpInfo.Year
+					}
+				}
+			} else if IsVersionGroupDir(parentDirName) {
+				gpPath := filepath.Dir(parentDir)
+				gpDir := filepath.Base(gpPath)
+				if gpDir != "." && gpDir != "" && !sameCleanDir(gpPath, rootDir) && !isGenericAuditDir(gpDir) {
+					seriesDir = gpPath
+				}
+				if gpDir != "." && gpDir != "" && (replaceScopedOnly || !sameCleanDir(gpPath, rootDir)) && !isGenericAuditDir(gpDir) {
+					gpInfo := ParseMediaInfoFull(normalizeMediaFilenameForParse(gpDir + ".mkv"))
+					if isMinimalTitle && gpInfo.Title != "" && !isGenericAuditDir(gpDir) {
+						info.Title = gpInfo.Title
+					}
+					if info.Year == "" && gpInfo.Year != "" && !isGenericAuditDir(gpDir) {
 						info.Year = gpInfo.Year
 					}
 				}
@@ -2581,6 +3772,10 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 					info.Year = parentInfo.Year
 				}
 			}
+		}
+		if isE0 && !info.HasExplicitSeason {
+			info.Season = e0Season
+			info.HasExplicitSeason = true
 		}
 		title := info.Title
 		year, _ := strconv.Atoi(info.Year)
@@ -2600,7 +3795,7 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		detail := "正常"
 		target := ""
 		mtype := "movie"
-		if ep > 0 && ep <= 2000 {
+		if (ep > 0 && ep <= 2000) || isE0 {
 			mtype = "episode"
 		}
 		if ext == ".strm" {
@@ -2649,23 +3844,31 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 				detail = "STRM 目标地址为空或格式无效"
 			}
 		}
-		if state != "DEAD_LINK" && ep > 0 && ep <= 2000 && season > 0 {
-			epDirCtx := ""
-			if year == 0 {
-				seriesDir := parentDir
-				if _, isSeasonDir := ParseSeasonDirName(parentDirName); isSeasonDir {
-					seriesDir = filepath.Dir(parentDir)
+		if state != "DEAD_LINK" && ep > 0 && ep <= 2000 && season > 0 && !isE0 {
+			ids := ExtractExplicitIDs(p)
+			if ids.TMDBID == 0 {
+				if raw, rerr := readFileLimited(filepath.Join(seriesDir, "tvshow.nfo"), 64<<10); rerr == nil && len(raw) > 0 {
+					ids.TMDBID = ParseNFOExtended(raw).TMDBID
 				}
-				epDirCtx = strings.ToLower(filepath.ToSlash(filepath.Clean(seriesDir)))
 			}
-			tk := fmt.Sprintf("%s|%s|%d|S%02d", epDirCtx, strings.ToLower(title), year, season)
+			// Group episodes by explicit TMDB ID or normalized series root directory so mixed
+			// filenames inside the same show folder (e.g. "Show.S01E01" + "S01E22") never split.
+			tk := fmt.Sprintf("dir:%s|S%02d", strings.ToLower(filepath.ToSlash(filepath.Clean(seriesDir))), season)
+			if sameCleanDir(seriesDir, rootDir) {
+				tk = fmt.Sprintf("flat:%s|%d|S%02d", strings.ToLower(title), year, season)
+			}
+			if ids.TMDBID > 0 {
+				tk = fmt.Sprintf("tmdb:%d|S%02d", ids.TMDBID, season)
+			}
 			grp := epTracker[tk]
 			if grp == nil {
 				grp = &auditEpGroup{
-					title:  title,
-					year:   year,
-					season: season,
-					dir:    parentDir,
+					title:   title,
+					year:    year,
+					season:  season,
+					tmdbID:  ids.TMDBID,
+					dir:     parentDir,
+					seenEps: make(map[int]bool),
 				}
 				epTracker[tk] = grp
 			}
@@ -2674,10 +3877,13 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 				endEp = info.EpisodeEnd
 			}
 			for e := ep; e <= endEp; e++ {
-				grp.eps = append(grp.eps, e)
+				if !grp.seenEps[e] {
+					grp.seenEps[e] = true
+					grp.eps = append(grp.eps, e)
+				}
 			}
 		}
-		if year == 0 && !hasScrapedNFO && ep == 0 && state == "OK" {
+		if year == 0 && !hasScrapedNFO && ep == 0 && !isE0 && state == "OK" {
 			state = "UNMATCHED"
 			detail = "缺少发行年份或剧集号，建议规范命名"
 		}
@@ -2705,10 +3911,10 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		return nil
 	})
 	if walkErr != nil {
-		return nil, stats, fmt.Errorf("扫描媒体库失败，未覆盖原有检查记录: %w", walkErr)
+		return out, fmt.Errorf("扫描媒体库失败，未覆盖原有检查记录: %w", walkErr)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, stats, err
+		return out, err
 	}
 
 	// Detect duplicate versions (e.g. 1080p & 2160p)
@@ -2723,63 +3929,27 @@ func AuditLocalLibraryScoped(ctx context.Context, db *store.DB, rootDir string, 
 		}
 	}
 
-	// Detect missing episodes (bounded span to avoid false-positive storms from misparsed years)
-	for _, grp := range epTracker {
-		eps := grp.eps
-		sort.Ints(eps)
-		if len(eps) < 2 || eps[len(eps)-1]-eps[0] > 200 {
-			continue
-		}
-		seen := make(map[int]bool, len(eps))
-		for _, e := range eps {
-			seen[e] = true
-		}
-		startEp := eps[0]
-		if startEp > 1 && startEp <= 5 {
-			startEp = 1
-		}
-		for e := startEp; e <= eps[len(eps)-1]; e++ {
-			if !seen[e] {
-				assets = append(assets, store.MediaAsset{
-					MediaType:  "episode",
-					Title:      grp.title,
-					Year:       grp.year,
-					SeasonNum:  grp.season,
-					EpisodeNum: e,
-					State:      "MISSING",
-					Detail:     fmt.Sprintf("疑似缺失 S%02dE%02d", grp.season, e),
-					LocalPath:  grp.dir,
-				})
-			}
-		}
+	// Detect duplicate show/movie folders (e.g. "[tmdbid=X]" vs "{tmdbid-X}").
+	assets = append(assets, detectDuplicateShowDirs(dirEntries)...)
+
+	// Detect missing episodes (TMDB aired total when configured, otherwise local gap fallback).
+	assets = appendMissingEpisodes(ctx, db, epTracker, assets)
+	stats = computeAuditStats(assets)
+	out.Assets = assets
+	out.Stats = stats
+	out.ScanIncomplete = scanIncomplete
+	out.FailedDirs = failedDirs
+	if scanIncomplete && strings.TrimSpace(out.IncompleteReason) == "" {
+		out.IncompleteReason = fmt.Sprintf("%d 个子目录读取失败", len(failedDirs))
 	}
 
-	for _, a := range assets {
-		stats["total"]++
-		switch a.State {
-		case "OK":
-			stats["ok"]++
-		case "DUPLICATE":
-			stats["duplicate"]++
-		case "DEAD_LINK":
-			stats["deadLink"]++
-		case "UNMATCHED":
-			stats["unmatched"]++
-		case "MISSING":
-			stats["missing"]++
-		}
-	}
-
-	if replaceScopedOnly {
+	// GPT-11 & GPT-12: 残缺扫描不覆写快照；本地根扫描仅替换该本地根前缀，绝不清空其他存储或云盘记录
+	if !scanIncomplete {
 		if err := db.ReplaceMediaAssetsUnderPrefix(rootDir, assets); err != nil {
-			return nil, stats, err
-		}
-	} else {
-		if err := db.ReplaceMediaAssets(assets); err != nil {
-			return nil, stats, err
+			return out, err
 		}
 	}
-	return assets, stats, nil
+	return out, nil
 }
 
 /* ---------------- Media Server Refresh ---------------- */
@@ -3057,12 +4227,20 @@ func TestMediaServer(ctx context.Context, srv store.MediaServer) (int64, error) 
 var restoreMu sync.Mutex
 
 func CreateBackup(db *store.DB, backupDir, version, note string) (store.BackupSnapshot, error) {
+	return CreateBackupWithPrefix(db, backupDir, version, note, "bk_")
+}
+
+// CreateBackupWithPrefix creates an online SQLite backup snapshot with a custom ID prefix (e.g. "ai-").
+func CreateBackupWithPrefix(db *store.DB, backupDir, version, note, prefix string) (store.BackupSnapshot, error) {
 	if err := os.MkdirAll(backupDir, 0o700); err != nil {
 		return store.BackupSnapshot{}, err
 	}
+	if strings.TrimSpace(prefix) == "" {
+		prefix = "bk_"
+	}
 	rb := make([]byte, 4)
 	_, _ = rand.Read(rb)
-	id := fmt.Sprintf("bk_%d_%s", time.Now().Unix(), hex.EncodeToString(rb))
+	id := fmt.Sprintf("%s%d_%s", prefix, time.Now().Unix(), hex.EncodeToString(rb))
 	dst := filepath.Join(backupDir, id+".db")
 	if _, err := db.SQL().Exec(`VACUUM INTO ?`, filepath.ToSlash(dst)); err != nil {
 		_ = os.Remove(dst)
@@ -3307,6 +4485,13 @@ func RestoreBackupUnderMaintenance(db *store.DB, backupDir, version, id string) 
 		return preSnap, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE main.pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`); err != nil {
+		return preSnap, err
+	}
+	// Converge in-flight deletion_queue rows restored from snapshot so none stay stuck.
+	if _, err := tx.ExecContext(ctx, `UPDATE main.deletion_queue SET status='ready', reason='备份恢复收敛：待重新核验' WHERE status='verifying'`); err != nil {
+		return preSnap, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.deletion_queue SET status='blocked', reason='备份恢复收敛：原删除中断，需人工核实' WHERE status='deleting'`); err != nil {
 		return preSnap, err
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)

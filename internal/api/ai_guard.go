@@ -153,6 +153,7 @@ func isProtectedOutboundKey(k string) bool {
 		"refresh_token", "refreshtoken", "web_auth_token", "webauthtoken",
 		"client_secret", "clientsecret", "access_token", "accesstoken",
 		"allow_upload", "allowupload", "share_mode", "sharemode", "auth_mode", "authmode",
+		"autounlock", "auto_unlock", "maxunlockpoints", "max_unlock_points",
 		"clearcookie", "clear_cookie", "username", "useragent", "user_agent",
 		"host", "endpoint", "baseurl", "base_url", "url", "upstream", "token":
 		return true

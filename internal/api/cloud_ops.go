@@ -58,6 +58,9 @@ func (s *Server) registerCloudOpsBusOps() {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if p.Kind != "human" && strings.EqualFold(strings.TrimSpace(in.ConflictPolicy), "overwrite") && !principalHasPerm(p, bus.PermClean) {
+				return nil, fmt.Errorf("安全保护：AI 使用 overwrite 冲突策略执行秒传需要 clean 权限")
+			}
 			res, err := s.execStorageRapidImport(ctx, in)
 			if err == nil {
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "秒传导入", fmt.Sprintf("秒传导入完成：命中 %d / 跳过 %d / 未命中 %d", res["matched"], res["skipped"], res["missed"]), "storage.rapid_import", nil)

@@ -3,8 +3,11 @@ package storage
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/url"
 	"os"
@@ -13,6 +16,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
@@ -77,7 +81,9 @@ func (l *LocalDriver) touchesMountMarker(fullPath string) bool {
 			return true
 		}
 	}
-	cmpFull, cmpMarker := cleanFull, cleanMarker
+	realFull := resolvePathWithExistingAncestor(cleanFull)
+	realMarker := resolvePathWithExistingAncestor(cleanMarker)
+	cmpFull, cmpMarker := realFull, realMarker
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		cmpFull = strings.ToLower(cmpFull)
 		cmpMarker = strings.ToLower(cmpMarker)
@@ -90,6 +96,20 @@ func (l *LocalDriver) touchesMountMarker(fullPath string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// CanonicalDirKey returns a symlink-resolved directory key for cycle-free traversal.
+func (l *LocalDriver) CanonicalDirKey(relPath string) (string, bool) {
+	full, err := SafeJoin(l.root, relPath)
+	if err != nil {
+		return "", false
+	}
+	realPath := resolvePathWithExistingAncestor(full)
+	key := filepath.Clean(realPath)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		key = strings.ToLower(key)
+	}
+	return key, true
 }
 
 type ctxReader struct {
@@ -169,7 +189,6 @@ func (l *LocalDriver) List(ctx context.Context, relPath string) ([]Entry, error)
 		}
 		out = append(out, Entry{
 			ID:       "f_" + hex.EncodeToString(sum[:6]),
-			FileID:   hex.EncodeToString(sum[:8]),
 			Name:     it.Name(),
 			Path:     childRel,
 			IsDir:    isDir,
@@ -322,8 +341,21 @@ func (l *LocalDriver) Remove(ctx context.Context, relPaths []string) error {
 		if l.touchesMountMarker(full) {
 			return fmt.Errorf("安全保护：禁止删除防掉盘标识文件或其父目录")
 		}
-		if err := os.RemoveAll(full); err != nil {
-			return err
+		linfo, lerr := os.Lstat(full)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return lerr
+		}
+		if linfo.IsDir() {
+			if err := os.RemoveAll(full); err != nil {
+				return err
+			}
+		} else {
+			if err := os.Remove(full); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -352,7 +384,6 @@ func (l *LocalDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
 	}
 	return Entry{
 		ID:       "f_" + hex.EncodeToString(sum[:6]),
-		FileID:   hex.EncodeToString(sum[:8]),
 		Name:     info.Name(),
 		Path:     normRel,
 		IsDir:    info.IsDir(),
@@ -391,6 +422,64 @@ func (l *LocalDriver) OpenRead(ctx context.Context, relPath string) (io.ReadClos
 	return f, info.Size(), nil
 }
 
+var localWriteShards [64]sync.Mutex
+
+func localWriteLockFor(fullPath string) *sync.Mutex {
+	key := filepath.Clean(fullPath)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		key = strings.ToLower(key)
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &localWriteShards[h.Sum32()%uint32(len(localWriteShards))]
+}
+
+// LockLocalPath locks the shard mutex corresponding to full and returns an unlock function.
+// Shared between LocalDriver.WriteStream and engine tryAtomicLocalLink to prevent races.
+func LockLocalPath(full string) func() {
+	lock := localWriteLockFor(full)
+	lock.Lock()
+	return lock.Unlock
+}
+
+// RemoveSingleFile removes a regular file or symlink strictly refusing directories.
+func (l *LocalDriver) RemoveSingleFile(ctx context.Context, relPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := l.checkMount(); err != nil {
+		return err
+	}
+	if err := ValidateRemovePaths([]string{relPath}); err != nil {
+		return err
+	}
+	absRoot, err := filepath.Abs(l.root)
+	if err != nil {
+		return err
+	}
+	full, err := SafeJoin(l.root, strings.TrimSpace(relPath))
+	if err != nil {
+		return err
+	}
+	if full == absRoot {
+		return fmt.Errorf("安全保护：禁止删除存储根目录")
+	}
+	if l.touchesMountMarker(full) {
+		return fmt.Errorf("安全保护：禁止删除防掉盘标识文件或其父目录")
+	}
+	linfo, lerr := os.Lstat(full)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return lerr
+	}
+	if linfo.IsDir() {
+		return fmt.Errorf("安全保护：拒绝将目录作为单文件删除：%s", relPath)
+	}
+	return os.Remove(full)
+}
+
 func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
 	if err := l.checkMount(); err != nil {
 		return Entry{}, err
@@ -410,16 +499,19 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 		return Entry{}, fmt.Errorf("安全保护：禁止覆写防掉盘标识文件")
 	}
 	targetPerm := os.FileMode(0o644)
-	if info, serr := os.Stat(full); serr == nil {
+	if info, serr := os.Lstat(full); serr == nil {
 		if info.IsDir() {
 			return Entry{}, fmt.Errorf("目标路径是目录，拒绝覆盖写入：%s", relPath)
 		}
 		if !overwrite {
-			return l.Stat(ctx, relPath)
+			existing, _ := l.Stat(ctx, relPath)
+			return existing, ErrAlreadyExists
 		}
 		if info.Mode().Perm() != 0 {
 			targetPerm = info.Mode().Perm()
 		}
+	} else if !os.IsNotExist(serr) {
+		return Entry{}, serr
 	}
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return Entry{}, err
@@ -429,10 +521,26 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 		return Entry{}, err
 	}
 	tmp := out.Name()
-	if _, err := io.Copy(out, ctxReader{ctx: ctx, r: r}); err != nil {
+	h := sha256.New()
+	sr := newStrictSizeReader(ctxReader{ctx: ctx, r: r}, size)
+	n, copyErr := io.Copy(io.MultiWriter(out, h), sr)
+	if copyErr != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
-		return Entry{}, err
+		if se := sr.ShortErr(); se != nil {
+			return Entry{}, se
+		}
+		return Entry{}, copyErr
+	}
+	if eerr := sr.CheckExactEOF(); eerr != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return Entry{}, eerr
+	}
+	if size >= 0 && n != size {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return Entry{}, fmt.Errorf("%w: 预期 %d 字节，实际 %d 字节", ErrShortWrite, size, n)
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
@@ -447,11 +555,50 @@ func (l *LocalDriver) WriteStream(ctx context.Context, relPath string, size int6
 		_ = os.Remove(tmp)
 		return Entry{}, err
 	}
+	shaHex := hex.EncodeToString(h.Sum(nil))
+	lock := localWriteLockFor(full)
+	lock.Lock()
+	if !overwrite {
+		if linfo, lerr := os.Lstat(full); lerr == nil {
+			lock.Unlock()
+			_ = os.Remove(tmp)
+			if linfo.IsDir() {
+				return Entry{}, fmt.Errorf("目标路径是目录，拒绝覆盖写入：%s", relPath)
+			}
+			existing, _ := l.Stat(ctx, relPath)
+			return existing, ErrAlreadyExists
+		} else if !os.IsNotExist(lerr) {
+			lock.Unlock()
+			_ = os.Remove(tmp)
+			return Entry{}, lerr
+		}
+	}
 	if err := os.Rename(tmp, full); err != nil {
+		lock.Unlock()
 		_ = os.Remove(tmp)
 		return Entry{}, err
 	}
-	return l.Stat(ctx, relPath)
+	// Sample metadata strictly while still holding the write lock so concurrent overwrites cannot mix Entries.
+	normRel := path.Clean("/" + strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
+	sum := sha1.Sum([]byte(normRel))
+	ent := Entry{
+		ID:       "f_" + hex.EncodeToString(sum[:6]),
+		Name:     filepath.Base(full),
+		Path:     normRel,
+		SizeByte: n,
+		Size:     store.FormatBytes(n),
+		Hash:     shaHex,
+		HashAlg:  "sha256",
+		Kind:     DetectKind(filepath.Base(full), false),
+	}
+	if fi, ferr := os.Lstat(full); ferr == nil {
+		ent.SizeByte = fi.Size()
+		ent.Size = store.FormatBytes(fi.Size())
+		ent.Mtime = fi.ModTime().Format(time.RFC3339)
+		ent.MtimeNs = fi.ModTime().UnixNano()
+	}
+	lock.Unlock()
+	return ent, nil
 }
 
 func (l *LocalDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {

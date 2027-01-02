@@ -19,8 +19,8 @@ func TestOpenCRUDAndMigration(t *testing.T) {
 
 	// Seeded plugins == 23 (6 discovery source plugins + 4 metadata source plugins + 4 media plugins + 9 STRM/sync rule plugins)
 	plugins, err := db.ListPlugins()
-	if err != nil || len(plugins) != 23 {
-		t.Fatalf("expected 23 seeded plugins, got %d (err=%v)", len(plugins), err)
+	if err != nil || len(plugins) != 24 {
+		t.Fatalf("expected 24 seeded plugins, got %d (err=%v)", len(plugins), err)
 	}
 	var gotTGName, gotGyingName, gotSeedHubName, gotAipanName string
 	for _, pl := range plugins {

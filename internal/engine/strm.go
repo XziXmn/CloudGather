@@ -540,13 +540,20 @@ func walkWithDirMtimeCheck(
 	if scanConc <= 1 {
 		var walk func(cur string, depth int)
 		walk = func(cur string, depth int) {
-			if depth > 24 || visited[cur] || ctx.Err() != nil {
-				if ctx.Err() != nil {
-					res.complete = false
-				}
+			if ctx.Err() != nil {
+				res.complete = false
 				return
 			}
-			visited[cur] = true
+			if depth > 24 {
+				res.complete = false
+				res.errors = append(res.errors, fmt.Sprintf("%s: 目录层级超过安全上限（24 层），已中止扫描", cur))
+				return
+			}
+			visitKey := walkDirVisitKey(srcDrv, cur)
+			if visited[visitKey] {
+				return
+			}
+			visited[visitKey] = true
 			items, err := srcDrv.List(ctx, cur)
 			// SmartStrm v0.4.7: delay even when listing fails.
 			ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
@@ -593,119 +600,166 @@ func walkWithDirMtimeCheck(
 			}
 		}
 		walk(scanRoot, 0)
+		sort.Slice(res.files, func(i, j int) bool {
+			return cleanSlashPath(res.files[i].Path) < cleanSlashPath(res.files[j].Path)
+		})
+		res.files = dedupeSortedEntries(res.files)
+		sort.Strings(res.errors)
+		sort.Strings(res.prunedLocalDirs)
 		return res
 	}
 
-	// Strict bounded worker pool for concurrent directory listing (zero deadlock, race-free).
+	// Strict level-by-level bounded worker pool for concurrent directory listing:
+	// preserves parallelism within each depth while sorting & deduplicating next-level
+	// aliases deterministically by canonical key to avoid symlink path jitter.
 	type scanJob struct {
 		dir   string
 		depth int
 	}
-	var mu sync.Mutex
-	cond := sync.NewCond(&mu)
-	queue := []scanJob{{dir: scanRoot, depth: 0}}
-	visited[scanRoot] = true
-	active := 0
-	var wg sync.WaitGroup
-	for i := 0; i < scanConc; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				mu.Lock()
-				for len(queue) == 0 && active > 0 {
-					cond.Wait()
-				}
-				if len(queue) == 0 && active == 0 {
-					mu.Unlock()
-					return
-				}
-				job := queue[0]
-				queue = queue[1:]
-				active++
-				mu.Unlock()
-
-				if ctx.Err() != nil {
+	currentLevel := []scanJob{{dir: scanRoot, depth: 0}}
+	visited[walkDirVisitKey(srcDrv, scanRoot)] = true
+	for len(currentLevel) > 0 {
+		if ctx.Err() != nil {
+			res.complete = false
+			break
+		}
+		var mu sync.Mutex
+		var nextLevel []scanJob
+		nextIdx := 0
+		workers := scanConc
+		if workers > len(currentLevel) {
+			workers = len(currentLevel)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
 					mu.Lock()
-					res.complete = false
-					active--
-					cond.Broadcast()
+					if nextIdx >= len(currentLevel) {
+						mu.Unlock()
+						return
+					}
+					job := currentLevel[nextIdx]
+					nextIdx++
 					mu.Unlock()
-					continue
-				}
-				items, err := srcDrv.List(ctx, job.dir)
-				ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
 
-				var subJobs []scanJob
-				var localFiles []storage.Entry
-				localMtimes := make(map[string]int64)
-				var localPruned []string
-				prunedCnt := 0
-				if err == nil {
-					for _, it := range items {
-						if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
-							continue
-						}
-						if !it.IsDir || skipMode != "include" {
-							if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+					if ctx.Err() != nil {
+						mu.Lock()
+						res.complete = false
+						mu.Unlock()
+						continue
+					}
+					items, err := srcDrv.List(ctx, job.dir)
+					ApplyDelay(ctx, delayPlugin, fallbackDelayMs, jitter)
+
+					var subJobs []scanJob
+					var localFiles []storage.Entry
+					localMtimes := make(map[string]int64)
+					var localPruned []string
+					var localDepthErrs []string
+					prunedCnt := 0
+					if err == nil {
+						for _, it := range items {
+							if ignoreRe != nil && ignoreRe.MatchString(it.Path) {
 								continue
 							}
-						}
-						if it.IsDir {
-							cleanItPath := cleanSlashPath(it.Path)
-							localMtimes[cleanItPath] = it.MtimeNs
-							if dirTimeCheck && localDstRoot != "" && lookupSyncedDirMtime != nil && it.MtimeNs > 0 {
-								rel := relUnderRoot(it.Path, scanRoot, it.Name)
-								if rel != "" {
-									if localDir, jerr := storage.SafeJoin(localDstRoot, rel); jerr == nil {
-										if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
-											if syncedMt, ok := lookupSyncedDirMtime(cleanItPath); ok && syncedMt > 0 && it.MtimeNs <= syncedMt {
-												prunedCnt++
-												localPruned = append(localPruned, localDir)
-												continue
+							if !it.IsDir || skipMode != "include" {
+								if !ShouldKeepByKeywordFilter(it.Name, skipPlugin, taskKeywords) {
+									continue
+								}
+							}
+							if it.IsDir {
+								cleanItPath := cleanSlashPath(it.Path)
+								localMtimes[cleanItPath] = it.MtimeNs
+								if dirTimeCheck && localDstRoot != "" && lookupSyncedDirMtime != nil && it.MtimeNs > 0 {
+									rel := relUnderRoot(it.Path, scanRoot, it.Name)
+									if rel != "" {
+										if localDir, jerr := storage.SafeJoin(localDstRoot, rel); jerr == nil {
+											if info, serr := os.Stat(localDir); serr == nil && info.IsDir() && isLeafLocalDir(localDir) {
+												if syncedMt, ok := lookupSyncedDirMtime(cleanItPath); ok && syncedMt > 0 && it.MtimeNs <= syncedMt {
+													prunedCnt++
+													localPruned = append(localPruned, localDir)
+													continue
+												}
 											}
 										}
 									}
 								}
+								if job.depth+1 <= 24 {
+									subJobs = append(subJobs, scanJob{dir: it.Path, depth: job.depth + 1})
+								} else {
+									localDepthErrs = append(localDepthErrs, fmt.Sprintf("%s: 目录层级超过安全上限（24 层），已中止扫描", it.Path))
+								}
+							} else {
+								localFiles = append(localFiles, it)
 							}
-							if job.depth+1 <= 24 {
-								subJobs = append(subJobs, scanJob{dir: it.Path, depth: job.depth + 1})
-							}
-						} else {
-							localFiles = append(localFiles, it)
 						}
 					}
-				}
 
-				mu.Lock()
-				if err != nil {
-					res.complete = false
-					res.errors = append(res.errors, fmt.Sprintf("%s: %s", job.dir, SanitizeErrForLog(err)))
-				} else {
-					res.dirEntries[cleanSlashPath(job.dir)] = items
-					res.files = append(res.files, localFiles...)
-					for k, v := range localMtimes {
-						res.dirMtimes[k] = v
-					}
-					if prunedCnt > 0 {
-						res.prunedDirs += prunedCnt
-						res.prunedLocalDirs = append(res.prunedLocalDirs, localPruned...)
-					}
-					for _, sj := range subJobs {
-						if !visited[sj.dir] {
-							visited[sj.dir] = true
-							queue = append(queue, sj)
+					mu.Lock()
+					if err != nil {
+						res.complete = false
+						res.errors = append(res.errors, fmt.Sprintf("%s: %s", job.dir, SanitizeErrForLog(err)))
+					} else {
+						res.dirEntries[cleanSlashPath(job.dir)] = items
+						res.files = append(res.files, localFiles...)
+						for k, v := range localMtimes {
+							res.dirMtimes[k] = v
 						}
+						if len(localDepthErrs) > 0 {
+							res.complete = false
+							res.errors = append(res.errors, localDepthErrs...)
+						}
+						if prunedCnt > 0 {
+							res.prunedDirs += prunedCnt
+							res.prunedLocalDirs = append(res.prunedLocalDirs, localPruned...)
+						}
+						nextLevel = append(nextLevel, subJobs...)
 					}
+					mu.Unlock()
 				}
-				active--
-				cond.Broadcast()
-				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		sort.Slice(nextLevel, func(i, j int) bool {
+			return cleanSlashPath(nextLevel[i].dir) < cleanSlashPath(nextLevel[j].dir)
+		})
+		deduped := make([]scanJob, 0, len(nextLevel))
+		for _, sj := range nextLevel {
+			vk := walkDirVisitKey(srcDrv, sj.dir)
+			if !visited[vk] {
+				visited[vk] = true
+				deduped = append(deduped, sj)
 			}
-		}()
+		}
+		currentLevel = deduped
 	}
-	wg.Wait()
+	sort.Slice(res.files, func(i, j int) bool {
+		return cleanSlashPath(res.files[i].Path) < cleanSlashPath(res.files[j].Path)
+	})
+	res.files = dedupeSortedEntries(res.files)
+	sort.Strings(res.errors)
+	sort.Strings(res.prunedLocalDirs)
 	return res
+}
+
+func dedupeSortedEntries(sorted []storage.Entry) []storage.Entry {
+	if len(sorted) <= 1 {
+		return sorted
+	}
+	out := sorted[:1]
+	prev := cleanSlashPath(sorted[0].Path)
+	for _, ent := range sorted[1:] {
+		cur := cleanSlashPath(ent.Path)
+		if cur == prev {
+			continue
+		}
+		prev = cur
+		out = append(out, ent)
+	}
+	return out
 }
 
 var (
@@ -1257,7 +1311,16 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		}
 	}
 	if regexStr != "" {
-		ignoreRe, _ = regexp.Compile(regexStr)
+		var rerr error
+		ignoreRe, rerr = regexp.Compile(regexStr)
+		if rerr != nil {
+			msg := fmt.Sprintf("忽略正则语法非法（%s）：%v", regexStr, rerr)
+			stats.ScanIncomplete = true
+			stats.Failed++
+			stats.ScanErrors = append(stats.ScanErrors, msg)
+			r.log(rec.ID, p.ID, p.Name, "err", msg)
+			return stats
+		}
 	}
 
 	localTargetDir := ""
@@ -1591,7 +1654,7 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 		hasPrebuilt := false
 		shouldOverwrite := forceOverwrite || p.Strm.Overwrite
 		if localStrmPath != "" && !forceOverwrite && !p.Strm.Overwrite {
-			if _, err := os.Stat(localStrmPath); err == nil {
+			if linfo, err := os.Lstat(localStrmPath); err == nil && !linfo.IsDir() && linfo.Mode()&os.ModeSymlink == 0 {
 				if p.Strm.CompareContent {
 					prebuiltContent = BuildStrmContentContext(
 						ctx,
@@ -1610,7 +1673,9 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				} else {
 					stats.Skipped++
 					markDirSynced()
-					_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
+					if _, _, seen, serr := r.db.GetFileStateErr(effectiveScopeKey, strmRel); serr == nil && seen {
+						_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, strmRel, f.FileID, f.Path, 0, f.MtimeNs, "", "STRM_SYNCED")
+					}
 					continue
 				}
 			}
@@ -1625,6 +1690,14 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 			)
 		}
 		_, werr := dstDrv.WriteStream(ctx, strmRel, int64(len(content)), strings.NewReader(content), shouldOverwrite)
+		if !shouldOverwrite && errors.Is(werr, storage.ErrAlreadyExists) {
+			stats.Skipped++
+			markDirSynced()
+			if _, _, seen, serr := r.db.GetFileStateErr(effectiveScopeKey, strmRel); serr == nil && seen {
+				_ = r.db.UpsertFileStateWithRemote(effectiveScopeKey, strmRel, f.FileID, f.Path, int64(len(content)), f.MtimeNs, "", "STRM_SYNCED")
+			}
+			continue
+		}
 		if werr != nil {
 			stats.Failed++
 			failedRemoteDirs[remoteParent] = true
@@ -1728,11 +1801,10 @@ func (r *Runner) ExecuteStrmModuleWithScope(
 				r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除：校验文件归属状态失败")
 			} else {
 				managedTotal := len(toDelete) + len(present)
-				hardSafety := store.SafetyOptions{
-					BlockOnError:      p.Safety.BlockOnError,
-					BlockFlatConflict: p.Safety.BlockFlatConflict,
-				}
-				gateOK, gateReason := CheckSafetyGate(managedTotal, len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardSafety)
+				// Hard catastrophic gate only: MaxDeletePct is handled by StrmProtectionManager grace runs.
+				hardOpts := p.Safety
+				hardOpts.MaxDeletePct = 0
+				gateOK, gateReason := CheckSafetyGate(managedTotal, len(toDelete), !walkRes.complete || stats.Failed > 0, stats.FlattenCollision, hardOpts)
 				if !gateOK {
 					stats.DeletionSkipReason = gateReason
 					r.log(rec.ID, p.ID, p.Name, "warn", "五重防误删拦截删除："+gateReason)
@@ -1998,8 +2070,16 @@ func (r *Runner) syncDirSidecarsWithConc(
 				lastErr = err
 				continue
 			}
+			if sz < 0 && it.SizeByte > 0 {
+				sz = it.SizeByte
+			}
 			_, werr := dstDrv.WriteStream(ctx, dstRel, sz, rc, overwrite)
 			_ = rc.Close()
+			if !overwrite && errors.Is(werr, storage.ErrAlreadyExists) {
+				succeeded = true
+				lastErr = nil
+				break
+			}
 			if werr != nil {
 				lastErr = werr
 				continue

@@ -468,10 +468,24 @@ func (c *TieredCache) addDiskDelta(bytesDelta, countDelta int64) {
 	}
 }
 
+// Epoch returns the current invalidation epoch for this cache bucket.
+func (c *TieredCache) Epoch() uint64 {
+	return c.epoch.Load()
+}
+
 // Set stores resp in L1 memory and atomically persists it to L2 disk if enabled.
 func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
+	c.setInternal(key, resp, ttl, false, 0)
+}
+
+// SetIfEpoch stores resp only if the cache epoch has not changed since expectedEpoch.
+func (c *TieredCache) SetIfEpoch(expectedEpoch uint64, key string, resp *CachedResponse, ttl time.Duration) bool {
+	return c.setInternal(key, resp, ttl, true, expectedEpoch)
+}
+
+func (c *TieredCache) setInternal(key string, resp *CachedResponse, ttl time.Duration, checkEpoch bool, expectedEpoch uint64) bool {
 	if resp == nil || ttl <= 0 || len(resp.Body) == 0 || int64(len(resp.Body)) > c.maxItemBytes {
-		return
+		return false
 	}
 	now := time.Now()
 	clean := &CachedResponse{
@@ -494,6 +508,10 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 
 	c.mu.Lock()
 	startEpoch := c.epoch.Load()
+	if checkEpoch && startEpoch != expectedEpoch {
+		c.mu.Unlock()
+		return false
+	}
 	c.putMemLocked(key, clean)
 	diskEnabled := c.diskEnabled
 	diskDir := c.diskDir
@@ -501,38 +519,38 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 	c.mu.Unlock()
 
 	if !diskEnabled || diskDir == "" || maxDiskBytes <= 0 {
-		return
+		return true
 	}
 	encoded, err := encodeDiskCache(clean)
 	if err != nil {
-		return
+		return true
 	}
 	fp := c.diskPathFor(diskDir, key)
 	parent := filepath.Dir(fp)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return
+		return true
 	}
 	// Create and write temp file outside diskMu to avoid stalling concurrent L2 commits.
 	tmp, err := os.CreateTemp(parent, ".mw-*.tmp")
 	if err != nil {
-		return
+		return true
 	}
 	tmpPath := tmp.Name()
 	if _, err := tmp.Write(encoded); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return
+		return true
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return
+		return true
 	}
 
 	c.diskMu.Lock()
 	if c.epoch.Load() != startEpoch {
 		c.diskMu.Unlock()
 		_ = os.Remove(tmpPath)
-		return
+		return false
 	}
 	var oldSize int64
 	existed := false
@@ -559,13 +577,13 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 					_ = os.Rename(backupPath, fp)
 					c.diskMu.Unlock()
 					_ = os.Remove(tmpPath)
-					return
+					return true
 				}
 				_ = os.Remove(backupPath)
 			} else {
 				c.diskMu.Unlock()
 				_ = os.Remove(tmpPath)
-				return
+				return true
 			}
 		}
 	}
@@ -586,6 +604,7 @@ func (c *TieredCache) Set(key string, resp *CachedResponse, ttl time.Duration) {
 			go c.evictDiskIfNeeded()
 		}
 	}
+	return true
 }
 
 func readDiskCacheMetaOnly(p string) (diskCacheMeta, bool) {

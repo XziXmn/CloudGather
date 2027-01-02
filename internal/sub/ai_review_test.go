@@ -75,7 +75,7 @@ func TestSubscriptionGrayZoneAIReviewRejectAndUncertain(t *testing.T) {
 		Fingerprint:    "fp_gray_1",
 		Origin:         "gying",
 		Kind:           "share_123",
-		Title:          "测试剧集 S01E01 1080p",
+		Title:          "测试剧集 第1集 1080p",
 		URL:            "https://www.123pan.com/s/test-gray-1",
 		Episodes:       []int{1},
 		Confidence:     0.65,
@@ -100,7 +100,7 @@ func TestSubscriptionGrayZoneAIReviewRejectAndUncertain(t *testing.T) {
 	seed2 := seed
 	seed2.Fingerprint = "fp_gray_2"
 	seed2.URL = "https://www.123pan.com/s/test-gray-2"
-	seed2.Title = "测试剧集 S01E02 1080p"
+	seed2.Title = "测试剧集 第2集 1080p"
 	seed2.Episodes = []int{2}
 	if _, err := eng.checkOneWithSeeds(context.Background(), subItem.ID, "manual", []Candidate{seed2}); err != nil {
 		t.Fatal(err)

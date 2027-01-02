@@ -1217,7 +1217,7 @@ func TestWaveGSubEngineHardening(t *testing.T) {
 		t.Fatal("expected refcount reaching 0 to delete mutex entry")
 	}
 
-	// 5. EnqueueUpgradeDeletionItem resets blocked -> ready on duplicate enqueue.
+	// 5. EnqueueUpgradeDeletionItem preserves blocked status on duplicate enqueue (never silently reopens).
 	subObj, err := db.SaveSubscription(store.Subscription{Title: "测试剧", MediaType: "tv", PrimaryStorageID: "st1", PrimaryDstPath: "/tv", Status: "airing"})
 	if err != nil {
 		t.Fatal(err)
@@ -1227,8 +1227,8 @@ func TestWaveGSubEngineHardening(t *testing.T) {
 	_ = db.UpdateCleanupStatus(q[0].ID, "blocked", "temp")
 	_ = db.EnqueueUpgradeDeletionItem(subObj.ID, subObj.Title, "st1", "/tv/old.mkv", "st1", "/tv/new2.mkv", "r2", 20, 72)
 	q2, _ := db.ListCleanupQueue()
-	if len(q2) != 1 || q2[0].Status != "ready" {
-		t.Fatalf("expected duplicate enqueue to reset status to ready, got %+v", q2)
+	if len(q2) != 1 || q2[0].Status != "blocked" {
+		t.Fatalf("expected duplicate enqueue to keep status blocked, got %+v", q2)
 	}
 
 	// 6. cappedBuffer enforces max size without blocking writer.
@@ -1730,7 +1730,7 @@ func TestCrossStorageUpgradeQueuesOldSamePath(t *testing.T) {
 		mockCloudDriver: mockCloudDriver{
 			driverType: "guangya",
 			caps:       storage.Capabilities{CanWrite: true, CanShare: true},
-			shareItems: []storage.ShareEntry{{FileID: "sf_new", Name: "Show.S01E01.mkv", SizeByte: 5000}},
+			shareItems: []storage.ShareEntry{{FileID: "sf_new", Name: "Show.S01E01.mkv", RelPath: "/Show.2160p.中字/Show.S01E01.mkv", SizeByte: 5000}},
 		},
 	}
 	drv2.onSave = func() {

@@ -577,7 +577,7 @@ func TestWaveBStorePersistenceHardening(t *testing.T) {
 		t.Fatalf("unexpected updated TG channel: %+v", ch2)
 	}
 
-	// 5. EnqueueUpgradeDeletionItem deduplicates blocked items
+	// 5. EnqueueUpgradeDeletionItem deduplicates blocked items WITHOUT reopening them to ready.
 	_ = db.EnqueueUpgradeDeletionItem(subObj.ID, subObj.Title, "st_1", "/tv/old.mkv", "st_1", "/tv/new1.mkv", "r1", 100, 72)
 	items, _ := db.ListCleanupQueue()
 	if len(items) != 1 {
@@ -586,8 +586,8 @@ func TestWaveBStorePersistenceHardening(t *testing.T) {
 	_ = db.UpdateCleanupStatus(items[0].ID, "blocked", "temp")
 	_ = db.EnqueueUpgradeDeletionItem(subObj.ID, subObj.Title, "st_1", "/tv/old.mkv", "st_1", "/tv/new2.mkv", "r2", 200, 72)
 	itemsAfter, _ := db.ListCleanupQueue()
-	if len(itemsAfter) != 1 || itemsAfter[0].TargetRef != "st_1:/tv/new2.mkv" {
-		t.Fatalf("expected blocked item deduplicated & updated, got %+v", itemsAfter)
+	if len(itemsAfter) != 1 || itemsAfter[0].Status != "blocked" || !strings.Contains(itemsAfter[0].MetaJSON, "/tv/new2.mkv") {
+		t.Fatalf("expected blocked item deduplicated, kept blocked, and merged refs, got %+v", itemsAfter)
 	}
 
 	// 6. GetLatestSubscriptionHistoryByOriginalID
@@ -1078,10 +1078,14 @@ func TestWaveL2CascadeCleanupAndDeleteGuards(t *testing.T) {
 		t.Fatalf("ArchiveSubscription: %v", err)
 	}
 	qAfterArc, _ := db.ListCleanupQueue()
+	foundUpgrade := false
 	for _, it := range qAfterArc {
 		if it.TaskID == sub2.ID {
-			t.Fatalf("expected sub_upgrade cleanup item removed on ArchiveSubscription(removeActive=true), found %+v", it)
+			foundUpgrade = true
 		}
+	}
+	if !foundUpgrade {
+		t.Fatalf("expected pending sub_upgrade cleanup item preserved on ArchiveSubscription(removeActive=true), got %+v", qAfterArc)
 	}
 }
 

@@ -1500,9 +1500,11 @@ func TestFullAuditRegressions(t *testing.T) {
 	if del, blk := VerifyAndDeleteCleanup(db, []int64{badID}); del != 0 || blk != 1 {
 		t.Fatalf("expected malformed TargetRef blocked, got del=%d blk=%d", del, blk)
 	}
+	cFile2 := filepath.Join(srcDir, "keepme_zero.mkv")
+	_ = os.WriteFile(cFile2, []byte("hello"), 0o644)
 	_ = os.WriteFile(filepath.Join(dstDir, "zero.mkv"), []byte{}, 0o644)
 	zeroID, _ := db.EnqueueCleanup(store.CleanupItem{
-		TaskID: p.ID, Task: p.Name, File: cFile, TargetRef: dstSt.ID + ":/zero.mkv", ExpectedSize: 5,
+		TaskID: p.ID, Task: p.Name, File: cFile2, TargetRef: dstSt.ID + ":/zero.mkv", ExpectedSize: 5,
 		Due: time.Now().Add(-time.Hour).Format(time.RFC3339), Status: "ready",
 	})
 	if del, blk := VerifyAndDeleteCleanup(db, []int64{zeroID}); del != 0 || blk != 1 {

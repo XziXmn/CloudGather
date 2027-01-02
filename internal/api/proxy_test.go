@@ -20,13 +20,13 @@ func TestGlobalProxySettingsValidationAndTestEndpoint(t *testing.T) {
 	srv := NewServer(db, dir, nil)
 	h := srv.Handler()
 
-	// 1. Default proxy is seeded on fresh DB.
+	// 1. Default proxy is empty (direct mode) on fresh DB.
 	sys, err := db.GetSystemSettings()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sys.ProxyURL != "http://192.168.31.233:7890" {
-		t.Fatalf("expected seeded default proxy, got %q", sys.ProxyURL)
+	if sys.ProxyURL != "" {
+		t.Fatalf("expected empty default proxy (direct mode), got %q", sys.ProxyURL)
 	}
 
 	// 2. PUT /api/v2/settings rejects invalid proxyUrl with HTTP 400.

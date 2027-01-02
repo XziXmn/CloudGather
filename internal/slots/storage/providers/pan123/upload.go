@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
@@ -111,7 +112,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		return storage.Entry{}, fmt.Errorf("目标路径已是目录，无法覆盖写入文件：%s", cleanRel)
 	}
 	if !overwrite && serr == nil && existing.FileID != "" && !existing.IsDir {
-		return existing, nil
+		return existing, storage.ErrAlreadyExists
 	}
 	parentIDStr, err := p.EnsureDir(ctx, parentDir)
 	if err != nil {
@@ -160,8 +161,8 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			file = tmp
 		}
 	}
-	if size <= 0 {
-		size = written
+	if size >= 0 && written != size {
+		return storage.Entry{}, fmt.Errorf("%w: 预期 %d 字节，实际 %d 字节", storage.ErrShortWrite, size, written)
 	}
 	etag := hex.EncodeToString(h.Sum(nil))
 	dup := 1
@@ -181,8 +182,23 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		return storage.Entry{}, err
 	}
 	if is123RapidHit(&upResp) {
+		if int64(upResp.Data.FileID) <= 0 {
+			return storage.Entry{}, errors.New("123 云盘秒传返回无效 FileId（0），已拒绝登记")
+		}
 		fid := strconv.FormatInt(int64(upResp.Data.FileID), 10)
 		p.deleteFileMeta(fid)
+		if !overwrite {
+			info, ierr := p.webGetFileInfoByID(ctx, fid)
+			if ierr != nil || strings.TrimSpace(info.FileName) == "" {
+				return storage.Entry{}, fmt.Errorf("123 云盘秒传后校验实际文件名失败（fail-closed）：%w", ierr)
+			}
+			if info.FileName != fileName {
+				if rerr := p.webRemove(ctx, []string{fid}); rerr != nil {
+					return storage.Entry{}, fmt.Errorf("%w（且清理重复副本失败：%v）", storage.ErrAlreadyExists, rerr)
+				}
+				return storage.Entry{}, storage.ErrAlreadyExists
+			}
+		}
 		return storage.Entry{
 			ID:       "p123_" + fid,
 			FileID:   fid,
@@ -192,6 +208,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			SizeByte: written,
 			Size:     storage.FormatBytes(written),
 			Hash:     etag,
+			HashAlg:  "md5",
 			Kind:     storage.DetectKind(fileName, false),
 			Mtime:    time.Now().Format(time.RFC3339),
 		}, nil
@@ -218,6 +235,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		presignEndpoint = "/b/api/file/s3_repare_upload_parts_batch"
 	}
 
+	var uploadedBytes atomic.Int64
 	uploadPart := func(pctx context.Context, partNum int, initialURL string) error {
 		uploadURL := strings.TrimSpace(initialURL)
 		offset := int64(partNum-1) * chunkSize
@@ -226,6 +244,16 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			curSize = written - offset
 		}
 		refreshedURL := false
+		// Compute local part MD5 once so S3 PUT response ETag can be verified against transferred bytes.
+		partMD5 := ""
+		{
+			hsr := io.NewSectionReader(file, offset, curSize)
+			mh := md5.New()
+			if hn, herr := io.Copy(mh, hsr); herr != nil || hn != curSize {
+				return fmt.Errorf("%w: 计算分片 %d 校验哈希失败", storage.ErrShortWrite, partNum)
+			}
+			partMD5 = hex.EncodeToString(mh.Sum(nil))
+		}
 		for attempt := 0; attempt < 3; {
 			if uploadURL == "" {
 				return fmt.Errorf("123 云盘上传分片 %d 缺少预签名地址", partNum)
@@ -249,6 +277,17 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 			}
 			storage.DrainAndClose(resp.Body)
 			if resp.StatusCode < 300 {
+				if gotOff, _ := sr.Seek(0, io.SeekCurrent); gotOff != curSize {
+					return fmt.Errorf("%w: 分片 %d 预期 %d 字节，实际发送 %d 字节", storage.ErrShortWrite, partNum, curSize, gotOff)
+				}
+				gotETag := strings.ToLower(strings.Trim(strings.TrimSpace(resp.Header.Get("ETag")), `"`))
+				if gotETag == "" {
+					return fmt.Errorf("123 云盘分片 %d 缺少响应 ETag，拒绝确认成功", partNum)
+				}
+				if storage.IsHexLen(gotETag, 32) && !strings.EqualFold(gotETag, partMD5) {
+					return fmt.Errorf("%w: 分片 %d ETag(%s) 与本地 MD5(%s) 不一致", storage.ErrContentMismatch, partNum, gotETag, partMD5)
+				}
+				uploadedBytes.Add(curSize)
 				return nil
 			}
 			if resp.StatusCode == http.StatusForbidden && !refreshedURL {
@@ -321,11 +360,15 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		}
 	}
 
+	if uploadedBytes.Load() != written {
+		return storage.Entry{}, fmt.Errorf("%w: 分片总发送字节 %d 与预期 %d 不一致", storage.ErrShortWrite, uploadedBytes.Load(), written)
+	}
 	var compResp struct {
 		Data struct {
 			Completed *bool `json:"completed"`
 			FileInfo  struct {
-				FileID flexInt64 `json:"FileId"`
+				FileID   flexInt64 `json:"FileId"`
+				FileName string    `json:"FileName"`
 			} `json:"file_info"`
 		} `json:"data"`
 	}
@@ -347,8 +390,30 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 	if int64(compResp.Data.FileInfo.FileID) > 0 {
 		finalFID = int64(compResp.Data.FileInfo.FileID)
 	}
+	if finalFID <= 0 {
+		return storage.Entry{}, errors.New("123 云盘上传完成返回无效 FileId（0），已拒绝登记")
+	}
 	fid := strconv.FormatInt(finalFID, 10)
 	p.deleteFileMeta(fid)
+	if !overwrite {
+		actualName := strings.TrimSpace(compResp.Data.FileInfo.FileName)
+		if actualName == "" {
+			info, ierr := p.webGetFileInfoByID(ctx, fid)
+			if ierr != nil {
+				return storage.Entry{}, fmt.Errorf("123 云盘上传完成后校验实际文件名失败（fail-closed）：%w", ierr)
+			}
+			actualName = strings.TrimSpace(info.FileName)
+		}
+		if actualName == "" {
+			return storage.Entry{}, errors.New("123 云盘上传完成后缺少实际文件名（fail-closed），已拒绝返回假原路径")
+		}
+		if actualName != fileName {
+			if rerr := p.webRemove(ctx, []string{fid}); rerr != nil {
+				return storage.Entry{}, fmt.Errorf("%w（且清理重复副本失败：%v）", storage.ErrAlreadyExists, rerr)
+			}
+			return storage.Entry{}, storage.ErrAlreadyExists
+		}
+	}
 	return storage.Entry{
 		ID:       "p123_" + fid,
 		FileID:   fid,
@@ -358,6 +423,7 @@ func (p *Driver) webWriteStream(ctx context.Context, relPath string, size int64,
 		SizeByte: written,
 		Size:     storage.FormatBytes(written),
 		Hash:     etag,
+		HashAlg:  "md5",
 		Kind:     storage.DetectKind(fileName, false),
 		Mtime:    time.Now().Format(time.RFC3339),
 	}, nil

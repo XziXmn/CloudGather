@@ -47,7 +47,7 @@ export function StorageModal() {
   const [gyRefreshToken, setGyRefreshToken] = useState('')
   const [gyClientId, setGyClientId] = useState('')
   const [gyDeviceId, setGyDeviceId] = useState('')
-  const [gyAllowUpload, setGyAllowUpload] = useState(false)
+  const [gyAllowUpload, setGyAllowUpload] = useState(true)
   const [gyPhone, setGyPhone] = useState('')
   const [gySmsCode, setGySmsCode] = useState('')
   const [gyCaptchaToken, setGyCaptchaToken] = useState('')
@@ -155,7 +155,7 @@ export function StorageModal() {
     setGyRefreshToken('')
     setGyClientId(extra.client_id || '')
     setGyDeviceId(extra.device_id || '')
-    setGyAllowUpload(Boolean(extra.allow_upload))
+    setGyAllowUpload(extra.allow_upload !== false)
     setGyPhone('')
     setGyCaptchaToken('')
   }, [storageModal.open, storageModal.editing])
@@ -685,7 +685,7 @@ export function StorageModal() {
                       setP123Tab('password')
                       setGyTab('qr')
                       setGyAuthMode('api_full')
-                      setGyAllowUpload(false)
+                      setGyAllowUpload(true)
                       setP123AllowUpload(true)
                       setRootPath('/')
                     }
@@ -968,8 +968,8 @@ export function StorageModal() {
               {advOpen && (
                 <div className="mt-2.5 space-y-3 rounded-xl border border-border bg-subtle/40 p-3">
                   <SwitchRow
-                    title="未命中秒传时允许实传（消耗月度额度）"
-                    desc="默认关闭保护光鸭 1TB/月上传额度"
+                    title="未命中秒传时允许实传"
+                    desc="默认开启；光鸭约 1TB/月高速上传额度，大文件仍建议优先转存/离线/秒传"
                     checked={gyAllowUpload}
                     onCheckedChange={setGyAllowUpload}
                   />

@@ -284,7 +284,7 @@ func TestWaveM2A_LocalDriverWriteStreamPermAndSync(t *testing.T) {
 	drv := NewLocalDriver(dir, true, marker)
 
 	// 1. Create new file -> no leftover .tmp, perm 0644 on Unix
-	ent, err := drv.WriteStream(context.Background(), "/movies/demo.strm", 12, bytes.NewBufferString("http://a/b\n"), true)
+	ent, err := drv.WriteStream(context.Background(), "/movies/demo.strm", 11, bytes.NewBufferString("http://a/b\n"), true)
 	if err != nil {
 		t.Fatalf("WriteStream create failed: %v", err)
 	}

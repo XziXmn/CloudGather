@@ -12,6 +12,9 @@ var (
 	reRelNoiseTags = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【（/+])(?:2160p|1080[pi]|720p|480p|4k|8k|uhd|hdr10\+?|hdr|dovi|dv|remux|bluray|blu-ray|bdrip|web[-_.]?dl|webrip|hdtv|x26[45]|h\.?26[45]|hevc|avc|10bit|8bit|aac|ac3|eac3|ddp\d*(?:\.\d)?|atmos|truehd|dts(?:-hd)?|flac|opus|中字|简中|繁中|双字|双语|简体|繁体|中英|中文|简繁|特效字幕|国语|粤语|国粤|官中|汉化|完整版|未删减|高码率?|杜比|资源|网盘|磁力|分享|合集)(?:$|[\s._\-\)\]】）/+])`)
 	reGenericOnly  = regexp.MustCompile(`^(?:磁力下载|网盘资源|资源下载|立即下载|高清版|高清资源|种子文件|下载链接|在线观看|电影下载|剧集下载|电视剧下载|动漫下载|最新资源|百度网盘|夸克网盘|123网盘|123云盘|光鸭云盘|阿里网盘|阿里云盘|点击下载|免费下载|完整合集|资源分享|磁力链接)+$`)
 	reRecNoise     = regexp.MustCompile(`(?:猜你喜欢|热播榜|相关推荐|大家都在看|热门推荐|排行榜|合集推荐|本周热播|点击查看更多)`)
+	reEmojiPrefix  = regexp.MustCompile(`^[\p{So}\p{Sk}\x{2580}-\x{25FF}\x{FE0F}\s]+`)
+	reCloudNoiseWM = regexp.MustCompile(`(?:库库光影|纯净分享|无水印|频道独家资源|已刮削|最优版本|纯净无广)`)
+	reObfMidDot    = regexp.MustCompile(`([A-Za-z])·([A-Za-z])`)
 	reRelHanSeg    = regexp.MustCompile(`[\p{Han}]+`)
 	reRelASCIIWord = regexp.MustCompile(`[A-Za-z0-9]+`)
 	reTrailingNum  = regexp.MustCompile(`^(.*?)[\s._\-]*(?:([2-9]|1[0-9])|([二三四五六七八九十])|第([一二三四五六七八九十\d]+)[部季辑])$`)
@@ -260,11 +263,21 @@ func hasConflictingSequel(title, target string) bool {
 	return false
 }
 
+// stripCloudDecorations removes emoji banners, sharing-channel watermarks, and ASCII anti-censorship middle dots.
+func stripCloudDecorations(raw string) string {
+	s := reEmojiPrefix.ReplaceAllString(strings.TrimSpace(raw), "")
+	s = reCloudNoiseWM.ReplaceAllString(s, " ")
+	s = reObfMidDot.ReplaceAllString(s, "$1$2")
+	return strings.TrimSpace(s)
+}
+
 // ComputeTitleRelevance estimates [0..1] title relevance between a search query and a candidate title.
 func ComputeTitleRelevance(q SearchQuery, title string) (float64, bool) {
-	if IsJunkMediaName(title) || isGenericEmptyTitle(title) {
+	cleanedTitle := stripCloudDecorations(title)
+	if IsJunkMediaName(cleanedTitle) || isGenericEmptyTitle(cleanedTitle) {
 		return 0, false
 	}
+	title = cleanedTitle
 	targets, qYear, qSeason := buildQueryTargets(q)
 	if len(targets) == 0 {
 		return 0.5, true
@@ -369,9 +382,9 @@ func ComputeTitleRelevance(q SearchQuery, title string) (float64, bool) {
 		}
 	}
 
-	// Season consistency guard
+	// Season consistency guard (multi-season collections covering qSeason pass).
 	if qSeason > 0 {
-		if cSeason, hasS := ExtractSeasonHintExplicit(title); hasS && cSeason != qSeason {
+		if ok, hasS := SeasonCovers(title, qSeason); hasS && !ok {
 			return 0.30, false
 		}
 	}

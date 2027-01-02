@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 )
@@ -60,6 +61,9 @@ type Subscription struct {
 	LastCheckAt          string   `json:"lastCheckAt"`
 	NextCheckAt          string   `json:"nextCheckAt"`
 	LastError            string   `json:"lastError"`
+	LastMirrorStatus     string   `json:"lastMirrorStatus"`
+	LastMirrorNote       string   `json:"lastMirrorNote"`
+	LastMirrorAt         string   `json:"lastMirrorAt"`
 	CreatedAt            string   `json:"createdAt"`
 	UpdatedAt            string   `json:"updatedAt"`
 }
@@ -98,6 +102,7 @@ type SubscriptionEpisode struct {
 	QualityRank     int    `json:"qualityRank"` // 0=4K 1=1080P 2=720P 3=其他 9=未知
 	HasZhSub        bool   `json:"hasZhSub"`
 	Priority        int    `json:"priority"` // 0..100 rule-group priority (100 = top tier)
+	MissingStrikes  int    `json:"missingStrikes"`
 	SourceOrigin    string `json:"sourceOrigin"`
 	UpdatedAt       string `json:"updatedAt"`
 }
@@ -216,9 +221,10 @@ type SubscriptionOfflineJob struct {
 	TargetDir      string `json:"targetDir"`
 	Episodes       []int  `json:"episodes"`
 	Status         string `json:"status"` // pending|running|completed|failed|archived
-	Progress       int    `json:"progress"`
-	LastError      string `json:"lastError"`
-	CreatedAt      string `json:"createdAt"`
+	Progress        int    `json:"progress"`
+	LastError       string `json:"lastError"`
+	PreSnapshotJSON string `json:"preSnapshotJson,omitempty"`
+	CreatedAt       string `json:"createdAt"`
 	UpdatedAt      string `json:"updatedAt"`
 }
 
@@ -230,8 +236,10 @@ type TGSourceChannel struct {
 	DriveTags     []string `json:"driveTags"`
 	Priority      int      `json:"priority"`
 	Enabled       bool     `json:"enabled"`
-	LastCursorISO string   `json:"lastCursorIso"`
-	LastCheckedAt string   `json:"lastCheckedAt"`
+	LastCursorISO    string   `json:"lastCursorIso"`
+	BackfillBeforeID string   `json:"backfillBeforeId,omitempty"`
+	BackfillHighID   int64    `json:"backfillHighId,omitempty"`
+	LastCheckedAt    string   `json:"lastCheckedAt"`
 	LastError     string   `json:"lastError"`
 	UpdatedAt     string   `json:"updatedAt"`
 }
@@ -252,7 +260,9 @@ func scanSubscription(sc interface{ Scan(dest ...any) error }) (Subscription, er
 		&s.StartEpisode, &s.TotalEpisode, &manTotalInt, &s.LackEpisode,
 		&s.EpisodeGroup, &s.SearchIntervalHours, &fullInt, &s.CurrentPriority, &s.OriginalLang,
 		&s.Status, &s.WindowState, &s.WindowRetryCount,
-		&s.LastCheckAt, &s.NextCheckAt, &s.LastError, &s.CreatedAt, &s.UpdatedAt,
+		&s.LastCheckAt, &s.NextCheckAt, &s.LastError,
+		&s.LastMirrorStatus, &s.LastMirrorNote, &s.LastMirrorAt,
+		&s.CreatedAt, &s.UpdatedAt,
 	)
 	if err != nil {
 		return Subscription{}, err
@@ -289,7 +299,7 @@ const subSelectCols = `id,title,aliases_json,media_type,year,season_num,tmdb_id,
 	start_episode,total_episode,manual_total_episode,lack_episode,
 	episode_group,search_interval_hours,best_version_full,current_priority,original_lang,
 	status,window_state,window_retry_count,
-	last_check_at,next_check_at,last_error,created_at,updated_at`
+	last_check_at,next_check_at,last_error,last_mirror_status,last_mirror_note,last_mirror_at,created_at,updated_at`
 
 func (d *DB) ListSubscriptions() ([]Subscription, error) {
 	rows, err := d.sql.Query(`SELECT ` + subSelectCols + ` FROM subscriptions ORDER BY updated_at DESC, id ASC`)
@@ -408,7 +418,7 @@ func (d *DB) SaveSubscription(s Subscription) (Subscription, error) {
 	if s.BestVersionFull {
 		fullInt = 1
 	}
-	_, err := d.conn().Exec(`INSERT INTO subscriptions(`+subSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := d.conn().Exec(`INSERT INTO subscriptions(`+subSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, aliases_json=excluded.aliases_json, media_type=excluded.media_type,
 			year=excluded.year, season_num=excluded.season_num, tmdb_id=excluded.tmdb_id, bgm_id=excluded.bgm_id, douban_id=excluded.douban_id, imdb_id=excluded.imdb_id,
@@ -432,7 +442,11 @@ func (d *DB) SaveSubscription(s Subscription) (Subscription, error) {
 			status=excluded.status,
 			window_state=excluded.window_state, window_retry_count=excluded.window_retry_count,
 			last_check_at=excluded.last_check_at, next_check_at=excluded.next_check_at,
-			last_error=excluded.last_error, updated_at=excluded.updated_at`,
+			last_error=excluded.last_error,
+			last_mirror_status=CASE WHEN excluded.last_mirror_at<>'' THEN excluded.last_mirror_status ELSE subscriptions.last_mirror_status END,
+			last_mirror_note=CASE WHEN excluded.last_mirror_at<>'' THEN excluded.last_mirror_note ELSE subscriptions.last_mirror_note END,
+			last_mirror_at=CASE WHEN excluded.last_mirror_at<>'' THEN excluded.last_mirror_at ELSE subscriptions.last_mirror_at END,
+			updated_at=excluded.updated_at`,
 		s.ID, s.Title, string(aliasesRaw), s.MediaType, s.Year, s.SeasonNum,
 		s.TMDBID, s.BangumiID, s.DoubanID, s.IMDBID,
 		s.PrimaryStorageID, s.PrimaryDstPath, s.SecondaryStorageID, s.SecondaryDstPath,
@@ -444,7 +458,9 @@ func (d *DB) SaveSubscription(s Subscription) (Subscription, error) {
 		s.StartEpisode, s.TotalEpisode, manTotalInt, s.LackEpisode,
 		s.EpisodeGroup, s.SearchIntervalHours, fullInt, s.CurrentPriority, s.OriginalLang,
 		s.Status, s.WindowState, s.WindowRetryCount,
-		s.LastCheckAt, s.NextCheckAt, s.LastError, s.CreatedAt, s.UpdatedAt,
+		s.LastCheckAt, s.NextCheckAt, s.LastError,
+		s.LastMirrorStatus, s.LastMirrorNote, s.LastMirrorAt,
+		s.CreatedAt, s.UpdatedAt,
 	)
 	if err != nil {
 		return Subscription{}, err
@@ -463,6 +479,16 @@ func (d *DB) UpdateSubscriptionRuntime(id, status, windowState string, retryCoun
 	_, err := d.sql.Exec(
 		`UPDATE subscriptions SET status=?, window_state=?, window_retry_count=?, last_check_at=?, next_check_at=?, last_error=?, updated_at=? WHERE id=?`,
 		status, windowState, retryCount, lastCheck, nextCheck, lastErr, nowISO(), id,
+	)
+	return err
+}
+
+// UpdateSubscriptionMirrorStatus persists the outcome of the latest secondary-drive mirror attempt.
+func (d *DB) UpdateSubscriptionMirrorStatus(id, status, note string) error {
+	now := nowISO()
+	_, err := d.sql.Exec(
+		`UPDATE subscriptions SET last_mirror_status=?, last_mirror_note=?, last_mirror_at=?, updated_at=? WHERE id=?`,
+		strings.TrimSpace(status), strings.TrimSpace(note), now, now, id,
 	)
 	return err
 }
@@ -544,7 +570,7 @@ func (d *DB) UpsertSubscriptionSource(s SubscriptionSource) (SubscriptionSource,
 		ON CONFLICT(subscription_id, source_type, source_url) DO UPDATE SET
 			pass_code=CASE WHEN excluded.pass_code!='' THEN excluded.pass_code ELSE subscription_sources.pass_code END,
 			label=CASE WHEN excluded.label!='' THEN excluded.label ELSE subscription_sources.label END,
-			status=excluded.status,
+			status=CASE WHEN subscription_sources.status IN ('disabled_self_share','expired') THEN subscription_sources.status ELSE excluded.status END,
 			updated_at=excluded.updated_at`,
 		s.ID, s.SubscriptionID, s.SourceType, s.SourceURL, s.PassCode, s.Label, s.SnapshotJSON, s.Status, s.FailCount, s.LastCheckedAt, s.LastNewItemAt, s.LastError, s.CreatedAt, s.UpdatedAt,
 	)
@@ -578,7 +604,7 @@ func (d *DB) DeleteSubscriptionSource(id string) error {
 /* ---------------- Episodes ---------------- */
 
 func (d *DB) ListSubscriptionEpisodes(subID string) ([]SubscriptionEpisode, error) {
-	rows, err := d.sql.Query(`SELECT id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at
+	rows, err := d.sql.Query(`SELECT id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,missing_strikes,source_origin,updated_at
 		FROM subscription_episodes WHERE subscription_id=? ORDER BY season_num ASC, episode_num ASC`, subID)
 	if err != nil {
 		return nil, err
@@ -588,7 +614,7 @@ func (d *DB) ListSubscriptionEpisodes(subID string) ([]SubscriptionEpisode, erro
 	for rows.Next() {
 		var e SubscriptionEpisode
 		var zhInt int
-		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.SeasonNum, &e.EpisodeNum, &e.Title, &e.AirDate, &e.Status, &e.TargetStorageID, &e.LandedPath, &e.LandedFileID, &e.LandedSize, &e.QualityRank, &zhInt, &e.Priority, &e.SourceOrigin, &e.UpdatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.SubscriptionID, &e.SeasonNum, &e.EpisodeNum, &e.Title, &e.AirDate, &e.Status, &e.TargetStorageID, &e.LandedPath, &e.LandedFileID, &e.LandedSize, &e.QualityRank, &zhInt, &e.Priority, &e.MissingStrikes, &e.SourceOrigin, &e.UpdatedAt); err != nil {
 			return nil, err
 		}
 		e.HasZhSub = zhInt != 0
@@ -612,16 +638,31 @@ func (d *DB) UpsertSubscriptionEpisode(e SubscriptionEpisode) error {
 	if e.HasZhSub {
 		zhInt = 1
 	}
-	_, err := d.conn().Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
-			title=CASE WHEN excluded.title!='' THEN excluded.title ELSE subscription_episodes.title END,
-			air_date=CASE WHEN excluded.air_date!='' THEN excluded.air_date ELSE subscription_episodes.air_date END,
-			status=CASE WHEN subscription_episodes.status IN ('verified','saved','offline_pending') THEN subscription_episodes.status ELSE excluded.status END,
-			updated_at=excluded.updated_at`,
-		e.ID, e.SubscriptionID, e.SeasonNum, e.EpisodeNum, e.Title, e.AirDate, e.Status, e.TargetStorageID, e.LandedPath, e.LandedFileID, e.LandedSize, e.QualityRank, zhInt, e.Priority, e.SourceOrigin, e.UpdatedAt,
-	)
-	return err
+	return d.withTx(func(txd *DB) error {
+		_, err := txd.conn().Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
+				title=CASE WHEN excluded.title!='' THEN excluded.title ELSE subscription_episodes.title END,
+				air_date=CASE WHEN excluded.air_date!='' THEN excluded.air_date ELSE subscription_episodes.air_date END,
+				status=CASE WHEN subscription_episodes.status IN ('verified','saved','offline_pending') THEN subscription_episodes.status ELSE excluded.status END,
+				updated_at=excluded.updated_at`,
+			e.ID, e.SubscriptionID, e.SeasonNum, e.EpisodeNum, e.Title, e.AirDate, e.Status, e.TargetStorageID, e.LandedPath, e.LandedFileID, e.LandedSize, e.QualityRank, zhInt, e.Priority, e.SourceOrigin, e.UpdatedAt,
+		)
+		if err != nil {
+			return err
+		}
+		if e.SeasonNum > 0 {
+			_, _ = txd.conn().Exec(
+				`UPDATE subscription_episodes SET
+					title=CASE WHEN title='' THEN COALESCE((SELECT title FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?),'') ELSE title END,
+					air_date=CASE WHEN air_date='' THEN COALESCE((SELECT air_date FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?),'') ELSE air_date END
+				 WHERE subscription_id=? AND season_num=? AND episode_num=?`,
+				e.SubscriptionID, e.EpisodeNum, e.SubscriptionID, e.EpisodeNum, e.SubscriptionID, e.SeasonNum, e.EpisodeNum,
+			)
+			_, err = txd.conn().Exec(`DELETE FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=? AND status NOT IN ('verified','saved','offline_pending')`, e.SubscriptionID, e.EpisodeNum)
+		}
+		return err
+	})
 }
 
 func (d *DB) MarkEpisodeVerified(subID string, seasonNum, epNum int, storageID, landedPath, landedFileID string, size int64, qualityRank int, hasZh bool, origin string) error {
@@ -640,48 +681,107 @@ func (d *DB) MarkEpisodeVerifiedWithPriority(subID string, seasonNum, epNum int,
 		priority = 100
 	}
 	now := nowISO()
-	_, err := d.conn().Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
-		VALUES(?,?,?,?,'','','verified',?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
-			status='verified',
-			target_storage_id=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.target_storage_id
-				WHEN excluded.target_storage_id!='' THEN excluded.target_storage_id
-				ELSE subscription_episodes.target_storage_id
-			END,
-			landed_path=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.landed_path
-				WHEN excluded.landed_path!='' THEN excluded.landed_path
-				ELSE subscription_episodes.landed_path
-			END,
-			landed_file_id=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.landed_file_id
-				WHEN excluded.landed_path!='' THEN excluded.landed_file_id
-				ELSE subscription_episodes.landed_file_id
-			END,
-			landed_size=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.landed_size
-				WHEN excluded.landed_path!='' AND excluded.landed_size>0 THEN excluded.landed_size
-				ELSE subscription_episodes.landed_size
-			END,
-			quality_rank=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.quality_rank
-				ELSE excluded.quality_rank
-			END,
-			has_zh_sub=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.has_zh_sub
-				ELSE excluded.has_zh_sub
-			END,
-			priority=CASE WHEN excluded.priority>subscription_episodes.priority THEN excluded.priority ELSE subscription_episodes.priority END,
-			source_origin=CASE
-				WHEN subscription_episodes.status='verified' AND excluded.priority>0 AND subscription_episodes.priority>0 AND excluded.priority<subscription_episodes.priority THEN subscription_episodes.source_origin
-				WHEN excluded.source_origin!='' THEN excluded.source_origin
-				ELSE subscription_episodes.source_origin
-			END,
-			updated_at=excluded.updated_at`,
-		id, subID, seasonNum, epNum, storageID, landedPath, landedFileID, size, qualityRank, zhInt, priority, origin, now,
-	)
-	return err
+	return d.withTx(func(txd *DB) error {
+		_, err := txd.conn().Exec(`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
+			VALUES(?,?,?,?,'','','verified',?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
+				status='verified',
+				target_storage_id=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.target_storage_id
+					WHEN excluded.target_storage_id!='' THEN excluded.target_storage_id
+					ELSE subscription_episodes.target_storage_id
+				END,
+				landed_path=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.landed_path
+					WHEN excluded.landed_path!='' THEN excluded.landed_path
+					ELSE subscription_episodes.landed_path
+				END,
+				landed_file_id=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.landed_file_id
+					WHEN excluded.landed_path!='' THEN excluded.landed_file_id
+					ELSE subscription_episodes.landed_file_id
+				END,
+				landed_size=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.landed_size
+					WHEN excluded.landed_path!='' AND excluded.landed_path!=subscription_episodes.landed_path THEN CASE WHEN excluded.landed_size>0 THEN excluded.landed_size ELSE 0 END
+					WHEN excluded.landed_path!='' AND excluded.landed_size>0 THEN excluded.landed_size
+					ELSE subscription_episodes.landed_size
+				END,
+				missing_strikes=0,
+				quality_rank=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.quality_rank
+					ELSE excluded.quality_rank
+				END,
+				has_zh_sub=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.has_zh_sub
+					ELSE excluded.has_zh_sub
+				END,
+				priority=CASE WHEN excluded.priority>subscription_episodes.priority THEN excluded.priority ELSE subscription_episodes.priority END,
+				source_origin=CASE
+					WHEN subscription_episodes.status='verified' AND (
+						excluded.priority < subscription_episodes.priority
+						OR (excluded.priority = subscription_episodes.priority AND (
+							excluded.quality_rank > subscription_episodes.quality_rank
+							OR (excluded.quality_rank = subscription_episodes.quality_rank AND excluded.has_zh_sub = 0 AND subscription_episodes.has_zh_sub != 0)
+						))
+					) THEN subscription_episodes.source_origin
+					WHEN excluded.source_origin!='' THEN excluded.source_origin
+					ELSE subscription_episodes.source_origin
+				END,
+				updated_at=excluded.updated_at`,
+			id, subID, seasonNum, epNum, storageID, landedPath, landedFileID, size, qualityRank, zhInt, priority, origin, now,
+		)
+		if err != nil {
+			return err
+		}
+		if seasonNum > 0 {
+			_, _ = txd.conn().Exec(
+				`UPDATE subscription_episodes SET
+					title=CASE WHEN title='' THEN COALESCE((SELECT title FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?),'') ELSE title END,
+					air_date=CASE WHEN air_date='' THEN COALESCE((SELECT air_date FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?),'') ELSE air_date END
+				 WHERE subscription_id=? AND season_num=? AND episode_num=?`,
+				subID, epNum, subID, epNum, subID, seasonNum, epNum,
+			)
+			_, err = txd.conn().Exec(`DELETE FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?`, subID, epNum)
+		}
+		return err
+	})
 }
 
 func (d *DB) UpdateSubscriptionProgress(id string, lackEpisode, currentPriority, totalEpisode int, updateTotal bool) error {
@@ -769,16 +869,17 @@ func (d *DB) ResetSubscriptionProgress(id string) error {
 		if totalEp >= startEp {
 			lack = totalEp - startEp + 1
 		}
-		if strings.EqualFold(mediaType, "movie") {
+		isSingle := strings.EqualFold(mediaType, "movie") || strings.EqualFold(mediaType, "adult")
+		if isSingle {
 			if _, err := txd.conn().Exec(
-				`UPDATE subscription_episodes SET status='missing', target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, source_origin='', updated_at=? WHERE subscription_id=?`,
+				`UPDATE subscription_episodes SET status='missing', target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, missing_strikes=0, source_origin='', updated_at=? WHERE subscription_id=?`,
 				now, id,
 			); err != nil {
 				return err
 			}
 		} else {
 			if _, err := txd.conn().Exec(
-				`UPDATE subscription_episodes SET status=CASE WHEN air_date='' OR air_date<=? THEN 'missing' ELSE 'upcoming' END, target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, source_origin='', updated_at=? WHERE subscription_id=?`,
+				`UPDATE subscription_episodes SET status=CASE WHEN air_date='' OR air_date<=? THEN 'missing' ELSE 'upcoming' END, target_storage_id='', landed_path='', landed_file_id='', landed_size=0, quality_rank=9, has_zh_sub=0, priority=0, missing_strikes=0, source_origin='', updated_at=? WHERE subscription_id=?`,
 				today, now, id,
 			); err != nil {
 				return err
@@ -799,7 +900,7 @@ func (d *DB) ResetSubscriptionProgress(id string) error {
 		var missingCnt int
 		_ = txd.conn().QueryRow(`SELECT COUNT(*) FROM subscription_episodes WHERE subscription_id=? AND status='missing'`, id).Scan(&missingCnt)
 		windowState := "UPCOMING"
-		if missingCnt > 0 || lack > 0 || strings.EqualFold(mediaType, "movie") {
+		if missingCnt > 0 || lack > 0 || isSingle {
 			windowState = "WINDOW_ACTIVE"
 		}
 		if _, err := txd.conn().Exec(
@@ -814,13 +915,72 @@ func (d *DB) ResetSubscriptionProgress(id string) error {
 
 func (d *DB) SetEpisodeStatus(subID string, seasonNum, epNum int, status string) error {
 	id := fmt.Sprintf("ep_%s_%d_%d", subID, seasonNum, epNum)
+	return d.withTx(func(txd *DB) error {
+		_, err := txd.conn().Exec(
+			`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
+			 VALUES(?,?,?,?,'','',?,'','','',0,9,0,0,'',?)
+			 ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
+			 status=CASE WHEN subscription_episodes.status='verified' THEN subscription_episodes.status ELSE excluded.status END,
+			 updated_at=excluded.updated_at`,
+			id, subID, seasonNum, epNum, status, nowISO(),
+		)
+		if err != nil {
+			return err
+		}
+		if seasonNum > 0 {
+			_, _ = txd.conn().Exec(
+				`UPDATE subscription_episodes SET
+					title=CASE WHEN title='' THEN COALESCE((SELECT title FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?),'') ELSE title END,
+					air_date=CASE WHEN air_date='' THEN COALESCE((SELECT air_date FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=?),'') ELSE air_date END
+				 WHERE subscription_id=? AND season_num=? AND episode_num=?`,
+				subID, epNum, subID, epNum, subID, seasonNum, epNum,
+			)
+			_, err = txd.conn().Exec(`DELETE FROM subscription_episodes WHERE subscription_id=? AND season_num=0 AND episode_num=? AND status<>'verified'`, subID, epNum)
+		}
+		return err
+	})
+}
+
+// MarkEpisodeMissingAfterVerify atomically rolls back a verified episode to missing ONLY when
+// its landed_path matches the exact path confirmed gone via a complete scan + os.ErrNotExist Stat.
+func (d *DB) MarkEpisodeMissingAfterVerify(subID string, seasonNum, epNum int, expectedLandedPath string) (bool, error) {
+	res, err := d.sql.Exec(
+		`UPDATE subscription_episodes
+		 SET status='missing', target_storage_id='', landed_path='', landed_file_id='', landed_size=0,
+		     quality_rank=9, has_zh_sub=0, priority=0, missing_strikes=0, source_origin='', updated_at=?
+		 WHERE subscription_id=? AND season_num=? AND episode_num=? AND status='verified' AND landed_path=?`,
+		nowISO(), subID, seasonNum, epNum, expectedLandedPath,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// IncrementEpisodeMissingStrikes increments missing_strikes for a verified episode still at expectedLandedPath.
+func (d *DB) IncrementEpisodeMissingStrikes(subID string, seasonNum, epNum int, expectedLandedPath string) (int, error) {
+	if _, err := d.sql.Exec(
+		`UPDATE subscription_episodes
+		 SET missing_strikes=missing_strikes+1, updated_at=?
+		 WHERE subscription_id=? AND season_num=? AND episode_num=? AND status='verified' AND landed_path=?`,
+		nowISO(), subID, seasonNum, epNum, expectedLandedPath,
+	); err != nil {
+		return 0, err
+	}
+	var strikes int
+	err := d.sql.QueryRow(
+		`SELECT missing_strikes FROM subscription_episodes WHERE subscription_id=? AND season_num=? AND episode_num=?`,
+		subID, seasonNum, epNum,
+	).Scan(&strikes)
+	return strikes, err
+}
+
+// ResetEpisodeMissingStrikes clears missing_strikes once an episode is confirmed present again.
+func (d *DB) ResetEpisodeMissingStrikes(subID string, seasonNum, epNum int) error {
 	_, err := d.sql.Exec(
-		`INSERT INTO subscription_episodes(id,subscription_id,season_num,episode_num,title,air_date,status,target_storage_id,landed_path,landed_file_id,landed_size,quality_rank,has_zh_sub,priority,source_origin,updated_at)
-		 VALUES(?,?,?,?,'','',?,'','','',0,9,0,0,'',?)
-		 ON CONFLICT(subscription_id, season_num, episode_num) DO UPDATE SET
-		 status=CASE WHEN subscription_episodes.status='verified' THEN subscription_episodes.status ELSE excluded.status END,
-		 updated_at=excluded.updated_at`,
-		id, subID, seasonNum, epNum, status, nowISO(),
+		`UPDATE subscription_episodes SET missing_strikes=0 WHERE subscription_id=? AND season_num=? AND episode_num=? AND missing_strikes>0`,
+		subID, seasonNum, epNum,
 	)
 	return err
 }
@@ -954,7 +1114,7 @@ func (d *DB) UpdateCandidateDecision(id, status, note string) error {
 func scanOfflineJob(sc interface{ Scan(dest ...any) error }) (SubscriptionOfflineJob, error) {
 	var j SubscriptionOfflineJob
 	var epsRaw string
-	err := sc.Scan(&j.ID, &j.SubscriptionID, &j.CandidateID, &j.StorageID, &j.Provider, &j.RemoteTaskID, &j.MagnetURL, &j.TargetDir, &epsRaw, &j.Status, &j.Progress, &j.LastError, &j.CreatedAt, &j.UpdatedAt)
+	err := sc.Scan(&j.ID, &j.SubscriptionID, &j.CandidateID, &j.StorageID, &j.Provider, &j.RemoteTaskID, &j.MagnetURL, &j.TargetDir, &epsRaw, &j.Status, &j.Progress, &j.LastError, &j.PreSnapshotJSON, &j.CreatedAt, &j.UpdatedAt)
 	if err != nil {
 		return SubscriptionOfflineJob{}, err
 	}
@@ -962,7 +1122,7 @@ func scanOfflineJob(sc interface{ Scan(dest ...any) error }) (SubscriptionOfflin
 	return j, nil
 }
 
-const offlineSelectCols = `id,subscription_id,candidate_id,storage_id,provider,remote_task_id,magnet_url,target_dir,episodes_json,status,progress,last_error,created_at,updated_at`
+const offlineSelectCols = `id,subscription_id,candidate_id,storage_id,provider,remote_task_id,magnet_url,target_dir,episodes_json,status,progress,last_error,pre_snapshot_json,created_at,updated_at`
 
 func (d *DB) ListOfflineJobsBySubscription(subID string, limit int) ([]SubscriptionOfflineJob, error) {
 	if limit <= 0 {
@@ -1026,8 +1186,11 @@ func (d *DB) CreateOfflineJob(j SubscriptionOfflineJob) (SubscriptionOfflineJob,
 	}
 	j.UpdatedAt = now
 	epsRaw, _ := json.Marshal(j.Episodes)
-	_, err := d.sql.Exec(`INSERT INTO subscription_offline_jobs(`+offlineSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		j.ID, j.SubscriptionID, j.CandidateID, j.StorageID, j.Provider, j.RemoteTaskID, j.MagnetURL, j.TargetDir, string(epsRaw), j.Status, j.Progress, j.LastError, j.CreatedAt, j.UpdatedAt,
+	if strings.TrimSpace(j.PreSnapshotJSON) == "" {
+		j.PreSnapshotJSON = "{}"
+	}
+	_, err := d.sql.Exec(`INSERT INTO subscription_offline_jobs(`+offlineSelectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		j.ID, j.SubscriptionID, j.CandidateID, j.StorageID, j.Provider, j.RemoteTaskID, j.MagnetURL, j.TargetDir, string(epsRaw), j.Status, j.Progress, j.LastError, j.PreSnapshotJSON, j.CreatedAt, j.UpdatedAt,
 	)
 	return j, err
 }
@@ -1040,7 +1203,7 @@ func (d *DB) UpdateOfflineJob(id, status string, progress int, lastErr string) e
 /* ---------------- TG Source Channels ---------------- */
 
 func (d *DB) ListTGSourceChannels(onlyEnabled bool) ([]TGSourceChannel, error) {
-	q := `SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at FROM tg_source_channels`
+	q := `SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,backfill_before_id,backfill_high_id,last_checked_at,last_error,updated_at FROM tg_source_channels`
 	if onlyEnabled {
 		q += ` WHERE enabled=1`
 	}
@@ -1055,7 +1218,7 @@ func (d *DB) ListTGSourceChannels(onlyEnabled bool) ([]TGSourceChannel, error) {
 		var c TGSourceChannel
 		var tagsRaw string
 		var enInt int
-		if err := rows.Scan(&c.ID, &c.ChatRef, &c.Title, &tagsRaw, &c.Priority, &enInt, &c.LastCursorISO, &c.LastCheckedAt, &c.LastError, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.ChatRef, &c.Title, &tagsRaw, &c.Priority, &enInt, &c.LastCursorISO, &c.BackfillBeforeID, &c.BackfillHighID, &c.LastCheckedAt, &c.LastError, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(tagsRaw), &c.DriveTags)
@@ -1063,6 +1226,25 @@ func (d *DB) ListTGSourceChannels(onlyEnabled bool) ([]TGSourceChannel, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// UpdateTGChannelBackfillState persists the TG public channel backfill cursor and optional committed high watermark.
+func (d *DB) UpdateTGChannelBackfillState(id, beforeID string, highID int64, lastCursorISO, lastCheckedAt, lastErr string) error {
+	_, err := d.sql.Exec(
+		`UPDATE tg_source_channels SET
+			backfill_before_id=?,
+			backfill_high_id=?,
+			last_cursor_iso=CASE WHEN ?<>'' THEN ? ELSE last_cursor_iso END,
+			last_checked_at=CASE WHEN ?<>'' THEN ? ELSE last_checked_at END,
+			last_error=?,
+			updated_at=?
+		 WHERE id=?`,
+		strings.TrimSpace(beforeID), highID,
+		lastCursorISO, lastCursorISO,
+		lastCheckedAt, lastCheckedAt,
+		lastErr, nowISO(), id,
+	)
+	return err
 }
 
 func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
@@ -1108,10 +1290,10 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 				var outTags string
 				var outEn int
 				if qerr := txd.conn().QueryRow(
-					`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
+					`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,backfill_before_id,backfill_high_id,last_checked_at,last_error,updated_at
 					 FROM tg_source_channels WHERE id=?`,
 					c.ID,
-				).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
+				).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.BackfillBeforeID, &out.BackfillHighID, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
 					out = c
 					return nil
 				}
@@ -1139,10 +1321,10 @@ func (d *DB) UpsertTGSourceChannel(c TGSourceChannel) (TGSourceChannel, error) {
 		var outTags string
 		var outEn int
 		if qerr := txd.conn().QueryRow(
-			`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,last_checked_at,last_error,updated_at
+			`SELECT id,chat_ref,title,drive_tags_json,priority,enabled,last_cursor_iso,backfill_before_id,backfill_high_id,last_checked_at,last_error,updated_at
 			 FROM tg_source_channels WHERE chat_ref=?`,
 			c.ChatRef,
-		).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
+		).Scan(&out.ID, &out.ChatRef, &out.Title, &outTags, &out.Priority, &outEn, &out.LastCursorISO, &out.BackfillBeforeID, &out.BackfillHighID, &out.LastCheckedAt, &out.LastError, &out.UpdatedAt); qerr != nil {
 			out = c
 			return nil
 		}
@@ -1184,35 +1366,170 @@ func (d *DB) EnqueueDeletionItem(pipelineID, pipelineName, storageID, sourcePath
 	return d.EnqueueUpgradeDeletionItem(pipelineID, pipelineName, storageID, sourcePath, storageID, sourcePath, reason, expectedSize, graceHours)
 }
 
-// EnqueueUpgradeDeletionItem enqueues a replaced cloud episode file with explicit old/new storage references.
+// EnqueueUpgradeDeletionItem enqueues a replaced cloud episode file without an old file snapshot
+// (kept for backward compatibility; consume-side verification fails closed unless snapshot fields exist).
 func (d *DB) EnqueueUpgradeDeletionItem(subID, subTitle, oldStorageID, oldPath, newStorageID, newPath, reason string, expectedSize int64, graceHours int) error {
+	return d.EnqueueUpgradeDeletionWithSnapshot(UpgradeDeletionInput{
+		SubID:        subID,
+		SubTitle:     subTitle,
+		OldStorageID: oldStorageID,
+		OldPath:      oldPath,
+		OldSize:      -1,
+		NewStorageID: newStorageID,
+		NewPath:      newPath,
+		NewSize:      expectedSize,
+		Reason:       reason,
+		GraceHours:   graceHours,
+	})
+}
+
+func mergeUpgradeMeta(existingRaw string, addEps []int, addRefs []UpgradeReplacementRef) string {
+	var meta UpgradeCleanupMeta
+	if strings.TrimSpace(existingRaw) != "" {
+		_ = json.Unmarshal([]byte(existingRaw), &meta)
+	}
+	epSeen := make(map[int]bool, len(meta.CoveredEpisodes))
+	for _, ep := range meta.CoveredEpisodes {
+		epSeen[ep] = true
+	}
+	for _, ep := range addEps {
+		if ep > 0 && !epSeen[ep] {
+			epSeen[ep] = true
+			meta.CoveredEpisodes = append(meta.CoveredEpisodes, ep)
+		}
+	}
+	refSeen := make(map[string]int, len(meta.ReplacementRefs))
+	for i, r := range meta.ReplacementRefs {
+		refSeen[r.StorageID+"|"+r.Path] = i
+	}
+	for _, r := range addRefs {
+		if strings.TrimSpace(r.StorageID) == "" || strings.TrimSpace(r.Path) == "" {
+			continue
+		}
+		key := r.StorageID + "|" + r.Path
+		if idx, ok := refSeen[key]; ok {
+			// Same-path re-upgrade: refresh fingerprint fields to the latest validated object snapshot.
+			if r.FileID != "" {
+				meta.ReplacementRefs[idx].FileID = r.FileID
+			}
+			if r.Hash != "" {
+				meta.ReplacementRefs[idx].Hash = r.Hash
+				meta.ReplacementRefs[idx].HashAlg = r.HashAlg
+			}
+			if r.Size > 0 {
+				meta.ReplacementRefs[idx].Size = r.Size
+			}
+		} else {
+			refSeen[key] = len(meta.ReplacementRefs)
+			meta.ReplacementRefs = append(meta.ReplacementRefs, r)
+		}
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// EnqueueUpgradeDeletionWithSnapshot enqueues a replaced cloud episode file with both old-object
+// identity snapshot and replacement refs. Duplicate enqueues never reopen 'blocked' rows.
+func (d *DB) EnqueueUpgradeDeletionWithSnapshot(in UpgradeDeletionInput) error {
+	graceHours := in.GraceHours
 	if graceHours <= 0 {
 		graceHours = 72
 	}
 	now := time.Now().UTC()
 	due := now.Add(time.Duration(graceHours) * time.Hour).Format(time.RFC3339)
 	nowStr := now.Format(time.RFC3339)
-	srcRef := oldStorageID + ":" + oldPath
-	targetRef := newStorageID + ":" + newPath
+	srcRef := in.OldStorageID + ":" + in.OldPath
+	targetRef := in.NewStorageID + ":" + in.NewPath
+	refs := in.ReplacementRefs
+	if len(refs) == 0 && strings.TrimSpace(in.NewStorageID) != "" && strings.TrimSpace(in.NewPath) != "" {
+		refs = []UpgradeReplacementRef{{
+			StorageID: in.NewStorageID,
+			Path:      in.NewPath,
+			FileID:    in.NewFileID,
+			Size:      in.NewSize,
+			Hash:      in.NewHash,
+			HashAlg:   in.NewHashAlg,
+		}}
+	}
 	return d.withTx(func(txd *DB) error {
+		ex := txd.conn()
 		var existingID int64
-		if err := txd.conn().QueryRow(
-			`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') LIMIT 1`,
-			subID, srcRef,
-		).Scan(&existingID); err == nil && existingID > 0 {
-			_, err := txd.conn().Exec(
-				`UPDATE deletion_queue SET target_ref=?, expected_size=?, due_at=?, status='ready', reason=?, updated_at=? WHERE id=?`,
-				targetRef, expectedSize, due, reason, nowStr, existingID,
+		var existingStatus, existingMeta string
+		err := ex.QueryRow(
+			`SELECT id, status, meta_json FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','verifying','deleting','blocked') ORDER BY id DESC LIMIT 1`,
+			in.SubID, srcRef,
+		).Scan(&existingID, &existingStatus, &existingMeta)
+		if err == nil && existingID > 0 {
+			if existingStatus == "verifying" || existingStatus == "deleting" {
+				return nil
+			}
+			if existingStatus == "blocked" {
+				// Never silently reset a blocked cleanup item back to ready.
+				merged := mergeUpgradeMeta(existingMeta, in.CoveredEpisodes, refs)
+				_, err := ex.Exec(`UPDATE deletion_queue SET meta_json=?, updated_at=? WHERE id=? AND status='blocked'`, merged, nowStr, existingID)
+				return err
+			}
+			merged := mergeUpgradeMeta(existingMeta, in.CoveredEpisodes, refs)
+			_, err := ex.Exec(
+				`UPDATE deletion_queue SET target_ref=?, expected_size=?,
+					source_file_id=CASE WHEN source_file_id='' THEN ? ELSE source_file_id END,
+					source_size=CASE WHEN source_size<0 THEN ? ELSE source_size END,
+					source_mtime_ns=CASE WHEN source_mtime_ns=0 THEN ? ELSE source_mtime_ns END,
+					source_hash=CASE WHEN source_hash='' THEN ? ELSE source_hash END,
+					source_hash_alg=CASE WHEN source_hash_alg='' THEN ? ELSE source_hash_alg END,
+					target_file_id=?,
+					target_hash=?,
+					target_hash_alg=?,
+					meta_json=?, due_at=?, reason=?, updated_at=? WHERE id=? AND status='ready'`,
+				targetRef, in.NewSize,
+				in.OldFileID, in.OldSize, in.OldMtimeNs, in.OldHash, in.OldHashAlg,
+				in.NewFileID, in.NewHash, in.NewHashAlg,
+				merged, due, in.Reason, nowStr, existingID,
 			)
 			return err
 		}
-		_, err := txd.conn().Exec(
-			`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
-			 VALUES(?,?,?,?,?,'',?,'ready',?,'sub_upgrade',?)`,
-			subID, subTitle, srcRef, targetRef, expectedSize, due, reason, nowStr,
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		metaJSON := mergeUpgradeMeta("{}", in.CoveredEpisodes, refs)
+		_, err = ex.Exec(
+			`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,
+				source_file_id,source_size,source_mtime_ns,source_hash,source_hash_alg,target_file_id,target_hash,target_hash_alg,meta_json,
+				due_at,status,reason,origin,updated_at)
+			 VALUES(?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,'ready',?,'sub_upgrade',?)`,
+			in.SubID, in.SubTitle, srcRef, targetRef, in.NewSize,
+			in.OldFileID, in.OldSize, in.OldMtimeNs, in.OldHash, in.OldHashAlg,
+			in.NewFileID, in.NewHash, in.NewHashAlg, metaJSON,
+			due, in.Reason, nowStr,
 		)
 		return err
 	})
+}
+
+// HasAnyVerifiedEpisodeAtPath checks across ALL subscriptions whether any verified episode
+// still references the given storageID and normalized landed path.
+func (d *DB) HasAnyVerifiedEpisodeAtPath(storageID, landedPath string) (bool, error) {
+	sid := strings.TrimSpace(storageID)
+	wantPath := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(landedPath), "\\", "/"), "/"))
+	rows, err := d.sql.Query(`SELECT landed_path FROM subscription_episodes WHERE status='verified' AND target_storage_id=? AND landed_path<>''`, sid)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var lp string
+		if err := rows.Scan(&lp); err != nil {
+			return false, err
+		}
+		norm := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(lp), "\\", "/"), "/"))
+		if norm == wantPath {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 /* ---------------- Filter Rule Groups ---------------- */
@@ -1587,9 +1904,8 @@ func (d *DB) ArchiveSubscription(id, reason string, removeActive bool) (Subscrip
 			return err
 		}
 		if removeActive {
-			if _, err := txd.conn().Exec(`DELETE FROM deletion_queue WHERE pipeline_id=? AND origin='sub_upgrade' AND status IN ('ready','blocked')`, id); err != nil {
-				return err
-			}
+			// Keep pending sub_upgrade cleanup items so 72h delayed verification can complete
+			// using the subscription_history snapshot recorded above.
 			if _, err := txd.conn().Exec(`DELETE FROM subscriptions WHERE id=?`, id); err != nil {
 				return err
 			}

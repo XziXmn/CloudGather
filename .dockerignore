@@ -41,6 +41,7 @@ docs/
 tests/
 *.md
 !README.md
+!internal/mcp/skilldata/**/*.md
 
 # IDE / OS
 .vscode/

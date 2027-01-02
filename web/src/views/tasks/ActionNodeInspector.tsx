@@ -217,7 +217,7 @@ export function ActionNodeInspector({
           </div>
           <div className="rounded-xl border border-border bg-card px-3.5 py-1">
             <SwitchRow title="目标缺失时同步" checked={node.config.ifMissing !== false} onCheckedChange={v => updateCfg({ ifMissing: v })} />
-            <SwitchRow title="大小不同时覆盖" checked={Boolean(node.config.ifSizeDiff)} onCheckedChange={v => updateCfg({ ifSizeDiff: v })} />
+            <SwitchRow title="大小不同时覆盖" checked={node.config.ifSizeDiff !== false} onCheckedChange={v => updateCfg({ ifSizeDiff: v })} />
             <SwitchRow title="源文件更新时覆盖" checked={node.config.ifNewer !== false} onCheckedChange={v => updateCfg({ ifNewer: v })} />
             <SwitchRow title="强制覆盖全部" checked={Boolean(node.config.forceOverwrite)} onCheckedChange={v => updateCfg({ forceOverwrite: v })} />
             <SwitchRow title="慢速单线程模式" desc="强制并发为 1，降低网盘风控" checked={Boolean(node.config.slowMode)} onCheckedChange={v => updateCfg({ slowMode: v })} />

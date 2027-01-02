@@ -44,12 +44,14 @@ type DriverConfig struct {
 
 // Capabilities describes the live feature matrix of a storage instance.
 type Capabilities struct {
-	CanWrite       bool   `json:"canWrite"`
-	CanShare       bool   `json:"canShare"`
-	CanOffline     bool   `json:"canOffline"`
-	CanQuota       bool   `json:"canQuota"`
-	CanRapidUpload bool   `json:"canRapidUpload"`
-	Mode           string `json:"mode,omitempty"`
+	CanWrite          bool   `json:"canWrite"`
+	CanShare          bool   `json:"canShare"`
+	CanOffline        bool   `json:"canOffline"`
+	CanQuota          bool   `json:"canQuota"`
+	CanRapidUpload    bool   `json:"canRapidUpload"`
+	RealUploadEnabled *bool  `json:"realUploadEnabled,omitempty"`
+	UploadLimitNote   string `json:"uploadLimitNote,omitempty"`
+	Mode              string `json:"mode,omitempty"`
 }
 
 // CapabilityReporter may be implemented by drivers whose capabilities depend on runtime config.
@@ -305,6 +307,11 @@ func JoinRemote(root, rel string) string { return joinRemote(root, rel) }
 
 // NewHTTPClient returns a bounded-timeout HTTP client for metadata/JSON API calls.
 func NewHTTPClient(timeoutSec int) *http.Client { return httpClient(timeoutSec) }
+
+// NewHTTPClientForOrigin returns a bounded-timeout HTTP client whose SSRF policy matches rawURL.
+func NewHTTPClientForOrigin(rawURL string, timeoutSec int) *http.Client {
+	return httpClientFor(timeoutSec, isPrivateOrLoopbackHost(rawURL))
+}
 
 // MaxInt64 returns the larger of a and b.
 func MaxInt64(a, b int64) int64 { return maxInt64(a, b) }

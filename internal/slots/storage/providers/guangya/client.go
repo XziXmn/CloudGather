@@ -25,14 +25,30 @@ import (
 )
 
 const (
-	defaultOpenAPIBase = "https://openapi.guangyapan.com"
-	defaultAPIBase     = "https://api.guangyapan.com"
-	defaultAccountBase = "https://account.guangyapan.com"
-	defaultClientID    = "aMe-8VSlkrbQXpUR"
-	defaultUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
-	modeReadOnly       = "openapi_readonly"
-	modeFull           = "api_full"
+	defaultOpenAPIBase   = "https://openapi.guangyapan.com"
+	defaultAPIBase       = "https://api.guangyapan.com"
+	defaultAccountBase   = "https://account.guangyapan.com"
+	defaultClientID      = "aMe-8VSlkrbQXpUR"
+	defaultUserAgent     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+	modeReadOnly         = "openapi_readonly"
+	modeFull             = "api_full"
+	guangyaUploadLimitNote = "未命中秒传时默认允许实传，受光鸭网盘账号约 1TB/月高速上传额度限制（超额或风控将限速/拒绝；可在存储配置中关闭 allow_upload 仅允许零流量秒传）"
 )
+
+func resolveAllowUpload(extra map[string]any) bool {
+	if extra != nil {
+		if rawVal, exists := extra["allow_upload"]; exists {
+			switch tv := rawVal.(type) {
+			case bool:
+				return tv
+			case string:
+				low := strings.ToLower(strings.TrimSpace(tv))
+				return low == "true" || low == "1" || low == "yes"
+			}
+		}
+	}
+	return true
+}
 
 type refreshCall struct {
 	done chan struct{}
@@ -125,7 +141,11 @@ func New(cfg storage.DriverConfig) *Driver {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = storage.NewHTTPClient(cfg.TimeoutSec)
+		origin := openBase
+		if mode == modeFull || storage.ExtraStr(cfg.Extra, "api_base", "") != "" {
+			origin = apiBase
+		}
+		hc = storage.NewHTTPClientForOrigin(origin, cfg.TimeoutSec)
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
@@ -139,16 +159,7 @@ func New(cfg storage.DriverConfig) *Driver {
 		}
 		sc = storage.NewSafeDirectClient(baseOrigin, to)
 	}
-	allowUpload := false
-	if cfg.Extra != nil {
-		switch tv := cfg.Extra["allow_upload"].(type) {
-		case bool:
-			allowUpload = tv
-		case string:
-			low := strings.ToLower(strings.TrimSpace(tv))
-			allowUpload = low == "true" || low == "1" || low == "yes"
-		}
-	}
+	allowUpload := resolveAllowUpload(cfg.Extra)
 	var tokExp time.Time
 	if rawExp := storage.ExtraStr(cfg.Extra, "token_expires_at", ""); rawExp != "" {
 		if ns := storage.ParseAnyTimeNs(rawExp); ns > 0 {
@@ -514,8 +525,8 @@ func isSuccessCodeMsg(code int, msg string) bool {
 	if code != 0 {
 		return false
 	}
-	m := strings.TrimSpace(msg)
-	return m == "" || strings.EqualFold(m, "success")
+	m := strings.ToLower(strings.TrimSpace(msg))
+	return m == "" || m == "ok" || m == "success" || m == "成功" || m == "操作成功"
 }
 
 // postOpenAPI handles legacy openapi_readonly requests with 429/5xx backoff.
@@ -579,13 +590,17 @@ func (g *Driver) postOpenAPI(ctx context.Context, endpoint string, body any, out
 			return errors.New("光鸭云盘返回非 JSON 响应（可能被网关或风控拦截）")
 		}
 		bizCode, errField, errMsg, rawMsg, parsed := parseGuangyaJSONStatus(rawResp)
-		if parsed {
-			if errField != "" {
-				return fmt.Errorf("光鸭云盘接口错误（%s）：%s", errField, errMsg)
-			}
-			if bizCode != 0 {
-				return classifyCode(bizCode, rawMsg)
-			}
+		if !parsed {
+			return errors.New("光鸭云盘响应缺少合法业务状态字段（可能被网关或风控拦截）")
+		}
+		if errField != "" {
+			return fmt.Errorf("光鸭云盘接口错误（%s）：%s", errField, errMsg)
+		}
+		if bizCode != 0 {
+			return classifyCode(bizCode, errMsg)
+		}
+		if rawMsg != "" && !isSuccessCodeMsg(bizCode, rawMsg) {
+			return classifyCode(bizCode, errMsg)
 		}
 		if out != nil {
 			return json.Unmarshal(rawResp, out)
@@ -649,7 +664,10 @@ func parseGuangyaJSONStatus(rawResp []byte) (bizCode int, errField, errMsg, rawM
 			}
 		}
 	}
-	rawMsg = status.Msg
+	rawMsg = strings.TrimSpace(status.Msg)
+	if rawMsg == "" {
+		rawMsg = strings.TrimSpace(status.Message)
+	}
 	errField = strings.TrimSpace(status.Error)
 	if errField == "" && strings.TrimSpace(status.ErrorDesc) != "" {
 		errField = strings.TrimSpace(status.ErrorDesc)

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -303,6 +304,9 @@ func TestPan123WebAuth302OfflineRapidAndUpload(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"presignedUrls": map[string]string{"1": srvURL + "/s3-put-1"}}})
 		case "/s3-put-1":
 			s3PutCalls.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			sum := md5.Sum(b)
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 			w.WriteHeader(http.StatusOK)
 		case "/b/api/file/upload_complete/v2":
 			completedCalls.Add(1)
@@ -641,6 +645,9 @@ func TestPan123Round3UploadHardening(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 		case "/put-ok":
 			s3Hits.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			sum := md5.Sum(b)
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 			w.WriteHeader(http.StatusOK)
 		case "/b/api/file/upload_complete/v2":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"completed": true, "file_info": map[string]any{"FileId": 599}}})

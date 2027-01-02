@@ -118,15 +118,20 @@ func ValidateDirectURL(ctx context.Context, rawURL string, allowLocal bool) erro
 		}
 		return nil
 	}
-	// Resolve DNS when not using an explicit environment proxy for this URL (Fake-IP/split-DNS safe).
-	if proxyU, perr := envProxyForURL(u); perr == nil && proxyU != nil {
-		return nil
-	}
+	// Even when an environment proxy is configured, still reject cloud metadata / reserved targets via DNS.
+	proxyU, perr := envProxyForURL(u)
+	useEnvProxy := perr == nil && proxyU != nil
 	ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if lerr != nil {
+		if useEnvProxy {
+			return nil
+		}
 		return fmt.Errorf("%w：域名解析失败：%v", ErrBlockedDirectURL, lerr)
 	}
 	if len(ips) == 0 {
+		if useEnvProxy {
+			return nil
+		}
 		return fmt.Errorf("%w：域名解析为空", ErrBlockedDirectURL)
 	}
 	for _, ip := range ips {
@@ -135,7 +140,7 @@ func ValidateDirectURL(ctx context.Context, rawURL string, allowLocal bool) erro
 			if IsBlockedMetadataHost(ua.String()) || ua.IsMulticast() {
 				return fmt.Errorf("%w：指向云元数据或保留地址", ErrBlockedDirectURL)
 			}
-			if !allowLocal && (ua.IsLoopback() || ua.IsPrivate()) {
+			if !useEnvProxy && !allowLocal && (ua.IsLoopback() || ua.IsPrivate()) {
 				return fmt.Errorf("%w：指向内网或回环地址", ErrBlockedDirectURL)
 			}
 		}

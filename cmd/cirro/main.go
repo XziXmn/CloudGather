@@ -22,6 +22,7 @@ import (
 
 	"github.com/XziXmn/CloudGather/v2/internal/api"
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
+	"github.com/XziXmn/CloudGather/v2/internal/engine"
 	_ "github.com/XziXmn/CloudGather/v2/internal/slots/storage/providers/all"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 	"github.com/XziXmn/CloudGather/v2/web"
@@ -309,6 +310,11 @@ func runServe(args []string) {
 		MaxHeaderBytes:    1 << 20,
 	}
 	errCh := make(chan error, 1)
+	if host, _, herr := net.SplitHostPort(ln.Addr().String()); herr == nil && !store.IsLoopbackHost(host) {
+		if sys, serr := srv.DB.GetSystemSettings(); serr == nil && (!sys.AuthEnabled || sys.AdminPassword == "") {
+			log.Printf("SECURITY WARNING: listening on non-loopback address %s with admin authentication DISABLED; enable password auth in Settings ASAP!", ln.Addr().String())
+		}
+	}
 	go func() {
 		log.Printf("Cirro %s listening on http://%s (data: %s)", api.AppVersion, ln.Addr().String(), *dataDir)
 		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
@@ -342,10 +348,13 @@ func runServe(args []string) {
 	if srv.SubEngine != nil {
 		srv.SubEngine.StopWithContext(subStopCtx)
 	}
-	// 3. Cancel & wait for active pipeline runs before closing DB
+	// 3. Cancel & wait for active pipeline runs and active cleanups before closing DB
 	runStopCtx, runCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer runCancel()
 	srv.Runner.Shutdown(runStopCtx)
+	clnStopCtx, clnStopCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	engine.WaitActiveCleanups(clnStopCtx)
+	clnStopCancel()
 	if serveErr != nil {
 		_ = srv.DB.Close()
 		os.Exit(1)
@@ -378,12 +387,15 @@ func stopServerQuietly(srv *api.Server) {
 		srv.Runner.Shutdown(runCtx)
 		runCancel()
 	}
+	clnCtx, clnCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	engine.WaitActiveCleanups(clnCtx)
+	clnCancel()
 }
 
 func runMCP(args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dataDir := fs.String("data", envOrDefault("CIRRO_DATA", "v2-data"), "Data directory")
-	permsFlag := fs.String("perms", envOrDefault("CIRRO_MCP_STDIO_PERMS", "read,run,config,clean"), "Comma-separated MCP permissions (read,run,config,clean)")
+	permsFlag := fs.String("perms", envOrDefault("CIRRO_MCP_STDIO_PERMS", "read,run"), "Comma-separated MCP permissions (read,run,config,clean)")
 	allowHuman := fs.Bool("allow-human", false, "Opt in to human-level principal for local stdio MCP (disables AI guardrails)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
 	"github.com/XziXmn/CloudGather/v2/internal/engine"
+	"github.com/XziXmn/CloudGather/v2/internal/mcp"
 	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
@@ -93,12 +95,15 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		p := r.URL.Path
 		if s.restoring.Load() && (strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/webhook/") || p == "/mcp") {
 			isWriteMethod := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
-			if isWriteMethod || p == "/mcp" || p == "/api/v2/subscriptions/ingest/tg" || strings.HasPrefix(p, "/api/v2/webhook") || strings.HasPrefix(p, "/webhook/") {
+			isWriteSideEffectGET := p == "/api/v2/backups/verify" || p == "/api/v2/mediawarp" || p == "/api/v2/bootstrap"
+			if isWriteMethod || isWriteSideEffectGET || p == "/mcp" || p == "/api/v2/subscriptions/ingest/tg" || strings.HasPrefix(p, "/api/v2/webhook") || strings.HasPrefix(p, "/webhook/") {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "系统正在恢复备份快照，请稍后重试"})
 				return
 			}
 		}
-		if !strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/v2/auth/") || p == "/api/v2/health" || p == "/api/v2/subscriptions/ingest/tg" {
+		isPublicSkillGET := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(p == "/api/v2/mcp/skill" || strings.HasPrefix(p, "/api/v2/mcp/skill/"))
+		if !strings.HasPrefix(p, "/api/v2/") || strings.HasPrefix(p, "/api/v2/auth/") || p == "/api/v2/health" || p == "/api/v2/subscriptions/ingest/tg" || isPublicSkillGET {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -501,7 +506,9 @@ func (s *Server) rebuildRuntimeAfterRestore() {
 	if s.SubEngine != nil {
 		s.SubEngine.ResetProviderStates()
 	}
-	engine.ResetCleanupInFlight()
+	if !engine.HasActiveCleanups() {
+		engine.ResetCleanupInFlight()
+	}
 	engine.ResetFnosRefreshCache()
 	storage.InvalidateSharedDriver("")
 	s.invalidateFSListCache("")
@@ -546,7 +553,11 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 		defer s.Runner.EndMaintenance()
 	}
 	s.restoring.Store(true)
-	defer s.restoring.Store(false)
+	engine.SetCleanupMaintenance(true)
+	defer func() {
+		engine.SetCleanupMaintenance(false)
+		s.restoring.Store(false)
+	}()
 	if s.Scheduler != nil {
 		if err := s.Scheduler.Pause(); err != nil {
 			s.Scheduler.ScheduleResumeAfterDrain()
@@ -565,6 +576,15 @@ func (s *Server) restoreBackupSafely(actor, actorKind, id string) (store.BackupS
 			return store.BackupSnapshot{}, err
 		}
 		defer s.SubEngine.Resume()
+	}
+	clnCtx, clnCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cleanupsDrained := engine.WaitActiveCleanups(clnCtx)
+	clnCancel()
+	if !cleanupsDrained {
+		if s.Scheduler != nil {
+			_ = s.Scheduler.Reload()
+		}
+		return store.BackupSnapshot{}, errors.New("仍有清理任务正在执行，已中止恢复以防并发写库")
 	}
 	preSnap, err := engine.RestoreBackupUnderMaintenance(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, id)
 	if err != nil {
@@ -597,6 +617,45 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) registerExtendedBusOps() {
+	s.Bus.Register(bus.Operation{
+		ID: "mcp.skill_get", Domain: "system", Summary: "获取内置 cirro-mcp Skill 指南（SKILL.md 或 references/*.md 原文）及离线下载清单，便于不支持 MCP resources 的客户端通过工具调用读取操作铁律", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"file":{"type":"string","description":"可选，默认 SKILL.md；可选 references/media-and-strm.md、references/cloud-and-workflows.md、references/subscriptions-and-ops.md 或 manifest"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				File string `json:"file"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			file := strings.TrimSpace(in.File)
+			if file == "" {
+				file = "SKILL.md"
+			}
+			baseURL := ""
+			if mw, err := s.DB.GetMediaWarpSettings(); err == nil {
+				baseURL = strings.TrimSpace(mw.BaseURL)
+			}
+			manifest := mcp.SkillManifest(baseURL)
+			if strings.EqualFold(file, "manifest") {
+				return manifest, nil
+			}
+			b, err := mcp.SkillFile(file)
+			if err != nil {
+				names := make([]string, 0, len(mcp.SkillFiles())+1)
+				for _, sf := range mcp.SkillFiles() {
+					names = append(names, sf.RelPath)
+				}
+				names = append(names, "manifest")
+				return nil, fmt.Errorf("%w（可选：%s）", err, strings.Join(names, ", "))
+			}
+			return map[string]any{
+				"name":           mcp.SkillName,
+				"file":           file,
+				"content":        string(b),
+				"skillUrl":       manifest["skillUrl"],
+				"bundleZipUrl":   manifest["bundleZipUrl"],
+				"availableFiles": mcp.SkillFiles(),
+			}, nil
+		},
+	})
 	s.Bus.Register(bus.Operation{
 		ID: "storage.capabilities", Domain: "storage", Summary: "查询存储驱动的实时能力矩阵（读写/分享/离线/配额/秒传）", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}`),
@@ -1368,6 +1427,9 @@ func (s *Server) registerExtendedBusOps() {
 				pl.Status = "paused"
 			}
 			saved, err := s.DB.SavePipeline(pl)
+			if err == nil && !saved.Enabled && s.WebhookDisp != nil {
+				s.WebhookDisp.CancelPipeline(saved.ID)
+			}
 			_ = s.Scheduler.Reload()
 			if err == nil {
 				saved = store.MaskPipelineSecrets(saved)
@@ -1554,8 +1616,12 @@ func (s *Server) registerExtendedBusOps() {
 			if in.ID <= 0 {
 				return nil, fmt.Errorf("id 必须大于 0")
 			}
-			if err := s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"); err != nil {
+			ok, curStatus, err := s.DB.DismissCleanupItem(in.ID, "用户已忽略")
+			if err != nil {
 				return nil, err
+			}
+			if !ok {
+				return nil, fmt.Errorf("该清理项当前状态为 %s，正在删除或已完成，无法忽略", curStatus)
 			}
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "待清理队列", fmt.Sprintf("忽略了待清理项 #%d", in.ID), "cleanup.dismiss", nil)
 			return map[string]bool{"ok": true}, nil
@@ -2014,7 +2080,10 @@ func (s *Server) registerExtendedBusOps() {
 				return nil, err
 			}
 			if hasAITranslatePatch {
-				_ = s.DB.SyncExtZhAIFallback(in.MetaAITranslateEnabled)
+				if syncErr := s.DB.SyncExtZhAIFallback(in.MetaAITranslateEnabled); syncErr != nil {
+					log.Printf("[settings] SyncExtZhAIFallback failed: %v", syncErr)
+					return nil, fmt.Errorf("同步元数据汉化插件 AI 回退设置失败：%w", syncErr)
+				}
 			}
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "系统设置", "更新了全局系统设置", "settings.update", nil)
@@ -2413,6 +2482,9 @@ func (s *Server) resolveAutoMediaWarp(r *http.Request) store.MediaWarpSettings {
 	}
 	if isLoopbackBaseURL(detected) && strings.TrimSpace(latest.BaseURL) != "" && !isLoopbackBaseURL(latest.BaseURL) {
 		return latest
+	}
+	if s.restoring.Load() {
+		return cur
 	}
 	if strings.TrimRight(latest.BaseURL, "/") != detected {
 		latest.BaseURL = detected

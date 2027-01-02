@@ -211,7 +211,11 @@ func New(cfg storage.DriverConfig) *Driver {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = storage.NewHTTPClient(cfg.TimeoutSec)
+		origin := base
+		if authMode == "web" {
+			origin = webBase
+		}
+		hc = storage.NewHTTPClientForOrigin(origin, cfg.TimeoutSec)
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
@@ -709,6 +713,7 @@ func (p *Driver) listByParentID(ctx context.Context, parentID, fullPath, relPath
 				Mtime:     f.UpdateAt,
 				MtimeNs:   storage.ParseAnyTimeNs(f.UpdateAt),
 				Hash:      strings.ToLower(strings.TrimSpace(f.Etag)),
+				HashAlg:   func() string { if strings.TrimSpace(f.Etag) != "" { return "md5" }; return "" }(),
 				S3KeyFlag: f.S3KeyFlag,
 				Kind:      storage.DetectKind(f.Filename, isDir),
 			})
@@ -766,7 +771,7 @@ func (p *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 			}
 		}
 		if found == "" {
-			return "", fmt.Errorf("123pan 目录不存在: %s", nextPath)
+			return "", fmt.Errorf("123pan 目录不存在: %s: %w", nextPath, os.ErrNotExist)
 		}
 		p.setCache(nextPath, found)
 		curID = found
@@ -995,6 +1000,45 @@ func (p *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 	return nil
 }
 
+// RemoveByID deletes a single remote file strictly bound to expectedFileID (never swaps to a newer file at relPath).
+func (p *Driver) RemoveByID(ctx context.Context, relPath, expectedFileID string) error {
+	expectedFileID = strings.TrimSpace(expectedFileID)
+	if expectedFileID == "" {
+		return errors.New("缺少预期 FileID，拒绝执行身份绑定删除")
+	}
+	cleanRP, err := storage.ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	st, err := p.Stat(ctx, cleanRP)
+	if err != nil {
+		return fmt.Errorf("123 云盘未找到待删除文件：%w", err)
+	}
+	if st.IsDir {
+		return fmt.Errorf("安全保护：拒绝将目录作为单文件删除：%s", cleanRP)
+	}
+	if st.FileID != expectedFileID {
+		return fmt.Errorf("123 云盘文件编号已变更（预期 %s，实际 %s），已拦截删除", expectedFileID, st.FileID)
+	}
+	fidInt, ferr := parsePan123FileID(expectedFileID)
+	if ferr != nil {
+		return ferr
+	}
+	if p.authMode == "web" {
+		if err := p.webRemove(ctx, []string{expectedFileID}); err != nil {
+			return err
+		}
+		p.deleteFileMeta(expectedFileID)
+	} else {
+		if err := p.call(ctx, http.MethodPost, "/api/v1/file/trash", map[string]any{"fileIDs": []int64{fidInt}}, nil); err != nil {
+			return err
+		}
+		p.deleteFileMeta(expectedFileID)
+	}
+	p.invalidateCachePrefix(storage.JoinRemote(p.root, cleanRP))
+	return nil
+}
+
 func (p *Driver) Remove(ctx context.Context, relPaths []string) error {
 	if err := storage.ValidateRemovePaths(relPaths); err != nil {
 		return err
@@ -1051,7 +1095,11 @@ func (p *Driver) Stat(ctx context.Context, relPath string) (storage.Entry, error
 	if cleanRel == "/" {
 		fid := "0"
 		if strings.Trim(p.root, "/") != "" {
-			if resolved, rerr := p.resolveDirID(ctx, "/"); rerr == nil && resolved != "" {
+			resolved, rerr := p.resolveDirID(ctx, "/")
+			if rerr != nil {
+				return storage.Entry{}, rerr
+			}
+			if resolved != "" {
 				fid = resolved
 			}
 		}

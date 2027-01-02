@@ -1,4 +1,4 @@
-name: Build and Push Docker Image
+name: Verify and Build Docker Image
 
 on:
   push:
@@ -14,79 +14,122 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   DOCKER_USERNAME: xzixmn
   IMAGE_NAME: cloudgather
 
 jobs:
-  build-and-push:
+  verify:
     runs-on: ubuntu-latest
-    
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-      
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Frontend install, typecheck and build
+        run: |
+          npm --prefix web ci
+          npx --prefix web tsc --noEmit -p web
+          npm --prefix web run build
+
+      - name: Go vet
+        run: go vet -mod=readonly ./...
+
+      - name: Go unit tests
+        run: go test -mod=readonly -count=1 -timeout 180s ./...
+
+      - name: Go race detector
+        env:
+          CGO_ENABLED: '1'
+        run: go test -mod=readonly -race -count=1 -timeout 240s ./...
+
+  docker:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
-      
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-      
+
+      # Tag 与 workflow_dispatch 推送策略：
+      # - refs/tags/v* 与 main/master/dev 的 push 触发真实登录与镜像推送；
+      # - pull_request 与手动 workflow_dispatch（非发布分支/tag）仅做构建验证，不登录不推送。
+      - name: Extract metadata
+        id: meta
+        run: |
+          RAW_VER=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' web/package.json | head -n 1)
+          RAW_VER="${RAW_VER:-0.1.0}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            TAGS="${{ env.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${VERSION}"
+          elif [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master ]]; then
+            VERSION="v${RAW_VER}"
+            TAGS="${{ env.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:latest,${{ env.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${VERSION}"
+          elif [[ "$GITHUB_REF" == refs/heads/dev ]]; then
+            VERSION="v${RAW_VER}-beta"
+            TAGS="${{ env.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:beta"
+          else
+            VERSION="v${RAW_VER}-sha.${GITHUB_SHA::8}"
+            TAGS="${{ env.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:sha-${GITHUB_SHA::8}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+
+      - name: Determine publish eligibility
+        id: pub
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" && ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/master || "$GITHUB_REF" == refs/heads/dev || "$GITHUB_REF" == refs/tags/v* ) ]]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Login to Docker Hub
+        if: steps.pub.outputs.push == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      
-      - name: Extract metadata
-        id: meta
-        run: |
-          # 从 version.py 文件读取版本号
-          VERSION=$(python3 -c "exec(open('version.py').read()); print(__version__)")
-          
-          # 确定标签和是否推送版本号
-          if [[ $GITHUB_REF == refs/tags/* ]]; then
-            # 如果是 tag 推送，使用 tag 名称
-            TAG=${GITHUB_REF#refs/tags/}
-            PUSH_VERSION="true"
-          elif [[ $GITHUB_REF == refs/heads/main ]] || [[ $GITHUB_REF == refs/heads/master ]]; then
-            # main/master 分支推送为 latest + 版本号
-            TAG="latest"
-            PUSH_VERSION="true"
-          elif [[ $GITHUB_REF == refs/heads/dev ]]; then
-            # dev 分支只推送 beta，不推版本号
-            TAG="beta"
-            PUSH_VERSION="false"
-          else
-            # 其他情况使用 commit SHA
-            TAG="sha-${GITHUB_SHA::8}"
-            PUSH_VERSION="false"
-          fi
-          
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "tag=${TAG}" >> $GITHUB_OUTPUT
-          echo "push_version=${PUSH_VERSION}" >> $GITHUB_OUTPUT
-          echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
-      
-      - name: Build and push
-        uses: docker/build-push-action@v5
+
+      - name: Build and optionally push
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.push_version == 'true' && format('{0}/{1}:v{2}', env.DOCKER_USERNAME, env.IMAGE_NAME, steps.meta.outputs.version) || '' }}
+          push: ${{ steps.pub.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
           labels: |
             org.opencontainers.image.title=CloudGather
             org.opencontainers.image.description=媒体文件同步工具 - NAS Media Sync Tool
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.created=${{ steps.meta.outputs.date }}
-            org.opencontainers.image.source=${{ github.repositoryUrl }}
-      
-      - name: Image digest
-        run: echo "Image pushed successfully! 🚀"
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

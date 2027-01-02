@@ -24,7 +24,9 @@ var (
 	reExplicitBangumi = regexp.MustCompile(`(?i)[\[{【(](?:bangumi|bgm)(?:id)?[=_\-\s:]+(\d+)[\]}】)]`)
 	reBareIMDB        = regexp.MustCompile(`(?i)\b(tt\d{7,9})\b`)
 
-	reSeasonDirNum     = regexp.MustCompile(`(?i)^(?:season|s|第)\s*0*(\d{1,2})\s*(?:季|部)?$`)
+	reSeasonDirNum     = regexp.MustCompile(`(?i)^(?:season|s|第)\s*0*(\d{1,4})\s*(?:季|部)?$`)
+	reReleaseDirSeason = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])S0*(\d{1,2})(?:$|[\s._\-\)\]】])`)
+	reVersionGroupDir  = regexp.MustCompile(`(?i)^(?:国配|粤配|国粤|双语|原盘|蓝光|蓝光\s*remux|dvd[-_\s]*remux|remux|dv双语|dv|hdr|sdr|4k|2160p|1080p|720p|普通版.*)$`)
 	reSeasonDirChinese = regexp.MustCompile(`^第\s*([零一二三四五六七八九十]+)\s*[季部]$`)
 	reSeasonDirSpecial = regexp.MustCompile(`(?i)^(?:specials?|sps?|ova|oad|特典|特别篇|特別篇|番外)$`)
 	reHasExplicitSE    = regexp.MustCompile(`(?i)(?:S\d{1,4}E\d{1,4}|(?:^|[\s._\-\(\[])\d{1,2}x\d{2,4})`)
@@ -73,7 +75,7 @@ func ParseSeasonDirName(dirName string) (seasonNum int, ok bool) {
 		return 0, true
 	}
 	if m := reSeasonDirNum.FindStringSubmatch(name); len(m) == 2 {
-		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+		if n, err := strconv.Atoi(m[1]); err == nil && ((n >= 0 && n <= 99) || (n >= 1900 && n <= 2099)) {
 			return n, true
 		}
 	}
@@ -95,6 +97,31 @@ func ParseSeasonDirName(dirName string) (seasonNum int, ok bool) {
 		}
 	}
 	return 0, false
+}
+
+// ExtractSeasonFromReleaseDir pulls season number from release-group season folders (e.g. "D.P.S02.2160p.NF.WEB-DL").
+func ExtractSeasonFromReleaseDir(dirName string) (int, bool) {
+	name := strings.TrimSpace(dirName)
+	if name == "" {
+		return 0, false
+	}
+	if n, ok := ParseSeasonDirName(name); ok {
+		return n, true
+	}
+	// Require a release-style token alongside Sxx to avoid treating show titles like "Show S2" as pure group dirs unnecessarily.
+	if strings.ContainsAny(name, "._-") && reReleaseDirSeason.MatchString(name) {
+		if m := reReleaseDirSeason.FindStringSubmatch(name); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// IsVersionGroupDir reports whether dirName is a quality/audio grouping subfolder (e.g. "国配", "蓝光REMUX", "DV双语").
+func IsVersionGroupDir(dirName string) bool {
+	return reVersionGroupDir.MatchString(strings.TrimSpace(dirName))
 }
 
 func chineseNumToInt(s string) int {

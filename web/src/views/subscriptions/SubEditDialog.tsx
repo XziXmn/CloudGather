@@ -82,7 +82,7 @@ export function SubEditDialog({
 }) {
   const cloudStorages = getCloudStorages(storages)
   const hasPrimaryCloud = cloudStorages.some(st => st.id === form.primaryStorageId)
-  const hasSecondaryCloud = cloudStorages.some(st => st.id === form.secondaryStorageId)
+  const hasSecondaryCloud = cloudStorages.some(st => st.id === form.secondaryStorageId && st.id !== form.primaryStorageId)
   const [tab, setTab] = useState<'basic' | 'filter'>('basic')
   const [identifyBusy, setIdentifyBusy] = useState(false)
   const [identifyResults, setIdentifyResults] = useState<MediaIdentifyResult[]>([])
@@ -856,7 +856,14 @@ export function SubEditDialog({
                   aria-label="目标云盘"
                   className={FIELD_CLS}
                   value={hasPrimaryCloud ? form.primaryStorageId : '__none__'}
-                  onValueChange={v => setForm(f => ({ ...f, primaryStorageId: v === '__none__' ? '' : v }))}
+                  onValueChange={v => {
+                    const nextId = v === '__none__' ? '' : v
+                    setForm(f => ({
+                      ...f,
+                      primaryStorageId: nextId,
+                      secondaryStorageId: f.secondaryStorageId === nextId ? '' : f.secondaryStorageId,
+                    }))
+                  }}
                   options={
                     cloudStorages.length > 0
                       ? cloudStorages.map(st => ({ value: st.id, label: st.name }))
@@ -1030,7 +1037,12 @@ export function SubEditDialog({
                   className={FIELD_CLS}
                   value={hasSecondaryCloud ? form.secondaryStorageId : '__none__'}
                   onValueChange={v => setForm(f => ({ ...f, secondaryStorageId: v === '__none__' ? '' : v }))}
-                  options={[{ value: '__none__', label: '不配置备选云盘' }, ...cloudStorages.map(st => ({ value: st.id, label: st.name }))]}
+                  options={[
+                    { value: '__none__', label: '不配置备选云盘' },
+                    ...cloudStorages
+                      .filter(st => st.id !== form.primaryStorageId)
+                      .map(st => ({ value: st.id, label: st.name })),
+                  ]}
                 />
               </FormField>
               <FormField label="备选路径">

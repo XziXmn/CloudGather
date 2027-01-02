@@ -278,6 +278,9 @@ export interface SubscriptionItem {
   lastCheckAt: string
   nextCheckAt: string
   lastError: string
+  lastMirrorStatus?: string
+  lastMirrorNote?: string
+  lastMirrorAt?: string
   createdAt: string
   updatedAt: string
 }
@@ -403,12 +406,29 @@ export interface DiscoveryProviderStatus {
     name: string
     kinds: string[]
     supportsSubs: boolean
+    supportsCheckin?: boolean
     minIntervalS: number
   }
   enabled?: boolean
   healthy: boolean
   detail?: string
   cooldownUntil?: string
+  lastCheckinDate?: string
+  lastCheckinMsg?: string
+}
+
+export interface ProviderCheckinResult {
+  providerId: string
+  pluginId?: string
+  siteName?: string
+  ok: boolean
+  already?: boolean
+  points?: number
+  streak?: number
+  totalPoints?: number
+  message: string
+  checkedAt: string
+  durationMs?: number
 }
 
 export interface TGChannelPresetItem {
@@ -769,6 +789,16 @@ export const api = {
       '/api/v2/subscriptions/providers/gying/login',
       { method: 'POST', timeoutMs: 60000 },
     ),
+  loginZy4kProvider: () =>
+    reqJSON<{ ok: boolean; hasCookie: boolean; cookieCount: number; durationMs: number; message: string }>(
+      '/api/v2/subscriptions/providers/zy4k/login',
+      { method: 'POST', timeoutMs: 60000 },
+    ),
+  checkinDiscoveryProvider: (providerId: string) =>
+    reqJSON<ProviderCheckinResult>(
+      `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/checkin`,
+      { method: 'POST', timeoutMs: 60000 },
+    ),
   solveProviderCF: (providerId: 'seedhub' | 'aipan') =>
     reqJSON<{ ok: boolean; hasCookie: boolean; hasClearance: boolean; cookieCount: number; durationMs: number; message: string }>(
       `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/solve-cf`,
@@ -988,13 +1018,26 @@ export const api = {
     }),
   runLibraryAudit: (dir?: string, storageId?: string) => {
     const qs = new URLSearchParams()
-    if (dir) qs.set('dir', dir)
+    qs.set('dir', dir && dir.trim() ? dir.trim() : '/')
     if (storageId) qs.set('storageId', storageId)
     const q = qs.toString()
-    return reqJSON<{ dir: string; stats: LibraryAuditStats; assets: MediaAssetRow[]; truncated?: boolean }>(
+    return reqJSON<{
+      dir: string
+      scannedRoot?: string
+      stats: LibraryAuditStats
+      assets: MediaAssetRow[]
+      truncated?: boolean
+      scanIncomplete?: boolean
+      incompleteReason?: string
+      failedDirs?: string[]
+    }>(
       `/api/v2/library/audit${q ? `?${q}` : ''}`,
       { method: 'POST', timeoutMs: 120000 },
     )
+  },
+  listLibraryAssets: (storageId?: string) => {
+    const qs = storageId ? `?storageId=${encodeURIComponent(storageId)}` : ''
+    return reqJSON<{ stats: LibraryAuditStats; assets: MediaAssetRow[]; truncated?: boolean }>(`/api/v2/library/assets${qs}`)
   },
 
   createMcpClient: (name: string, perms: string[]) =>

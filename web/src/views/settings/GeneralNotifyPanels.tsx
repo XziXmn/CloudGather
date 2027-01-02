@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { DEFAULT_GLOBAL_PROXY_URL, PALETTES, useApp } from '@/data/store'
+import { PALETTES, useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { KButton, KInput, KSwitch, SwitchRow } from '@/components/kit/KitPrimitives'
@@ -128,10 +128,7 @@ export function GeneralSettingsPanel({
             aria-label="启用或停用全局网络代理"
             checked={proxyDraft.proxyEnabled}
             onCheckedChange={v => {
-              const nextUrl = v && !proxyDraft.proxyUrlDraft.trim()
-                ? DEFAULT_GLOBAL_PROXY_URL
-                : proxyDraft.proxyUrlDraft
-              onPatchProxy({ proxyEnabled: v, proxyUrlDraft: nextUrl })
+              onPatchProxy({ proxyEnabled: v, proxyUrlDraft: proxyDraft.proxyUrlDraft })
               proxyTestSeqRef.current += 1
               setTestingProxy(false)
               setProxyTestRes(null)
@@ -153,7 +150,7 @@ export function GeneralSettingsPanel({
               if (proxyTestRes) setProxyTestRes(null)
             }}
             onBlur={onSaveProxy}
-            placeholder={hasRedactedProxy ? '已配置含凭据的代理，留空保持不变' : DEFAULT_GLOBAL_PROXY_URL}
+            placeholder={hasRedactedProxy ? '已配置含凭据的代理，留空保持不变' : '例如：http://127.0.0.1:7890'}
           />
         </SettingsField>
 
@@ -177,7 +174,7 @@ export function GeneralSettingsPanel({
             variant="outline"
             size="sm"
             onClick={() => {
-              onPatchProxy({ proxyEnabled: true, proxyUrlDraft: DEFAULT_GLOBAL_PROXY_URL })
+              onPatchProxy({ proxyEnabled: false, proxyUrlDraft: '' })
               proxyTestSeqRef.current += 1
               setTestingProxy(false)
               setProxyTestRes(null)

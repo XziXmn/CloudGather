@@ -25,18 +25,18 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
     setAuditStats,
   } = useApp()
 
-  const localStorages = useMemo(() => storages.filter(s => s.type === 'local'), [storages])
+  const auditStorages = useMemo(() => storages.filter(s => s.enabled !== false), [storages])
   const defaultAuditStorageId = useMemo(() => {
-    if (localStorages.some(s => s.id === 'local-default')) return 'local-default'
-    return localStorages[0]?.id || 'local-default'
-  }, [localStorages])
+    if (auditStorages.some(s => s.id === 'local-default')) return 'local-default'
+    return auditStorages[0]?.id || 'local-default'
+  }, [auditStorages])
 
   const [auditStorageId, setAuditStorageId] = useState(defaultAuditStorageId)
   useEffect(() => {
-    if (localStorages.length > 0 && !localStorages.some(s => s.id === auditStorageId)) {
+    if (auditStorages.length > 0 && !auditStorages.some(s => s.id === auditStorageId)) {
       setAuditStorageId(defaultAuditStorageId)
     }
-  }, [localStorages, auditStorageId, defaultAuditStorageId])
+  }, [auditStorages, auditStorageId, defaultAuditStorageId])
 
   const auditPlugin = extensions.find(e => e.id === 'ext_audit')
   const auditDefaultDir = String(auditPlugin?.fields.find(f => f.k === 'auditDir')?.val || '')
@@ -44,6 +44,10 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
   const [auditingLib, setAuditingLib] = useState(false)
   const [savingOp, setSavingOp] = useState<'' | 'enable' | 'default'>('')
   const [auditTruncated, setAuditTruncated] = useState(false)
+  const [scanIncomplete, setScanIncomplete] = useState(false)
+  const [incompleteReason, setIncompleteReason] = useState('')
+  const [failedDirs, setFailedDirs] = useState<string[]>([])
+  const [scannedRoot, setScannedRoot] = useState('')
   const [assetFilter, setAssetFilter] = useState('ALL')
   const userEditedSubDirRef = useRef(false)
   const savingRef = useRef(false)
@@ -65,6 +69,28 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
     }
   }, [auditDefaultDir])
 
+  useEffect(() => {
+    const seq = ++reqSeqRef.current
+    auditingRef.current = false
+    setAuditingLib(false)
+    setScanIncomplete(false)
+    setIncompleteReason('')
+    setFailedDirs([])
+    setScannedRoot('')
+    setAuditTruncated(false)
+    if (!auditStorageId) return
+    let alive = true
+    api.listLibraryAssets(auditStorageId)
+      .then(res => {
+        if (!alive || reqSeqRef.current !== seq) return
+        setMediaAssets(res.assets || [])
+        if (res.stats) setAuditStats(res.stats)
+        setAuditTruncated(Boolean(res.truncated))
+      })
+      .catch(() => { /* keep existing snapshot on transient error */ })
+    return () => { alive = false }
+  }, [auditStorageId, setAuditStats, setMediaAssets])
+
   const runHealthAudit = async () => {
     if (auditingRef.current) return
     const normDir = auditSubDir.trim().replace(/^\/+/, '')
@@ -76,12 +102,21 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
     auditingRef.current = true
     setAuditingLib(true)
     try {
-      const res = await api.runLibraryAudit(normDir, auditStorageId)
+      const res = await api.runLibraryAudit(normDir || '/', auditStorageId)
       if (!mountedRef.current || reqSeqRef.current !== seq) return
-      setAuditStats(res.stats)
-      setMediaAssets(res.assets)
-      setAuditTruncated(Boolean(res.truncated))
-      toast.success(`检查完成：共扫描 ${res.stats.total} 项`)
+      setScanIncomplete(Boolean(res.scanIncomplete))
+      setIncompleteReason(res.incompleteReason || '')
+      setFailedDirs(res.failedDirs || [])
+      setScannedRoot(res.scannedRoot || '')
+      if (res.scanIncomplete) {
+        const why = res.incompleteReason || (res.failedDirs && res.failedDirs.length > 0 ? `${res.failedDirs.length} 个目录读取失败` : '部分目录未完成遍历')
+        toast.warning(`扫描未完整结束（${why}），已保留原检查记录`)
+      } else {
+        setAuditStats(res.stats)
+        setMediaAssets(res.assets)
+        setAuditTruncated(Boolean(res.truncated))
+        toast.success(`检查完成：共扫描 ${res.stats.total} 项`)
+      }
     } catch (e: any) {
       if (!mountedRef.current || reqSeqRef.current !== seq) return
       toast.error(`检查失败：${e.message}`)
@@ -108,7 +143,7 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
 
       {auditPlugin && !auditPlugin.enabled && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-4 py-3 text-[12.5px] warning-text">
-          <span>媒体库检查当前已停用，启用后可执行本地媒体库检查与自动记录。</span>
+          <span>媒体库检查当前已停用，启用后可执行媒体库检查与自动记录。</span>
           <KButton
             variant="outline"
             size="sm"
@@ -138,20 +173,26 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
 
       <div className="soft-card p-5">
         <div className="flex flex-wrap items-end justify-between gap-3">
-          {localStorages.length > 1 && (
-            <div className="w-full space-y-1.5 sm:w-[180px]">
-              <label htmlFor="audit-storage-id" className="text-[12.5px] font-medium text-foreground/80">本地存储</label>
+          {auditStorages.length > 0 && (
+            <div className="w-full space-y-1.5 sm:w-[190px]">
+              <label htmlFor="audit-storage-id" className="text-[12.5px] font-medium text-foreground/80">检查存储</label>
               <KSelect
                 id="audit-storage-id"
-                aria-label="目标本地存储"
+                aria-label="目标检查存储"
                 value={auditStorageId}
-                onValueChange={setAuditStorageId}
-                options={localStorages.map(s => ({ value: s.id, label: s.name || s.id }))}
+                onValueChange={v => {
+                  setAuditStorageId(v)
+                  if (v !== auditStorageId) {
+                    userEditedSubDirRef.current = true
+                    setAuditSubDir('')
+                  }
+                }}
+                options={auditStorages.map(s => ({ value: s.id, label: s.name || s.id }))}
               />
             </div>
           )}
           <div className="min-w-[220px] flex-1 space-y-1.5">
-            <label htmlFor="audit-sub-dir" className="text-[12.5px] font-medium text-foreground/80">检查目录（留空则扫描默认媒体目录）</label>
+            <label htmlFor="audit-sub-dir" className="text-[12.5px] font-medium text-foreground/80">检查目录（留空则扫描根目录）</label>
             <KPathInput
               id="audit-sub-dir"
               aria-label="检查目录"
@@ -200,7 +241,7 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
                         : x,
                     ),
                   )
-                  toast.success(nextDir ? `已设为默认检查目录：${nextDir}` : '已恢复默认扫描 STRM 根目录')
+                  toast.success(nextDir ? `已设为默认检查目录：${nextDir}` : '已恢复默认扫描根目录')
                 } catch (e: any) {
                   if (mountedRef.current) toast.error(e.message)
                 } finally {
@@ -211,12 +252,22 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
             >
               {savingOp === 'default' ? '保存中...' : '设为默认'}
             </KButton>
-            <KButton variant="primary" disabled={auditingLib || localStorages.length === 0} onClick={() => void runHealthAudit()}>
+            <KButton variant="primary" disabled={auditingLib || auditStorages.length === 0 || Boolean(auditPlugin && !auditPlugin.enabled)} onClick={() => void runHealthAudit()}>
               <IconRefresh className={cn('h-4 w-4', auditingLib && 'animate-spin')} />
               {auditingLib ? '正在检查...' : '开始检查'}
             </KButton>
           </div>
         </div>
+        {scanIncomplete && (
+          <div className="mt-3 rounded-lg border border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning-soft))] px-3 py-2 text-[12px] warning-text">
+            本次扫描未完整结束{incompleteReason ? `（${incompleteReason}）` : failedDirs.length > 0 ? `（${failedDirs.length} 个目录读取失败：${failedDirs.slice(0, 3).join('、')}）` : ''}，已保留上一轮完整检查快照未覆盖。
+          </div>
+        )}
+        {scannedRoot && !scanIncomplete && (
+          <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground">
+            已检查根目录：{scannedRoot}
+          </div>
+        )}
 
         <div className="surface-tray mt-4 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
           {[
@@ -260,7 +311,7 @@ export function LibraryAuditPanel({ onBack }: { onBack: () => void }) {
         )}
         {filteredAssets.length === 0 ? (
           <div className="px-5 py-12 text-center text-[13px] text-muted-foreground">
-            {mediaAssets.length === 0 ? '点击上方「开始检查」扫描本地媒体库状态。' : '当前筛选下没有匹配项。'}
+            {mediaAssets.length === 0 ? '点击上方「开始检查」扫描媒体库状态。' : '当前筛选下没有匹配项。'}
           </div>
         ) : (
           <div className="max-h-[420px] divide-y divide-border/70 overflow-y-auto">

@@ -45,7 +45,10 @@ func TestPhase2UpgradeStateMachineAndRapidChannel(t *testing.T) {
 		mockCloudDriver: mockCloudDriver{
 			driverType: "pan123",
 			caps:       storage.Capabilities{CanWrite: true, CanShare: true, CanOffline: true, CanRapidUpload: true},
-			diskItems:  []storage.Entry{{Name: "洗版剧 S01E01 4K WEB-DL 中字.mkv", Path: "/tv/S01E01_4k.mkv", FileID: "f_4k", SizeByte: 5000}},
+			diskItems: []storage.Entry{
+				{Name: "洗版剧 S01E01 1080p 中字.mkv", Path: "/tv/S01E01_1080p.mkv", FileID: "f_old", SizeByte: 1000},
+				{Name: "洗版剧 S01E01 4K WEB-DL 中字.mkv", Path: "/tv/S01E01_4k.mkv", FileID: "f_4k", SizeByte: 5000},
+			},
 		},
 		hitMD5s: map[string]bool{hitMD5: true},
 	}
@@ -67,9 +70,10 @@ func TestPhase2UpgradeStateMachineAndRapidChannel(t *testing.T) {
 		MinQuality:       "720p",
 		AllowUpgrade:     true,
 		FilterGroupIDs:   []string{"rg_4k_zh"},
-		StartEpisode:     1,
-		TotalEpisode:     1,
-		Status:           "airing",
+		StartEpisode:         1,
+		TotalEpisode:         1,
+		Status:               "airing",
+		ScheduleOverrideJSON: `{"show_ended":true}`,
 	})
 	if err != nil {
 		t.Fatal(err)

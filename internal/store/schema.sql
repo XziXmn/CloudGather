@@ -104,18 +104,27 @@ CREATE INDEX IF NOT EXISTS idx_file_states_fid ON file_states(remote_fid);
 CREATE INDEX IF NOT EXISTS idx_file_states_rel ON file_states(rel_path);
 
 CREATE TABLE IF NOT EXISTS deletion_queue (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  pipeline_id   TEXT NOT NULL,
-  pipeline_name TEXT NOT NULL DEFAULT '',
-  source_path   TEXT NOT NULL,
-  target_ref    TEXT NOT NULL DEFAULT '',
-  expected_size INTEGER NOT NULL DEFAULT 0,
-  expected_hash TEXT NOT NULL DEFAULT '',
-  due_at        TEXT NOT NULL,
-  status        TEXT NOT NULL DEFAULT 'ready', -- ready|blocked|deleted|dismissed
-  reason        TEXT NOT NULL DEFAULT '',
-  origin        TEXT NOT NULL DEFAULT 'v2_verified', -- v1_legacy_frozen|v2_verified
-  updated_at    TEXT NOT NULL
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  pipeline_id     TEXT NOT NULL,
+  pipeline_name   TEXT NOT NULL DEFAULT '',
+  source_path     TEXT NOT NULL,
+  target_ref      TEXT NOT NULL DEFAULT '',
+  expected_size   INTEGER NOT NULL DEFAULT 0,
+  expected_hash   TEXT NOT NULL DEFAULT '',
+  source_file_id  TEXT NOT NULL DEFAULT '',
+  source_size     INTEGER NOT NULL DEFAULT -1,
+  source_mtime_ns INTEGER NOT NULL DEFAULT 0,
+  source_hash     TEXT NOT NULL DEFAULT '',
+  source_hash_alg TEXT NOT NULL DEFAULT '',
+  target_file_id  TEXT NOT NULL DEFAULT '',
+  target_hash     TEXT NOT NULL DEFAULT '',
+  target_hash_alg TEXT NOT NULL DEFAULT '',
+  meta_json       TEXT NOT NULL DEFAULT '{}',
+  due_at          TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'ready', -- ready|verifying|deleting|blocked|deleted|dismissed
+  reason          TEXT NOT NULL DEFAULT '',
+  origin          TEXT NOT NULL DEFAULT 'v2_verified', -- v1_legacy_frozen|v2_verified|sub_upgrade
+  updated_at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deletion_queue_lookup ON deletion_queue(pipeline_id, source_path, status);
 CREATE INDEX IF NOT EXISTS idx_deletion_queue_status_due ON deletion_queue(status, due_at);
@@ -260,6 +269,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   last_check_at          TEXT NOT NULL DEFAULT '',
   next_check_at          TEXT NOT NULL DEFAULT '',
   last_error             TEXT NOT NULL DEFAULT '',
+  last_mirror_status     TEXT NOT NULL DEFAULT '',
+  last_mirror_note       TEXT NOT NULL DEFAULT '',
+  last_mirror_at         TEXT NOT NULL DEFAULT '',
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL
 );
@@ -300,6 +312,7 @@ CREATE TABLE IF NOT EXISTS subscription_episodes (
   quality_rank         INTEGER NOT NULL DEFAULT 9,       -- 0=4K 1=1080P 2=720P 3=其他 9=未知
   has_zh_sub           INTEGER NOT NULL DEFAULT 0,
   priority             INTEGER NOT NULL DEFAULT 0,       -- 0..100 规则组优先级（100 达顶）
+  missing_strikes      INTEGER NOT NULL DEFAULT 0,
   source_origin        TEXT NOT NULL DEFAULT '',
   updated_at           TEXT NOT NULL,
   UNIQUE(subscription_id, season_num, episode_num),
@@ -351,6 +364,7 @@ CREATE TABLE IF NOT EXISTS subscription_offline_jobs (
   status          TEXT NOT NULL DEFAULT 'pending', -- pending|running|completed|failed|archived
   progress        INTEGER NOT NULL DEFAULT 0,
   last_error      TEXT NOT NULL DEFAULT '',
+  pre_snapshot_json TEXT NOT NULL DEFAULT '{}',
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE
@@ -367,6 +381,8 @@ CREATE TABLE IF NOT EXISTS tg_source_channels (
   priority        INTEGER NOT NULL DEFAULT 100,
   enabled         INTEGER NOT NULL DEFAULT 1,
   last_cursor_iso TEXT NOT NULL DEFAULT '',
+  backfill_before_id TEXT NOT NULL DEFAULT '',
+  backfill_high_id INTEGER NOT NULL DEFAULT 0,
   last_checked_at TEXT NOT NULL DEFAULT '',
   last_error      TEXT NOT NULL DEFAULT '',
   updated_at      TEXT NOT NULL

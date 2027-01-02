@@ -3,8 +3,11 @@ package pan123
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -105,6 +108,9 @@ func TestPan123Round13Fixes(t *testing.T) {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			b, _ := io.ReadAll(r.Body)
+			sum := md5.Sum(b)
+			w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 			w.WriteHeader(http.StatusOK)
 		case "/b/api/file/upload_complete/v2":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"completed": true, "file_info": map[string]any{"FileId": 77}}})
@@ -634,7 +640,7 @@ func TestWaveM3_Pan123ShareCursorAbnormalFilterAndUploadMetaClear(t *testing.T) 
 				"code": 0,
 				"data": map[string]any{
 					"Next":  "0",
-					"Total": 5,
+					"Total": 4,
 					"InfoList": []map[string]any{
 						{"FileId": 10, "FileName": "normal.mkv", "Status": 0, "PunishFlag": 0},
 						{"FileId": 11, "FileName": "review.mkv", "Status": 101, "PunishFlag": 0},

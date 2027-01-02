@@ -30,11 +30,14 @@ type TGBridgeClient struct {
 }
 
 func NewTGBridgeClient(baseURL, token string) *TGBridgeClient {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = store.NewSafeDialContext(true)
 	return &TGBridgeClient{
 		base:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token: strings.TrimSpace(token),
 		client: &http.Client{
-			Timeout: 20 * time.Second,
+			Timeout:   20 * time.Second,
+			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

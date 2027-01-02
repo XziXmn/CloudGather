@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -1162,18 +1163,33 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 	if item.Origin == "" {
 		item.Origin = "v2_verified"
 	}
+	if strings.TrimSpace(item.MetaJSON) == "" {
+		item.MetaJSON = "{}"
+	}
 	var outID int64
 	err := d.withTx(func(txd *DB) error {
 		ex := txd.conn()
 		var existingID int64
+		var existingStatus string
 		err := ex.QueryRow(
-			`SELECT id FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','blocked') ORDER BY id DESC LIMIT 1`,
+			`SELECT id, status FROM deletion_queue WHERE pipeline_id=? AND source_path=? AND status IN ('ready','verifying','deleting','blocked') ORDER BY id DESC LIMIT 1`,
 			item.TaskID, item.File,
-		).Scan(&existingID)
+		).Scan(&existingID, &existingStatus)
 		if err == nil && existingID > 0 {
+			// Never silently reopen a blocked item or disturb an in-flight verifying/deleting claim.
+			if existingStatus != "ready" {
+				outID = existingID
+				return nil
+			}
 			if _, uerr := ex.Exec(
-				`UPDATE deletion_queue SET pipeline_name=?, target_ref=?, expected_size=?, expected_hash=?, due_at=?, status=?, reason=?, origin=?, updated_at=? WHERE id=?`,
-				item.Task, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(), existingID,
+				`UPDATE deletion_queue SET pipeline_name=?, target_ref=?, expected_size=?, expected_hash=?,
+					source_file_id=?, source_size=?, source_mtime_ns=?, source_hash=?, source_hash_alg=?,
+					target_file_id=?, target_hash=?, target_hash_alg=?, meta_json=?,
+					due_at=?, status=?, reason=?, origin=?, updated_at=? WHERE id=? AND status='ready'`,
+				item.Task, item.TargetRef, item.ExpectedSize, item.ExpectedHash,
+				item.SourceFileID, item.SourceSize, item.SourceMtimeNs, item.SourceHash, item.SourceHashAlg,
+				item.TargetFileID, item.TargetHash, item.TargetHashAlg, item.MetaJSON,
+				item.Due, item.Status, item.Reason, item.Origin, nowISO(), existingID,
 			); uerr != nil {
 				return uerr
 			}
@@ -1184,9 +1200,14 @@ func (d *DB) EnqueueCleanup(item CleanupItem) (int64, error) {
 			return err
 		}
 		res, err := ex.Exec(
-			`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin,updated_at)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			item.TaskID, item.Task, item.File, item.TargetRef, item.ExpectedSize, item.ExpectedHash, item.Due, item.Status, item.Reason, item.Origin, nowISO(),
+			`INSERT INTO deletion_queue(pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,
+				source_file_id,source_size,source_mtime_ns,source_hash,source_hash_alg,target_file_id,target_hash,target_hash_alg,meta_json,
+				due_at,status,reason,origin,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			item.TaskID, item.Task, item.File, item.TargetRef, item.ExpectedSize, item.ExpectedHash,
+			item.SourceFileID, item.SourceSize, item.SourceMtimeNs, item.SourceHash, item.SourceHashAlg,
+			item.TargetFileID, item.TargetHash, item.TargetHashAlg, item.MetaJSON,
+			item.Due, item.Status, item.Reason, item.Origin, nowISO(),
 		)
 		if err != nil {
 			return err
@@ -1228,44 +1249,119 @@ func (d *DB) DeleteFileState(pipelineID, relPath string) error {
 	return err
 }
 
-func (d *DB) ListCleanupQueue() ([]CleanupItem, error) {
-	rows, err := d.sql.Query(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE status IN ('ready','blocked') ORDER BY CASE WHEN status='ready' THEN 0 ELSE 1 END, due_at ASC, id DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]CleanupItem, 0)
-	for rows.Next() {
-		var c CleanupItem
-		var rawDue string
-		if err := rows.Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &rawDue, &c.Status, &c.Reason, &c.Origin); err != nil {
-			return nil, err
-		}
-		c.DueAtISO = rawDue
-		c.Due = shortTime(rawDue)
-		c.Size = FormatBytes(c.ExpectedSize)
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
+const cleanupSelectCols = `id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,source_file_id,source_size,source_mtime_ns,source_hash,source_hash_alg,target_file_id,target_hash,target_hash_alg,meta_json,due_at,status,reason,origin`
 
-func (d *DB) UpdateCleanupStatus(id int64, status, reason string) error {
-	_, err := d.sql.Exec(`UPDATE deletion_queue SET status=?, reason=?, updated_at=? WHERE id=?`, status, reason, nowISO(), id)
-	return err
-}
-
-func (d *DB) GetCleanupItem(id int64) (CleanupItem, error) {
+func scanCleanupItem(sc interface{ Scan(dest ...any) error }) (CleanupItem, error) {
 	var c CleanupItem
 	var rawDue string
-	err := d.sql.QueryRow(`SELECT id,pipeline_id,pipeline_name,source_path,target_ref,expected_size,expected_hash,due_at,status,reason,origin FROM deletion_queue WHERE id=?`, id).
-		Scan(&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash, &rawDue, &c.Status, &c.Reason, &c.Origin)
-	if err != nil {
+	if err := sc.Scan(
+		&c.ID, &c.TaskID, &c.Task, &c.File, &c.TargetRef, &c.ExpectedSize, &c.ExpectedHash,
+		&c.SourceFileID, &c.SourceSize, &c.SourceMtimeNs, &c.SourceHash, &c.SourceHashAlg,
+		&c.TargetFileID, &c.TargetHash, &c.TargetHashAlg, &c.MetaJSON,
+		&rawDue, &c.Status, &c.Reason, &c.Origin,
+	); err != nil {
 		return c, err
 	}
 	c.DueAtISO = rawDue
 	c.Due = shortTime(rawDue)
 	c.Size = FormatBytes(c.ExpectedSize)
 	return c, nil
+}
+
+func (d *DB) ListCleanupQueue() ([]CleanupItem, error) {
+	rows, err := d.sql.Query(`SELECT ` + cleanupSelectCols + ` FROM deletion_queue WHERE status IN ('ready','verifying','deleting','blocked') ORDER BY CASE WHEN status='ready' THEN 0 WHEN status='verifying' THEN 1 WHEN status='deleting' THEN 2 ELSE 3 END, due_at ASC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CleanupItem, 0)
+	for rows.Next() {
+		c, err := scanCleanupItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ClaimCleanupForVerify atomically transitions a cleanup item from 'ready' to 'verifying'.
+func (d *DB) ClaimCleanupForVerify(id int64) (bool, error) {
+	res, err := d.sql.Exec(`UPDATE deletion_queue SET status='verifying', updated_at=? WHERE id=? AND status='ready'`, nowISO(), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// CommitCleanupDelete atomically transitions an item from 'verifying' to 'deleting' right before physical removal.
+// Returning false means the item was dismissed or changed concurrently and MUST NOT be deleted.
+func (d *DB) CommitCleanupDelete(id int64) (bool, error) {
+	res, err := d.sql.Exec(`UPDATE deletion_queue SET status='deleting', updated_at=? WHERE id=? AND status='verifying'`, nowISO(), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// FinishCleanupStatus atomically transitions a cleanup item only if its current status matches fromStatus.
+func (d *DB) FinishCleanupStatus(id int64, fromStatus, toStatus, reason string) (bool, error) {
+	res, err := d.sql.Exec(`UPDATE deletion_queue SET status=?, reason=?, updated_at=? WHERE id=? AND status=?`, toStatus, reason, nowISO(), id, fromStatus)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// DismissCleanupItem atomically marks a non-finalized cleanup item as dismissed.
+// Returns sql.ErrNoRows if absent, (true,"dismissed",nil) if dismissed (or already dismissed),
+// and (false, curStatus, nil) if currently deleting or already deleted.
+func (d *DB) DismissCleanupItem(id int64, reason string) (bool, string, error) {
+	var ok bool
+	var cur string
+	err := d.withTx(func(txd *DB) error {
+		ex := txd.conn()
+		if err := ex.QueryRow(`SELECT status FROM deletion_queue WHERE id=?`, id).Scan(&cur); err != nil {
+			return err
+		}
+		if cur == "dismissed" {
+			ok = true
+			return nil
+		}
+		if cur == "deleting" || cur == "deleted" {
+			ok = false
+			return nil
+		}
+		res, err := ex.Exec(
+			`UPDATE deletion_queue SET status='dismissed', reason=?, updated_at=? WHERE id=? AND status IN ('ready','blocked','verifying')`,
+			reason, nowISO(), id,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 1 {
+			ok = true
+			cur = "dismissed"
+			return nil
+		}
+		_ = ex.QueryRow(`SELECT status FROM deletion_queue WHERE id=?`, id).Scan(&cur)
+		ok = cur == "dismissed"
+		return nil
+	})
+	return ok, cur, err
+}
+
+func (d *DB) UpdateCleanupStatus(id int64, status, reason string) error {
+	_, err := d.sql.Exec(`UPDATE deletion_queue SET status=?, reason=?, updated_at=? WHERE id=? AND status NOT IN ('deleted','dismissed','deleting')`, status, reason, nowISO(), id)
+	return err
+}
+
+func (d *DB) GetCleanupItem(id int64) (CleanupItem, error) {
+	return scanCleanupItem(d.sql.QueryRow(`SELECT `+cleanupSelectCols+` FROM deletion_queue WHERE id=?`, id))
 }
 
 /* ---------------- Plugins ---------------- */
@@ -1507,6 +1603,21 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "password", Label: "账号密码", Val: strDefault(cfg["password"], "")},
 			{Key: "cookie", Label: "登录 Cookie（可选，填账密后自动获取）", Val: strDefault(cfg["cookie"], "")},
 			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], true)},
+			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
+			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},
+			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "6")},
+		}
+	case "ext_src_zy4k":
+		return []PluginField{
+			{Key: "baseUrl", Label: "站点地址", Val: strDefault(cfg["baseUrl"], "https://www.zy4k.com")},
+			{Key: "username", Label: "账号用户名", Val: strDefault(cfg["username"], "")},
+			{Key: "password", Label: "账号密码", Val: strDefault(cfg["password"], "")},
+			{Key: "cookie", Label: "登录 Cookie（可选，填账密或浏览器复制）", Val: strDefault(cfg["cookie"], "")},
+			{Key: "checkinTime", Label: "每日签到时间 (HH:MM)", Val: strDefault(cfg["checkinTime"], "08:30")},
+			{Key: "maxUnlockPoints", Label: "自动解锁积分上限", Val: strDefault(cfg["maxUnlockPoints"], "5")},
+			{Key: "autoCheckin", Label: "开启每日自动签到", Type: "bool", Val: boolDefault(cfg["autoCheckin"], true)},
+			{Key: "autoUnlock", Label: "搜索时自动积分解锁需付费资源", Type: "bool", Val: boolDefault(cfg["autoUnlock"], false)},
+			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], false)},
 			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
 			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},
 			{Key: "maxResults", Label: "单次最多解析条目数", Val: strDefault(cfg["maxResults"], "6")},
@@ -1822,6 +1933,16 @@ func (d *DB) SavePlugin(id string, enabled bool, cfg map[string]any) error {
 		if clearCookie {
 			cfg["cookie"] = ""
 		}
+		// Preserve runtime check-in status fields unless endpoint origin changed.
+		if prev != nil && !pluginOriginChanged {
+			for pk, pv := range prev {
+				if strings.HasPrefix(pk, "lastCheckin") {
+					if _, exists := cfg[pk]; !exists {
+						cfg[pk] = pv
+					}
+				}
+			}
+		}
 		raw, err := json.Marshal(cfg)
 		if err != nil {
 			return err
@@ -2045,7 +2166,9 @@ func (d *DB) SyncExtZhAIFallback(enabled bool) error {
 		}
 		cfg := map[string]any{}
 		if strings.TrimSpace(raw) != "" {
-			_ = json.Unmarshal([]byte(raw), &cfg)
+			if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+				return fmt.Errorf("ext_zh 配置 JSON 已损坏，拒绝覆盖：%w", err)
+			}
 		}
 		cfg["aiFallback"] = enabled
 		out, err := json.Marshal(cfg)
@@ -2063,6 +2186,26 @@ func (d *DB) ReplaceMediaAssets(assets []MediaAsset) error {
 	return d.ReplaceMediaAssetsUnderPrefix("", assets)
 }
 
+func splitVirtualScope(p string) (sid, rel string, isVirtual bool) {
+	trimmed := strings.TrimSpace(p)
+	idx := strings.IndexByte(trimmed, ':')
+	// Windows drive letters have idx == 1 (e.g. "C:\..."). Cloud virtual prefixes use "<storageID>:/...".
+	if idx <= 1 {
+		return "", "", false
+	}
+	prefix := trimmed[:idx]
+	if strings.ContainsAny(prefix, `/\`) {
+		return "", "", false
+	}
+	rest := trimmed[idx+1:]
+	if rest != "" && !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, `\`) {
+		return "", "", false
+	}
+	rest = strings.ReplaceAll(rest, `\`, `/`)
+	cleanRel := path.Clean("/" + strings.TrimPrefix(rest, "/"))
+	return strings.ToLower(strings.TrimSpace(prefix)), cleanRel, true
+}
+
 func normPathForOS(p string) string {
 	s := strings.TrimRight(strings.ReplaceAll(filepath.Clean(strings.TrimSpace(p)), `\`, `/`), "/")
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
@@ -2077,22 +2220,43 @@ func (d *DB) ReplaceMediaAssetsUnderPrefix(scopePrefix string, assets []MediaAss
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	cleanScope := normPathForOS(scopePrefix)
-	if strings.TrimSpace(scopePrefix) == "" || cleanScope == "" || cleanScope == "." {
+	var delIDs []string
+	rawScope := strings.TrimSpace(scopePrefix)
+	scopeSID, scopeRel, isVirtScope := splitVirtualScope(rawScope)
+	cleanScope := normPathForOS(rawScope)
+	isLocalRoot := !isVirtScope && (rawScope == "/" || rawScope == `\`)
+	if rawScope == "" {
 		if _, err := tx.Exec(`DELETE FROM media_assets`); err != nil {
 			return err
 		}
+		delIDs = []string{"__all__"}
 	} else {
 		rows, qerr := tx.Query(`SELECT id, local_path FROM media_assets`)
 		if qerr != nil {
 			return qerr
 		}
-		var delIDs []string
 		for rows.Next() {
 			var id, lp string
 			if serr := rows.Scan(&id, &lp); serr != nil {
 				_ = rows.Close()
 				return serr
+			}
+			if isVirtScope {
+				recSID, recRel, recVirt := splitVirtualScope(lp)
+				if !recVirt || recSID != scopeSID {
+					continue
+				}
+				if scopeRel == "/" || recRel == scopeRel || strings.HasPrefix(recRel, scopeRel+"/") {
+					delIDs = append(delIDs, id)
+				}
+				continue
+			}
+			if _, _, recVirt := splitVirtualScope(lp); recVirt {
+				continue
+			}
+			if isLocalRoot {
+				delIDs = append(delIDs, id)
+				continue
 			}
 			norm := normPathForOS(lp)
 			if norm == cleanScope || strings.HasPrefix(norm, cleanScope+"/") {
@@ -2104,41 +2268,48 @@ func (d *DB) ReplaceMediaAssetsUnderPrefix(scopePrefix string, assets []MediaAss
 			return rerr
 		}
 		_ = rows.Close()
-		if len(delIDs) > 0 {
-			delStmt, perr := tx.Prepare(`DELETE FROM media_assets WHERE id = ?`)
-			if perr != nil {
-				return perr
+		const batchSize = 200
+		for i := 0; i < len(delIDs); i += batchSize {
+			end := i + batchSize
+			if end > len(delIDs) {
+				end = len(delIDs)
 			}
-			for _, id := range delIDs {
-				if _, derr := delStmt.Exec(id); derr != nil {
-					_ = delStmt.Close()
-					return derr
-				}
+			chunk := delIDs[i:end]
+			placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
+			args := make([]any, len(chunk))
+			for j, id := range chunk {
+				args[j] = id
 			}
-			_ = delStmt.Close()
+			if _, derr := tx.Exec(`DELETE FROM media_assets WHERE id IN (`+placeholders+`)`, args...); derr != nil {
+				return derr
+			}
 		}
 	}
-	stmt, err := tx.Prepare(
-		`INSERT INTO media_assets(id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-	)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	now := nowISO()
-	for _, a := range assets {
-		if a.ID == "" {
-			a.ID = "ma_" + randomHex(5)
-		}
-		if _, err := stmt.Exec(
-			a.ID, a.MediaType, a.Title, a.OriginalTitle, a.Year, a.SeasonNum, a.EpisodeNum, a.Quality, a.LocalPath, a.StrmTarget, a.State, a.Detail, now,
-		); err != nil {
+	if len(assets) > 0 {
+		stmt, err := tx.Prepare(
+			`INSERT INTO media_assets(id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		)
+		if err != nil {
 			return err
 		}
+		defer stmt.Close()
+		now := nowISO()
+		for _, a := range assets {
+			if a.ID == "" {
+				a.ID = "ma_" + randomHex(5)
+			}
+			if _, err := stmt.Exec(
+				a.ID, a.MediaType, a.Title, a.OriginalTitle, a.Year, a.SeasonNum, a.EpisodeNum, a.Quality, a.LocalPath, a.StrmTarget, a.State, a.Detail, now,
+			); err != nil {
+				return err
+			}
+		}
 	}
-	if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
-		return err
+	if len(delIDs) > 0 || len(assets) > 0 {
+		if _, err := tx.Exec(`INSERT INTO media_assets_fts(media_assets_fts) VALUES('rebuild')`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -2280,7 +2451,130 @@ func (d *DB) ListMediaAssets(stateFilter, query string) ([]MediaAsset, error) {
 	return out, rows.Err()
 }
 
-/* ---------------- MCP Clients ---------------- */
+// ListMediaAssetsByStorage filters media_assets in SQL by storageId/state/query, distinguishing
+// real virtual storage prefixes ("<knownStorageID>:/...") from local paths containing colons (e.g. "Re:Zero").
+func (d *DB) ListMediaAssetsByStorage(storageID, stateFilter, query string, limit int) (items []MediaAsset, counts map[string]int, truncated bool, err error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	sid := strings.ToLower(strings.TrimSpace(storageID))
+	st := strings.TrimSpace(stateFilter)
+	q := strings.TrimSpace(query)
+
+	var whereParts []string
+	var args []any
+
+	if sid != "" && !strings.EqualFold(sid, "all") {
+		if sid == "local" {
+			// Match all non-virtual paths (exclude both registered non-local storages and any historical deleted "<id>:/..." prefixes).
+			exclSet := make(map[string]bool)
+			rows, serr := d.sql.Query(`SELECT id FROM storages WHERE LOWER(driver_type) <> 'local'`)
+			if serr != nil {
+				return nil, nil, false, serr
+			}
+			for rows.Next() {
+				var rid string
+				if scErr := rows.Scan(&rid); scErr == nil {
+					rid = strings.ToLower(strings.TrimSpace(rid))
+					if rid != "" {
+						exclSet[rid] = true
+					}
+				}
+			}
+			_ = rows.Close()
+			if vRows, verr := d.sql.Query(`SELECT DISTINCT local_path FROM media_assets WHERE local_path LIKE '%:/%' OR local_path LIKE '%:\%'`); verr == nil {
+				for vRows.Next() {
+					var lp string
+					if scErr := vRows.Scan(&lp); scErr == nil {
+						if vsid, _, ok := splitVirtualScope(lp); ok && vsid != "" {
+							exclSet[vsid] = true
+						}
+					}
+				}
+				_ = vRows.Close()
+			}
+			for rid := range exclSet {
+				whereParts = append(whereParts, `LOWER(local_path) NOT LIKE ? ESCAPE '\' AND LOWER(local_path) NOT LIKE ? ESCAPE '\'`)
+				args = append(args, escapeSQLiteLike(rid)+":/%", escapeSQLiteLike(rid)+":\\%")
+			}
+		} else {
+			whereParts = append(whereParts, `(LOWER(local_path) LIKE ? ESCAPE '\' OR LOWER(local_path) LIKE ? ESCAPE '\')`)
+			args = append(args, escapeSQLiteLike(sid)+":/%", escapeSQLiteLike(sid)+":\\%")
+		}
+	}
+
+	// Build counts across all states within the storage scope (before stateFilter).
+	countWhere := ""
+	if len(whereParts) > 0 {
+		countWhere = " WHERE " + strings.Join(whereParts, " AND ")
+	}
+	counts = map[string]int{"TOTAL": 0}
+	cRows, cerr := d.sql.Query(`SELECT state, COUNT(*) FROM media_assets`+countWhere+` GROUP BY state`, args...)
+	if cerr != nil {
+		return nil, nil, false, cerr
+	}
+	for cRows.Next() {
+		var s string
+		var cnt int
+		if scErr := cRows.Scan(&s, &cnt); scErr == nil {
+			counts[s] = cnt
+			counts["TOTAL"] += cnt
+		}
+	}
+	_ = cRows.Close()
+	if err = cRows.Err(); err != nil {
+		return nil, nil, false, err
+	}
+
+	qWhereParts := append([]string(nil), whereParts...)
+	qArgs := append([]any(nil), args...)
+	if st != "" && st != "ALL" {
+		qWhereParts = append(qWhereParts, `state=?`)
+		qArgs = append(qArgs, st)
+	}
+	if q != "" {
+		pat := "%" + escapeSQLiteLike(q) + "%"
+		qWhereParts = append(qWhereParts, `(title LIKE ? ESCAPE '\' OR original_title LIKE ? ESCAPE '\' OR local_path LIKE ? ESCAPE '\')`)
+		qArgs = append(qArgs, pat, pat, pat)
+	}
+	whereSQL := ""
+	if len(qWhereParts) > 0 {
+		whereSQL = " WHERE " + strings.Join(qWhereParts, " AND ")
+	}
+	qArgs = append(qArgs, limit+1)
+	rows, qerr := d.sql.Query(
+		`SELECT id,media_type,title,original_title,year,season_num,episode_num,quality,local_path,strm_target,state,detail,updated_at
+		 FROM media_assets`+whereSQL+`
+		 ORDER BY CASE state
+		   WHEN 'DEAD_LINK' THEN 1
+		   WHEN 'MISSING' THEN 2
+		   WHEN 'DUPLICATE' THEN 3
+		   WHEN 'UNMATCHED' THEN 4
+		   ELSE 5
+		 END, title ASC LIMIT ?`,
+		qArgs...,
+	)
+	if qerr != nil {
+		return nil, nil, false, qerr
+	}
+	defer rows.Close()
+	items = make([]MediaAsset, 0)
+	for rows.Next() {
+		var a MediaAsset
+		if serr := rows.Scan(&a.ID, &a.MediaType, &a.Title, &a.OriginalTitle, &a.Year, &a.SeasonNum, &a.EpisodeNum, &a.Quality, &a.LocalPath, &a.StrmTarget, &a.State, &a.Detail, &a.UpdatedAt); serr != nil {
+			return nil, nil, false, serr
+		}
+		items = append(items, a)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	if len(items) > limit {
+		truncated = true
+		items = items[:limit]
+	}
+	return items, counts, truncated, nil
+}
 
 func (d *DB) ListMcpClients() ([]McpClient, error) {
 	rows, err := d.sql.Query(`SELECT id,name,token_hash,token_mask,perms_json,last_used,calls,created_at FROM mcp_clients ORDER BY created_at DESC`)
@@ -2676,15 +2970,25 @@ func (d *DB) CountMetadataCache() int {
 	return cnt
 }
 
+// PruneAIBackups immediately enforces the max-3 retention quota for AI-triggered ("ai-") snapshots.
+func (d *DB) PruneAIBackups() {
+	d.pruneBackupsByQuery(`SELECT id, path FROM backups WHERE id LIKE 'ai-%' ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`, 3)
+}
+
 func (d *DB) pruneOldBackups(keep int) {
 	if keep <= 0 {
 		return
 	}
+	d.pruneBackupsByQuery(`SELECT id, path FROM backups WHERE id NOT LIKE 'ai-%' ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`, keep)
+	d.pruneBackupsByQuery(`SELECT id, path FROM backups WHERE id LIKE 'ai-%' ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`, 3)
+}
+
+func (d *DB) pruneBackupsByQuery(query string, keep int) {
 	type staleBackup struct {
 		id   string
 		path string
 	}
-	rows, err := d.sql.Query(`SELECT id, path FROM backups ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`, keep)
+	rows, err := d.sql.Query(query, keep)
 	if err != nil {
 		return
 	}

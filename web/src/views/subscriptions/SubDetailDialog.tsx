@@ -139,7 +139,7 @@ export function SubDetailDialog({
       title={detailData?.subscription.title || '订阅详情'}
       subtitle={
         detailData
-          ? `${getMediaTypeLabel(detailData.subscription.mediaType, defaultConfigs)}${!isSingleVideoMediaType(detailData.subscription.mediaType) ? ` · S${String(detailData.subscription.seasonNum || 1).padStart(2, '0')}` : ''} · ${storageName(detailData.subscription.primaryStorageId)} ${detailData.subscription.primaryDstPath}`
+          ? `${getMediaTypeLabel(detailData.subscription.mediaType, defaultConfigs)}${!isSingleVideoMediaType(detailData.subscription.mediaType) ? ` · S${String(detailData.subscription.seasonNum || 1).padStart(2, '0')}` : ''} · ${storageName(detailData.subscription.primaryStorageId)} ${detailData.subscription.primaryDstPath}${detailData.subscription.routingPolicy === 'mirror_both' && detailData.subscription.secondaryStorageId ? ` · 镜像至 ${storageName(detailData.subscription.secondaryStorageId)} ${detailData.subscription.secondaryDstPath || ''}` : ''}${detailData.subscription.routingPolicy === 'mirror_both' && detailData.subscription.lastMirrorStatus ? ` · ${detailData.subscription.lastMirrorStatus === 'ok' ? '镜像正常' : detailData.subscription.lastMirrorStatus === 'failed' ? '镜像失败' : '镜像跳过'}${detailData.subscription.lastMirrorNote ? `（${detailData.subscription.lastMirrorNote}）` : ''}` : ''}`
           : undefined
       }
       className="!w-[min(820px,calc(100vw-24px))] h-[min(90dvh,680px)] sm:h-[min(680px,calc(100dvh-44px))]"
@@ -601,11 +601,24 @@ export function SubDetailDialog({
               <div className="rounded-xl border border-border bg-subtle/40 px-4 py-8 text-center text-[13px] text-muted-foreground">当前订阅暂无关联离线任务。</div>
             ) : (
               <div className="space-y-2.5">
-                {detailData.offlineJobs.map(j => (
+                {detailData.offlineJobs.map(j => {
+                  const isMirror = Boolean(
+                    detailData.subscription.secondaryStorageId &&
+                    j.storageId === detailData.subscription.secondaryStorageId &&
+                    j.storageId !== detailData.subscription.primaryStorageId
+                  )
+                  const statusLabel = j.status === 'archived' ? '已归档' : j.status === 'failed' ? '失败' : j.status === 'completed' ? '已完成' : j.status === 'running' ? '进行中' : '等待中'
+                  return (
                   <div key={j.id} className="space-y-2 rounded-xl border border-border/80 bg-card p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.02)]">
                     <div className="flex items-center justify-between gap-2 text-[13px]">
-                      <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted-foreground">{j.targetDir} · {PROVIDER_LABEL[j.provider] || j.provider}</span>
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        {isMirror && (
+                          <span className="shrink-0 rounded bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">副盘镜像</span>
+                        )}
+                        <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted-foreground">{j.targetDir} · {PROVIDER_LABEL[j.provider] || j.provider}</span>
+                      </div>
                       <div className="flex shrink-0 items-center gap-2">
+                        <span className="text-[11.5px] text-muted-foreground">{statusLabel}</span>
                         <span className="min-w-[44px] text-right font-medium num">{j.progress}%</span>
                         {j.status === 'failed' && (
                           <KButton variant="outline" size="sm" disabled={Boolean(retryingJobId)} onClick={() => onRetryJob(j.id)}>
@@ -614,10 +627,11 @@ export function SubDetailDialog({
                         )}
                       </div>
                     </div>
-                    <KProgress value={j.progress} tone={j.status === 'failed' ? 'danger' : 'primary'} />
+                    <KProgress value={j.progress} tone={j.status === 'failed' ? 'danger' : j.status === 'archived' ? 'success' : 'primary'} />
                     {j.lastError && <div className="text-[12px] destructive-text">{j.lastError}</div>}
                   </div>
-                ))}
+                  )
+                })}
               </div>
             )
           )}

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -38,7 +39,7 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const AppVersion = "v0.1.0"
+var AppVersion = "v0.1.0"
 
 type sseSubscriber struct {
 	ch           chan string
@@ -58,6 +59,24 @@ func (s *Server) kickSSEAll() {
 			close(sub.kick)
 		}
 	}
+}
+
+func (s *Server) withShutdownCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if s.shutdownCh == nil {
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-s.shutdownCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 func (s *Server) kickSSESession(sid string) {
@@ -112,6 +131,8 @@ type Server struct {
 	loginVerifySem chan struct{}
 	whFailMu       sync.Mutex
 	whFails        map[string][]time.Time
+	backupRateMu   sync.Mutex
+	lastAIBackupAt time.Time
 
 	mwMu              sync.Mutex
 	settingsMu        sync.Mutex
@@ -195,8 +216,10 @@ func NewServerWithOptions(db *store.DB, dataDir string, webFS fs.FS, headless bo
 		SyncSchedules:  s.SubEngine.SyncAllSchedules,
 		HealthAudit:    s.SubEngine.RunHealthAudit,
 		PollTGChannels: s.SubEngine.PollTGPublicChannels,
+		AutoCheckin:    s.SubEngine.RunScheduledCheckins,
 	})
 	s.WebhookDisp = NewWebhookDispatcher(s.Runner)
+	s.WebhookDisp.SetDB(s.DB)
 	s.MCP = mcp.NewServer(s.Bus, db)
 	s.MCP.SetVersion(AppVersion)
 	s.MCP.SetMediaWarpStatsProvider(func() any { return s.MediaWarp.Stats() })
@@ -291,8 +314,16 @@ func (s *Server) registerBusOps() {
 			if err := json.Unmarshal(raw, &wp); err != nil {
 				return nil, err
 			}
+			evLow := strings.ToLower(wp.Event + " " + wp.EventName + " " + wp.EventCategory)
+			if p.Kind != "human" && strings.Contains(evLow, "delete") {
+				return nil, fmt.Errorf("安全保护：非人类主体禁止模拟删除类 Webhook 事件（防探测本地 STRM 与远端路径）")
+			}
 			sys, _ := s.DB.GetSystemSettings()
 			res := s.processWebhookPayload(ctx, sys, "", wp, true)
+			if p.Kind != "human" {
+				delete(res, "deletedTargets")
+				delete(res, "failedTargets")
+			}
 			res["dryRun"] = true
 			return res, nil
 		},
@@ -391,6 +422,9 @@ func (s *Server) registerBusOps() {
 			if err != nil {
 				return nil, err
 			}
+			if !saved.Enabled && s.WebhookDisp != nil {
+				s.WebhookDisp.CancelPipeline(saved.ID)
+			}
 			_ = s.Scheduler.Reload()
 			masked := store.MaskPipelineSecrets(saved)
 			s.Broadcast("pipeline", masked)
@@ -413,6 +447,9 @@ func (s *Server) registerBusOps() {
 				return nil, err
 			}
 			_ = s.Runner.Cancel(in.ID)
+			if s.WebhookDisp != nil {
+				s.WebhookDisp.CancelPipeline(in.ID)
+			}
 			if err := s.DB.DeletePipeline(in.ID); err != nil {
 				return nil, err
 			}
@@ -607,7 +644,9 @@ func (s *Server) registerBusOps() {
 			if len(in.IDs) > 200 {
 				return nil, fmt.Errorf("单次最多复核清理 200 项（当前 %d 项）", len(in.IDs))
 			}
-			del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
+			opCtx, cancel := s.withShutdownCtx(ctx)
+			defer cancel()
+			del, blk := engine.VerifyAndDeleteCleanupContext(opCtx, s.DB, in.IDs)
 			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "安全清源", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 			return map[string]int{"deleted": del, "blocked": blk}, nil
 		},
@@ -620,17 +659,22 @@ func (s *Server) registerBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
-		ID: "library.audit", Domain: "library", Summary: "检查本地媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRun,
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"storageId":{"type":"string","description":"可选，本地存储 ID（默认 local-default）"},"dir":{"type":"string","description":"相对于所选本地存储根目录的子目录，或位于根路径内的绝对路径；留空扫描根目录"}}}`),
+		ID: "library.audit", Domain: "library", Summary: "检查本地或云盘媒体库（缺集/重片/死链 STRM/未识别）", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"storageId":{"type":"string","description":"可选，本地或云盘存储 ID（默认 local-default）"},"dir":{"type":"string","description":"相对于所选存储根目录的子目录；显式传 / 强制扫描根目录，不传时使用插件默认目录"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
-				StorageID string `json:"storageId"`
-				Dir       string `json:"dir"`
+				StorageID string  `json:"storageId"`
+				Dir       *string `json:"dir"`
 			}
 			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 				if err := json.Unmarshal(trimmed, &in); err != nil {
 					return nil, fmt.Errorf("参数格式无效：%w", err)
 				}
+			}
+			dir := ""
+			dirProvided := in.Dir != nil
+			if dirProvided {
+				dir = strings.TrimSpace(*in.Dir)
 			}
 			if plugins, perr := s.DB.ListPlugins(); perr == nil {
 				for _, pl := range plugins {
@@ -638,31 +682,49 @@ func (s *Server) registerBusOps() {
 						if !pl.Enabled {
 							return nil, fmt.Errorf("「媒体库检查」插件已停用，请先在插件页启用")
 						}
-						if strings.TrimSpace(in.Dir) == "" {
+						if !dirProvided {
 							if defDir, ok := pl.Config["auditDir"].(string); ok && strings.TrimSpace(defDir) != "" {
-								in.Dir = strings.TrimSpace(defDir)
+								dir = strings.TrimSpace(defDir)
 							}
 						}
 						break
 					}
 				}
 			}
-			dir, isSubDir, err := s.resolveAuditTarget(in.StorageID, in.Dir)
+			out, err := s.runUnifiedLibraryAuditDetailed(ctx, in.StorageID, dir)
 			if err != nil {
 				return nil, err
 			}
-			assets, stats, err := engine.AuditLocalLibraryScoped(ctx, s.DB, dir, isSubDir)
-			if err != nil {
-				return nil, err
-			}
-			capped := capAuditAssets(assets, 200)
+			capped := capAuditAssets(out.Assets, 200)
 			for i := range capped {
 				capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
 				if p.Kind != "human" && capped[i].LocalPath != "" {
 					capped[i].LocalPath = filepath.Base(capped[i].LocalPath)
 				}
 			}
-			return map[string]any{"stats": stats, "assets": capped, "truncated": len(assets) > len(capped)}, nil
+			scannedRoot := out.ScannedRoot
+			failedDirs := out.FailedDirs
+			if p.Kind != "human" {
+				if scannedRoot != "" {
+					scannedRoot = sanitizeMCPAuditPath(scannedRoot)
+				}
+				if len(failedDirs) > 0 {
+					redacted := make([]string, 0, len(failedDirs))
+					for _, fd := range failedDirs {
+						redacted = append(redacted, sanitizeMCPAuditPath(fd))
+					}
+					failedDirs = redacted
+				}
+			}
+			return map[string]any{
+				"stats":            out.Stats,
+				"assets":           capped,
+				"truncated":        len(out.Assets) > len(capped),
+				"scanIncomplete":   out.ScanIncomplete,
+				"incompleteReason": out.IncompleteReason,
+				"failedDirs":       failedDirs,
+				"scannedRoot":      scannedRoot,
+			}, nil
 		},
 	})
 	s.Bus.Register(bus.Operation{
@@ -726,8 +788,24 @@ func (s *Server) registerBusOps() {
 					return nil, err
 				}
 			}
-			snap, err := engine.CreateBackup(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note)
+			if p.Kind != "human" {
+				s.backupRateMu.Lock()
+				if !s.lastAIBackupAt.IsZero() && time.Since(s.lastAIBackupAt) < 60*time.Second {
+					s.backupRateMu.Unlock()
+					return nil, fmt.Errorf("安全限流：非人类主体创建备份快照需间隔至少 60 秒")
+				}
+				s.lastAIBackupAt = time.Now()
+				s.backupRateMu.Unlock()
+			}
+			prefix := "bk_"
+			if p.Kind != "human" {
+				prefix = "ai-"
+			}
+			snap, err := engine.CreateBackupWithPrefix(s.DB, filepath.Join(s.DataDir, "backups"), AppVersion, in.Note, prefix)
 			if err == nil {
+				if prefix == "ai-" {
+					s.DB.PruneAIBackups()
+				}
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "安全与备份", "创建了热备份快照「"+snap.ID+"」", "backup.create", nil)
 				if p.Kind != "human" {
 					snap.Path = ""
@@ -869,6 +947,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/media-servers/test", s.handleMediaServerTest)
 	mux.HandleFunc("/api/v2/media-servers/", s.handleMediaServerDelete)
 	mux.HandleFunc("/api/v2/library/audit", s.handleLibraryAudit)
+	mux.HandleFunc("/api/v2/library/assets", s.handleLibraryAssets)
 
 	// MCP management
 	mux.HandleFunc("/api/v2/mcp/clients", s.handleMcpClients)
@@ -876,6 +955,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v2/mcp/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, s.Bus.List())
 	})
+	mux.HandleFunc("/api/v2/mcp/skill", s.handleMcpSkill)
+	mux.HandleFunc("/api/v2/mcp/skill/", s.handleMcpSkillSub)
 
 	// System settings, webhooks, backups, migration & diagnostics
 	mux.HandleFunc("/api/v2/settings", s.handleSettings)
@@ -932,7 +1013,17 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	return withCORS(withBodyLimit(s.withAuth(mux)))
+	return withSecurityHeaders(withCORS(withBodyLimit(s.withAuth(mux))))
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func sameOriginHost(origin, reqHost string, reqIsHTTPS bool) bool {
@@ -1747,6 +1838,9 @@ func (s *Server) handlePipelines(w http.ResponseWriter, r *http.Request) {
 		engine.SyncLegacyFieldsFromWorkflow(&in)
 		saved, err := s.DB.SavePipeline(in)
 		if err == nil {
+			if !saved.Enabled && s.WebhookDisp != nil {
+				s.WebhookDisp.CancelPipeline(saved.ID)
+			}
 			saved = store.MaskPipelineSecrets(saved)
 			_ = s.Scheduler.Reload()
 			_, _ = s.DB.RecordAuditAndUndo("我", "human", "任务调度", "保存了任务「"+saved.Name+"」", "pipeline.save", nil)
@@ -1788,7 +1882,7 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 				writeResult(w, nil, err)
 				return
 			}
-			if p.Status == "running" || p.Status == "queued" {
+			if s.Runner.IsRunning(id) || p.Status == "running" || p.Status == "queued" {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "任务运行或排队中，请先停止后再启用/暂停"})
 				return
 			}
@@ -1799,6 +1893,9 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 				p.Status = "paused"
 			}
 			saved, err := s.DB.SavePipeline(p)
+			if err == nil && !saved.Enabled && s.WebhookDisp != nil {
+				s.WebhookDisp.CancelPipeline(saved.ID)
+			}
 			_ = s.Scheduler.Reload()
 			if err == nil {
 				saved = store.MaskPipelineSecrets(saved)
@@ -1837,6 +1934,9 @@ func (s *Server) handlePipelineByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.Runner.Cancel(id)
+		if s.WebhookDisp != nil {
+			s.WebhookDisp.CancelPipeline(id)
+		}
 		if err := s.DB.DeletePipeline(id); err != nil {
 			writeResult(w, nil, err)
 			return
@@ -1874,8 +1974,17 @@ func (s *Server) handleCleanupDismiss(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "无效的待清理项 ID"})
 		return
 	}
-	if err := s.DB.UpdateCleanupStatus(in.ID, "dismissed", "用户已忽略"); err != nil {
+	ok, curStatus, err := s.DB.DismissCleanupItem(in.ID, "用户已忽略")
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, 404, map[string]string{"error": "未找到对应的待清理项"})
+			return
+		}
 		writeResult(w, nil, err)
+		return
+	}
+	if !ok {
+		writeJSON(w, 409, map[string]string{"error": fmt.Sprintf("该清理项当前状态为 %s，正在删除或已完成，无法忽略", curStatus)})
 		return
 	}
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "延迟清理", fmt.Sprintf("忽略了待清理项 #%d", in.ID), "cleanup.dismiss", nil)
@@ -1901,7 +2010,9 @@ func (s *Server) handleCleanupExecute(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "单次最多清理 200 项文件，请分批提交"})
 		return
 	}
-	del, blk := engine.VerifyAndDeleteCleanup(s.DB, in.IDs)
+	opCtx, cancel := s.withShutdownCtx(r.Context())
+	defer cancel()
+	del, blk := engine.VerifyAndDeleteCleanupContext(opCtx, s.DB, in.IDs)
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "延迟清理", fmt.Sprintf("复核清理 %d 项（拦截 %d 项）", del, blk), "cleanup.execute", nil)
 	writeJSON(w, 200, map[string]int{"deleted": del, "blocked": blk})
 }
@@ -2339,6 +2450,7 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
+	dirProvided := r.URL.Query().Has("dir")
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	if plugins, perr := s.DB.ListPlugins(); perr == nil {
 		for _, pl := range plugins {
@@ -2347,7 +2459,7 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, 403, map[string]string{"error": "「媒体库检查」插件已停用，请先在插件页启用"})
 					return
 				}
-				if dir == "" {
+				if !dirProvided {
 					if defDir, ok := pl.Config["auditDir"].(string); ok && strings.TrimSpace(defDir) != "" {
 						dir = strings.TrimSpace(defDir)
 					}
@@ -2356,25 +2468,65 @@ func (s *Server) handleLibraryAudit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	targetDir, isSubDir, err := s.resolveAuditTarget(r.URL.Query().Get("storageId"), dir)
+	out, err := s.runUnifiedLibraryAuditDetailed(r.Context(), r.URL.Query().Get("storageId"), dir)
 	if err != nil {
 		if strings.Contains(err.Error(), "必须在本地存储根路径之内") {
 			writeJSON(w, 403, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		if strings.Contains(err.Error(), "非法路径") || strings.Contains(err.Error(), "未找到指定的") || strings.Contains(err.Error(), "已停用") {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeResult(w, nil, err)
 		return
 	}
-	assets, stats, err := engine.AuditLocalLibraryScoped(r.Context(), s.DB, targetDir, isSubDir)
+	capped := capAuditAssets(out.Assets, 200)
+	for i := range capped {
+		capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
+	}
+	writeJSON(w, 200, map[string]any{
+		"dir":              dir,
+		"scannedRoot":      out.ScannedRoot,
+		"stats":            out.Stats,
+		"assets":           capped,
+		"truncated":        len(out.Assets) > len(capped),
+		"scanIncomplete":   out.ScanIncomplete,
+		"incompleteReason": out.IncompleteReason,
+		"failedDirs":       out.FailedDirs,
+	})
+}
+
+func (s *Server) handleLibraryAssets(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	sid := strings.TrimSpace(r.URL.Query().Get("storageId"))
+	stateFilter := strings.TrimSpace(r.URL.Query().Get("state"))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	dbSID := sid
+	if sid != "" {
+		if st, serr := s.DB.GetStorage(sid, false); serr == nil && strings.EqualFold(st.DriverType, "local") {
+			dbSID = "local"
+		}
+	}
+	items, counts, truncated, err := s.DB.ListMediaAssetsByStorage(dbSID, stateFilter, q, 200)
 	if err != nil {
 		writeResult(w, nil, err)
 		return
 	}
-	capped := capAuditAssets(assets, 200)
-	for i := range capped {
-		capped[i].StrmTarget = store.SanitizeURLSecrets(capped[i].StrmTarget)
+	stats := map[string]int{
+		"total":     counts["TOTAL"],
+		"ok":        counts["OK"],
+		"duplicate": counts["DUPLICATE"],
+		"deadLink":  counts["DEAD_LINK"],
+		"unmatched": counts["UNMATCHED"],
+		"missing":   counts["MISSING"],
 	}
-	writeJSON(w, 200, map[string]any{"dir": dir, "stats": stats, "assets": capped, "truncated": len(assets) > len(capped)})
+	for i := range items {
+		items[i].StrmTarget = store.SanitizeURLSecrets(items[i].StrmTarget)
+	}
+	writeJSON(w, 200, map[string]any{"stats": stats, "assets": items, "truncated": truncated})
 }
 
 func (s *Server) handleMcpClients(w http.ResponseWriter, r *http.Request) {
@@ -2431,6 +2583,105 @@ func (s *Server) handleMcpClientDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.DB.RecordAuditAndUndo("我", "human", "MCP", "吊销了外部客户端密钥 "+id, "mcp.revoke", nil)
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) skillBaseURL(r *http.Request) string {
+	if mw, err := s.DB.GetMediaWarpSettings(); err == nil && strings.TrimSpace(mw.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(mw.BaseURL), "/")
+	}
+	scheme := "http"
+	if isRequestHTTPS(r) {
+		scheme = "https"
+	}
+	if r.Host != "" {
+		return scheme + "://" + r.Host
+	}
+	return ""
+}
+
+func (s *Server) writeSkillZip(w http.ResponseWriter, isHead bool) {
+	zb, err := mcp.SkillBundleZip()
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="cirro-mcp-skill.zip"`)
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Content-Length", strconv.Itoa(len(zb)))
+	w.WriteHeader(http.StatusOK)
+	if !isHead {
+		_, _ = w.Write(zb)
+	}
+}
+
+func (s *Server) handleMcpSkill(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))) {
+	case "json":
+		raw, err := json.Marshal(mcp.SkillManifest(s.skillBaseURL(r)))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "生成 Skill 清单失败"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(raw)
+		}
+		return
+	case "zip":
+		s.writeSkillZip(w, r.Method == http.MethodHead)
+		return
+	}
+	b, err := mcp.SkillFile("SKILL.md")
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("X-Cirro-Skill-Bundle", mcp.SkillHTTPPrefix+"/bundle.zip")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b)
+	}
+}
+
+func (s *Server) handleMcpSkillSub(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	sub := strings.TrimPrefix(r.URL.Path, "/api/v2/mcp/skill/")
+	if sub == "bundle.zip" {
+		s.writeSkillZip(w, r.Method == http.MethodHead)
+		return
+	}
+	if !strings.HasPrefix(sub, "references/") || strings.Contains(sub, "..") || strings.Contains(sub, `\`) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	b, err := mcp.SkillFile(sub)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(b)
+	}
 }
 
 type settingsResponse struct {
@@ -2634,7 +2885,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "AI 请求超时时间必须在 5 到 120 秒之间"})
 		return
 	}
-	in.AdminPassword = strings.TrimSpace(in.AdminPassword)
 	if store.IsRedactedPlaceholder(in.AdminPassword) {
 		in.AdminPassword = prev.AdminPassword
 	} else if len(in.AdminPassword) > 256 {
@@ -2663,9 +2913,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, nil, err)
 		return
 	}
-	if hasAITranslatePatch {
-		_ = s.DB.SyncExtZhAIFallback(in.MetaAITranslateEnabled)
-	}
 	if pwChanged || (in.AuthEnabled && !prev.AuthEnabled) {
 		s.clearSessions()
 	}
@@ -2685,6 +2932,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.SubEngine.ResetProviderStates()
 	}
 	_ = s.Scheduler.Reload()
+	if hasAITranslatePatch {
+		if syncErr := s.DB.SyncExtZhAIFallback(in.MetaAITranslateEnabled); syncErr != nil {
+			log.Printf("[settings] SyncExtZhAIFallback failed: %v", syncErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "同步元数据汉化插件 AI 回退设置失败：" + syncErr.Error()})
+			return
+		}
+	}
 	hasAI := strings.TrimSpace(in.MetaAIAPIKey) != ""
 	hasTG := strings.TrimSpace(in.TgBridgeToken) != ""
 	in = store.SanitizeSystemSettings(in, "")
@@ -2693,6 +2947,34 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		HasMetaAIKey:     hasAI,
 		HasTgBridgeToken: hasTG,
 	})
+}
+
+func sanitizeMCPAuditPath(rawP string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(rawP), `\`, "/")
+	if norm == "" {
+		return ""
+	}
+	// Distinguish Windows drive paths (e.g. "C:/media/foo" or "C:/") from cloud virtual prefixes ("st_id:/foo").
+	if len(norm) >= 2 && norm[1] == ':' &&
+		((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) {
+		rest := strings.TrimRight(norm[2:], "/")
+		if rest == "" {
+			return "/"
+		}
+		return path.Base(rest)
+	}
+	if idx := strings.IndexByte(norm, ':'); idx > 1 && !strings.Contains(norm[:idx], "/") &&
+		(idx+1 < len(norm) && norm[idx+1] == '/') {
+		rest := strings.TrimRight(norm[idx+1:], "/")
+		if rest == "" {
+			return norm[:idx+1] + "/"
+		}
+		return norm[:idx+1] + path.Base(rest)
+	}
+	if strings.TrimRight(norm, "/") == "" {
+		return "/"
+	}
+	return path.Base(strings.TrimRight(norm, "/"))
 }
 
 func redactProxySecretInMsg(msg string, pu *url.URL) string {
@@ -3035,7 +3317,7 @@ func maskPluginItem(item *store.PluginItem) {
 	var hasTmdbKey, hasBangumiToken, hasFanartKey bool
 	if item.Config != nil {
 		// Capture boolean presence hints before masking clears secret values (note MaskExtra also strips "hasCookie").
-		if item.ID == "ext_src_gying" {
+		if item.ID == "ext_src_gying" || item.ID == "ext_src_zy4k" {
 			hasPassword = hasNonEmptyCI(item.Config, "password")
 			hasCookie = hasNonEmptyCI(item.Config, "cookie")
 		} else if item.ID == "ext_src_seedhub" || item.ID == "ext_src_aipan" {
@@ -3400,6 +3682,38 @@ func (s *Server) handleFSIdentifyDetail(w http.ResponseWriter, r *http.Request) 
 		Title:     in.Title,
 		Year:      in.Year,
 	}})
+}
+
+func (s *Server) runUnifiedLibraryAudit(ctx context.Context, storageID, rawDir string) ([]store.MediaAsset, map[string]int, error) {
+	out, err := s.runUnifiedLibraryAuditDetailed(ctx, storageID, rawDir)
+	return out.Assets, out.Stats, err
+}
+
+func (s *Server) runUnifiedLibraryAuditDetailed(ctx context.Context, storageID, rawDir string) (engine.AuditOutcome, error) {
+	sid := strings.TrimSpace(storageID)
+	if sid == "" {
+		sid = "local-default"
+	}
+	st, err := s.DB.GetStorage(sid, true)
+	if err != nil {
+		return engine.AuditOutcome{}, fmt.Errorf("未找到指定的存储：%s", sid)
+	}
+	if !st.Enabled {
+		return engine.AuditOutcome{}, fmt.Errorf("目标存储「%s」已停用，拒绝执行媒体库检查", st.Name)
+	}
+	if strings.EqualFold(st.DriverType, "local") {
+		targetDir, isSubDir, rerr := s.resolveAuditTarget(sid, rawDir)
+		if rerr != nil {
+			return engine.AuditOutcome{}, rerr
+		}
+		return engine.AuditLocalLibraryDetailed(ctx, s.DB, targetDir, isSubDir)
+	}
+	cleanDir := strings.TrimSpace(rawDir)
+	if hasDotDotSegment(cleanDir) {
+		return engine.AuditOutcome{}, fmt.Errorf("检查目录包含非法路径段（..）")
+	}
+	cleanDir = strings.Trim(strings.ReplaceAll(cleanDir, "\\", "/"), "/")
+	return engine.AuditStorageLibraryDetailed(ctx, s.DB, st, cleanDir, cleanDir != "")
 }
 
 func (s *Server) resolveAuditTarget(storageID, rawDir string) (string, bool, error) {

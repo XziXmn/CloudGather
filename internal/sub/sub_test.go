@@ -42,7 +42,12 @@ func (m *mockCloudDriver) Mkdir(context.Context, string) error          { return
 func (m *mockCloudDriver) Rename(context.Context, string, string) error { return nil }
 func (m *mockCloudDriver) Move(context.Context, string, string) error   { return nil }
 func (m *mockCloudDriver) Remove(context.Context, []string) error       { return nil }
-func (m *mockCloudDriver) Stat(context.Context, string) (storage.Entry, error) {
+func (m *mockCloudDriver) Stat(_ context.Context, p string) (storage.Entry, error) {
+	for _, it := range m.diskItems {
+		if it.Path == p {
+			return it, nil
+		}
+	}
 	return storage.Entry{}, nil
 }
 func (m *mockCloudDriver) OpenRead(context.Context, string) (io.ReadCloser, int64, error) {

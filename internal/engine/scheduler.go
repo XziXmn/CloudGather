@@ -27,6 +27,7 @@ type SubscriptionHooks struct {
 	SyncSchedules  func(context.Context)
 	HealthAudit    func(context.Context)
 	PollTGChannels func(context.Context)
+	AutoCheckin    func(context.Context)
 }
 
 // Scheduler manages Cron schedules, periodic due cleanups, offline storage recovery probes,
@@ -61,7 +62,10 @@ func (s *Scheduler) SetSubscriptionHooks(h SubscriptionHooks) {
 }
 
 func newSchedulerCron() *cron.Cron {
-	return cron.New(cron.WithChain(cron.Recover(cron.DefaultLogger)))
+	return cron.New(cron.WithChain(
+		cron.Recover(cron.DefaultLogger),
+		cron.SkipIfStillRunning(cron.DefaultLogger),
+	))
 }
 
 type schedWarn struct {
@@ -492,6 +496,12 @@ func (s *Scheduler) reloadLocked() ([]schedWarn, error) {
 			pName := p.Name
 			mode := p.ScheduleMode
 			if _, err := s.cron.AddFunc(p.CronExpr, func() {
+				if curSys, serr := s.db.GetSystemSettings(); serr != nil || !curSys.SchedulerRunning {
+					return
+				}
+				if curP, gerr := s.db.GetPipeline(pid); gerr != nil || !curP.Enabled {
+					return
+				}
 				_, _ = s.runner.Run(context.Background(), pid, mode, "", false, false)
 			}); err != nil {
 				warns = append(warns, schedWarn{
@@ -539,6 +549,12 @@ func (s *Scheduler) reloadLocked() ([]schedWarn, error) {
 									_, _ = s.db.AppendLog("", pid, pName, "warn", "实时目录监听路径无效，将每 15 秒重试："+serr.Error())
 								}
 							} else if werr := StartWatchPath(wCtx, dir, func() {
+								if curSys, serr := s.db.GetSystemSettings(); serr != nil || !curSys.SchedulerRunning {
+									return
+								}
+								if curP, gerr := s.db.GetPipeline(pid); gerr != nil || !curP.Enabled {
+									return
+								}
 								_, _ = s.runner.Run(context.Background(), pid, "watch", "", false, false)
 							}); werr != nil {
 								if !warned {
@@ -601,6 +617,10 @@ func (s *Scheduler) reloadLocked() ([]schedWarn, error) {
 		if h.HealthAudit != nil {
 			fn := h.HealthAudit
 			_, _ = s.cron.AddFunc("0 */6 * * *", func() { fn(cronCtx) })
+		}
+		if h.AutoCheckin != nil {
+			fn := h.AutoCheckin
+			_, _ = s.cron.AddFunc("*/15 * * * *", func() { fn(cronCtx) })
 		}
 		if h.PollTGChannels != nil {
 			intervalMin := 15

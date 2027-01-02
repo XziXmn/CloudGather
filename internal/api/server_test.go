@@ -230,8 +230,8 @@ func TestWorkflowSchemaAndMediaPluginsSecretSync(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &plugins); err != nil {
 		t.Fatal(err)
 	}
-	if len(plugins) != 23 {
-		t.Fatalf("expected 23 plugins, got %d", len(plugins))
+	if len(plugins) != 24 {
+		t.Fatalf("expected 24 plugins, got %d", len(plugins))
 	}
 	found := map[string]bool{}
 	for _, p := range plugins {

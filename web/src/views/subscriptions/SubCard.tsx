@@ -140,8 +140,27 @@ export function SubCard({
               {item.year > 0 && <span>{item.year}</span>}
               <span>· {item.autoMode === 'auto' ? '自动执行' : '先询问'}</span>
             </div>
-            <div className="truncate text-[11.5px] text-muted-foreground" title={`${storageName(item.primaryStorageId)} ${item.primaryDstPath}`}>
-              {storageName(item.primaryStorageId)} · {ROUTING_LABEL[item.routingPolicy] || item.routingPolicy}
+            <div className="flex items-center gap-1.5 truncate text-[11.5px] text-muted-foreground" title={`${storageName(item.primaryStorageId)} ${item.primaryDstPath}${item.routingPolicy === 'mirror_both' && item.secondaryStorageId ? ` · 镜像 ${storageName(item.secondaryStorageId)} ${item.secondaryDstPath || ''}` : ''}`}>
+              <span className="truncate">
+                {storageName(item.primaryStorageId)}
+                {item.routingPolicy === 'mirror_both' && item.secondaryStorageId ? ` + ${storageName(item.secondaryStorageId)}` : ''}
+                {' · '}
+                {ROUTING_LABEL[item.routingPolicy] || item.routingPolicy}
+              </span>
+              {item.routingPolicy === 'mirror_both' && item.lastMirrorStatus && (
+                <span
+                  className={
+                    item.lastMirrorStatus === 'ok'
+                      ? 'shrink-0 success-text'
+                      : item.lastMirrorStatus === 'failed'
+                        ? 'shrink-0 warning-text'
+                        : 'shrink-0 text-muted-foreground'
+                  }
+                  title={item.lastMirrorNote || ''}
+                >
+                  {item.lastMirrorStatus === 'ok' ? '镜像正常' : item.lastMirrorStatus === 'failed' ? '镜像失败' : '镜像跳过'}
+                </span>
+              )}
             </div>
           </div>
 

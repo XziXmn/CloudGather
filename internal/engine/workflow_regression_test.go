@@ -1525,12 +1525,22 @@ func TestWaveIVerifyCleanupStrictEpisodeMatch(t *testing.T) {
 		t.Fatalf("upsert ep2: %v", err)
 	}
 
+	oldStat, err := os.Stat(oldFile)
+	if err != nil {
+		t.Fatalf("stat oldFile: %v", err)
+	}
+	oldHash, err := fileSHA256(oldFile)
+	if err != nil {
+		t.Fatalf("hash oldFile: %v", err)
+	}
 	delID, err := db.EnqueueCleanup(store.CleanupItem{
 		Origin:       "sub_upgrade",
 		TaskID:       subObj.ID,
 		Task:         subObj.Title,
 		File:         "local_test:/Show/Season 1/Show.S01E01.720p.mkv",
 		TargetRef:    "local_test:/Show/Season 1/Show.S01E01.missing.mkv",
+		SourceSize:   oldStat.Size(),
+		SourceHash:   oldHash,
 		ExpectedSize: 4,
 		Due:          time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
 	})
@@ -1565,9 +1575,25 @@ func TestWaveIVerifyCleanupStrictEpisodeMatch(t *testing.T) {
 	if err := db.UpdateCleanupStatus(delID, "ready", "retry after matching S01E01 landed"); err != nil {
 		t.Fatalf("reset cleanup status: %v", err)
 	}
+	// T6.2: legacy fingerprint-less local replacement record MUST still be blocked (fail-closed).
+	deleted, _ = verifyOneCleanupItem(context.Background(), db, delID, time.Now())
+	if deleted {
+		t.Fatal("fingerprint-less local replacement must stay blocked under T6.2 fail-closed rules")
+	}
+	// Now enqueue a properly fingerprinted matching S01E01 replacement and verify deletion proceeds.
+	sameHash, herr := fileSHA256(sameEp)
+	if herr != nil {
+		t.Fatalf("hash sameEp: %v", herr)
+	}
+	if _, err := db.SQL().Exec(
+		`UPDATE deletion_queue SET target_ref=?, expected_size=?, target_hash=?, target_hash_alg='sha256', status='ready' WHERE id=?`,
+		"local_test:/Show/Season 1/Show.S01E01.1080p.mkv", len("new-ep1-verified"), sameHash, delID,
+	); err != nil {
+		t.Fatalf("update fingerprinted cleanup: %v", err)
+	}
 	deleted, _ = verifyOneCleanupItem(context.Background(), db, delID, time.Now())
 	if !deleted {
-		t.Fatal("expected cleanup to proceed once matching S01E01 replacement is verified")
+		t.Fatal("expected cleanup to proceed once matching fingerprinted S01E01 replacement is verified")
 	}
 }
 

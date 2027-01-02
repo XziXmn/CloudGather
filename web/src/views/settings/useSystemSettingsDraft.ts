@@ -699,7 +699,7 @@ export function useSystemSettingsDraft({
     }
 
     const a = authDraftRef.current
-    const pw = a.adminPassDraft.trim()
+    const pw = a.adminPassDraft
     const isDirty = a.authEnabled !== Boolean(sys.authEnabled ?? false) || (a.authEnabled && pw !== '')
     if (!isDirty) { finishNoop(segment); return }
     if (a.authEnabled && !hasAdminPassRef.current && !pw) {
@@ -715,7 +715,7 @@ export function useSystemSettingsDraft({
         hasAdminPassRef.current = true
         setHasAdminPass(true)
       }
-      if (mountedRef.current && authDraftRef.current.adminPassDraft.trim() === pw) {
+      if (mountedRef.current && authDraftRef.current.adminPassDraft === pw) {
         patchAuthDraft({ adminPassDraft: '' })
       }
     })

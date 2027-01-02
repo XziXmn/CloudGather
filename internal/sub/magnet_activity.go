@@ -695,7 +695,16 @@ func (e *Engine) defaultProbeMagnet(ctx context.Context, infoHash, magnetURL str
 
 // SetMagnetProbeFn overrides the tracker scrape prober (for deterministic offline tests).
 func (e *Engine) SetMagnetProbeFn(fn MagnetProbeFunc) {
+	e.cfgMu.Lock()
 	e.magnetProbeFn = fn
+	e.cfgMu.Unlock()
+}
+
+func (e *Engine) getMagnetProbeFn() MagnetProbeFunc {
+	e.cfgMu.RLock()
+	fn := e.magnetProbeFn
+	e.cfgMu.RUnlock()
+	return fn
 }
 
 func looksAnimeOrLatin(title string) bool {
@@ -727,7 +736,16 @@ func (e *Engine) EnrichMagnetActivity(ctx context.Context, q SearchQuery, cands 
 		return cands
 	}
 	out := make([]Candidate, len(cands))
-	copy(out, cands)
+	for i, c := range cands {
+		if c.RawMeta != nil {
+			cp := make(map[string]any, len(c.RawMeta)+4)
+			for k, v := range c.RawMeta {
+				cp[k] = v
+			}
+			c.RawMeta = cp
+		}
+		out[i] = c
+	}
 
 	// L1: Aggregate known seeds and origins by infoHash across the batch
 	bestSeedsByHash := make(map[string]int)
@@ -817,8 +835,9 @@ func (e *Engine) EnrichMagnetActivity(ctx context.Context, q SearchQuery, cands 
 	}
 	if hasUnknownMagnet && stillUnknown && strings.TrimSpace(q.Keyword) != "" && e != nil {
 		allowIndexLookup := searchedSites != nil && !q.DirectTest
-		if allowIndexLookup && e.providers != nil {
-			for _, prov := range e.providers {
+		provs := e.getProviders()
+		if allowIndexLookup && len(provs) > 0 {
+			for _, prov := range provs {
 				pName := strings.ToLower(strings.TrimSpace(prov.Name()))
 				if searchedSites[pName] {
 					continue
@@ -842,10 +861,12 @@ func (e *Engine) EnrichMagnetActivity(ctx context.Context, q SearchQuery, cands 
 					continue
 				}
 				lCtx, lCancel := context.WithTimeout(ctx, timeout)
-				if e != nil && e.registry != nil {
-					if ok, _ := e.registry.Acquire(lCtx, prov.Name()); !ok {
-						lCancel()
-						continue
+				if e != nil {
+					if reg := e.getRegistry(); reg != nil {
+						if ok, _ := reg.Acquire(lCtx, prov.Name()); !ok {
+							lCancel()
+							continue
+						}
 					}
 				}
 				lRes, lErr := prov.Search(lCtx, SearchQuery{Keyword: q.Keyword, MediaType: q.MediaType, Limit: 10})
@@ -913,7 +934,7 @@ func (e *Engine) EnrichMagnetActivity(ctx context.Context, q SearchQuery, cands 
 			}
 		}
 		if len(orderedHashes) > 0 && ctx.Err() == nil {
-			probeFn := e.magnetProbeFn
+			probeFn := e.getMagnetProbeFn()
 			if probeFn == nil {
 				probeFn = e.defaultProbeMagnet
 			}

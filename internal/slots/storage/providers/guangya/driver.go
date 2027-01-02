@@ -26,20 +26,24 @@ func init() {
 		Sub:      "扫码 / 验证码登录，支持分享、离线与秒传",
 		Auth:     "qr",
 		ReadOnly: false,
-		Schema:   json.RawMessage(`[{"k":"auth_mode","label":"认证模式（openapi_readonly / api_full）","type":"text"},{"k":"host","label":"OpenAPI 地址（只读模式）","type":"text"},{"k":"api_base","label":"API 地址（全能模式，默认 api.guangyapan.com）","type":"text"},{"k":"account_base","label":"账号服务地址（默认 account.guangyapan.com）","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"refresh_token","label":"RefreshToken（可选，自动续期）","type":"password"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"device_id","label":"设备 ID（可选）","type":"text"},{"k":"allow_upload","label":"未命中秒传时允许实传（默认 false 护额）","type":"bool"},{"k":"root_path","label":"根路径","type":"text"}]`),
+		Schema:   json.RawMessage(`[{"k":"auth_mode","label":"认证模式（openapi_readonly / api_full）","type":"text"},{"k":"host","label":"OpenAPI 地址（只读模式）","type":"text"},{"k":"api_base","label":"API 地址（全能模式，默认 api.guangyapan.com）","type":"text"},{"k":"account_base","label":"账号服务地址（默认 account.guangyapan.com）","type":"text"},{"k":"token","label":"AccessToken","type":"password"},{"k":"refresh_token","label":"RefreshToken（可选，自动续期）","type":"password"},{"k":"client_id","label":"Client ID（可选）","type":"text"},{"k":"device_id","label":"设备 ID（可选）","type":"text"},{"k":"allow_upload","label":"未命中秒传时允许实传（默认开启，约 1TB/月高速上传额度）","type":"bool"},{"k":"root_path","label":"根路径","type":"text"}]`),
 	}
 	capsFn := func(cfg storage.DriverConfig) storage.Capabilities {
 		if strings.EqualFold(storage.ExtraStr(cfg.Extra, "auth_mode", modeReadOnly), modeFull) {
+			allowUp := resolveAllowUpload(cfg.Extra)
 			return storage.Capabilities{
-				CanWrite:       true,
-				CanShare:       true,
-				CanOffline:     true,
-				CanQuota:       true,
-				CanRapidUpload: true,
-				Mode:           modeFull,
+				CanWrite:          true,
+				CanShare:          true,
+				CanOffline:        true,
+				CanQuota:          true,
+				CanRapidUpload:    true,
+				RealUploadEnabled: &allowUp,
+				UploadLimitNote:   guangyaUploadLimitNote,
+				Mode:              modeFull,
 			}
 		}
-		return storage.Capabilities{Mode: modeReadOnly}
+		ro := false
+		return storage.Capabilities{RealUploadEnabled: &ro, Mode: modeReadOnly}
 	}
 	storage.RegisterDriverFactory("guangya", 60, desc, func(cfg storage.DriverConfig) (storage.Driver, error) {
 		return New(cfg), nil
@@ -51,16 +55,20 @@ func (g *Driver) Type() string { return "guangya" }
 
 func (g *Driver) Capabilities() storage.Capabilities {
 	if g.authMode == modeFull {
+		allowUp := g.allowUpload
 		return storage.Capabilities{
-			CanWrite:       true,
-			CanShare:       true,
-			CanOffline:     true,
-			CanQuota:       true,
-			CanRapidUpload: true,
-			Mode:           modeFull,
+			CanWrite:          true,
+			CanShare:          true,
+			CanOffline:        true,
+			CanQuota:          true,
+			CanRapidUpload:    true,
+			RealUploadEnabled: &allowUp,
+			UploadLimitNote:   guangyaUploadLimitNote,
+			Mode:              modeFull,
 		}
 	}
-	return storage.Capabilities{Mode: modeReadOnly}
+	ro := false
+	return storage.Capabilities{RealUploadEnabled: &ro, Mode: modeReadOnly}
 }
 
 func (g *Driver) Ping(ctx context.Context) (int64, error) {
@@ -155,11 +163,20 @@ func (g *Driver) listByParentOpenAPI(ctx context.Context, parentID, fullPath, re
 			cursor = nextCur
 			continue
 		}
-		if !resp.Data.HasMore && (resp.Data.Total <= 0 || len(out) >= resp.Data.Total) {
+		if len(resp.Data.Items) == 0 {
+			if resp.Data.Total > 0 && len(seenIDs) < resp.Data.Total {
+				return nil, fmt.Errorf("光鸭云盘分页提前结束（已获取 %d/%d），为防漏项已中止扫描", len(seenIDs), resp.Data.Total)
+			}
 			break
 		}
-		if len(resp.Data.Items) == 0 {
-			break
+		if !resp.Data.HasMore {
+			if resp.Data.Total > 0 {
+				if len(seenIDs) >= resp.Data.Total {
+					break
+				}
+			} else if len(resp.Data.Items) < pageSize {
+				break
+			}
 		}
 		if page > 1 && added == 0 {
 			return nil, errors.New("光鸭云盘分页返回重复条目，为防漏项已中止扫描")
@@ -208,7 +225,9 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 			return nil, err
 		}
 		added := 0
+		rawFetched := 0
 		for _, it := range resp.Data.List {
+			rawFetched++
 			key := it.FileID + "|" + it.FileName
 			if seen[key] {
 				continue
@@ -244,19 +263,23 @@ func (g *Driver) listByParentFullAPI(ctx context.Context, parentID, fullPath, re
 				MtimeNs:  mtNs,
 				ThumbURL: strings.TrimSpace(it.Thumbnail),
 				Hash:     strings.TrimSpace(it.GCID),
+				HashAlg:  func() string { if strings.TrimSpace(it.GCID) != "" { return "gcid" }; return "" }(),
 				Kind:     storage.DetectKind(safeName, isDir),
 			})
 		}
 		if len(resp.Data.List) == 0 {
+			if resp.Data.Total > 0 && len(seen) < resp.Data.Total {
+				return nil, fmt.Errorf("光鸭云盘分页提前结束（已获取 %d/%d），为防漏项已中止扫描", len(seen), resp.Data.Total)
+			}
 			break
 		}
 		if added == 0 {
 			return nil, errors.New("光鸭云盘分页返回重复条目，为防漏项已中止扫描")
 		}
-		if resp.Data.Total > 0 && len(out) >= resp.Data.Total {
+		if resp.Data.Total > 0 && len(seen) >= resp.Data.Total {
 			break
 		}
-		if resp.Data.Total <= 0 && len(resp.Data.List) < pageSize {
+		if resp.Data.Total <= 0 && rawFetched < pageSize {
 			break
 		}
 		if page == maxPages-1 {
@@ -311,7 +334,7 @@ func (g *Driver) resolveDirID(ctx context.Context, relPath string) (string, erro
 			}
 		}
 		if found == "" {
-			return "", fmt.Errorf("光鸭云盘目录不存在：%s", nextPath)
+			return "", fmt.Errorf("光鸭云盘目录不存在：%s: %w", nextPath, os.ErrNotExist)
 		}
 		g.setCache(nextPath, found)
 		curID = found
@@ -524,6 +547,46 @@ func (g *Driver) Move(ctx context.Context, srcRel, dstDirRel string) error {
 	return nil
 }
 
+// RemoveByID deletes a single remote file strictly bound to expectedFileID (never deletes a swapped file at relPath).
+func (g *Driver) RemoveByID(ctx context.Context, relPath, expectedFileID string) error {
+	if g.authMode != modeFull {
+		return errors.New("光鸭云盘目前处于 openapi_readonly 模式，仅支持只读访问")
+	}
+	expectedFileID = strings.TrimSpace(expectedFileID)
+	if expectedFileID == "" {
+		return errors.New("缺少预期 FileID，拒绝执行身份绑定删除")
+	}
+	cp, err := storage.ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	st, err := g.Stat(ctx, cp)
+	if err != nil {
+		return fmt.Errorf("光鸭云盘未找到待删除文件：%w", err)
+	}
+	if st.IsDir {
+		return fmt.Errorf("安全保护：拒绝将目录作为单文件删除：%s", cp)
+	}
+	if st.FileID != expectedFileID {
+		return fmt.Errorf("光鸭云盘文件编号已变更（预期 %s，实际 %s），已拦截删除", expectedFileID, st.FileID)
+	}
+	defer g.invalidateCachePrefix(storage.JoinRemote(g.root, cp))
+	var out struct {
+		Data struct {
+			TaskID string `json:"taskId"`
+		} `json:"data"`
+	}
+	if err := g.postAPI(ctx, "/nd.bizuserres.s/v1/file/delete_file", map[string]any{
+		"fileIds": []string{expectedFileID},
+	}, &out); err != nil {
+		return err
+	}
+	if err := g.waitTaskDone(ctx, out.Data.TaskID); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (g *Driver) Remove(ctx context.Context, relPaths []string) error {
 	if g.authMode != modeFull {
 		return errors.New("光鸭云盘目前处于 openapi_readonly 模式，仅支持只读访问")
@@ -575,9 +638,11 @@ func (g *Driver) Stat(ctx context.Context, relPath string) (storage.Entry, error
 	if cleanRel == "/" {
 		fid := ""
 		if strings.Trim(g.root, "/") != "" {
-			if resolved, rerr := g.resolveDirID(ctx, "/"); rerr == nil {
-				fid = resolved
+			resolved, rerr := g.resolveDirID(ctx, "/")
+			if rerr != nil {
+				return storage.Entry{}, rerr
 			}
+			fid = resolved
 		}
 		return storage.Entry{FileID: fid, Name: "/", Path: "/", IsDir: true, Kind: "folder"}, nil
 	}
@@ -675,7 +740,7 @@ func (g *Driver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (
 		}
 	}
 	if fileID == "" {
-		return "", 0, fmt.Errorf("光鸭云盘未找到对应文件 ID：%s", relPath)
+		return "", 0, fmt.Errorf("光鸭云盘未找到对应文件 ID：%s: %w", relPath, os.ErrNotExist)
 	}
 	if g.authMode == modeFull {
 		var resp struct {
@@ -758,7 +823,7 @@ func (g *Driver) GetQuota(ctx context.Context) (storage.QuotaInfo, error) {
 		TotalBytes:      resp.Data.TotalSpaceSize,
 		UsedBytes:       resp.Data.UsedSpaceSize,
 		FreeBytes:       free,
-		UploadLimitNote: "光鸭高速上传额度约 1TB/月，订阅仅允许分享转存/秒传/离线",
+		UploadLimitNote: "光鸭上传默认开放，月度高速上传额度约 1TB/月；大体积视频仍建议优先分享转存/离线/秒传，避免耗尽月度额度",
 		CheckedAt:       time.Now(),
 	}, nil
 }

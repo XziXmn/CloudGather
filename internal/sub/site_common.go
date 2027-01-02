@@ -632,8 +632,16 @@ func CanonicalResourceKey(c Candidate) string {
 		}
 	}
 	if c.Kind == "share_123" || c.Kind == "share_guangya" {
-		if u, err := url.Parse(strings.TrimSpace(c.URL)); err == nil && strings.HasPrefix(u.Path, "/s/") {
-			code := strings.Trim(strings.TrimPrefix(u.Path, "/s/"), "/")
+		if u, err := url.Parse(strings.TrimSpace(c.URL)); err == nil {
+			code := ""
+			if strings.HasPrefix(u.Path, "/s/") {
+				code = strings.Trim(strings.TrimPrefix(u.Path, "/s/"), "/")
+			} else if c.Kind == "share_123" {
+				host := strings.ToLower(u.Hostname())
+				if (strings.HasSuffix(host, ".123pan.cn") || strings.HasSuffix(host, ".123pan.com") || host == "123pan.cn" || host == "123pan.com") && strings.HasPrefix(u.Path, "/123pan/") {
+					code = strings.Trim(strings.TrimPrefix(u.Path, "/123pan/"), "/")
+				}
+			}
 			if idx := strings.IndexByte(code, '/'); idx > 0 {
 				code = code[:idx]
 			}

@@ -51,17 +51,20 @@ func normalizePhoneE164(phone string) string {
 	return p
 }
 
-var sharedGuangyaAuthClient = storage.NewHTTPClient(20)
-
 func newTempAccountDriver(extra map[string]string) *Driver {
 	cfgExtra := make(map[string]any, len(extra))
 	for k, v := range extra {
 		cfgExtra[k] = v
 	}
+	accOrigin := defaultAccountBase
+	if extra != nil && strings.TrimSpace(extra["account_base"]) != "" {
+		accOrigin = strings.TrimRight(strings.TrimSpace(extra["account_base"]), "/")
+	}
+	hc := storage.NewHTTPClientForOrigin(accOrigin, 20)
 	return New(storage.DriverConfig{
 		DriverType:   "guangya",
-		HTTPClient:   sharedGuangyaAuthClient,
-		StreamClient: sharedGuangyaAuthClient,
+		HTTPClient:   hc,
+		StreamClient: hc,
 		Extra:        cfgExtra,
 	})
 }

@@ -429,6 +429,20 @@ export function SubscriptionsView() {
       toast.error('请填写目标云盘保存目录')
       return
     }
+    if (form.secondaryStorageId && form.secondaryStorageId === form.primaryStorageId) {
+      toast.error('备选云盘不能与目标云盘相同')
+      return
+    }
+    if (form.routingPolicy === 'mirror_both') {
+      if (!form.secondaryStorageId || !cloudStorages.some(st => st.id === form.secondaryStorageId)) {
+        toast.error('双盘镜像模式必须选择有效的备选云盘')
+        return
+      }
+      if (!form.secondaryDstPath.trim()) {
+        toast.error('双盘镜像模式必须填写备选云盘保存路径')
+        return
+      }
+    }
     const dotDotRe = /(^|[/\\])\.\.([/\\]|$)/
     if (dotDotRe.test(form.primaryDstPath.trim()) || dotDotRe.test(form.secondaryDstPath.trim())) {
       toast.error('保存路径不能包含 .. 上级目录引用')

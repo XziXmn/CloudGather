@@ -87,6 +87,7 @@ export const ORIGIN_LABEL: Record<string, string> = {
   tg: 'Telegram频道',
   gying: '观影',
   hgeme: '观影',
+  zy4k: '臻影4K',
   btbtlb: '两个BT',
   seedhub: 'SeedHub',
   aipan: '爱盘',

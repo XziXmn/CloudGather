@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -705,28 +706,28 @@ func RunMetadataComplete(
 		didFill := false
 		if needNfo {
 			nfo := FormatStandardNFO(meta, season, ep)
-			if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(nfo)), strings.NewReader(nfo), false); werr != nil {
-				failed++
-			} else {
+			if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(nfo)), strings.NewReader(nfo), false); werr == nil {
 				didFill = true
+			} else if !errors.Is(werr, storage.ErrAlreadyExists) {
+				failed++
 			}
 		}
 		if needPoster && meta.PosterURL != "" {
 			if img, derr := DownloadPosterImage(ctx, meta.PosterURL, sys.ProxyURL); derr != nil || len(img) == 0 {
 				failed++
-			} else if _, werr := dstDrv.WriteStream(ctx, posterPath, int64(len(img)), bytes.NewReader(img), false); werr != nil {
-				failed++
-			} else {
+			} else if _, werr := dstDrv.WriteStream(ctx, posterPath, int64(len(img)), bytes.NewReader(img), false); werr == nil {
 				didFill = true
+			} else if !errors.Is(werr, storage.ErrAlreadyExists) {
+				failed++
 			}
 		}
 		if needFanart && meta.BackdropURL != "" {
 			if img, derr := DownloadPosterImage(ctx, meta.BackdropURL, sys.ProxyURL); derr != nil || len(img) == 0 {
 				failed++
-			} else if _, werr := dstDrv.WriteStream(ctx, fanartPath, int64(len(img)), bytes.NewReader(img), false); werr != nil {
-				failed++
-			} else {
+			} else if _, werr := dstDrv.WriteStream(ctx, fanartPath, int64(len(img)), bytes.NewReader(img), false); werr == nil {
 				didFill = true
+			} else if !errors.Is(werr, storage.ErrAlreadyExists) {
+				failed++
 			}
 		}
 		if didFill {

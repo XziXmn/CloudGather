@@ -337,7 +337,11 @@ func (r *Runner) executeWorkflowV2(
 			if writeMode == "" {
 				writeMode = "copy"
 			}
-			ifMissing := cfgBool(node.Config, "ifMissing", p.Backup.IfMissing)
+			defIfMissing := p.Backup.IfMissing
+			if !defIfMissing && !p.Backup.IfSizeDiff && !p.Backup.IfNewer && !p.Backup.ForceOverwrite {
+				defIfMissing = true
+			}
+			ifMissing := cfgBool(node.Config, "ifMissing", defIfMissing)
 			ifSizeDiff := cfgBool(node.Config, "ifSizeDiff", p.Backup.IfSizeDiff)
 			ifNewer := cfgBool(node.Config, "ifNewer", p.Backup.IfNewer)
 			forceOv := forceOverwrite || cfgBool(node.Config, "forceOverwrite", p.Backup.ForceOverwrite)
@@ -394,51 +398,52 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						dstRel := cleanSlashPath(path.Join(outPath, dstSubRel))
-						prevSize, prevMtime, seen := r.db.GetFileState(p.ID, stateKey)
-						shouldSync := forceOv
-						if !shouldSync {
-							if ifMissing {
-								if _, serr := dstDrv.Stat(ctx, dstRel); serr != nil {
-									shouldSync = true
-								}
-							}
-							if !shouldSync && !seen {
-								shouldSync = true
-							}
-							if !shouldSync && seen {
-								if ifSizeDiff && prevSize != f.SizeByte {
-									shouldSync = true
-								}
-								if ifNewer && f.MtimeNs > prevMtime {
-									shouldSync = true
-								}
-							}
+						act, observedDst, warnMsg, derr := decideSyncAction(ctx, dstDrv, dstRel, f, syncDecisionOpts{
+							ifMissing:      ifMissing,
+							ifSizeDiff:     ifSizeDiff,
+							ifNewer:        ifNewer,
+							forceOverwrite: forceOv,
+						})
+						if derr != nil {
+							r.log(rec.ID, p.ID, p.Name, "err", "同步失败："+f.Name+" ("+SanitizeErrForLog(derr)+")")
+							resMu.Lock()
+							failCnt++
+							resMu.Unlock()
+							continue
 						}
-						if !shouldSync {
+						if warnMsg != "" {
+							r.log(rec.ID, p.ID, p.Name, "warn", warnMsg+"："+f.Name)
+						}
+						if act == syncSkip {
 							resMu.Lock()
 							skipCnt++
 							resMu.Unlock()
 							continue
 						}
 
+						shouldOv := act == syncOverwrite
+						var precond storage.WritePrecondition
+						if shouldOv && !forceOv && (observedDst.FileID != "" || observedDst.SizeByte > 0 || observedDst.MtimeNs > 0 || observedDst.Hash != "") {
+							precond = storage.WritePrecondition{
+								ExpectTargetVersion: true,
+								ExpectedFileID:      observedDst.FileID,
+								ExpectedSize:        observedDst.SizeByte,
+								ExpectedMtimeNs:     observedDst.MtimeNs,
+								ExpectedHash:        observedDst.Hash,
+							}
+						}
 						var sz int64
-						var localHash string
+						var localHash, targetHash, targetHashAlg string
+						var streamOK bool
+						var writtenEntry storage.Entry
 						var lastErr error
 						done := false
 						skippedExisting := false
 						blockedLink := false
 						if srcSt.DriverType == "local" {
 							if resolvedSrc, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-								if hasCleanup {
-									var herr error
-									localHash, herr = fileSHA256Ctx(ctx, resolvedSrc)
-									if herr != nil {
-										r.log(rec.ID, p.ID, p.Name, "warn", "计算源文件校验哈希失败，已跳过延迟清理入队："+f.Name)
-									}
-								}
 								if dstSt.DriverType == "local" && (writeMode == "hardlink" || writeMode == "symlink") {
-									allowOverwrite := forceOv || ifSizeDiff || ifNewer
-									linked, skipEx, bErr, warnMsg := tryAtomicLocalLink(ctx, dstSt, dstDrv, resolvedSrc, dstRel, writeMode, allowOverwrite)
+									linked, skipEx, bErr, warnMsg := tryAtomicLocalLink(ctx, dstSt, dstDrv, resolvedSrc, dstRel, writeMode, shouldOv)
 									if bErr != nil {
 										lastErr = bErr
 										blockedLink = true
@@ -458,50 +463,31 @@ func (r *Runner) executeWorkflowV2(
 							}
 						}
 						if !done && !blockedLink {
-							shouldOv := forceOv || ifSizeDiff || ifNewer
-							if !shouldOv {
-								if _, serr := dstDrv.Stat(ctx, dstRel); serr == nil {
-									skippedExisting = true
-									done = true
+							needHash := hasCleanup && srcSt.DriverType == "local" && writeMode != "symlink" && writeMode != "hardlink"
+							upRes := copyStreamWithBinding(ctx, srcSt, dstSt, srcDrv, dstDrv, f, dstRel, shouldOv, needHash, precond, maxRetries, func(attempt int) {
+								if attempt == 0 {
+									return
 								}
+							})
+							if upRes.warnMsg != "" {
+								r.log(rec.ID, p.ID, p.Name, "warn", upRes.warnMsg+"："+f.Name)
 							}
-							for attempt := 0; !done && attempt <= maxRetries; attempt++ {
-								if ctx.Err() != nil {
-									lastErr = ctx.Err()
-									break
-								}
-								rc, fileSize, oerr := srcDrv.OpenRead(ctx, f.Path)
-								if oerr != nil {
-									lastErr = oerr
-								} else {
-									if fileSize <= 0 {
-										fileSize = f.SizeByte
-									}
-									_, werr := dstDrv.WriteStream(ctx, dstRel, fileSize, rc, shouldOv)
-									_ = rc.Close()
-									if werr == nil {
-										sz = fileSize
-										done = true
-										break
-									}
-									lastErr = werr
-								}
-								if attempt < maxRetries {
-									t := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
-									select {
-									case <-ctx.Done():
-										t.Stop()
-										lastErr = ctx.Err()
-										attempt = maxRetries + 1
-									case <-t.C:
-									}
-								}
+							if upRes.skippedExisting {
+								skippedExisting = true
+								done = true
+							} else if upRes.err == nil {
+								writtenEntry = upRes.written
+								sz = upRes.size
+								localHash = upRes.srcHash
+								targetHash = upRes.targetHash
+								targetHashAlg = upRes.targetHashAlg
+								streamOK = upRes.streamOK
+								done = true
+							} else {
+								lastErr = upRes.err
 							}
 						}
 						if skippedExisting {
-							if !seen {
-								_ = r.db.UpsertFileState(p.ID, stateKey, f.FileID, f.SizeByte, f.MtimeNs, localHash, "SYNCED")
-							}
 							resMu.Lock()
 							skipCnt++
 							resMu.Unlock()
@@ -523,6 +509,8 @@ func (r *Runner) executeWorkflowV2(
 						if hasCleanup && srcSt.DriverType == "local" {
 							if writeMode == "symlink" || writeMode == "hardlink" {
 								r.log(rec.ID, p.ID, p.Name, "warn", "链接模式下已跳过源盘延迟清理入队："+f.Name)
+							} else if !streamOK || strings.TrimSpace(localHash) == "" || strings.TrimSpace(targetHash) == "" || strings.TrimSpace(targetHashAlg) == "" {
+								r.log(rec.ID, p.ID, p.Name, "warn", "缺少可靠内容摘要一致性证明，已跳过延迟清理入队："+f.Name)
 							} else {
 								cleanDays := cfgInt(cleanupCfg, "cleanDays", 7)
 								cleanBase := cfgStr(cleanupCfg, "cleanBase", "synced")
@@ -532,21 +520,24 @@ func (r *Runner) executeWorkflowV2(
 								}
 								dueAt := baseTime.Add(time.Duration(max(0, cleanDays)) * 24 * time.Hour)
 								if srcFull, serr := storage.SafeJoin(srcSt.Config.RootPath, f.Path); serr == nil {
-									if strings.TrimSpace(localHash) == "" {
-										r.log(rec.ID, p.ID, p.Name, "warn", "缺少源文件哈希校验，已跳过延迟清理入队："+f.Name)
-									} else {
-										_, _ = r.db.EnqueueCleanup(store.CleanupItem{
-											TaskID:       p.ID,
-											Task:         p.Name,
-											File:         srcFull,
-											TargetRef:    outID + ":" + dstRel,
-											ExpectedSize: sz,
-											ExpectedHash: localHash,
-											Due:          dueAt.Format(time.RFC3339),
-											Status:       "ready",
-											Reason:       "远端落盘完成，到期并双校验后安全清理",
-										})
-									}
+									_, _ = r.db.EnqueueCleanup(store.CleanupItem{
+										TaskID:        p.ID,
+										Task:          p.Name,
+										File:          srcFull,
+										TargetRef:     outID + ":" + dstRel,
+										ExpectedSize:  sz,
+										ExpectedHash:  localHash,
+										SourceSize:    f.SizeByte,
+										SourceMtimeNs: f.MtimeNs,
+										SourceHash:    localHash,
+										SourceHashAlg: "sha256",
+										TargetFileID:  writtenEntry.FileID,
+										TargetHash:    targetHash,
+										TargetHashAlg: targetHashAlg,
+										Due:           dueAt.Format(time.RFC3339),
+										Status:        "ready",
+										Reason:        "远端落盘完成，到期并双校验后安全清理",
+									})
 								}
 							}
 						}

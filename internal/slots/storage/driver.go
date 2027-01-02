@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,151 @@ import (
 
 // ErrMountOffline indicates a mount-guarded local directory lost its marker file.
 var ErrMountOffline = errors.New("本地目录已掉盘：未检测到挂载标识文件，请检查硬盘或挂载状态")
+
+// ErrAlreadyExists indicates WriteStream skipped writing because overwrite=false and the destination exists.
+var ErrAlreadyExists = errors.New("目标文件已存在，未启用覆盖已跳过写入")
+
+// ErrShortWrite indicates the source stream byte count did not match the declared expected size.
+var ErrShortWrite = errors.New("写入字节数与预期大小不一致，已拒绝覆盖目标文件")
+
+// ErrContentMismatch indicates the remote target returned a content digest conflicting with the uploaded stream.
+var ErrContentMismatch = errors.New("目标内容摘要与本次上传流不一致")
+
+// ErrPreconditionFailed indicates a conditional overwrite was aborted because the target changed concurrently.
+var ErrPreconditionFailed = errors.New("目标文件在上传期间已被并发更新，已拒绝条件覆盖")
+
+// WritePrecondition carries optional version-binding and content verification hooks for safe remote writes.
+type WritePrecondition struct {
+	ExpectTargetVersion bool
+	ExpectedFileID      string
+	ExpectedSize        int64
+	ExpectedMtimeNs     int64
+	ExpectedHash        string
+	VerifyContent       func(Entry) error
+}
+
+// ConditionalWriter is an optional driver capability enforcing version preconditions and
+// content verification before committing or deleting backup copies of overwritten targets.
+type ConditionalWriter interface {
+	WriteStreamConditional(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool, precond WritePrecondition) (Entry, error)
+}
+
+// strictSizeReader wraps an io.Reader to count transferred bytes and reject short/overlong EOF
+// whenever expected >= 0. expected < 0 disables exact-length enforcement while still counting bytes.
+type strictSizeReader struct {
+	r        io.Reader
+	expected int64
+	written  int64
+	shortErr error
+	mu       sync.Mutex
+}
+
+func newStrictSizeReader(r io.Reader, expected int64) *strictSizeReader {
+	return &strictSizeReader{r: r, expected: expected}
+}
+
+func (s *strictSizeReader) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	expected := s.expected
+	written := s.written
+	r := s.r
+	s.mu.Unlock()
+
+	if expected >= 0 {
+		rem := expected - written
+		if rem <= 0 {
+			var probe [1]byte
+			pn, perr := r.Read(probe[:])
+			if pn > 0 {
+				se := fmt.Errorf("%w: 预期 %d 字节，但底层流仍有未读数据", ErrShortWrite, expected)
+				s.mu.Lock()
+				s.shortErr = se
+				s.mu.Unlock()
+				return 0, se
+			}
+			if perr != nil && perr != io.EOF {
+				return 0, perr
+			}
+			return 0, io.EOF
+		}
+		if int64(len(p)) > rem {
+			p = p[:rem]
+		}
+	}
+
+	n, err := r.Read(p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n > 0 {
+		s.written += int64(n)
+		if s.expected >= 0 && s.written > s.expected {
+			s.shortErr = fmt.Errorf("%w: 预期 %d 字节，实际超过 %d 字节", ErrShortWrite, s.expected, s.written)
+			return n, s.shortErr
+		}
+	}
+	if err == io.EOF && s.expected >= 0 && s.written != s.expected {
+		s.shortErr = fmt.Errorf("%w: 预期 %d 字节，实际 %d 字节", ErrShortWrite, s.expected, s.written)
+		return n, s.shortErr
+	}
+	return n, err
+}
+
+func (s *strictSizeReader) Written() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.written
+}
+
+func (s *strictSizeReader) ShortErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shortErr
+}
+
+// CheckExactEOF probes up to 1 extra byte from the underlying reader when expected >= 0
+// to catch overlong streams (and non-empty streams when expected == 0) that net/http
+// stops reading once Content-Length bytes have been consumed.
+func (s *strictSizeReader) CheckExactEOF() error {
+	s.mu.Lock()
+	if s.shortErr != nil {
+		err := s.shortErr
+		s.mu.Unlock()
+		return err
+	}
+	expected := s.expected
+	written := s.written
+	r := s.r
+	s.mu.Unlock()
+	if expected < 0 {
+		return nil
+	}
+	if written != expected {
+		err := fmt.Errorf("%w: 预期 %d 字节，实际 %d 字节", ErrShortWrite, expected, written)
+		s.mu.Lock()
+		s.shortErr = err
+		s.mu.Unlock()
+		return err
+	}
+	var probe [1]byte
+	n, err := r.Read(probe[:])
+	if n > 0 {
+		se := fmt.Errorf("%w: 预期 %d 字节，但底层流仍有未读数据", ErrShortWrite, expected)
+		s.mu.Lock()
+		s.shortErr = se
+		s.mu.Unlock()
+		return se
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+
+// IdentityRemover is an optional driver capability that binds deletion strictly to an
+// already-verified remote FileID, refusing to delete if the path was swapped concurrently.
+type IdentityRemover interface {
+	RemoveByID(ctx context.Context, relPath, expectedFileID string) error
+}
 
 // Entry represents a file or directory across any storage backend.
 type Entry struct {
@@ -35,6 +181,7 @@ type Entry struct {
 	MtimeNs   int64  `json:"mtimeNs"`
 	ThumbURL  string `json:"thumbUrl,omitempty"`
 	Hash      string `json:"hash,omitempty"`
+	HashAlg   string `json:"hashAlg,omitempty"`
 	S3KeyFlag string `json:"s3KeyFlag,omitempty"`
 	Kind      string `json:"kind"` // folder|video|sub|other
 }
@@ -407,10 +554,16 @@ func ValidateRemovePaths(relPaths []string) error {
 
 // SafeJoin resolves relPath safely inside rootDir and blocks both lexical and symlink traversal.
 func SafeJoin(rootDir, relPath string) (string, error) {
+	if strings.ContainsRune(relPath, '\x00') {
+		return "", fmt.Errorf("路径包含非法空字节，出于安全已拒绝访问：%s", relPath)
+	}
 	norm := strings.ReplaceAll(relPath, "\\", "/")
 	for _, seg := range strings.Split(norm, "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("路径超出存储根目录范围，出于安全已拒绝访问：%s", relPath)
+		}
+		if runtime.GOOS == "windows" && strings.Contains(seg, ":") {
+			return "", fmt.Errorf("路径包含非法冒号字符（疑似 Alternate Data Stream），已拒绝访问：%s", relPath)
 		}
 	}
 	absRoot, err := filepath.Abs(rootDir)
@@ -459,6 +612,11 @@ func SafeJoin(rootDir, relPath string) (string, error) {
 		probe = parent
 	}
 	return absFull, nil
+}
+
+// ResolvePathWithExistingAncestor resolves symlinks on target or its nearest existing ancestor.
+func ResolvePathWithExistingAncestor(absPath string) string {
+	return resolvePathWithExistingAncestor(absPath)
 }
 
 // resolvePathWithExistingAncestor resolves symlinks on target or its nearest existing ancestor

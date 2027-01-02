@@ -430,8 +430,14 @@ export function LogsView() {
 
     for (const c of cleanupQueue) {
       const due = isCleanupDue(c)
-      const tone: ToneLevel = due ? 'ok' : c.status === 'blocked' ? 'warn' : 'info'
-      const statusText = due ? '可清理' : c.status === 'ready' ? '待到期' : '已拦截'
+      const tone: ToneLevel = c.status === 'verifying' ? 'info'
+        : c.status === 'deleting' ? 'warn'
+          : c.status === 'blocked' ? 'warn'
+            : due ? 'ok' : 'info'
+      const statusText = c.status === 'verifying' ? '核验中'
+        : c.status === 'deleting' ? '删除中'
+          : c.status === 'blocked' ? '已拦截'
+            : due ? '可清理' : '待到期'
       const dueText = formatCleanupDue(c.due, c.dueAtIso)
       const details: UnifiedLogRow['details'] = [
         { label: '文件', value: c.file, mono: true },
@@ -790,7 +796,7 @@ export function LogsView() {
                         </div>
                       )}
 
-                      {row.cleanup && (
+                      {row.cleanup && row.cleanup.status !== 'deleting' && (
                         <div className="mt-3 flex justify-end">
                           <KButton
                             variant="ghost"
@@ -807,7 +813,7 @@ export function LogsView() {
                                 setCleanupQueue(p => p.filter(x => x.id !== cid))
                                 setCleanSel(p => { const n = new Set(p); n.delete(cid); return n })
                                 setExpandedKey(prev => (prev === row.key ? null : prev))
-                                toast('已忽略该待清理项')
+                                toast(row.cleanup?.status === 'verifying' ? '已请求取消核验并忽略该项' : '已忽略该待清理项')
                               } catch (e: any) {
                                 if (mountedRef.current) toast.error(e.message)
                               } finally {
@@ -818,7 +824,7 @@ export function LogsView() {
                               }
                             }}
                           >
-                            {dismissingIds.has(row.cleanup.id) ? '处理中...' : '忽略'}
+                            {dismissingIds.has(row.cleanup.id) ? '处理中...' : row.cleanup.status === 'verifying' ? '取消并忽略' : '忽略'}
                           </KButton>
                         </div>
                       )}

@@ -137,7 +137,7 @@ export function BackupSettingsPanel({
           <SettingsField
             label="管理密码"
             htmlFor="backup-admin-password"
-            action={(!hasAdminPass || adminPassDraft.trim() !== '') ? (
+            action={(!hasAdminPass || adminPassDraft !== '') ? (
               <button
                 type="button"
                 onClick={onAuthBlurSave}

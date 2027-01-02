@@ -343,6 +343,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 	seenNoIDNames := make(map[string]bool)
 	seenRawIDs := make(map[int64]bool)
 	seenRawNoID := make(map[string]bool)
+	rawFetched := 0
 	for page := 1; page <= maxPages; page++ {
 		if err := p.waitWebRate(ctx); err != nil {
 			return nil, err
@@ -423,6 +424,7 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 				MtimeNs:   storage.ParseAnyTimeNs(f.UpdateAt),
 				ThumbURL:  make123Thumb(f.DownloadURL, f.FileName),
 				Hash:      strings.ToLower(strings.TrimSpace(f.Etag)),
+				HashAlg:   func() string { if strings.TrimSpace(f.Etag) != "" { return "md5" }; return "" }(),
 				S3KeyFlag: f.S3KeyFlag,
 				Kind:      storage.DetectKind(f.FileName, isDir),
 			})
@@ -431,14 +433,25 @@ func (p *Driver) webListByParentID(ctx context.Context, parentID, fullPath, relP
 			if page > 1 && len(resp.Data.InfoList) > 0 {
 				return nil, fmt.Errorf("123 云盘第 %d 页返回全重复条目，为防漏项已中止扫描", page)
 			}
+			if resp.Data.Total > 0 && rawFetched < resp.Data.Total {
+				return nil, fmt.Errorf("123 云盘分页提前结束（已获取 %d/%d），为防漏项已中止扫描", rawFetched, resp.Data.Total)
+			}
 			break
 		}
+		// Accumulate ONLY newly discovered unique raw entries so partially overlapping pages never inflate Total checks.
+		rawFetched += rawNewCount
 		nxt := strings.TrimSpace(string(resp.Data.Next))
 		if len(resp.Data.InfoList) == 0 || nxt == "-1" {
+			if resp.Data.Total > 0 && rawFetched < resp.Data.Total {
+				return nil, fmt.Errorf("123 云盘分页提前结束（已获取 %d/%d），为防漏项已中止扫描", rawFetched, resp.Data.Total)
+			}
 			break
 		}
 		if nxt == "" || nxt == "0" {
-			if nextCursor != "0" || len(resp.Data.InfoList) < 100 || (resp.Data.Total > 0 && len(seenRawIDs)+len(seenRawNoID) >= resp.Data.Total) {
+			if resp.Data.Total > 0 && rawFetched < resp.Data.Total {
+				return nil, fmt.Errorf("123 云盘分页提前结束（已获取 %d/%d），为防漏项已中止扫描", rawFetched, resp.Data.Total)
+			}
+			if nextCursor != "0" || len(resp.Data.InfoList) < 100 || (resp.Data.Total > 0 && rawFetched >= resp.Data.Total) {
 				break
 			}
 		}

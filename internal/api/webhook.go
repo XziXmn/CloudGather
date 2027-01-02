@@ -43,6 +43,7 @@ type WebhookDispatcher struct {
 	refreshSem chan struct{}
 	syncSem    chan struct{}
 	runner     *engine.Runner
+	db         *store.DB
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	wg         sync.WaitGroup
@@ -58,6 +59,31 @@ func NewWebhookDispatcher(runner *engine.Runner) *WebhookDispatcher {
 		baseCtx:    ctx,
 		baseCancel: cancel,
 	}
+}
+
+func (d *WebhookDispatcher) SetDB(db *store.DB) {
+	d.mu.Lock()
+	d.db = db
+	d.mu.Unlock()
+}
+
+// CancelPipeline stops and discards all pending delayed/debounced timers for pipelineID.
+func (d *WebhookDispatcher) CancelPipeline(pipelineID string) int {
+	if strings.TrimSpace(pipelineID) == "" {
+		return 0
+	}
+	prefix := pipelineID + "|"
+	cancelled := 0
+	d.mu.Lock()
+	for k, t := range d.timers {
+		if strings.HasPrefix(k, prefix) {
+			t.Stop()
+			delete(d.timers, k)
+			cancelled++
+		}
+	}
+	d.mu.Unlock()
+	return cancelled
 }
 
 // IsStopped reports whether the dispatcher is shutting down.
@@ -237,10 +263,17 @@ func (d *WebhookDispatcher) Schedule(pipelineID, triggerSource, subpath string, 
 			return
 		}
 		delete(d.timers, key)
+		dbRef := d.db
 		d.wg.Add(1)
 		d.mu.Unlock()
 		defer d.wg.Done()
-		_, _ = d.runner.RunWithOverrides(context.Background(), pipelineID, triggerSource, normSub, false, false, overrides)
+		if _, err := d.runner.RunWithOverrides(context.Background(), pipelineID, triggerSource, normSub, false, false, overrides); err != nil {
+			msg := fmt.Sprintf("延迟 Webhook 触发失败：%s", engine.SanitizeErrForLog(err))
+			log.Printf("webhook timer run skipped/failed (%s): %s", pipelineID, msg)
+			if dbRef != nil {
+				_, _ = dbRef.AppendLog("", pipelineID, "Webhook", "warn", msg)
+			}
+		}
 	})
 	d.timers[key] = timer
 	d.mu.Unlock()

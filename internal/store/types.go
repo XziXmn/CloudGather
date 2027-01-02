@@ -245,19 +245,68 @@ type LiveLogLine struct {
 
 // CleanupItem is a delayed source cleanup candidate awaiting verification.
 type CleanupItem struct {
-	ID           int64  `json:"id"`
-	TaskID       string `json:"taskId"`
-	Task         string `json:"task"`
-	File         string `json:"file"`
-	TargetRef    string `json:"targetRef"`
-	ExpectedSize int64  `json:"expectedSize"`
-	ExpectedHash string `json:"expectedHash,omitempty"`
-	Size         string `json:"size"`
-	Due          string `json:"due"`
-	DueAtISO     string `json:"dueAtIso,omitempty"`
-	Status       string `json:"status"` // ready|blocked|deleted|dismissed
-	Reason       string `json:"reason"`
-	Origin       string `json:"origin"`
+	ID            int64  `json:"id"`
+	TaskID        string `json:"taskId"`
+	Task          string `json:"task"`
+	File          string `json:"file"`
+	TargetRef     string `json:"targetRef"`
+	ExpectedSize  int64  `json:"expectedSize"`
+	ExpectedHash  string `json:"expectedHash,omitempty"`
+	SourceFileID  string `json:"sourceFileId,omitempty"`
+	SourceSize    int64  `json:"sourceSize"`
+	SourceMtimeNs int64  `json:"sourceMtimeNs,omitempty"`
+	SourceHash    string `json:"sourceHash,omitempty"`
+	SourceHashAlg string `json:"sourceHashAlg,omitempty"`
+	TargetFileID  string `json:"targetFileId,omitempty"`
+	TargetHash    string `json:"targetHash,omitempty"`
+	TargetHashAlg string `json:"targetHashAlg,omitempty"`
+	MetaJSON      string `json:"metaJson,omitempty"`
+	Size          string `json:"size"`
+	Due           string `json:"due"`
+	DueAtISO      string `json:"dueAtIso,omitempty"`
+	Status        string `json:"status"` // ready|verifying|deleting|blocked|deleted|dismissed
+	Reason        string `json:"reason"`
+	Origin        string `json:"origin"`
+}
+
+// UpgradeReplacementRef identifies one newly landed replacement file for a subscription upgrade cleanup item.
+type UpgradeReplacementRef struct {
+	StorageID string `json:"storageId"`
+	Path      string `json:"path"`
+	FileID    string `json:"fileId,omitempty"`
+	Size      int64  `json:"size"`
+	Hash      string `json:"hash,omitempty"`
+	HashAlg   string `json:"hashAlg,omitempty"`
+	Episode   int    `json:"episode,omitempty"`
+}
+
+// UpgradeCleanupMeta stores multi-episode coverage and all replacement references for a replaced old file.
+type UpgradeCleanupMeta struct {
+	CoveredEpisodes []int                   `json:"coveredEpisodes,omitempty"`
+	ReplacementRefs []UpgradeReplacementRef `json:"replacementRefs,omitempty"`
+}
+
+// UpgradeDeletionInput captures both the old file identity snapshot and replacement target metadata.
+type UpgradeDeletionInput struct {
+	SubID           string
+	SubTitle        string
+	OldStorageID    string
+	OldPath         string
+	OldFileID       string
+	OldSize         int64 // -1 when unknown
+	OldMtimeNs      int64
+	OldHash         string
+	OldHashAlg      string
+	NewStorageID    string
+	NewPath         string
+	NewFileID       string
+	NewSize         int64 // -1 when unknown
+	NewHash         string
+	NewHashAlg      string
+	Reason          string
+	GraceHours      int
+	CoveredEpisodes []int
+	ReplacementRefs []UpgradeReplacementRef
 }
 
 // PluginField defines a dynamic schema-driven config field.
@@ -575,7 +624,7 @@ func DefaultSystemSettings() SystemSettings {
 		MaxStorages:              2,
 		MaxTasks:                 4,
 		HeartbeatGuard:           true,
-		GlobalCleanup:            true,
+		GlobalCleanup:            false,
 		ProxyURL:                 DefaultProxyURL,
 		StrmRootDir:              "/strm",
 		MediaExts:                []string{"mkv", "mp4", "mov", "avi", "ts", "m2ts", "iso", "flv", "wmv", "webm", "rmvb"},

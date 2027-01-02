@@ -13,9 +13,9 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// DefaultProxyURL is the default global outbound proxy configured for new installs
-// and one-time migration of legacy databases with an empty proxyUrl.
-const DefaultProxyURL = "http://192.168.31.233:7890"
+// DefaultProxyURL is empty by default so new installations start in direct connection mode
+// without routing traffic through any hardcoded private proxy address.
+const DefaultProxyURL = ""
 
 var (
 	proxyPrefixZeroNet    = netip.MustParsePrefix("0.0.0.0/8")
@@ -123,8 +123,27 @@ func ProxyFuncBypassLoopback(raw string) func(*http.Request) (*url.URL, error) {
 		return nil
 	}
 	return func(req *http.Request) (*url.URL, error) {
-		if req != nil && req.URL != nil && IsLoopbackHost(req.URL.Hostname()) {
-			return nil, nil
+		if req != nil && req.URL != nil {
+			h := req.URL.Hostname()
+			if IsBlockedProxyHost(h) {
+				return nil, fmt.Errorf("出于安全限制，禁止连接云元数据或保留地址：%s", h)
+			}
+			if IsLoopbackHost(h) {
+				return nil, nil
+			}
+			trimmed := strings.Trim(strings.TrimSuffix(strings.TrimSpace(h), "."), "[]")
+			if trimmed != "" && net.ParseIP(trimmed) == nil {
+				lctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+				ips, lerr := net.DefaultResolver.LookupIPAddr(lctx, trimmed)
+				cancel()
+				if lerr == nil {
+					for _, ip := range ips {
+						if IsBlockedProxyHost(ip.IP.String()) {
+							return nil, fmt.Errorf("出于安全限制，禁止连接云元数据或保留地址：%s", ip.IP.String())
+						}
+					}
+				}
+			}
 		}
 		return pu, nil
 	}
@@ -166,7 +185,7 @@ func isNonCanonicalNumericHost(h string) bool {
 }
 
 // IsBlockedProxyHost rejects cloud metadata and reserved/unspecified addresses as proxy endpoints,
-// while permitting LAN private IPs (e.g. 192.168.31.233, 10.x.x.x) and loopback (127.0.0.1).
+// while permitting LAN private IPs (e.g. 192.168.1.10, 10.x.x.x) and loopback (127.0.0.1).
 func IsBlockedProxyHost(host string) bool {
 	h := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(host, ".")), "[]"))
 	if h == "" || strings.Contains(h, "%") {
@@ -201,12 +220,67 @@ func IsBlockedProxyHost(host string) bool {
 	return false
 }
 
+// NewSafeDialContext returns a fail-closed DialContext that resolves all DNS IPs,
+// rejects cloud metadata/reserved hosts (and private/loopback hosts when allowPrivate is false),
+// and attempts dual-stack fallback across every resolved IP while preserving IPv6 zones.
+func NewSafeDialContext(allowPrivate bool) func(ctx context.Context, network, address string) (net.Conn, error) {
+	baseDial := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, serr := net.SplitHostPort(address)
+		if serr != nil {
+			return nil, fmt.Errorf("无效的目标地址：%s", address)
+		}
+		if IsBlockedProxyHost(host) {
+			return nil, fmt.Errorf("出于安全限制，禁止连接云元数据或保留地址：%s", host)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !allowPrivate && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+				return nil, fmt.Errorf("出于安全限制，禁止连接私网或回环地址：%s", host)
+			}
+			return baseDial.DialContext(ctx, network, address)
+		}
+		ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if lerr != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("域名解析失败：%s", host)
+		}
+		for _, ip := range ips {
+			s := ip.IP.String()
+			if IsBlockedProxyHost(s) {
+				return nil, fmt.Errorf("出于安全限制，禁止连接云元数据或保留地址：%s", s)
+			}
+			if !allowPrivate && (ip.IP.IsPrivate() || ip.IP.IsLoopback() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified()) {
+				return nil, fmt.Errorf("出于安全限制，禁止连接私网或回环地址：%s", s)
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			ipStr := ip.IP.String()
+			if ip.Zone != "" {
+				ipStr += "%" + ip.Zone
+			}
+			conn, derr := baseDial.DialContext(ctx, network, net.JoinHostPort(ipStr, port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
 // ApplyProxyToTransport configures tr to route non-loopback requests through proxyURL,
 // supporting http/https (via ProxyFuncBypassLoopback) as well as socks5/socks5h (via x/net/proxy).
+// Even when proxyURL is empty, a fail-closed safe DialContext is installed.
 func ApplyProxyToTransport(tr *http.Transport, proxyURL string) error {
+	safeDirect := NewSafeDialContext(true)
 	norm, err := ValidateProxyURL(proxyURL)
-	if err != nil || norm == "" {
+	if err != nil {
 		return err
+	}
+	if norm == "" {
+		tr.Proxy = nil
+		tr.DialContext = safeDirect
+		return nil
 	}
 	pu, err := url.Parse(norm)
 	if err != nil {
@@ -216,6 +290,7 @@ func ApplyProxyToTransport(tr *http.Transport, proxyURL string) error {
 	switch sc {
 	case "http", "https":
 		tr.Proxy = ProxyFuncBypassLoopback(norm)
+		tr.DialContext = safeDirect
 		return nil
 	case "socks5", "socks5h":
 		var auth *proxy.Auth
@@ -223,19 +298,33 @@ func ApplyProxyToTransport(tr *http.Transport, proxyURL string) error {
 			pw, _ := pu.User.Password()
 			auth = &proxy.Auth{User: pu.User.Username(), Password: pw}
 		}
-		directDial := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 		socksAddr := pu.Host
 		if pu.Port() == "" {
 			socksAddr = net.JoinHostPort(pu.Hostname(), "1080")
 		}
-		socksDialer, derr := proxy.SOCKS5("tcp", socksAddr, auth, directDial)
+		safeForward := &safeContextDialer{fn: safeDirect}
+		socksDialer, derr := proxy.SOCKS5("tcp", socksAddr, auth, safeForward)
 		if derr != nil {
 			return derr
 		}
 		tr.Proxy = nil
 		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			if host, _, serr := net.SplitHostPort(address); serr == nil && IsLoopbackHost(host) {
-				return directDial.DialContext(ctx, network, address)
+			if host, _, serr := net.SplitHostPort(address); serr == nil {
+				if IsBlockedProxyHost(host) {
+					return nil, fmt.Errorf("出于安全限制，禁止连接云元数据或保留地址：%s", host)
+				}
+				if IsLoopbackHost(host) {
+					return safeDirect(ctx, network, address)
+				}
+				if net.ParseIP(strings.Trim(host, "[]")) == nil {
+					if ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host); lerr == nil {
+						for _, ip := range ips {
+							if IsBlockedProxyHost(ip.IP.String()) {
+								return nil, fmt.Errorf("出于安全限制，禁止连接云元数据或保留地址：%s", ip.IP.String())
+							}
+						}
+					}
+				}
 			}
 			if cd, ok := socksDialer.(proxy.ContextDialer); ok {
 				return cd.DialContext(ctx, network, address)
@@ -246,4 +335,16 @@ func ApplyProxyToTransport(tr *http.Transport, proxyURL string) error {
 	default:
 		return fmt.Errorf("不支持的代理协议：%s", sc)
 	}
+}
+
+type safeContextDialer struct {
+	fn func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func (d *safeContextDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.fn(context.Background(), network, addr)
+}
+
+func (d *safeContextDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.fn(ctx, network, addr)
 }

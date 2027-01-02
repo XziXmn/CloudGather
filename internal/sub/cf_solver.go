@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/store"
@@ -178,6 +179,10 @@ func normalizeCFSolverURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+// allowLoopbackCFTargetForTest is strictly for in-package httptest.NewServer unit tests;
+// production always defaults to false and rejects loopback/private CF target URLs.
+var allowLoopbackCFTargetForTest atomic.Bool
+
 // SolveCloudflare calls a FlareSolverr/Byparr-compatible `/v1` endpoint to fetch targetURL.
 // The request to the local/LAN solver itself is always direct (bypasses system outbound proxy).
 func SolveCloudflare(ctx context.Context, solverURL, targetURL string, timeout time.Duration) (*CFSolution, error) {
@@ -187,6 +192,27 @@ func SolveCloudflare(ctx context.Context, solverURL, targetURL string, timeout t
 	}
 	if err := validateOutboundTargetURL(targetURL); err != nil {
 		return nil, fmt.Errorf("过盾目标地址非法：%w", err)
+	}
+	if tu, terr := url.Parse(targetURL); terr == nil && tu.Hostname() != "" {
+		host := tu.Hostname()
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.IsLoopback() && allowLoopbackCFTargetForTest.Load() {
+				// Allowed solely for in-package unit tests targeting httptest.NewServer.
+			} else if store.IsBlockedProxyHost(host) || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+				return nil, fmt.Errorf("过盾目标禁止使用内网、回环或云元数据地址：%s", host)
+			}
+		} else {
+			ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if lerr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("过盾目标域名解析失败：%s", host)
+			}
+			for _, ip := range ips {
+				s := ip.IP.String()
+				if store.IsBlockedProxyHost(s) || ip.IP.IsPrivate() || ip.IP.IsLoopback() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified() {
+					return nil, fmt.Errorf("过盾目标域名解析到内网、回环或云元数据地址：%s", s)
+				}
+			}
+		}
 	}
 	if timeout <= 0 {
 		timeout = 65 * time.Second

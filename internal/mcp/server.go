@@ -43,11 +43,14 @@ const (
 	defaultMCPRPCTimeout      = 60 * time.Second
 )
 
+// DefaultServerVersion is used when NewServer is constructed without an explicit SetVersion call.
+var DefaultServerVersion = "v0.1.0"
+
 func NewServer(reg *bus.Registry, db *store.DB) *Server {
 	return &Server{
 		bus:        reg,
 		db:         db,
-		version:    "v0.1.0",
+		version:    DefaultServerVersion,
 		httpSem:    make(chan struct{}, defaultMCPHTTPConcurrency),
 		authFails:  make(map[string][]time.Time),
 		rpcTimeout: defaultMCPRPCTimeout,
@@ -316,6 +319,7 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		return map[string]any{
 			"protocolVersion": "2025-03-26",
 			"serverInfo":      map[string]string{"name": "cirro", "version": s.version},
+			"instructions":    "首次操作 Cirro 前请优先读取 MCP 资源 cirro://skills/cirro-mcp（或 HTTP 免鉴权 GET /api/v2/mcp/skill 及 /api/v2/mcp/skill/bundle.zip），了解光鸭 1TB/月上传额度、元数据落本地推荐、批量重命名事务与 Workflow v2 编排规范。",
 			"capabilities": map[string]any{
 				"tools":     map[string]any{},
 				"resources": map[string]any{},
@@ -406,6 +410,10 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 				{"uri": "cirro://subscriptions/active", "name": "活跃订阅摘要", "description": "当前追更中、缺集告警与洗版升级订阅摘要（仅云盘三通道）"},
 				{"uri": "cirro://subscriptions/candidates", "name": "待裁决订阅候选", "description": "needs_ai_review / pending_approval 的待人工或 AI 裁决候选列表"},
 				{"uri": "cirro://ai/status", "name": "内置 AI 状态", "description": "内置 OpenAI 兼容 AI 服务配置状态（脱敏）、模型与插件场景开关"},
+				{"uri": "cirro://skills/cirro-mcp", "name": "Cirro MCP Skill 入口", "description": "给模型阅读的操作规范、六条铁律（含光鸭 1TB/月额度限制）与参考路由（Markdown）"},
+				{"uri": "cirro://skills/cirro-mcp/media-and-strm", "name": "影视入库与元数据参考", "description": "入库闭环、批量重命名、刮削/补全/汉化差异、NFO 白名单与 302 诊断（Markdown）"},
+				{"uri": "cirro://skills/cirro-mcp/cloud-and-workflows", "name": "云盘三通道与工作流参考", "description": "光鸭额度、转存/离线/秒传规范、Workflow v2 节点与挂件及异步排障（Markdown）"},
+				{"uri": "cirro://skills/cirro-mcp/subscriptions-and-ops", "name": "订阅追更与运维参考", "description": "订阅与候选裁决、TG/站点搜索、媒体库巡检、撤销清单与 HumanOnly 边界（Markdown）"},
 			},
 		}, nil
 	case "resources/read":
@@ -417,6 +425,14 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return nil, &rpcStatusError{code: -32602, msg: "invalid resource read params: " + err.Error()}
+		}
+		if md, ok, serr := SkillByURI(params.URI); ok {
+			if serr != nil {
+				return nil, &rpcStatusError{code: -32002, msg: serr.Error()}
+			}
+			return map[string]any{
+				"contents": []map[string]string{{"uri": params.URI, "mimeType": "text/markdown", "text": string(md)}},
+			}, nil
 		}
 		payload, err := s.readResource(params.URI)
 		if err != nil {
@@ -453,17 +469,18 @@ func (s *Server) dispatch(ctx context.Context, p bus.Principal, req rpcReq) (any
 			return nil, &rpcStatusError{code: -32602, msg: "invalid prompt params: " + err.Error()}
 		}
 		msg := ""
+		const skillPrefix = "操作前如尚未阅读规范，请先读取 cirro://skills/cirro-mcp 或调用 mcp_skill_get。"
 		switch params.Name {
 		case "diagnose_failed_runs":
-			msg = "请依次调用 runs_list、logs_list 和 storage_list，排查失败或离线任务的根因并给出最小修复方案。"
+			msg = skillPrefix + "请依次调用 runs_list、logs_list 和 storage_list，排查失败或离线任务的根因并给出最小修复方案。"
 		case "organize_messy_directory":
-			msg = "请先调用 fs_list 浏览目标目录，再调用 ai_identify_media（或自行识别）与 fs_identify 确认影片信息，最后调用 fs_rename_preview 展示前后对比，经确认后调用 fs_rename_apply；如需微调 NFO 可用 metadata_nfo_patch。"
+			msg = skillPrefix + "请先调用 fs_list 浏览目标目录，再调用 ai_identify_media（或自行识别）与 fs_identify 确认影片信息，最后调用 fs_rename_preview 展示前后对比，经确认后调用 fs_rename_apply；如需微调 NFO 可用 metadata_nfo_patch。"
 		case "audit_media_library":
-			msg = "请调用 library_audit 扫描本地媒体库并汇总缺集、重片、失效 STRM 链接与未识别项的整理建议。"
+			msg = skillPrefix + "请调用 library_audit 扫描本地媒体库并汇总缺集、重片、失效 STRM 链接与未识别项的整理建议。"
 		case "review_subscription_candidates":
-			msg = "请先读取 cirro://subscriptions/active 与 cirro://subscriptions/candidates，并调用 sub_rules_list 核对生效规则组；可调用 ai_review_candidate 参考内置 AI 裁决或由你直接调用 sub_approve_candidate / sub_reject_candidate（严格限定云盘三通道：分享转存/磁力离线/秒传，秒传未命中绝不实传）。"
+			msg = skillPrefix + "请先读取 cirro://subscriptions/active 与 cirro://subscriptions/candidates，并调用 sub_rules_list 核对生效规则组；可调用 ai_review_candidate 参考内置 AI 裁决或由你直接调用 sub_approve_candidate / sub_reject_candidate（严格限定云盘三通道：分享转存/磁力离线/秒传；订阅/AI 触发的秒传探测仅做零流量秒传，不回退实传）。"
 		case "scrape_and_localize_directory":
-			msg = "请先读取 cirro://ai/status 与调用 fs_list 浏览目标目录；可按需调用 metadata_scrape（刮削）/ metadata_complete（补缺）/ metadata_zh（汉化），或使用 metadata_nfo_read 读取单条 NFO、结合 fs_identify 与 ai_identify_media / ai_translate（或由你直接识别翻译），最后调用 metadata_nfo_patch 写回（支持一键撤销）。"
+			msg = skillPrefix + "请先读取 cirro://ai/status 与调用 fs_list 浏览目标目录；可按需调用 metadata_scrape（刮削）/ metadata_complete（补缺）/ metadata_zh（汉化），或使用 metadata_nfo_read 读取单条 NFO、结合 fs_identify 与 ai_identify_media / ai_translate（或由你直接识别翻译），最后调用 metadata_nfo_patch 写回（支持一键撤销）。"
 		default:
 			return nil, &rpcStatusError{code: -32602, msg: fmt.Sprintf("unknown prompt: %s", params.Name)}
 		}
@@ -826,7 +843,7 @@ func DefaultStdioPrincipal() bus.Principal {
 		ID:    "stdio-mcp",
 		Name:  "Stdio MCP",
 		Kind:  "ai",
-		Perms: []string{bus.PermRead, bus.PermRun, bus.PermConfig, bus.PermClean},
+		Perms: []string{bus.PermRead, bus.PermRun},
 	}
 }
 

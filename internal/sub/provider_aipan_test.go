@@ -78,6 +78,8 @@ func TestAipanProviderDirectPruningAndMagnets(t *testing.T) {
 }
 
 func TestAipanProviderCFSolverPreJSONAndPersist(t *testing.T) {
+	allowLoopbackCFTargetForTest.Store(true)
+	t.Cleanup(func() { allowLoopbackCFTargetForTest.Store(false) })
 	searchJSON := `{"movies":[{"id":"ap_cf1","title":"沙丘2","year":2024,"panKinds":["quark"],"magnetCount":1}],"total":1}`
 	magJSON := `{"items":[{"url":"magnet:?xt=urn:btih:1e4bc96c0f586bd445f2eba2604ab20d557de79c","name":"Dune 2 2160p","sizeLabel":"28.5GB","kind":"magnet"}]}`
 

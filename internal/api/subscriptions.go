@@ -124,6 +124,9 @@ func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 		}
 	}
 	if strings.TrimSpace(in.SecondaryStorageID) != "" {
+		if strings.TrimSpace(in.SecondaryStorageID) == strings.TrimSpace(in.PrimaryStorageID) {
+			return fmt.Errorf("备选云盘不能与主目标云盘相同")
+		}
 		st, gerr := s.DB.GetStorage(in.SecondaryStorageID, false)
 		if gerr != nil {
 			return fmt.Errorf("备用目标存储不存在：%s", in.SecondaryStorageID)
@@ -131,6 +134,9 @@ func (s *Server) validateSubscriptionInput(in *store.Subscription) error {
 		if strings.EqualFold(st.DriverType, "local") {
 			return fmt.Errorf("订阅备选目标仅支持云盘存储，不支持本地存储")
 		}
+	}
+	if in.RoutingPolicy == "mirror_both" && (strings.TrimSpace(in.SecondaryStorageID) == "" || strings.TrimSpace(in.SecondaryDstPath) == "") {
+		return fmt.Errorf("选择「双盘镜像」时必须同时配置备选云盘与备选路径")
 	}
 	return nil
 }

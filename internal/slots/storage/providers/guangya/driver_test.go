@@ -364,12 +364,12 @@ func TestGuangyaSMSQRAndOSSUpload(t *testing.T) {
 		t.Fatalf("expected authorized, got %+v err=%v", p2, err)
 	}
 
-	// 2. Quota new OpenList path + rapid hit zero upload + allow_upload=false guard + allow_upload=true OSS multipart
+	// 2. Quota new OpenList path + rapid hit zero upload + explicit allow_upload=false guard + default allow_upload=true OSS multipart
 	dGuard := New(storage.DriverConfig{
 		DriverType: "guangya",
 		Host:       srv.URL,
 		Token:      "tok",
-		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "account_base": srv.URL},
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "account_base": srv.URL, "allow_upload": false},
 	})
 	q, err := dGuard.GetQuota(context.Background())
 	if err != nil || q.TotalBytes != 20000 || q.FreeBytes != 16000 {
@@ -380,18 +380,18 @@ func TestGuangyaSMSQRAndOSSUpload(t *testing.T) {
 		t.Fatalf("rapid hit failed: %+v oss=%d err=%v", hit, ossPutCalls.Load(), err)
 	}
 	if _, err := dGuard.WriteStream(context.Background(), "/miss.mkv", 5, strings.NewReader("hello"), true); err == nil {
-		t.Fatalf("expected allow_upload=false to reject real OSS upload")
+		t.Fatalf("expected explicit allow_upload=false to reject real OSS upload")
 	}
 
-	dAllow := New(storage.DriverConfig{
+	dDefault := New(storage.DriverConfig{
 		DriverType: "guangya",
 		Host:       srv.URL,
 		Token:      "tok",
-		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "account_base": srv.URL, "allow_upload": true},
+		Extra:      map[string]any{"auth_mode": "api_full", "api_base": srv.URL, "account_base": srv.URL},
 	})
-	up, err := dAllow.WriteStream(context.Background(), "/miss.mkv", 5, strings.NewReader("hello"), true)
+	up, err := dDefault.WriteStream(context.Background(), "/miss.mkv", 5, strings.NewReader("hello"), true)
 	if err != nil || up.FileID != "gy_file_99" || ossPutCalls.Load() != 1 || ossCompleteCalls.Load() != 1 {
-		t.Fatalf("OSS multipart upload failed: entry=%+v put=%d comp=%d err=%v", up, ossPutCalls.Load(), ossCompleteCalls.Load(), err)
+		t.Fatalf("default allow_upload=true OSS multipart upload failed: entry=%+v put=%d comp=%d err=%v", up, ossPutCalls.Load(), ossCompleteCalls.Load(), err)
 	}
 }
 

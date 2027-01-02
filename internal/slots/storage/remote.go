@@ -3,6 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -10,9 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,36 +24,190 @@ import (
 	"github.com/XziXmn/CloudGather/v2/internal/store"
 )
 
-func httpClient(timeoutSec int) *http.Client {
+func validateDirectURLForOrigin(ctx context.Context, rawURL, originURL string, allowPrivate bool) error {
+	if allowPrivate {
+		return ValidateDirectURL(ctx, rawURL, true)
+	}
+	originHost, isDomain := isSelfHostedOriginHostname(originURL)
+	if isDomain {
+		if targetHost, _ := isSelfHostedOriginHostname(rawURL); targetHost != "" && targetHost == originHost {
+			return ValidateDirectURL(ctx, rawURL, true)
+		}
+	}
+	return ValidateDirectURL(ctx, rawURL, false)
+}
+
+func safeRedirectCheckFor(allowPrivate bool) func(req *http.Request, via []*http.Request) error {
+	return safeRedirectCheckForOrigin("", allowPrivate)
+}
+
+func safeRedirectCheckForOrigin(originURL string, allowPrivate bool) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("重定向次数超过安全上限（10 次）")
+		}
+		if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+			return errors.New("出于安全限制，拒绝从 HTTPS 降级重定向至 HTTP")
+		}
+		if err := validateDirectURLForOrigin(req.Context(), req.URL.String(), originURL, allowPrivate); err != nil {
+			return err
+		}
+		if len(via) > 0 && !sameOriginURL(via[0].URL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+		}
+		return nil
+	}
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func isSelfHostedOriginHostname(rawURL string) (host string, isNonLiteralHost bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(u.Hostname(), ".")), "[]"))
+	if h == "" || store.IsBlockedProxyHost(h) {
+		return "", false
+	}
+	if _, perr := netip.ParseAddr(h); perr == nil {
+		return h, false
+	}
+	return h, true
+}
+
+func newStorageSafeDialContext(originURL string, allowPrivate bool) func(ctx context.Context, network, address string) (net.Conn, error) {
+	originHost, isDomain := isSelfHostedOriginHostname(originURL)
+	if !isDomain || allowPrivate {
+		return store.NewSafeDialContext(allowPrivate)
+	}
+	// Admin-configured self-hosted DNS names (e.g. http://openlist:5244, http://nas.local:5005) may resolve
+	// to RFC1918 private IPs for THAT exact hostname only (never 169.254.0.0/16 or metadata/reserved IPs).
+	// Redirects to any other host remain strictly blocked from private/loopback targets.
+	selfDial := store.NewSafeDialContext(true)
+	publicDial := store.NewSafeDialContext(false)
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, serr := net.SplitHostPort(address)
+		if serr == nil {
+			norm := strings.ToLower(strings.Trim(strings.TrimSpace(strings.TrimSuffix(host, ".")), "[]"))
+			if norm == originHost {
+				return selfDial(ctx, network, address)
+			}
+		}
+		return publicDial(ctx, network, address)
+	}
+}
+
+func httpClientForOrigin(originURL string, timeoutSec int, allowPrivate bool) *http.Client {
 	if timeoutSec <= 0 {
 		timeoutSec = 30
 	}
-	return &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = newStorageSafeDialContext(originURL, allowPrivate)
+	return &http.Client{
+		Timeout:       time.Duration(timeoutSec) * time.Second,
+		Transport:     tr,
+		CheckRedirect: safeRedirectCheckForOrigin(originURL, allowPrivate),
+	}
+}
+
+func httpClient(timeoutSec int) *http.Client {
+	return httpClientFor(timeoutSec, false)
+}
+
+func httpClientFor(timeoutSec int, allowPrivate bool) *http.Client {
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = store.NewSafeDialContext(allowPrivate)
+	return &http.Client{
+		Timeout:       time.Duration(timeoutSec) * time.Second,
+		Transport:     tr,
+		CheckRedirect: safeRedirectCheckFor(allowPrivate),
+	}
+}
+
+type streamTrKey struct {
+	timeoutSec   int
+	allowPrivate bool
 }
 
 var (
 	streamTrMu    sync.Mutex
-	streamTrCache = make(map[int]*http.Transport)
+	streamTrCache = make(map[streamTrKey]*http.Transport)
 )
 
 // streamHTTPClient removes whole-request Client.Timeout while keeping native HTTP/2 enabled so
 // cloud CDN downloads are not aborted mid-body and work reliably with HTTP/2-capable edge nodes.
-// Transports are pooled by timeoutSec to avoid leaking idle connection pools per OpenDriver call.
-func streamHTTPClient(timeoutSec int) *http.Client {
+// Transports are pooled by (timeoutSec, allowPrivate) to prevent cross-policy SSRF reuse.
+func streamHTTPClientFor(timeoutSec int, allowPrivate bool) *http.Client {
 	if timeoutSec <= 0 {
 		timeoutSec = 30
 	}
+	key := streamTrKey{timeoutSec: timeoutSec, allowPrivate: allowPrivate}
 	streamTrMu.Lock()
-	tr, ok := streamTrCache[timeoutSec]
+	tr, ok := streamTrCache[key]
 	if !ok {
 		tr = http.DefaultTransport.(*http.Transport).Clone()
-		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.Proxy = nil
+		tr.DialContext = store.NewSafeDialContext(allowPrivate)
 		tr.TLSHandshakeTimeout = 15 * time.Second
 		tr.ResponseHeaderTimeout = time.Duration(timeoutSec) * time.Second
-		streamTrCache[timeoutSec] = tr
+		streamTrCache[key] = tr
 	}
 	streamTrMu.Unlock()
-	return &http.Client{Transport: tr}
+	return &http.Client{Transport: tr, CheckRedirect: safeRedirectCheckFor(allowPrivate)}
+}
+
+func streamHTTPClientForOrigin(originURL string, timeoutSec int, allowPrivate bool) *http.Client {
+	if _, isDomain := isSelfHostedOriginHostname(originURL); !isDomain || allowPrivate {
+		return streamHTTPClientFor(timeoutSec, allowPrivate)
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = newStorageSafeDialContext(originURL, allowPrivate)
+	tr.TLSHandshakeTimeout = 15 * time.Second
+	tr.ResponseHeaderTimeout = time.Duration(timeoutSec) * time.Second
+	return &http.Client{Transport: tr, CheckRedirect: safeRedirectCheckForOrigin(originURL, allowPrivate)}
+}
+
+func streamHTTPClient(timeoutSec int) *http.Client {
+	return streamHTTPClientFor(timeoutSec, false)
+}
+
+func isPrivateOrLoopbackHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if store.IsLoopbackHost(host) {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		// Strictly exclude 169.254.0.0/16 (IsLinkLocalUnicast) so cloud metadata endpoints are never allowed.
+		return addr.IsLoopback() || addr.IsPrivate()
+	}
+	return false
+}
+
+func randomTempName(prefix string) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return prefix + hex.EncodeToString(b[:]) + ".tmp"
 }
 
 // ValidateRemotePath rejects path traversal segments ("..") and optionally root paths.
@@ -130,15 +288,17 @@ func sanitizeNetErr(err error) error {
 }
 
 func NewOpenListDriver(cfg store.StorageConfig) *OpenListDriver {
+	base := strings.TrimRight(cfg.Host, "/")
+	allowPrivate := isPrivateOrLoopbackHost(base)
 	return &OpenListDriver{
-		base:         strings.TrimRight(cfg.Host, "/"),
+		base:         base,
 		username:     cfg.Username,
 		password:     cfg.Password,
 		token:        cfg.Token,
 		publicURL:    strings.TrimRight(cfg.PublicURL, "/"),
 		root:         cfg.RootPath,
-		client:       httpClient(cfg.TimeoutSec),
-		streamClient: streamHTTPClient(cfg.TimeoutSec),
+		client:       httpClientForOrigin(base, cfg.TimeoutSec, allowPrivate),
+		streamClient: streamHTTPClientForOrigin(base, cfg.TimeoutSec, allowPrivate),
 	}
 }
 
@@ -233,6 +393,10 @@ func waitBackoffCtx(ctx context.Context, d time.Duration) error {
 }
 
 func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any, out any) error {
+	return o.postJSONOpts(ctx, endpoint, body, out, true)
+}
+
+func (o *OpenListDriver) postJSONOpts(ctx context.Context, endpoint string, body any, out any, idempotent bool) error {
 	tok, err := o.getToken(ctx)
 	if err != nil {
 		return err
@@ -253,7 +417,7 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		}
 		resp, err := o.client.Do(req)
 		if err != nil {
-			if ctx.Err() == nil && retries < len(backoffs) {
+			if idempotent && ctx.Err() == nil && retries < len(backoffs) {
 				wait := backoffs[retries]
 				retries++
 				if werr := waitBackoffCtx(ctx, wait); werr != nil {
@@ -283,7 +447,7 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 			refreshed = true
 			continue
 		}
-		if (isTransientOpenListHTTP(resp.StatusCode) || (parsedProbe && isTransientOpenListBiz(probe.Code, probe.Message))) && retries < len(backoffs) {
+		if idempotent && (isTransientOpenListHTTP(resp.StatusCode) || (parsedProbe && isTransientOpenListBiz(probe.Code, probe.Message))) && retries < len(backoffs) {
 			wait := backoffs[retries]
 			retries++
 			if werr := waitBackoffCtx(ctx, wait); werr != nil {
@@ -297,12 +461,38 @@ func (o *OpenListDriver) postJSON(ctx context.Context, endpoint string, body any
 		if out != nil {
 			return json.Unmarshal(data, out)
 		}
-		// Even when out == nil (Mkdir/Rename/Move/Remove/RefreshDir), verify OpenList business code.
-		if parsedProbe && probe.Code != 0 && probe.Code != 200 {
-			return fmt.Errorf("OpenList 操作失败（错误码 %d）：%s", probe.Code, probe.Message)
+		if code, _, verr := validateOpenListJSONResponse(data); verr != nil {
+			if code == 401 {
+				o.mu.Lock()
+				if o.token == tok {
+					o.token = ""
+				}
+				o.mu.Unlock()
+			}
+			return verr
 		}
 		return nil
 	}
+}
+
+func validateOpenListJSONResponse(raw []byte) (int, string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return 0, "", errors.New("OpenList 返回空响应体")
+	}
+	var env struct {
+		Code    *int   `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return 0, "", errors.New("OpenList 返回非 JSON 响应（可能被网关或错误页拦截）")
+	}
+	if env.Code == nil {
+		return 0, "", errors.New("OpenList 响应缺少 code 状态字段")
+	}
+	if *env.Code != 200 {
+		return *env.Code, env.Message, fmt.Errorf("OpenList 操作失败（错误码 %d）：%s", *env.Code, env.Message)
+	}
+	return *env.Code, env.Message, nil
 }
 
 func (o *OpenListDriver) Ping(ctx context.Context) (int64, error) {
@@ -323,12 +513,13 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 			Data    struct {
 				Total   int `json:"total"`
 				Content []struct {
-					ID       string `json:"id"`
-					Name     string `json:"name"`
-					Size     int64  `json:"size"`
-					IsDir    bool   `json:"is_dir"`
-					Modified string `json:"modified"`
-					Thumb    string `json:"thumb"`
+					ID       string            `json:"id"`
+					Name     string            `json:"name"`
+					Size     int64             `json:"size"`
+					IsDir    bool              `json:"is_dir"`
+					Modified string            `json:"modified"`
+					Thumb    string            `json:"thumb"`
+					HashInfo map[string]string `json:"hash_info"`
 				} `json:"content"`
 			} `json:"data"`
 		}
@@ -336,10 +527,16 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 			return nil, err
 		}
 		if resp.Code != 200 {
+			if resp.Code == 404 || strings.Contains(strings.ToLower(resp.Message), "not found") {
+				return nil, fmt.Errorf("openlist list not found (code=%d): %w", resp.Code, os.ErrNotExist)
+			}
 			return nil, fmt.Errorf("openlist error %d: %s", resp.Code, resp.Message)
 		}
 		added := 0
 		for _, it := range resp.Data.Content {
+			if it.Name == "" || it.Name == "." || it.Name == ".." || strings.ContainsAny(it.Name, "/\\") {
+				continue
+			}
 			key := it.ID + "|" + it.Name + "|" + fmt.Sprintf("%t", it.IsDir)
 			if seenKeys[key] {
 				continue
@@ -347,6 +544,7 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 			seenKeys[key] = true
 			added++
 			child := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + it.Name)
+			hVal, hAlg := pickOpenListHash(it.HashInfo)
 			out = append(out, Entry{
 				ID:       "ol_" + it.Name,
 				FileID:   it.ID,
@@ -358,11 +556,22 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 				Mtime:    it.Modified,
 				MtimeNs:  parseAnyTimeNs(it.Modified),
 				ThumbURL: strings.TrimSpace(it.Thumb),
+				Hash:     hVal,
+				HashAlg:  hAlg,
 				Kind:     DetectKind(it.Name, it.IsDir),
 			})
 		}
-		if len(resp.Data.Content) == 0 || (page > 1 && added == 0) {
+		if len(resp.Data.Content) == 0 {
+			if resp.Data.Total > 0 && len(out) < resp.Data.Total {
+				return nil, fmt.Errorf("OpenList 目录分页提前结束（已获取 %d/%d），为防漏项已中止扫描", len(out), resp.Data.Total)
+			}
 			break
+		}
+		if page > 1 && added == 0 {
+			if resp.Data.Total > 0 && len(out) < resp.Data.Total {
+				return nil, fmt.Errorf("OpenList 目录分页重复停滞（已获取 %d/%d），为防漏项已中止扫描", len(out), resp.Data.Total)
+			}
+			return nil, errors.New("OpenList 目录分页返回重复条目，为防漏项已中止扫描")
 		}
 		if resp.Data.Total > 0 {
 			if len(out) >= resp.Data.Total {
@@ -379,7 +588,11 @@ func (o *OpenListDriver) List(ctx context.Context, relPath string) ([]Entry, err
 }
 
 func (o *OpenListDriver) Mkdir(ctx context.Context, relPath string) error {
-	return o.postJSON(ctx, "/api/fs/mkdir", map[string]any{"path": joinRemote(o.root, relPath)}, nil)
+	cleanRel, err := ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	return o.postJSON(ctx, "/api/fs/mkdir", map[string]any{"path": joinRemote(o.root, cleanRel)}, nil)
 }
 
 func (o *OpenListDriver) Rename(ctx context.Context, relPath, newName string) error {
@@ -390,7 +603,7 @@ func (o *OpenListDriver) Rename(ctx context.Context, relPath, newName string) er
 	if err != nil {
 		return err
 	}
-	return o.postJSON(ctx, "/api/fs/rename", map[string]any{"path": joinRemote(o.root, cleanRel), "name": newName}, nil)
+	return o.postJSONOpts(ctx, "/api/fs/rename", map[string]any{"path": joinRemote(o.root, cleanRel), "name": newName}, nil, false)
 }
 
 func (o *OpenListDriver) Move(ctx context.Context, srcRel, dstDirRel string) error {
@@ -405,11 +618,11 @@ func (o *OpenListDriver) Move(ctx context.Context, srcRel, dstDirRel string) err
 	if cleanDst == cleanSrc || strings.HasPrefix(cleanDst, cleanSrc+"/") {
 		return fmt.Errorf("不能将目录移动到自身或其子目录内")
 	}
-	return o.postJSON(ctx, "/api/fs/move", map[string]any{
+	return o.postJSONOpts(ctx, "/api/fs/move", map[string]any{
 		"src_dir": path.Dir(joinRemote(o.root, cleanSrc)),
 		"dst_dir": joinRemote(o.root, cleanDst),
 		"names":   []string{path.Base(cleanSrc)},
-	}, nil)
+	}, nil, false)
 }
 
 func (o *OpenListDriver) Remove(ctx context.Context, relPaths []string) error {
@@ -423,11 +636,38 @@ func (o *OpenListDriver) Remove(ctx context.Context, relPaths []string) error {
 		groups[dir] = append(groups[dir], path.Base(full))
 	}
 	for dir, names := range groups {
-		if err := o.postJSON(ctx, "/api/fs/remove", map[string]any{"dir": dir, "names": names}, nil); err != nil {
+		if err := o.postJSONOpts(ctx, "/api/fs/remove", map[string]any{"dir": dir, "names": names}, nil, false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func pickOpenListHash(hashInfo map[string]string) (string, string) {
+	if len(hashInfo) == 0 {
+		return "", ""
+	}
+	norm := make(map[string]string, len(hashInfo))
+	for k, v := range hashInfo {
+		tv := strings.TrimSpace(v)
+		if tv != "" {
+			norm[strings.ToLower(strings.TrimSpace(k))] = tv
+		}
+	}
+	for _, alg := range []string{"sha256", "sha1", "md5"} {
+		if v := norm[alg]; v != "" {
+			return v, alg
+		}
+	}
+	return "", ""
+}
+
+func cleanStrongETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+		return ""
+	}
+	return strings.Trim(s, `"`)
 }
 
 func (o *OpenListDriver) Stat(ctx context.Context, relPath string) (Entry, error) {
@@ -435,13 +675,14 @@ func (o *OpenListDriver) Stat(ctx context.Context, relPath string) (Entry, error
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
-			ID       string `json:"id"`
-			Name     string `json:"name"`
-			Size     int64  `json:"size"`
-			IsDir    bool   `json:"is_dir"`
-			Modified string `json:"modified"`
-			Thumb    string `json:"thumb"`
-			RawURL   string `json:"raw_url"`
+			ID       string            `json:"id"`
+			Name     string            `json:"name"`
+			Size     int64             `json:"size"`
+			IsDir    bool              `json:"is_dir"`
+			Modified string            `json:"modified"`
+			Thumb    string            `json:"thumb"`
+			RawURL   string            `json:"raw_url"`
+			HashInfo map[string]string `json:"hash_info"`
 		} `json:"data"`
 	}
 	if err := o.postJSON(ctx, "/api/fs/get", map[string]any{"path": joinRemote(o.root, relPath)}, &resp); err != nil {
@@ -453,6 +694,7 @@ func (o *OpenListDriver) Stat(ctx context.Context, relPath string) (Entry, error
 		}
 		return Entry{}, fmt.Errorf("openlist stat code %d: %s", resp.Code, resp.Message)
 	}
+	hVal, hAlg := pickOpenListHash(resp.Data.HashInfo)
 	return Entry{
 		FileID:   resp.Data.ID,
 		Name:     resp.Data.Name,
@@ -463,6 +705,8 @@ func (o *OpenListDriver) Stat(ctx context.Context, relPath string) (Entry, error
 		Mtime:    resp.Data.Modified,
 		MtimeNs:  parseAnyTimeNs(resp.Data.Modified),
 		ThumbURL: strings.TrimSpace(resp.Data.Thumb),
+		Hash:     hVal,
+		HashAlg:  hAlg,
 		Kind:     DetectKind(resp.Data.Name, resp.Data.IsDir),
 	}, nil
 }
@@ -502,7 +746,11 @@ func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadC
 		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", "Cirro/2.0 (SmartStrm-Compatible)")
-	resp, err := o.streamClient.Do(req)
+	client := &http.Client{
+		Transport:     o.streamClient.Transport,
+		CheckRedirect: safeRedirectCheckForOrigin(o.base, isPrivateOrLoopbackHost(o.base)),
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, sanitizeNetErr(err)
 	}
@@ -513,32 +761,92 @@ func (o *OpenListDriver) OpenRead(ctx context.Context, relPath string) (io.ReadC
 	return resp.Body, resp.ContentLength, nil
 }
 
+func matchesWritePrecondition(cur Entry, p WritePrecondition) bool {
+	if !p.ExpectTargetVersion {
+		return true
+	}
+	if p.ExpectedFileID != "" && cur.FileID != p.ExpectedFileID {
+		return false
+	}
+	if p.ExpectedSize >= 0 && cur.SizeByte != p.ExpectedSize {
+		return false
+	}
+	if p.ExpectedMtimeNs > 0 && cur.MtimeNs != p.ExpectedMtimeNs {
+		return false
+	}
+	if p.ExpectedHash != "" && !strings.EqualFold(cur.Hash, p.ExpectedHash) {
+		return false
+	}
+	return true
+}
+
 func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
-	if !overwrite {
-		if existing, err := o.Stat(ctx, relPath); err == nil {
-			return existing, nil
+	return o.WriteStreamConditional(ctx, relPath, size, r, overwrite, WritePrecondition{})
+}
+
+func (o *OpenListDriver) WriteStreamConditional(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool, precond WritePrecondition) (Entry, error) {
+	cleanRel, err := ValidateRemotePath(relPath, false)
+	if err != nil {
+		return Entry{}, err
+	}
+	existing, serr := o.Stat(ctx, cleanRel)
+	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return Entry{}, serr
+	}
+	targetExisted := serr == nil
+	if targetExisted {
+		if existing.IsDir {
+			return Entry{}, fmt.Errorf("目标路径是目录，拒绝覆盖写入：%s", cleanRel)
+		}
+		if !overwrite {
+			return existing, ErrAlreadyExists
+		}
+		if precond.ExpectTargetVersion && !matchesWritePrecondition(existing, precond) {
+			return existing, ErrPreconditionFailed
 		}
 	}
 	tok, err := o.getToken(ctx)
 	if err != nil {
 		return Entry{}, err
 	}
-	full := joinRemote(o.root, relPath)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, o.base+"/api/fs/put", r)
+	// Upload to a unique temp filename in the same directory so failed uploads
+	// NEVER delete or truncate a concurrent writer's or existing intact final file.
+	tmpName := randomTempName(".cirro-up-")
+	tmpRel := path.Clean(path.Join(path.Dir(cleanRel), tmpName))
+	tmpFull := joinRemote(o.root, tmpRel)
+	cleanupPath := func(p string) {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = o.Remove(cctx, []string{p})
+	}
+	cleanupTmp := func() { cleanupPath(tmpRel) }
+	sr := newStrictSizeReader(r, size)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, o.base+"/api/fs/put", sr)
 	if err != nil {
 		return Entry{}, err
 	}
-	req.ContentLength = size
-	req.Header.Set("File-Path", url.PathEscape(full))
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	req.Header.Set("File-Path", url.PathEscape(tmpFull))
 	if tok != "" {
 		req.Header.Set("Authorization", tok)
 	}
 	resp, err := o.streamClient.Do(req)
 	if err != nil {
+		cleanupTmp()
+		if se := sr.ShortErr(); se != nil {
+			return Entry{}, se
+		}
 		return Entry{}, sanitizeNetErr(err)
 	}
 	defer resp.Body.Close()
+	if se := sr.ShortErr(); se != nil {
+		cleanupTmp()
+		return Entry{}, se
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
+		cleanupTmp()
 		o.mu.Lock()
 		if o.token == tok {
 			o.token = ""
@@ -547,25 +855,165 @@ func (o *OpenListDriver) WriteStream(ctx context.Context, relPath string, size i
 		return Entry{}, fmt.Errorf("OpenList 令牌已失效（HTTP 401）")
 	}
 	if resp.StatusCode >= 400 {
+		cleanupTmp()
 		return Entry{}, fmt.Errorf("OpenList 上传失败（HTTP %d）", resp.StatusCode)
 	}
-	var bodyResp struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if rerr != nil {
+		cleanupTmp()
+		return Entry{}, fmt.Errorf("OpenList 读取上传响应失败：%w", rerr)
 	}
-	if raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096)); rerr == nil && len(raw) > 0 {
-		if json.Unmarshal(raw, &bodyResp) == nil && bodyResp.Code != 0 && bodyResp.Code != 200 {
-			if bodyResp.Code == 401 {
-				o.mu.Lock()
-				if o.token == tok {
-					o.token = ""
-				}
-				o.mu.Unlock()
+	if code, _, verr := validateOpenListJSONResponse(raw); verr != nil {
+		cleanupTmp()
+		if code == 401 {
+			o.mu.Lock()
+			if o.token == tok {
+				o.token = ""
 			}
-			return Entry{}, fmt.Errorf("OpenList 上传失败（错误码 %d）：%s", bodyResp.Code, bodyResp.Message)
+			o.mu.Unlock()
+		}
+		return Entry{}, verr
+	}
+	written := sr.Written()
+	if eerr := sr.CheckExactEOF(); eerr != nil {
+		cleanupTmp()
+		return Entry{}, eerr
+	}
+	// Step A: Verify uploaded temp object BEFORE touching any existing final target.
+	tmpSt, tmpErr := o.Stat(ctx, tmpRel)
+	if tmpErr != nil && !errors.Is(tmpErr, os.ErrNotExist) {
+		cleanupTmp()
+		return Entry{}, fmt.Errorf("OpenList 校验临时对象失败：%w", tmpErr)
+	}
+	if tmpErr == nil {
+		if tmpSt.IsDir || tmpSt.SizeByte != written {
+			cleanupTmp()
+			return Entry{}, fmt.Errorf("%w: OpenList 临时对象大小不符（预期 %d，实际 %d）", ErrShortWrite, written, tmpSt.SizeByte)
+		}
+		if precond.VerifyContent != nil {
+			if verr := precond.VerifyContent(tmpSt); verr != nil {
+				cleanupTmp()
+				return Entry{}, verr
+			}
 		}
 	}
-	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: size, Size: store.FormatBytes(size), Kind: DetectKind(path.Base(relPath), false)}, nil
+	// Step B: Re-verify target version right before backing up on conditional overwrites.
+	if precond.ExpectTargetVersion {
+		cur, cerr := o.Stat(ctx, cleanRel)
+		if cerr != nil {
+			cleanupTmp()
+			if errors.Is(cerr, os.ErrNotExist) && !targetExisted {
+				// Target still absent, proceed.
+			} else if errors.Is(cerr, os.ErrNotExist) {
+				return Entry{}, ErrPreconditionFailed
+			} else {
+				return Entry{}, fmt.Errorf("OpenList 条件覆盖复核目标状态失败：%w", cerr)
+			}
+		} else {
+			if !targetExisted || cur.IsDir || !matchesWritePrecondition(cur, precond) {
+				cleanupTmp()
+				return Entry{}, ErrPreconditionFailed
+			}
+		}
+	}
+	targetName := path.Base(cleanRel)
+	var finalSt Entry
+	haveFinalSt := false
+	if overwrite && targetExisted {
+		// Step C: Conservative 3-step replacement. NEVER delete backup until final object is verified intact.
+		bakName := randomTempName(".cirro-bak-")
+		bakRel := path.Clean(path.Join(path.Dir(cleanRel), bakName))
+		if berr := o.Rename(ctx, cleanRel, bakName); berr != nil {
+			cleanupTmp()
+			return Entry{}, fmt.Errorf("OpenList 覆盖前备份原文件失败：%w", berr)
+		}
+		restoreBackup := func() error {
+			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer rcancel()
+			return o.Rename(rctx, bakRel, targetName)
+		}
+		if rerr := o.Rename(ctx, tmpRel, targetName); rerr != nil {
+			if restErr := restoreBackup(); restErr != nil {
+				cleanupTmp()
+				return Entry{}, fmt.Errorf("OpenList 提交新文件失败且还原备份失败（备份保留于 %s）：%w", bakRel, rerr)
+			}
+			cleanupTmp()
+			return Entry{}, fmt.Errorf("OpenList 提交新文件失败（已还原原文件）：%w", rerr)
+		}
+		// Verify final path BEFORE deleting backup.
+		vSt, vErr := o.Stat(ctx, cleanRel)
+		var verifyErr error
+		if vErr != nil {
+			verifyErr = fmt.Errorf("OpenList 提交后核验最终文件失败：%w", vErr)
+		} else if vSt.IsDir || vSt.SizeByte != written {
+			verifyErr = fmt.Errorf("%w: OpenList 最终文件大小不符（预期 %d，实际 %d）", ErrShortWrite, written, vSt.SizeByte)
+		} else if precond.VerifyContent != nil {
+			verifyErr = precond.VerifyContent(vSt)
+		}
+		if verifyErr != nil {
+			// Move aside corrupted final file if present, then restore intact backup.
+			badRel := ""
+			if vErr == nil {
+				badName := randomTempName(".cirro-bad-")
+				badRel = path.Clean(path.Join(path.Dir(cleanRel), badName))
+				mctx, mcancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if merr := o.Rename(mctx, cleanRel, badName); merr != nil {
+					mcancel()
+					return Entry{}, fmt.Errorf("%w（旧备份保留于 %s，移走异常新文件失败：%v）", verifyErr, bakRel, merr)
+				}
+				mcancel()
+			}
+			if restErr := restoreBackup(); restErr != nil {
+				return Entry{}, fmt.Errorf("%w（旧备份保留于 %s，自动还原失败：%v）", verifyErr, bakRel, restErr)
+			}
+			if badRel != "" {
+				cleanupPath(badRel)
+			}
+			return Entry{}, fmt.Errorf("%w（已安全还原旧备份）", verifyErr)
+		}
+		finalSt = vSt
+		haveFinalSt = true
+		cleanupPath(bakRel)
+	} else {
+		if rerr := o.Rename(ctx, tmpRel, targetName); rerr != nil {
+			cleanupTmp()
+			msg := strings.ToLower(rerr.Error())
+			if !overwrite && (strings.Contains(msg, "exist") || strings.Contains(msg, "already") || strings.Contains(msg, "409") || strings.Contains(msg, "已存在")) {
+				ex, _ := o.Stat(ctx, cleanRel)
+				return ex, ErrAlreadyExists
+			}
+			return Entry{}, fmt.Errorf("OpenList 提交临时文件失败：%w", rerr)
+		}
+		vSt, vErr := o.Stat(ctx, cleanRel)
+		if vErr != nil {
+			return Entry{}, fmt.Errorf("OpenList 提交后核验最终文件失败：%w", vErr)
+		}
+		if vSt.IsDir || vSt.SizeByte != written {
+			return Entry{}, fmt.Errorf("%w: OpenList 最终文件大小不符（预期 %d，实际 %d）", ErrShortWrite, written, vSt.SizeByte)
+		}
+		if precond.VerifyContent != nil {
+			if verr := precond.VerifyContent(vSt); verr != nil {
+				return Entry{}, verr
+			}
+		}
+		finalSt = vSt
+		haveFinalSt = true
+	}
+	ent := Entry{Name: targetName, Path: cleanRel, SizeByte: written, Size: store.FormatBytes(written), Kind: DetectKind(targetName, false)}
+	if haveFinalSt && !finalSt.IsDir {
+		if finalSt.FileID != "" {
+			ent.FileID = finalSt.FileID
+		}
+		if finalSt.Hash != "" {
+			ent.Hash = finalSt.Hash
+			ent.HashAlg = finalSt.HashAlg
+		}
+		if finalSt.MtimeNs > 0 {
+			ent.Mtime = finalSt.Mtime
+			ent.MtimeNs = finalSt.MtimeNs
+		}
+	}
+	return ent, nil
 }
 
 func (o *OpenListDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
@@ -585,6 +1033,10 @@ func (o *OpenListDriver) ResolveDirectURL(ctx context.Context, relPath, fileID s
 		}
 		return "", 0, fmt.Errorf("openlist direct url unavailable (code=%d): %s", resp.Code, resp.Message)
 	}
+	allowLocal := isPrivateOrLoopbackHost(o.base)
+	if verr := validateDirectURLForOrigin(ctx, resp.Data.RawURL, o.base, allowLocal); verr != nil {
+		return "", 0, verr
+	}
 	return resp.Data.RawURL, 10 * time.Minute, nil
 }
 
@@ -596,9 +1048,10 @@ type WebDAVDriver struct {
 	user         string
 	pass         string
 	root         string
-	strmMode     string // proxy | direct
-	client       *http.Client
-	streamClient *http.Client
+	strmMode        string // proxy | direct
+	allowDirectAuth bool
+	client          *http.Client
+	streamClient    *http.Client
 }
 
 func NewWebDAVDriver(cfg store.StorageConfig) *WebDAVDriver {
@@ -611,15 +1064,28 @@ func NewWebDAVDriver(cfg store.StorageConfig) *WebDAVDriver {
 	if u, err := url.Parse(base); err == nil {
 		basePath = strings.TrimSuffix(u.Path, "/")
 	}
+	allowPrivate := isPrivateOrLoopbackHost(base)
 	return &WebDAVDriver{
-		base:         base,
-		basePath:     basePath,
-		user:         cfg.Username,
-		pass:         cfg.Password,
-		root:         cfg.RootPath,
-		strmMode:     mode,
-		client:       httpClient(cfg.TimeoutSec),
-		streamClient: streamHTTPClient(cfg.TimeoutSec),
+		base:            base,
+		basePath:        basePath,
+		user:            cfg.Username,
+		pass:            cfg.Password,
+		root:            cfg.RootPath,
+		strmMode:        mode,
+		allowDirectAuth: func() bool {
+			if cfg.Extra == nil {
+				return false
+			}
+			if v, ok := cfg.Extra["allow_direct_auth"].(bool); ok {
+				return v
+			}
+			if s, ok := cfg.Extra["allow_direct_auth"].(string); ok {
+				return strings.EqualFold(strings.TrimSpace(s), "true") || strings.TrimSpace(s) == "1"
+			}
+			return false
+		}(),
+		client:          httpClientForOrigin(base, cfg.TimeoutSec, allowPrivate),
+		streamClient:    streamHTTPClientForOrigin(base, cfg.TimeoutSec, allowPrivate),
 	}
 }
 
@@ -667,6 +1133,7 @@ type davProp struct {
 	DisplayName   string `xml:"displayname"`
 	ContentLength int64  `xml:"getcontentlength"`
 	LastModified  string `xml:"getlastmodified"`
+	ETag          string `xml:"getetag"`
 	ResourceType  struct {
 		Collection *struct{} `xml:"collection"`
 	} `xml:"resourcetype"`
@@ -698,6 +1165,9 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("WebDAV 目录不存在（HTTP 404）: %w", os.ErrNotExist)
+	}
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("WebDAV 读取目录失败（HTTP %d，请检查地址与账号密码）", resp.StatusCode)
 	}
@@ -706,7 +1176,8 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 	if baseFull == "" {
 		baseFull = "/"
 	}
-	dec := xml.NewDecoder(io.LimitReader(resp.Body, maxWebDAVXMLBytes))
+	lr := &io.LimitedReader{R: resp.Body, N: maxWebDAVXMLBytes + 1}
+	dec := xml.NewDecoder(lr)
 	sawMultistatus := false
 	for {
 		tok, err := dec.Token()
@@ -744,6 +1215,9 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 		if normHref == baseFull {
 			continue
 		}
+		if baseFull != "/" && !strings.HasPrefix(normHref, baseFull+"/") {
+			continue
+		}
 		chosen := chooseOKProp(r.Propstats)
 		if chosen == nil {
 			continue
@@ -762,6 +1236,14 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 			size = 0
 		}
 		child := path.Clean(strings.TrimSuffix(relPath, "/") + "/" + name)
+		if len(out) >= maxWebDAVListEntries {
+			return nil, fmt.Errorf("WebDAV 目录条目超过上限 %d，为防误删已中止扫描", maxWebDAVListEntries)
+		}
+		et := cleanStrongETag(chosen.ETag)
+		hAlg := ""
+		if et != "" {
+			hAlg = "etag"
+		}
 		out = append(out, Entry{
 			ID:       "wd_" + name,
 			Name:     name,
@@ -771,11 +1253,13 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 			Size:     store.FormatBytes(size),
 			Mtime:    chosen.LastModified,
 			MtimeNs:  parseAnyTimeNs(chosen.LastModified),
+			Hash:     et,
+			HashAlg:  hAlg,
 			Kind:     DetectKind(name, isDir),
 		})
-		if len(out) >= maxWebDAVListEntries {
-			return out, nil
-		}
+	}
+	if lr.N == 0 {
+		return nil, fmt.Errorf("WebDAV 响应超过大小上限 %d 字节，为防截断误删已中止扫描", maxWebDAVXMLBytes)
 	}
 	if !sawMultistatus {
 		return nil, fmt.Errorf("WebDAV 返回数据格式异常：缺少 multistatus 根节点")
@@ -784,7 +1268,11 @@ func (w *WebDAVDriver) List(ctx context.Context, relPath string) ([]Entry, error
 }
 
 func (w *WebDAVDriver) Mkdir(ctx context.Context, relPath string) error {
-	resp, err := w.do(ctx, "MKCOL", relPath, nil, nil)
+	cleanRel, err := ValidateRemotePath(relPath, false)
+	if err != nil {
+		return err
+	}
+	resp, err := w.do(ctx, "MKCOL", cleanRel, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -871,6 +1359,9 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 			return Entry{}, herr
 		}
 		defer hresp.Body.Close()
+		if hresp.StatusCode == http.StatusNotFound {
+			return Entry{}, fmt.Errorf("WebDAV 文件不存在（HTTP 404）: %w", os.ErrNotExist)
+		}
 		if hresp.StatusCode >= 400 {
 			return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败（HTTP %d）", hresp.StatusCode)
 		}
@@ -880,6 +1371,11 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 		}
 		mtime := hresp.Header.Get("Last-Modified")
 		name := path.Base(relPath)
+		et := cleanStrongETag(hresp.Header.Get("ETag"))
+		hAlg := ""
+		if et != "" {
+			hAlg = "etag"
+		}
 		return Entry{
 			Name:     name,
 			Path:     relPath,
@@ -888,10 +1384,15 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 			Size:     store.FormatBytes(size),
 			Mtime:    mtime,
 			MtimeNs:  parseAnyTimeNs(mtime),
+			Hash:     et,
+			HashAlg:  hAlg,
 			Kind:     DetectKind(name, false),
 		}, nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return Entry{}, fmt.Errorf("WebDAV 文件不存在（HTTP 404）: %w", os.ErrNotExist)
+	}
 	if resp.StatusCode >= 400 {
 		return Entry{}, fmt.Errorf("WebDAV 读取文件信息失败（HTTP %d）", resp.StatusCode)
 	}
@@ -926,6 +1427,11 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 		if size < 0 {
 			size = 0
 		}
+		et := cleanStrongETag(chosen.ETag)
+		hAlg := ""
+		if et != "" {
+			hAlg = "etag"
+		}
 		return Entry{
 			ID:       "wd_" + name,
 			Name:     name,
@@ -935,6 +1441,8 @@ func (w *WebDAVDriver) Stat(ctx context.Context, relPath string) (Entry, error) 
 			Size:     store.FormatBytes(size),
 			Mtime:    chosen.LastModified,
 			MtimeNs:  parseAnyTimeNs(chosen.LastModified),
+			Hash:     et,
+			HashAlg:  hAlg,
 			Kind:     DetectKind(name, isDir),
 		}, nil
 	}
@@ -963,9 +1471,20 @@ func (w *WebDAVDriver) doStream(ctx context.Context, method, rel string, body io
 }
 
 func (w *WebDAVDriver) OpenRead(ctx context.Context, relPath string) (io.ReadCloser, int64, error) {
-	resp, err := w.doStream(ctx, http.MethodGet, relPath, nil, -1, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, w.reqURL(relPath), nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, sanitizeNetErr(err)
+	}
+	if w.user != "" || w.pass != "" {
+		req.SetBasicAuth(w.user, w.pass)
+	}
+	client := &http.Client{
+		Transport:     w.streamClient.Transport,
+		CheckRedirect: safeRedirectCheckForOrigin(w.base, isPrivateOrLoopbackHost(w.base)),
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, sanitizeNetErr(err)
 	}
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
@@ -974,10 +1493,10 @@ func (w *WebDAVDriver) OpenRead(ctx context.Context, relPath string) (io.ReadClo
 	return resp.Body, resp.ContentLength, nil
 }
 
-func (w *WebDAVDriver) ensureParentDirs(ctx context.Context, relPath string) {
+func (w *WebDAVDriver) ensureParentDirs(ctx context.Context, relPath string) error {
 	dir := path.Clean(path.Dir(relPath))
 	if dir == "." || dir == "/" || dir == "" {
-		return
+		return nil
 	}
 	cur := ""
 	for _, seg := range strings.Split(strings.Trim(dir, "/"), "/") {
@@ -985,32 +1504,223 @@ func (w *WebDAVDriver) ensureParentDirs(ctx context.Context, relPath string) {
 			continue
 		}
 		cur += "/" + seg
-		_ = w.Mkdir(ctx, cur)
+		if err := w.Mkdir(ctx, cur); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func parseDAVStatusCode(raw string) int {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) < 2 {
+		return 0
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0
+	}
+	return code
+}
+
+func validateWebDAVMultiStatus(body []byte) error {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	responses := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("WebDAV 207 多状态响应解析失败：%w", err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || !strings.EqualFold(se.Name.Local, "response") {
+			continue
+		}
+		responses++
+		var resp struct {
+			Status   string `xml:"status"`
+			Propstat []struct {
+				Status string `xml:"status"`
+			} `xml:"propstat"`
+		}
+		if derr := dec.DecodeElement(&resp, &se); derr != nil {
+			return fmt.Errorf("WebDAV 207 多状态节点解析失败：%w", derr)
+		}
+		checked := false
+		if strings.TrimSpace(resp.Status) != "" {
+			checked = true
+			code := parseDAVStatusCode(resp.Status)
+			if code < 200 || code >= 300 {
+				return fmt.Errorf("WebDAV MOVE 部分失败（状态：%s）", strings.TrimSpace(resp.Status))
+			}
+		}
+		for _, ps := range resp.Propstat {
+			if strings.TrimSpace(ps.Status) == "" {
+				continue
+			}
+			checked = true
+			code := parseDAVStatusCode(ps.Status)
+			if code < 200 || code >= 300 {
+				return fmt.Errorf("WebDAV MOVE 属性失败（状态：%s）", strings.TrimSpace(ps.Status))
+			}
+		}
+		if !checked {
+			return errors.New("WebDAV 207 多状态响应缺少 status 字段")
+		}
+	}
+	if responses == 0 {
+		return errors.New("WebDAV 207 多状态响应缺少 response 节点")
+	}
+	return nil
 }
 
 func (w *WebDAVDriver) WriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (Entry, error) {
-	if !overwrite {
-		if existing, err := w.Stat(ctx, relPath); err == nil {
-			return existing, nil
-		}
-	}
-	w.ensureParentDirs(ctx, relPath)
-	resp, err := w.doStream(ctx, http.MethodPut, relPath, r, size, nil)
+	return w.WriteStreamConditional(ctx, relPath, size, r, overwrite, WritePrecondition{})
+}
+
+func (w *WebDAVDriver) WriteStreamConditional(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool, precond WritePrecondition) (Entry, error) {
+	cleanRel, err := ValidateRemotePath(relPath, false)
 	if err != nil {
 		return Entry{}, err
 	}
+	existing, serr := w.Stat(ctx, cleanRel)
+	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return Entry{}, serr
+	}
+	targetExisted := serr == nil
+	if targetExisted {
+		if existing.IsDir {
+			return Entry{}, fmt.Errorf("目标路径是目录，拒绝覆盖写入：%s", cleanRel)
+		}
+		if !overwrite {
+			return existing, ErrAlreadyExists
+		}
+		if precond.ExpectTargetVersion && !matchesWritePrecondition(existing, precond) {
+			return existing, ErrPreconditionFailed
+		}
+	}
+	if err := w.ensureParentDirs(ctx, cleanRel); err != nil {
+		return Entry{}, err
+	}
+	tmpRel := path.Clean(path.Join(path.Dir(cleanRel), randomTempName(".cirro-up-")))
+	cleanupTmp := func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = w.Remove(cctx, []string{tmpRel})
+	}
+	sr := newStrictSizeReader(r, size)
+	resp, err := w.doStream(ctx, http.MethodPut, tmpRel, sr, size, map[string]string{"If-None-Match": "*"})
+	if err != nil {
+		cleanupTmp()
+		if se := sr.ShortErr(); se != nil {
+			return Entry{}, se
+		}
+		return Entry{}, err
+	}
 	defer resp.Body.Close()
+	if se := sr.ShortErr(); se != nil {
+		cleanupTmp()
+		return Entry{}, se
+	}
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		// 412 with If-None-Match: * means temp object was NOT created by us -> NEVER DELETE it!
+		return Entry{}, fmt.Errorf("WebDAV 临时文件冲突（HTTP 412），已跳过删除他人对象")
+	}
 	if resp.StatusCode >= 400 {
+		// Any definite 4xx failure means server rejected creating the temp object; avoid blind DELETE.
+		if resp.StatusCode >= 500 {
+			cleanupTmp()
+		}
 		return Entry{}, fmt.Errorf("WebDAV 上传失败（HTTP %d）", resp.StatusCode)
 	}
-	return Entry{Name: path.Base(relPath), Path: relPath, SizeByte: size, Size: store.FormatBytes(size), Kind: DetectKind(path.Base(relPath), false)}, nil
+	written := sr.Written()
+	if eerr := sr.CheckExactEOF(); eerr != nil {
+		cleanupTmp()
+		return Entry{}, eerr
+	}
+	if precond.ExpectTargetVersion {
+		cur, cerr := w.Stat(ctx, cleanRel)
+		if cerr != nil {
+			cleanupTmp()
+			if errors.Is(cerr, os.ErrNotExist) && targetExisted {
+				return Entry{}, ErrPreconditionFailed
+			}
+			if !errors.Is(cerr, os.ErrNotExist) {
+				return Entry{}, fmt.Errorf("WebDAV 条件覆盖复核目标状态失败：%w", cerr)
+			}
+		} else if !targetExisted || cur.IsDir || !matchesWritePrecondition(cur, precond) {
+			cleanupTmp()
+			return Entry{}, ErrPreconditionFailed
+		}
+	}
+	ovHeader := "F"
+	if overwrite {
+		ovHeader = "T"
+	}
+	mvHdr := map[string]string{
+		"Destination": w.reqURL(cleanRel),
+		"Overwrite":   ovHeader,
+	}
+	if precond.ExpectTargetVersion && precond.ExpectedHash != "" {
+		mvHdr["If-Match"] = `"` + strings.Trim(precond.ExpectedHash, `"`) + `"`
+	}
+	mvResp, merr := w.do(ctx, "MOVE", tmpRel, nil, mvHdr)
+	if merr != nil {
+		// Do not assume MOVE failed on ambiguous transport error; only report error cleanly.
+		return Entry{}, fmt.Errorf("WebDAV 提交临时文件失败：%w", merr)
+	}
+	defer mvResp.Body.Close()
+	if !overwrite && mvResp.StatusCode == http.StatusPreconditionFailed {
+		cleanupTmp()
+		ex, _ := w.Stat(ctx, cleanRel)
+		return ex, ErrAlreadyExists
+	}
+	if mvResp.StatusCode == http.StatusMultiStatus {
+		rawMS, _ := io.ReadAll(io.LimitReader(mvResp.Body, 1<<20))
+		if merr := validateWebDAVMultiStatus(rawMS); merr != nil {
+			cleanupTmp()
+			return Entry{}, merr
+		}
+	} else if mvResp.StatusCode >= 400 {
+		cleanupTmp()
+		return Entry{}, fmt.Errorf("WebDAV 移动提交失败（HTTP %d）", mvResp.StatusCode)
+	} else if mvResp.StatusCode != http.StatusCreated && mvResp.StatusCode != http.StatusNoContent {
+		vSt, vErr := w.Stat(ctx, cleanRel)
+		if vErr != nil || vSt.IsDir || vSt.SizeByte != written {
+			return Entry{}, fmt.Errorf("WebDAV MOVE 返回非标准状态（HTTP %d）且无法确认目标落盘完整", mvResp.StatusCode)
+		}
+	}
+	et := cleanStrongETag(resp.Header.Get("ETag"))
+	hAlg := ""
+	if et != "" {
+		hAlg = "etag"
+	}
+	ent := Entry{
+		Name:     path.Base(cleanRel),
+		Path:     cleanRel,
+		SizeByte: written,
+		Size:     store.FormatBytes(written),
+		Hash:     et,
+		HashAlg:  hAlg,
+		Kind:     DetectKind(path.Base(cleanRel), false),
+	}
+	if precond.VerifyContent != nil {
+		if verr := precond.VerifyContent(ent); verr != nil {
+			return Entry{}, verr
+		}
+	}
+	return ent, nil
 }
 
 func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID string) (string, time.Duration, error) {
 	rawURL := w.reqURL(relPath)
 	if w.strmMode == "direct" {
-		if w.user != "" || w.pass != "" {
+		if verr := validateDirectURLForOrigin(ctx, rawURL, w.base, isPrivateOrLoopbackHost(w.base)); verr != nil {
+			return "", 0, fmt.Errorf("出于安全限制，WebDAV 拒绝不安全的直链地址：%w", verr)
+		}
+		if w.allowDirectAuth && (w.user != "" || w.pass != "") {
 			if u, err := url.Parse(rawURL); err == nil {
 				u.User = url.UserPassword(w.user, w.pass)
 				return u.String(), 15 * time.Minute, nil
@@ -1020,7 +1730,8 @@ func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 	}
 	// Proxy-resolve mode (SmartStrm v0.4.15): probe HEAD, then GET Range 0-0 without auto-following redirects.
 	probeClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: w.streamClient.Transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -1047,8 +1758,23 @@ func (w *WebDAVDriver) ResolveDirectURL(ctx context.Context, relPath, fileID str
 		loc := resp.Header.Get("Location")
 		lastStatus = resp.StatusCode
 		_ = resp.Body.Close()
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 && (strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://")) {
-			return loc, 10 * time.Minute, nil
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 && strings.TrimSpace(loc) != "" {
+			baseU, berr := url.Parse(rawURL)
+			if berr != nil {
+				return "", 0, fmt.Errorf("WebDAV 原始地址非法：%w", berr)
+			}
+			resolvedU, rerr := baseU.Parse(strings.TrimSpace(loc))
+			if rerr != nil {
+				return "", 0, fmt.Errorf("WebDAV 重定向地址非法：%w", rerr)
+			}
+			if strings.EqualFold(baseU.Scheme, "https") && strings.EqualFold(resolvedU.Scheme, "http") {
+				return "", 0, errors.New("出于安全限制，WebDAV 拒绝从 HTTPS 降级重定向至 HTTP")
+			}
+			resolvedStr := resolvedU.String()
+			if verr := validateDirectURLForOrigin(ctx, resolvedStr, w.base, isPrivateOrLoopbackHost(w.base)); verr != nil {
+				return "", 0, fmt.Errorf("出于安全限制，WebDAV 拒绝不安全的重定向地址：%w", verr)
+			}
+			return resolvedStr, 10 * time.Minute, nil
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return rawURL, 15 * time.Minute, nil

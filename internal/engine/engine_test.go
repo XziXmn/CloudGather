@@ -60,7 +60,7 @@ func TestComposableRunnerAndSafetyAndAuditor(t *testing.T) {
 		t.Fatalf("backup file missing: %v", err)
 	}
 	strmPath := filepath.Join(dstRoot, "strm", "Dune.2024.2160p.strm")
-	if raw, err := os.ReadFile(strmPath); err != nil || !strings.Contains(string(raw), "/play/id/s_mid/") {
+	if raw, err := os.ReadFile(strmPath); err != nil || !strings.Contains(string(raw), "/play/path/s_mid/") || !strings.Contains(string(raw), "exp=") || !strings.Contains(string(raw), "sig=") {
 		t.Fatalf("strm content invalid: %q err=%v", string(raw), err)
 	}
 	if _, err := os.Stat(filepath.Join(dstRoot, "strm", "Dune.2024.2160p.nfo")); err == nil {

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { IconCopy, IconPlus } from '@/components/icons/AppIcons'
+import { IconCopy, IconDownload, IconPlus } from '@/components/icons/AppIcons'
 import { useApp } from '@/data/store'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/utils'
@@ -90,6 +90,10 @@ export function McpSettingsPanel({
     const base = (mediaWarp.baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8086')).replace(/\/$/, '')
     return `${base}/mcp`
   })()
+
+  const mcpSkillBase = mcpHttpUrl.replace(/\/mcp$/, '')
+  const mcpSkillUrl = `${mcpSkillBase}/api/v2/mcp/skill`
+  const mcpSkillBundleUrl = `${mcpSkillBase}/api/v2/mcp/skill/bundle.zip`
 
   const mcpSnippet =
     mcpMode === 'stdio'
@@ -194,7 +198,28 @@ export function McpSettingsPanel({
         <pre className="overflow-x-auto rounded-xl border border-border bg-subtle p-4 font-mono text-[12px] leading-relaxed text-foreground/85">
           {mcpSnippet}
         </pre>
-        <div className="flex justify-end">
+        <div className="flex flex-wrap justify-end gap-2">
+          <KButton
+            variant="outline"
+            size="sm"
+            onClick={() => void copyText(mcpSkillUrl, '已复制 Skill 下载地址')}
+          >
+            <IconCopy className="h-3.5 w-3.5" /> 复制 Skill 地址
+          </KButton>
+          <KButton
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              const a = document.createElement('a')
+              a.href = mcpSkillBundleUrl
+              a.download = 'cirro-mcp-skill.zip'
+              document.body.appendChild(a)
+              a.click()
+              document.body.removeChild(a)
+            }}
+          >
+            <IconDownload className="h-3.5 w-3.5" /> 下载 Skill 包
+          </KButton>
           <KButton
             variant="primary"
             size="sm"

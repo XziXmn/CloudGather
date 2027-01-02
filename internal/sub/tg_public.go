@@ -227,36 +227,123 @@ func PollPublicChannels(ctx context.Context, db *store.DB, onMessage func(ctx co
 			break
 		}
 		polled++
-		chCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSec)*time.Second)
-		msgs, _, ferr := FetchPublicChannelMessages(chCtx, client, cfg.BaseURL, ch.ChatRef, "", "")
-		cancel()
+		lastID := parseMsgCursorID(ch.LastCursorISO)
 		nowISO := time.Now().UTC().Format(time.RFC3339)
+		resuming := strings.TrimSpace(ch.BackfillBeforeID) != "" && lastID > 0
+		startBefore := ""
+		pendingHigh := ch.BackfillHighID
+		if resuming {
+			startBefore = strings.TrimSpace(ch.BackfillBeforeID)
+		}
+		chCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSec)*time.Second)
+		msgs, nextBefore, ferr := FetchPublicChannelMessages(chCtx, client, cfg.BaseURL, ch.ChatRef, "", startBefore)
+		cancel()
 		if ferr != nil {
-			_ = db.UpdateTGChannelPollState(ch.ID, "", nowISO, store.SanitizeURLSecrets(ferr.Error()))
+			_ = db.UpdateTGChannelBackfillState(ch.ID, ch.BackfillBeforeID, ch.BackfillHighID, "", nowISO, store.SanitizeURLSecrets(ferr.Error()))
 			continue
 		}
+		seenMsgID := make(map[string]bool, len(msgs))
+		minPageID := int64(0)
 		var maxID int64
 		for _, m := range msgs {
-			if id := parseMsgCursorID(m.MsgID); id > maxID {
-				maxID = id
+			seenMsgID[m.MsgID] = true
+			if id := parseMsgCursorID(m.MsgID); id > 0 {
+				if minPageID == 0 || id < minPageID {
+					minPageID = id
+				}
+				if id > maxID {
+					maxID = id
+				}
 			}
 		}
-		lastID := parseMsgCursorID(ch.LastCursorISO)
+		if maxID > pendingHigh {
+			pendingHigh = maxID
+		}
+		backfillIncomplete := false
+		pageFetchErr := false
+		curBefore := nextBefore
+		// Backfill burst posts (up to 5 pages total per poll round) using persistent cursor continuation.
+		if lastID > 0 && len(msgs) > 0 && curBefore != "" && minPageID > lastID {
+			pagesFetched := 0
+			for page := 0; page < 4 && curBefore != "" && minPageID > lastID; page++ {
+				pCtx, pCancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSec)*time.Second)
+				more, nb, merr := FetchPublicChannelMessages(pCtx, client, cfg.BaseURL, ch.ChatRef, "", curBefore)
+				pCancel()
+				if merr != nil {
+					pageFetchErr = true
+					backfillIncomplete = true
+					break
+				}
+				if len(more) == 0 {
+					curBefore = ""
+					break
+				}
+				pagesFetched++
+				added := 0
+				for _, m := range more {
+					if seenMsgID[m.MsgID] {
+						continue
+					}
+					seenMsgID[m.MsgID] = true
+					msgs = append(msgs, m)
+					added++
+					if id := parseMsgCursorID(m.MsgID); id > 0 {
+						if minPageID == 0 || id < minPageID {
+							minPageID = id
+						}
+						if id > maxID {
+							maxID = id
+						}
+					}
+				}
+				if maxID > pendingHigh {
+					pendingHigh = maxID
+				}
+				if added == 0 || nb == curBefore {
+					curBefore = ""
+					break
+				}
+				curBefore = nb
+			}
+			if pagesFetched == 4 && curBefore != "" && minPageID > lastID {
+				backfillIncomplete = true
+			}
+		} else if resuming && minPageID > lastID && curBefore == "" {
+			// Reached oldest available page while resuming.
+			backfillIncomplete = false
+		}
+		directCandCount := 0
+		botRedirectCount := 0
+		for _, m := range msgs {
+			if len(ParseTGMessage(m.ChatRef, m.MsgID, m.Text)) > 0 {
+				directCandCount++
+			} else if strings.Contains(strings.ToLower(m.Text), "bot?start=") {
+				botRedirectCount++
+			}
+		}
+		const botRedirectHint = "该频道使用 Bot 跳转隐藏链接，暂不支持自动提取直链"
 		if lastID == 0 {
 			// First scan: only establish watermark so old history does not flood subscriptions.
 			cursor := ""
 			if maxID > 0 {
 				cursor = fmt.Sprintf("msg:%d", maxID)
 			}
-			_ = db.UpdateTGChannelPollState(ch.ID, cursor, nowISO, "")
+			hint := ""
+			if directCandCount == 0 && botRedirectCount > 0 {
+				hint = botRedirectHint
+			} else if directCandCount == 0 && ch.LastError == botRedirectHint {
+				hint = ch.LastError
+			}
+			_ = db.UpdateTGChannelBackfillState(ch.ID, "", 0, cursor, nowISO, hint)
 			continue
 		}
-		// Sort ascending so watermark only advances up to the highest contiguous succeeded post.
+		// Sort ascending so callbacks execute in chronological order.
 		sort.SliceStable(msgs, func(i, j int) bool {
 			return parseMsgCursorID(msgs[i].MsgID) < parseMsgCursorID(msgs[j].MsgID)
 		})
 		advancedCursor := lastID
 		firstErrMsg := ""
+		callbackFailed := false
 		for _, m := range msgs {
 			id := parseMsgCursorID(m.MsgID)
 			if id <= lastID {
@@ -272,7 +359,7 @@ func PollPublicChannels(ctx context.Context, db *store.DB, onMessage func(ctx co
 					}
 				}
 				if !hasAllowed {
-					if firstErrMsg == "" && id > advancedCursor {
+					if !backfillIncomplete && !resuming && firstErrMsg == "" && id > advancedCursor {
 						advancedCursor = id
 					}
 					continue
@@ -283,19 +370,53 @@ func PollPublicChannels(ctx context.Context, db *store.DB, onMessage func(ctx co
 					if firstErrMsg == "" {
 						firstErrMsg = store.SanitizeURLSecrets(merr.Error())
 					}
+					callbackFailed = true
 					break
 				}
 			}
 			newPosts++
-			if id > advancedCursor {
+			if !backfillIncomplete && !resuming && id > advancedCursor {
 				advancedCursor = id
 			}
 		}
+		nextBackfillBefore := ""
+		nextBackfillHigh := int64(0)
 		cursor := ""
-		if advancedCursor > lastID {
+		if callbackFailed || pageFetchErr {
+			// Callback failures and mid-batch fetch errors strictly take priority over backfillIncomplete:
+			// never advance backfill_before_id past unprocessed messages on the first round,
+			// and keep the existing continuation cursor intact while resuming.
+			if resuming {
+				nextBackfillBefore = ch.BackfillBeforeID
+				nextBackfillHigh = pendingHigh
+			} else if !pageFetchErr && !backfillIncomplete && advancedCursor > lastID {
+				cursor = fmt.Sprintf("msg:%d", advancedCursor)
+			}
+			if firstErrMsg == "" && pageFetchErr {
+				firstErrMsg = "突发翻页拉取失败，已保留原游标待下轮重试"
+			}
+		} else if backfillIncomplete {
+			nextBackfillBefore = curBefore
+			nextBackfillHigh = pendingHigh
+			if firstErrMsg == "" {
+				firstErrMsg = "突发翻页未达上次水位，已保存续翻游标待下轮自动补齐"
+			}
+		} else if resuming {
+			// Finished bridging back to lastID and all callbacks succeeded: commit high watermark atomically.
+			if pendingHigh > lastID {
+				cursor = fmt.Sprintf("msg:%d", pendingHigh)
+			}
+		} else if advancedCursor > lastID {
 			cursor = fmt.Sprintf("msg:%d", advancedCursor)
 		}
-		_ = db.UpdateTGChannelPollState(ch.ID, cursor, nowISO, firstErrMsg)
+		if firstErrMsg == "" {
+			if directCandCount == 0 && botRedirectCount > 0 {
+				firstErrMsg = botRedirectHint
+			} else if directCandCount == 0 && ch.LastError == botRedirectHint {
+				firstErrMsg = ch.LastError
+			}
+		}
+		_ = db.UpdateTGChannelBackfillState(ch.ID, nextBackfillBefore, nextBackfillHigh, cursor, nowISO, firstErrMsg)
 	}
 	return polled, newPosts, nil
 }

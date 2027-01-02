@@ -8,13 +8,13 @@ import (
 )
 
 func TestDefaultProxyAndValidateProxyURL(t *testing.T) {
-	if got := DefaultSystemSettings().ProxyURL; got != "http://192.168.31.233:7890" {
-		t.Fatalf("DefaultSystemSettings().ProxyURL = %q, want http://192.168.31.233:7890", got)
+	if got := DefaultSystemSettings().ProxyURL; got != "" {
+		t.Fatalf("DefaultSystemSettings().ProxyURL = %q, want empty string (direct mode)", got)
 	}
 	validCases := []string{
 		"",
 		"   ",
-		"http://192.168.31.233:7890",
+		"http://192.168.1.10:7890",
 		"https://user:pass@proxy.example.com:8443",
 		"socks5://127.0.0.1:1080",
 		"socks5h://u:p@10.0.0.2:1080",
@@ -26,7 +26,7 @@ func TestDefaultProxyAndValidateProxyURL(t *testing.T) {
 	}
 	invalidCases := []string{
 		"ftp://127.0.0.1:21",
-		"192.168.31.233:7890",
+		"192.168.1.10:7890",
 		"http://",
 		"http://bad host:7890",
 	}
@@ -38,7 +38,8 @@ func TestDefaultProxyAndValidateProxyURL(t *testing.T) {
 }
 
 func TestProxyFuncBypassLoopback(t *testing.T) {
-	fn := ProxyFuncBypassLoopback(DefaultProxyURL)
+	const testProxy = "http://192.168.1.10:7890"
+	fn := ProxyFuncBypassLoopback(testProxy)
 	if fn == nil {
 		t.Fatal("expected non-nil proxy func")
 	}
@@ -57,8 +58,8 @@ func TestProxyFuncBypassLoopback(t *testing.T) {
 	}
 	extURL, _ := url.Parse("https://api.themoviedb.org/3/search/tv")
 	got, err := fn(&http.Request{URL: extURL})
-	if err != nil || got == nil || got.String() != DefaultProxyURL {
-		t.Fatalf("expected external URL routed via %s, got proxy=%v err=%v", DefaultProxyURL, got, err)
+	if err != nil || got == nil || got.String() != testProxy {
+		t.Fatalf("expected external URL routed via %s, got proxy=%v err=%v", testProxy, got, err)
 	}
 }
 
@@ -94,24 +95,22 @@ func TestLegacyEmptyProxyOneTimeMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a legacy DB that has empty proxyUrl and no default_proxy_seeded marker.
 	sys, err := db.GetSystemSettings()
 	if err != nil {
+		_ = db.Close()
 		t.Fatal(err)
 	}
-	if sys.ProxyURL != DefaultProxyURL {
-		t.Fatalf("new DB expected default proxy %q, got %q", DefaultProxyURL, sys.ProxyURL)
+	if sys.ProxyURL != "" {
+		_ = db.Close()
+		t.Fatalf("new DB expected empty default proxy (direct mode), got %q", sys.ProxyURL)
 	}
-	sys.ProxyURL = ""
-	if err := db.SaveSystemSettings(sys); err != nil {
-		t.Fatal(err)
-	}
+	// Simulate a legacy DB that has empty proxyUrl and no default_proxy_seeded marker.
 	if _, err := db.sql.Exec(`DELETE FROM kv_config WHERE namespace='system' AND key='default_proxy_seeded'`); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
 
-	// Re-open: legacy empty proxyUrl must migrate once to DefaultProxyURL.
+	// Re-open: legacy empty proxyUrl MUST stay empty (no hardcoded LAN IP injection).
 	db2, err := Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -120,17 +119,17 @@ func TestLegacyEmptyProxyOneTimeMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sys2.ProxyURL != DefaultProxyURL {
-		t.Fatalf("legacy DB expected migrated proxy %q, got %q", DefaultProxyURL, sys2.ProxyURL)
+	if sys2.ProxyURL != "" {
+		t.Fatalf("legacy DB expected empty proxyUrl preserved, got %q", sys2.ProxyURL)
 	}
-	// Now user explicitly clears proxyUrl to use direct mode.
-	sys2.ProxyURL = ""
+	// User explicitly configures a proxy: reopening must preserve it verbatim.
+	const customProxy = "http://127.0.0.1:7890"
+	sys2.ProxyURL = customProxy
 	if err := db2.SaveSystemSettings(sys2); err != nil {
 		t.Fatal(err)
 	}
 	_ = db2.Close()
 
-	// Re-open again: explicit empty proxyUrl must remain empty and not be overwritten.
 	db3, err := Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -140,8 +139,8 @@ func TestLegacyEmptyProxyOneTimeMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sys3.ProxyURL != "" {
-		t.Fatalf("explicitly cleared proxyUrl was overwritten on reopen: %q", sys3.ProxyURL)
+	if sys3.ProxyURL != customProxy {
+		t.Fatalf("explicitly configured proxyUrl was altered on reopen: got %q want %q", sys3.ProxyURL, customProxy)
 	}
 }
 
@@ -154,7 +153,7 @@ func TestApplyProxyToTransportSocks5h(t *testing.T) {
 		t.Fatal("expected socks5h to clear tr.Proxy and install custom DialContext")
 	}
 	tr2 := http.DefaultTransport.(*http.Transport).Clone()
-	if err := ApplyProxyToTransport(tr2, DefaultProxyURL); err != nil {
+	if err := ApplyProxyToTransport(tr2, "http://192.168.1.10:7890"); err != nil {
 		t.Fatalf("ApplyProxyToTransport http failed: %v", err)
 	}
 	if tr2.Proxy == nil {

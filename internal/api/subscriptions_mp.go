@@ -340,6 +340,31 @@ func (s *Server) registerSubscriptionMPBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
+		ID: "sub.checkin_provider", Domain: "subscription", Summary: "对指定支持签到的资源站点执行一次每日签到（如 zy4k），幂等安全，当日已签到不会报错", Perm: bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["providerId"],"properties":{"providerId":{"type":"string","description":"资源站点标识，如 zy4k"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				ProviderID string `json:"providerId"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(in.ProviderID) == "" {
+				return nil, fmt.Errorf("providerId 不能为空")
+			}
+			if s.SubEngine == nil {
+				return nil, fmt.Errorf("订阅引擎尚未就绪")
+			}
+			res, err := s.SubEngine.CheckinProvider(ctx, in.ProviderID)
+			if err != nil {
+				return nil, err
+			}
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "站点签到", fmt.Sprintf("执行了「%s」每日签到：%s", in.ProviderID, res.Message), "sub.checkin_provider", nil)
+			return res, nil
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
 		ID: "sub.tmdb.episode_groups", Domain: "subscription", Summary: "查询指定 TMDB 剧集的可选剧集组清单", Perm: bus.PermRead,
 		InputSchema: json.RawMessage(`{"type":"object","required":["tmdbId"],"properties":{"tmdbId":{"type":"integer"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
@@ -1268,6 +1293,37 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 				"durationMs":  durMs,
 				"message":     "观影登录成功，已保存登录 Cookie",
 			})
+			return true
+		}
+		if len(parts) == 3 && parts[1] == "zy4k" && parts[2] == "login" {
+			if !requireMethod(w, r, http.MethodPost) {
+				return true
+			}
+			cookieCnt, durMs, err := s.SubEngine.LoginZy4k(r.Context())
+			if err != nil {
+				writeResult(w, nil, err)
+				return true
+			}
+			writeJSON(w, 200, map[string]any{
+				"ok":          true,
+				"hasCookie":   true,
+				"cookieCount": cookieCnt,
+				"durationMs":  durMs,
+				"message":     "臻影4K登录成功，已保存登录 Cookie",
+			})
+			return true
+		}
+		if len(parts) == 3 && parts[2] == "checkin" {
+			if !requireMethod(w, r, http.MethodPost) {
+				return true
+			}
+			res, err := s.SubEngine.CheckinProvider(r.Context(), parts[1])
+			if err != nil {
+				writeResult(w, nil, err)
+				return true
+			}
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "站点签到", fmt.Sprintf("执行了「%s」每日签到：%s", parts[1], res.Message), "sub.checkin_provider", nil)
+			writeJSON(w, 200, res)
 			return true
 		}
 		if len(parts) == 3 && parts[1] == "seedhub" && parts[2] == "solve-cf" {

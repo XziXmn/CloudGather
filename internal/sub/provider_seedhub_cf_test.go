@@ -11,6 +11,8 @@ import (
 )
 
 func TestSeedHubAutoSolveCFAndReuseCookie(t *testing.T) {
+	allowLoopbackCFTargetForTest.Store(true)
+	t.Cleanup(func() { allowLoopbackCFTargetForTest.Store(false) })
 	var solverCalls atomic.Int32
 	var directHits atomic.Int32
 

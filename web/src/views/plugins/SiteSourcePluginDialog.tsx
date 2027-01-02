@@ -26,6 +26,9 @@ function isSecretField(key: string): boolean {
 export interface SecretHints {
   hasPassword?: boolean
   hasCookie?: boolean
+  lastCheckinDate?: string
+  lastCheckinMsg?: string
+  lastCheckinBalance?: number
 }
 
 export function SiteSourcePluginDialog({
@@ -58,7 +61,9 @@ export function SiteSourcePluginDialog({
   const [savedSecretHints, setSavedSecretHints] = useState<SecretHints>({})
   const [saving, setSaving] = useState(false)
   const [loggingIn, setLoggingIn] = useState(false)
+  const [checkingIn, setCheckingIn] = useState(false)
   const [solvingCF, setSolvingCF] = useState(false)
+  const [checkinMeta, setCheckinMeta] = useState<{ date?: string; msg?: string; balance?: number }>({})
   const [testKw, setTestKw] = useState('')
   const [testing, setTesting] = useState(false)
   const [testErr, setTestErr] = useState('')
@@ -96,19 +101,33 @@ export function SiteSourcePluginDialog({
       hasPassword: Boolean(plugin.config?.hasPassword),
       hasCookie: Boolean(plugin.config?.hasCookie),
     })
+    setCheckinMeta({
+      date: typeof plugin.config?.lastCheckinDate === 'string' ? plugin.config.lastCheckinDate : undefined,
+      msg: typeof plugin.config?.lastCheckinMsg === 'string' ? plugin.config.lastCheckinMsg : undefined,
+      balance: typeof plugin.config?.lastCheckinBalance === 'number' ? plugin.config.lastCheckinBalance : undefined,
+    })
     setTestResults([])
     setTestMeta(null)
     setTestErr('')
     setTestKw('')
     setLoggingIn(false)
+    setCheckingIn(false)
     setSolvingCF(false)
   }, [open, plugin])
 
   if (!draft) return null
 
   const providerId = draft.id.replace(/^ext_src_/, '')
+  const isZy4k = draft.id === 'ext_src_zy4k'
+  const autoCheckinOn = Boolean(draft.fields.find(f => f.k === 'autoCheckin')?.val)
+  const autoUnlockOn = Boolean(draft.fields.find(f => f.k === 'autoUnlock')?.val)
   const boolFields = draft.fields.filter(f => f.type === 'bool')
-  const valueFields = draft.fields.filter(f => f.type !== 'bool')
+  const valueFields = draft.fields.filter(f => {
+    if (f.type === 'bool') return false
+    if (isZy4k && f.k === 'checkinTime' && !autoCheckinOn) return false
+    if (isZy4k && f.k === 'maxUnlockPoints' && !autoUnlockOn) return false
+    return true
+  })
 
   const isFieldSaved = (key: string): boolean => {
     if (key === 'password') return Boolean(savedSecretHints.hasPassword)
@@ -132,7 +151,13 @@ export function SiteSourcePluginDialog({
       case 'userAgent':
         return '可选：留空使用默认 UA；配置 Cookie 时建议与对应浏览器一致'
       case 'username':
-        return draft.id === 'ext_src_gying' ? '填写观影站账号用户名' : undefined
+        if (draft.id === 'ext_src_gying') return '填写观影站账号用户名'
+        if (draft.id === 'ext_src_zy4k') return '填写臻影4K账号用户名'
+        return undefined
+      case 'checkinTime':
+        return '08:30'
+      case 'maxUnlockPoints':
+        return '5'
       case 'proxyUrl':
         return '留空自动跟随全局代理'
       default:
@@ -283,17 +308,49 @@ export function SiteSourcePluginDialog({
     busyRef.current = true
     setLoggingIn(true)
     try {
-      const res = await api.loginGyingProvider()
+      const res = isZy4k ? await api.loginZy4kProvider() : await api.loginGyingProvider()
       if (!mountedRef.current) return
       const nextHints: SecretHints = { ...saved.nextHints, hasCookie: true }
       setSavedSecretHints(nextHints)
       onSaved(saved.enabled, saved.cleanedFields, nextHints)
-      toast.success(res.message || `观影登录成功（${res.durationMs} ms）`)
+      toast.success(res.message || `${draft.name}登录成功（${res.durationMs} ms）`)
     } catch (e: any) {
-      if (mountedRef.current) toast.error(e?.message || '观影登录失败')
+      if (mountedRef.current) toast.error(e?.message || `${draft.name}登录失败`)
     } finally {
       busyRef.current = false
       if (mountedRef.current) setLoggingIn(false)
+    }
+  }
+
+  const runCheckin = async () => {
+    if (busyRef.current) return
+    const saved = await persistDraft(false)
+    if (!saved.ok || !mountedRef.current) return
+    busyRef.current = true
+    setCheckingIn(true)
+    try {
+      const res = await api.checkinDiscoveryProvider(providerId)
+      if (!mountedRef.current) return
+      const today = new Date()
+      const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+      const nextBalance = res.totalPoints && res.totalPoints > 0 ? res.totalPoints : checkinMeta.balance
+      setCheckinMeta({
+        date: dateStr,
+        msg: res.message,
+        balance: nextBalance,
+      })
+      onSaved(saved.enabled, saved.cleanedFields, {
+        ...saved.nextHints,
+        lastCheckinDate: dateStr,
+        lastCheckinMsg: res.message,
+        ...(nextBalance !== undefined ? { lastCheckinBalance: nextBalance } : {}),
+      })
+      toast.success(res.message || `${draft.name}签到成功`)
+    } catch (e: any) {
+      if (mountedRef.current) toast.error(e?.message || `${draft.name}签到失败`)
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setCheckingIn(false)
     }
   }
 
@@ -360,7 +417,7 @@ export function SiteSourcePluginDialog({
     <KDialog
       open={open}
       onOpenChange={v => {
-        if (!v && (saving || loggingIn || solvingCF)) return
+        if (!v && (saving || loggingIn || checkingIn || solvingCF)) return
         onOpenChange(v)
       }}
       title={draft.name}
@@ -377,10 +434,10 @@ export function SiteSourcePluginDialog({
             <span>{draft.enabled ? '已启用' : '已停用'}</span>
           </div>
           <div className="flex items-center gap-2">
-            <KButton variant="outline" className="h-9 rounded-xl px-4" disabled={saving || testing || loggingIn || solvingCF} onClick={() => onOpenChange(false)}>
+            <KButton variant="outline" className="h-9 rounded-xl px-4" disabled={saving || testing || loggingIn || checkingIn || solvingCF} onClick={() => onOpenChange(false)}>
               取消
             </KButton>
-            <KButton variant="primary" className="h-9 rounded-xl px-5" disabled={saving || loggingIn || solvingCF} onClick={() => void persistDraft(true)}>
+            <KButton variant="primary" className="h-9 rounded-xl px-5" disabled={saving || loggingIn || checkingIn || solvingCF} onClick={() => void persistDraft(true)}>
               {saving ? '保存中...' : '保存配置'}
             </KButton>
           </div>
@@ -457,6 +514,42 @@ export function SiteSourcePluginDialog({
           </div>
         )}
 
+        {isZy4k && (() => {
+          const d = new Date()
+          const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+          const checkedToday = checkinMeta.date === today
+          const statusText = checkedToday
+            ? `今日已签到${checkinMeta.balance ? ` · 余额 ${checkinMeta.balance} 积分` : ''}`
+            : savedSecretHints.hasCookie
+              ? (checkinMeta.msg || '凭证有效，可手动或定时自动签到')
+              : '填写账密登录或粘贴 Cookie 后即可签到'
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-subtle/45 px-3.5 py-2.5">
+              <span className="text-[12px] text-muted-foreground tabular-nums">{statusText}</span>
+              <div className="flex items-center gap-2">
+                <KButton
+                  variant={savedSecretHints.hasCookie ? 'outline' : 'primary'}
+                  size="sm"
+                  className="h-8 shrink-0 rounded-lg px-3.5"
+                  disabled={loggingIn || checkingIn || saving || testing}
+                  onClick={() => void runLogin()}
+                >
+                  {loggingIn ? '登录中...' : savedSecretHints.hasCookie ? '重新登录' : '登录'}
+                </KButton>
+                <KButton
+                  variant="outline"
+                  size="sm"
+                  className="h-8 shrink-0 rounded-lg px-3.5"
+                  disabled={checkingIn || loggingIn || saving || testing}
+                  onClick={() => void runCheckin()}
+                >
+                  {checkingIn ? '签到中...' : '立即签到'}
+                </KButton>
+              </div>
+            </div>
+          )
+        })()}
+
         {(draft.id === 'ext_src_seedhub' || draft.id === 'ext_src_aipan') && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-subtle/45 px-3.5 py-2.5">
             <span className="text-[12px] text-muted-foreground">
@@ -489,10 +582,10 @@ export function SiteSourcePluginDialog({
                 setTestKw(e.target.value)
                 if (testErr) setTestErr('')
               }}
-              onKeyDown={e => { if (e.key === 'Enter' && !testing && !saving && !loggingIn && !solvingCF) void runTest() }}
+              onKeyDown={e => { if (e.key === 'Enter' && !testing && !saving && !loggingIn && !checkingIn && !solvingCF) void runTest() }}
               placeholder={`输入片名搜索「${draft.name}」资源...`}
             />
-            <KButton variant="outline" className="h-10 shrink-0 rounded-xl px-4" disabled={testing || saving || loggingIn || solvingCF} onClick={() => void runTest()}>
+            <KButton variant="outline" className="h-10 shrink-0 rounded-xl px-4" disabled={testing || saving || loggingIn || checkingIn || solvingCF} onClick={() => void runTest()}>
               <IconSearch className="h-3.5 w-3.5" /> {testing ? '搜索中...' : '搜索'}
             </KButton>
           </div>

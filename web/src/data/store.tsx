@@ -273,7 +273,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     maxStorages: 2,
     maxTasks: 4,
     heartbeatGuard: true,
-    globalCleanup: true,
+    globalCleanup: false,
     proxyUrl: DEFAULT_GLOBAL_PROXY_URL,
     strmRootDir: '/strm',
     mediaExts: ['mkv', 'mp4', 'mov', 'avi', 'ts', 'm2ts', 'iso', 'flv', 'wmv', 'webm', 'rmvb'],

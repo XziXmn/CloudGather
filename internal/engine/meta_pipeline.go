@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -606,6 +607,10 @@ func saveArtworkToTargets(
 	for _, base := range targets {
 		dst := base + ext
 		if _, werr := drv.WriteStream(ctx, dst, int64(len(data)), bytes.NewReader(data), overwrite); werr != nil {
+			if !overwrite && errors.Is(werr, storage.ErrAlreadyExists) {
+				markDirListing(cache, mu, dst)
+				continue
+			}
 			return saved, werr
 		}
 		markDirListing(cache, mu, dst)
@@ -942,11 +947,13 @@ func RunMetadataScrape(
 						xmlBytes, xerr := MarshalMovieNFO(meta)
 						if xerr != nil {
 							atomic.AddInt64(&mFailA, 1)
-						} else if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(xmlBytes)), bytes.NewReader(xmlBytes), !keepExisting); werr != nil {
+						} else if _, werr := dstDrv.WriteStream(ctx, nfoPath, int64(len(xmlBytes)), bytes.NewReader(xmlBytes), !keepExisting); werr != nil && !(keepExisting && errors.Is(werr, storage.ErrAlreadyExists)) {
 							atomic.AddInt64(&mFailA, 1)
-						} else {
+						} else if werr == nil {
 							markDirListing(dirCache, &dirMu, nfoPath)
 							didOK = true
+						} else {
+							markDirListing(dirCache, &dirMu, nfoPath)
 						}
 					}
 					if needPoster && meta.PosterURL != "" {
@@ -1044,6 +1051,8 @@ func RunMetadataScrape(
 					if _, werr := dstDrv.WriteStream(ctx, tvshowNFOPath, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
 						markDirListing(dirCache, &dirMu, tvshowNFOPath)
 						okCnt++
+					} else if keepExisting && errors.Is(werr, storage.ErrAlreadyExists) {
+						markDirListing(dirCache, &dirMu, tvshowNFOPath)
 					} else {
 						failCnt++
 					}
@@ -1421,6 +1430,8 @@ func RunMetadataScrape(
 							if _, werr := dstDrv.WriteStream(ctx, epNFO, int64(len(raw)), bytes.NewReader(raw), !keepExisting); werr == nil {
 								markDirListing(dirCache, &dirMu, epNFO)
 								didOK = true
+							} else if keepExisting && errors.Is(werr, storage.ErrAlreadyExists) {
+								markDirListing(dirCache, &dirMu, epNFO)
 							} else {
 								atomic.AddInt64(&failA, 1)
 							}

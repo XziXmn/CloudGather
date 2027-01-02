@@ -132,7 +132,7 @@ func SyncSubscriptionSchedule(ctx context.Context, db *store.DB, s store.Subscri
 	seasonNum := effectiveSeasonNum(s)
 	var info engine.ShowScheduleInfo
 	var err error
-	if s.MediaType == "movie" {
+	if isSingleVideoMediaType(s.MediaType) {
 		st := "upcoming"
 		airDate := ""
 		title := s.Title
@@ -380,7 +380,7 @@ func allTargetEpisodesVerified(s store.Subscription, eps []store.SubscriptionEpi
 			continue
 		}
 		targetCount++
-		if e.Status != "verified" {
+		if e.Status != "verified" || e.MissingStrikes > 0 {
 			return false
 		}
 		byNum[e.EpisodeNum] = e
@@ -388,7 +388,7 @@ func allTargetEpisodesVerified(s store.Subscription, eps []store.SubscriptionEpi
 	if s.TotalEpisode >= startEp {
 		for ep := startEp; ep <= s.TotalEpisode; ep++ {
 			row, ok := byNum[ep]
-			if !ok || row.Status != "verified" {
+			if !ok || row.Status != "verified" || row.MissingStrikes > 0 {
 				return false
 			}
 		}
@@ -409,7 +409,7 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 		if startEp <= 0 {
 			startEp = 1
 		}
-		canFinishUpgrade := s.MediaType == "movie" || showEnded || s.TotalEpisode >= startEp
+		canFinishUpgrade := isSingleVideoMediaType(s.MediaType) || showEnded
 		if s.AllowUpgrade && s.CurrentPriority >= 100 && canFinishUpgrade && allTargetEpisodesVerified(s, eps) {
 			return "COMPLETED", 0, time.Time{}, false
 		}
@@ -468,6 +468,20 @@ func ComputeNextCheck(s store.Subscription, eps []store.SubscriptionEpisode, now
 	}
 	if targetCount == 0 {
 		allVerified = false
+	}
+	// Any verified episode awaiting second-round missing confirmation MUST NOT report CAUGHT_UP/COMPLETED.
+	for _, e := range eps {
+		if e.SeasonNum > 0 && e.SeasonNum != season {
+			continue
+		}
+		if !inSubTargetRange(s, e.EpisodeNum) {
+			continue
+		}
+		if e.Status == "verified" && e.MissingStrikes > 0 {
+			hasMissing = true
+			allVerified = false
+			break
+		}
 	}
 
 	if hasMissing {

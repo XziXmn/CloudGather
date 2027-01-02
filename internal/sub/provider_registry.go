@@ -13,21 +13,24 @@ import (
 
 // ProviderDescriptor describes one pluggable resource discovery site (e.g. tg, gying, aipan, etc.).
 type ProviderDescriptor struct {
-	ID           string   `json:"id"`
-	PluginID     string   `json:"pluginId,omitempty"`
-	Name         string   `json:"name"`
-	Kinds        []string `json:"kinds"` // share_guangya|share_123|rapid|magnet
-	SupportsSubs bool     `json:"supportsSubs"`
-	MinIntervalS int      `json:"minIntervalS"`
+	ID              string   `json:"id"`
+	PluginID        string   `json:"pluginId,omitempty"`
+	Name            string   `json:"name"`
+	Kinds           []string `json:"kinds"` // share_guangya|share_123|rapid|magnet
+	SupportsSubs    bool     `json:"supportsSubs"`
+	SupportsCheckin bool     `json:"supportsCheckin,omitempty"`
+	MinIntervalS    int      `json:"minIntervalS"`
 }
 
 // ProviderStatus reports runtime descriptor + enabled flag + health + budget cooldown for one provider.
 type ProviderStatus struct {
-	Descriptor    ProviderDescriptor `json:"descriptor"`
-	Enabled       bool               `json:"enabled"`
-	Healthy       bool               `json:"healthy"`
-	Detail        string             `json:"detail,omitempty"`
-	CooldownUntil string             `json:"cooldownUntil,omitempty"`
+	Descriptor      ProviderDescriptor `json:"descriptor"`
+	Enabled         bool               `json:"enabled"`
+	Healthy         bool               `json:"healthy"`
+	Detail          string             `json:"detail,omitempty"`
+	CooldownUntil   string             `json:"cooldownUntil,omitempty"`
+	LastCheckinDate string             `json:"lastCheckinDate,omitempty"`
+	LastCheckinMsg  string             `json:"lastCheckinMsg,omitempty"`
 }
 
 type providerEntry struct {
@@ -266,6 +269,7 @@ func (r *ProviderRegistry) Providers() []SearchProvider {
 
 func (r *ProviderRegistry) Statuses(ctx context.Context) []ProviderStatus {
 	r.mu.RLock()
+	db := r.db
 	list := make([]providerEntry, 0, len(r.entries))
 	for _, e := range r.entries {
 		list = append(list, e)
@@ -274,18 +278,33 @@ func (r *ProviderRegistry) Statuses(ctx context.Context) []ProviderStatus {
 	sort.Slice(list, func(i, j int) bool {
 		return providerOrderRank(list[i].desc.ID) < providerOrderRank(list[j].desc.ID)
 	})
+	pluginCfgs := make(map[string]map[string]any)
+	if db != nil {
+		if plugs, err := db.ListPlugins(); err == nil {
+			for _, pl := range plugs {
+				pluginCfgs[pl.ID] = pl.Config
+			}
+		}
+	}
 	now := time.Now().UTC()
 	out := make([]ProviderStatus, 0, len(list))
 	for _, e := range list {
 		h := e.provider.Health(ctx)
 		enabled := !strings.Contains(h.Detail, "已在插件中停用")
-		out = append(out, ProviderStatus{
+		st := ProviderStatus{
 			Descriptor:    e.desc,
 			Enabled:       enabled,
 			Healthy:       h.Healthy,
 			Detail:        h.Detail,
 			CooldownUntil: r.budget.CooldownUntil(e.desc.ID, now),
-		})
+		}
+		if e.desc.SupportsCheckin && e.desc.PluginID != "" {
+			if cfg := pluginCfgs[e.desc.PluginID]; cfg != nil {
+				st.LastCheckinDate = strings.TrimSpace(cfgString(cfg["lastCheckinDate"]))
+				st.LastCheckinMsg = strings.TrimSpace(cfgString(cfg["lastCheckinMsg"]))
+			}
+		}
+		out = append(out, st)
 	}
 	return out
 }
@@ -296,12 +315,14 @@ func providerOrderRank(id string) string {
 		return "00_tg"
 	case "gying":
 		return "01_gying"
+	case "zy4k":
+		return "02_zy4k"
 	case "seedhub":
-		return "02_seedhub"
+		return "03_seedhub"
 	case "btbtlb":
-		return "03_btbtlb"
+		return "04_btbtlb"
 	case "nyaa":
-		return "04_nyaa"
+		return "05_nyaa"
 	default:
 		return "99_" + id
 	}

@@ -22,31 +22,32 @@ type BuiltinRuleSpec struct {
 
 // BuiltinRuleSpecs holds the 21 film/TV rule tokens (excluding PT-only FREE/GZ).
 var BuiltinRuleSpecs = []BuiltinRuleSpec{
-	{Name: "4K", Label: "4K", Category: "resolution", Description: "4K / 2160P / x260 / UHD", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:4k|2160p|x2160|uhd)(?:$|[^A-Za-z0-9])`)},
-	{Name: "1080P", Label: "1080P", Category: "resolution", Description: "1080P / 1080i / x1080", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:1080[pi]|x1080)(?:$|[^A-Za-z0-9])`)},
+	{Name: "4K", Label: "4K", Category: "resolution", Description: "4K / 2160P / HD4K / UHD", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:4k|2160p|hd4k|x2160|uhd|ultrahd)(?:$|[^A-Za-z0-9])`)},
+	{Name: "1080P", Label: "1080P", Category: "resolution", Description: "1080P / 1080i / FHD / x1080", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:1080[pi]|fhd|hd1080|x1080)(?:$|[^A-Za-z0-9])`)},
 	{Name: "720P", Label: "720P", Category: "resolution", Description: "720P / 720i / x720", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:720[pi]|x720)(?:$|[^A-Za-z0-9])`)},
 	{
-		Name: "BLU", Label: "蓝光原盘", Category: "source", Description: "BluRay 原盘 / BDMV / BD25-100（排除 REMUX/WEB/ENCODE）",
+		Name: "BLU", Label: "蓝光原盘", Category: "source", Description: "BluRay 原盘 / 4K原盘 / BDMV / ISO（排除 REMUX/WEB/ENCODE）",
 		include: regexp.MustCompile(`(?i)(\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b|\bBlu-?Ray\b.*\b(?:VC-?1|AVC|MPEG-?2)\b|\b(?:UHD|4K|2160p)\b.*\bBlu-?Ray\b.*\b(?:HEVC|H\.?265)\b|\bBlu-?Ray\b.*\b(?:UHD|4K|2160p)\b.*\b(?:HEVC|H\.?265)\b|\b(?:COMPLETE|FULL)\b.*\b(?:(?:UHD|4K|2160p)\b.*)?Blu-?Ray\b)`),
 		exclude: regexp.MustCompile(`(?i)(?:\bWEB-?DL\b|\bWEB-?RIP\b|\bHDTV(?:RIP)?\b|\bREMUX\b|\bBDRip\b|\bBRRip\b|\bHDRip\b|\bENCODE\b)`),
 	},
 	{Name: "REMUX", Label: "REMUX", Category: "source", Description: "无损封装 REMUX", include: regexp.MustCompile(`(?i)\bREMUX\b`)},
-	{Name: "BLURAY", Label: "BluRay", Category: "source", Description: "BluRay / Blu-Ray 压制或原盘", include: regexp.MustCompile(`(?i)Blu-?Ray`)},
+	{Name: "BLURAY", Label: "BluRay", Category: "source", Description: "BluRay / 蓝光 压制或原盘", include: regexp.MustCompile(`(?i)(?:Blu-?Ray|蓝光)`)},
 	{Name: "UHD", Label: "UHD", Category: "source", Description: "UHD / UltraHD", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:UHD|UltraHD)(?:$|[^A-Za-z0-9])`)},
-	{Name: "WEBDL", Label: "WEB-DL", Category: "source", Description: "WEB-DL / WEB-RIP", include: regexp.MustCompile(`(?i)WEB-?DL|WEB-?RIP`)},
+	{Name: "WEBDL", Label: "WEB-DL", Category: "source", Description: "WEB-DL / WEB-RIP / WEB-4K / WEB", include: regexp.MustCompile(`(?i)(?:WEB-?DL|WEB-?RIP|WEB-?4K|4K-?WEB|(?:^|[\s._\-\(\[【])WEB(?:$|[\s._\-\)\]】]))`)},
 	{Name: "HDTV", Label: "HDTV", Category: "source", Description: "HDTV 电视录制", include: regexp.MustCompile(`(?i)\bHDTV\b`)},
 	{Name: "H265", Label: "H.265", Category: "codec", Description: "H.265 / x265 / HEVC", include: regexp.MustCompile(`(?i)(?:[Hx]\.?265|HEVC)`)},
 	{Name: "H264", Label: "H.264", Category: "codec", Description: "H.264 / x264 / AVC", include: regexp.MustCompile(`(?i)(?:[Hx]\.?264|AVC)`)},
-	{Name: "DOLBY", Label: "杜比视界", Category: "effect", Description: "Dolby Vision / DoVi / DV / 杜比视界", include: regexp.MustCompile(`(?i)(?:Dolby[\s._-]+Vision|DOVI|(?:^|[\s._\-\(\[【])DV(?:$|[\s._\-\)\]】])|杜比视界)`)},
-	{Name: "ATMOS", Label: "全景声", Category: "effect", Description: "Dolby Atmos / 杜比全景声", include: regexp.MustCompile(`(?i)(?:Dolby[\s._+-]+Atmos|\bAtmos\b|杜比全景[声聲])`)},
-	{Name: "HDR", Label: "HDR", Category: "effect", Description: "HDR / HDR10 / HDR10+ / HDRVivid", include: regexp.MustCompile(`(?i)(?:(?:^|[\s._\-\(\[【])HDR(?:$|[\s._\-\)\]】])|HDR10\+?|HDRVivid)`)},
-	{Name: "SDR", Label: "SDR", Category: "effect", Description: "标准动态范围 SDR", include: regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])SDR(?:$|[\s._\-\)\]】])`)},
-	{Name: "60FPS", Label: "60FPS", Category: "effect", Description: "60fps / 60帧", include: regexp.MustCompile(`(?i)(?:60\s*fps|60\s*帧)`)},
+	{Name: "AV1", Label: "AV1", Category: "codec", Description: "AV1 编码", include: regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])AV1(?:$|[^A-Za-z0-9])`)},
+	{Name: "DOLBY", Label: "杜比视界", Category: "effect", Description: "Dolby Vision / DoVi / DV / 杜比视界", include: regexp.MustCompile(`(?i)(?:Dolby[\s._-]+Vision|DOVI|(?:^|[\s._\-\(\[【&+]|\p{Han})DV(?:$|[\s._\-\)\]】&+.])|杜比视界)`)},
+	{Name: "ATMOS", Label: "全景声", Category: "effect", Description: "Dolby Atmos / 全景声", include: regexp.MustCompile(`(?i)(?:Dolby[\s._+-]+Atmos|\bAtmos\b|(?:杜比)?全景[声聲])`)},
+	{Name: "HDR", Label: "HDR", Category: "effect", Description: "HDR / HDR10 / HDR10+ / HDRVivid / 菁彩 / 臻彩 / EDR / HLG", include: regexp.MustCompile(`(?i)(?:(?:^|[\s._\-\(\[【&+.]|\p{Han})(?:HDR|EDR|HLG)(?:$|[\s._\-\)\]】&+.])|HDR10\+?|HDRVivid|菁彩|臻彩)`)},
+	{Name: "SDR", Label: "SDR", Category: "effect", Description: "标准动态范围 SDR", include: regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【&+.]|\p{Han})SDR(?:$|[\s._\-\)\]】&+.])`)},
+	{Name: "60FPS", Label: "60FPS", Category: "effect", Description: "60fps / 60帧 / 120fps / 120帧", include: regexp.MustCompile(`(?i)(?:60\s*fps|60\s*帧(?:率)?|120\s*fps|120\s*帧(?:率)?)`)},
 	{Name: "3D", Label: "3D", Category: "effect", Description: "3D 立体片源", include: regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[【])3D(?:$|[\s._\-\)\]】])`)},
-	{Name: "CNSUB", Label: "中字", Category: "subtitle", Description: "中字 / 简繁 / 双语 / CHS / CHT（排除 2.4GB 误伤）", checkZhLang: true},
+	{Name: "CNSUB", Label: "中字", Category: "subtitle", Description: "中字 / 简繁 / 简英 / 简日 / 双语 / CHS / CHT（排除无字与 2.4GB）", checkZhLang: true},
 	{Name: "SPECSUB", Label: "特效字幕", Category: "subtitle", Description: "特效字幕 / 特效", include: regexp.MustCompile(`特效`)},
-	{Name: "CNVOI", Label: "国语", Category: "audio", Description: "国语 / 国配 / 国粤", include: regexp.MustCompile(`(?:[国國][语語](?:配音)?|[国國]配|国粤)`)},
-	{Name: "HKVOI", Label: "粤语", Category: "audio", Description: "粤语 / 粤配", include: regexp.MustCompile(`(?:粤语配音|粤语|粤配|国粤)`)},
+	{Name: "CNVOI", Label: "国语", Category: "audio", Description: "国语 / 国配 / 国粤 / 国英 / 国日 / 国韩 / 普通话 / 台配", include: regexp.MustCompile(`(?:[国國][语語](?:配音|音轨)?|[国國]配|国粤|国英|国日|国韩|国台|普通话|台配|沪语)`)},
+	{Name: "HKVOI", Label: "粤语", Category: "audio", Description: "粤语 / 粤配 / 国粤 / 粤英", include: regexp.MustCompile(`(?:粤语(?:配音|音轨)?|粤配|国粤|粤英)`)},
 }
 
 var builtinRuleMap = func() map[string]BuiltinRuleSpec {
@@ -58,12 +59,17 @@ var builtinRuleMap = func() map[string]BuiltinRuleSpec {
 }()
 
 var (
-	reStrongBLU  = regexp.MustCompile(`(?i)\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b`)
-	reBLUNonDisc = regexp.MustCompile(`(?i)(?:\b[XH]\.?264\b|\b[XH]\.?265\b)`)
+	reStrongBLU       = regexp.MustCompile(`(?i)\b(?:BD25|BD50|BD66|BD100|BDMV|MiniBD)\b`)
+	reCNBluDisc       = regexp.MustCompile(`(?i)(?:蓝光原盘|4K原盘|UHD原盘|(?:Blu-?Ray|UHD|UltraHD|2160p|1080p|原盘).*\.iso\b)`)
+	reMarketingBluCmp = regexp.MustCompile(`比.{0,12}(?:蓝光|原盘)`)
+	reBLUNonDisc      = regexp.MustCompile(`(?i)(?:\b[XH]\.?264\b|\b[XH]\.?265\b)`)
 )
 
 func matchBuiltin(spec BuiltinRuleSpec, title, origLang string) bool {
 	if spec.checkZhLang {
+		if HasExplicitNoSub(title) {
+			return false
+		}
 		if DetectChineseSub(title) {
 			return true
 		}
@@ -71,16 +77,21 @@ func matchBuiltin(spec BuiltinRuleSpec, title, origLang string) bool {
 		return ol == "zh" || ol == "cn" || strings.HasPrefix(ol, "zh-")
 	}
 	if spec.Name == "BLU" {
-		if reStrongBLU.MatchString(title) {
-			return spec.exclude == nil || !spec.exclude.MatchString(title)
+		cleaned := reMarketingBluCmp.ReplaceAllString(title, " ")
+		if reStrongBLU.MatchString(cleaned) || reCNBluDisc.MatchString(cleaned) {
+			return spec.exclude == nil || !spec.exclude.MatchString(cleaned)
 		}
-		if spec.include != nil && !spec.include.MatchString(title) {
+		if spec.include != nil && !spec.include.MatchString(cleaned) {
 			return false
 		}
-		if spec.exclude != nil && spec.exclude.MatchString(title) {
+		if spec.exclude != nil && spec.exclude.MatchString(cleaned) {
 			return false
 		}
-		return !reBLUNonDisc.MatchString(title)
+		return !reBLUNonDisc.MatchString(cleaned)
+	}
+	if spec.Name == "BLURAY" {
+		cleaned := reMarketingBluCmp.ReplaceAllString(title, " ")
+		return spec.include != nil && spec.include.MatchString(cleaned)
 	}
 	if spec.include != nil && !spec.include.MatchString(title) {
 		return false
@@ -631,7 +642,7 @@ func resolveBuiltinAlias(raw string) (BuiltinRuleSpec, bool) {
 		key = "BLURAY"
 	case "中字":
 		key = "CNSUB"
-	case "2160P", "UHD":
+	case "2160P":
 		key = "4K"
 	}
 	spec, ok := builtinRuleMap[key]

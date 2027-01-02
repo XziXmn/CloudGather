@@ -47,8 +47,10 @@ func NewStrmProtectionManagerForPipeline(targetDir, pipelineID string, threshold
 	if graceScans < 1 {
 		graceScans = 3
 	}
-	if maxDeleteRatio <= 0 || maxDeleteRatio > 1.0 {
+	if maxDeleteRatio < 0 {
 		maxDeleteRatio = 0.3
+	} else if maxDeleteRatio > 1.0 {
+		maxDeleteRatio = 1.0
 	}
 	stateName := defaultProtectionStateFile
 	if safeID := strings.TrimSpace(pipelineID); safeID != "" {
@@ -231,7 +233,7 @@ func (m *StrmProtectionManager) ProcessScoped(toDelete, present []string, totalE
 	}
 
 	overThreshold := len(toDelete) >= m.Threshold && m.Threshold > 0
-	overRatio := baseTotal > 0 && ratio > m.MaxDeleteRatio
+	overRatio := m.MaxDeleteRatio > 0 && baseTotal > 0 && ratio > m.MaxDeleteRatio
 	fullWipe := baseTotal > 0 && len(toDelete) >= baseTotal
 
 	if !overThreshold && !overRatio && !fullWipe {

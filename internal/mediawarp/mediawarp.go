@@ -112,6 +112,16 @@ type Service struct {
 	credMu    sync.RWMutex
 	credCache map[string]credCacheItem
 
+	globalEpoch   atomic.Uint64
+	epochMu       sync.RWMutex
+	storageEpochs map[string]uint64
+	redirEpoch    atomic.Uint64
+	credEpoch     atomic.Uint64
+	sfKeysMu      sync.Mutex
+	activeSFKeys  map[string]int
+	activeRedir   map[string]int
+	activeCacheSF map[string]int
+
 	defaultCacheDir string
 	imageCache      *TieredCache
 	subtitleCache   *TieredCache
@@ -416,18 +426,24 @@ func (s *Service) ConfigureCaches(mw store.MediaWarpSettings) {
 	}
 	s.imageCache.Configure(mw.ImageMemMaxMB, mw.ImageDiskEnabled, imgDir, mw.ImageDiskMaxMB)
 	s.subtitleCache.Configure(mw.SubtitleMemMaxMB, mw.SubtitleDiskEnabled, subDir, mw.SubtitleDiskMaxMB)
+	s.forgetActiveCacheSF("")
 }
 
 // ClearCache wipes image, subtitle, or all cached L1/L2 entries.
 func (s *Service) ClearCache(scope string) error {
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "image", "images":
-		return s.imageCache.Clear()
+		err := s.imageCache.Clear()
+		s.forgetActiveCacheSF("img|")
+		return err
 	case "subtitle", "subtitles", "sub":
-		return s.subtitleCache.Clear()
+		err := s.subtitleCache.Clear()
+		s.forgetActiveCacheSF("sub|")
+		return err
 	case "", "all":
 		err1 := s.imageCache.Clear()
 		err2 := s.subtitleCache.Clear()
+		s.forgetActiveCacheSF("")
 		if err1 != nil {
 			return err1
 		}
@@ -962,10 +978,92 @@ func (s *Service) HandlePlay(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, finalTarget, http.StatusFound)
 }
 
+func (s *Service) currentStorageEpoch(storageID string) uint64 {
+	s.epochMu.RLock()
+	ep := s.storageEpochs[storageID]
+	s.epochMu.RUnlock()
+	return ep
+}
+
+func (s *Service) trackSFKey(key string) func() {
+	s.sfKeysMu.Lock()
+	if s.activeSFKeys == nil {
+		s.activeSFKeys = make(map[string]int)
+	}
+	s.activeSFKeys[key]++
+	s.sfKeysMu.Unlock()
+	return func() {
+		s.sfKeysMu.Lock()
+		if s.activeSFKeys[key] <= 1 {
+			delete(s.activeSFKeys, key)
+		} else {
+			s.activeSFKeys[key]--
+		}
+		s.sfKeysMu.Unlock()
+	}
+}
+
+func (s *Service) trackRedirKey(key string) func() {
+	s.sfKeysMu.Lock()
+	if s.activeRedir == nil {
+		s.activeRedir = make(map[string]int)
+	}
+	s.activeRedir[key]++
+	s.sfKeysMu.Unlock()
+	return func() {
+		s.sfKeysMu.Lock()
+		if s.activeRedir[key] <= 1 {
+			delete(s.activeRedir, key)
+		} else {
+			s.activeRedir[key]--
+		}
+		s.sfKeysMu.Unlock()
+	}
+}
+
+func (s *Service) trackCacheSFKey(key string) func() {
+	s.sfKeysMu.Lock()
+	if s.activeCacheSF == nil {
+		s.activeCacheSF = make(map[string]int)
+	}
+	s.activeCacheSF[key]++
+	s.sfKeysMu.Unlock()
+	return func() {
+		s.sfKeysMu.Lock()
+		if s.activeCacheSF[key] <= 1 {
+			delete(s.activeCacheSF, key)
+		} else {
+			s.activeCacheSF[key]--
+		}
+		s.sfKeysMu.Unlock()
+	}
+}
+
+func (s *Service) forgetActiveCacheSF(prefix string) {
+	s.sfKeysMu.Lock()
+	for k := range s.activeCacheSF {
+		if prefix == "" || strings.HasPrefix(k, prefix) {
+			s.cacheSF.Forget(k)
+		}
+	}
+	s.sfKeysMu.Unlock()
+}
+
 // InvalidateStorage clears cached direct links and final redirect cache belonging to a storage ID.
 // When storageID is empty, all direct links, final redirects, and upstream credential caches are cleared.
 func (s *Service) InvalidateStorage(storageID string) {
 	if storageID == "" {
+		s.globalEpoch.Add(1)
+		s.redirEpoch.Add(1)
+		s.credEpoch.Add(1)
+		s.sfKeysMu.Lock()
+		for k := range s.activeSFKeys {
+			s.sf.Forget(k)
+		}
+		for k := range s.activeRedir {
+			s.redirSF.Forget(k)
+		}
+		s.sfKeysMu.Unlock()
 		s.cacheMu.Lock()
 		s.cache = make(map[string]cacheItem)
 		s.cacheMu.Unlock()
@@ -986,6 +1084,23 @@ func (s *Service) InvalidateStorage(storageID string) {
 		return
 	}
 	prefix := storageID + "\x00"
+	s.epochMu.Lock()
+	if s.storageEpochs == nil {
+		s.storageEpochs = make(map[string]uint64)
+	}
+	s.storageEpochs[storageID]++
+	s.epochMu.Unlock()
+	s.redirEpoch.Add(1)
+	s.sfKeysMu.Lock()
+	for k := range s.activeSFKeys {
+		if strings.HasPrefix(k, prefix) {
+			s.sf.Forget(k)
+		}
+	}
+	for k := range s.activeRedir {
+		s.redirSF.Forget(k)
+	}
+	s.sfKeysMu.Unlock()
 	s.cacheMu.Lock()
 	for k := range s.cache {
 		if strings.HasPrefix(k, prefix) {
@@ -1026,6 +1141,10 @@ func (s *Service) resolveCachedURLHit(ctx context.Context, storageID, relPath, f
 	}
 	s.cacheMu.RUnlock()
 
+	startGlobalEpoch := s.globalEpoch.Load()
+	startStorageEpoch := s.currentStorageEpoch(storageID)
+	untrack := s.trackSFKey(key)
+	defer untrack()
 	val, err, shared := s.sf.Do(key, func() (any, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -1056,26 +1175,28 @@ func (s *Service) resolveCachedURLHit(ctx context.Context, storageID, relPath, f
 			cacheTTL = 15 * time.Minute
 		}
 		s.cacheMu.Lock()
-		if len(s.cache) >= 4096 {
-			now := time.Now()
-			for k, v := range s.cache {
-				if now.After(v.expiresAt) {
-					delete(s.cache, k)
-				}
-			}
-			// Hard cap even if all entries are unexpired to prevent unbounded memory growth.
+		if s.globalEpoch.Load() == startGlobalEpoch && s.currentStorageEpoch(storageID) == startStorageEpoch {
 			if len(s.cache) >= 4096 {
-				removed := 0
-				for k := range s.cache {
-					delete(s.cache, k)
-					removed++
-					if removed >= 512 {
-						break
+				now := time.Now()
+				for k, v := range s.cache {
+					if now.After(v.expiresAt) {
+						delete(s.cache, k)
+					}
+				}
+				// Hard cap even if all entries are unexpired to prevent unbounded memory growth.
+				if len(s.cache) >= 4096 {
+					removed := 0
+					for k := range s.cache {
+						delete(s.cache, k)
+						removed++
+						if removed >= 512 {
+							break
+						}
 					}
 				}
 			}
+			s.cache[key] = cacheItem{url: directURL, expiresAt: time.Now().Add(cacheTTL)}
 		}
-		s.cache[key] = cacheItem{url: directURL, expiresAt: time.Now().Add(cacheTTL)}
 		s.cacheMu.Unlock()
 		return directURL, nil
 	})
@@ -1746,6 +1867,7 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 	}
 	s.credMu.RUnlock()
 
+	startCredEpoch := s.credEpoch.Load()
 	probeURL := *target
 	probeURL.Path = joinUpstreamPath(target.Path, probePath)
 	probeURL.RawQuery = probeQuery
@@ -1797,24 +1919,26 @@ func (s *Service) verifyUpstreamCredFor(ctx context.Context, target *url.URL, or
 		ttl = credValidTTL
 	}
 	s.credMu.Lock()
-	if len(s.credCache) >= 2048 {
-		for k, v := range s.credCache {
-			if now.After(v.expiresAt) {
-				delete(s.credCache, k)
-			}
-		}
+	if s.credEpoch.Load() == startCredEpoch {
 		if len(s.credCache) >= 2048 {
-			evicted := 0
-			for k := range s.credCache {
-				delete(s.credCache, k)
-				evicted++
-				if evicted >= 256 {
-					break
+			for k, v := range s.credCache {
+				if now.After(v.expiresAt) {
+					delete(s.credCache, k)
+				}
+			}
+			if len(s.credCache) >= 2048 {
+				evicted := 0
+				for k := range s.credCache {
+					delete(s.credCache, k)
+					evicted++
+					if evicted >= 256 {
+						break
+					}
 				}
 			}
 		}
+		s.credCache[cacheKey] = credCacheItem{valid: valid, expiresAt: now.Add(ttl)}
 	}
-	s.credCache[cacheKey] = credCacheItem{valid: valid, expiresAt: now.Add(ttl)}
 	s.credMu.Unlock()
 	return valid
 }
@@ -2302,7 +2426,11 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 	credTag := credCacheTag(r)
 	reqPath := stripTargetPath(r.URL.Path, target.Path)
 	reqHasCred := hasMediaServerCredential(r)
-	val, err, _ := s.cacheSF.Do("img|"+credTag+"|"+cacheKey, func() (any, error) {
+	startImgEpoch := s.imageCache.Epoch()
+	imgSFKey := "img|" + credTag + "|" + cacheKey
+	doneImgSF := s.trackCacheSFKey(imgSFKey)
+	defer doneImgSF()
+	val, err, _ := s.cacheSF.Do(imgSFKey, func() (any, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		// Always request identity/decompressed bytes so br/gzip never poisons other clients.
@@ -2333,7 +2461,7 @@ func (s *Service) handleCachedImage(w http.ResponseWriter, r *http.Request, targ
 				item.ETag = makeBodyETag(body)
 				item.Header.Set("ETag", item.ETag)
 			}
-			s.imageCache.Set(cacheKey, item, ttl)
+			s.imageCache.SetIfEpoch(startImgEpoch, cacheKey, item, ttl)
 		}
 		return item, nil
 	})
@@ -2432,6 +2560,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 		transcodeChanged bool
 		isPlain          bool
 	}
+	startSubEpoch := s.subtitleCache.Epoch()
 	load := func() (*subFetchResult, error) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -2484,7 +2613,7 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 				item.ETag = makeBodyETag(body)
 				item.Header.Set("ETag", item.ETag)
 			}
-			s.subtitleCache.Set(cacheKey, item, ttl)
+			s.subtitleCache.SetIfEpoch(startSubEpoch, cacheKey, item, ttl)
 		}
 		return &subFetchResult{
 			item:             item,
@@ -2498,6 +2627,8 @@ func (s *Service) handleSubtitle(w http.ResponseWriter, r *http.Request, target 
 	var item *CachedResponse
 	var err error
 	if sfKey != "" {
+		doneSubSF := s.trackCacheSFKey(sfKey)
+		defer doneSubSF()
 		var val any
 		val, err, _ = s.cacheSF.Do(sfKey, func() (any, error) { return load() })
 		if err == nil {
@@ -2881,6 +3012,9 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 	}
 	s.redirMu.RUnlock()
 
+	startRedirEpoch := s.redirEpoch.Load()
+	untrackRedir := s.trackRedirKey(cacheKey)
+	defer untrackRedir()
 	ch := s.redirSF.DoChan(cacheKey, func() (any, error) {
 		sfCtx, sfCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer sfCancel()
@@ -2945,24 +3079,26 @@ func (s *Service) followFinalRedirectWithUA(ctx context.Context, rawURL, clientU
 		if lastSafe != rawURL && !localStale {
 			nowRedir := time.Now()
 			s.redirMu.Lock()
-			if len(s.redirCache) >= 2048 {
-				for k, v := range s.redirCache {
-					if nowRedir.After(v.expiresAt) {
-						delete(s.redirCache, k)
-					}
-				}
+			if s.redirEpoch.Load() == startRedirEpoch {
 				if len(s.redirCache) >= 2048 {
-					evicted := 0
-					for k := range s.redirCache {
-						delete(s.redirCache, k)
-						evicted++
-						if evicted >= 256 {
-							break
+					for k, v := range s.redirCache {
+						if nowRedir.After(v.expiresAt) {
+							delete(s.redirCache, k)
+						}
+					}
+					if len(s.redirCache) >= 2048 {
+						evicted := 0
+						for k := range s.redirCache {
+							delete(s.redirCache, k)
+							evicted++
+							if evicted >= 256 {
+								break
+							}
 						}
 					}
 				}
+				s.redirCache[cacheKey] = cacheItem{url: lastSafe, expiresAt: nowRedir.Add(finalRedirectTTL)}
 			}
-			s.redirCache[cacheKey] = cacheItem{url: lastSafe, expiresAt: nowRedir.Add(finalRedirectTTL)}
 			s.redirMu.Unlock()
 		}
 		return finalRedirectResult{url: lastSafe, stale: localStale}, nil
@@ -3184,6 +3320,8 @@ func (s *Service) inspectItemsForPrewarm(resp *http.Response, mw store.MediaWarp
 
 func (s *Service) fetchMediaSourceFromUpstream(ctx context.Context, target *url.URL, orig *http.Request, ns, itemID, msID string) string {
 	sfKey := "mslookup|" + credCacheTag(orig) + "|" + ns + "|" + itemID + "|" + msID
+	doneMSSF := s.trackCacheSFKey(sfKey)
+	defer doneMSSF()
 	val, _, _ := s.cacheSF.Do(sfKey, func() (any, error) {
 		embyPrefix := ""
 		if strings.HasPrefix(strings.ToLower(stripTargetPath(orig.URL.Path, target.Path)), "/emby/") {

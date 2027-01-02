@@ -10,18 +10,25 @@ import (
 )
 
 func computeCaps(cfg storage.DriverConfig) storage.Capabilities {
+	allowUp := extraBool(cfg.Extra, "allow_upload", false)
+	uploadNote := "默认仅允许零流量秒传，需实传请在存储配置中开启 allow_upload"
+	if allowUp {
+		uploadNote = "已开启未命中秒传时实传（受 123 云盘账号上传流量限制）"
+	}
 	authMode := resolveAuthMode(cfg)
 	if authMode == "web" {
 		hasCred := strings.TrimSpace(cfg.Token) != "" ||
 			storage.ExtraStr(cfg.Extra, "web_auth_token", "") != "" ||
 			(strings.TrimSpace(cfg.Username) != "" && strings.TrimSpace(cfg.Password) != "")
 		return storage.Capabilities{
-			CanWrite:       hasCred,
-			CanShare:       hasCred,
-			CanOffline:     hasCred,
-			CanQuota:       hasCred,
-			CanRapidUpload: hasCred,
-			Mode:           "web_full",
+			CanWrite:          hasCred,
+			CanShare:          hasCred,
+			CanOffline:        hasCred,
+			CanQuota:          hasCred,
+			CanRapidUpload:    hasCred,
+			RealUploadEnabled: &allowUp,
+			UploadLimitNote:   uploadNote,
+			Mode:              "web_full",
 		}
 	}
 	mode := strings.ToLower(storage.ExtraStr(cfg.Extra, "share_mode", "web_token"))
@@ -45,12 +52,14 @@ func computeCaps(cfg storage.DriverConfig) storage.Capabilities {
 		capMode = "openapi_only"
 	}
 	return storage.Capabilities{
-		CanWrite:       true,
-		CanShare:       canShare,
-		CanOffline:     true,
-		CanQuota:       true,
-		CanRapidUpload: true,
-		Mode:           capMode,
+		CanWrite:          true,
+		CanShare:          canShare,
+		CanOffline:        true,
+		CanQuota:          true,
+		CanRapidUpload:    true,
+		RealUploadEnabled: &allowUp,
+		UploadLimitNote:   uploadNote,
+		Mode:              capMode,
 	}
 }
 
@@ -85,6 +94,7 @@ func (p *Driver) Capabilities() storage.Capabilities {
 		"share_mode":         p.shareMode,
 		"web_auth_token":     webTok,
 		"external_share_url": p.externalURL,
+		"allow_upload":       p.allowUpload,
 	}
 	return computeCaps(storage.DriverConfig{
 		DriverType: p.driverType,

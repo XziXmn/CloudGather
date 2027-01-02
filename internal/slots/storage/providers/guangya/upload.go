@@ -254,6 +254,7 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 	var parts []partItem
 	buf := make([]byte, chunkSize)
 	partNum := 1
+	var totalUploaded int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -308,6 +309,7 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 				return lastErr
 			}
 			parts = append(parts, partItem{num: partNum, etag: etag})
+			totalUploaded += int64(n)
 			partNum++
 		}
 		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
@@ -316,6 +318,9 @@ func (g *Driver) multipartUploadOSS(ctx context.Context, tok uploadTokenInfo, fi
 		if rerr != nil {
 			return rerr
 		}
+	}
+	if fileSize >= 0 && totalUploaded != fileSize {
+		return fmt.Errorf("%w: 光鸭分片上传预期 %d 字节，实际发送 %d 字节", storage.ErrShortWrite, fileSize, totalUploaded)
 	}
 
 	var xmlBuf strings.Builder
@@ -474,7 +479,7 @@ func (g *Driver) replaceOldAndRename(ctx context.Context, fid, oldFileID, upload
 }
 
 // fullWriteStream always attempts zero-traffic instant upload (MD5/GCID) first.
-// Only when g.allowUpload is explicitly enabled will it perform OSS multipart upload.
+// Real OSS multipart upload runs by default (subject to Guangya's ~1TB/month quota) unless allow_upload is explicitly false.
 func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64, r io.Reader, overwrite bool) (storage.Entry, error) {
 	if g.authMode != modeFull {
 		return storage.Entry{}, storage.ErrNotSupported
@@ -505,7 +510,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 	if serr == nil && existing.FileID != "" && !existing.IsDir {
 		if !overwrite {
-			return existing, nil
+			return existing, storage.ErrAlreadyExists
 		}
 		exCopy := existing
 		existingEntry = &exCopy
@@ -570,13 +575,22 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			file = tmp
 		}
 	}
-	if size <= 0 {
-		size = written
+	if size >= 0 && written != size {
+		return storage.Entry{}, fmt.Errorf("%w: 预期 %d 字节，实际 %d 字节", storage.ErrShortWrite, size, written)
 	}
 	if file != nil {
-		md5Hex, gcidHex, err = storage.CalculateFileHashesContext(ctx, file, written)
+		var actualRead int64
+		counting := &countingReader{r: file, n: &actualRead}
+		md5Hex, gcidHex, err = storage.CalculateFileHashesContext(ctx, counting, written)
 		if err != nil {
 			return storage.Entry{}, err
+		}
+		if size >= 0 && actualRead != size {
+			return storage.Entry{}, fmt.Errorf("%w: 预期 %d 字节，实际读取 %d 字节", storage.ErrShortWrite, size, actualRead)
+		}
+		written = actualRead
+		if _, serr := file.Seek(0, io.SeekStart); serr != nil {
+			return storage.Entry{}, serr
 		}
 	}
 	if existingEntry != nil && existingEntry.SizeByte == written && existingEntry.Hash != "" &&
@@ -600,6 +614,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 		} else {
 			g.invalidateCachePrefix(parentFull)
 		}
+		// Align Entry.Hash with FullAPI Stat/List which returns 40-char GCID (never mix MD5 into GCID slot).
 		return storage.Entry{
 			ID:       "gy_" + fid,
 			FileID:   fid,
@@ -607,7 +622,8 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 			Path:     outPath,
 			SizeByte: written,
 			Size:     storage.FormatBytes(written),
-			Hash:     md5Hex,
+			Hash:     strings.TrimSpace(gcidHex),
+			HashAlg:  func() string { if strings.TrimSpace(gcidHex) != "" { return "gcid" }; return "" }(),
 			Kind:     storage.DetectKind(outName, false),
 			Mtime:    time.Now().Format(time.RFC3339),
 		}, nil
@@ -675,7 +691,7 @@ func (g *Driver) fullWriteStream(ctx context.Context, relPath string, size int64
 	}
 	if !g.allowUpload {
 		cleanupZombie()
-		return storage.Entry{}, errors.New("秒传未命中；为保护光鸭月度上传额度默认拒绝实传（可在存储设置开启允许实传）")
+		return storage.Entry{}, errors.New("秒传未命中；当前存储已关闭光鸭实传（光鸭约 1TB/月上传额度，可在存储高级设置开启允许实传）")
 	}
 	if err := g.multipartUploadOSS(ctx, tokResp.Data, file, written); err != nil {
 		cleanupZombie()

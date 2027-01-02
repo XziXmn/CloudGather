@@ -19,8 +19,6 @@ import (
 
 const defaultLoginAPIBase = "https://login.123pan.com"
 
-var sharedPan123AuthClient = storage.NewHTTPClient(20)
-
 type authProvider struct{}
 
 func loginPasswordHTTP(ctx context.Context, hc *http.Client, loginBase, username, password string) (*storage.LoginResult, error) {
@@ -101,7 +99,7 @@ func (a *authProvider) LoginPassword(ctx context.Context, username, password str
 	if extra != nil && strings.TrimSpace(extra["login_api_base"]) != "" {
 		loginBase = extra["login_api_base"]
 	}
-	return loginPasswordHTTP(ctx, sharedPan123AuthClient, loginBase, username, password)
+	return loginPasswordHTTP(ctx, storage.NewHTTPClientForOrigin(loginBase, 20), loginBase, username, password)
 }
 
 func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) (*storage.QRStartResult, error) {
@@ -119,7 +117,7 @@ func (a *authProvider) StartQRLogin(ctx context.Context, cfg map[string]string) 
 	req.Header.Set("App-Version", "3")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Cirro/2.0")
 
-	resp, err := sharedPan123AuthClient.Do(req)
+	resp, err := storage.NewHTTPClientForOrigin(loginBase, 20).Do(req)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)
 	}
@@ -275,7 +273,7 @@ func (a *authProvider) PollQRLogin(ctx context.Context, state map[string]string)
 	if v := strings.TrimSpace(state["login_api_base"]); v != "" {
 		loginBase = strings.TrimRight(v, "/")
 	}
-	hc := sharedPan123AuthClient
+	hc := storage.NewHTTPClientForOrigin(loginBase, 20)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginBase+"/api/user/qr-code/result?uniID="+url.QueryEscape(uniID)+"&remember=true", nil)
 	if err != nil {
 		return nil, storage.SanitizeNetErr(err)

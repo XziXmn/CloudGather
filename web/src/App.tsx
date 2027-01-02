@@ -14,15 +14,16 @@ import { Toaster, toast } from 'sonner'
 import { PALETTES, useApp, type RouteId } from '@/data/store'
 import { api } from '@/lib/api'
 import { KButton, KInput } from '@/components/kit/KitPrimitives'
-import { TasksView } from '@/views/TasksView'
-import { SubscriptionsView } from '@/views/SubscriptionsView'
-import { FilesView } from '@/views/FilesView'
-import { PluginsView } from '@/views/PluginsView'
-import { LogsView } from '@/views/LogsView'
-import { SettingsView } from '@/views/SettingsView'
-import { TaskModal } from '@/views/TaskModal'
-import { StorageModal } from '@/views/StorageModal'
 import { cn } from '@/lib/utils'
+
+const TasksView = React.lazy(() => import('@/views/TasksView').then(m => ({ default: m.TasksView })))
+const SubscriptionsView = React.lazy(() => import('@/views/SubscriptionsView').then(m => ({ default: m.SubscriptionsView })))
+const FilesView = React.lazy(() => import('@/views/FilesView').then(m => ({ default: m.FilesView })))
+const PluginsView = React.lazy(() => import('@/views/PluginsView').then(m => ({ default: m.PluginsView })))
+const LogsView = React.lazy(() => import('@/views/LogsView').then(m => ({ default: m.LogsView })))
+const SettingsView = React.lazy(() => import('@/views/SettingsView').then(m => ({ default: m.SettingsView })))
+const TaskModal = React.lazy(() => import('@/views/TaskModal').then(m => ({ default: m.TaskModal })))
+const StorageModal = React.lazy(() => import('@/views/StorageModal').then(m => ({ default: m.StorageModal })))
 
 const NAV_ITEMS: Array<{
   id: RouteId
@@ -142,14 +143,14 @@ export function App() {
           onSubmit={async e => {
             e.preventDefault()
             if (loginBusyRef.current) return
-            if (!loginPw.trim()) {
+            if (loginPw.length === 0) {
               toast.error('请输入管理密码')
               return
             }
             loginBusyRef.current = true
             setLoginBusy(true)
             try {
-              await api.login(loginPw.trim())
+              await api.login(loginPw)
               window.location.reload()
             } catch (err: any) {
               toast.error(err.message || '登录失败')
@@ -345,12 +346,18 @@ export function App() {
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
         >
-          {route === 'tasks' && <TasksView />}
-          {route === 'subscriptions' && <SubscriptionsView />}
-          {route === 'files' && <FilesView />}
-          {route === 'plugins' && <PluginsView />}
-          {route === 'logs' && <LogsView />}
-          {route === 'settings' && <SettingsView />}
+          <React.Suspense
+            fallback={
+              <div className="py-12 text-center text-[13px] text-muted-foreground">正在加载页面...</div>
+            }
+          >
+            {route === 'tasks' && <TasksView />}
+            {route === 'subscriptions' && <SubscriptionsView />}
+            {route === 'files' && <FilesView />}
+            {route === 'plugins' && <PluginsView />}
+            {route === 'logs' && <LogsView />}
+            {route === 'settings' && <SettingsView />}
+          </React.Suspense>
         </motion.div>
       </main>
 
@@ -386,8 +393,10 @@ export function App() {
       </nav>
 
       {/* Fixed-Size Global Modals */}
-      <TaskModal />
-      <StorageModal />
+      <React.Suspense fallback={null}>
+        <TaskModal />
+        <StorageModal />
+      </React.Suspense>
 
       <Toaster
         position="bottom-center"

@@ -163,6 +163,23 @@ func (d *DB) runIncrementalMigrations() error {
 	if err := d.ensureColumn("file_states", "remote_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	// Idempotent column upgrades for deletion_queue content/identity snapshots.
+	dqCols := [][2]string{
+		{"source_file_id", "TEXT NOT NULL DEFAULT ''"},
+		{"source_size", "INTEGER NOT NULL DEFAULT -1"},
+		{"source_mtime_ns", "INTEGER NOT NULL DEFAULT 0"},
+		{"source_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"source_hash_alg", "TEXT NOT NULL DEFAULT ''"},
+		{"target_file_id", "TEXT NOT NULL DEFAULT ''"},
+		{"target_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"target_hash_alg", "TEXT NOT NULL DEFAULT ''"},
+		{"meta_json", "TEXT NOT NULL DEFAULT '{}'"},
+	}
+	for _, col := range dqCols {
+		if err := d.ensureColumn("deletion_queue", col[0], col[1]); err != nil {
+			return err
+		}
+	}
 	idxStmts := []string{
 		`DROP INDEX IF EXISTS idx_run_logs_id`,
 		`CREATE INDEX IF NOT EXISTS idx_run_logs_run_id ON run_logs(run_id)`,
@@ -223,16 +240,31 @@ func (d *DB) runIncrementalMigrations() error {
 		{"current_priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"original_lang", "TEXT NOT NULL DEFAULT ''"},
 		{"douban_id", "TEXT NOT NULL DEFAULT ''"},
+		{"last_mirror_status", "TEXT NOT NULL DEFAULT ''"},
+		{"last_mirror_note", "TEXT NOT NULL DEFAULT ''"},
+		{"last_mirror_at", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range subNewCols {
 		if err := d.ensureColumn("subscriptions", col[0], col[1]); err != nil {
 			return err
 		}
 	}
+	if err := d.ensureColumn("subscription_offline_jobs", "pre_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		return err
+	}
+	if err := d.ensureColumn("tg_source_channels", "backfill_before_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := d.ensureColumn("tg_source_channels", "backfill_high_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := d.ensureColumn("subscription_history", "douban_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := d.ensureColumn("subscription_episodes", "priority", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := d.ensureColumn("subscription_episodes", "missing_strikes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := d.seedDefaultFilterRuleGroups(); err != nil {
@@ -368,15 +400,25 @@ func (d *DB) seedDefaultFilterRuleGroups() error {
 	return nil
 }
 
-// RecoverStaleRuns marks orphaned 'running' or 'queued' rows as interrupted on daemon startup.
+// RecoverStaleRuns marks orphaned 'running' or 'queued' rows as interrupted on daemon startup,
+// rolls back pre-delete 'verifying' claims back to 'ready', and blocks uncertain 'deleting' rows
+// for manual verification instead of blindly re-running deletion.
 func (d *DB) RecoverStaleRuns() error {
 	now := nowISO()
 	_, err1 := d.sql.Exec(`UPDATE runs SET status='error', error_message=CASE WHEN error_message='' THEN '服务重启，上次运行中断' ELSE error_message END, finished_at=? WHERE status IN ('running', 'queued')`, now)
 	_, err2 := d.sql.Exec(`UPDATE pipelines SET status='idle', active_step='' WHERE status IN ('running', 'queued')`)
+	_, err3 := d.sql.Exec(`UPDATE deletion_queue SET status='ready', updated_at=? WHERE status='verifying'`, now)
+	_, err4 := d.sql.Exec(`UPDATE deletion_queue SET status='blocked', reason='服务在物理删除过程中中断，结果未知，需人工核实', updated_at=? WHERE status='deleting'`, now)
 	if err1 != nil {
 		return err1
 	}
-	return err2
+	if err2 != nil {
+		return err2
+	}
+	if err3 != nil {
+		return err3
+	}
+	return err4
 }
 
 // DB close hooks allow higher-level packages (e.g. storage driver cache) to clean up
@@ -1125,25 +1167,6 @@ func (d *DB) seedDefaults() error {
 		if err := d.SetKV("system", "settings", sys); err != nil {
 			return err
 		}
-		if err := d.SetKV("system", "default_proxy_seeded", true); err != nil {
-			return err
-		}
-	} else if _, seeded, serr := d.GetKVRaw("system", "default_proxy_seeded"); serr != nil {
-		return serr
-	} else if !seeded {
-		sys, gerr := d.GetSystemSettings()
-		if gerr != nil {
-			return gerr
-		}
-		if strings.TrimSpace(sys.ProxyURL) == "" {
-			sys.ProxyURL = DefaultProxyURL
-			if err := d.SetKV("system", "settings", sys); err != nil {
-				return err
-			}
-		}
-		if err := d.SetKV("system", "default_proxy_seeded", true); err != nil {
-			return err
-		}
 	}
 
 	// Ensure default MediaWarp settings exist with a random HMAC secret.
@@ -1635,7 +1658,7 @@ func (d *DB) SaveMediaServers(list []MediaServer) error {
 // without overwriting existing user-configured enabled flags or plugin configs.
 func (d *DB) EnsureDefaultPlugins() error {
 	defaults := []PluginItem{
-		{ID: "ext_audit", Name: "媒体库检查", Desc: "一键排查本地媒体库缺集、1080p/4K 重片、失效 STRM 链接与未识别文件", Enabled: true, Config: map[string]any{"auditDir": ""}},
+		{ID: "ext_audit", Name: "媒体库检查", Desc: "一键排查所选媒体库缺集、1080p/4K 重片、失效链接与未识别文件", Enabled: true, Config: map[string]any{"auditDir": ""}},
 		{ID: "ext_scrape", Name: "元数据管理", Desc: "统一管理影视刮削、剧集补全、演职人员整理、备选语言回退、繁转简与剧集组规则", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "tmdbApiKey": "", "tmdbApiBaseUrl": "", "tmdbImgBaseUrl": "", "bangumiToken": "", "fanartApiKey": "", "proxyUrl": "", "imageQuality": "original", "writeNfo": true, "downloadPoster": true, "downloadFanart": true, "downloadClearlogo": true, "downloadSeasonPoster": true, "downloadEpisodeThumb": true, "keepExisting": true, "maxActors": "15", "concurrency": "4", "fallbackLanguages": "zh-CN,zh-SG,zh-HK,zh-TW,ja-JP", "convertToSimplified": true, "blockNonFallbackOverview": false, "preferOriginalPoster": false, "pinyinSortTitle": false, "cleanCollectionSuffix": true, "enhancePerson": false, "mergeSeasonCast": false, "hideNoImageActors": false, "doubanFallback": true, "enableEpisodeGroup": false, "localEpisodeGroup": false, "cleanEpisodeName": true}},
 		{ID: "ext_complete", Name: "刮削补全", Desc: "优先复用已有 NFO 的 TMDB/Bangumi ID，按刷新范围补缺三层 NFO、海报、Logo、剧照与缺失字段", Enabled: true, Config: map[string]any{"source": "tmdb", "lang": "zh-CN", "fillNfo": true, "fillPoster": true, "fillFanart": false, "fillClearlogo": true, "fillSeasonPoster": true, "fillEpisodeThumb": true, "fillMissingFields": true, "episodeRefreshScope": "NoOverview,NoImage", "episodeRefreshLookbackDays": "365", "cleanEpisodeName": true, "concurrency": "4"}},
 		{ID: "ext_zh", Name: "元数据汉化", Desc: "多级备选语言回退 + 繁转简 + 英文类型汉化 + 番剧 Bangumi / 豆瓣补全 + 内置 AI 翻译兜底", Enabled: true, Config: map[string]any{"lang": "zh-CN", "translateTitle": true, "translatePlot": true, "translateGenre": true, "translateTagline": true, "onlyNonChinese": true, "fallbackBangumi": true, "convertToSimplified": true, "blockNonFallbackOverview": false, "doubanFallback": true, "aiFallback": false, "aiBaseUrl": "", "aiApiKey": "", "aiModel": ""}},
@@ -1653,9 +1676,10 @@ func (d *DB) EnsureDefaultPlugins() error {
 		{ID: "ext_delay", Name: "任务请求延时", Desc: "在列举目录与复制文件后加入随机延时（失败同样延时），降低网盘风控", Enabled: true, Config: map[string]any{"minMs": "180", "maxMs": "420"}},
 		{ID: "ext_scan", Name: "高级扫描过滤设置", Desc: "覆盖全局媒体后缀、伴随后缀与文件大小上下限", Enabled: false, Config: map[string]any{"mediaExts": "", "copyExts": "", "minSizeMB": "0", "maxSizeMB": "0", "ignoreRegex": "(^|/)@eaDir($|/)"}},
 		{ID: "ext_thumb", Name: "提取视频封面", Desc: "优先下载网盘预览图，否则自动截取视频画面保存到同目录", Enabled: false, Config: map[string]any{"preferCloudThumb": true, "ffmpegFallback": true, "sec": "12", "width": "640", "template": "{name}.jpg", "userAgent": ""}},
-		// 资源搜索（6 款独立内置插件）
+		// 资源搜索（7 款独立内置插件）
 		{ID: "ext_src_tg", Name: "Telegram频道", Desc: "公开 Telegram 频道检索与增量监控，覆盖网盘、磁力与秒传", Enabled: true, Config: map[string]any{"mode": "", "baseUrl": "https://t.me/s", "useProxy": true, "proxyUrl": "", "monitorEnabled": true, "monitorIntervalMin": "15", "requestTimeoutSec": "10", "maxPages": "1", "tgBridgeUrl": "", "tgBridgeToken": "", "tgIngestSecret": ""}},
 		{ID: "ext_src_gying", Name: "观影", Desc: "检索观影站点影视资源，支持 123盘、光鸭与磁力链接解析", Enabled: true, Config: map[string]any{"baseUrl": "https://www.hgeme.com", "username": "", "password": "", "cookie": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
+		{ID: "ext_src_zy4k", Name: "臻影4K", Desc: "检索臻影4K光鸭与123云盘高清资源，支持每日自动签到攒积分", Enabled: true, Config: map[string]any{"baseUrl": "https://www.zy4k.com", "username": "", "password": "", "cookie": "", "autoCheckin": true, "checkinTime": "08:30", "autoUnlock": false, "maxUnlockPoints": "5", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
 		{ID: "ext_src_seedhub", Name: "SeedHub", Desc: "检索 SeedHub 影视与动漫资源，支持自动验证访问并提取链接", Enabled: true, Config: map[string]any{"baseUrl": "https://sidhub.cc", "cfSolverUrl": "", "autoSolveCf": true, "cookie": "", "userAgent": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
 		{ID: "ext_src_aipan", Name: "爱盘", Desc: "检索爱盘 4K 磁力与网盘影视资源，支持自动验证访问", Enabled: true, Config: map[string]any{"baseUrl": "https://www.aipan.me", "cfSolverUrl": "", "autoSolveCf": true, "cookie": "", "userAgent": "", "useProxy": true, "proxyUrl": "", "minIntervalSec": "2", "maxResults": "4"}},
 		{ID: "ext_src_btbtlb", Name: "两个BT", Desc: "检索两个BT高清电影与剧集，提取 123盘分享与磁力链接", Enabled: true, Config: map[string]any{"baseUrl": "https://www.btbtlb.com", "useProxy": false, "proxyUrl": "", "minIntervalSec": "3", "maxResults": "6"}},
