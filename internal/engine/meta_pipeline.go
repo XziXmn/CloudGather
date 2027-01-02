@@ -681,6 +681,27 @@ func RunMetadataScrape(
 	skipPlug ResolvedPlugin,
 	logFn func(level, msg string),
 ) (okCnt, skipCnt, failCnt int) {
+	return RunMetadataScrapeScoped(ctx, db, srcDrv, inPath, inPath, dstDrv, outPath, sys, cfg, filter, skipPlug, logFn)
+}
+
+// RunMetadataScrapeScoped scans only scanPath while computing relative paths and outputs
+// against relRootPath/outRootPath so single-work folders preserve their outer show/movie name.
+func RunMetadataScrapeScoped(
+	ctx context.Context,
+	db *store.DB,
+	srcDrv storage.Driver,
+	scanPath string,
+	relRootPath string,
+	dstDrv storage.Driver,
+	outRootPath string,
+	sys store.SystemSettings,
+	cfg map[string]any,
+	filter store.FilterOptions,
+	skipPlug ResolvedPlugin,
+	logFn func(level, msg string),
+) (okCnt, skipCnt, failCnt int) {
+	inPath := relRootPath
+	outPath := outRootPath
 	source := strings.ToLower(cfgNonEmptyStr(cfg, "source", "tmdb"))
 	lang := cfgNonEmptyStr(cfg, "lang", sys.TmdbLang)
 	if lang == "" {
@@ -790,7 +811,7 @@ func RunMetadataScrape(
 		proxyURL = opts.BangumiProxyURL
 	}
 
-	files, err := walkStorage(ctx, srcDrv, inPath)
+	files, err := walkStorage(ctx, srcDrv, scanPath)
 	if err != nil {
 		if logFn != nil {
 			logFn("err", "扫描刮削输入目录失败："+SanitizeErrForLog(err))

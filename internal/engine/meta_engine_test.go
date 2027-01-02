@@ -602,3 +602,69 @@ func TestNASRound4BangumiRealWorldFixesAndPureBangumiPipelines(t *testing.T) {
 		t.Fatalf("expected ep2 localized via Bangumi ancestor ID (ignoring ep 90002), got: %s", string(ep2Raw))
 	}
 }
+
+func TestRunMetadataScrapeScoped_PreservesOuterShowFolder(t *testing.T) {
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/3/search/tv"):
+			_, _ = w.Write([]byte(`{"results":[{"id":12345,"name":"测试剧","original_name":"Test Show","first_air_date":"2026-01-01","overview":"简介"}]}`))
+		case r.URL.Path == "/3/tv/12345":
+			_, _ = w.Write([]byte(`{"id":12345,"name":"测试剧","original_name":"Test Show","first_air_date":"2026-01-01","overview":"简介","seasons":[{"season_number":1,"name":"第一季","episode_count":1}]}`))
+		case r.URL.Path == "/3/tv/12345/season/1":
+			_, _ = w.Write([]byte(`{"season_number":1,"name":"第一季","episodes":[{"episode_number":1,"name":"第一集","overview":"单集简介","air_date":"2026-01-01"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/3/tv/12345/"):
+			_, _ = w.Write([]byte(`{"cast":[],"crew":[],"results":[],"posters":[],"backdrops":[],"logos":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer tmdbSrv.Close()
+
+	dir := t.TempDir()
+	targetShow := filepath.Join(dir, "分享", "测试剧 (2026)")
+	otherMovie := filepath.Join(dir, "分享", "其他电影")
+	if err := os.MkdirAll(filepath.Join(targetShow, "Season 01"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherMovie, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetShow, "Season 01", "S01E01.mp4"), []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherMovie, "Other.2025.mkv"), []byte("m"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := storage.NewLocalDriver(dir, false, "")
+	sys := store.DefaultSystemSettings()
+	sys.TmdbAPIKey = "tmdb_scoped_test"
+	sys.TmdbAPIBaseURL = tmdbSrv.URL
+	sys.TmdbLang = "zh-CN"
+
+	okCnt, _, failCnt := RunMetadataScrapeScoped(
+		context.Background(), nil,
+		drv, "/分享/测试剧 (2026)", "/分享",
+		drv, "/分享",
+		sys,
+		map[string]any{
+			"source": "tmdb", "writeNfo": true,
+			"downloadPoster": false, "downloadFanart": false, "downloadClearlogo": false,
+			"downloadSeasonPoster": false, "downloadEpisodeThumb": false,
+		},
+		store.FilterOptions{}, ResolvedPlugin{}, nil,
+	)
+	if okCnt == 0 || failCnt != 0 {
+		t.Fatalf("expected scoped scrape ok>0 fail=0, got ok=%d fail=%d", okCnt, failCnt)
+	}
+	if _, err := os.Stat(filepath.Join(targetShow, "tvshow.nfo")); err != nil {
+		t.Fatalf("expected tvshow.nfo at outer show root %s, err=%v", targetShow, err)
+	}
+	if _, err := os.Stat(filepath.Join(targetShow, "Season 01", "tvshow.nfo")); err == nil {
+		t.Fatal("tvshow.nfo must NOT be misplaced inside Season 01")
+	}
+	if _, err := os.Stat(filepath.Join(otherMovie, "Other.2025.nfo")); err == nil {
+		t.Fatal("sibling directory /分享/其他电影 must NOT be touched")
+	}
+}

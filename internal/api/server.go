@@ -756,8 +756,9 @@ func (s *Server) registerBusOps() {
 		ID: "plugins.list", Domain: "plugin", Summary: "列出全部内置插件及其当前配置", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			list, err := s.DB.ListPlugins()
+			sys, _ := s.DB.GetSystemSettings()
 			for i := range list {
-				maskPluginItem(&list[i])
+				maskPluginItemWithSys(&list[i], sys)
 			}
 			return list, err
 		},
@@ -923,8 +924,9 @@ func (s *Server) Handler() http.Handler {
 	// Plugins
 	mux.HandleFunc("/api/v2/plugins", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.DB.ListPlugins()
+		sys, _ := s.DB.GetSystemSettings()
 		for i := range list {
-			maskPluginItem(&list[i])
+			maskPluginItemWithSys(&list[i], sys)
 		}
 		writeResult(w, list, err)
 	})
@@ -1291,7 +1293,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		servers[i].Host = store.SanitizeURLSecrets(servers[i].Host)
 	}
 	for i := range plugins {
-		maskPluginItem(&plugins[i])
+		maskPluginItemWithSys(&plugins[i], store.SystemSettings{
+			TmdbAPIKey:   map[bool]string{true: "set"}[hasTmdbKey],
+			BangumiToken: map[bool]string{true: "set"}[hasBangumiToken],
+			FanartAPIKey: map[bool]string{true: "set"}[hasFanartKey],
+		})
 	}
 
 	storagesFull, _ := s.DB.ListStorages(true)
@@ -3418,9 +3424,20 @@ func buildCookiePreview(raw string) string {
 }
 
 func maskPluginItem(item *store.PluginItem) {
+	maskPluginItemWithSys(item, store.SystemSettings{})
+}
+
+func maskPluginItemWithSys(item *store.PluginItem, sys store.SystemSettings) {
 	var hasPassword, hasCookie, hasTgBridgeToken, hasTgIngestSecret bool
 	var hasTmdbKey, hasBangumiToken, hasFanartKey bool
 	var cookiePreview string
+	if item.ID == "ext_meta_tmdb" && strings.TrimSpace(sys.TmdbAPIKey) != "" {
+		hasTmdbKey = true
+	} else if item.ID == "ext_meta_bangumi" && strings.TrimSpace(sys.BangumiToken) != "" {
+		hasBangumiToken = true
+	} else if item.ID == "ext_meta_fanart" && strings.TrimSpace(sys.FanartAPIKey) != "" {
+		hasFanartKey = true
+	}
 	if item.Config != nil {
 		// Capture boolean presence hints before masking clears secret values (note MaskExtra also strips "hasCookie").
 		if item.ID == "ext_src_gying" || item.ID == "ext_src_zy4k" {
@@ -3432,11 +3449,11 @@ func maskPluginItem(item *store.PluginItem) {
 			hasTgBridgeToken = hasNonEmptyCI(item.Config, "tgBridgeToken")
 			hasTgIngestSecret = hasNonEmptyCI(item.Config, "tgIngestSecret")
 		} else if item.ID == "ext_meta_tmdb" {
-			hasTmdbKey = hasNonEmptyCI(item.Config, "tmdbApiKey")
+			hasTmdbKey = hasTmdbKey || hasNonEmptyCI(item.Config, "tmdbApiKey")
 		} else if item.ID == "ext_meta_bangumi" {
-			hasBangumiToken = hasNonEmptyCI(item.Config, "bangumiToken")
+			hasBangumiToken = hasBangumiToken || hasNonEmptyCI(item.Config, "bangumiToken")
 		} else if item.ID == "ext_meta_fanart" {
-			hasFanartKey = hasNonEmptyCI(item.Config, "fanartApiKey")
+			hasFanartKey = hasFanartKey || hasNonEmptyCI(item.Config, "fanartApiKey")
 		}
 		if hasCookie {
 			for k, v := range item.Config {

@@ -902,7 +902,8 @@ func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingReques
 			})
 			sys, _ := s.DB.GetSystemSettings()
 			firstWarn := ""
-			okCnt, skipCnt, failCnt := engine.RunMetadataScrape(ctx, s.DB, drv, scopeDir, drv, scopeDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, func(level, msg string) {
+			parentDir := normalizeVirtualDir(path.Dir(scopeDir))
+			okCnt, skipCnt, failCnt := engine.RunMetadataScrapeScoped(ctx, s.DB, drv, scopeDir, parentDir, drv, parentDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, func(level, msg string) {
 				trimmed := strings.TrimSpace(msg)
 				if trimmed == "" {
 					return

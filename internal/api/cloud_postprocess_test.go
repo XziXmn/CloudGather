@@ -457,3 +457,30 @@ func TestCloudPostProcess_TitleHintAndPreserveSeasonFolders(t *testing.T) {
 		t.Fatalf("expected ONLY episode file renamed with show title (extras untouched), got renames=%v", renames)
 	}
 }
+
+func TestPluginsMaskReflectsSystemTMDBKeyWithoutLeak(t *testing.T) {
+	srv, db, _ := newP5TestServer(t)
+	sys := store.DefaultSystemSettings()
+	sys.TmdbAPIKey = "tmdb_sys_only_secret_999"
+	if err := db.SaveSystemSettings(sys); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure ext_meta_tmdb plugin config itself has no tmdbApiKey.
+	if err := db.SavePlugin("ext_meta_tmdb", true, map[string]any{"useProxy": true, "proxyUrl": ""}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/plugins", nil))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v2/plugins failed: %d %s", rec.Code, body)
+	}
+	if strings.Contains(body, "tmdb_sys_only_secret_999") {
+		t.Fatal("GET /api/v2/plugins must NEVER leak plaintext TMDB key")
+	}
+	if !strings.Contains(body, `"hasTmdbKey":true`) {
+		t.Fatalf("expected ext_meta_tmdb to report hasTmdbKey=true from SystemSettings, got %s", body)
+	}
+}
