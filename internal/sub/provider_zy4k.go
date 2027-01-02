@@ -24,9 +24,73 @@ const (
 	zy4kAjaxPath       = "/zy-admin/admin-ajax.php"
 	zy4kMaxBodyBytes   = 4 << 20
 	zy4kDefaultCheckin = "08:30"
-	zy4kMaxAutoUnlocks = 2
-	zy4kMaxFilePreview = 3
+	zy4kMaxFilePreview = 5
+	// Zy4kLockedScheme marks a 臻影4K resource that requires points before revealing its share URL.
+	Zy4kLockedScheme = "zy4k-locked://"
 )
+
+// Zy4kUnlockResult holds the revealed cloud share link and point balance after unlocking a card.
+type Zy4kUnlockResult struct {
+	PanID    string `json:"panId"`
+	URL      string `json:"url"`
+	PassCode string `json:"passCode,omitempty"`
+	Points   int    `json:"points,omitempty"`
+	Balance  int    `json:"balance,omitempty"`
+	Message  string `json:"message"`
+}
+
+// FormatZy4kLockedURL encodes a locked 臻影4K resource reference without storing any secret link.
+func FormatZy4kLockedURL(panID string, points int) string {
+	if points < 0 {
+		points = 0
+	}
+	return fmt.Sprintf("%s%s?points=%d", Zy4kLockedScheme, strings.TrimSpace(panID), points)
+}
+
+// ParseZy4kLockedURL parses a zy4k-locked://<panId>?points=<N> URL.
+func ParseZy4kLockedURL(rawURL string) (panID string, points int, ok bool) {
+	s := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(s, Zy4kLockedScheme) {
+		return "", 0, false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", 0, false
+	}
+	panID = strings.TrimSpace(u.Host)
+	if panID == "" {
+		panID = strings.Trim(strings.TrimSpace(u.Path), "/")
+	}
+	if panID == "" {
+		return "", 0, false
+	}
+	if pv := strings.TrimSpace(u.Query().Get("points")); pv != "" {
+		if n, perr := strconv.Atoi(pv); perr == nil && n > 0 {
+			points = n
+		}
+	}
+	return panID, points, true
+}
+
+// IsLockedPointsURL reports whether rawURL represents an un-unlocked point-gated resource.
+func IsLockedPointsURL(rawURL string) bool {
+	_, _, ok := ParseZy4kLockedURL(rawURL)
+	return ok
+}
+
+// CandidateLockedPoints checks whether a candidate requires points to unlock and returns the cost.
+func CandidateLockedPoints(c Candidate) (locked bool, points int) {
+	if _, pts, ok := ParseZy4kLockedURL(c.URL); ok {
+		if pts == 0 && c.RawMeta != nil {
+			pts = cfgInt(c.RawMeta["points"], 0)
+		}
+		return true, pts
+	}
+	if c.RawMeta != nil && cfgBool(c.RawMeta["locked"], false) {
+		return true, cfgInt(c.RawMeta["points"], 0)
+	}
+	return false, 0
+}
 
 var (
 	reZy4kThemeJSON   = regexp.MustCompile(`var\s+ZY_THEME\s*=\s*(\{.*?\})\s*;`)
@@ -753,7 +817,110 @@ func (z *Zy4kProvider) fetchPanFilesMeta(ctx context.Context, client *http.Clien
 	return totalBytes, eps, hasZh, nextCookie
 }
 
-// Search queries 臻影4K and extracts supported guangya/pan123/magnet candidates while protecting user points.
+// CanAutoUnlock reports whether automatic point unlocking is permitted for a given point cost.
+func (z *Zy4kProvider) CanAutoUnlock(points int) bool {
+	cfg := z.resolveConfig()
+	if !cfg.Enabled || !cfgBool(cfg.Raw["autoUnlock"], false) {
+		return false
+	}
+	maxPts := cfgInt(cfg.Raw["maxUnlockPoints"], 5)
+	if maxPts < 0 {
+		maxPts = 0
+	}
+	if points > maxPts {
+		return false
+	}
+	cookie := strings.TrimSpace(cfgString(cfg.Raw["cookie"]))
+	user := strings.TrimSpace(cfgString(cfg.Raw["username"]))
+	pass := strings.TrimSpace(cfgString(cfg.Raw["password"]))
+	return cookie != "" || (user != "" && pass != "")
+}
+
+// UnlockPan explicitly spends points to unlock one 臻影4K resource card and clears search cache.
+func (z *Zy4kProvider) UnlockPan(ctx context.Context, panID string) (Zy4kUnlockResult, error) {
+	id := strings.TrimSpace(panID)
+	if id == "" {
+		return Zy4kUnlockResult{}, errors.New("缺少臻影4K资源 ID（panId）")
+	}
+	cfg := z.resolveConfig()
+	if !cfg.Enabled {
+		return Zy4kUnlockResult{}, errors.New("臻影4K插件已停用")
+	}
+	cookie := strings.TrimSpace(cfgString(cfg.Raw["cookie"]))
+	user := strings.TrimSpace(cfgString(cfg.Raw["username"]))
+	pass := strings.TrimSpace(cfgString(cfg.Raw["password"]))
+	if cookie == "" && user != "" && pass != "" {
+		if _, lerr := z.Login(ctx); lerr != nil {
+			return Zy4kUnlockResult{}, lerr
+		}
+		cfg = z.resolveConfig()
+		cookie = strings.TrimSpace(cfgString(cfg.Raw["cookie"]))
+	}
+	if cookie == "" {
+		return Zy4kUnlockResult{}, errors.New("请先登录臻影4K或粘贴浏览器 Cookie 后再解锁")
+	}
+	ua := z.uaFor(cfg)
+	doUnlock := func(ck string) (zy4kAjaxEnvelope, int, error) {
+		client, err := z.newClient(cfg, cfg.BaseURL, ck)
+		if err != nil {
+			return zy4kAjaxEnvelope{}, 0, err
+		}
+		form := url.Values{}
+		form.Set("post_id", id)
+		env, status, _, aerr := z.postAjaxWithNonceRetry(ctx, client, ua, cfg.BaseURL, cfg.BaseURL+"/", "pan_unlock", form, false, ck)
+		return env, status, aerr
+	}
+	env, status, err := doUnlock(cookie)
+	if err != nil {
+		return Zy4kUnlockResult{}, err
+	}
+	if zy4kIsNotLoggedIn(env, status) && user != "" && pass != "" {
+		if _, lerr := z.Login(ctx); lerr == nil {
+			cfg = z.resolveConfig()
+			cookie = strings.TrimSpace(cfgString(cfg.Raw["cookie"]))
+			env, status, err = doUnlock(cookie)
+			if err != nil {
+				return Zy4kUnlockResult{}, err
+			}
+		}
+	}
+	if !env.Success {
+		_, msg := zy4kExtractErrMeta(env.Data)
+		if msg == "" {
+			msg = fmt.Sprintf("解锁失败（HTTP %d）", status)
+		}
+		return Zy4kUnlockResult{}, errors.New(msg)
+	}
+	var ud struct {
+		URL     string `json:"url"`
+		Code    string `json:"code"`
+		Points  int    `json:"points"`
+		Balance int    `json:"balance"`
+	}
+	if err := json.Unmarshal(env.Data, &ud); err != nil || strings.TrimSpace(ud.URL) == "" {
+		return Zy4kUnlockResult{}, errors.New("臻影4K解锁响应未包含有效网盘链接")
+	}
+	if ud.Balance > 0 {
+		z.persistCheckinPatch(map[string]any{"lastCheckinBalance": ud.Balance})
+	}
+	z.ResetSession()
+	msg := "解锁成功"
+	if ud.Points > 0 && ud.Balance > 0 {
+		msg = fmt.Sprintf("解锁成功，消耗 %d 积分，当前余额 %d 积分", ud.Points, ud.Balance)
+	} else if ud.Points > 0 {
+		msg = fmt.Sprintf("解锁成功，消耗 %d 积分", ud.Points)
+	}
+	return Zy4kUnlockResult{
+		PanID:    id,
+		URL:      strings.TrimSpace(ud.URL),
+		PassCode: strings.TrimSpace(ud.Code),
+		Points:   ud.Points,
+		Balance:  ud.Balance,
+		Message:  msg,
+	}, nil
+}
+
+// Search queries 臻影4K and returns both free and locked point-gated candidates without spending points.
 func (z *Zy4kProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, error) {
 	cfg := z.resolveConfig()
 	if !cfg.Enabled && !q.DirectTest {
@@ -764,13 +931,8 @@ func (z *Zy4kProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, 
 		return nil, nil
 	}
 	cookie := strings.TrimSpace(cfgString(cfg.Raw["cookie"]))
-	autoUnlock := cfgBool(cfg.Raw["autoUnlock"], false)
-	maxUnlockPoints := cfgInt(cfg.Raw["maxUnlockPoints"], 5)
-	if maxUnlockPoints < 0 {
-		maxUnlockPoints = 0
-	}
 
-	cacheKey := fmt.Sprintf("zy4k|%s|%s|%s|%d|%v|%d|%s", cfg.BaseURL, kw, q.MediaType, cfg.MaxResults, autoUnlock, maxUnlockPoints, ShortHash8(cfg.effectiveProxy()+"|"+cookie))
+	cacheKey := fmt.Sprintf("zy4k|%s|%s|%s|%d|%s", cfg.BaseURL, kw, q.MediaType, cfg.MaxResults, ShortHash8(cfg.effectiveProxy()+"|"+cookie))
 	if !q.DirectTest {
 		if cached, ok := z.cache.get(cacheKey); ok {
 			for i := range cached {
@@ -835,7 +997,6 @@ func (z *Zy4kProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, 
 	}
 
 	var out []Candidate
-	unlocksUsed := 0
 	previewsUsed := 0
 	savedCookie := cookie
 
@@ -874,47 +1035,58 @@ func (z *Zy4kProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, 
 			panURL := strings.TrimSpace(attrVal(card, "data-pan-url"))
 			panCode := strings.TrimSpace(attrVal(card, "data-pan-code"))
 			points := parseZy4kPoints(card)
-
-			// Strict point protection: only unlock when explicitly enabled, logged in, within budget & per-search cap.
-			if panURL == "" && panID != "" && autoUnlock && savedCookie != "" && points <= maxUnlockPoints && unlocksUsed < zy4kMaxAutoUnlocks {
-				form := url.Values{}
-				form.Set("post_id", panID)
-				env, uStatus, ck, uerr := z.postAjaxWithNonceRetry(ctx, client, ua, cfg.BaseURL, detailURL, "pan_unlock", form, false, savedCookie)
-				savedCookie = ck
-				if uerr == nil && uStatus == http.StatusOK && env.Success {
-					var ud struct {
-						URL  string `json:"url"`
-						Code string `json:"code"`
-					}
-					if json.Unmarshal(env.Data, &ud) == nil && strings.TrimSpace(ud.URL) != "" {
-						panURL = strings.TrimSpace(ud.URL)
-						if panCode == "" {
-							panCode = strings.TrimSpace(ud.Code)
-						}
-						unlocksUsed++
-					}
-				}
-			}
-
-			if panURL == "" {
-				continue
-			}
 			title := composeZy4kTitle(pageTitle, panTitle, panSub)
-			originRef := "zy4k:" + panID
-			if panID == "" {
-				originRef = "zy4k:" + detailURL
+
+			var cand Candidate
+			if panURL == "" {
+				if panID == "" {
+					continue
+				}
+				// Expose locked point-gated resource for display & deferred unlocking; never spend points during search.
+				sh, hasSH := ExtractSeasonHintExplicit(title)
+				cand = Candidate{
+					SubscriptionID: q.SubscriptionID,
+					Fingerprint:    "zy4k:locked:" + panID,
+					Origin:         "zy4k",
+					OriginRef:      "zy4k:" + panID,
+					Kind:           kind,
+					Title:          strings.TrimSpace(title),
+					URL:            FormatZy4kLockedURL(panID, points),
+					Episodes:       ExtractEpisodes(title),
+					SeasonHint:     sh,
+					HasSeasonHint:  hasSH,
+					HasChineseSub:  DetectChineseSub(title),
+					QualityRank:    DetectQualityRank(title),
+					Seeds:          -1,
+					ActivityLabel:  ActivityLabel(-1),
+					RawMeta: map[string]any{
+						"panId":     panID,
+						"points":    points,
+						"locked":    true,
+						"detailUrl": detailURL,
+					},
+				}
+			} else {
+				originRef := "zy4k:" + panID
+				if panID == "" {
+					originRef = "zy4k:" + detailURL
+				}
+				built, ok := makeSiteCandidate(q.SubscriptionID, "zy4k", originRef, title, panURL, panCode, -1, 0)
+				if !ok {
+					continue
+				}
+				cand = built
+				if cand.RawMeta == nil {
+					cand.RawMeta = make(map[string]any)
+				}
+				if panID != "" {
+					cand.RawMeta["panId"] = panID
+				}
+				cand.RawMeta["points"] = points
+				cand.RawMeta["locked"] = false
+				cand.RawMeta["detailUrl"] = detailURL
 			}
-			cand, ok := makeSiteCandidate(q.SubscriptionID, "zy4k", originRef, title, panURL, panCode, -1, 0)
-			if !ok {
-				continue
-			}
-			if cand.RawMeta == nil {
-				cand.RawMeta = make(map[string]any)
-			}
-			if panID != "" {
-				cand.RawMeta["panId"] = panID
-			}
-			cand.RawMeta["points"] = points
+
 			// Light free metadata enrichment via pan_files (costs 0 points).
 			if panID != "" && previewsUsed < zy4kMaxFilePreview && (cand.SizeBytes == 0 || len(cand.Episodes) == 0) {
 				previewsUsed++

@@ -1616,7 +1616,7 @@ func buildPluginFields(id string, cfg map[string]any) []PluginField {
 			{Key: "checkinTime", Label: "每日签到时间 (HH:MM)", Val: strDefault(cfg["checkinTime"], "08:30")},
 			{Key: "maxUnlockPoints", Label: "自动解锁积分上限", Val: strDefault(cfg["maxUnlockPoints"], "5")},
 			{Key: "autoCheckin", Label: "开启每日自动签到", Type: "bool", Val: boolDefault(cfg["autoCheckin"], true)},
-			{Key: "autoUnlock", Label: "搜索时自动积分解锁需付费资源", Type: "bool", Val: boolDefault(cfg["autoUnlock"], false)},
+			{Key: "autoUnlock", Label: "订阅无免费源时自动积分解锁", Type: "bool", Val: boolDefault(cfg["autoUnlock"], false)},
 			{Key: "useProxy", Label: "复用全局网络代理", Type: "bool", Val: boolDefault(cfg["useProxy"], false)},
 			{Key: "proxyUrl", Label: "独立代理地址（可选，留空跟随全局）", Val: strDefault(cfg["proxyUrl"], "")},
 			{Key: "minIntervalSec", Label: "最小请求间隔（秒）", Val: strDefault(cfg["minIntervalSec"], "3")},

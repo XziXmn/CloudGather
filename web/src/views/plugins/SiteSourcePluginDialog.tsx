@@ -10,7 +10,7 @@ import {
   KSwitch,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
-import { KIND_LABEL } from '@/views/subscriptions/constants'
+import { KIND_LABEL, parseLockedPointsMeta } from '@/views/subscriptions/constants'
 
 import type { ExtensionItem } from '@/data/store'
 
@@ -94,6 +94,7 @@ export function SiteSourcePluginDialog({
   const [testErr, setTestErr] = useState('')
   const [testMeta, setTestMeta] = useState<{ count: number; durationMs: number } | null>(null)
   const [testResults, setTestResults] = useState<SubscriptionCandidateItem[]>([])
+  const [unlockingPanId, setUnlockingPanId] = useState('')
 
   useEffect(() => {
     testReqRef.current += 1
@@ -505,6 +506,35 @@ export function SiteSourcePluginDialog({
     }
   }
 
+  const runUnlockResult = async (idx: number, panId: string) => {
+    if (!panId || unlockingPanId) return
+    setUnlockingPanId(panId)
+    try {
+      const res = await api.unlockZy4kResource(panId)
+      if (!mountedRef.current) return
+      setTestResults(prev =>
+        prev.map((item, i) =>
+          i === idx
+            ? {
+                ...item,
+                url: res.url,
+                passCode: res.passCode || item.passCode,
+                rawMeta: { ...(item.rawMeta || {}), locked: false, unlockedPoints: res.points, balance: res.balance },
+              }
+            : item,
+        ),
+      )
+      if (res.balance && res.balance > 0) {
+        setCheckinMeta(prev => ({ ...prev, balance: res.balance }))
+      }
+      toast.success(res.message || '解锁成功')
+    } catch (e: any) {
+      if (mountedRef.current) toast.error(e?.message || '解锁失败')
+    } finally {
+      if (mountedRef.current) setUnlockingPanId('')
+    }
+  }
+
   return (
     <KDialog
       open={open}
@@ -794,23 +824,46 @@ export function SiteSourcePluginDialog({
           )}
           {testResults.length > 0 && (
             <div className="max-h-[220px] divide-y divide-border/70 overflow-y-auto rounded-xl border border-border">
-              {testResults.map((r, idx) => (
-                <div key={r.fingerprint || `${r.origin}:${r.kind}:${r.url}:${idx}`} className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-[12px]">
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[10.5px] font-medium primary-text">
-                        {KIND_LABEL[r.kind] || r.kind}
-                      </span>
-                      <span className="font-medium text-foreground">{r.title}</span>
-                      {r.passCode && <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">码 {r.passCode}</span>}
+              {testResults.map((r, idx) => {
+                const lockMeta = parseLockedPointsMeta(r)
+                return (
+                  <div key={r.fingerprint || `${r.origin}:${r.kind}:${r.url}:${idx}`} className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-[12px]">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[10.5px] font-medium primary-text">
+                          {KIND_LABEL[r.kind] || r.kind}
+                        </span>
+                        {lockMeta.locked && (
+                          <span className="rounded bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text num">
+                            {lockMeta.points > 0 ? `需 ${lockMeta.points} 积分` : '需积分解锁'}
+                          </span>
+                        )}
+                        <span className="font-medium text-foreground">{r.title}</span>
+                        {r.passCode && <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">码 {r.passCode}</span>}
+                      </div>
+                      <div className="break-all font-mono text-[11px] text-muted-foreground">
+                        {lockMeta.locked
+                          ? `解锁后查看网盘链接${lockMeta.points > 0 ? `（消耗 ${lockMeta.points} 积分）` : ''}`
+                          : r.url}
+                      </div>
                     </div>
-                    <div className="break-all font-mono text-[11px] text-muted-foreground">{r.url}</div>
+                    {lockMeta.locked ? (
+                      <KButton
+                        variant="outline"
+                        size="sm"
+                        disabled={Boolean(unlockingPanId)}
+                        onClick={() => void runUnlockResult(idx, lockMeta.panId)}
+                      >
+                        {unlockingPanId === lockMeta.panId ? '解锁中...' : '解锁'}
+                      </KButton>
+                    ) : (
+                      <KButton variant="ghost" size="sm" onClick={() => void copyText(r.url, '已复制链接')}>
+                        复制
+                      </KButton>
+                    )}
                   </div>
-                  <KButton variant="ghost" size="sm" onClick={() => void copyText(r.url, '已复制链接')}>
-                    复制
-                  </KButton>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>

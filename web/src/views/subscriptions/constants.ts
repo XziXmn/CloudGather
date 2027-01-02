@@ -94,6 +94,36 @@ export const ORIGIN_LABEL: Record<string, string> = {
   nyaa: 'Nyaa 动漫',
 }
 
+export function parseLockedPointsMeta(c: { url?: string; rawMeta?: Record<string, any> }): {
+  locked: boolean
+  panId: string
+  points: number
+} {
+  const url = String(c.url || '').trim()
+  if (url.startsWith('zy4k-locked://')) {
+    const rest = url.slice('zy4k-locked://'.length)
+    const [hostPart, queryPart] = rest.split('?')
+    const panId = (hostPart || '').replace(/^\/+|\/+$/g, '').trim()
+    let points = 0
+    if (queryPart) {
+      const m = queryPart.match(/(?:^|&)points=(\d+)/)
+      if (m) points = Number(m[1]) || 0
+    }
+    if (points === 0 && typeof c.rawMeta?.points === 'number') {
+      points = c.rawMeta.points
+    }
+    return { locked: Boolean(panId), panId, points }
+  }
+  if (c.rawMeta?.locked === true && c.rawMeta?.panId) {
+    return {
+      locked: true,
+      panId: String(c.rawMeta.panId).trim(),
+      points: Number(c.rawMeta.points) || 0,
+    }
+  }
+  return { locked: false, panId: '', points: 0 }
+}
+
 export const KIND_LABEL: Record<string, string> = {
   share_guangya: '光鸭分享',
   share_123: '123 分享',

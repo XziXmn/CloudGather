@@ -151,22 +151,53 @@ func TestZy4kProvider_SearchFreeAndUnlockGuard(t *testing.T) {
 	}
 	z := NewZy4kProvider(db)
 
-	// 1. Default autoUnlock=false returns only free guangya card and never calls pan_unlock.
+	// 1. Search returns free + locked point-gated cards without ever calling pan_unlock during search.
 	cands, err := z.Search(context.Background(), SearchQuery{Keyword: "测试剧", MediaType: "tv", DirectTest: true})
 	if err != nil {
 		t.Fatalf("search failed: %v", err)
 	}
 	if unlockCalls.Load() != 0 {
-		t.Fatalf("expected 0 pan_unlock calls with autoUnlock=false, got %d", unlockCalls.Load())
+		t.Fatalf("expected 0 pan_unlock calls during search, got %d", unlockCalls.Load())
 	}
-	if len(cands) != 1 || cands[0].Kind != "share_guangya" || cands[0].SizeBytes != 1073741824 || !cands[0].HasChineseSub {
-		t.Fatalf("unexpected candidates with autoUnlock=false: %+v", cands)
+	if len(cands) != 3 {
+		t.Fatalf("expected 3 candidates (1 free + 2 locked point cards, skipping zyjson), got %d: %+v", len(cands), cands)
 	}
 	if filePreviewCalls.Load() == 0 {
 		t.Fatal("expected pan_files free enrichment to run")
 	}
 
-	// 2. Enabling autoUnlock=true with maxUnlockPoints=5 unlocks only the 3-point 123 card (skips 20-point & zyjson).
+	// 2. Search ranking strictly puts free candidate before locked point cards, and 3pt before 20pt.
+	rankedSearch, _ := FilterAndScoreSearchCandidates(SearchQuery{Keyword: "测试剧", MediaType: "tv"}, cands)
+	if len(rankedSearch) != 3 {
+		t.Fatalf("expected all 3 relevant candidates kept after ranking, got %+v", rankedSearch)
+	}
+	l0, _ := CandidateLockedPoints(rankedSearch[0])
+	l1, p1 := CandidateLockedPoints(rankedSearch[1])
+	l2, p2 := CandidateLockedPoints(rankedSearch[2])
+	if l0 || !l1 || !l2 || p1 != 3 || p2 != 20 {
+		t.Fatalf("expected order [free, 3pt, 20pt], got [(%v), (%v,%d), (%v,%d)]", l0, l1, p1, l2, p2)
+	}
+	if rankedSearch[0].SizeBytes != 1073741824 || !rankedSearch[0].HasChineseSub {
+		t.Fatalf("expected free pan_files metadata on free candidate, got %+v", rankedSearch[0])
+	}
+
+	// 3. Subscription ranking also strictly puts free before locked points, and 3pt before 20pt.
+	subObj := store.Subscription{Title: "测试剧", MediaType: "tv", MinQuality: "1080p", ZhOnly: false}
+	rankedSub := ScoreAndRankCandidatesWithRules(subObj, nil, cands, nil, "zh")
+	if len(rankedSub) != 3 {
+		t.Fatalf("expected 3 ranked sub candidates, got %+v", rankedSub)
+	}
+	sl0, _ := CandidateLockedPoints(rankedSub[0])
+	sl1, sp1 := CandidateLockedPoints(rankedSub[1])
+	sl2, sp2 := CandidateLockedPoints(rankedSub[2])
+	if sl0 || !sl1 || !sl2 || sp1 != 3 || sp2 != 20 {
+		t.Fatalf("expected sub order [free, 3pt, 20pt], got [(%v), (%v,%d), (%v,%d)]", sl0, sl1, sp1, sl2, sp2)
+	}
+
+	// 4. Explicit deferred UnlockPan unlocks only the requested card (102) and enforces CanAutoUnlock budget.
+	if z.CanAutoUnlock(3) {
+		t.Fatal("expected CanAutoUnlock(3)=false when autoUnlock=false")
+	}
 	if err := db.SavePlugin("ext_src_zy4k", true, map[string]any{
 		"baseUrl":         srv.URL,
 		"autoUnlock":      true,
@@ -175,23 +206,19 @@ func TestZy4kProvider_SearchFreeAndUnlockGuard(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	z.ResetSession()
-	cands2, err := z.Search(context.Background(), SearchQuery{Keyword: "测试剧", MediaType: "tv", DirectTest: true})
-	if err != nil {
-		t.Fatalf("search with autoUnlock failed: %v", err)
+	if !z.CanAutoUnlock(3) || z.CanAutoUnlock(20) {
+		t.Fatal("expected CanAutoUnlock(3)=true and CanAutoUnlock(20)=false with maxUnlockPoints=5")
+	}
+	ures, err := z.UnlockPan(context.Background(), "102")
+	if err != nil || ures.URL != "https://www.123pan.com/s/unlock102" || ures.PassCode != "ab12" || ures.Balance != 82 {
+		t.Fatalf("unexpected UnlockPan result: %+v err=%v", ures, err)
 	}
 	if unlockCalls.Load() != 1 {
-		t.Fatalf("expected exactly 1 pan_unlock call (3pt card only), got %d", unlockCalls.Load())
+		t.Fatalf("expected exactly 1 pan_unlock call after explicit UnlockPan, got %d", unlockCalls.Load())
 	}
-	if len(cands2) != 2 {
-		t.Fatalf("expected 2 candidates (free guangya + unlocked 123), got %+v", cands2)
-	}
-	kinds := map[string]bool{}
-	for _, c := range cands2 {
-		kinds[c.Kind] = true
-	}
-	if !kinds["share_guangya"] || !kinds["share_123"] {
-		t.Fatalf("expected share_guangya and share_123 candidates, got %+v", cands2)
+	// Locked URL helper roundtrip sanity.
+	if pid, pts, ok := ParseZy4kLockedURL(FormatZy4kLockedURL("102", 3)); !ok || pid != "102" || pts != 3 {
+		t.Fatalf("locked URL roundtrip failed: pid=%q pts=%d ok=%v", pid, pts, ok)
 	}
 }
 

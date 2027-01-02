@@ -22,6 +22,7 @@ import {
   ORIGIN_LABEL,
   applyDefaultConfigToForm,
   makeEmptySubForm,
+  parseLockedPointsMeta,
   type SubFormState,
 } from './constants'
 import { SubMetaSearchPanel, resolveSubType } from './SubMetaSearchPanel'
@@ -568,6 +569,37 @@ export function SubSearchWorkspace({
     return ('/' + raw).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
   }
 
+  const unlockCandidateInPlace = async (c: SubscriptionCandidateItem, key: string): Promise<SubscriptionCandidateItem | null> => {
+    const lockMeta = parseLockedPointsMeta(c)
+    if (!lockMeta.locked) return c
+    const res = await api.unlockZy4kResource(lockMeta.panId)
+    const updated: SubscriptionCandidateItem = {
+      ...c,
+      url: res.url,
+      passCode: res.passCode || c.passCode,
+      rawMeta: { ...(c.rawMeta || {}), locked: false, unlockedPoints: res.points, balance: res.balance },
+    }
+    if (mountedRef.current) {
+      setResCandidates(prev => prev.map(item => (candidateKey(item) === key ? updated : item)))
+    }
+    toast.success(res.message || '解锁成功')
+    return updated
+  }
+
+  const handleUnlockOnly = async (c: SubscriptionCandidateItem, key: string) => {
+    if (resActionBusyRef.current || actingResKey) return
+    resActionBusyRef.current = true
+    setActingResKey(key)
+    try {
+      await unlockCandidateInPlace(c, key)
+    } catch (e: any) {
+      if (mountedRef.current) toast.error(`解锁失败：${e?.message || '未知错误'}`)
+    } finally {
+      resActionBusyRef.current = false
+      if (mountedRef.current) setActingResKey(null)
+    }
+  }
+
   const handleResourceAction = async (c: SubscriptionCandidateItem, key: string) => {
     if (/(^|[/\\])\.\.([/\\]|$)/.test(targetDstPath)) {
       toast.error('保存目录不能包含非法路径片段（..）')
@@ -589,13 +621,19 @@ export function SubSearchWorkspace({
     resActionBusyRef.current = true
     setActingResKey(key)
     try {
-      if (c.kind === 'share_123' || c.kind === 'share_guangya') {
-        const res = await api.quickSaveShare(sid, { url: c.url, passCode: c.passCode, dstDirRel: dst })
+      let activeCand = c
+      if (parseLockedPointsMeta(c).locked) {
+        const unlocked = await unlockCandidateInPlace(c, key)
+        if (!unlocked || !mountedRef.current) return
+        activeCand = unlocked
+      }
+      if (activeCand.kind === 'share_123' || activeCand.kind === 'share_guangya') {
+        const res = await api.quickSaveShare(sid, { url: activeCand.url, passCode: activeCand.passCode, dstDirRel: dst })
         if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
         toast.success(`已转存 ${res.savedCount} 个文件至 ${res.dstDir}`)
-      } else if (c.kind === 'rapid') {
-        const res = await api.importRapidFiles(sid, { dstDirRel: dst, manifest: c.url })
+      } else if (activeCand.kind === 'rapid') {
+        const res = await api.importRapidFiles(sid, { dstDirRel: dst, manifest: activeCand.url })
         if (!mountedRef.current) return
         if (res.matched > 0 || (res.skipped ?? 0) > 0) {
           setDoneResKeys(prev => new Set(prev).add(doneKey))
@@ -603,14 +641,14 @@ export function SubSearchWorkspace({
         } else {
           toast.warning(`秒传未命中，未写入文件（未命中 ${res.missed}）`)
         }
-      } else if (c.kind === 'magnet') {
-        const safeName = (c.title || '')
+      } else if (activeCand.kind === 'magnet') {
+        const safeName = (activeCand.title || '')
           .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 180)
         await api.addStorageOffline(sid, {
-          url: c.url,
+          url: activeCand.url,
           dstDirRel: dst,
           newName: !safeName || safeName === '.' || safeName === '..' ? undefined : safeName,
         })
@@ -887,6 +925,7 @@ export function SubSearchWorkspace({
           resolveCandidateStorage={resolveCandidateStorage}
           onRunResourceSearch={kw => void runResourceSearch(kw)}
           onResourceAction={(c, key) => void handleResourceAction(c, key)}
+          onUnlockResource={(c, key) => void handleUnlockOnly(c, key)}
         />
       )}
     </div>

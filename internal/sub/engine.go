@@ -379,14 +379,52 @@ func (e *Engine) LoginZy4k(ctx context.Context) (int, int64, error) {
 	}
 	defer done()
 	ctx = opCtx
-	for _, p := range e.getProviders() {
-		if zp, ok := p.(*Zy4kProvider); ok {
-			start := time.Now()
-			cnt, err := zp.Login(ctx)
-			return cnt, time.Since(start).Milliseconds(), err
-		}
+	if zp := e.findZy4kProvider(); zp != nil {
+		start := time.Now()
+		cnt, err := zp.Login(ctx)
+		return cnt, time.Since(start).Milliseconds(), err
 	}
 	return 0, 0, fmt.Errorf("未找到臻影4K搜索插件")
+}
+
+func (e *Engine) findZy4kProvider() *Zy4kProvider {
+	for _, p := range e.getProviders() {
+		if zp, ok := p.(*Zy4kProvider); ok {
+			return zp
+		}
+	}
+	return nil
+}
+
+// CanAutoUnlockZy4k reports whether automatic deferred unlocking is enabled and within budget.
+func (e *Engine) CanAutoUnlockZy4k(points int) bool {
+	if zp := e.findZy4kProvider(); zp != nil {
+		return zp.CanAutoUnlock(points)
+	}
+	return false
+}
+
+// UnlockZy4kPan explicitly spends points to unlock one 臻影4K share card and logs the operation.
+func (e *Engine) UnlockZy4kPan(ctx context.Context, panID string) (Zy4kUnlockResult, error) {
+	opCtx, done, ok := e.trackOp(ctx)
+	if !ok {
+		return Zy4kUnlockResult{}, errors.New("订阅引擎正在停机或恢复备份，请稍后重试")
+	}
+	defer done()
+	ctx = opCtx
+	zp := e.findZy4kProvider()
+	if zp == nil {
+		return Zy4kUnlockResult{}, errors.New("未找到臻影4K搜索插件")
+	}
+	res, err := zp.UnlockPan(ctx, panID)
+	if e.db != nil {
+		if err != nil {
+			_, _ = e.db.AppendLog("", "sub_zy4k_unlock", "臻影4K解锁", "warn", fmt.Sprintf("[%s] 解锁失败：%s", panID, err.Error()))
+		} else {
+			_, _ = e.db.AppendLog("", "sub_zy4k_unlock", "臻影4K解锁", "info", fmt.Sprintf("[%s] %s", panID, res.Message))
+		}
+	}
+	return res, err
 }
 
 // CheckinProvider runs an idempotent daily check-in against any registered provider implementing CheckinProvider.
@@ -2384,6 +2422,25 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 	if err != nil {
 		return err
 	}
+	if panID, _, isLocked := ParseZy4kLockedURL(c.URL); isLocked {
+		ures, uerr := e.UnlockZy4kPan(ctx, panID)
+		if uerr != nil {
+			return fmt.Errorf("臻影4K积分解锁失败：%w", uerr)
+		}
+		c.URL = ures.URL
+		if ures.PassCode != "" {
+			c.PassCode = ures.PassCode
+		}
+		if c.RawMeta == nil {
+			c.RawMeta = make(map[string]any)
+		}
+		c.RawMeta["locked"] = false
+		c.RawMeta["unlockedPoints"] = ures.Points
+		c.RawMeta["balance"] = ures.Balance
+		if e.db != nil {
+			_, _ = e.db.AppendLog("sub:"+s.ID, "", s.Title, "info", fmt.Sprintf("订阅《%s》已按需解锁臻影4K资源（消耗 %d 积分，余额 %d）", s.Title, ures.Points, ures.Balance))
+		}
+	}
 	candPrio := c.RulePriority
 	if candPrio <= 0 {
 		candPrio = e.resolveEpisodePriority(s, c.Title, c.QualityRank, c.HasChineseSub)
@@ -3471,6 +3528,14 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 	// Step 5 & 6: Policy decision (auto >= 0.85 / gray-zone AI review / ask_first or missing share cap).
 	if len(ranked) > 0 {
 		best := ranked[0]
+		if isLocked, pts := CandidateLockedPoints(best); isLocked && !e.CanAutoUnlockZy4k(pts) {
+			note := fmt.Sprintf("仅找到积分兜底资源（需消耗 %d 积分，未开启自动解锁或超出上限），请人工确认", pts)
+			if stored, isNew, _ := e.persistCandidate(best, "pending_approval", note); !isNew && stored.ID != "" && stored.Status != "executed" && stored.Status != "rejected" {
+				_ = e.db.UpdateCandidateDecision(stored.ID, "pending_approval", note)
+			}
+			sum.QueuedApproval++
+			goto afterCandidateDecision
+		}
 		canAuto := s.AutoMode == "auto" && best.Confidence >= 0.85
 		sameLink := func(a, b Candidate) bool {
 			ka := CanonicalResourceKey(a)

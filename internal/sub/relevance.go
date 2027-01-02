@@ -501,18 +501,25 @@ func FilterAndScoreSearchCandidates(q SearchQuery, cands []Candidate) ([]Candida
 			filteredOut++
 			continue
 		}
-		if c.Score > maxScore {
+		if locked, pts := CandidateLockedPoints(c); locked {
+			penalty := 18.0 + float64(min(pts, 20))*0.5
+			if c.Score-penalty < 35.0 {
+				c.Score = 35.0
+			} else {
+				c.Score -= penalty
+			}
+		} else if c.Score > maxScore {
 			maxScore = c.Score
 		}
 		kept = append(kept, c)
 	}
 
-	// Dynamic tail-noise cutoff when strong hits exist
+	// Dynamic tail-noise cutoff when strong free hits exist (never drop relevant locked point backups).
 	if maxScore >= 75.0 && len(kept) > 1 {
 		final := make([]Candidate, 0, len(kept))
 		floor := maxScore * 0.42
 		for _, c := range kept {
-			if c.Score < floor && c.Confidence < 0.65 {
+			if locked, _ := CandidateLockedPoints(c); !locked && c.Score < floor && c.Confidence < 0.65 {
 				filteredOut++
 				continue
 			}
@@ -522,8 +529,16 @@ func FilterAndScoreSearchCandidates(q SearchQuery, cands []Candidate) ([]Candida
 	}
 
 	sort.SliceStable(kept, func(i, j int) bool {
+		li, pi := CandidateLockedPoints(kept[i])
+		lj, pj := CandidateLockedPoints(kept[j])
+		if li != lj {
+			return !li
+		}
 		if kept[i].Score != kept[j].Score {
 			return kept[i].Score > kept[j].Score
+		}
+		if li && lj && pi != pj {
+			return pi < pj
 		}
 		if kept[i].Confidence != kept[j].Confidence {
 			return kept[i].Confidence > kept[j].Confidence

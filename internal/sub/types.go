@@ -913,9 +913,12 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 		} else {
 			c.RulePriority = FallbackPriority(c.QualityRank, c.HasChineseSub)
 		}
-		// Channel cost bonus: old share > zero-traffic rapid > new cloud share > cloud magnet offline
+		// Channel cost bonus: old share > zero-traffic rapid > new free cloud share > free magnet offline > locked point resource
+		isLocked, _ := CandidateLockedPoints(c)
 		originScore := 0.0
 		switch {
+		case isLocked:
+			originScore = 2.0
 		case c.Origin == "old_share":
 			originScore = 40.0
 		case c.Kind == "rapid":
@@ -948,12 +951,20 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 			hqBonus = 3.0
 		}
 		c.Score = float64(c.RulePriority)*2.0 + originScore + zhBonus + seedScore + hqBonus + float64(epHitCount)*5.0 + c.Confidence*10.0
-		if c.Score < 35.0 {
+		if c.Score < 35.0 && !isLocked {
 			continue
 		}
 		out = append(out, c)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
+		li, pi := CandidateLockedPoints(out[i])
+		lj, pj := CandidateLockedPoints(out[j])
+		if li != lj {
+			return !li
+		}
+		if li && lj && pi != pj {
+			return pi < pj
+		}
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
 		}

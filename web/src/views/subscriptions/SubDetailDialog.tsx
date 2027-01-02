@@ -34,6 +34,7 @@ import {
   WINDOW_STATE_LABEL,
   getMediaTypeLabel,
   isSingleVideoMediaType,
+  parseLockedPointsMeta,
 } from './constants'
 
 type MergedCandidate = SubscriptionCandidateItem & { __isLive?: boolean }
@@ -288,6 +289,7 @@ export function SubDetailDialog({
                     const isShare = c.kind === 'share_123' || c.kind === 'share_guangya'
                     const isMagnet = c.kind === 'magnet'
                     const isRapid = c.kind === 'rapid'
+                    const lockMeta = parseLockedPointsMeta(c)
                     const actionKey = c.id || c.url
                     const prio = (c.rulePriority && c.rulePriority > 0) ? c.rulePriority : Number(c.rawMeta?.rulePriority || 0)
                     return (
@@ -306,6 +308,11 @@ export function SubDetailDialog({
                                   零流量秒传
                                 </span>
                               )}
+                              {lockMeta.locked && (
+                                <span className="rounded bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text num">
+                                  {lockMeta.points > 0 ? `需 ${lockMeta.points} 积分` : '需积分解锁'}
+                                </span>
+                              )}
                               <StatusText tone={meta.tone}>{isLive ? '即时搜索' : meta.label}</StatusText>
                             </div>
                             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground num">
@@ -316,7 +323,9 @@ export function SubDetailDialog({
                               {c.confidence > 0 && <span>置信度 {Math.round(c.confidence * 100)}%</span>}
                             </div>
                           </div>
-                          <KButton variant="ghost" size="sm" onClick={() => void copyText(c.url, '已复制链接')}>复制链接</KButton>
+                          {!lockMeta.locked && (
+                            <KButton variant="ghost" size="sm" onClick={() => void copyText(c.url, '已复制链接')}>复制链接</KButton>
+                          )}
                         </div>
                         <div className="flex flex-wrap justify-end gap-2">
                           {!isLive && (c.status === 'pending_approval' || c.status === 'needs_ai_review') && (
@@ -388,7 +397,7 @@ export function SubDetailDialog({
                                   }
                                 }}
                               >
-                                <IconCheck className="h-3.5 w-3.5" /> {isRapid ? '一键秒传' : isMagnet ? '批准离线' : '一键转存'}
+                                <IconCheck className="h-3.5 w-3.5" /> {lockMeta.locked ? (lockMeta.points > 0 ? `解锁并执行 (${lockMeta.points} 积分)` : '解锁并执行') : isRapid ? '一键秒传' : isMagnet ? '批准离线' : '一键转存'}
                               </KButton>
                             </>
                           )}

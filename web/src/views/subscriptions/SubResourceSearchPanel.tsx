@@ -16,7 +16,7 @@ import {
 import type { SubscriptionCandidateItem } from '@/lib/api'
 import type { StorageConn } from '@/data/store'
 import { cn, copyText } from '@/lib/utils'
-import { KIND_LABEL, ORIGIN_LABEL, QUALITY_RANK_LABEL } from './constants'
+import { KIND_LABEL, ORIGIN_LABEL, QUALITY_RANK_LABEL, parseLockedPointsMeta } from './constants'
 
 export type ResourceKindFilter = 'all' | 'share_123' | 'share_guangya' | 'rapid' | 'magnet'
 export type ResourceQualityFilter = 'all' | '0' | '1' | '2'
@@ -79,6 +79,7 @@ export function SubResourceSearchPanel({
   resolveCandidateStorage,
   onRunResourceSearch,
   onResourceAction,
+  onUnlockResource,
 }: {
   cloudStorages: StorageConn[]
   hasCloudStorage: boolean
@@ -119,6 +120,7 @@ export function SubResourceSearchPanel({
   resolveCandidateStorage: (c: SubscriptionCandidateItem) => CandidateStorageInfo
   onRunResourceSearch: (kw: string) => void
   onResourceAction: (c: SubscriptionCandidateItem, key: string) => void
+  onUnlockResource?: (c: SubscriptionCandidateItem, key: string) => void
 }) {
   return (
     <>
@@ -356,10 +358,11 @@ export function SubResourceSearchPanel({
             const isShare = c.kind === 'share_123' || c.kind === 'share_guangya'
             const isRapid = c.kind === 'rapid'
             const isMagnet = c.kind === 'magnet'
+            const lockMeta = parseLockedPointsMeta(c)
             const isActing = actingResKey === key
             const targetInfo = resolveCandidateStorage(c)
             const matchedStorageId = targetInfo.storage?.id || ''
-            const isDone = doneResKeys.has(`${matchedStorageId}:${normalizeDstPath(targetDstPath)}:${key}`)
+            const isDone = !lockMeta.locked && doneResKeys.has(`${matchedStorageId}:${normalizeDstPath(targetDstPath)}:${key}`)
             const actionTitle = targetInfo.mismatch && targetInfo.requiredLabel
               ? `需先添加${targetInfo.requiredLabel}`
               : targetInfo.autoSwitched && targetInfo.storage
@@ -383,6 +386,11 @@ export function SubResourceSearchPanel({
                         零流量秒传
                       </span>
                     )}
+                    {lockMeta.locked && (
+                      <span className="rounded bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text num">
+                        {lockMeta.points > 0 ? `需 ${lockMeta.points} 积分` : '需积分解锁'}
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] text-muted-foreground num">
                     <span className="rounded bg-subtle px-1.5 py-0.5 text-foreground/80">{ORIGIN_LABEL[c.origin] || c.origin}</span>
@@ -404,14 +412,26 @@ export function SubResourceSearchPanel({
                   </div>
                 </div>
                 <div className={cn('flex shrink-0 flex-wrap items-center gap-1.5', viewMode === 'card' && 'justify-end pt-1')}>
-                  <KButton
-                    variant="ghost"
-                    size="sm"
-                    className="h-8 rounded-lg px-2.5 text-[12px]"
-                    onClick={() => void copyText(c.url, '已复制资源链接')}
-                  >
-                    <IconCopy className="h-3.5 w-3.5" /> 复制
-                  </KButton>
+                  {lockMeta.locked ? (
+                    <KButton
+                      variant="ghost"
+                      size="sm"
+                      disabled={Boolean(actingResKey)}
+                      className="h-8 rounded-lg px-2.5 text-[12px]"
+                      onClick={() => onUnlockResource?.(c, key)}
+                    >
+                      解锁
+                    </KButton>
+                  ) : (
+                    <KButton
+                      variant="ghost"
+                      size="sm"
+                      className="h-8 rounded-lg px-2.5 text-[12px]"
+                      onClick={() => void copyText(c.url, '已复制资源链接')}
+                    >
+                      <IconCopy className="h-3.5 w-3.5" /> 复制
+                    </KButton>
+                  )}
                   {(isShare || isRapid || isMagnet) && (
                     <KButton
                       variant={isDone ? 'outline' : 'primary'}
@@ -443,13 +463,15 @@ export function SubResourceSearchPanel({
                             ? '处理中'
                             : targetInfo.mismatch && targetInfo.requiredLabel
                               ? `需添加${targetInfo.requiredLabel}`
-                              : isRapid
-                                ? '一键秒传'
-                                : isMagnet
-                                  ? '投递离线'
-                                  : targetInfo.autoSwitched && targetInfo.storage
-                                    ? `转存至 ${targetInfo.storage.name}`
-                                    : '一键转存'}
+                              : lockMeta.locked
+                                ? (isMagnet ? '解锁并离线' : '解锁并转存')
+                                : isRapid
+                                  ? '一键秒传'
+                                  : isMagnet
+                                    ? '投递离线'
+                                    : targetInfo.autoSwitched && targetInfo.storage
+                                      ? `转存至 ${targetInfo.storage.name}`
+                                      : '一键转存'}
                       </span>
                     </KButton>
                   )}

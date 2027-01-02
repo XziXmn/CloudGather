@@ -294,3 +294,69 @@ func TestPluginSecretEndpointAndCookiePreview(t *testing.T) {
 		t.Fatalf("expected 405 on POST /secret, got %d", c)
 	}
 }
+
+func TestZy4kUnlockEndpointAndAIApprovalGuard(t *testing.T) {
+	srv, db, _ := newP5TestServer(t)
+	mockZy4k := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/zy-admin/admin-ajax.php" && r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			w.Header().Set("Content-Type", "application/json")
+			if r.FormValue("action") == "zy_nonce" {
+				_, _ = w.Write([]byte(`{"success":true,"data":{"nonce":"n1","auth_nonce":"a1"}}`))
+				return
+			}
+			if r.FormValue("action") == "pan_unlock" && r.FormValue("post_id") == "999" {
+				_, _ = w.Write([]byte(`{"success":true,"data":{"unlocked":true,"points":3,"balance":77,"url":"https://www.guangyapan.com/s/unlocked999","code":"ok99"}}`))
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockZy4k.Close()
+	if err := db.SavePlugin("ext_src_zy4k", true, map[string]any{
+		"baseUrl":    mockZy4k.URL,
+		"cookie":     "sess=test_ck",
+		"autoUnlock": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Human HTTP endpoint unlocks card 999 and returns revealed URL + balance.
+	h := srv.Handler()
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/subscriptions/providers/zy4k/unlock", strings.NewReader(`{"panId":"999"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "unlocked999") || !strings.Contains(rec.Body.String(), `"balance":77`) {
+		t.Fatalf("expected 200 unlock response, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. AI client cannot approve locked point candidate when autoUnlock=false.
+	subRec, err := db.SaveSubscription(store.Subscription{
+		Title:            "测试积分剧",
+		MediaType:        "tv",
+		PrimaryStorageID: "local-default",
+		PrimaryDstPath:   "/tv",
+		Status:           "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand, _, err := db.UpsertSubscriptionCandidate(store.SubscriptionCandidate{
+		SubscriptionID: subRec.ID,
+		Fingerprint:    "zy4k:locked:999",
+		Origin:         "zy4k",
+		OriginRef:      "zy4k:999",
+		Kind:           "share_guangya",
+		Title:          "测试积分剧 4K",
+		URL:            "zy4k-locked://999?points=3",
+		Status:         "pending_approval",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ai := bus.Principal{ID: "ai_guard_test", Name: "bot", Kind: "ai", Perms: []string{bus.PermRead, bus.PermRun}}
+	if _, err := srv.Bus.Call(context.Background(), ai, "sub.approve_candidate", json.RawMessage(`{"candidateId":"`+cand.ID+`"}`)); err == nil {
+		t.Fatal("expected AI approval of locked point candidate to be blocked when autoUnlock=false")
+	}
+}

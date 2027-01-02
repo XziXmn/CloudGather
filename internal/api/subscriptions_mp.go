@@ -1313,6 +1313,25 @@ func (s *Server) handleSubscriptionMPRoute(w http.ResponseWriter, r *http.Reques
 			})
 			return true
 		}
+		if len(parts) == 3 && parts[1] == "zy4k" && parts[2] == "unlock" {
+			if !requireMethod(w, r, http.MethodPost) {
+				return true
+			}
+			var in struct {
+				PanID string `json:"panId"`
+			}
+			if !decodeJSON(w, r, &in) {
+				return true
+			}
+			res, err := s.SubEngine.UnlockZy4kPan(r.Context(), in.PanID)
+			if err != nil {
+				writeResult(w, nil, err)
+				return true
+			}
+			_, _ = s.DB.RecordAuditAndUndo("我", "human", "站点解锁", fmt.Sprintf("解锁了臻影4K资源「%s」：%s", in.PanID, res.Message), "sub.zy4k_unlock", nil)
+			writeJSON(w, 200, res)
+			return true
+		}
 		if len(parts) == 3 && parts[2] == "checkin" {
 			if !requireMethod(w, r, http.MethodPost) {
 				return true

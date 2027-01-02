@@ -431,6 +431,15 @@ export interface ProviderCheckinResult {
   durationMs?: number
 }
 
+export interface Zy4kUnlockResult {
+  panId: string
+  url: string
+  passCode?: string
+  points?: number
+  balance?: number
+  message: string
+}
+
 export interface TGChannelPresetItem {
   chatRef: string
   title: string
@@ -793,6 +802,11 @@ export const api = {
     reqJSON<{ ok: boolean; hasCookie: boolean; cookieCount: number; durationMs: number; message: string }>(
       '/api/v2/subscriptions/providers/zy4k/login',
       { method: 'POST', timeoutMs: 60000 },
+    ),
+  unlockZy4kResource: (panId: string) =>
+    reqJSON<Zy4kUnlockResult>(
+      '/api/v2/subscriptions/providers/zy4k/unlock',
+      { method: 'POST', timeoutMs: 60000, body: JSON.stringify({ panId }) },
     ),
   checkinDiscoveryProvider: (providerId: string) =>
     reqJSON<ProviderCheckinResult>(

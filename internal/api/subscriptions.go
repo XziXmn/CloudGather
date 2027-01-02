@@ -536,6 +536,13 @@ func (s *Server) registerSubscriptionBusOps() {
 			if s.SubEngine == nil {
 				return nil, fmt.Errorf("订阅引擎尚未就绪")
 			}
+			if p.Kind != "human" {
+				if sc, gerr := s.DB.GetSubscriptionCandidate(in.CandidateID); gerr == nil {
+					if _, pts, locked := sub.ParseZy4kLockedURL(sc.URL); locked && !s.SubEngine.CanAutoUnlockZy4k(pts) {
+						return nil, fmt.Errorf("安全保护：该候选需消耗 %d 积分解锁且未开启对应自动解锁授权，请由管理员在 Web 界面人工确认", pts)
+					}
+				}
+			}
 			if err := s.SubEngine.ApproveCandidate(ctx, in.CandidateID, in.Note); err != nil {
 				return nil, err
 			}
