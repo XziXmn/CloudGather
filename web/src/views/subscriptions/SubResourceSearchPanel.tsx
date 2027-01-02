@@ -374,7 +374,7 @@ export function SubResourceSearchPanel({
               <div
                 key={key}
                 className={cn(
-                  'soft-card anim-acc flex gap-3 p-3.5 transition-colors hover:border-primary/40',
+                  'soft-card flex gap-3 p-3.5 transition-colors hover:border-primary/40',
                   viewMode === 'card' ? 'flex-col justify-between' : 'flex-col sm:flex-row sm:items-center sm:justify-between',
                 )}
               >

@@ -220,6 +220,12 @@ func TestZy4kProvider_SearchFreeAndUnlockGuard(t *testing.T) {
 	if pid, pts, ok := ParseZy4kLockedURL(FormatZy4kLockedURL("102", 3)); !ok || pid != "102" || pts != 3 {
 		t.Fatalf("locked URL roundtrip failed: pid=%q pts=%d ok=%v", pid, pts, ok)
 	}
+	// Literal placeholder passcodes must be stripped cleanly.
+	for _, bad := range []string{"无提取码", "无", "无需提取码", "none", "-", "—"} {
+		if got := cleanPassCode(bad); got != "" {
+			t.Fatalf("expected cleanPassCode(%q) empty, got %q", bad, got)
+		}
+	}
 }
 
 func TestZy4kProvider_CheckinIdempotentAndSchedule(t *testing.T) {

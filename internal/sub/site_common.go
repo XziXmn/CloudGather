@@ -664,6 +664,16 @@ func CanonicalResourceKey(c Candidate) string {
 	return c.Fingerprint
 }
 
+func cleanPassCode(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "", "无", "无提取码", "无需", "无需提取码", "none", "null", "n/a", "-", "—":
+		return ""
+	default:
+		return s
+	}
+}
+
 func makeSiteCandidate(subID, origin, originRef, title, rawURL, passCode string, seeds int, sizeBytes int64) (Candidate, bool) {
 	u := strings.TrimRight(strings.TrimSpace(rawURL), ".,;)>]】）")
 	kind := classifySupportedLink(u)
@@ -671,12 +681,13 @@ func makeSiteCandidate(subID, origin, originRef, title, rawURL, passCode string,
 		return Candidate{}, false
 	}
 	infoHash := ""
+	passCode = cleanPassCode(passCode)
 	if kind == "magnet" {
 		infoHash = ExtractInfoHash(u)
 		passCode = ""
 	}
 	if passCode == "" && kind != "magnet" {
-		passCode = extractPassCodeNear(u, title, 0, 0)
+		passCode = cleanPassCode(extractPassCodeNear(u, title, 0, 0))
 	}
 	sh, hasSH := ExtractSeasonHintExplicit(title)
 	fpKey := ShortHash8(u)

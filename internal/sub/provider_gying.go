@@ -1197,7 +1197,7 @@ func parseGyingDetailData(apiBody []byte, subID, originRef, title string) ([]Can
 		}
 		passCode := ""
 		if j < len(detail.Panlist.P) {
-			passCode = strings.TrimSpace(detail.Panlist.P[j])
+			passCode = cleanPassCode(detail.Panlist.P[j])
 		}
 		label := title
 		if j < len(detail.Panlist.Name) && strings.TrimSpace(detail.Panlist.Name[j]) != "" {

@@ -454,3 +454,23 @@ CREATE TABLE IF NOT EXISTS proxy_logs (
   duration_ms INTEGER NOT NULL DEFAULT 0,
   detail      TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS cloud_offline_post_jobs (
+  id             TEXT PRIMARY KEY,
+  storage_id     TEXT NOT NULL,
+  remote_task_id TEXT NOT NULL,
+  title          TEXT NOT NULL DEFAULT '',
+  source_url     TEXT NOT NULL DEFAULT '',
+  target_dir     TEXT NOT NULL,
+  pre_files_json TEXT NOT NULL DEFAULT '[]',
+  auto_organize  INTEGER NOT NULL DEFAULT 1,
+  auto_scrape    INTEGER NOT NULL DEFAULT 1,
+  status         TEXT NOT NULL DEFAULT 'pending', -- pending|running|organizing|completed|failed
+  progress       INTEGER NOT NULL DEFAULT 0,
+  last_error     TEXT NOT NULL DEFAULT '',
+  result_summary TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_offline_post_active ON cloud_offline_post_jobs(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_cloud_offline_post_storage ON cloud_offline_post_jobs(storage_id, updated_at DESC);

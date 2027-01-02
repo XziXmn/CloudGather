@@ -1543,16 +1543,21 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (st
 }
 
 type shareQuickSaveReq struct {
-	StorageID string `json:"storageId"`
-	URL       string `json:"url"`
-	PassCode  string `json:"passCode"`
-	DstDirRel string `json:"dstDirRel"`
+	StorageID    string `json:"storageId"`
+	URL          string `json:"url"`
+	PassCode     string `json:"passCode"`
+	DstDirRel    string `json:"dstDirRel"`
+	Title        string `json:"title,omitempty"`
+	AutoOrganize *bool  `json:"autoOrganize,omitempty"`
+	AutoScrape   *bool  `json:"autoScrape,omitempty"`
 }
 
 type shareQuickSaveResult struct {
-	SavedCount int    `json:"savedCount"`
-	TotalFound int    `json:"totalFound"`
-	DstDir     string `json:"dstDir"`
+	SavedCount        int    `json:"savedCount"`
+	TotalFound        int    `json:"totalFound"`
+	DstDir            string `json:"dstDir"`
+	PostProcessQueued bool   `json:"postProcessQueued,omitempty"`
+	PostProcessNote   string `json:"postProcessNote,omitempty"`
 }
 
 var quickSaveSubtitleExts = map[string]bool{
@@ -1620,6 +1625,7 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if len(picked) == 0 {
 		return shareQuickSaveResult{}, fmt.Errorf("该分享链接中未找到可转存的有效文件")
 	}
+	preSnap := s.snapshotDirChildNames(ctx, drv, dst)
 	saveRes, err := sd.SaveShare(ctx, ref, picked, dst)
 	if err != nil {
 		return shareQuickSaveResult{}, err
@@ -1629,19 +1635,51 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if savedCount <= 0 {
 		savedCount = len(picked)
 	}
-	return shareQuickSaveResult{
+	autoOrg := true
+	if req.AutoOrganize != nil {
+		autoOrg = *req.AutoOrganize
+	}
+	autoScrape := true
+	if req.AutoScrape != nil {
+		autoScrape = *req.AutoScrape
+	}
+	out := shareQuickSaveResult{
 		SavedCount: savedCount,
 		TotalFound: len(listRes.Entries),
 		DstDir:     dst,
-	}, nil
+	}
+	if autoOrg || autoScrape {
+		s.triggerCloudPostProcessAsync(CloudLandingRequest{
+			StorageID:    sid,
+			TargetDir:    dst,
+			TitleHint:    strings.TrimSpace(req.Title),
+			PreSnapshot:  preSnap,
+			SourceKind:   "share_save",
+			AutoOrganize: autoOrg,
+			AutoScrape:   autoScrape,
+		})
+		out.PostProcessQueued = true
+		out.PostProcessNote = "已联动后台整理与刮削"
+	}
+	return out, nil
 }
 
 type offlineAddReq struct {
-	StorageID   string `json:"storageId"`
-	URL         string `json:"url"`
-	DstDirRel   string `json:"dstDirRel"`
-	NewName     string `json:"newName"`
-	FileIndexes []int  `json:"fileIndexes"`
+	StorageID    string `json:"storageId"`
+	URL          string `json:"url"`
+	DstDirRel    string `json:"dstDirRel"`
+	NewName      string `json:"newName"`
+	FileIndexes  []int  `json:"fileIndexes"`
+	Title        string `json:"title,omitempty"`
+	AutoOrganize *bool  `json:"autoOrganize,omitempty"`
+	AutoScrape   *bool  `json:"autoScrape,omitempty"`
+}
+
+type offlineAddResult struct {
+	storage.OfflineTask
+	PostJobID       string `json:"postJobId,omitempty"`
+	AutoPostProcess bool   `json:"autoPostProcess,omitempty"`
+	PostProcessNote string `json:"postProcessNote,omitempty"`
 }
 
 func isAllowedOfflineURL(raw string) bool {
@@ -1665,47 +1703,82 @@ func isAllowedOfflineURL(raw string) bool {
 	return false
 }
 
-func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (storage.OfflineTask, error) {
+func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (offlineAddResult, error) {
 	if strings.TrimSpace(req.StorageID) == "" || strings.TrimSpace(req.URL) == "" {
-		return storage.OfflineTask{}, fmt.Errorf("storageId 和 url 不能为空")
+		return offlineAddResult{}, fmt.Errorf("storageId 和 url 不能为空")
 	}
 	if !isAllowedOfflineURL(req.URL) {
-		return storage.OfflineTask{}, fmt.Errorf("不支持的离线任务链接协议（仅支持 magnet/http/https/ed2k/ftp 或 40 位 InfoHash）")
+		return offlineAddResult{}, fmt.Errorf("不支持的离线任务链接协议（仅支持 magnet/http/https/ed2k/ftp 或 40 位 InfoHash）")
 	}
 	if hasDotDotSegment(req.DstDirRel) {
-		return storage.OfflineTask{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
+		return offlineAddResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
 	if strings.TrimSpace(req.NewName) != "" {
 		if err := storage.ValidateSafeFilename(req.NewName); err != nil {
-			return storage.OfflineTask{}, err
+			return offlineAddResult{}, err
 		}
 	}
 	if len(req.FileIndexes) > 500 {
-		return storage.OfflineTask{}, fmt.Errorf("单次离线任务最多选择 500 个子文件（当前 %d 个）", len(req.FileIndexes))
+		return offlineAddResult{}, fmt.Errorf("单次离线任务最多选择 500 个子文件（当前 %d 个）", len(req.FileIndexes))
 	}
 	for _, idx := range req.FileIndexes {
 		if idx < 0 {
-			return storage.OfflineTask{}, fmt.Errorf("离线子文件索引不能为负数：%d", idx)
+			return offlineAddResult{}, fmt.Errorf("离线子文件索引不能为负数：%d", idx)
 		}
 	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
-		return storage.OfflineTask{}, err
+		return offlineAddResult{}, err
 	}
 	od, ok := drv.(storage.OfflineDriver)
 	if !ok || !storage.CapabilitiesOf(drv).CanOffline {
-		return storage.OfflineTask{}, storage.ErrNotSupported
+		return offlineAddResult{}, storage.ErrNotSupported
 	}
+	preSnap := s.snapshotDirChildNames(ctx, drv, req.DstDirRel)
 	task, err := od.CreateOfflineTask(ctx, storage.OfflineCreateRequest{
 		URL:         req.URL,
 		DstDirRel:   req.DstDirRel,
 		NewName:     req.NewName,
 		FileIndexes: req.FileIndexes,
 	})
-	if err == nil {
-		s.invalidateFSListCache(req.StorageID)
+	if err != nil {
+		return offlineAddResult{}, err
 	}
-	return task, err
+	s.invalidateFSListCache(req.StorageID)
+	out := offlineAddResult{OfflineTask: task}
+	autoOrg := true
+	if req.AutoOrganize != nil {
+		autoOrg = *req.AutoOrganize
+	}
+	autoScrape := true
+	if req.AutoScrape != nil {
+		autoScrape = *req.AutoScrape
+	}
+	if (autoOrg || autoScrape) && strings.TrimSpace(task.TaskID) != "" && s.DB != nil {
+		titleHint := strings.TrimSpace(req.Title)
+		if titleHint == "" {
+			titleHint = strings.TrimSpace(req.NewName)
+		}
+		if titleHint == "" {
+			titleHint = strings.TrimSpace(task.Name)
+		}
+		if postJob, perr := s.DB.CreateCloudOfflinePostJob(store.CloudOfflinePostJob{
+			StorageID:    req.StorageID,
+			RemoteTaskID: task.TaskID,
+			Title:        titleHint,
+			SourceURL:    store.SanitizeURLSecrets(req.URL),
+			TargetDir:    normalizeVirtualDir(req.DstDirRel),
+			PreFiles:     preSnap,
+			AutoOrganize: autoOrg,
+			AutoScrape:   autoScrape,
+			Status:       "pending",
+		}); perr == nil {
+			out.PostJobID = postJob.ID
+			out.AutoPostProcess = true
+			out.PostProcessNote = "下载完成后将自动在网盘整理与刮削"
+		}
+	}
+	return out, nil
 }
 
 func (s *Server) execStorageOfflineTasks(ctx context.Context, storageID string, page, pageSize int) (map[string]any, error) {

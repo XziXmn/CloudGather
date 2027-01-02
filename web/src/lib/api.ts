@@ -662,7 +662,7 @@ export const api = {
     reqJSON<StorageShareListResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/list`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
   saveStorageShare: (id: string, body: { url: string; passCode?: string; fileIds: string[]; dstDirRel: string }) =>
     reqJSON<StorageShareSaveResult>(`/api/v2/storages/${encodeURIComponent(id)}/share/save`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
-  addStorageOffline: (id: string, body: { url: string; dstDirRel: string; newName?: string; fileIndexes?: number[] }) =>
+  addStorageOffline: (id: string, body: { url: string; dstDirRel: string; newName?: string; fileIndexes?: number[]; title?: string; autoOrganize?: boolean; autoScrape?: boolean }) =>
     reqJSON<any>(`/api/v2/storages/${encodeURIComponent(id)}/offline/add`, { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) }),
   listStorageOfflineTasks: (id: string, page = 1, pageSize = 50) =>
     reqJSON<{ tasks: StorageOfflineTask[]; hasMore: boolean; page: number }>(`/api/v2/storages/${encodeURIComponent(id)}/offline/tasks?page=${page}&pageSize=${pageSize}`),
@@ -979,8 +979,8 @@ export const api = {
       try { reader.releaseLock() } catch { /* ignore */ }
     }
   },
-  quickSaveShare: (storageId: string, body: { url: string; passCode?: string; dstDirRel: string }) =>
-    reqJSON<{ savedCount: number; totalFound: number; dstDir: string }>(
+  quickSaveShare: (storageId: string, body: { url: string; passCode?: string; dstDirRel: string; title?: string; autoOrganize?: boolean; autoScrape?: boolean }) =>
+    reqJSON<{ savedCount: number; totalFound: number; dstDir: string; postProcessQueued?: boolean; postProcessNote?: string }>(
       `/api/v2/storages/${encodeURIComponent(storageId)}/share/quick-save`,
       { method: 'POST', timeoutMs: 120000, body: JSON.stringify(body) },
     ),

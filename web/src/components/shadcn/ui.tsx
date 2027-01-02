@@ -2,7 +2,6 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { cva, type VariantProps } from 'class-variance-authority'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import * as PopoverPrimitive from '@radix-ui/react-popover'
-import * as SelectPrimitive from '@radix-ui/react-select'
 import * as SwitchPrimitive from '@radix-ui/react-switch'
 import * as CheckboxPrimitive from '@radix-ui/react-checkbox'
 import { IconCheck, IconChevronDown, IconClose, IconSearch } from '@/components/icons/AppIcons'
@@ -600,6 +599,9 @@ export const ShSelect = React.forwardRef<HTMLButtonElement, ShSelectProps>(
   ) => {
     const useSearch = searchable === true || (searchable !== false && options.length > 15)
     const [open, setOpen] = useState(false)
+    const [activeIdx, setActiveIdx] = useState(0)
+    const listId = useId()
+    const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
     if (useSearch) {
       return (
         <ShSearchSelect
@@ -618,53 +620,134 @@ export const ShSelect = React.forwardRef<HTMLButtonElement, ShSelectProps>(
         />
       )
     }
+    const selectedOpt = options.find(o => o.value === value)
+    const pick = (v: string) => {
+      onValueChange(v)
+      setOpen(false)
+    }
+    const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (disabled) return
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        if (!open) {
+          const selIdx = options.findIndex(o => o.value === value)
+          setActiveIdx(selIdx >= 0 ? selIdx : 0)
+          setOpen(true)
+          return
+        }
+        if (options.length === 0) return
+        setActiveIdx(i => {
+          const next = e.key === 'ArrowDown' ? (i + 1) % options.length : (i - 1 + options.length) % options.length
+          itemRefs.current[next]?.scrollIntoView({ block: 'nearest' })
+          return next
+        })
+      } else if (e.key === 'Home' && open && options.length > 0) {
+        e.preventDefault()
+        setActiveIdx(0)
+        itemRefs.current[0]?.scrollIntoView({ block: 'nearest' })
+      } else if (e.key === 'End' && open && options.length > 0) {
+        e.preventDefault()
+        const last = options.length - 1
+        setActiveIdx(last)
+        itemRefs.current[last]?.scrollIntoView({ block: 'nearest' })
+      } else if ((e.key === 'Enter' || e.key === ' ') && open) {
+        e.preventDefault()
+        if (activeIdx >= 0 && activeIdx < options.length) {
+          pick(options[activeIdx].value)
+        }
+      } else if (e.key === 'Escape' && open) {
+        e.preventDefault()
+        e.stopPropagation()
+        setOpen(false)
+      }
+    }
     return (
-      <SelectPrimitive.Root value={value} onValueChange={onValueChange} open={open} onOpenChange={setOpen} disabled={disabled}>
-        <SelectPrimitive.Trigger
-          ref={ref}
-          id={id}
-          disabled={disabled}
-          aria-label={ariaLabel}
-          className={cn(
-            'flex h-9 w-full items-center justify-between gap-2 rounded-[10px] border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55',
-            className,
-          )}
-        >
-          <span className="truncate">
-            <SelectPrimitive.Value placeholder={placeholder} />
-          </span>
-          <SelectPrimitive.Icon>
-            <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          </SelectPrimitive.Icon>
-        </SelectPrimitive.Trigger>
-        <SelectPrimitive.Portal>
-          <SelectPrimitive.Content
-            position="popper"
-            sideOffset={5}
-            className="anim-popover z-[200] max-h-[min(18rem,var(--radix-select-content-available-height,18rem))] max-w-[calc(100vw-24px)] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+      <PopoverPrimitive.Root
+        modal={false}
+        open={open}
+        onOpenChange={v => {
+          if (disabled) return
+          if (v) {
+            const selIdx = options.findIndex(o => o.value === value)
+            setActiveIdx(selIdx >= 0 ? selIdx : 0)
+          }
+          setOpen(v)
+        }}
+      >
+        <PopoverPrimitive.Trigger asChild>
+          <button
+            ref={ref}
+            id={id}
+            type="button"
+            role="combobox"
+            disabled={disabled}
+            aria-label={ariaLabel}
+            aria-expanded={open}
+            aria-haspopup="listbox"
+            aria-controls={open ? listId : undefined}
+            onKeyDown={handleTriggerKeyDown}
+            className={cn(
+              'flex h-9 w-full items-center justify-between gap-2 rounded-[10px] border border-input bg-card px-3 text-[13.5px] text-foreground transition-[border-color,box-shadow] duration-150 hover:border-foreground/20 focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55',
+              className,
+            )}
           >
-            <SelectPrimitive.Viewport className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+            <span className={cn('truncate', !selectedOpt && 'text-muted-foreground')}>
+              {selectedOpt ? selectedOpt.label : placeholder}
+            </span>
+            <IconChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150', open && 'rotate-180')} />
+          </button>
+        </PopoverPrimitive.Trigger>
+        <PopoverPrimitive.Portal>
+          <PopoverPrimitive.Content
+            align="start"
+            sideOffset={5}
+            collisionPadding={12}
+            onOpenAutoFocus={e => e.preventDefault()}
+            onEscapeKeyDown={e => e.stopPropagation()}
+            onWheel={e => e.stopPropagation()}
+            className="anim-popover z-[200] flex max-h-[min(18rem,var(--radix-popover-content-available-height,18rem))] min-w-[var(--radix-popover-trigger-width)] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+          >
+            <div
+              id={listId}
+              role="listbox"
+              aria-label={ariaLabel}
+              className="flex max-h-56 flex-col gap-0.5 overflow-y-auto overscroll-contain"
+            >
               {options.length === 0 ? (
                 <div className="px-2.5 py-2 text-[12.5px] text-muted-foreground">暂无可选项</div>
               ) : (
-                options.map(opt => (
-                  <SelectPrimitive.Item
-                    key={opt.value}
-                    value={opt.value}
-                    className="relative flex h-8 cursor-pointer select-none items-center justify-between gap-2 rounded-md px-2.5 text-[13px] font-medium text-foreground/85 outline-none data-[highlighted]:bg-muted data-[state=checked]:bg-primary-soft data-[state=checked]:text-[var(--primary-text)]"
-                  >
-                    <span className="min-w-0 truncate">
-                      <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
-                    </span>
-                    <SelectPrimitive.ItemIndicator className="shrink-0">
-                      <IconCheck className="h-3.5 w-3.5" />
-                    </SelectPrimitive.ItemIndicator>
-                  </SelectPrimitive.Item>
-                ))
+                options.map((opt, idx) => {
+                  const selected = value === opt.value
+                  const active = idx === activeIdx
+                  return (
+                    <button
+                      key={opt.value}
+                      ref={el => {
+                        itemRefs.current[idx] = el
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onMouseEnter={() => setActiveIdx(idx)}
+                      onClick={() => pick(opt.value)}
+                      className={cn(
+                        'relative flex h-8 w-full shrink-0 cursor-pointer select-none items-center justify-between gap-2 rounded-md px-2.5 text-left text-[13px] font-medium outline-none transition-colors',
+                        selected
+                          ? 'bg-primary-soft text-[var(--primary-text)]'
+                          : active
+                            ? 'bg-muted text-foreground'
+                            : 'text-foreground/85 hover:bg-muted',
+                      )}
+                    >
+                      <span className="min-w-0 truncate">{opt.label}</span>
+                      {selected && <IconCheck className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                  )
+                })
               )}
-            </SelectPrimitive.Viewport>
+            </div>
             {footerAction && (
-              <div className="mt-1 border-t border-border pt-1">
+              <div className="mt-1 shrink-0 border-t border-border pt-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -677,9 +760,9 @@ export const ShSelect = React.forwardRef<HTMLButtonElement, ShSelectProps>(
                 </button>
               </div>
             )}
-          </SelectPrimitive.Content>
-        </SelectPrimitive.Portal>
-      </SelectPrimitive.Root>
+          </PopoverPrimitive.Content>
+        </PopoverPrimitive.Portal>
+      </PopoverPrimitive.Root>
     )
   },
 )

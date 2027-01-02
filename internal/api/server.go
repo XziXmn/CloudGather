@@ -123,6 +123,7 @@ type Server struct {
 	sseSubs      map[*sseSubscriber]struct{}
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
+	postProcWG   sync.WaitGroup
 
 	sessMu         sync.Mutex
 	sessions       map[string]time.Time
@@ -211,8 +212,11 @@ func NewServerWithOptions(db *store.DB, dataDir string, webFS fs.FS, headless bo
 		return storage.OpenDriverWithDB(db, st)
 	})
 	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
-		CheckDue:       s.SubEngine.RunDueChecks,
-		PollOffline:    s.SubEngine.PollOfflineJobs,
+		CheckDue: s.SubEngine.RunDueChecks,
+		PollOffline: func(ctx context.Context) {
+			s.SubEngine.PollOfflineJobs(ctx)
+			s.PollCloudOfflinePostJobs(ctx)
+		},
 		SyncSchedules:  s.SubEngine.SyncAllSchedules,
 		HealthAudit:    s.SubEngine.RunHealthAudit,
 		PollTGChannels: s.SubEngine.PollTGPublicChannels,
@@ -1404,6 +1408,10 @@ func (s *Server) handleStorageByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "resolve" {
 		s.handleStorageOfflineResolve(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "offline" && parts[2] == "post-jobs" {
+		s.handleStorageOfflinePostJobs(w, r, id)
 		return
 	}
 	if len(parts) == 3 && parts[1] == "rapid" && parts[2] == "import" {

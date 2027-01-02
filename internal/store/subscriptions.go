@@ -1946,3 +1946,98 @@ func (d *DB) SaveDefaultSubscribeConfigs(cfgs map[string]DefaultSubscribeConfig)
 		return txd.SaveSystemSettings(sys)
 	})
 }
+
+/* ---------------- Standalone Cloud Offline Post-Process Jobs ---------------- */
+
+const cloudOfflinePostCols = `id,storage_id,remote_task_id,title,source_url,target_dir,pre_files_json,auto_organize,auto_scrape,status,progress,last_error,result_summary,created_at,updated_at`
+
+func scanCloudOfflinePostJob(sc interface{ Scan(dest ...any) error }) (CloudOfflinePostJob, error) {
+	var j CloudOfflinePostJob
+	var preRaw string
+	var autoOrg, autoScrape int
+	if err := sc.Scan(
+		&j.ID, &j.StorageID, &j.RemoteTaskID, &j.Title, &j.SourceURL, &j.TargetDir,
+		&preRaw, &autoOrg, &autoScrape, &j.Status, &j.Progress, &j.LastError, &j.ResultSummary,
+		&j.CreatedAt, &j.UpdatedAt,
+	); err != nil {
+		return CloudOfflinePostJob{}, err
+	}
+	_ = json.Unmarshal([]byte(preRaw), &j.PreFiles)
+	j.AutoOrganize = autoOrg != 0
+	j.AutoScrape = autoScrape != 0
+	return j, nil
+}
+
+func (d *DB) CreateCloudOfflinePostJob(j CloudOfflinePostJob) (CloudOfflinePostJob, error) {
+	if j.ID == "" {
+		j.ID = "cop_" + randomHex(5)
+	}
+	now := nowISO()
+	if j.CreatedAt == "" {
+		j.CreatedAt = now
+	}
+	j.UpdatedAt = now
+	if j.Status == "" {
+		j.Status = "pending"
+	}
+	preRaw, _ := json.Marshal(j.PreFiles)
+	if len(preRaw) == 0 || string(preRaw) == "null" {
+		preRaw = []byte("[]")
+	}
+	_, err := d.sql.Exec(
+		`INSERT INTO cloud_offline_post_jobs(`+cloudOfflinePostCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		j.ID, j.StorageID, j.RemoteTaskID, j.Title, j.SourceURL, j.TargetDir,
+		string(preRaw), boolInt(j.AutoOrganize), boolInt(j.AutoScrape),
+		j.Status, j.Progress, j.LastError, j.ResultSummary, j.CreatedAt, j.UpdatedAt,
+	)
+	return j, err
+}
+
+func (d *DB) ListActiveCloudOfflinePostJobs() ([]CloudOfflinePostJob, error) {
+	rows, err := d.sql.Query(`SELECT `+cloudOfflinePostCols+` FROM cloud_offline_post_jobs WHERE status IN ('pending','running','organizing') ORDER BY updated_at ASC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CloudOfflinePostJob, 0)
+	for rows.Next() {
+		j, err := scanCloudOfflinePostJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) ListCloudOfflinePostJobsByStorage(storageID string, limit int) ([]CloudOfflinePostJob, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := d.sql.Query(`SELECT `+cloudOfflinePostCols+` FROM cloud_offline_post_jobs WHERE storage_id=? ORDER BY updated_at DESC LIMIT ?`, storageID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CloudOfflinePostJob, 0)
+	for rows.Next() {
+		j, err := scanCloudOfflinePostJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetCloudOfflinePostJob(id string) (CloudOfflinePostJob, error) {
+	return scanCloudOfflinePostJob(d.sql.QueryRow(`SELECT `+cloudOfflinePostCols+` FROM cloud_offline_post_jobs WHERE id=?`, id))
+}
+
+func (d *DB) UpdateCloudOfflinePostJob(id, status string, progress int, lastErr, resultSummary string) error {
+	_, err := d.sql.Exec(
+		`UPDATE cloud_offline_post_jobs SET status=?, progress=?, last_error=?, result_summary=?, updated_at=? WHERE id=?`,
+		status, progress, lastErr, resultSummary, nowISO(), id,
+	)
+	return err
+}

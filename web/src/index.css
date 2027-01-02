@@ -27,6 +27,12 @@
   }
 }
 
+/* html already reserves scrollbar-gutter: stable; prevent react-remove-scroll double shift */
+body[data-scroll-locked] {
+  margin-right: 0 !important;
+  padding-right: 0 !important;
+}
+
 .num { font-variant-numeric: tabular-nums; }
 
 @layer utilities {

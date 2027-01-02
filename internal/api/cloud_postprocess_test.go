@@ -1,0 +1,245 @@
+package api
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/XziXmn/CloudGather/v2/internal/slots/storage"
+	"github.com/XziXmn/CloudGather/v2/internal/store"
+)
+
+type fakeCloudPostDriver struct {
+	mu      sync.Mutex
+	entries map[string]storage.Entry
+	mkDirs  []string
+	moves   [][2]string
+	renames [][2]string
+	offTask storage.OfflineTask
+}
+
+func newFakeCloudPostDriver() *fakeCloudPostDriver {
+	return &fakeCloudPostDriver{
+		entries: map[string]storage.Entry{
+			"/电影/老电影.mkv": {FileID: "old1", Name: "老电影.mkv", Path: "/电影/老电影.mkv", SizeByte: 100},
+		},
+	}
+}
+
+func (f *fakeCloudPostDriver) Type() string                              { return "fake_cloud" }
+func (f *fakeCloudPostDriver) Ping(context.Context) (int64, error)       { return 1, nil }
+func (f *fakeCloudPostDriver) Stat(context.Context, string) (storage.Entry, error) {
+	return storage.Entry{}, nil
+}
+func (f *fakeCloudPostDriver) OpenRead(context.Context, string) (io.ReadCloser, int64, error) {
+	return nil, 0, storage.ErrNotSupported
+}
+func (f *fakeCloudPostDriver) WriteStream(context.Context, string, int64, io.Reader, bool) (storage.Entry, error) {
+	return storage.Entry{}, storage.ErrNotSupported
+}
+func (f *fakeCloudPostDriver) ResolveDirectURL(context.Context, string, string) (string, time.Duration, error) {
+	return "", 0, storage.ErrNotSupported
+}
+func (f *fakeCloudPostDriver) Remove(context.Context, []string) error { return nil }
+func (f *fakeCloudPostDriver) Capabilities() storage.Capabilities {
+	return storage.Capabilities{CanWrite: true, CanShare: true, CanOffline: true}
+}
+func (f *fakeCloudPostDriver) List(_ context.Context, relPath string) ([]storage.Entry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := normalizeVirtualDir(relPath)
+	var out []storage.Entry
+	for _, e := range f.entries {
+		if normalizeVirtualDir(path.Dir(e.Path)) == dir && e.Path != dir {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+func (f *fakeCloudPostDriver) Mkdir(_ context.Context, relPath string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d := normalizeVirtualDir(relPath)
+	f.mkDirs = append(f.mkDirs, d)
+	f.entries[d] = storage.Entry{FileID: "dir_" + path.Base(d), Name: path.Base(d), Path: d, IsDir: true}
+	return nil
+}
+func (f *fakeCloudPostDriver) Move(_ context.Context, srcRel, dstDirRel string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	src := normalizeVirtualDir(srcRel)
+	dst := normalizeVirtualDir(path.Join(dstDirRel, path.Base(src)))
+	e, ok := f.entries[src]
+	if !ok {
+		return nil
+	}
+	delete(f.entries, src)
+	e.Path = dst
+	f.entries[dst] = e
+	f.moves = append(f.moves, [2]string{src, dst})
+	return nil
+}
+func (f *fakeCloudPostDriver) Rename(_ context.Context, relPath, newName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	src := normalizeVirtualDir(relPath)
+	dst := normalizeVirtualDir(path.Join(path.Dir(src), newName))
+	e, ok := f.entries[src]
+	if !ok {
+		return nil
+	}
+	delete(f.entries, src)
+	e.Name = newName
+	e.Path = dst
+	f.entries[dst] = e
+	f.renames = append(f.renames, [2]string{src, dst})
+	return nil
+}
+func (f *fakeCloudPostDriver) ParseShareURL(rawURL, passCode string) (storage.ShareRef, error) {
+	return storage.ShareRef{Provider: "fake_cloud", RawURL: rawURL, ShareID: "s1", PassCode: passCode}, nil
+}
+func (f *fakeCloudPostDriver) ListShare(context.Context, storage.ShareRef, storage.ShareListOptions) (storage.ShareListResult, error) {
+	return storage.ShareListResult{Entries: []storage.ShareEntry{{FileID: "new1", Name: "沙丘.2021.2160p.mkv", RelPath: "/沙丘.2021.2160p.mkv"}}}, nil
+}
+func (f *fakeCloudPostDriver) SearchShare(context.Context, storage.ShareRef, string, int, int) ([]storage.ShareEntry, bool, error) {
+	return nil, false, nil
+}
+func (f *fakeCloudPostDriver) SaveShare(_ context.Context, _ storage.ShareRef, _ []string, dstDirRel string) (storage.ShareSaveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := normalizeVirtualDir(path.Join(dstDirRel, "沙丘.2021.2160p.mkv"))
+	f.entries[p] = storage.Entry{FileID: "new1", Name: "沙丘.2021.2160p.mkv", Path: p, SizeByte: 2048}
+	return storage.ShareSaveResult{SavedCount: 1, Completed: true}, nil
+}
+func (f *fakeCloudPostDriver) ResolveOffline(context.Context, string) (storage.OfflineResolveResult, error) {
+	return storage.OfflineResolveResult{}, nil
+}
+func (f *fakeCloudPostDriver) CreateOfflineTask(_ context.Context, req storage.OfflineCreateRequest) (storage.OfflineTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.offTask = storage.OfflineTask{TaskID: "ot_100", Name: req.NewName, Status: "running", Progress: 10}
+	return f.offTask, nil
+}
+func (f *fakeCloudPostDriver) ListOfflineTasks(context.Context, int, int) ([]storage.OfflineTask, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return []storage.OfflineTask{f.offTask}, false, nil
+}
+func (f *fakeCloudPostDriver) GetOfflineTask(_ context.Context, taskID string) (storage.OfflineTask, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.offTask, nil
+}
+func (f *fakeCloudPostDriver) DeleteOfflineTask(context.Context, []string, bool) error { return nil }
+
+func registerFakeCloudPostDriver(t *testing.T, drv *fakeCloudPostDriver) string {
+	t.Helper()
+	const dt = "fake_cloud_post_test"
+	storage.RegisterDriverFactory(dt, 999, storage.DriverDescriptor{ID: dt, Name: "测试云盘"}, func(storage.DriverConfig) (storage.Driver, error) {
+		return drv, nil
+	}, func(storage.DriverConfig) storage.Capabilities {
+		return drv.Capabilities()
+	})
+	return dt
+}
+
+func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
+	drv := newFakeCloudPostDriver()
+	dt := registerFakeCloudPostDriver(t, drv)
+	srv, db, _ := newP5TestServer(t)
+	if _, err := db.SaveStorage(store.Storage{ID: "st_fake_post", Name: "测试云盘", DriverType: dt, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Disable ext_scrape to keep this unit test offline & deterministic while verifying organize + post-job lifecycle.
+	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
+
+	// 1. Quick-save queues post-process and organizes ONLY the newly saved video into its own folder.
+	res, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
+		StorageID: "st_fake_post",
+		URL:       "https://example.com/s/abc",
+		DstDirRel: "/电影",
+		Title:     "沙丘 (2021)",
+	})
+	if err != nil {
+		t.Fatalf("execStorageShareQuickSave failed: %v", err)
+	}
+	if !res.PostProcessQueued {
+		t.Fatal("expected PostProcessQueued=true on quick-save")
+	}
+	srv.postProcWG.Wait()
+
+	drv.mu.Lock()
+	_, oldStillAtRoot := drv.entries["/电影/老电影.mkv"]
+	movedCnt := len(drv.moves)
+	mkDirs := append([]string(nil), drv.mkDirs...)
+	drv.mu.Unlock()
+	if !oldStillAtRoot {
+		t.Fatal("expected pre-existing file /电影/老电影.mkv untouched")
+	}
+	if movedCnt != 1 || len(mkDirs) == 0 || !strings.Contains(mkDirs[0], "沙丘") {
+		t.Fatalf("expected newly saved video moved into title folder, mkDirs=%v moved=%d", mkDirs, movedCnt)
+	}
+
+	// 2. Offline add creates an independent cloud_offline_post_jobs row and does NOT run organize until completed.
+	drv.mu.Lock()
+	drv.mkDirs = nil
+	drv.moves = nil
+	drv.mu.Unlock()
+	offRes, err := srv.execStorageOfflineAdd(context.Background(), offlineAddReq{
+		StorageID: "st_fake_post",
+		URL:       "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		DstDirRel: "/电影",
+		Title:     "星际穿越 (2014)",
+	})
+	if err != nil {
+		t.Fatalf("execStorageOfflineAdd failed: %v", err)
+	}
+	if !offRes.AutoPostProcess || offRes.PostJobID == "" {
+		t.Fatalf("expected offline add to register post-process job, got %+v", offRes)
+	}
+
+	// While still running -> progress updates, no organize yet.
+	drv.mu.Lock()
+	drv.offTask.Status = "running"
+	drv.offTask.Progress = 55
+	drv.mu.Unlock()
+	srv.PollCloudOfflinePostJobs(context.Background())
+	j, err := db.GetCloudOfflinePostJob(offRes.PostJobID)
+	if err != nil || j.Status != "running" || j.Progress != 55 {
+		t.Fatalf("expected job running at 55%%, got %+v err=%v", j, err)
+	}
+
+	// When completed and new file appears -> auto organizes into folder and marks completed.
+	drv.mu.Lock()
+	drv.offTask.Status = "completed"
+	drv.offTask.Progress = 100
+	drv.entries["/电影/Interstellar.2014.1080p.mkv"] = storage.Entry{FileID: "off1", Name: "Interstellar.2014.1080p.mkv", Path: "/电影/Interstellar.2014.1080p.mkv", SizeByte: 4096}
+	drv.mu.Unlock()
+	srv.PollCloudOfflinePostJobs(context.Background())
+
+	j2, err := db.GetCloudOfflinePostJob(offRes.PostJobID)
+	if err != nil || j2.Status != "completed" || j2.Progress != 100 {
+		t.Fatalf("expected job completed after offline landing, got %+v err=%v", j2, err)
+	}
+	drv.mu.Lock()
+	offMoves := len(drv.moves)
+	_, oldStillAtRoot2 := drv.entries["/电影/老电影.mkv"]
+	drv.mu.Unlock()
+	if offMoves != 1 || !oldStillAtRoot2 {
+		t.Fatalf("expected completed offline file organized cleanly without touching老电影.mkv, moves=%d old=%v", offMoves, oldStillAtRoot2)
+	}
+
+	// 3. GET /api/v2/storages/{id}/offline/post-jobs returns the completed job.
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/storages/st_fake_post/offline/post-jobs", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), offRes.PostJobID) {
+		t.Fatalf("expected 200 post-jobs containing %s, got %d body=%s", offRes.PostJobID, rec.Code, rec.Body.String())
+	}
+}

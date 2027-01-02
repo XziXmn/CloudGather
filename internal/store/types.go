@@ -662,3 +662,22 @@ func DefaultSystemSettings() SystemSettings {
 		DefaultGraceRuns:         3,
 	}
 }
+
+// CloudOfflinePostJob tracks post-download cloud organize & scrape for standalone offline tasks.
+type CloudOfflinePostJob struct {
+	ID            string   `json:"id"`
+	StorageID     string   `json:"storageId"`
+	RemoteTaskID  string   `json:"remoteTaskId"`
+	Title         string   `json:"title,omitempty"`
+	SourceURL     string   `json:"sourceUrl,omitempty"`
+	TargetDir     string   `json:"targetDir"`
+	PreFiles      []string `json:"preFiles,omitempty"`
+	AutoOrganize  bool     `json:"autoOrganize"`
+	AutoScrape    bool     `json:"autoScrape"`
+	Status        string   `json:"status"` // pending|running|organizing|completed|failed
+	Progress      int      `json:"progress"`
+	LastError     string   `json:"lastError,omitempty"`
+	ResultSummary string   `json:"resultSummary,omitempty"`
+	CreatedAt     string   `json:"createdAt"`
+	UpdatedAt     string   `json:"updatedAt"`
+}

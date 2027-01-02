@@ -628,10 +628,10 @@ export function SubSearchWorkspace({
         activeCand = unlocked
       }
       if (activeCand.kind === 'share_123' || activeCand.kind === 'share_guangya') {
-        const res = await api.quickSaveShare(sid, { url: activeCand.url, passCode: activeCand.passCode, dstDirRel: dst })
+        const res = await api.quickSaveShare(sid, { url: activeCand.url, passCode: activeCand.passCode, dstDirRel: dst, title: activeCand.title })
         if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
-        toast.success(`已转存 ${res.savedCount} 个文件至 ${res.dstDir}`)
+        toast.success(`已转存 ${res.savedCount} 个文件至 ${res.dstDir}${res.postProcessQueued ? '，已联动后台整理刮削' : ''}`)
       } else if (activeCand.kind === 'rapid') {
         const res = await api.importRapidFiles(sid, { dstDirRel: dst, manifest: activeCand.url })
         if (!mountedRef.current) return
@@ -651,10 +651,11 @@ export function SubSearchWorkspace({
           url: activeCand.url,
           dstDirRel: dst,
           newName: !safeName || safeName === '.' || safeName === '..' ? undefined : safeName,
+          title: activeCand.title,
         })
         if (!mountedRef.current) return
         setDoneResKeys(prev => new Set(prev).add(doneKey))
-        toast.success('已投递至云盘离线队列')
+        toast.success('已投递至云盘离线，下载完成后将自动整理刮削')
       }
     } catch (e: any) {
       if (mountedRef.current) toast.error(`操作失败：${e?.message || '未知错误'}`)
