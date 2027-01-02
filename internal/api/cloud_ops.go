@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/XziXmn/CloudGather/v2/internal/bus"
 	"github.com/XziXmn/CloudGather/v2/internal/engine"
@@ -97,6 +98,67 @@ func (s *Server) registerCloudOpsBusOps() {
 				_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "秒传上传", "从本地推送文件到「"+in.StorageID+"」", "storage.rapid_upload_local", nil)
 			}
 			return res, err
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "storage.post_jobs", Domain: "storage", Summary: "查询指定存储最近的统一入库 5 步进度列表（手动转存/离线与订阅通用）", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId"],"properties":{"storageId":{"type":"string"},"limit":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				StorageID string `json:"storageId"`
+				Limit     int    `json:"limit"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if in.Limit <= 0 || in.Limit > 100 {
+				in.Limit = 30
+			}
+			jobs, err := s.DB.ListCloudOfflinePostJobsByStorage(strings.TrimSpace(in.StorageID), in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]*CloudPostProgress, 0, len(jobs))
+			for _, j := range jobs {
+				if prog, perr := s.getCloudPostProgress(in.StorageID, j.ID); perr == nil && prog != nil {
+					out = append(out, prog)
+				}
+			}
+			return map[string]any{"jobs": out}, nil
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
+		ID: "storage.post_job_get", Domain: "storage", Summary: "查询单条统一入库任务的 5 步实时进度、识别结果与最终归档目录", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","jobId"],"properties":{"storageId":{"type":"string"},"jobId":{"type":"string"},"refresh":{"type":"boolean"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				StorageID string `json:"storageId"`
+				JobID     string `json:"jobId"`
+				Refresh   bool   `json:"refresh"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			sid := strings.TrimSpace(in.StorageID)
+			jid := strings.TrimSpace(in.JobID)
+			if in.Refresh && jid != "" {
+				shouldPoll := false
+				s.postTrackMu.Lock()
+				if s.postRefreshAt == nil {
+					s.postRefreshAt = make(map[string]time.Time)
+				}
+				if time.Since(s.postRefreshAt[jid]) >= cloudPostRefreshMinWait {
+					s.postRefreshAt[jid] = time.Now()
+					shouldPoll = true
+				}
+				s.postTrackMu.Unlock()
+				if shouldPoll {
+					s.pollSingleCloudOfflinePostJob(ctx, jid, true)
+				}
+			}
+			return s.getCloudPostProgress(sid, jid)
 		},
 	})
 }

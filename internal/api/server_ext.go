@@ -1801,6 +1801,39 @@ func (s *Server) registerExtendedBusOps() {
 		},
 	})
 	s.Bus.Register(bus.Operation{
+		ID: "mediawarp.logs", Domain: "mediawarp", Summary: "查询 302 直链与播放反代最近请求日志（已自动脱敏敏感查询参数）", Perm: bus.PermRead,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"type":"string","enum":["all","302","proxy","alert"]},"level":{"type":"string","enum":["all","ok","info","warn","err"]},"query":{"type":"string"},"limit":{"type":"integer"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				Kind  string `json:"kind"`
+				Level string `json:"level"`
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			if len(raw) > 0 && string(raw) != "null" {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, fmt.Errorf("参数 JSON 格式无效：%w", err)
+				}
+			}
+			if in.Limit <= 0 {
+				in.Limit = 50
+			}
+			if in.Limit > 200 {
+				in.Limit = 200
+			}
+			rows, err := s.DB.ListProxyLogs(in.Kind, in.Level, in.Query, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			for i := range rows {
+				rows[i].Path = store.SanitizeURLSecrets(rows[i].Path)
+				rows[i].Detail = store.SanitizeURLSecrets("?" + rows[i].Detail)
+				rows[i].Detail = strings.TrimPrefix(rows[i].Detail, "?")
+			}
+			return map[string]any{"logs": rows}, nil
+		},
+	})
+	s.Bus.Register(bus.Operation{
 		ID: "media_servers.list", Domain: "library", Summary: "列出已配置的媒体服务器", Perm: bus.PermRead,
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			list, err := s.DB.ListMediaServers()

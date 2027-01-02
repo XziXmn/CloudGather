@@ -12,15 +12,16 @@
 
 ## 云盘三通道操作规范
 
-### 1. 分享转存
+### 1. 分享转存（自动隔离中转 + 统一 5 步入库）
 1. `storage_share_list(storageId, url, passCode?, parentId?, maxDepth?, maxItems?)` 预览分享内容。
 2. 精准转存选定文件：`storage_share_save(storageId, url, fileIds, dstDirRel, passCode?)`。
-3. 快速转存视频/字幕：`storage_share_quick_save(storageId, url, dstDirRel, passCode?)`。
+3. 快速转存视频/字幕：`storage_share_quick_save(storageId, url, dstDirRel, passCode?)`（留空或传 `/分享` 时自动落入 `/分享/_处理中/` 隔离区，识别后自动归档至 `/nas/<分类>` 并触发本地 STRM/刮削与 Emby 刷新）。
+4. 追踪入库进度：`storage_post_jobs(storageId)` / `storage_post_job_get(storageId, jobId, refresh=true)`。
 
 ### 2. 磁力 / HTTP 离线
 1. 先解析子文件：`storage_offline_resolve(storageId, url)`。
-2. 投递任务：`storage_offline_add(storageId, url, dstDirRel, newName?, fileIndexes?)`。
-3. 跟进进度：`storage_offline_tasks(storageId, page?, pageSize?)`。
+2. 投递任务：`storage_offline_add(storageId, url, dstDirRel, newName?, fileIndexes?)`（默认隔离在 `/分享/_处理中/`，下载完成后自动推进统一 5 步入库）。
+3. 跟进进度：`storage_offline_tasks(storageId, page?, pageSize?)` 与 `storage_post_job_get(storageId, postJobId, refresh=true)`。
 4. 清理任务：`storage_offline_delete(storageId, taskIds, deleteFiles?)`（`clean` 权限；`deleteFiles=true` 前须确认）。
 
 ### 3. 零流量秒传

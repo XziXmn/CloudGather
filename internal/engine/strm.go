@@ -2880,3 +2880,56 @@ func readLocalRegularFileLimited(p string, maxBytes int64) ([]byte, error) {
 	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
+
+// GenerateStrmOneShot generates .strm files directly from a cloud source path to a target path
+// without creating or persisting any pipeline record in SQLite.
+func (r *Runner) GenerateStrmOneShot(
+	ctx context.Context,
+	srcSt store.Storage, srcDrv storage.Driver, scanRoot string,
+	dstSt store.Storage, dstDrv storage.Driver, targetRoot string,
+	format string, forceOverwrite bool,
+) StrmRunStats {
+	sys, _ := r.db.GetSystemSettings()
+	mw, _ := r.db.GetMediaWarpSettings()
+	globalPlugins, _ := r.db.ListPlugins()
+	effPlugins := EffectivePlugins(globalPlugins, nil)
+
+	strmFormat := strings.ToLower(strings.TrimSpace(format))
+	if strmFormat == "" {
+		if strings.ToLower(strings.TrimSpace(mw.LinkMode)) == "path" {
+			strmFormat = "path"
+		} else {
+			strmFormat = "fileid"
+		}
+	}
+	p := store.Pipeline{
+		ID:         "oneshot_strm",
+		Name:       "单次 STRM 生成",
+		Enabled:    true,
+		SrcStorage: srcSt.ID,
+		SrcPath:    cleanSlashPath(scanRoot),
+		DstStorage: dstSt.ID,
+		DstPath:    cleanSlashPath(targetRoot),
+		Strm: store.StrmOptions{
+			Format:     strmFormat,
+			Structure:  "tree",
+			UpdateMode: "incremental",
+			URLEncode:  sys.URLEncode,
+			Overwrite:  forceOverwrite,
+		},
+	}
+	rec := store.RunRecord{
+		ID:            "os_" + fmt.Sprintf("%d", time.Now().UnixNano()),
+		TaskID:        p.ID,
+		TaskName:      p.Name,
+		TriggerSource: "oneshot",
+		Status:        "running",
+		Start:         time.Now().Format(time.RFC3339),
+	}
+	return r.ExecuteStrmModuleWithScope(
+		ctx, p, &rec, srcSt.ID, srcDrv, dstSt, dstDrv,
+		cleanSlashPath(scanRoot), cleanSlashPath(targetRoot), effPlugins,
+		false, nil, false, nil,
+		forceOverwrite, p.ID, "", cleanSlashPath(targetRoot),
+	)
+}

@@ -186,12 +186,13 @@ func (s *Server) registerSubscriptionBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
-		ID: "sub.create", Domain: "subscription", Summary: "创建一条 AI 连载订阅（支持一键撤销，仅云盘转存/离线/秒传）", Perm: bus.PermConfig,
-		InputSchema: json.RawMessage(`{"type":"object","required":["title","primaryStorageId","primaryDstPath"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","description":"媒体类型：tv/anime/variety/movie/adult/other 或自定义分类 key（custom_*）"},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"}}}`),
+		ID: "sub.create", Domain: "subscription", Summary: "创建一条 AI 连载订阅（支持自动继承默认规则与 checkNow 一步筛选入库，支持一键撤销）", Perm: bus.PermConfig,
+		InputSchema: json.RawMessage(`{"type":"object","required":["title"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"keyword":{"type":"string"},"mediaType":{"type":"string","description":"媒体类型：tv/anime/variety/movie/adult/other 或自定义分类 key（custom_*）"},"year":{"type":"integer"},"seasonNum":{"type":"integer"},"tmdbId":{"type":"integer"},"bgmId":{"type":"integer"},"doubanId":{"type":"string"},"imdbId":{"type":"string"},"posterUrl":{"type":"string"},"backdropUrl":{"type":"string"},"voteAverage":{"type":"number"},"overview":{"type":"string"},"episodeGroup":{"type":"string"},"startEpisode":{"type":"integer"},"totalEpisode":{"type":"integer"},"manualTotalEpisode":{"type":"boolean"},"primaryStorageId":{"type":"string"},"primaryDstPath":{"type":"string"},"secondaryStorageId":{"type":"string"},"secondaryDstPath":{"type":"string"},"routingPolicy":{"type":"string","enum":["prefer_primary","match_source_drive","mirror_both"]},"linkedPipelineId":{"type":"string"},"autoMode":{"type":"string","enum":["auto","ask_first"]},"zhOnly":{"type":"boolean"},"minQuality":{"type":"string","enum":["all","4k","1080p","720p"]},"minSeeds":{"type":"integer"},"quality":{"type":"string"},"resolution":{"type":"string"},"effect":{"type":"string"},"includeRegex":{"type":"string"},"excludeRegex":{"type":"string"},"filterGroupIds":{"type":"array","items":{"type":"string"}},"customWords":{"type":"string"},"sourceSites":{"type":"array","items":{"type":"string"}},"searchIntervalHours":{"type":"integer"},"allowUpgrade":{"type":"boolean"},"bestVersionFull":{"type":"boolean"},"scheduleOverrideJson":{"type":"string"},"syncSchedule":{"type":"boolean"},"checkNow":{"type":"boolean","description":"创建完成后立即同步播出日历并执行首轮搜源筛选与统一入库"}}}`),
 		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
 			var in struct {
 				store.Subscription
 				SyncSchedule bool `json:"syncSchedule"`
+				CheckNow     bool `json:"checkNow"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -226,8 +227,21 @@ func (s *Server) registerSubscriptionBusOps() {
 			if err != nil {
 				return nil, err
 			}
-			if in.SyncSchedule {
+			if in.SyncSchedule || in.CheckNow {
 				_, _ = sub.SyncSubscriptionSchedule(ctx, s.DB, saved)
+				if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
+					saved = refreshed
+				}
+			}
+			var checkSummary any
+			var checkErrStr string
+			if in.CheckNow && s.SubEngine != nil {
+				sum, cerr := s.SubEngine.CheckOne(ctx, saved.ID, "create")
+				if cerr != nil {
+					checkErrStr = store.SanitizeURLSecrets(cerr.Error())
+				} else {
+					checkSummary = sum
+				}
 				if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
 					saved = refreshed
 				}
@@ -237,7 +251,14 @@ func (s *Server) registerSubscriptionBusOps() {
 				"id":   saved.ID,
 				"prev": prevPtr,
 			})
-			return map[string]any{"subscription": saved, "id": saved.ID, "auditId": aid}, nil
+			resp := map[string]any{"subscription": saved, "id": saved.ID, "auditId": aid}
+			if checkSummary != nil {
+				resp["checkSummary"] = checkSummary
+			}
+			if checkErrStr != "" {
+				resp["checkError"] = checkErrStr
+			}
+			return resp, nil
 		},
 	})
 	s.Bus.RegisterRollback("sub.create", func(ctx context.Context, p bus.Principal, entry store.UndoEntry) error {
@@ -1978,6 +1999,7 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			store.Subscription
 			SyncSchedule bool `json:"syncSchedule"`
+			CheckNow     bool `json:"checkNow"`
 		}
 		if err := json.Unmarshal(rawBody, &in); err != nil {
 			writeResult(w, nil, err)
@@ -2012,7 +2034,7 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 			writeResult(w, nil, saveErr)
 			return
 		}
-		if in.SyncSchedule {
+		if in.SyncSchedule || in.CheckNow {
 			syncCtx, syncCancel := context.WithTimeout(r.Context(), 3*time.Second)
 			_, syncErr := sub.SyncSubscriptionSchedule(syncCtx, s.DB, saved)
 			syncCancel()
@@ -2025,12 +2047,32 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+		var checkSummary any
+		var checkErrStr string
+		if in.CheckNow && s.SubEngine != nil {
+			sum, cerr := s.SubEngine.CheckOne(r.Context(), saved.ID, "create")
+			if cerr != nil {
+				checkErrStr = store.SanitizeURLSecrets(cerr.Error())
+			} else {
+				checkSummary = sum
+			}
+			if refreshed, rerr := s.DB.GetSubscription(saved.ID); rerr == nil {
+				saved = refreshed
+			}
+		}
 		s.Broadcast("subscription", saved)
 		aid, _ := s.DB.RecordAuditAndUndo("我", "human", "连载订阅", "创建了订阅「"+saved.Title+"」", "sub.create", map[string]any{
 			"id":   saved.ID,
 			"prev": prevPtr,
 		})
-		writeJSON(w, 200, map[string]any{"subscription": saved, "id": saved.ID, "auditId": aid})
+		resp := map[string]any{"subscription": saved, "id": saved.ID, "auditId": aid}
+		if checkSummary != nil {
+			resp["checkSummary"] = checkSummary
+		}
+		if checkErrStr != "" {
+			resp["checkError"] = checkErrStr
+		}
+		writeJSON(w, 200, resp)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}

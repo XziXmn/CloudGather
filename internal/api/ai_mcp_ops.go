@@ -361,6 +361,89 @@ func (s *Server) registerAIMetadataBusOps() {
 	})
 
 	s.Bus.Register(bus.Operation{
+		ID:          "strm.generate",
+		Domain:      "media",
+		Summary:     "独立单次将云盘目录生成为本地 .strm 文件（不创建临时工作流，可选顺手本地刮削与刷新媒体库）",
+		Perm:        bus.PermRun,
+		InputSchema: json.RawMessage(`{"type":"object","required":["storageId","path","outStorageId","outPath"],"properties":{"storageId":{"type":"string"},"path":{"type":"string"},"outStorageId":{"type":"string"},"outPath":{"type":"string"},"format":{"type":"string","enum":["fileid","path","direct","custom"]},"overwrite":{"type":"boolean"},"scrapeLocal":{"type":"boolean"},"refreshMedia":{"type":"boolean"}}}`),
+		Handler: func(ctx context.Context, p bus.Principal, raw json.RawMessage) (any, error) {
+			var in struct {
+				StorageID    string `json:"storageId"`
+				Path         string `json:"path"`
+				OutStorageID string `json:"outStorageId"`
+				OutPath      string `json:"outPath"`
+				Format       string `json:"format"`
+				Overwrite    bool   `json:"overwrite"`
+				ScrapeLocal  bool   `json:"scrapeLocal"`
+				RefreshMedia bool   `json:"refreshMedia"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			inPath, perr := storage.ValidateRemotePath(in.Path, true)
+			if perr != nil {
+				return nil, fmt.Errorf("path 非法：%w", perr)
+			}
+			outPath, oerr := storage.ValidateRemotePath(in.OutPath, true)
+			if oerr != nil {
+				return nil, fmt.Errorf("outPath 非法：%w", oerr)
+			}
+			srcSt, err := s.DB.GetStorage(strings.TrimSpace(in.StorageID), false)
+			if err != nil {
+				return nil, fmt.Errorf("源存储不存在：%s", in.StorageID)
+			}
+			dstSt, err := s.DB.GetStorage(strings.TrimSpace(in.OutStorageID), false)
+			if err != nil {
+				return nil, fmt.Errorf("目标存储不存在：%s", in.OutStorageID)
+			}
+			srcDrv, _, err := s.openStorageDriverByID(srcSt.ID)
+			if err != nil {
+				return nil, err
+			}
+			dstDrv, _, err := s.openStorageDriverByID(dstSt.ID)
+			if err != nil {
+				return nil, err
+			}
+			if s.Runner == nil {
+				return nil, fmt.Errorf("STRM 执行引擎未初始化")
+			}
+			stats := s.Runner.GenerateStrmOneShot(ctx, srcSt, srcDrv, inPath, dstSt, dstDrv, outPath, in.Format, in.Overwrite)
+			scrapedCnt := 0
+			if in.ScrapeLocal && storage.CapabilitiesOf(dstDrv).CanWrite {
+				if scrapeEnabled, scrapeCfg := s.getScrapePluginConfig(); scrapeEnabled {
+					sys, _ := s.DB.GetSystemSettings()
+					parentDir := normalizeVirtualDir(path.Dir(outPath))
+					okCnt, _, _ := engine.RunMetadataScrapeScoped(ctx, s.DB, dstDrv, outPath, parentDir, dstDrv, parentDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, nil)
+					scrapedCnt = okCnt
+				}
+			}
+			refreshed := 0
+			if in.RefreshMedia {
+				if servers, serr := s.DB.ListMediaServers(); serr == nil {
+					for _, ms := range servers {
+						if !ms.AutoRefresh || strings.TrimSpace(ms.Host) == "" {
+							continue
+						}
+						if rerr := engine.TriggerMediaServerRefresh(ctx, ms, outPath); rerr == nil {
+							refreshed++
+						}
+					}
+				}
+			}
+			s.invalidateFSListCache(dstSt.ID)
+			_, _ = s.DB.RecordAuditAndUndo(p.Name, p.Kind, "STRM 生成", fmt.Sprintf("单次生成 STRM「%s → %s」（成功 %d / 跳过 %d / 失败 %d）", inPath, outPath, stats.Created, stats.Skipped, stats.Failed), "strm.generate", nil)
+			return map[string]any{
+				"created":          stats.Created,
+				"skipped":          stats.Skipped,
+				"failed":           stats.Failed,
+				"scraped":          scrapedCnt,
+				"refreshedServers": refreshed,
+				"outPath":          outPath,
+			}, nil
+		},
+	})
+
+	s.Bus.Register(bus.Operation{
 		ID:          "metadata.complete",
 		Domain:      "media",
 		Summary:     "对指定存储目录执行刮削补全（补缺 NFO/海报/Logo/剧照及外文分集翻译兜底）",

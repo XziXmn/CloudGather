@@ -11,9 +11,9 @@ Cirro 订阅**仅限云盘三通道**（分享转存 / 磁力离线 / 秒传）�
 ### 创建与日常维护
 1. 查识别信息：`fs_identify` + `fs_identify_detail` 获取 `tmdbId`/`bgmId`、年份、总集数与别名。
 2. 查规则组与默认模板：`sub_rules_list`、`sub_defaults_get`（更新用 `sub_rules_save` / `sub_defaults_save`，需要试算标题匹配得分时用 `sub_rules_test`）。
-3. 创建/更新：`sub_create` / `sub_update`（支持 `audit_undo`）；启停追更请用专用 `sub_pause` / `sub_resume`；批量启停/检查/删除用 `sub_batch`（删除需 `config` 权限）。
-4. 立即检查闭环：`sub_check_now`；刷新播出日历：`sub_refresh_schedule`；查详情与进度：`sub_list`、`sub_get`、`sub_episodes`、`sub_tmdb_episode_groups`。
-5. 重置/归档：`sub_reset`（保留规则与老源）、`sub_complete`（`archiveRemove=true` 需 `config` 权限）、`sub_history_list` / `sub_history_resubscribe` / `sub_history_delete`。
+3. **一步创建并执行**：直接调 `sub_create(title, mediaType, tmdbId?, seasonNum?, checkNow=true)`（未传 `primaryStorageId`/`primaryDstPath` 时自动套用对应类型的默认订阅规则；创建后立即同步播出日历并执行首轮筛选入盘与统一 5 步入库，原分享源失效当轮自动顺延尝试备用候选）。
+4. 跟踪统一入库进度：调用 `storage_post_jobs(storageId)` 或 `storage_post_job_get(storageId, jobId, refresh=true)` 查看「入盘 → 识别 → 归档至 `/nas/<分类>` → 混合 STRM/刮削 → 刷新媒体库」5 步状态与最终 `finalDir`。
+5. 日常维护：立即检查 `sub_check_now`；刷新播出日历 `sub_refresh_schedule`；查详情与进度 `sub_list`、`sub_get`、`sub_episodes`、`sub_tmdb_episode_groups`；启停追更 `sub_pause` / `sub_resume`；批量操作 `sub_batch`；重置/归档 `sub_reset` / `sub_complete` / `sub_history_*`。
 
 ### 灰区候选裁决
 1. 读取 `cirro://subscriptions/active` 与 `cirro://subscriptions/candidates`（或 `sub_candidates`）。

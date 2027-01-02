@@ -47,11 +47,11 @@ Cirro 采用「**云盘存原片，本地落元数据与 STRM，媒体服务器�
 ## 六条操作铁律
 
 1. **一次性操作用专用工具，禁建临时工作流**  
-   单次刮削/补全/汉化/NFO 修补/重命名直接调用 `metadata_scrape`、`metadata_complete`、`metadata_zh`、`metadata_nfo_patch`、`fs_rename_apply`。严禁用 `pipeline_create` 反复创建/覆盖临时工作流，以免留下孤儿失败任务。
-2. **元数据优先落本地，注意光鸭月度上传额度**  
-   跨盘刮削推荐 `metadata_scrape(storageId, path, outStorageId="local-default", outPath)`。光鸭默认允许上传，但有约 **1TB/月**高速上传额度（且若用户手动关闭 `allow_upload` 会直接拒传）；不要无故把大批新生成的 NFO/海报反向 `file_sync` 回光鸭。`metadata_complete` 与 `metadata_zh` 仅支持原地写，优先用于本地目录。
-3. **失败必先读 `logs_list`**  
-   `pipeline_run` 对 AI 强制异步返回；每次运行或失败后必须查 `runs_list` + `logs_list` 读出具体报错原因，禁止不看日志就盲换节点重跑。
+   单次 STRM 生成/刮削/补全/汉化/NFO 修补/重命名直接调用 `strm_generate`、`metadata_scrape`、`metadata_complete`、`metadata_zh`、`metadata_nfo_patch`、`fs_rename_apply`。严禁用 `pipeline_create` 反复创建/覆盖临时工作流，以免留下孤儿失败任务。
+2. **元数据与 STRM 优先落本地，注意光鸭月度上传额度**  
+   跨盘刮削推荐 `metadata_scrape(storageId, path, outStorageId="local-default", outPath)`；跨盘单次 STRM 用 `strm_generate(storageId, path, outStorageId, outPath, scrapeLocal=true, refreshMedia=true)`。当云盘 `/nas` 已被本地 STRM 工作流覆盖时，统一入库管线会自动走混合模式（视频留云盘、`.strm` 与 NFO/海报直落本地目录，零云盘上传消耗）。光鸭默认允许上传，但有约 **1TB/月**高速上传额度。
+3. **一句话订阅闭环与失败先读日志**  
+   用户说「帮我订阅某剧/某综艺」时，只需 `fs_identify` + `sub_create(title, mediaType, tmdbId, seasonNum, checkNow=true)`（可省略已配默认规则的 `primaryStorageId`/`primaryDstPath`）；建完即同步日历、自动筛源入盘并走统一 5 步入库管线（`转存/离线 → 识别 → 归档至 /nas/<分类> → 混合 STRM/刮削 → 刷新媒体库`），原分享源失效当轮自动顺延换新源。用 `storage_post_jobs` / `storage_post_job_get` 追踪 5 步进度与 `finalDir`；排查 302/反代用 `mediawarp_stats` + `mediawarp_logs`；工作流失败先查 `runs_list` + `logs_list`。
 4. **批量整理走「预览 → 确认 → 执行」**  
    用 `fs_rename_preview` 生成前后对比并确认后，再调 `fs_rename_apply`（支持 `audit_undo` 一键撤销），避免逐个手动 `fs_rename`。
 5. **秒传三铁律**  

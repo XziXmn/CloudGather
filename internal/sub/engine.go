@@ -218,6 +218,24 @@ func (e *Engine) SetNotifier(fn func(context.Context, notify.Event)) {
 	e.cfgMu.Unlock()
 }
 
+// isFailoverSourceError reports whether a candidate execution failure is caused by a dead/expired/unusable
+// resource source so the subscription engine can immediately fail over to the next ranked candidate in-cycle.
+func isFailoverSourceError(err error) bool {
+	if err == nil || errors.Is(err, storage.ErrShareChannelNotConfigured) {
+		return false
+	}
+	if errors.Is(err, storage.ErrShareExpired) || errors.Is(err, storage.ErrSelfShare) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{"失效", "过期", "不存在", "已取消", "未找到可转存", "分享链接解析失败", "解析失败", "expired", "not found"} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // SetPostIngestCallback wires the unified ingest pipeline (identify -> organize/rename -> STRM/scrape -> refresh).
 func (e *Engine) SetPostIngestCallback(fn func(context.Context, PostIngestRequest) (PostIngestResult, error)) {
 	e.cfgMu.Lock()
@@ -3079,8 +3097,17 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 	}
 	saveRes, err := sd.SaveShare(ctx, ref, fileIDs, dstDir)
 	if err != nil {
-		if errors.Is(err, storage.ErrSelfShare) && c.Origin == "old_share" && c.OriginRef != "" {
-			_ = e.db.UpdateSubscriptionSourceState(c.OriginRef, "disabled_self_share", "{}", 1, time.Now().UTC().Format(time.RFC3339), "", err.Error())
+		if c.Origin == "old_share" && c.OriginRef != "" {
+			if errors.Is(err, storage.ErrSelfShare) {
+				_ = e.db.UpdateSubscriptionSourceState(c.OriginRef, "disabled_self_share", "{}", 1, time.Now().UTC().Format(time.RFC3339), "", engine.SanitizeErrForLog(err))
+			} else if isFailoverSourceError(err) {
+				_ = e.db.UpdateSubscriptionSourceState(c.OriginRef, "expired", "{}", 2, time.Now().UTC().Format(time.RFC3339), "", engine.SanitizeErrForLog(err))
+				e.notify(ctx, notify.Event{
+					Type:  "source_expired",
+					Title: fmt.Sprintf("《%s》原分享源已失效，正在自动换源", s.Title),
+					Items: []string{store.SanitizeURLSecrets(c.URL), engine.SanitizeErrForLog(err)},
+				})
+			}
 		}
 		return err
 	}
@@ -3649,20 +3676,47 @@ func (e *Engine) checkOneWithSeeds(ctx context.Context, subID, trigger string, s
 		// Gray-zone tie check only between two distinct top candidates covering overlapping episodes.
 		tieConflict := len(ranked) > 1 && ranked[1].Score >= best.Score-3.0 && !sameLink(best, ranked[1]) && episodesOverlap(best.Episodes, ranked[1].Episodes)
 		if canAuto && !tieConflict {
-			stored, _, _ := e.persistCandidate(best, "approved", "高置信度自动匹配")
-			best.ID = stored.ID
-			if err := e.executeCandidate(ctx, s, best, epMap); err != nil {
-				sanErr := engine.SanitizeErrForLog(err)
-				sum.Errors = append(sum.Errors, sanErr)
-				if errors.Is(err, storage.ErrShareChannelNotConfigured) {
-					_ = e.db.UpdateCandidateDecision(stored.ID, "pending_approval", "目标存储未配置分享转存通道")
-					sum.QueuedApproval++
-				} else {
-					_ = e.db.UpdateCandidateDecision(stored.ID, "failed", sanErr)
+			triedKeys := make(map[string]bool)
+			attempts := 0
+			for i := 0; i < len(ranked) && attempts < 3; i++ {
+				cand := ranked[i]
+				if cand.Confidence < 0.85 {
+					continue
 				}
-			} else {
+				if locked, pts := CandidateLockedPoints(cand); locked && !e.CanAutoUnlockZy4k(pts) {
+					continue
+				}
+				ck := CanonicalResourceKey(cand)
+				if ck != "" && triedKeys[ck] {
+					continue
+				}
+				if ck != "" {
+					triedKeys[ck] = true
+				}
+				attempts++
+				note := "高置信度自动匹配"
+				if attempts > 1 {
+					note = fmt.Sprintf("原源失效自动顺延换源（第 %d 候选）", attempts)
+				}
+				stored, _, _ := e.persistCandidate(cand, "approved", note)
+				cand.ID = stored.ID
+				if err := e.executeCandidate(ctx, s, cand, epMap); err != nil {
+					sanErr := engine.SanitizeErrForLog(err)
+					sum.Errors = append(sum.Errors, sanErr)
+					if errors.Is(err, storage.ErrShareChannelNotConfigured) {
+						_ = e.db.UpdateCandidateDecision(stored.ID, "pending_approval", "目标存储未配置分享转存通道")
+						sum.QueuedApproval++
+						break
+					}
+					_ = e.db.UpdateCandidateDecision(stored.ID, "failed", sanErr)
+					if isFailoverSourceError(err) && i+1 < len(ranked) && attempts < 3 {
+						continue
+					}
+					break
+				}
 				_ = e.db.UpdateCandidateDecision(stored.ID, "executed", "自动执行成功")
 				sum.AutoExecuted++
+				break
 			}
 		} else if s.AutoMode == "auto" && (best.Confidence >= 0.5 || tieConflict) {
 			reviewNote := "灰区候选或多源冲突，等待 AI 裁决"

@@ -6,21 +6,22 @@
 
 目标：云盘保留原片，本地 `local-default` 落地 `.strm` + `.nfo` + 海报并刷新媒体服务器。
 
-1. 先查 `storage_list` 确认云盘 `storageId` 与本地存储 ID（通常 `local-default`），用 `fs_list` 确认云盘文件已就绪。
-2. 如需一次性生成元数据到本地（推荐本地落盘，避免消耗光鸭约 1TB/月上传额度）：
-   - 调用 `metadata_scrape`，传入云盘源与本地输出目录：
+1. 先查 `storage_list` 确认云盘 `storageId` 与本地 STRM 存储 ID，用 `fs_list` 确认云盘文件已就绪。
+2. 如需一次性直接生成 `.strm` 并顺手本地刮削 + 刷新媒体库（**禁建临时工作流**）：
+   - 调用 `strm_generate`：
      ```json
      {
        "storageId": "<cloud_storage_id>",
        "path": "/nas/电影/某片 (2026) [tmdbid=12345]",
-       "outStorageId": "local-default",
-       "outPath": "/电影/某片 (2026) [tmdbid=12345]",
-       "source": "tmdb",
-       "lang": "zh-CN",
-       "keepExisting": true
+       "outStorageId": "<local_strm_storage_id>",
+       "outPath": "/123盘/电影/某片 (2026) [tmdbid=12345]",
+       "format": "fileid",
+       "scrapeLocal": true,
+       "refreshMedia": true
      }
      ```
-   - 如需长期自动化「生成 STRM → 本地刮削 → 刷新 Emby」，再按 [cloud-and-workflows.md](cloud-and-workflows.md) 创建一条长期 Workflow v2 任务（节点串联用 `input.mode: "prev"`）。
+   - 如仅需单独跨盘刮削，直接调用 `metadata_scrape(storageId, path, outStorageId, outPath, source="tmdb", lang="zh-CN", keepExisting=true)`。
+   - 如需长期定时自动同步「生成 STRM → 本地刮削 → 刷新 Emby」，再按 [cloud-and-workflows.md](cloud-and-workflows.md) 创建长期 Workflow v2 任务（节点串联用 `input.mode: "prev"`）。
 3. 核查结果并按需调用 `media_servers_refresh` 触发定向刷新；测试媒体服务器连通性用 `media_servers_test`（不要修改服务器配置，`media_servers_save` 为 `HumanOnly`）。
 
 **常见错误反例**：
@@ -60,5 +61,6 @@
 
 - 获取播放/STRM 直链：调用 `fs_strm_url`（需 `run` 权限；对 AI 仅限视频文件后缀）。
 - 查看 302 缓存命中率、图片/字幕缓存与反代运行态：读 `cirro://mediawarp/stats` 或调 `mediawarp_stats` / `mediawarp_get`。
+- 查看最近 302 直链与播放反代请求日志（敏感参数已自动脱敏）：调 `mediawarp_logs(kind?, level?, query?, limit?)`，`kind` 支持 `all` / `302` / `proxy` / `alert`。
 - 清理缓存：确认后调 `mediawarp_cache_clear`（需 `clean` 权限）。
 - 修改配置：`mediawarp_update`（需 `config` 权限）仅允许调整安全参数，AI 不可篡改反代上游与对外地址。
