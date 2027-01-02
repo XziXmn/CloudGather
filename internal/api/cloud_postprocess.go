@@ -44,7 +44,12 @@ type CloudPostProgress struct {
 	Title              string          `json:"title"`
 	TargetDir          string          `json:"targetDir"`
 	ScopeDir           string          `json:"scopeDir,omitempty"`
-	Status             string          `json:"status"` // pending|downloading|saving|organizing|scraping|completed|failed
+	FinalDir           string          `json:"finalDir,omitempty"`
+	IdentifiedTitle    string          `json:"identifiedTitle,omitempty"`
+	Category           string          `json:"category,omitempty"`
+	ScrapeTarget       string          `json:"scrapeTarget,omitempty"` // local_strm|cloud|none
+	Origin             string          `json:"origin,omitempty"`       // manual_share|manual_offline|subscription
+	Status             string          `json:"status"`                 // pending|downloading|saving|identifying|organizing|scraping|refreshing|completed|failed
 	Stage              string          `json:"stage"`
 	Progress           int             `json:"progress"`
 	DownloadProgress   int             `json:"downloadProgress,omitempty"`
@@ -61,45 +66,66 @@ type CloudPostProgress struct {
 	UpdatedAt          string          `json:"updatedAt"`
 }
 
-// CloudPostProgressEvent reports intermediate progress from runCloudPostProcess.
+// CloudPostProgressEvent reports intermediate progress from RunUnifiedIngest.
 type CloudPostProgressEvent struct {
-	Phase              string // organizing|scraping|done
+	Phase              string // identifying|organizing|scraping|refreshing|done
 	Stage              string
 	Progress           int
 	ScopeDir           string
+	FinalDir           string
+	IdentifiedTitle    string
+	Category           string
+	ScrapeTarget       string
 	MovedCount         int
 	RenamedCount       int
 	ScrapedCount       int
 	TriggeredPipelines []string
 	LogLine            string
+	IdentifyStatus     string // active|done|skipped|error
+	IdentifyDetail     string
 	OrganizeDone       bool
 	OrganizeDetail     string
 	ScrapeStatus       string // active|done|skipped|error
 	ScrapeDetail       string
+	RefreshStatus      string // active|done|skipped|error
+	RefreshDetail      string
 	Summary            string
 }
 
-// CloudLandingRequest describes a newly landed cloud batch (share save or completed offline job).
+// CloudLandingRequest describes a newly landed cloud batch (share save, offline job, or subscription).
 type CloudLandingRequest struct {
-	StorageID    string
-	TargetDir    string
-	TitleHint    string
-	PreSnapshot  []string
-	PreScopedDir bool
-	SourceKind   string // share_save | rapid_import | offline_done
-	AutoOrganize bool
-	AutoScrape   bool
-	OnProgress   func(CloudPostProgressEvent)
+	StorageID         string
+	TargetDir         string
+	TitleHint         string
+	PreSnapshot       []string
+	PreScopedDir      bool
+	AutoArchive       bool
+	Origin            string // manual_share | manual_offline | subscription
+	SourceKind        string // share_save | rapid_import | offline_done
+	ExplicitMediaType string
+	ExplicitTMDBID    int
+	ExplicitSeason    int
+	LinkedPipelineID  string
+	OnlyPaths         []string
+	AutoOrganize      bool
+	AutoScrape        bool
+	OnProgress        func(CloudPostProgressEvent)
 }
 
 // CloudPostProcessSummary summarizes what automated organize/scrape performed.
 type CloudPostProcessSummary struct {
-	ScopeDir           string   `json:"scopeDir"`
-	MovedCount         int      `json:"movedCount"`
-	RenamedCount       int      `json:"renamedCount"`
-	ScrapedCount       int      `json:"scrapedCount"`
-	TriggeredPipelines []string `json:"triggeredPipelines,omitempty"`
-	Summary            string   `json:"summary"`
+	ScopeDir           string            `json:"scopeDir"`
+	FinalDir           string            `json:"finalDir,omitempty"`
+	IdentifiedTitle    string            `json:"identifiedTitle,omitempty"`
+	Category           string            `json:"category,omitempty"`
+	ScrapeTarget       string            `json:"scrapeTarget,omitempty"`
+	MovedCount         int               `json:"movedCount"`
+	RenamedCount       int               `json:"renamedCount"`
+	ScrapedCount       int               `json:"scrapedCount"`
+	RefreshedServers   int               `json:"refreshedServers,omitempty"`
+	TriggeredPipelines []string          `json:"triggeredPipelines,omitempty"`
+	PathRemap          map[string]string `json:"pathRemap,omitempty"`
+	Summary            string            `json:"summary"`
 }
 
 func normalizeVirtualDir(raw string) string {
@@ -272,8 +298,10 @@ func buildCloudPostProgressFromDB(job store.CloudOfflinePostJob, storageName str
 	}
 	steps := []CloudPostStep{
 		{Key: firstKey, Label: firstLabel, Status: "pending"},
+		{Key: "identify", Label: "识别片名与分类", Status: "pending"},
 		{Key: "organize", Label: "归档并重命名", Status: "pending"},
 		{Key: "scrape", Label: "元数据刮削", Status: "pending"},
+		{Key: "refresh", Label: "刷新媒体库", Status: "pending"},
 	}
 	if !job.AutoOrganize {
 		setStepState(steps, "organize", "skipped", "未开启")
@@ -296,12 +324,10 @@ func buildCloudPostProgressFromDB(job store.CloudOfflinePostJob, storageName str
 				progress = 5
 			}
 		} else {
-			status = "organizing"
-			stage = "等待整理刮削"
+			status = "identifying"
+			stage = "等待识别与归档"
 			setStepState(steps, firstKey, "done", "已转存")
-			if job.AutoOrganize {
-				setStepState(steps, "organize", "active", "处理中")
-			}
+			setStepState(steps, "identify", "active", "等待中")
 			if progress < 25 {
 				progress = 25
 			}
@@ -316,28 +342,31 @@ func buildCloudPostProgressFromDB(job store.CloudOfflinePostJob, storageName str
 		}
 		stage = fmt.Sprintf("正在离线下载 (%d%%)", dlPct)
 		setStepState(steps, firstKey, "active", fmt.Sprintf("%d%%", dlPct))
-		progress = 5 + int(float64(dlPct)*0.65)
+		progress = 5 + int(float64(dlPct)*0.22)
 	case "organizing":
-		stage = "正在整理与刮削"
+		stage = "正在识别、归档与刮削"
 		dlPct = 100
 		setStepState(steps, firstKey, "done", "已完成")
+		setStepState(steps, "identify", "done", "已完成")
 		if job.AutoOrganize {
 			setStepState(steps, "organize", "active", "整理中")
 		}
-		if progress < 75 {
-			progress = 75
+		if progress < 55 {
+			progress = 55
 		}
 	case "completed":
-		stage = "已完成整理与刮削"
+		stage = "入库流程已完成"
 		dlPct = 100
 		progress = 100
 		setStepState(steps, firstKey, "done", "已完成")
+		setStepState(steps, "identify", "done", "已完成")
 		if job.AutoOrganize {
 			setStepState(steps, "organize", "done", "已完成")
 		}
 		if job.AutoScrape {
 			setStepState(steps, "scrape", "done", "已完成")
 		}
+		setStepState(steps, "refresh", "done", "已完成")
 	case "failed":
 		stage = "处理失败"
 		setStepState(steps, firstKey, "error", "失败")
@@ -589,407 +618,7 @@ func (s *Server) computePipelineSubpathForLanding(p store.Pipeline, scopeDir str
 }
 
 func (s *Server) runCloudPostProcess(ctx context.Context, req CloudLandingRequest) (CloudPostProcessSummary, error) {
-	targetDir := normalizeVirtualDir(req.TargetDir)
-	out := CloudPostProcessSummary{ScopeDir: targetDir}
-	if !req.AutoOrganize && !req.AutoScrape {
-		return out, nil
-	}
-	emit := func(ev CloudPostProgressEvent) {
-		if req.OnProgress != nil {
-			req.OnProgress(ev)
-		}
-	}
-	orgStartPct, orgDonePct, scrapeStartPct := 35, 65, 72
-	if req.SourceKind == "offline_done" {
-		orgStartPct, orgDonePct, scrapeStartPct = 74, 86, 90
-	}
-
-	st, err := s.DB.GetStorage(req.StorageID, false)
-	if err != nil {
-		return out, fmt.Errorf("后处理存储不存在：%s", req.StorageID)
-	}
-	if strings.EqualFold(st.DriverType, "local") {
-		return out, nil
-	}
-	drv, err := s.openDriverByID(req.StorageID)
-	if err != nil {
-		return out, err
-	}
-	caps := storage.CapabilitiesOf(drv)
-	emit(CloudPostProgressEvent{
-		Phase:    "organizing",
-		Stage:    fmt.Sprintf("正在扫描「%s」中的新增文件", targetDir),
-		Progress: orgStartPct,
-		ScopeDir: targetDir,
-		LogLine:  fmt.Sprintf("扫描目录：%s", targetDir),
-	})
-	entries, err := drv.List(ctx, targetDir)
-	if err != nil {
-		return out, err
-	}
-	preSet := make(map[string]bool, len(req.PreSnapshot))
-	for _, name := range req.PreSnapshot {
-		preSet[cleanChildName(name)] = true
-	}
-	var newEntries []storage.Entry
-	if len(preSet) > 0 {
-		for _, e := range entries {
-			if !preSet[cleanChildName(e.Name)] {
-				newEntries = append(newEntries, e)
-			}
-		}
-	} else {
-		newEntries = append(newEntries, entries...)
-	}
-	if len(newEntries) == 0 {
-		emit(CloudPostProgressEvent{
-			Phase:          "done",
-			Stage:          "未发现新增媒体文件",
-			Progress:       100,
-			ScopeDir:       targetDir,
-			OrganizeDone:   true,
-			OrganizeDetail: "无新增文件",
-			ScrapeStatus:   "skipped",
-			ScrapeDetail:   "无新增文件",
-			Summary:        fmt.Sprintf("已扫描「%s」（无新增文件）", targetDir),
-		})
-		out.Summary = fmt.Sprintf("已扫描「%s」（无新增文件）", targetDir)
-		return out, nil
-	}
-
-	var newDirs []storage.Entry
-	var newMediaFiles []storage.Entry
-	for _, e := range newEntries {
-		if e.IsDir {
-			newDirs = append(newDirs, e)
-		} else if isMediaOrSubForOrganize(e.Name) && !sub.IsJunkMediaName(e.Name) {
-			newMediaFiles = append(newMediaFiles, e)
-		}
-	}
-
-	scopeDir := targetDir
-	if req.PreScopedDir {
-		scopeDir = targetDir
-	} else if len(newDirs) == 1 && len(newMediaFiles) == 0 {
-		scopeDir = normalizeVirtualDir(newDirs[0].Path)
-	} else if req.AutoOrganize && caps.CanWrite && (len(newMediaFiles) > 0 || len(newDirs) > 1) {
-		firstHintName := ""
-		for _, mf := range newMediaFiles {
-			if sub.IsVideoFileName(mf.Name) {
-				firstHintName = mf.Name
-				break
-			}
-		}
-		if firstHintName == "" && len(newMediaFiles) > 0 {
-			firstHintName = newMediaFiles[0].Name
-		}
-		if firstHintName == "" && len(newDirs) > 0 {
-			firstHintName = newDirs[0].Name
-		}
-		if folder := deriveOrganizeFolderName(req.TitleHint, firstHintName); folder != "" {
-			destDir := normalizeVirtualDir(path.Join(targetDir, folder))
-			_ = drv.Mkdir(ctx, destDir)
-			existingDest := make(map[string]bool)
-			if destItems, derr := drv.List(ctx, destDir); derr == nil {
-				for _, di := range destItems {
-					existingDest[strings.ToLower(cleanChildName(di.Name))] = true
-				}
-			}
-			for _, mf := range newMediaFiles {
-				if existingDest[strings.ToLower(cleanChildName(mf.Name))] {
-					continue
-				}
-				srcPath := normalizeVirtualDir(mf.Path)
-				if merr := drv.Move(ctx, srcPath, destDir); merr == nil {
-					out.MovedCount++
-				} else {
-					log.Printf("[postprocess] move skipped (%s -> %s): %v", srcPath, destDir, merr)
-				}
-			}
-			if len(newMediaFiles) == 0 && len(newDirs) > 1 {
-				for _, nd := range newDirs {
-					srcPath := normalizeVirtualDir(nd.Path)
-					if srcPath == destDir || existingDest[strings.ToLower(cleanChildName(nd.Name))] {
-						continue
-					}
-					if merr := drv.Move(ctx, srcPath, destDir); merr == nil {
-						out.MovedCount++
-					}
-				}
-			}
-			if out.MovedCount > 0 || (firstHintName != "" && existingDest[strings.ToLower(cleanChildName(firstHintName))]) {
-				scopeDir = destDir
-			}
-		}
-	}
-	out.ScopeDir = scopeDir
-	if out.MovedCount > 0 {
-		emit(CloudPostProgressEvent{
-			Phase:      "organizing",
-			Stage:      fmt.Sprintf("已归档 %d 项至「%s」，准备标准化命名", out.MovedCount, scopeDir),
-			Progress:   orgStartPct + 14,
-			ScopeDir:   scopeDir,
-			MovedCount: out.MovedCount,
-			LogLine:    fmt.Sprintf("已归档 %d 项至 %s", out.MovedCount, scopeDir),
-		})
-	}
-
-	// Standardized rename inside the dedicated scope directory and its immediate season subdirs.
-	// Never rename unrelated files in targetDir when not pre-scoped; never rename extras without episode numbers.
-	canRenameInScope := req.AutoOrganize && caps.CanWrite && (req.PreScopedDir || scopeDir != targetDir)
-	if canRenameInScope {
-		pickedTitle, pickedYear := deriveOrganizeTitleYear(req.TitleHint, "")
-		// Keep base show title free of trailing season marker when renaming multi-season packs.
-		pickedTitleBase := strings.TrimSpace(reHintSeasonCN.ReplaceAllString(pickedTitle, ""))
-		if pickedTitleBase == "" {
-			pickedTitleBase = pickedTitle
-		}
-		renameOneDir := func(dir string) {
-			scopeEntries, serr := drv.List(ctx, dir)
-			if serr != nil || len(scopeEntries) == 0 {
-				return
-			}
-			videoCount := 0
-			for _, se := range scopeEntries {
-				if !se.IsDir && sub.IsVideoFileName(se.Name) && !sub.IsJunkMediaName(se.Name) {
-					videoCount++
-				}
-			}
-			rreq := engine.RenameRequest{
-				StorageID:   req.StorageID,
-				DirPath:     dir,
-				Mode:        "meta",
-				PickedTitle: pickedTitleBase,
-				PickedYear:  pickedYear,
-			}
-			for _, se := range scopeEntries {
-				if se.IsDir || !isMediaOrSubForOrganize(se.Name) || sub.IsJunkMediaName(se.Name) {
-					continue
-				}
-				// Skip ambiguous extras/bonus clips without episode numbers in multi-video folders.
-				if videoCount > 1 {
-					info := engine.ParseMediaInfoWithDir(normalizeVirtualDir(se.Path), dir)
-					if info.Episode <= 0 {
-						continue
-					}
-				}
-				rreq.Files = append(rreq.Files, struct {
-					ID   string `json:"id"`
-					Name string `json:"name"`
-					Path string `json:"path"`
-				}{
-					ID:   se.FileID,
-					Name: se.Name,
-					Path: normalizeVirtualDir(se.Path),
-				})
-				if len(rreq.Files) >= 200 {
-					break
-				}
-			}
-			if len(rreq.Files) > 0 {
-				s.enrichRenameEpisodeTitles(ctx, &rreq)
-				preview := engine.ComputeRenamePreview(rreq)
-				for _, row := range preview {
-					if row.Conflict || row.OldName == "" || row.NewName == "" || row.OldName == row.NewName {
-						continue
-					}
-					if rerr := drv.Rename(ctx, normalizeVirtualDir(row.Path), row.NewName); rerr == nil {
-						out.RenamedCount++
-					} else {
-						log.Printf("[postprocess] rename skipped (%s -> %s): %v", row.Path, row.NewName, rerr)
-					}
-				}
-			}
-		}
-		renameOneDir(scopeDir)
-		if topItems, terr := drv.List(ctx, scopeDir); terr == nil {
-			for _, ti := range topItems {
-				if ti.IsDir {
-					renameOneDir(normalizeVirtualDir(ti.Path))
-				}
-			}
-		}
-	}
-
-	orgDetail := "目录已规整"
-	if out.MovedCount > 0 && out.RenamedCount > 0 {
-		orgDetail = fmt.Sprintf("归档 %d · 命名 %d", out.MovedCount, out.RenamedCount)
-	} else if out.MovedCount > 0 {
-		orgDetail = fmt.Sprintf("归档 %d 项", out.MovedCount)
-	} else if out.RenamedCount > 0 {
-		orgDetail = fmt.Sprintf("命名 %d 项", out.RenamedCount)
-	} else if !req.AutoOrganize {
-		orgDetail = "未开启"
-	}
-	emit(CloudPostProgressEvent{
-		Phase:          "scraping",
-		Stage:          "正在检查工作流与执行元数据刮削",
-		Progress:       orgDonePct,
-		ScopeDir:       scopeDir,
-		MovedCount:     out.MovedCount,
-		RenamedCount:   out.RenamedCount,
-		OrganizeDone:   true,
-		OrganizeDetail: orgDetail,
-		ScrapeStatus:   "active",
-		ScrapeDetail:   "准备中",
-		LogLine:        fmt.Sprintf("整理完成：%s", orgDetail),
-	})
-
-	// Trigger matching enabled pipelines covering this cloud storage/path.
-	coveredByScrapePipeline := false
-	if s.Runner != nil {
-		if pls, perr := s.DB.ListPipelines(); perr == nil {
-			for _, pl := range pls {
-				if !pl.Enabled || pl.SrcStorage != req.StorageID {
-					continue
-				}
-				subpath, ok := s.computePipelineSubpathForLanding(pl, scopeDir)
-				if !ok {
-					continue
-				}
-				if s.pipelineHasScrapeStep(pl) {
-					coveredByScrapePipeline = true
-				}
-				pid, pname := pl.ID, pl.Name
-				out.TriggeredPipelines = append(out.TriggeredPipelines, pname)
-				s.startPostProcTask(func(bgCtx context.Context) {
-					if _, rerr := s.Runner.Run(bgCtx, pid, "cloud_postprocess", subpath, false, false); rerr != nil {
-						log.Printf("[postprocess] pipeline cascade warning (%s): %v", pid, rerr)
-					}
-				})
-			}
-		}
-	}
-
-	scrapeStatus := "skipped"
-	scrapeDetail := "未开启"
-	if len(out.TriggeredPipelines) > 0 && coveredByScrapePipeline {
-		scrapeStatus = "done"
-		scrapeDetail = fmt.Sprintf("已联动 %s", strings.Join(out.TriggeredPipelines, "、"))
-		emit(CloudPostProgressEvent{
-			Phase:              "scraping",
-			Stage:              "已联动关联工作流执行刮削",
-			Progress:           scrapeStartPct + 16,
-			ScopeDir:           scopeDir,
-			TriggeredPipelines: out.TriggeredPipelines,
-			ScrapeStatus:       "done",
-			ScrapeDetail:       scrapeDetail,
-			LogLine:            scrapeDetail,
-		})
-	} else if req.AutoScrape && caps.CanWrite && (req.PreScopedDir || scopeDir != targetDir) {
-		scrapeEnabled := false
-		scrapeCfg := map[string]any{}
-		if plugs, perr := s.DB.ListPlugins(); perr == nil {
-			for _, pl := range plugs {
-				if pl.ID == "ext_scrape" {
-					scrapeEnabled = pl.Enabled
-					if pl.Config != nil {
-						scrapeCfg = pl.Config
-					}
-					break
-				}
-			}
-		}
-		if scrapeEnabled {
-			emit(CloudPostProgressEvent{
-				Phase:        "scraping",
-				Stage:        "正在刮削海报与 NFO 元数据",
-				Progress:     scrapeStartPct,
-				ScopeDir:     scopeDir,
-				ScrapeStatus: "active",
-				ScrapeDetail: "刮削中",
-				LogLine:      "开始刮削元数据...",
-			})
-			sys, _ := s.DB.GetSystemSettings()
-			firstWarn := ""
-			parentDir := normalizeVirtualDir(path.Dir(scopeDir))
-			okCnt, skipCnt, failCnt := engine.RunMetadataScrapeScoped(ctx, s.DB, drv, scopeDir, parentDir, drv, parentDir, sys, scrapeCfg, store.FilterOptions{}, engine.ResolvedPlugin{}, func(level, msg string) {
-				trimmed := strings.TrimSpace(msg)
-				if trimmed == "" {
-					return
-				}
-				if (level == "warn" || level == "err") && firstWarn == "" {
-					firstWarn = trimmed
-				}
-				emit(CloudPostProgressEvent{
-					Phase:        "scraping",
-					Stage:        "正在刮削海报与 NFO 元数据",
-					Progress:     scrapeStartPct + 12,
-					ScopeDir:     scopeDir,
-					ScrapeStatus: "active",
-					ScrapeDetail: "刮削中",
-					LogLine:      trimmed,
-				})
-			})
-			out.ScrapedCount = okCnt
-			scrapeStatus = "done"
-			if okCnt > 0 {
-				scrapeDetail = fmt.Sprintf("已刮削 %d 部", okCnt)
-			} else if skipCnt > 0 {
-				scrapeDetail = fmt.Sprintf("已跳过 %d 项", skipCnt)
-			} else if failCnt > 0 {
-				scrapeDetail = fmt.Sprintf("失败 %d 项", failCnt)
-			} else if firstWarn != "" {
-				scrapeStatus = "skipped"
-				scrapeDetail = firstWarn
-			} else {
-				scrapeDetail = "已完成"
-			}
-			if failCnt > 0 {
-				log.Printf("[postprocess] cloud scrape finished with %d failures in %s", failCnt, scopeDir)
-			}
-		} else {
-			scrapeDetail = "刮削插件未启用"
-		}
-	} else if req.AutoScrape && !req.PreScopedDir && scopeDir == targetDir {
-		scrapeDetail = "未生成独立目录，已跳过原地刮削"
-	}
-
-	s.invalidateFSListCache(req.StorageID)
-
-	var parts []string
-	if out.MovedCount > 0 {
-		parts = append(parts, fmt.Sprintf("归档 %d 个文件", out.MovedCount))
-	}
-	if out.RenamedCount > 0 {
-		parts = append(parts, fmt.Sprintf("重命名 %d 项", out.RenamedCount))
-	}
-	if out.ScrapedCount > 0 {
-		parts = append(parts, fmt.Sprintf("刮削 %d 部", out.ScrapedCount))
-	}
-	if len(out.TriggeredPipelines) > 0 {
-		parts = append(parts, fmt.Sprintf("联动工作流「%s」", strings.Join(out.TriggeredPipelines, "、")))
-	}
-	if len(parts) == 0 {
-		out.Summary = fmt.Sprintf("已扫描「%s」", scopeDir)
-	} else {
-		out.Summary = fmt.Sprintf("%s（%s）", strings.Join(parts, " · "), scopeDir)
-	}
-	label := "网盘转存后处理"
-	if req.SourceKind == "offline_done" {
-		label = "离线完成后处理"
-	} else if req.SourceKind == "rapid_import" {
-		label = "秒传后处理"
-	}
-	_, _ = s.DB.AppendLog("", "cloud_postprocess", label, "info", out.Summary)
-
-	emit(CloudPostProgressEvent{
-		Phase:              "done",
-		Stage:              "已完成整理与刮削",
-		Progress:           100,
-		ScopeDir:           scopeDir,
-		MovedCount:         out.MovedCount,
-		RenamedCount:       out.RenamedCount,
-		ScrapedCount:       out.ScrapedCount,
-		TriggeredPipelines: out.TriggeredPipelines,
-		OrganizeDone:       true,
-		OrganizeDetail:     orgDetail,
-		ScrapeStatus:       scrapeStatus,
-		ScrapeDetail:       scrapeDetail,
-		Summary:            out.Summary,
-		LogLine:            out.Summary,
-	})
-	return out, nil
+	return s.RunUnifiedIngest(ctx, req)
 }
 
 func (s *Server) startPostProcTask(fn func(context.Context)) {
@@ -1003,7 +632,7 @@ func (s *Server) startPostProcTask(fn func(context.Context)) {
 		defer s.postProcWG.Done()
 		ctx, cancel := s.withShutdownCtx(context.Background())
 		defer cancel()
-		runCtx, rcancel := context.WithTimeout(ctx, 5*time.Minute)
+		runCtx, rcancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer rcancel()
 		fn(runCtx)
 	}()
@@ -1013,6 +642,18 @@ func (s *Server) applyPostProgressEvent(jobID string, ev CloudPostProgressEvent)
 	s.updateCloudPostTracker(jobID, func(p *CloudPostProgress) {
 		if ev.ScopeDir != "" {
 			p.ScopeDir = ev.ScopeDir
+		}
+		if ev.FinalDir != "" {
+			p.FinalDir = ev.FinalDir
+		}
+		if ev.IdentifiedTitle != "" {
+			p.IdentifiedTitle = ev.IdentifiedTitle
+		}
+		if ev.Category != "" {
+			p.Category = ev.Category
+		}
+		if ev.ScrapeTarget != "" {
+			p.ScrapeTarget = ev.ScrapeTarget
 		}
 		if ev.Progress > p.Progress {
 			p.Progress = ev.Progress
@@ -1032,6 +673,9 @@ func (s *Server) applyPostProgressEvent(jobID string, ev CloudPostProgressEvent)
 		if len(ev.TriggeredPipelines) > 0 {
 			p.TriggeredPipelines = append([]string(nil), ev.TriggeredPipelines...)
 		}
+		if ev.IdentifyStatus != "" {
+			setStepState(p.Steps, "identify", ev.IdentifyStatus, ev.IdentifyDetail)
+		}
 		if ev.OrganizeDone {
 			setStepState(p.Steps, "organize", "done", ev.OrganizeDetail)
 		} else if ev.Phase == "organizing" {
@@ -1040,14 +684,15 @@ func (s *Server) applyPostProgressEvent(jobID string, ev CloudPostProgressEvent)
 		if ev.ScrapeStatus != "" {
 			setStepState(p.Steps, "scrape", ev.ScrapeStatus, ev.ScrapeDetail)
 		}
+		if ev.RefreshStatus != "" {
+			setStepState(p.Steps, "refresh", ev.RefreshStatus, ev.RefreshDetail)
+		}
 		if ev.Phase == "done" {
 			p.Status = "completed"
 			p.Progress = 100
 			p.Summary = ev.Summary
-		} else if ev.Phase == "scraping" {
-			p.Status = "scraping"
-		} else if ev.Phase == "organizing" {
-			p.Status = "organizing"
+		} else if ev.Phase != "" {
+			p.Status = ev.Phase
 		}
 		if ev.LogLine != "" {
 			appendPostLog(p, ev.LogLine)
@@ -1082,8 +727,10 @@ func (s *Server) startTrackedSharePostProcess(req CloudLandingRequest, savedCoun
 	}
 	steps := []CloudPostStep{
 		{Key: "transfer", Label: "转存至网盘", Status: "done", Detail: fmt.Sprintf("已转存 %d 项", savedCount)},
-		{Key: "organize", Label: "归档并重命名", Status: "active", Detail: "等待扫描"},
+		{Key: "identify", Label: "识别片名与分类", Status: "active", Detail: "准备中"},
+		{Key: "organize", Label: "归档并重命名", Status: "pending"},
 		{Key: "scrape", Label: "元数据刮削", Status: "pending"},
+		{Key: "refresh", Label: "刷新媒体库", Status: "pending"},
 	}
 	if !req.AutoOrganize {
 		setStepState(steps, "organize", "skipped", "未开启")
@@ -1094,13 +741,14 @@ func (s *Server) startTrackedSharePostProcess(req CloudLandingRequest, savedCoun
 	s.initCloudPostTracker(CloudPostProgress{
 		ID:          jobID,
 		Kind:        "share_save",
+		Origin:      req.Origin,
 		StorageID:   req.StorageID,
 		StorageName: s.storageNameByID(req.StorageID),
 		Title:       title,
 		TargetDir:   targetDir,
 		ScopeDir:    targetDir,
-		Status:      "organizing",
-		Stage:       fmt.Sprintf("已转存 %d 项至「%s」，正在整理", savedCount, targetDir),
+		Status:      "identifying",
+		Stage:       fmt.Sprintf("已转存 %d 项，正在识别片名与分类", savedCount),
 		Progress:    25,
 		SavedCount:  savedCount,
 		Steps:       steps,
@@ -1110,7 +758,7 @@ func (s *Server) startTrackedSharePostProcess(req CloudLandingRequest, savedCoun
 		s.applyPostProgressEvent(jobID, ev)
 	}
 	s.startPostProcTask(func(bgCtx context.Context) {
-		sum, err := s.runCloudPostProcess(bgCtx, req)
+		sum, err := s.RunUnifiedIngest(bgCtx, req)
 		if err != nil {
 			errMsg := store.SanitizeURLSecrets(err.Error())
 			log.Printf("[postprocess] share async error (%s %s): %v", req.StorageID, targetDir, err)
@@ -1128,7 +776,7 @@ func (s *Server) startTrackedSharePostProcess(req CloudLandingRequest, savedCoun
 			})
 			if s.DB != nil {
 				_ = s.DB.UpdateCloudOfflinePostJob(jobID, "failed", 100, errMsg, "")
-				_, _ = s.DB.AppendLog("", "cloud_postprocess", "网盘自动整理刮削", "warn", fmt.Sprintf("后处理失败（%s）：%s", targetDir, errMsg))
+				_, _ = s.DB.AppendLog("", "cloud_postprocess", "统一入库管线", "warn", fmt.Sprintf("后处理失败（%s）：%s", targetDir, errMsg))
 			}
 			return
 		}
@@ -1141,10 +789,10 @@ func (s *Server) startTrackedSharePostProcess(req CloudLandingRequest, savedCoun
 
 func (s *Server) triggerCloudPostProcessAsync(req CloudLandingRequest) {
 	s.startPostProcTask(func(bgCtx context.Context) {
-		if _, err := s.runCloudPostProcess(bgCtx, req); err != nil {
+		if _, err := s.RunUnifiedIngest(bgCtx, req); err != nil {
 			log.Printf("[postprocess] async error (%s %s): %v", req.StorageID, req.TargetDir, err)
 			if s.DB != nil {
-				_, _ = s.DB.AppendLog("", "cloud_postprocess", "网盘自动整理刮削", "warn", fmt.Sprintf("后处理失败（%s）：%s", req.TargetDir, store.SanitizeURLSecrets(err.Error())))
+				_, _ = s.DB.AppendLog("", "cloud_postprocess", "统一入库管线", "warn", fmt.Sprintf("后处理失败（%s）：%s", req.TargetDir, store.SanitizeURLSecrets(err.Error())))
 			}
 		}
 	})
@@ -1172,24 +820,26 @@ func (s *Server) ensureOfflineTracker(job store.CloudOfflinePostJob) {
 }
 
 func (s *Server) runOfflineOrganizeAndScrape(ctx context.Context, job store.CloudOfflinePostJob) {
+	staged := isStagingWorkspaceDir(job.TargetDir)
 	s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
-		p.Status = "organizing"
+		p.Status = "identifying"
 		p.DownloadProgress = 100
-		if p.Progress < 72 {
-			p.Progress = 72
+		if p.Progress < 28 {
+			p.Progress = 28
 		}
-		p.Stage = "离线已完成，正在整理归档"
+		p.Stage = "离线已完成，正在识别片名与分类"
 		setStepState(p.Steps, "download", "done", "已完成")
-		if job.AutoOrganize {
-			setStepState(p.Steps, "organize", "active", "处理中")
-		}
-		appendPostLog(p, "离线下载完成，开始自动整理刮削")
+		setStepState(p.Steps, "identify", "active", "识别中")
+		appendPostLog(p, "离线下载完成，进入统一入库管线")
 	})
-	sum, perr := s.runCloudPostProcess(ctx, CloudLandingRequest{
+	sum, perr := s.RunUnifiedIngest(ctx, CloudLandingRequest{
 		StorageID:    job.StorageID,
 		TargetDir:    job.TargetDir,
 		TitleHint:    job.Title,
 		PreSnapshot:  job.PreFiles,
+		PreScopedDir: staged,
+		AutoArchive:  staged,
+		Origin:       "manual_offline",
 		SourceKind:   "offline_done",
 		AutoOrganize: job.AutoOrganize,
 		AutoScrape:   job.AutoScrape,
@@ -1225,7 +875,7 @@ func (s *Server) runOfflineOrganizeAndScrape(ctx context.Context, job store.Clou
 		ProxyURL:   sys.ProxyURL,
 	}, notify.Event{
 		Type:  "offline_postprocess_done",
-		Title: "离线下载已完成并自动整理",
+		Title: "离线下载已完成并自动入库",
 		Items: []string{sum.Summary},
 	})
 }
@@ -1303,27 +953,32 @@ func (s *Server) pollSingleCloudOfflinePostJob(ctx context.Context, jobID string
 		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
 			p.Status = "downloading"
 			p.DownloadProgress = dlPct
-			p.Progress = 5 + int(float64(dlPct)*0.65)
+			p.Progress = 5 + int(float64(dlPct)*0.22)
 			p.Stage = fmt.Sprintf("正在离线下载 (%d%%)", dlPct)
 			setStepState(p.Steps, "download", "active", fmt.Sprintf("%d%%", dlPct))
 		})
 		return
 	}
 
-	// Remote download completed: verify new entries appeared before organizing & scraping.
-	entries, lerr := drv.List(ctx, normalizeVirtualDir(job.TargetDir))
-	if lerr != nil {
-		return
-	}
-	preSet := make(map[string]bool, len(job.PreFiles))
-	for _, n := range job.PreFiles {
-		preSet[cleanChildName(n)] = true
-	}
+	// Remote download completed: verify files landed inside the target/staging directory.
 	hasNew := false
-	for _, e := range entries {
-		if !preSet[cleanChildName(e.Name)] {
-			hasNew = true
-			break
+	if isStagingWorkspaceDir(job.TargetDir) {
+		files, _ := s.walkMediaFilesRecursive(ctx, drv, job.TargetDir, 4)
+		hasNew = len(files) > 0
+	} else {
+		entries, lerr := drv.List(ctx, normalizeVirtualDir(job.TargetDir))
+		if lerr != nil {
+			return
+		}
+		preSet := make(map[string]bool, len(job.PreFiles))
+		for _, n := range job.PreFiles {
+			preSet[cleanChildName(n)] = true
+		}
+		for _, e := range entries {
+			if !preSet[cleanChildName(e.Name)] {
+				hasNew = true
+				break
+			}
 		}
 	}
 	if !hasNew {
@@ -1346,14 +1001,14 @@ func (s *Server) pollSingleCloudOfflinePostJob(ctx context.Context, jobID string
 		s.updateCloudPostTracker(job.ID, func(p *CloudPostProgress) {
 			p.Status = "downloading"
 			p.DownloadProgress = 100
-			p.Progress = 70
+			p.Progress = 26
 			p.Stage = "离线已完成，等待目录同步..."
 			setStepState(p.Steps, "download", "done", "等待同步")
 		})
 		return
 	}
 
-	_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "organizing", 72, "", "")
+	_ = s.DB.UpdateCloudOfflinePostJob(job.ID, "organizing", 30, "", "")
 	if asyncOrganize {
 		s.startPostProcTask(func(bgCtx context.Context) {
 			s.runOfflineOrganizeAndScrape(bgCtx, job)

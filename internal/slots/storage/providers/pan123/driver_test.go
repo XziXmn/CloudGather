@@ -672,3 +672,72 @@ func TestPan123Round3UploadHardening(t *testing.T) {
 		t.Fatalf("expected 403 presign refresh & complete file_info id=599, got ent=%+v s3=%d upHits=%d err=%v", ent, s3Hits.Load(), upHits.Load(), err)
 	}
 }
+
+func TestPan123SaveShare_FolderIncludesTypeField(t *testing.T) {
+	var gotItem map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/b/api/share/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"Next": "-1",
+					"InfoList": []map[string]any{
+						{"FileId": 888, "FileName": "喜人奇妙夜", "Size": 4096, "Type": 1, "Etag": "dir_etag_should_omit"},
+					},
+				},
+			})
+		case "/b/api/file/list/new":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"Next": "-1",
+					"InfoList": []map[string]any{
+						{"FileId": 1001, "FileName": "分享", "Type": 1},
+					},
+				},
+			})
+		case "/b/api/file/copy/async":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if fl, ok := body["file_list"].([]any); ok && len(fl) == 1 {
+				gotItem, _ = fl[0].(map[string]any)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"task_id": "tr_dir_1"}})
+		case "/b/api/file/copy/async/result":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"status": 2}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	d := New(storage.DriverConfig{
+		DriverType: "pan123",
+		Host:       srv.URL,
+		Token:      "web_tok",
+		Extra:      map[string]any{"auth_mode": "web", "web_api_base": srv.URL, "share_mode": "web_token"},
+	})
+	ref, err := d.ParseShareURL("https://www.123pan.com/s/testdir", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ListShare(context.Background(), ref, storage.ShareListOptions{MaxDepth: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SaveShare(context.Background(), ref, []string{"888"}, "/分享"); err != nil {
+		t.Fatal(err)
+	}
+	if gotItem == nil {
+		t.Fatal("expected copy/async request with folder item")
+	}
+	if tv, ok := gotItem["type"].(float64); !ok || int(tv) != 1 {
+		t.Fatalf("expected type=1 for folder transfer, got %+v", gotItem)
+	}
+	if _, hasSize := gotItem["size"]; hasSize {
+		t.Fatalf("folder transfer must not include size, got %+v", gotItem)
+	}
+	if _, hasEtag := gotItem["etag"]; hasEtag {
+		t.Fatalf("folder transfer must not include etag, got %+v", gotItem)
+	}
+}

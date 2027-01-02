@@ -215,6 +215,7 @@ func NewServerWithOptions(db *store.DB, dataDir string, webFS fs.FS, headless bo
 	s.SubEngine = sub.NewEngine(db, s.Runner, func(st store.Storage) (storage.Driver, error) {
 		return storage.OpenDriverWithDB(db, st)
 	})
+	s.SubEngine.SetPostIngestCallback(s.handleSubPostIngest)
 	s.Scheduler.SetSubscriptionHooks(engine.SubscriptionHooks{
 		CheckDue: s.SubEngine.RunDueChecks,
 		PollOffline: func(ctx context.Context) {

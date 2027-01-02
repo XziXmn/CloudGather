@@ -884,6 +884,42 @@ func RunMetadataScrapeScoped(
 		}
 	}
 
+	// Never feed ambiguous/bonus videos sitting inside a TV/variety show directory to the movie scraper.
+	if len(movies) > 0 && len(showGroups) > 0 {
+		showDirs := make(map[string]bool, len(showGroups)*2)
+		for k, eps := range showGroups {
+			if !strings.HasPrefix(k, "flat:") && k != "" {
+				showDirs[k] = true
+			}
+			for _, ep := range eps {
+				if ep.mctx.FileDirRel != "" {
+					showDirs[ep.mctx.FileDirRel] = true
+				}
+				if ep.mctx.ShowRootRel != "" {
+					showDirs[ep.mctx.ShowRootRel] = true
+				}
+			}
+		}
+		keptMovies := make([]scrapeItem, 0, len(movies))
+		for _, mv := range movies {
+			dir := mv.mctx.FileDirRel
+			parent := path.Dir(dir)
+			if parent == "." {
+				parent = ""
+			}
+			inShow := showDirs[dir] || (parent != "" && showDirs[parent])
+			if inShow {
+				skipCnt++
+				if logFn != nil {
+					logFn("info", fmt.Sprintf("跳过剧集目录内无集号衍生视频：%s", mv.rel))
+				}
+				continue
+			}
+			keptMovies = append(keptMovies, mv)
+		}
+		movies = keptMovies
+	}
+
 	dirCache := make(map[string]map[string]bool)
 	var dirMu sync.Mutex
 
@@ -1080,13 +1116,28 @@ func RunMetadataScrapeScoped(
 				}
 			}
 			if dlPoster && showMeta.PosterURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"poster"}, dirCache, &dirMu)) {
-				_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "poster"))}, !keepExisting, dirCache, &dirMu)
+				if _, aerr := saveArtworkToTargets(ctx, dstDrv, showMeta.PosterURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "poster"))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+					failCnt++
+					if logFn != nil {
+						logFn("warn", fmt.Sprintf("剧集海报写入失败「%s」：%s", showMeta.Title, SanitizeErrForLog(aerr)))
+					}
+				}
 			}
 			if dlFanart && showMeta.FanartURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"fanart", "backdrop"}, dirCache, &dirMu)) {
-				_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "fanart"))}, !keepExisting, dirCache, &dirMu)
+				if _, aerr := saveArtworkToTargets(ctx, dstDrv, showMeta.FanartURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "fanart"))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+					failCnt++
+					if logFn != nil {
+						logFn("warn", fmt.Sprintf("剧集背景图写入失败「%s」：%s", showMeta.Title, SanitizeErrForLog(aerr)))
+					}
+				}
 			}
 			if dlLogo && showMeta.ClearLogoURL != "" && (!keepExisting || !artworkAliasExists(ctx, dstDrv, showOutDir, []string{"clearlogo", "logo"}, dirCache, &dirMu)) {
-				_, _ = saveArtworkToTargets(ctx, dstDrv, showMeta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "clearlogo"))}, !keepExisting, dirCache, &dirMu)
+				if _, aerr := saveArtworkToTargets(ctx, dstDrv, showMeta.ClearLogoURL, proxyURL, []string{cleanSlashPath(path.Join(showOutDir, "clearlogo"))}, !keepExisting, dirCache, &dirMu); aerr != nil {
+					failCnt++
+					if logFn != nil {
+						logFn("warn", fmt.Sprintf("剧集 ClearLogo 写入失败「%s」：%s", showMeta.Title, SanitizeErrForLog(aerr)))
+					}
+				}
 			}
 		}
 

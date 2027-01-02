@@ -352,6 +352,7 @@ func (p *Driver) ListShare(ctx context.Context, ref storage.ShareRef, opts stora
 					FileName: safeName,
 					Etag:     it.Etag,
 					Size:     it.Size,
+					Type:     it.Type,
 				})
 				out.Entries = append(out.Entries, storage.ShareEntry{
 					FileID:   fid,
@@ -535,15 +536,18 @@ func (p *Driver) SaveShare(ctx context.Context, ref storage.ShareRef, fileIDs []
 			"parent_file_id": dstDirID,
 			"drive_id":       0,
 			"file_name":      meta.FileName,
+			"type":           meta.Type,
 		}
 		if idVal == 0 {
 			item["file_id"] = fid
 		}
-		if meta.Etag != "" {
-			item["etag"] = meta.Etag
-		}
-		if meta.Size > 0 {
-			item["size"] = meta.Size
+		if meta.Type == 0 {
+			if meta.Etag != "" {
+				item["etag"] = meta.Etag
+			}
+			if meta.Size > 0 {
+				item["size"] = meta.Size
+			}
 		}
 		fileList = append(fileList, item)
 	}

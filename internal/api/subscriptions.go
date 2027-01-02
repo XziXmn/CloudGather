@@ -1531,7 +1531,14 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (sh
 	if hasDotDotSegment(req.DstDirRel) {
 		return shareSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
-	dst := resolveManualCloudDstDir(req.DstDirRel)
+	baseDst := resolveManualCloudDstDir(req.DstDirRel)
+	autoArchive := isRelayCloudDstDir(req.DstDirRel)
+	dst := baseDst
+	preScoped := false
+	if autoArchive {
+		dst = allocateCloudRelayWorkspace(req.Title, "share")
+		preScoped = true
+	}
 	drv, err := s.openDriverByID(req.StorageID)
 	if err != nil {
 		return shareSaveResult{}, err
@@ -1579,6 +1586,9 @@ func (s *Server) execStorageShareSave(ctx context.Context, req shareSaveReq) (sh
 				TargetDir:    dst,
 				TitleHint:    strings.TrimSpace(req.Title),
 				PreSnapshot:  preSnap,
+				PreScopedDir: preScoped,
+				AutoArchive:  autoArchive,
+				Origin:       "manual_share",
 				SourceKind:   "share_save",
 				AutoOrganize: autoOrg,
 				AutoScrape:   autoScrape,
@@ -1622,10 +1632,14 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if hasDotDotSegment(req.DstDirRel) {
 		return shareQuickSaveResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
+	autoArchive := isRelayCloudDstDir(req.DstDirRel)
 	baseDst := resolveManualCloudDstDir(req.DstDirRel)
 	saveDst := baseDst
 	preScoped := false
-	if folder := deriveOrganizeFolderName(req.Title, ""); folder != "" && !strings.EqualFold(path.Base(baseDst), folder) {
+	if autoArchive {
+		saveDst = allocateCloudRelayWorkspace(req.Title, "share")
+		preScoped = true
+	} else if folder := deriveOrganizeFolderName(req.Title, ""); folder != "" && !strings.EqualFold(path.Base(baseDst), folder) {
 		saveDst = normalizeVirtualDir(path.Join(baseDst, folder))
 		preScoped = true
 	}
@@ -1651,16 +1665,23 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 	if err != nil {
 		return shareQuickSaveResult{}, err
 	}
-	// Preserve original share folder hierarchy (season subdirs etc.) whenever possible.
-	listRes, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 1, MaxItems: 500})
+	// Use MaxDepth: 0 so providers return strictly direct children of the current level,
+	// preventing parent-folder + nested-file duplicate SaveShare submissions.
+	listRes, err := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 0, MaxItems: 500})
 	if err != nil {
 		return shareQuickSaveResult{}, err
 	}
-	pickTopLevel := func(entries []storage.ShareEntry) (dirs, media, fallback []storage.ShareEntry) {
+	pickTopLevel := func(entries []storage.ShareEntry, expectedParentID string) (dirs, media, fallback []storage.ShareEntry) {
+		seen := make(map[string]bool, len(entries))
 		for _, f := range entries {
-			if strings.TrimSpace(f.FileID) == "" || sub.IsJunkMediaName(f.Name) {
+			fid := strings.TrimSpace(f.FileID)
+			if fid == "" || seen[fid] || sub.IsJunkMediaName(f.Name) {
 				continue
 			}
+			if !isDirectShareChild(f, expectedParentID) {
+				continue
+			}
+			seen[fid] = true
 			if f.IsDir {
 				dirs = append(dirs, f)
 				continue
@@ -1673,12 +1694,12 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 		}
 		return
 	}
-	topDirs, topMedia, topFallback := pickTopLevel(listRes.Entries)
+	topDirs, topMedia, topFallback := pickTopLevel(listRes.Entries, "")
 	var picked []string
 	// If share root wraps everything inside a single folder, unwrap one level to avoid double nesting.
 	if len(topDirs) == 1 && len(topMedia) == 0 && len(topFallback) == 0 {
-		if innerRes, ierr := sd.ListShare(ctx, ref, storage.ShareListOptions{ParentID: topDirs[0].FileID, MaxDepth: 1, MaxItems: 500}); ierr == nil {
-			inDirs, inMedia, inFallback := pickTopLevel(innerRes.Entries)
+		if innerRes, ierr := sd.ListShare(ctx, ref, storage.ShareListOptions{ParentID: topDirs[0].FileID, MaxDepth: 0, MaxItems: 500}); ierr == nil {
+			inDirs, inMedia, inFallback := pickTopLevel(innerRes.Entries, topDirs[0].FileID)
 			if len(inDirs) > 0 || len(inMedia) > 0 {
 				for _, d := range inDirs {
 					picked = append(picked, d.FileID)
@@ -1706,7 +1727,17 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 		// Fallback recursive scan for deeply nested or unconventional shares.
 		deepRes, derr := sd.ListShare(ctx, ref, storage.ShareListOptions{MaxDepth: 5, MaxItems: 500})
 		if derr == nil {
-			_, dMedia, dFallback := pickTopLevel(deepRes.Entries)
+			var dMedia, dFallback []storage.ShareEntry
+			for _, f := range deepRes.Entries {
+				if f.IsDir || strings.TrimSpace(f.FileID) == "" || sub.IsJunkMediaName(f.Name) {
+					continue
+				}
+				dFallback = append(dFallback, f)
+				ext := strings.ToLower(path.Ext(strings.TrimSpace(f.Name)))
+				if sub.IsVideoFileName(f.Name) || quickSaveSubtitleExts[ext] {
+					dMedia = append(dMedia, f)
+				}
+			}
 			if len(dMedia) > 0 {
 				for _, m := range dMedia {
 					picked = append(picked, m.FileID)
@@ -1761,6 +1792,8 @@ func (s *Server) execStorageShareQuickSave(ctx context.Context, req shareQuickSa
 			TitleHint:    strings.TrimSpace(req.Title),
 			PreSnapshot:  preSnap,
 			PreScopedDir: preScoped,
+			AutoArchive:  autoArchive,
+			Origin:       "manual_share",
 			SourceKind:   "share_save",
 			AutoOrganize: autoOrg,
 			AutoScrape:   autoScrape,
@@ -1821,7 +1854,15 @@ func (s *Server) execStorageOfflineAdd(ctx context.Context, req offlineAddReq) (
 	if hasDotDotSegment(req.DstDirRel) {
 		return offlineAddResult{}, fmt.Errorf("目标目录不能包含非法穿越段（..）")
 	}
+	autoArchive := isRelayCloudDstDir(req.DstDirRel)
 	dst := resolveManualCloudDstDir(req.DstDirRel)
+	if autoArchive {
+		titleHint := strings.TrimSpace(req.Title)
+		if titleHint == "" {
+			titleHint = strings.TrimSpace(req.NewName)
+		}
+		dst = allocateCloudRelayWorkspace(titleHint, "off")
+	}
 	if strings.TrimSpace(req.NewName) != "" {
 		if err := storage.ValidateSafeFilename(req.NewName); err != nil {
 			return offlineAddResult{}, err

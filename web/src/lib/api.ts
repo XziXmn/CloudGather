@@ -187,12 +187,17 @@ export interface CloudPostStep {
 export interface CloudPostProgress {
   id: string
   kind: 'share_save' | 'offline' | string
+  origin?: 'manual_share' | 'manual_offline' | 'subscription' | string
   storageId: string
   storageName?: string
   title: string
   targetDir: string
   scopeDir?: string
-  status: 'pending' | 'downloading' | 'saving' | 'organizing' | 'scraping' | 'completed' | 'failed' | string
+  finalDir?: string
+  identifiedTitle?: string
+  category?: string
+  scrapeTarget?: 'local_strm' | 'cloud' | 'none' | string
+  status: 'pending' | 'downloading' | 'saving' | 'identifying' | 'organizing' | 'scraping' | 'refreshing' | 'completed' | 'failed' | string
   stage: string
   progress: number
   downloadProgress?: number

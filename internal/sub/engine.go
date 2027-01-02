@@ -39,6 +39,28 @@ type CheckSummary struct {
 	Errors         []string `json:"errors,omitempty"`
 }
 
+// PostIngestRequest describes newly landed subscription files handed to the unified ingest pipeline.
+type PostIngestRequest struct {
+	SubscriptionID   string
+	Title            string
+	MediaType        string
+	TMDBID           int
+	SeasonNum        int
+	StorageID        string
+	WorkDir          string
+	SourceKind       string // rapid_import | share_save | offline_done
+	LinkedPipelineID string
+	LandedPaths      []string
+}
+
+// PostIngestResult returns the canonical final folder and path remappings after organize/rename/scrape.
+type PostIngestResult struct {
+	FinalScopeDir string
+	PathRemap     map[string]string
+	PostJobID     string
+	Summary       string
+}
+
 // Engine orchestrates the deterministic 7-step subscription loop, offline job tracking,
 // TG Push ingestion, health auditing, and downstream pipeline cascading.
 type Engine struct {
@@ -48,6 +70,7 @@ type Engine struct {
 	providers     []SearchProvider
 	driverOpener  func(st store.Storage) (storage.Driver, error)
 	notifyFn      func(ctx context.Context, ev notify.Event)
+	postIngestFn  func(ctx context.Context, req PostIngestRequest) (PostIngestResult, error)
 	scrapeCache     *magnetScrapeCache
 	scrapeCacheOnce sync.Once
 	magnetProbeFn MagnetProbeFunc
@@ -193,6 +216,31 @@ func (e *Engine) SetNotifier(fn func(context.Context, notify.Event)) {
 	e.cfgMu.Lock()
 	e.notifyFn = fn
 	e.cfgMu.Unlock()
+}
+
+// SetPostIngestCallback wires the unified ingest pipeline (identify -> organize/rename -> STRM/scrape -> refresh).
+func (e *Engine) SetPostIngestCallback(fn func(context.Context, PostIngestRequest) (PostIngestResult, error)) {
+	e.cfgMu.Lock()
+	e.postIngestFn = fn
+	e.cfgMu.Unlock()
+}
+
+func (e *Engine) runPostIngest(ctx context.Context, req PostIngestRequest) (PostIngestResult, bool) {
+	e.cfgMu.RLock()
+	fn := e.postIngestFn
+	e.cfgMu.RUnlock()
+	if fn == nil || len(req.LandedPaths) == 0 {
+		return PostIngestResult{}, false
+	}
+	res, err := fn(ctx, req)
+	if err != nil {
+		log.Printf("[sub] unified post-ingest warning (%s %s): %v", req.SubscriptionID, req.WorkDir, err)
+		if e.db != nil {
+			_, _ = e.db.AppendLog("sub:"+req.SubscriptionID, "", req.Title, "warn", "统一入库后处理异常："+engine.SanitizeErrForLog(err))
+		}
+		return res, true
+	}
+	return res, true
 }
 
 func (e *Engine) getProviders() []SearchProvider {
@@ -2674,12 +2722,39 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 			epQR, epZh, epPrio := actualMediaQualityAndPrio(rapidRuleSet, s, item.path, c.Title, c.QualityRank, c.HasChineseSub, candPrio)
 			_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, st.ID, item.path, item.fid, item.size, epQR, epZh, epPrio, "rapid")
 		}
-		if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, verifiedTargetEps) && minRapidPrio > s.CurrentPriority {
-			_ = e.db.UpdateSubscriptionProgress(s.ID, 0, minRapidPrio, s.TotalEpisode, false)
-		}
-		if s.LinkedPipelineID != "" && e.runner != nil {
+		if len(verifiedList) > 0 {
+			landedPaths := make([]string, 0, len(verifiedList))
+			for _, item := range verifiedList {
+				landedPaths = append(landedPaths, item.path)
+			}
+			if piRes, handled := e.runPostIngest(ctx, PostIngestRequest{
+				SubscriptionID:   s.ID,
+				Title:            s.Title,
+				MediaType:        s.MediaType,
+				TMDBID:           s.TMDBID,
+				SeasonNum:        season,
+				StorageID:        st.ID,
+				WorkDir:          dstDir,
+				SourceKind:       "rapid_import",
+				LinkedPipelineID: s.LinkedPipelineID,
+				LandedPaths:      landedPaths,
+			}); handled {
+				for _, item := range verifiedList {
+					if mapped := strings.TrimSpace(piRes.PathRemap[item.path]); mapped != "" && mapped != item.path {
+						epQR, epZh, epPrio := actualMediaQualityAndPrio(rapidRuleSet, s, mapped, c.Title, c.QualityRank, c.HasChineseSub, candPrio)
+						_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, st.ID, mapped, item.fid, item.size, epQR, epZh, epPrio, "rapid")
+					}
+				}
+			} else if s.LinkedPipelineID != "" && e.runner != nil {
+				subpath := e.computePipelineSubpath(s.LinkedPipelineID, dstDir)
+				e.scheduleCascade(s.LinkedPipelineID, subpath)
+			}
+		} else if s.LinkedPipelineID != "" && e.runner != nil {
 			subpath := e.computePipelineSubpath(s.LinkedPipelineID, dstDir)
 			e.scheduleCascade(s.LinkedPipelineID, subpath)
+		}
+		if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, verifiedTargetEps) && minRapidPrio > s.CurrentPriority {
+			_ = e.db.UpdateSubscriptionProgress(s.ID, 0, minRapidPrio, s.TotalEpisode, false)
 		}
 		e.notify(ctx, notify.Event{
 			Type:  "new_episodes",
@@ -3193,14 +3268,39 @@ func (e *Engine) executeCandidate(ctx context.Context, s store.Subscription, c C
 		epQR, epZh, epPrio := actualMediaQualityAndPrio(shareRuleSet, s, item.path, c.Title, c.QualityRank, c.HasChineseSub, candPrio)
 		_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, st.ID, item.path, item.fid, item.size, epQR, epZh, epPrio, c.Origin)
 	}
-	if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, shareVerifiedEps) && minSharePrio > s.CurrentPriority {
-		_ = e.db.UpdateSubscriptionProgress(s.ID, 0, minSharePrio, s.TotalEpisode, false)
-	}
-
-	// Cascade downstream pipeline with debounced independent context & targeted subpath.
-	if s.LinkedPipelineID != "" && e.runner != nil {
+	if len(shareVerified) > 0 {
+		landedPaths := make([]string, 0, len(shareVerified))
+		for _, item := range shareVerified {
+			landedPaths = append(landedPaths, item.path)
+		}
+		if piRes, handled := e.runPostIngest(ctx, PostIngestRequest{
+			SubscriptionID:   s.ID,
+			Title:            s.Title,
+			MediaType:        s.MediaType,
+			TMDBID:           s.TMDBID,
+			SeasonNum:        season,
+			StorageID:        st.ID,
+			WorkDir:          dstDir,
+			SourceKind:       "share_save",
+			LinkedPipelineID: s.LinkedPipelineID,
+			LandedPaths:      landedPaths,
+		}); handled {
+			for _, item := range shareVerified {
+				if mapped := strings.TrimSpace(piRes.PathRemap[item.path]); mapped != "" && mapped != item.path {
+					epQR, epZh, epPrio := actualMediaQualityAndPrio(shareRuleSet, s, mapped, c.Title, c.QualityRank, c.HasChineseSub, candPrio)
+					_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, st.ID, mapped, item.fid, item.size, epQR, epZh, epPrio, c.Origin)
+				}
+			}
+		} else if s.LinkedPipelineID != "" && e.runner != nil {
+			subpath := e.computePipelineSubpath(s.LinkedPipelineID, dstDir)
+			e.scheduleCascade(s.LinkedPipelineID, subpath)
+		}
+	} else if s.LinkedPipelineID != "" && e.runner != nil {
 		subpath := e.computePipelineSubpath(s.LinkedPipelineID, dstDir)
 		e.scheduleCascade(s.LinkedPipelineID, subpath)
+	}
+	if s.AllowUpgrade && s.BestVersionFull && coversFullTargetRange(s, shareVerifiedEps) && minSharePrio > s.CurrentPriority {
+		_ = e.db.UpdateSubscriptionProgress(s.ID, 0, minSharePrio, s.TotalEpisode, false)
 	}
 	e.notify(ctx, notify.Event{
 		Type:  "new_episodes",
@@ -4238,7 +4338,33 @@ func (e *Engine) PollOfflineJobs(ctx context.Context) {
 			}
 			ov, _ := ParseScheduleOverride(s.ScheduleOverrideJSON)
 			e.refreshSubscriptionStateLocked(s.ID, time.Now().UTC(), ov, false, "")
-			if s.LinkedPipelineID != "" && e.runner != nil {
+			if len(offVerified) > 0 {
+				landedPaths := make([]string, 0, len(offVerified))
+				for _, item := range offVerified {
+					landedPaths = append(landedPaths, item.path)
+				}
+				if piRes, handled := e.runPostIngest(ctx, PostIngestRequest{
+					SubscriptionID:   s.ID,
+					Title:            s.Title,
+					MediaType:        s.MediaType,
+					TMDBID:           s.TMDBID,
+					SeasonNum:        season,
+					StorageID:        j.StorageID,
+					WorkDir:          j.TargetDir,
+					SourceKind:       "offline_done",
+					LinkedPipelineID: s.LinkedPipelineID,
+					LandedPaths:      landedPaths,
+				}); handled {
+					for _, item := range offVerified {
+						if mapped := strings.TrimSpace(piRes.PathRemap[item.path]); mapped != "" && mapped != item.path {
+							_ = e.db.MarkEpisodeVerifiedWithPriority(s.ID, season, item.ep, j.StorageID, mapped, item.fid, item.size, item.qr, item.zh, item.prio, "offline")
+						}
+					}
+				} else if s.LinkedPipelineID != "" && e.runner != nil {
+					subpath := e.computePipelineSubpath(s.LinkedPipelineID, j.TargetDir)
+					e.scheduleCascade(s.LinkedPipelineID, subpath)
+				}
+			} else if s.LinkedPipelineID != "" && e.runner != nil {
 				subpath := e.computePipelineSubpath(s.LinkedPipelineID, j.TargetDir)
 				e.scheduleCascade(s.LinkedPipelineID, subpath)
 			}

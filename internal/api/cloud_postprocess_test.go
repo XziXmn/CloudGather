@@ -158,6 +158,8 @@ func TestCloudPostProcess_QuickSaveAndOfflineLifecycle(t *testing.T) {
 	}
 	// Disable ext_scrape to keep this unit test offline & deterministic while verifying organize + post-job lifecycle.
 	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
+	_ = db.SavePlugin("ext_meta_bangumi", false, map[string]any{})
+	_ = db.SavePlugin("ext_meta_douban", false, map[string]any{})
 
 	// 1. Quick-save now directly scopes into /电影/沙丘 (2021) without touching /电影/老电影.mkv.
 	res, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
@@ -265,6 +267,8 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
+	_ = db.SavePlugin("ext_meta_bangumi", false, map[string]any{})
+	_ = db.SavePlugin("ext_meta_douban", false, map[string]any{})
 
 	// 1. Empty dstDirRel on quick-save defaults to "/分享", creates it, and exposes 3-step progress via API.
 	qres, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
@@ -276,8 +280,8 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("quick-save default dir failed: %v", err)
 	}
-	if qres.DstDir != "/分享/沙丘 (2021)" || qres.PostJobID == "" {
-		t.Fatalf("expected dstDir=/分享/沙丘 (2021) and postJobId set, got %+v", qres)
+	if qres.DstDir != "/分享" && !strings.HasPrefix(qres.DstDir, cloudRelayStagingDir+"/沙丘 (2021)_") || qres.PostJobID == "" {
+		t.Fatalf("expected isolated staging dstDir under /分享/_处理中/沙丘 (2021)_ and postJobId set, got %+v", qres)
 	}
 	// ListActiveCloudOfflinePostJobs must exclude share_save jobs.
 	activeJobs, err := db.ListActiveCloudOfflinePostJobs()
@@ -298,7 +302,7 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 		t.Fatalf("expected completed share post-job progress, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Root "/" on manual SaveShare also defaults to "/分享" and returns PostJobID.
+	// 2. Root "/" on manual SaveShare also stages under /分享/_处理中/ and returns PostJobID.
 	sres, err := srv.execStorageShareSave(context.Background(), shareSaveReq{
 		StorageID: "st_fake_def",
 		URL:       "https://example.com/s/def2",
@@ -309,12 +313,12 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("manual save default dir failed: %v", err)
 	}
-	if sres.DstDir != "/分享" || sres.PostJobID == "" {
-		t.Fatalf("expected manual save dstDir=/分享 and postJobId set, got %+v", sres)
+	if !strings.HasPrefix(sres.DstDir, cloudRelayStagingDir+"/沙丘 (2021)_") || sres.PostJobID == "" {
+		t.Fatalf("expected manual save isolated staging dstDir and postJobId set, got %+v", sres)
 	}
 	srv.postProcWG.Wait()
 
-	// 3. Offline add with "/" defaults to "/分享", ?refresh=1 updates downloadProgress, then completes organize.
+	// 3. Offline add with "/" stages under /分享/_处理中/, ?refresh=1 updates downloadProgress, then completes organize.
 	drv.mu.Lock()
 	drv.mkDirs = nil
 	drv.moves = nil
@@ -328,8 +332,8 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("offline add default dir failed: %v", err)
 	}
-	if ores.DstDir != "/分享" || ores.PostJobID == "" {
-		t.Fatalf("expected offline dstDir=/分享 and postJobId set, got %+v", ores)
+	if !strings.HasPrefix(ores.DstDir, cloudRelayStagingDir+"/星际穿越 (2014)_") || ores.PostJobID == "" {
+		t.Fatalf("expected offline isolated staging dstDir and postJobId set, got %+v", ores)
 	}
 	drv.mu.Lock()
 	drv.offTask.Status = "running"
@@ -341,11 +345,12 @@ func TestCloudPostProcess_DefaultShareDirAndProgressAPI(t *testing.T) {
 		t.Fatalf("expected offline downloadProgress=50 via refresh=1, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Simulate completion + landed file + bypass 2s debounce via direct poll.
+	// Simulate completion + landed file inside isolated staging dir + bypass 2s debounce via direct poll.
 	drv.mu.Lock()
 	drv.offTask.Status = "completed"
 	drv.offTask.Progress = 100
-	drv.entries["/分享/Interstellar.2014.1080p.mkv"] = storage.Entry{FileID: "off2", Name: "Interstellar.2014.1080p.mkv", Path: "/分享/Interstellar.2014.1080p.mkv", SizeByte: 4096}
+	landed := normalizeVirtualDir(path.Join(ores.DstDir, "Interstellar.2014.1080p.mkv"))
+	drv.entries[landed] = storage.Entry{FileID: "off2", Name: "Interstellar.2014.1080p.mkv", Path: landed, SizeByte: 4096}
 	drv.mu.Unlock()
 	srv.pollSingleCloudOfflinePostJob(context.Background(), ores.PostJobID, true)
 	srv.postProcWG.Wait()
@@ -431,6 +436,8 @@ func TestCloudPostProcess_TitleHintAndPreserveSeasonFolders(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.SavePlugin("ext_scrape", false, map[string]any{})
+	_ = db.SavePlugin("ext_meta_bangumi", false, map[string]any{})
+	_ = db.SavePlugin("ext_meta_douban", false, map[string]any{})
 
 	res, err := srv.execStorageShareQuickSave(context.Background(), shareQuickSaveReq{
 		StorageID: "st_season_tree",
@@ -441,8 +448,9 @@ func TestCloudPostProcess_TitleHintAndPreserveSeasonFolders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("quick-save season tree failed: %v", err)
 	}
-	if res.DstDir != "/分享/喜人奇妙夜3 (2026)" {
-		t.Fatalf("expected direct landing at /分享/喜人奇妙夜3 (2026), got %q", res.DstDir)
+	if !strings.HasPrefix(res.DstDir, cloudRelayStagingDir+"/喜人奇妙夜3 (2026)_") {
+		srv.postProcWG.Wait()
+		t.Fatalf("expected isolated staging under /分享/_处理中/喜人奇妙夜3 (2026)_, got %q", res.DstDir)
 	}
 	srv.postProcWG.Wait()
 
@@ -453,8 +461,9 @@ func TestCloudPostProcess_TitleHintAndPreserveSeasonFolders(t *testing.T) {
 	if len(ids) != 2 || ids[0] != "dir_s1" || ids[1] != "dir_s2" {
 		t.Fatalf("expected unwrapped season folder IDs [dir_s1 dir_s2], got %v", ids)
 	}
-	if len(renames) != 1 || !strings.Contains(renames[0][1], "喜人奇妙夜3 (2026) - S01E23") {
-		t.Fatalf("expected ONLY episode file renamed with show title (extras untouched), got renames=%v", renames)
+	// When unidentified, keep original filenames safely without blind renaming.
+	if len(renames) != 0 {
+		t.Fatalf("expected unidentified show filenames preserved safely, got renames=%v", renames)
 	}
 }
 

@@ -243,7 +243,8 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 		}
 	}
 
-	// Detect episode if file name has episode marker OR sits under a Season folder with numeric stem.
+	// Detect episode if file name has episode marker, special marker, dated variety episode under a show folder,
+	// OR sits under a Season folder with numeric stem.
 	if fEp > 0 {
 		ctx.IsEpisode = true
 		ctx.Episode = fEp
@@ -258,6 +259,9 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 		} else {
 			ctx.Season = fSeason
 		}
+	} else if parsed.IsSpecial {
+		ctx.IsEpisode = true
+		ctx.Season = 0
 	} else if ctx.HasSeasonDir {
 		stem, _ := StripMediaCompoundExt(cleanName)
 		for _, cand := range []string{strings.TrimSpace(parsed.Title), strings.TrimSpace(stem)} {
@@ -266,6 +270,9 @@ func AnalyzeMediaPath(relPath string) MediaPathContext {
 				ctx.Episode = n
 				break
 			}
+		}
+		if !ctx.IsEpisode && parsed.AirDate != "" {
+			ctx.IsEpisode = true
 		}
 	}
 

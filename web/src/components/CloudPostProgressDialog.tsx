@@ -54,8 +54,8 @@ export function CloudPostProgressDialog({
         title: job.title,
         targetDir: job.targetDir,
         scopeDir: job.targetDir,
-        status: job.kind === 'offline' ? 'downloading' : 'organizing',
-        stage: job.kind === 'offline' ? '已投递离线，等待下载进度' : `已转存至「${job.targetDir}」，正在整理`,
+        status: job.kind === 'offline' ? 'downloading' : 'identifying',
+        stage: job.kind === 'offline' ? '已投递离线，等待下载进度' : '已转存，正在识别片名与分类',
         progress: job.kind === 'offline' ? 5 : 25,
         steps: [
           {
@@ -65,13 +65,23 @@ export function CloudPostProgressDialog({
             detail: job.kind === 'offline' ? '排队中' : '已转存',
           },
           {
+            key: 'identify',
+            label: '识别片名与分类',
+            status: job.kind === 'offline' ? 'pending' : 'active',
+          },
+          {
             key: 'organize',
             label: '归档并重命名',
-            status: job.kind === 'offline' ? 'pending' : 'active',
+            status: 'pending',
           },
           {
             key: 'scrape',
             label: '元数据刮削',
+            status: 'pending',
+          },
+          {
+            key: 'refresh',
+            label: '刷新媒体库',
             status: 'pending',
           },
         ],
@@ -121,7 +131,8 @@ export function CloudPostProgressDialog({
   const isTerminal = isDone || isFailed
   const pct = Math.max(0, Math.min(100, Math.round(data?.progress ?? (isDone ? 100 : 5))))
   const tone = isFailed ? 'danger' : isDone ? 'success' : 'primary'
-  const dirShown = data?.scopeDir || data?.targetDir || job.targetDir
+  const dirShown = data?.finalDir || data?.scopeDir || data?.targetDir || job.targetDir
+  const dirLabel = data?.finalDir && data.finalDir !== job.targetDir ? '最终位置' : '目标目录'
   const logs = data?.logs || []
   const steps = data?.steps || []
 
@@ -225,7 +236,7 @@ export function CloudPostProgressDialog({
 
         <div className="flex items-center gap-2 rounded-lg border border-border/70 bg-card px-3 py-2 text-[12px] text-muted-foreground">
           <IconFolderFilled className="h-3.5 w-3.5 shrink-0" />
-          <span className="shrink-0">目标目录</span>
+          <span className="shrink-0">{dirLabel}</span>
           <span className="min-w-0 flex-1 truncate font-mono text-foreground/85" title={dirShown}>{dirShown}</span>
         </div>
 

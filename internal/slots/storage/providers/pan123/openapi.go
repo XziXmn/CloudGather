@@ -182,6 +182,7 @@ type shareFileMeta struct {
 	FileName string
 	Etag     string
 	Size     int64
+	Type     int // 0=file, 1=dir
 }
 
 // New constructs a 123 Driver from a store-agnostic DriverConfig.
