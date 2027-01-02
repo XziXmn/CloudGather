@@ -2035,10 +2035,16 @@ func (s *Server) handleAuditUndo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v2/plugins/")
+	if strings.HasSuffix(rest, "/secret") {
+		id := strings.TrimSuffix(rest, "/secret")
+		s.handlePluginSecret(w, r, id)
+		return
+	}
 	if !requireMethod(w, r, http.MethodPut, http.MethodPost) {
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/v2/plugins/")
+	id := rest
 	var in struct {
 		Enabled bool           `json:"enabled"`
 		Config  map[string]any `json:"config"`
@@ -3312,9 +3318,89 @@ func hasNonEmptyCI(cfg map[string]any, key string) bool {
 	return false
 }
 
+func (s *Server) handlePluginSecret(w http.ResponseWriter, r *http.Request, id string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if !strings.HasPrefix(id, "ext_src_") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持查看该插件字段"})
+		return
+	}
+	field := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("field")))
+	if field != "password" && field != "cookie" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持查看 password 或 cookie 字段"})
+		return
+	}
+	list, err := s.DB.ListPlugins()
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	for _, pl := range list {
+		if pl.ID != id {
+			continue
+		}
+		val := ""
+		if pl.Config != nil {
+			for k, v := range pl.Config {
+				if strings.EqualFold(strings.TrimSpace(k), field) {
+					if sv, ok := v.(string); ok {
+						val = sv
+					}
+					break
+				}
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"field":    field,
+			"value":    val,
+			"hasValue": strings.TrimSpace(val) != "",
+		})
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "内置插件不存在"})
+}
+
+func buildCookiePreview(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	count := 0
+	firstKey := ""
+	for _, part := range strings.Split(s, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		if k == "" {
+			continue
+		}
+		count++
+		if firstKey == "" {
+			rs := []rune(k)
+			if len(rs) > 24 {
+				k = string(rs[:24])
+			}
+			firstKey = k
+		}
+	}
+	if count == 0 {
+		return "••••••"
+	}
+	if firstKey != "" {
+		return fmt.Sprintf("%s=••••••（共 %d 项）", firstKey, count)
+	}
+	return fmt.Sprintf("••••••（共 %d 项）", count)
+}
+
 func maskPluginItem(item *store.PluginItem) {
 	var hasPassword, hasCookie, hasTgBridgeToken, hasTgIngestSecret bool
 	var hasTmdbKey, hasBangumiToken, hasFanartKey bool
+	var cookiePreview string
 	if item.Config != nil {
 		// Capture boolean presence hints before masking clears secret values (note MaskExtra also strips "hasCookie").
 		if item.ID == "ext_src_gying" || item.ID == "ext_src_zy4k" {
@@ -3332,6 +3418,16 @@ func maskPluginItem(item *store.PluginItem) {
 		} else if item.ID == "ext_meta_fanart" {
 			hasFanartKey = hasNonEmptyCI(item.Config, "fanartApiKey")
 		}
+		if hasCookie {
+			for k, v := range item.Config {
+				if strings.EqualFold(strings.TrimSpace(k), "cookie") {
+					if sv, ok := v.(string); ok {
+						cookiePreview = buildCookiePreview(sv)
+					}
+					break
+				}
+			}
+		}
 	}
 	item.Config = store.MaskExtra(item.Config)
 	if hasPassword || hasCookie || hasTgBridgeToken || hasTgIngestSecret || hasTmdbKey || hasBangumiToken || hasFanartKey {
@@ -3343,6 +3439,9 @@ func maskPluginItem(item *store.PluginItem) {
 		}
 		if hasCookie {
 			item.Config["hasCookie"] = true
+			if cookiePreview != "" {
+				item.Config["cookiePreview"] = cookiePreview
+			}
 		}
 		if hasTgBridgeToken {
 			item.Config["hasTgBridgeToken"] = true

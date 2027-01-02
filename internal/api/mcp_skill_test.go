@@ -222,3 +222,75 @@ func TestMCPSkillTool_CapabilitiesCheckinAndAIGuard(t *testing.T) {
 		t.Fatalf("expected HTTP 200 checkin response, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestPluginSecretEndpointAndCookiePreview(t *testing.T) {
+	srv, db, _ := newP5TestServer(t)
+	sys, err := db.GetSystemSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys.AuthEnabled = true
+	sys.AdminPassword = "strong-test-password"
+	if err := db.SaveSystemSettings(sys); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SavePlugin("ext_src_zy4k", true, map[string]any{
+		"baseUrl":  "https://www.zy4k.com",
+		"username": "demo_user",
+		"password": "SYNTHETIC_PASSWORD_VALUE",
+		"cookie":   "SYNTHETIC_KEY=SYNTHETIC_COOKIE_VAL; second_k=second_val",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Unauthenticated access to /secret is blocked (401).
+	uRec := httptest.NewRecorder()
+	h.ServeHTTP(uRec, httptest.NewRequest(http.MethodGet, "/api/v2/plugins/ext_src_zy4k/secret?field=cookie", nil))
+	if uRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /secret, got %d", uRec.Code)
+	}
+
+	sid := srv.createSession()
+	doAuth := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. GET /api/v2/plugins hides raw secrets but exposes hasPassword, hasCookie, and redacted cookiePreview.
+	lRec := doAuth(http.MethodGet, "/api/v2/plugins")
+	if lRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v2/plugins failed: %d", lRec.Code)
+	}
+	body := lRec.Body.String()
+	if strings.Contains(body, "SYNTHETIC_PASSWORD_VALUE") || strings.Contains(body, "SYNTHETIC_COOKIE_VAL") {
+		t.Fatal("GET /api/v2/plugins leaked plaintext secret")
+	}
+	if !strings.Contains(body, `"cookiePreview":"SYNTHETIC_KEY=••••••（共 2 项）"`) {
+		t.Fatalf("expected redacted cookiePreview in /api/v2/plugins, got: %s", body)
+	}
+
+	// 3. Authenticated human session can read password/cookie via /secret with no-store headers.
+	pwRec := doAuth(http.MethodGet, "/api/v2/plugins/ext_src_zy4k/secret?field=password")
+	if pwRec.Code != http.StatusOK || pwRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(pwRec.Body.String(), "SYNTHETIC_PASSWORD_VALUE") {
+		t.Fatalf("unexpected /secret password response: %d cc=%q body=%s", pwRec.Code, pwRec.Header().Get("Cache-Control"), pwRec.Body.String())
+	}
+	ckRec := doAuth(http.MethodGet, "/api/v2/plugins/ext_src_zy4k/secret?field=cookie")
+	if ckRec.Code != http.StatusOK || !strings.Contains(ckRec.Body.String(), "SYNTHETIC_COOKIE_VAL") {
+		t.Fatalf("unexpected /secret cookie response: %d body=%s", ckRec.Code, ckRec.Body.String())
+	}
+
+	// 4. Guards: disallowed plugin prefix, disallowed field, and non-GET methods.
+	if c := doAuth(http.MethodGet, "/api/v2/plugins/ext_scrape/secret?field=password").Code; c != http.StatusBadRequest {
+		t.Fatalf("expected 400 on non ext_src_ plugin, got %d", c)
+	}
+	if c := doAuth(http.MethodGet, "/api/v2/plugins/ext_src_zy4k/secret?field=username").Code; c != http.StatusBadRequest {
+		t.Fatalf("expected 400 on disallowed field, got %d", c)
+	}
+	if c := doAuth(http.MethodPost, "/api/v2/plugins/ext_src_zy4k/secret?field=cookie").Code; c != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /secret, got %d", c)
+	}
+}

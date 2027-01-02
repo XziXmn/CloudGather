@@ -47,6 +47,7 @@ const SOURCE_PLUGIN_ORDER = [
   'ext_src_nyaa',
 ]
 const SOURCE_PLUGIN_IDS = new Set(SOURCE_PLUGIN_ORDER)
+const LOGIN_SITE_IDS = new Set(['ext_src_gying', 'ext_src_zy4k'])
 const SOURCE_PLUGIN_TAGS: Record<string, string[]> = {
   ext_src_tg: ['光鸭', '123盘', '磁力', '秒传'],
   ext_src_gying: ['123盘', '光鸭', '磁力'],
@@ -347,6 +348,20 @@ export function PluginsView() {
                     tgEnabledCount > 0 ? 'bg-primary-soft primary-text' : 'bg-muted text-muted-foreground',
                   )}>
                     {tgEnabledCount} 频道
+                  </span>
+                )}
+                {LOGIN_SITE_IDS.has(ext.id) && (
+                  <span
+                    className={cn(
+                      'shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+                      ext.config?.hasCookie
+                        ? 'bg-[hsl(var(--success-soft))] success-text'
+                        : ext.enabled
+                          ? 'bg-[hsl(var(--warning-soft))] warning-text'
+                          : 'bg-muted text-muted-foreground',
+                    )}
+                  >
+                    {ext.config?.hasCookie ? '已登录' : '未登录'}
                   </span>
                 )}
               </div>

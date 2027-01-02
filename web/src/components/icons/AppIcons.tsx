@@ -30,6 +30,8 @@ import {
   IconDisc as TDisc,
   IconDownload as TDownload,
   IconEraser as TEraser,
+  IconEye as TEye,
+  IconEyeOff as TEyeOff,
   IconFileCode as TFileCode,
   IconFilePlus as TFilePlus,
   IconFileSymlink as TFileSymlink,
@@ -119,6 +121,8 @@ export const IconChevronDown = makeTabler(TChevronDown)
 export const IconChevronRight = makeTabler(TChevronRight)
 export const IconCheck = makeTabler(TCheck)
 export const IconClose = makeTabler(TX)
+export const IconEye = makeTabler(TEye)
+export const IconEyeOff = makeTabler(TEyeOff)
 export const IconPlus = makeTabler(TPlus)
 export const IconSearch = makeTabler(TSearch)
 export const IconEdit = makeTabler(TPencil)

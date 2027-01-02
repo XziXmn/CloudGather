@@ -799,6 +799,10 @@ export const api = {
       `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/checkin`,
       { method: 'POST', timeoutMs: 60000 },
     ),
+  getPluginSecret: (pluginId: string, field: 'password' | 'cookie') =>
+    reqJSON<{ field: string; value: string; hasValue: boolean }>(
+      `/api/v2/plugins/${encodeURIComponent(pluginId)}/secret?field=${encodeURIComponent(field)}`,
+    ),
   solveProviderCF: (providerId: 'seedhub' | 'aipan') =>
     reqJSON<{ ok: boolean; hasCookie: boolean; hasClearance: boolean; cookieCount: number; durationMs: number; message: string }>(
       `/api/v2/subscriptions/providers/${encodeURIComponent(providerId)}/solve-cf`,

@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { IconSearch } from '@/components/icons/AppIcons'
+import { IconEye, IconEyeOff, IconSearch } from '@/components/icons/AppIcons'
 import { api, type SubscriptionCandidateItem } from '@/lib/api'
-import { copyText, hasRedactedValue, maskUrlCredentials } from '@/lib/utils'
+import { cn, copyText, hasRedactedValue, maskUrlCredentials } from '@/lib/utils'
 import {
   KButton,
   KDialog,
@@ -18,14 +18,34 @@ type PluginEntry = ExtensionItem
 
 const FIELD_CLS = 'h-10 rounded-xl'
 
+const MASK_PASS = '••••••••••••'
+
 function isSecretField(key: string): boolean {
   const k = key.toLowerCase()
   return k === 'password' || k === 'cookie' || k.includes('token') || k.includes('secret')
 }
 
+function buildLocalCookiePreview(raw: string): string {
+  const s = raw.trim()
+  if (!s) return ''
+  let count = 0
+  let firstKey = ''
+  for (const part of s.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const k = part.slice(0, idx).trim()
+    if (!k) continue
+    count++
+    if (!firstKey) firstKey = k.slice(0, 24)
+  }
+  if (count === 0) return '••••••'
+  return firstKey ? `${firstKey}=••••••（共 ${count} 项）` : `••••••（共 ${count} 项）`
+}
+
 export interface SecretHints {
   hasPassword?: boolean
   hasCookie?: boolean
+  cookiePreview?: string
   lastCheckinDate?: string
   lastCheckinMsg?: string
   lastCheckinBalance?: number
@@ -59,6 +79,11 @@ export function SiteSourcePluginDialog({
     }
   }, [])
   const [savedSecretHints, setSavedSecretHints] = useState<SecretHints>({})
+  const [secretDirty, setSecretDirty] = useState<Record<string, boolean>>({})
+  const [secretRevealed, setSecretRevealed] = useState<Record<string, boolean>>({})
+  const [secretLoading, setSecretLoading] = useState<Record<string, boolean>>({})
+  const [secretCleared, setSecretCleared] = useState<Record<string, boolean>>({})
+  const [secretEditingMask, setSecretEditingMask] = useState<Record<string, boolean>>({})
   const [saving, setSaving] = useState(false)
   const [loggingIn, setLoggingIn] = useState(false)
   const [checkingIn, setCheckingIn] = useState(false)
@@ -100,7 +125,13 @@ export function SiteSourcePluginDialog({
     setSavedSecretHints({
       hasPassword: Boolean(plugin.config?.hasPassword),
       hasCookie: Boolean(plugin.config?.hasCookie),
+      cookiePreview: typeof plugin.config?.cookiePreview === 'string' ? plugin.config.cookiePreview : '',
     })
+    setSecretDirty({})
+    setSecretRevealed({})
+    setSecretLoading({})
+    setSecretCleared({})
+    setSecretEditingMask({})
     setCheckinMeta({
       date: typeof plugin.config?.lastCheckinDate === 'string' ? plugin.config.lastCheckinDate : undefined,
       msg: typeof plugin.config?.lastCheckinMsg === 'string' ? plugin.config.lastCheckinMsg : undefined,
@@ -204,12 +235,19 @@ export function SiteSourcePluginDialog({
     const cfg: Record<string, any> = {}
     for (const f of draft.fields) {
       if (isSecretField(f.k)) {
+        if (f.k === 'cookie' && secretCleared.cookie && !String(f.val ?? '').trim()) {
+          cfg.clearCookie = true
+          continue
+        }
+        if (!secretDirty[f.k]) continue
         const sv = String(f.val ?? '').trim()
         if (!sv) continue
         if (hasRedactedValue(sv)) {
           toast.error(`${f.label || f.k} 不能包含脱敏占位符，请留空保留或重新输入`)
           return fail()
         }
+        cfg[f.k] = sv
+        continue
       }
       if (f.k === 'baseUrl' || f.k === 'proxyUrl' || f.k === 'cfSolverUrl') {
         const tv = String(f.val ?? '').trim()
@@ -225,6 +263,7 @@ export function SiteSourcePluginDialog({
     }
     const hasTypedPassword = Boolean(String(cfg.password ?? '').trim())
     const hasTypedCookie = Boolean(String(cfg.cookie ?? '').trim())
+    const clearedCookie = Boolean(cfg.clearCookie)
     const effectiveBase = cleanBase || redactedUrlsRef.current.baseUrl || ''
     let originChanged = false
     if (effectiveBase && initialBaseUrlRef.current && effectiveBase !== initialBaseUrlRef.current) {
@@ -236,14 +275,20 @@ export function SiteSourcePluginDialog({
     }
     const nextHints: SecretHints = {
       hasPassword: Boolean(savedSecretHints.hasPassword) || hasTypedPassword,
-      hasCookie: Boolean(savedSecretHints.hasCookie) || hasTypedCookie,
+      hasCookie: clearedCookie ? false : Boolean(savedSecretHints.hasCookie) || hasTypedCookie,
+      cookiePreview: clearedCookie
+        ? ''
+        : hasTypedCookie
+          ? buildLocalCookiePreview(String(cfg.cookie))
+          : (savedSecretHints.cookiePreview || ''),
     }
     if (originChanged && !hasTypedPassword) {
       nextHints.hasPassword = false
     }
-    const shouldWarnCookieReset = originChanged && !hasTypedCookie && Boolean(savedSecretHints.hasCookie)
+    const shouldWarnCookieReset = originChanged && !hasTypedCookie && !clearedCookie && Boolean(savedSecretHints.hasCookie)
     if (shouldWarnCookieReset) {
       nextHints.hasCookie = false
+      nextHints.cookiePreview = ''
     }
     busyRef.current = true
     setSaving(true)
@@ -281,6 +326,10 @@ export function SiteSourcePluginDialog({
       setRedactedFlags(nextRedFlags)
       initialBaseUrlRef.current = effectiveBase
       setSavedSecretHints(nextHints)
+      setSecretDirty({})
+      setSecretRevealed({})
+      setSecretCleared({})
+      setSecretEditingMask({})
       setDraft(d => (d ? { ...d, fields: cleanedFields } : null))
       baselineRef.current = JSON.stringify({ enabled: draft.enabled, fields: cleanedFields.map(f => [f.k, f.val]), redacted: Object.keys(nextRedMap).sort() })
       onSaved(draft.enabled, parentFields, nextHints)
@@ -301,6 +350,36 @@ export function SiteSourcePluginDialog({
     }
   }
 
+  const toggleRevealSecret = async (key: 'password' | 'cookie') => {
+    if (secretLoading[key]) return
+    if (secretRevealed[key]) {
+      setSecretRevealed(prev => ({ ...prev, [key]: false }))
+      return
+    }
+    const curVal = String(draft.fields.find(f => f.k === key)?.val ?? '')
+    if (secretDirty[key] || curVal !== '' || !isFieldSaved(key) || secretCleared[key]) {
+      setSecretRevealed(prev => ({ ...prev, [key]: true }))
+      return
+    }
+    setSecretLoading(prev => ({ ...prev, [key]: true }))
+    try {
+      const res = await api.getPluginSecret(draft.id, key)
+      if (!mountedRef.current) return
+      setDraft(d =>
+        d ? { ...d, fields: d.fields.map(x => (x.k === key ? { ...x, val: res.value || '' } : x)) } : null,
+      )
+      setSecretRevealed(prev => ({ ...prev, [key]: true }))
+      if (key === 'cookie' && res.value) {
+        const preview = buildLocalCookiePreview(res.value)
+        setSavedSecretHints(prev => ({ ...prev, cookiePreview: preview }))
+      }
+    } catch (e: any) {
+      if (mountedRef.current) toast.error(e?.message || '读取已保存凭证失败')
+    } finally {
+      if (mountedRef.current) setSecretLoading(prev => ({ ...prev, [key]: false }))
+    }
+  }
+
   const runLogin = async () => {
     if (busyRef.current) return
     const saved = await persistDraft(false)
@@ -310,8 +389,21 @@ export function SiteSourcePluginDialog({
     try {
       const res = isZy4k ? await api.loginZy4kProvider() : await api.loginGyingProvider()
       if (!mountedRef.current) return
-      const nextHints: SecretHints = { ...saved.nextHints, hasCookie: true }
+      let nextPreview = saved.nextHints.cookiePreview || ''
+      try {
+        const ckRes = await api.getPluginSecret(draft.id, 'cookie')
+        if (ckRes.value) nextPreview = buildLocalCookiePreview(ckRes.value)
+      } catch {
+        // Fallback to count-based preview when secret fetch is unavailable.
+        if (res.cookieCount > 0) nextPreview = `••••••（共 ${res.cookieCount} 项）`
+      }
+      if (!mountedRef.current) return
+      const nextHints: SecretHints = { ...saved.nextHints, hasCookie: true, cookiePreview: nextPreview }
       setSavedSecretHints(nextHints)
+      setSecretDirty(prev => ({ ...prev, cookie: false }))
+      setSecretRevealed(prev => ({ ...prev, cookie: false }))
+      setSecretCleared(prev => ({ ...prev, cookie: false }))
+      setDraft(d => (d ? { ...d, fields: d.fields.map(x => (x.k === 'cookie' ? { ...x, val: '' } : x)) } : null))
       onSaved(saved.enabled, saved.cleanedFields, nextHints)
       toast.success(res.message || `${draft.name}登录成功（${res.durationMs} ms）`)
     } catch (e: any) {
@@ -448,35 +540,106 @@ export function SiteSourcePluginDialog({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           {valueFields.map(f => {
             const wide = f.k === 'baseUrl' || f.k === 'cookie' || f.k === 'userAgent' || f.k === 'cfSolverUrl'
+            const isPassOrCookie = f.k === 'password' || f.k === 'cookie'
+            const savedNow = isPassOrCookie && isFieldSaved(f.k) && !secretCleared[f.k]
+            const showMaskedSaved =
+              isPassOrCookie &&
+              savedNow &&
+              !secretDirty[f.k] &&
+              !secretRevealed[f.k] &&
+              !secretEditingMask[f.k] &&
+              String(f.val ?? '') === ''
+            const displayVal = showMaskedSaved
+              ? (f.k === 'password' ? MASK_PASS : (savedSecretHints.cookiePreview || '••••••••••••••••'))
+              : String(f.val ?? '')
+            const inputType =
+              f.k === 'password'
+                ? (secretRevealed[f.k] ? 'text' : 'password')
+                : 'text'
             return (
               <div key={f.k} className={wide ? 'space-y-1.5 sm:col-span-2' : 'space-y-1.5'}>
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor={`site-src-${f.k}`} className="text-[12.5px] font-medium text-foreground/80">{f.label}</label>
-                  {redactedFlags[f.k] && (
+                  <div className="flex items-center gap-2">
+                    {isPassOrCookie && savedNow && (
+                      <span className="text-[11px] font-medium success-text">已保存</span>
+                    )}
+                    {f.k === 'cookie' && savedNow && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSecretCleared(prev => ({ ...prev, cookie: true }))
+                          setSecretDirty(prev => ({ ...prev, cookie: true }))
+                          setSecretRevealed(prev => ({ ...prev, cookie: false }))
+                          setSecretEditingMask(prev => ({ ...prev, cookie: false }))
+                          setDraft(d => (d ? { ...d, fields: d.fields.map(x => (x.k === 'cookie' ? { ...x, val: '' } : x)) } : null))
+                        }}
+                        className="text-[11.5px] text-muted-foreground hover:text-foreground"
+                      >
+                        清空
+                      </button>
+                    )}
+                    {redactedFlags[f.k] && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          delete redactedUrlsRef.current[f.k]
+                          setRedactedFlags(prev => { const n = { ...prev }; delete n[f.k]; return n })
+                        }}
+                        className="text-[11.5px] text-muted-foreground hover:text-foreground"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="relative">
+                  <KInput
+                    id={`site-src-${f.k}`}
+                    type={inputType}
+                    className={cn(
+                      FIELD_CLS,
+                      (wide || f.k === 'proxyUrl') && 'font-mono text-[13px]',
+                      isPassOrCookie && 'pr-10',
+                      showMaskedSaved && f.k === 'cookie' && 'text-muted-foreground',
+                    )}
+                    value={displayVal}
+                    onFocus={() => {
+                      if (showMaskedSaved) {
+                        setSecretEditingMask(prev => ({ ...prev, [f.k]: true }))
+                      }
+                    }}
+                    onBlur={() => {
+                      if (isPassOrCookie && secretEditingMask[f.k] && !secretDirty[f.k] && String(f.val ?? '') === '') {
+                        setSecretEditingMask(prev => ({ ...prev, [f.k]: false }))
+                      }
+                    }}
+                    onChange={e => {
+                      const next = e.target.value
+                      if (isPassOrCookie) {
+                        setSecretDirty(prev => ({ ...prev, [f.k]: true }))
+                        if (f.k === 'cookie' && next.trim() !== '') {
+                          setSecretCleared(prev => ({ ...prev, cookie: false }))
+                        }
+                      }
+                      setDraft(d =>
+                        d ? { ...d, fields: d.fields.map(x => (x.k === f.k ? { ...x, val: next } : x)) } : null,
+                      )
+                    }}
+                    placeholder={getFieldPlaceholder(f.k)}
+                  />
+                  {isPassOrCookie && (savedNow || String(f.val ?? '') !== '') && (
                     <button
                       type="button"
-                      onClick={() => {
-                        delete redactedUrlsRef.current[f.k]
-                        setRedactedFlags(prev => { const n = { ...prev }; delete n[f.k]; return n })
-                      }}
-                      className="text-[11.5px] text-muted-foreground hover:text-foreground"
+                      aria-label={secretRevealed[f.k] ? `隐藏${f.label}` : `显示${f.label}`}
+                      disabled={Boolean(secretLoading[f.k])}
+                      onClick={() => void toggleRevealSecret(f.k as 'password' | 'cookie')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
                     >
-                      清空
+                      {secretRevealed[f.k] ? <IconEyeOff className="h-4 w-4" /> : <IconEye className="h-4 w-4" />}
                     </button>
                   )}
                 </div>
-                <KInput
-                  id={`site-src-${f.k}`}
-                  type={f.k === 'password' ? 'password' : 'text'}
-                  className={wide || f.k === 'proxyUrl' ? `${FIELD_CLS} font-mono text-[13px]` : FIELD_CLS}
-                  value={String(f.val ?? '')}
-                  onChange={e =>
-                    setDraft(d =>
-                      d ? { ...d, fields: d.fields.map(x => (x.k === f.k ? { ...x, val: e.target.value } : x)) } : null,
-                    )
-                  }
-                  placeholder={getFieldPlaceholder(f.k)}
-                />
               </div>
             )
           })}
@@ -499,17 +662,29 @@ export function SiteSourcePluginDialog({
 
         {draft.id === 'ext_src_gying' && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-subtle/45 px-3.5 py-2.5">
-            <span className="text-[12px] text-muted-foreground">
-              {savedSecretHints.hasCookie ? '登录凭证有效，失效时可重新登录' : '填写账密后点击登录自动保存凭证'}
-            </span>
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={cn(
+                  'shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+                  savedSecretHints.hasCookie && !secretCleared.cookie
+                    ? 'bg-[hsl(var(--success-soft))] success-text'
+                    : 'bg-[hsl(var(--warning-soft))] warning-text',
+                )}
+              >
+                {savedSecretHints.hasCookie && !secretCleared.cookie ? '已登录' : '未登录'}
+              </span>
+              <span className="truncate text-[12px] text-muted-foreground">
+                {savedSecretHints.hasCookie && !secretCleared.cookie ? '登录凭证已保存，失效时可重新登录' : '填写账密后点击登录自动保存凭证'}
+              </span>
+            </div>
             <KButton
-              variant={savedSecretHints.hasCookie ? 'outline' : 'primary'}
+              variant={savedSecretHints.hasCookie && !secretCleared.cookie ? 'outline' : 'primary'}
               size="sm"
               className="h-8 shrink-0 rounded-lg px-3.5"
               disabled={loggingIn || saving || testing}
               onClick={() => void runLogin()}
             >
-              {loggingIn ? '登录中...' : savedSecretHints.hasCookie ? '重新登录' : '登录'}
+              {loggingIn ? '登录中...' : savedSecretHints.hasCookie && !secretCleared.cookie ? '重新登录' : '登录'}
             </KButton>
           </div>
         )}
@@ -518,23 +693,36 @@ export function SiteSourcePluginDialog({
           const d = new Date()
           const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
           const checkedToday = checkinMeta.date === today
+          const loggedIn = Boolean(savedSecretHints.hasCookie) && !secretCleared.cookie
           const statusText = checkedToday
             ? `今日已签到${checkinMeta.balance ? ` · 余额 ${checkinMeta.balance} 积分` : ''}`
-            : savedSecretHints.hasCookie
-              ? (checkinMeta.msg || '凭证有效，可手动或定时自动签到')
+            : loggedIn
+              ? (checkinMeta.msg || '可手动或定时自动签到')
               : '填写账密登录或粘贴 Cookie 后即可签到'
           return (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-subtle/45 px-3.5 py-2.5">
-              <span className="text-[12px] text-muted-foreground tabular-nums">{statusText}</span>
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className={cn(
+                    'shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+                    loggedIn
+                      ? 'bg-[hsl(var(--success-soft))] success-text'
+                      : 'bg-[hsl(var(--warning-soft))] warning-text',
+                  )}
+                >
+                  {loggedIn ? '已登录' : '未登录'}
+                </span>
+                <span className="truncate text-[12px] text-muted-foreground tabular-nums">{statusText}</span>
+              </div>
               <div className="flex items-center gap-2">
                 <KButton
-                  variant={savedSecretHints.hasCookie ? 'outline' : 'primary'}
+                  variant={loggedIn ? 'outline' : 'primary'}
                   size="sm"
                   className="h-8 shrink-0 rounded-lg px-3.5"
                   disabled={loggingIn || checkingIn || saving || testing}
                   onClick={() => void runLogin()}
                 >
-                  {loggingIn ? '登录中...' : savedSecretHints.hasCookie ? '重新登录' : '登录'}
+                  {loggingIn ? '登录中...' : loggedIn ? '重新登录' : '登录'}
                 </KButton>
                 <KButton
                   variant="outline"
