@@ -2296,6 +2296,9 @@ func (s *Server) handleMediaServerUpsert(w http.ResponseWriter, r *http.Request)
 		for i := range cur {
 			if cur[i].ID == item.ID {
 				matchedIdx = i
+				if strings.TrimSpace(item.APIKey) == "" && cur[i].APIKey != "" {
+					item.APIKey = cur[i].APIKey
+				}
 				if store.ShouldPreserveURL(cur[i].Host, item.Host) {
 					item.Host = cur[i].Host
 				}
