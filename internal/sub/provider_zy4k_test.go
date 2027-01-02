@@ -103,9 +103,11 @@ func TestZy4kProvider_SearchFreeAndUnlockGuard(t *testing.T) {
 			_, _ = w.Write([]byte(`<html><body>
 				<h1>测试剧 (2026)</h1>
 				<article class="zy-pan-card" data-pan-id="101" data-pan-type="guangya" data-pan-title="测试剧 S01" data-pan-subtitle="4K · WEB-DL" data-pan-url="https://www.guangyapan.com/s/free101" data-pan-code="">
+					<div class="zy-pan-card-head"><a class="zy-pan-owner" href="/sharer/Qige/"><span class="zy-pan-user" title="Qige">Qige</span><span class="zy-pan-date">发布于 2026/12/27</span></a></div>
 					<span class="zy-pan-points">免费</span>
 				</article>
 				<article class="zy-pan-card" data-pan-id="102" data-pan-type="123" data-pan-title="测试剧 S01" data-pan-subtitle="1080P" data-pan-url="" data-pan-code="">
+					<div class="zy-pan-card-head"><a class="zy-pan-owner" href="/sharer/MovieKing/"></a><span class="zy-pan-date">发布于 2026/12/28</span></div>
 					<span class="zy-pan-points">3 积分</span>
 				</article>
 				<article class="zy-pan-card" data-pan-id="103" data-pan-type="guangya" data-pan-title="测试剧 原盘" data-pan-subtitle="4K" data-pan-url="" data-pan-code="">
@@ -179,6 +181,20 @@ func TestZy4kProvider_SearchFreeAndUnlockGuard(t *testing.T) {
 	}
 	if rankedSearch[0].SizeBytes != 1073741824 || !rankedSearch[0].HasChineseSub {
 		t.Fatalf("expected free pan_files metadata on free candidate, got %+v", rankedSearch[0])
+	}
+	if rankedSearch[0].Sharer != "Qige" || rankedSearch[0].RawMeta["sharedAt"] != "2026/12/27" {
+		t.Fatalf("expected free card sharer Qige and sharedAt 2026/12/27, got sharer=%q meta=%+v", rankedSearch[0].Sharer, rankedSearch[0].RawMeta)
+	}
+	if rankedSearch[1].Sharer != "MovieKing" || rankedSearch[1].RawMeta["sharedAt"] != "2026/12/28" {
+		t.Fatalf("expected locked card sharer fallback from owner href MovieKing, got sharer=%q meta=%+v", rankedSearch[1].Sharer, rankedSearch[1].RawMeta)
+	}
+	// dedupeCandidates must backfill missing sharer & sharedAt from duplicate entries.
+	deduped := dedupeCandidates([]Candidate{
+		{Origin: "gying", Kind: "share_guangya", URL: "https://www.guangyapan.com/s/dup1", Title: "Demo"},
+		{Origin: "zy4k", Kind: "share_guangya", URL: "https://www.guangyapan.com/s/dup1", Title: "Demo", Sharer: "Qige", RawMeta: map[string]any{"sharer": "Qige", "sharedAt": "2026/12/27", "sharerId": "u9"}},
+	})
+	if len(deduped) != 1 || deduped[0].Sharer != "Qige" || deduped[0].RawMeta["sharedAt"] != "2026/12/27" || deduped[0].RawMeta["sharerId"] != "u9" {
+		t.Fatalf("expected dedupeCandidates to backfill sharer metadata, got %+v", deduped)
 	}
 
 	// 3. Subscription ranking also strictly puts free before locked points, and 3pt before 20pt.

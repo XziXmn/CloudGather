@@ -661,6 +661,12 @@ func matchHardFilterToken(raw, title, origLang string) bool {
 
 // MatchHardFilters enforces quality, resolution, effect, includeRegex, and excludeRegex on candidate titles.
 func MatchHardFilters(s store.Subscription, title string) bool {
+	return MatchHardFiltersWithSharer(s, title, "")
+}
+
+// MatchHardFiltersWithSharer applies quality/resolution/effect filters solely against title,
+// while allowing include/exclude regexes to also match the candidate sharer name when present.
+func MatchHardFiltersWithSharer(s store.Subscription, title, sharer string) bool {
 	if s.Quality != "" && !matchHardFilterToken(s.Quality, title, s.OriginalLang) {
 		return false
 	}
@@ -670,12 +676,15 @@ func MatchHardFilters(s store.Subscription, title string) bool {
 	if s.Effect != "" && !matchHardFilterToken(s.Effect, title, s.OriginalLang) {
 		return false
 	}
-	if strings.TrimSpace(s.IncludeRegex) != "" && !safeRegexMatch(s.IncludeRegex, title) {
-		return false
+	sh := strings.TrimSpace(sharer)
+	if strings.TrimSpace(s.IncludeRegex) != "" {
+		if !safeRegexMatch(s.IncludeRegex, title) && (sh == "" || !safeRegexMatch(s.IncludeRegex, sh)) {
+			return false
+		}
 	}
 	if strings.TrimSpace(s.ExcludeRegex) != "" {
 		re, err := regexp.Compile("(?i)" + strings.TrimSpace(s.ExcludeRegex))
-		if err != nil || re.MatchString(title) {
+		if err != nil || re.MatchString(title) || (sh != "" && re.MatchString(sh)) {
 			return false
 		}
 	}

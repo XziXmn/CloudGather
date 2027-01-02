@@ -2131,9 +2131,12 @@ func (e *Engine) checkOldSources(ctx context.Context, s store.Subscription, miss
 }
 
 func (e *Engine) persistCandidate(c Candidate, status, note string) (store.SubscriptionCandidate, bool, error) {
-	rawMeta := make(map[string]any, len(c.RawMeta)+2)
+	rawMeta := make(map[string]any, len(c.RawMeta)+3)
 	for k, v := range c.RawMeta {
 		rawMeta[k] = v
+	}
+	if sh := strings.TrimSpace(c.Sharer); sh != "" {
+		rawMeta["sharer"] = sh
 	}
 	if c.RulePriority > 0 {
 		rawMeta["rulePriority"] = c.RulePriority
@@ -2146,6 +2149,7 @@ func (e *Engine) persistCandidate(c Candidate, status, note string) (store.Subsc
 		Fingerprint:    c.Fingerprint,
 		Origin:         c.Origin,
 		OriginRef:      c.OriginRef,
+		Sharer:         strings.TrimSpace(c.Sharer),
 		Kind:           c.Kind,
 		Title:          c.Title,
 		URL:            c.URL,
@@ -3722,6 +3726,7 @@ func (e *Engine) ApproveCandidate(ctx context.Context, candID, note string) erro
 		Fingerprint:    sc.Fingerprint,
 		Origin:         sc.Origin,
 		OriginRef:      sc.OriginRef,
+		Sharer:         sc.Sharer,
 		Kind:           sc.Kind,
 		Title:          sc.Title,
 		URL:            sc.URL,
@@ -4261,6 +4266,22 @@ func (e *Engine) IngestTGMessage(ctx context.Context, chatRef, msgID, text strin
 	cands := ParseTGMessage(chatRef, msgID, text)
 	if len(cands) == 0 {
 		return nil, nil
+	}
+	chTitle := ""
+	if e.db != nil {
+		targetSlug := strings.ToLower(NormalizeTGChannelSlug(chatRef))
+		if channels, cerr := e.db.ListTGSourceChannels(false); cerr == nil {
+			for _, ch := range channels {
+				if strings.ToLower(NormalizeTGChannelSlug(ch.ChatRef)) == targetSlug {
+					chTitle = ch.Title
+					break
+				}
+			}
+		}
+	}
+	sharerLabel := tgChannelSharerLabel(chTitle, chatRef)
+	for i := range cands {
+		setCandidateSharer(&cands[i], sharerLabel)
 	}
 	subs, err := e.db.ListSubscriptions()
 	if err != nil {

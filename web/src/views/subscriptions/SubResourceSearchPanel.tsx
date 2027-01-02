@@ -16,7 +16,7 @@ import {
 import type { SubscriptionCandidateItem } from '@/lib/api'
 import type { StorageConn } from '@/data/store'
 import { cn, copyText } from '@/lib/utils'
-import { KIND_LABEL, ORIGIN_LABEL, QUALITY_RANK_LABEL, parseLockedPointsMeta } from './constants'
+import { KIND_LABEL, ORIGIN_LABEL, QUALITY_RANK_LABEL, getCandidateSharer, parseLockedPointsMeta } from './constants'
 
 export type ResourceKindFilter = 'all' | 'share_123' | 'share_guangya' | 'rapid' | 'magnet'
 export type ResourceQualityFilter = 'all' | '0' | '1' | '2'
@@ -65,6 +65,8 @@ export function SubResourceSearchPanel({
   originFilter,
   setOriginFilter,
   originOptions,
+  sharerFilter,
+  onToggleSharerFilter,
   sortOrder,
   setSortOrder,
   zhOnlyFilter,
@@ -106,6 +108,8 @@ export function SubResourceSearchPanel({
   originFilter: string
   setOriginFilter: (v: string) => void
   originOptions: Array<{ value: string; label: string }>
+  sharerFilter: string
+  onToggleSharerFilter: (name: string) => void
   sortOrder: ResourceSort
   setSortOrder: (v: ResourceSort) => void
   zhOnlyFilter: boolean
@@ -294,6 +298,17 @@ export function SubResourceSearchPanel({
             >
               仅中字
             </button>
+            {sharerFilter && (
+              <button
+                type="button"
+                title="点击取消按分享人筛选"
+                onClick={() => onToggleSharerFilter(sharerFilter)}
+                className="pressable inline-flex h-8 max-w-[180px] items-center gap-1 rounded-lg border border-primary/60 bg-primary-soft px-2.5 text-[12px] font-medium primary-text transition-colors"
+              >
+                <span className="truncate">分享人：{sharerFilter}</span>
+                <span aria-hidden="true">×</span>
+              </button>
+            )}
             {hasActiveResFilter && (
               <button
                 type="button"
@@ -359,6 +374,8 @@ export function SubResourceSearchPanel({
             const isRapid = c.kind === 'rapid'
             const isMagnet = c.kind === 'magnet'
             const lockMeta = parseLockedPointsMeta(c)
+            const sharer = getCandidateSharer(c)
+            const isSharerSelected = Boolean(sharer) && sharerFilter === sharer
             const isActing = actingResKey === key
             const targetInfo = resolveCandidateStorage(c)
             const matchedStorageId = targetInfo.storage?.id || ''
@@ -394,6 +411,22 @@ export function SubResourceSearchPanel({
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] text-muted-foreground num">
                     <span className="rounded bg-subtle px-1.5 py-0.5 text-foreground/80">{ORIGIN_LABEL[c.origin] || c.origin}</span>
+                    {sharer && (
+                      <button
+                        type="button"
+                        title={isSharerSelected ? '点击取消筛选该分享人' : `点击筛选分享人：${sharer}`}
+                        aria-pressed={isSharerSelected}
+                        onClick={() => onToggleSharerFilter(sharer)}
+                        className={cn(
+                          'max-w-[140px] truncate rounded px-1.5 py-0.5 transition-colors',
+                          isSharerSelected
+                            ? 'bg-primary-soft font-medium primary-text'
+                            : 'bg-subtle text-foreground/80 hover:bg-primary-soft hover:text-primary',
+                        )}
+                      >
+                        分享人 {sharer}
+                      </button>
+                    )}
                     <span>{KIND_LABEL[c.kind] || c.kind}</span>
                     <span>{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
                     {(c.hasZhSub || c.hasChineseSub) && <span className="font-medium success-text">中字</span>}

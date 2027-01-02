@@ -188,6 +188,7 @@ type SubscriptionCandidate struct {
 	Fingerprint    string         `json:"fingerprint"`
 	Origin         string         `json:"origin"` // old_share|old_detail|tg|hgeme
 	OriginRef      string         `json:"originRef"`
+	Sharer         string         `json:"sharer,omitempty"`
 	Kind           string         `json:"kind"` // share_guangya|share_123|magnet
 	Title          string         `json:"title"`
 	URL            string         `json:"url"`
@@ -1004,6 +1005,11 @@ func scanCandidate(sc interface{ Scan(dest ...any) error }) (SubscriptionCandida
 	_ = json.Unmarshal([]byte(fidsRaw), &c.ShareFileIDs)
 	_ = json.Unmarshal([]byte(epsRaw), &c.Episodes)
 	_ = json.Unmarshal([]byte(rawMeta), &c.RawMeta)
+	if c.Sharer == "" && c.RawMeta != nil {
+		if sv, ok := c.RawMeta["sharer"].(string); ok && strings.TrimSpace(sv) != "" {
+			c.Sharer = strings.TrimSpace(sv)
+		}
+	}
 	return c, nil
 }
 
@@ -1051,7 +1057,24 @@ func (d *DB) UpsertSubscriptionCandidate(c SubscriptionCandidate) (SubscriptionC
 	c.UpdatedAt = now
 	fidsRaw, _ := json.Marshal(c.ShareFileIDs)
 	epsRaw, _ := json.Marshal(c.Episodes)
-	metaRaw, _ := json.Marshal(c.RawMeta)
+	rawMeta := c.RawMeta
+	if sh := strings.TrimSpace(c.Sharer); sh != "" {
+		existing := ""
+		if rawMeta != nil {
+			if sv, ok := rawMeta["sharer"].(string); ok {
+				existing = strings.TrimSpace(sv)
+			}
+		}
+		if existing == "" {
+			cloned := make(map[string]any, len(rawMeta)+1)
+			for k, v := range rawMeta {
+				cloned[k] = v
+			}
+			cloned["sharer"] = sh
+			rawMeta = cloned
+		}
+	}
+	metaRaw, _ := json.Marshal(rawMeta)
 	zhInt := 0
 	if c.HasZhSub {
 		zhInt = 1

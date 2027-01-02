@@ -464,6 +464,7 @@ export interface SubscriptionCandidateItem {
   fingerprint: string
   origin: 'old_share' | 'old_detail' | 'tg' | 'hgeme' | string
   originRef: string
+  sharer?: string
   kind: 'share_guangya' | 'share_123' | 'rapid' | 'magnet' | string
   title: string
   url: string

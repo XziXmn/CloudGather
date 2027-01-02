@@ -32,6 +32,7 @@ import {
   SOURCE_STATUS_LABEL,
   SOURCE_TYPE_LABEL,
   WINDOW_STATE_LABEL,
+  getCandidateSharer,
   getMediaTypeLabel,
   isSingleVideoMediaType,
   parseLockedPointsMeta,
@@ -290,6 +291,7 @@ export function SubDetailDialog({
                     const isMagnet = c.kind === 'magnet'
                     const isRapid = c.kind === 'rapid'
                     const lockMeta = parseLockedPointsMeta(c)
+                    const sharer = getCandidateSharer(c)
                     const actionKey = c.id || c.url
                     const prio = (c.rulePriority && c.rulePriority > 0) ? c.rulePriority : Number(c.rawMeta?.rulePriority || 0)
                     return (
@@ -317,6 +319,7 @@ export function SubDetailDialog({
                             </div>
                             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground num">
                               <span>{ORIGIN_LABEL[c.origin] || c.origin}</span>
+                              {sharer && <span className="max-w-[160px] truncate" title={`分享人：${sharer}`}>分享人 {sharer}</span>}
                               <span>{KIND_LABEL[c.kind] || c.kind}</span>
                               <span>{QUALITY_RANK_LABEL[c.qualityRank] || '其他'}</span>
                               {(c.hasZhSub || c.hasChineseSub) && <span className="success-text">中字</span>}

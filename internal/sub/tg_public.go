@@ -26,6 +26,16 @@ type TGPublicMessage struct {
 	DateISO string `json:"date"`
 }
 
+func tgChannelSharerLabel(title, chatRef string) string {
+	if t := cleanSharerName(title); t != "" {
+		return t
+	}
+	if slug := NormalizeTGChannelSlug(chatRef); slug != "" {
+		return cleanSharerName("@" + slug)
+	}
+	return ""
+}
+
 // NormalizeTGChannelSlug strips leading @ and t.me URL prefixes (case-insensitive) to return a clean channel username.
 func NormalizeTGChannelSlug(chatRef string) string {
 	s := strings.TrimSpace(chatRef)
@@ -501,11 +511,13 @@ func (p *TGSearchProvider) searchPublicWeb(ctx context.Context, cfg SitePluginCo
 						resCh <- chResult{cands: chCands, err: ferr}
 						return
 					}
+					sharerLabel := tgChannelSharerLabel(chCopy.Title, chCopy.ChatRef)
 					for _, m := range msgs {
 						for _, c := range ParseTGMessage(m.ChatRef, m.MsgID, m.Text) {
 							if !matchDriveTags(c.Kind, chCopy.DriveTags) {
 								continue
 							}
+							setCandidateSharer(&c, sharerLabel)
 							chCands = append(chCands, c)
 						}
 					}

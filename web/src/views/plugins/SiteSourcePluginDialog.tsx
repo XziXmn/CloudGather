@@ -10,7 +10,7 @@ import {
   KSwitch,
   SwitchRow,
 } from '@/components/kit/KitPrimitives'
-import { KIND_LABEL, parseLockedPointsMeta } from '@/views/subscriptions/constants'
+import { KIND_LABEL, getCandidateSharer, parseLockedPointsMeta } from '@/views/subscriptions/constants'
 
 import type { ExtensionItem } from '@/data/store'
 
@@ -826,6 +826,7 @@ export function SiteSourcePluginDialog({
             <div className="max-h-[220px] divide-y divide-border/70 overflow-y-auto rounded-xl border border-border">
               {testResults.map((r, idx) => {
                 const lockMeta = parseLockedPointsMeta(r)
+                const sharer = getCandidateSharer(r)
                 return (
                   <div key={r.fingerprint || `${r.origin}:${r.kind}:${r.url}:${idx}`} className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-[12px]">
                     <div className="min-w-0 flex-1 space-y-0.5">
@@ -833,6 +834,11 @@ export function SiteSourcePluginDialog({
                         <span className="rounded bg-primary-soft px-1.5 py-0.5 text-[10.5px] font-medium primary-text">
                           {KIND_LABEL[r.kind] || r.kind}
                         </span>
+                        {sharer && (
+                          <span className="max-w-[140px] truncate rounded bg-subtle px-1.5 py-0.5 text-[10.5px] text-muted-foreground" title={`分享人：${sharer}`}>
+                            分享人 {sharer}
+                          </span>
+                        )}
                         {lockMeta.locked && (
                           <span className="rounded bg-[hsl(var(--warning-soft))] px-1.5 py-0.5 text-[10.5px] font-medium warning-text num">
                             {lockMeta.points > 0 ? `需 ${lockMeta.points} 积分` : '需积分解锁'}

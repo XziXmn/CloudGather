@@ -94,6 +94,14 @@ export const ORIGIN_LABEL: Record<string, string> = {
   nyaa: 'Nyaa 动漫',
 }
 
+export function getCandidateSharer(c?: { sharer?: string; rawMeta?: Record<string, any> }): string {
+  if (!c) return ''
+  const direct = typeof c.sharer === 'string' ? c.sharer.trim() : ''
+  if (direct) return direct
+  const meta = typeof c.rawMeta?.sharer === 'string' ? c.rawMeta.sharer.trim() : ''
+  return meta
+}
+
 export function parseLockedPointsMeta(c: { url?: string; rawMeta?: Record<string, any> }): {
   locked: boolean
   panId: string

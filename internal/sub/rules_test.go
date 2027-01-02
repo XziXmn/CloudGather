@@ -106,3 +106,21 @@ func TestParseTGMessageExtractsRapidLinks(t *testing.T) {
 		t.Fatalf("expected >=2 rapid and 1 share_123 candidates, got %+v (%+v)", kinds, cands)
 	}
 }
+
+func TestMatchHardFiltersWithSharer(t *testing.T) {
+	subInc := store.Subscription{IncludeRegex: "Qige|优质组"}
+	if !MatchHardFiltersWithSharer(subInc, "测试剧 S01E01 1080P", "Qige") {
+		t.Fatal("expected IncludeRegex to match sharer")
+	}
+	if MatchHardFiltersWithSharer(subInc, "测试剧 S01E01 1080P", "广告号") {
+		t.Fatal("expected IncludeRegex to reject non-matching sharer and title")
+	}
+	subExc := store.Subscription{ExcludeRegex: "广告号"}
+	if MatchHardFiltersWithSharer(subExc, "测试剧 S01E01 1080P", "广告号") {
+		t.Fatal("expected ExcludeRegex to reject matching sharer")
+	}
+	subRes := store.Subscription{Resolution: "4K"}
+	if MatchHardFiltersWithSharer(subRes, "测试剧 S01E01 1080P", "某4K大神") {
+		t.Fatal("resolution filter must NOT match sharer nickname")
+	}
+}

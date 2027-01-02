@@ -552,3 +552,45 @@ func TestWave56ListProxyLogsEscapesLikeWildcards(t *testing.T) {
 		t.Fatalf("expected only literal %%_%% log, got %+v", rows)
 	}
 }
+
+func TestUpsertAndGetSubscriptionCandidatePreservesSharer(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "cand_sharer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	subItem, err := db.SaveSubscription(Subscription{
+		Title:            "测试作品",
+		MediaType:        "tv",
+		PrimaryStorageID: "local-default",
+		PrimaryDstPath:   "/tv",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origMeta := map[string]any{"sharedAt": "2026/12/27"}
+	saved, inserted, err := db.UpsertSubscriptionCandidate(SubscriptionCandidate{
+		SubscriptionID: subItem.ID,
+		Fingerprint:    "zy4k:sharer:1",
+		Origin:         "zy4k",
+		OriginRef:      "zy4k:1",
+		Sharer:         "Qige",
+		Kind:           "share_guangya",
+		Title:          "测试作品 4K",
+		URL:            "https://www.guangyapan.com/s/test-sharer",
+		RawMeta:        origMeta,
+	})
+	if err != nil || !inserted {
+		t.Fatalf("upsert failed: inserted=%v err=%v", inserted, err)
+	}
+	if _, mutated := origMeta["sharer"]; mutated {
+		t.Fatal("UpsertSubscriptionCandidate must not mutate caller RawMeta map")
+	}
+	got, err := db.GetSubscriptionCandidate(saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Sharer != "Qige" || got.RawMeta["sharer"] != "Qige" || got.RawMeta["sharedAt"] != "2026/12/27" {
+		t.Fatalf("expected sharer roundtrip preserved, got sharer=%q meta=%+v", got.Sharer, got.RawMeta)
+	}
+}

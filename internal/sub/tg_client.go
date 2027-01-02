@@ -199,9 +199,12 @@ func (p *TGSearchProvider) searchBridge(ctx context.Context, channels []store.TG
 	}
 	chats := make([]string, 0, len(channels))
 	tagMap := make(map[string][]string, len(channels))
+	titleMap := make(map[string]string, len(channels))
 	for _, ch := range channels {
 		chats = append(chats, ch.ChatRef)
-		tagMap[strings.ToLower(NormalizeTGChannelSlug(ch.ChatRef))] = ch.DriveTags
+		slug := strings.ToLower(NormalizeTGChannelSlug(ch.ChatRef))
+		tagMap[slug] = ch.DriveTags
+		titleMap[slug] = ch.Title
 	}
 	after := q.AfterISO
 	if after == "" {
@@ -233,7 +236,9 @@ func (p *TGSearchProvider) searchBridge(ctx context.Context, channels []store.TG
 			if ref == "" {
 				ref = m.ChatID
 			}
-			tags := tagMap[strings.ToLower(NormalizeTGChannelSlug(ref))]
+			slug := strings.ToLower(NormalizeTGChannelSlug(ref))
+			tags := tagMap[slug]
+			sharerLabel := tgChannelSharerLabel(titleMap[slug], ref)
 			for _, c := range ParseTGMessage(ref, m.MsgID, m.Text) {
 				if !matchDriveTags(c.Kind, tags) {
 					continue
@@ -242,6 +247,7 @@ func (p *TGSearchProvider) searchBridge(ctx context.Context, channels []store.TG
 					continue
 				}
 				seenFP[c.Fingerprint] = true
+				setCandidateSharer(&c, sharerLabel)
 				c.SubscriptionID = q.SubscriptionID
 				out = append(out, c)
 			}

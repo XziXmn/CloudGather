@@ -114,6 +114,10 @@ type gyingDetailData struct {
 		P     []string `json:"p"`
 		URL   []string `json:"url"`
 		Type  []any    `json:"type"`
+		User  []string `json:"user"`
+		UID   []string `json:"uid"`
+		Time  []string `json:"time"`
+		Heart []any    `json:"heart"`
 		TName []string `json:"tname"`
 	} `json:"panlist"`
 }
@@ -1204,6 +1208,33 @@ func parseGyingDetailData(apiBody []byte, subID, originRef, title string) ([]Can
 			label = strings.TrimSpace(detail.Panlist.Name[j])
 		}
 		if c, ok := makeSiteCandidate(subID, "gying", originRef, label, rawURL, passCode, -1, 0); ok {
+			if j < len(detail.Panlist.User) {
+				setCandidateSharer(&c, detail.Panlist.User[j])
+			}
+			if j < len(detail.Panlist.UID) {
+				if uid := strings.TrimSpace(detail.Panlist.UID[j]); uid != "" {
+					if c.RawMeta == nil {
+						c.RawMeta = make(map[string]any)
+					}
+					c.RawMeta["sharerId"] = uid
+				}
+			}
+			if j < len(detail.Panlist.Time) {
+				if tm := strings.TrimSpace(detail.Panlist.Time[j]); tm != "" {
+					if c.RawMeta == nil {
+						c.RawMeta = make(map[string]any)
+					}
+					c.RawMeta["sharedAt"] = tm
+				}
+			}
+			if j < len(detail.Panlist.Heart) {
+				if h := cfgInt(detail.Panlist.Heart[j], 0); h > 0 {
+					if c.RawMeta == nil {
+						c.RawMeta = make(map[string]any)
+					}
+					c.RawMeta["heart"] = h
+				}
+			}
 			out = append(out, c)
 		}
 	}

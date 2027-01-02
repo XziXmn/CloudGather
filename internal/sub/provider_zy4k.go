@@ -730,6 +730,47 @@ func extractZy4kPageTitle(doc *html.Node) string {
 	return ""
 }
 
+func extractZy4kCardSharer(card *html.Node) (sharer, sharedAt string) {
+	if card == nil {
+		return "", ""
+	}
+	if userNode := findFirstNode(card, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && hasClass(n, "zy-pan-user")
+	}); userNode != nil {
+		sharer = cleanSharerName(innerText(userNode, false))
+		if sharer == "" {
+			sharer = cleanSharerName(attrVal(userNode, "title"))
+		}
+	}
+	if sharer == "" {
+		if ownerNode := findFirstNode(card, func(n *html.Node) bool {
+			return n.Type == html.ElementNode && hasClass(n, "zy-pan-owner")
+		}); ownerNode != nil {
+			href := strings.TrimSpace(attrVal(ownerNode, "href"))
+			if u, err := url.Parse(href); err == nil {
+				if idx := strings.Index(u.Path, "/sharer/"); idx >= 0 {
+					seg := strings.Trim(u.Path[idx+len("/sharer/"):], "/")
+					if slash := strings.IndexByte(seg, '/'); slash >= 0 {
+						seg = seg[:slash]
+					}
+					if dec, derr := url.PathUnescape(seg); derr == nil {
+						seg = dec
+					}
+					sharer = cleanSharerName(seg)
+				}
+			}
+		}
+	}
+	if dateNode := findFirstNode(card, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && hasClass(n, "zy-pan-date")
+	}); dateNode != nil {
+		d := strings.TrimSpace(innerText(dateNode, false))
+		d = strings.TrimSpace(strings.TrimPrefix(d, "发布于"))
+		sharedAt = d
+	}
+	return sharer, sharedAt
+}
+
 func parseZy4kPoints(card *html.Node) int {
 	if card == nil {
 		return 0
@@ -1035,6 +1076,7 @@ func (z *Zy4kProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, 
 			panURL := strings.TrimSpace(attrVal(card, "data-pan-url"))
 			panCode := strings.TrimSpace(attrVal(card, "data-pan-code"))
 			points := parseZy4kPoints(card)
+			sharer, sharedAt := extractZy4kCardSharer(card)
 			title := composeZy4kTitle(pageTitle, panTitle, panSub)
 
 			var cand Candidate
@@ -1085,6 +1127,15 @@ func (z *Zy4kProvider) Search(ctx context.Context, q SearchQuery) ([]Candidate, 
 				cand.RawMeta["points"] = points
 				cand.RawMeta["locked"] = false
 				cand.RawMeta["detailUrl"] = detailURL
+			}
+			if sharer != "" {
+				setCandidateSharer(&cand, sharer)
+			}
+			if sharedAt != "" {
+				if cand.RawMeta == nil {
+					cand.RawMeta = make(map[string]any)
+				}
+				cand.RawMeta["sharedAt"] = sharedAt
 			}
 
 			// Light free metadata enrichment via pan_files (costs 0 points).

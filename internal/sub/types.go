@@ -21,6 +21,7 @@ type Candidate struct {
 	Fingerprint    string         `json:"fingerprint"`
 	Origin         string         `json:"origin"` // old_share|old_detail|tg|hgeme
 	OriginRef      string         `json:"originRef"`
+	Sharer         string         `json:"sharer,omitempty"`
 	Kind           string         `json:"kind"` // share_guangya|share_123|magnet
 	Title          string         `json:"title"`
 	URL            string         `json:"url"`
@@ -876,7 +877,7 @@ func ScoreAndRankCandidatesWithRules(sub store.Subscription, missingEps []int, c
 				c.Episodes = adj
 			}
 		}
-		if !MatchHardFilters(sub, matchTitle) {
+		if !MatchHardFiltersWithSharer(sub, matchTitle, c.Sharer) {
 			continue
 		}
 		if c.QualityRank == 0 && !reQuality4K.MatchString(matchTitle) {

@@ -21,6 +21,7 @@ import {
   DEFAULT_DST_PATH_BY_TYPE,
   ORIGIN_LABEL,
   applyDefaultConfigToForm,
+  getCandidateSharer,
   makeEmptySubForm,
   parseLockedPointsMeta,
   type SubFormState,
@@ -98,6 +99,7 @@ export function SubSearchWorkspace({
   const [kindFilter, setKindFilter] = useState<ResourceKindFilter>('all')
   const [qualityFilter, setQualityFilter] = useState<ResourceQualityFilter>('all')
   const [originFilter, setOriginFilter] = useState('all')
+  const [sharerFilter, setSharerFilter] = useState('')
   const [zhOnlyFilter, setZhOnlyFilter] = useState(false)
   const [sortOrder, setSortOrder] = useState<ResourceSort>('default')
   const [viewMode, setViewMode] = useState<ResourceView>('card')
@@ -248,6 +250,7 @@ export function SubSearchWorkspace({
       setKindFilter('all')
       setQualityFilter('all')
       setOriginFilter('all')
+      setSharerFilter('')
       setZhOnlyFilter(false)
       setSortOrder('default')
 
@@ -694,13 +697,14 @@ export function SubSearchWorkspace({
   }, [resCandidates])
 
   const hasActiveResFilter =
-    kindFilter !== 'all' || qualityFilter !== 'all' || originFilter !== 'all' || zhOnlyFilter || sortOrder !== 'default'
+    kindFilter !== 'all' || qualityFilter !== 'all' || originFilter !== 'all' || Boolean(sharerFilter) || zhOnlyFilter || sortOrder !== 'default'
 
   const filteredCandidates = useMemo(() => {
     const list = resCandidates.filter(c => {
       if (kindFilter !== 'all' && c.kind !== kindFilter) return false
       if (qualityFilter !== 'all' && String(c.qualityRank) !== qualityFilter) return false
       if (originFilter !== 'all' && c.origin !== originFilter) return false
+      if (sharerFilter && getCandidateSharer(c) !== sharerFilter) return false
       if (zhOnlyFilter && !(c.hasZhSub || c.hasChineseSub)) return false
       return true
     })
@@ -711,7 +715,7 @@ export function SubSearchWorkspace({
       return list.slice().sort((a, b) => (b.seeds || 0) - (a.seeds || 0) || (b.score || 0) - (a.score || 0) || a.qualityRank - b.qualityRank)
     }
     return list.slice().sort((a, b) => (b.score || 0) - (a.score || 0) || a.qualityRank - b.qualityRank || (b.seeds || 0) - (a.seeds || 0))
-  }, [resCandidates, kindFilter, qualityFilter, originFilter, zhOnlyFilter, sortOrder])
+  }, [resCandidates, kindFilter, qualityFilter, originFilter, sharerFilter, zhOnlyFilter, sortOrder])
 
   const resPct = resTotalProviders > 0 ? Math.round((resDoneCount / resTotalProviders) * 100) : 0
   const activeKw = (mode === 'meta' ? metaActiveKw : resActiveKw) || query.trim()
@@ -906,6 +910,8 @@ export function SubSearchWorkspace({
           originFilter={originFilter}
           setOriginFilter={setOriginFilter}
           originOptions={originOptions}
+          sharerFilter={sharerFilter}
+          onToggleSharerFilter={name => setSharerFilter(prev => (prev === name ? '' : name))}
           sortOrder={sortOrder}
           setSortOrder={setSortOrder}
           zhOnlyFilter={zhOnlyFilter}
@@ -915,6 +921,7 @@ export function SubSearchWorkspace({
             setKindFilter('all')
             setQualityFilter('all')
             setOriginFilter('all')
+            setSharerFilter('')
             setZhOnlyFilter(false)
             setSortOrder('default')
           }}

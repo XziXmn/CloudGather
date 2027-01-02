@@ -136,6 +136,9 @@ func TestTGPublicSearchAndPollWatermark(t *testing.T) {
 	if len(cands) != 1 || cands[0].Kind != "share_123" || cands[0].PassCode != "ab12" {
 		t.Fatalf("expected 1 filtered 123 candidate with code ab12, got %+v", cands)
 	}
+	if cands[0].Sharer != "演示频道" || cands[0].RawMeta["sharer"] != "演示频道" {
+		t.Fatalf("expected TG channel title persisted as Sharer, got sharer=%q meta=%+v", cands[0].Sharer, cands[0].RawMeta)
+	}
 
 	// First poll establishes watermark without emitting old posts.
 	var received []string

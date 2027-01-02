@@ -78,10 +78,14 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"code": 200,
 					"panlist": map[string]any{
-						"name": []string{"沙丘 4K 123盘", "沙丘 光鸭", "沙丘 夸克"},
-						"p":    []string{"1234", "gy88", ""},
-						"url":  []string{"https://www.123pan.com/s/dune-123", "https://www.guangyapan.com/s/dune-gy", "https://pan.quark.cn/s/skip"},
-						"type": []int{6, 9, 2},
+						"name":  []string{"沙丘 4K 123盘", "沙丘 光鸭", "沙丘 夸克"},
+						"p":     []string{"1234", "gy88", ""},
+						"url":   []string{"https://www.123pan.com/s/dune-123", "https://www.guangyapan.com/s/dune-gy", "https://pan.quark.cn/s/skip"},
+						"type":  []int{6, 9, 2},
+						"user":  []string{"BOSS追剧", "绘影如风", "忽略人"},
+						"uid":   []string{"u_1001", "u_1002", "u_1003"},
+						"time":  []string{"今天", "昨天", "前天"},
+						"heart": []any{5, 0, 1},
 					},
 				})
 			case "bt":
@@ -135,13 +139,26 @@ func TestGyingPowLoginCookiePersistSearchAndBreaker(t *testing.T) {
 		t.Fatalf("expected both tab=pan and tab=bt requested, got pan=%v bt=%v", sawTabPan.Load(), sawTabBT.Load())
 	}
 	var gotSeeds int
+	sharers := map[string]string{}
 	for _, c := range cands {
 		if c.Kind == "magnet" {
 			gotSeeds = c.Seeds
+		} else {
+			sharers[c.Kind] = c.Sharer
 		}
 	}
 	if gotSeeds != 42 {
 		t.Fatalf("expected magnet seeds=42 from downlist.list.e, got %d", gotSeeds)
+	}
+	if sharers["share_123"] != "BOSS追剧" || sharers["share_guangya"] != "绘影如风" {
+		t.Fatalf("expected gying sharers extracted from panlist.user, got %+v", sharers)
+	}
+	for _, c := range cands {
+		if c.Kind == "share_123" {
+			if c.RawMeta["sharerId"] != "u_1001" || c.RawMeta["sharedAt"] != "今天" || c.RawMeta["heart"] != 5 {
+				t.Fatalf("expected share_123 RawMeta sharer metadata, got %+v", c.RawMeta)
+			}
+		}
 	}
 	plugs, _ := db.ListPlugins()
 	var savedCookie string

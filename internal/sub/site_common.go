@@ -965,6 +965,33 @@ func (c *siteResultCache) clear() {
 	c.mu.Unlock()
 }
 
+func cleanSharerName(raw string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if s == "" {
+		return ""
+	}
+	rs := []rune(s)
+	if len(rs) > 64 {
+		return strings.TrimSpace(string(rs[:64]))
+	}
+	return s
+}
+
+func setCandidateSharer(c *Candidate, sharer string) {
+	if c == nil {
+		return
+	}
+	name := cleanSharerName(sharer)
+	if name == "" {
+		return
+	}
+	c.Sharer = name
+	if c.RawMeta == nil {
+		c.RawMeta = make(map[string]any)
+	}
+	c.RawMeta["sharer"] = name
+}
+
 func dedupeCandidates(in []Candidate) []Candidate {
 	if len(in) == 0 {
 		return []Candidate{}
@@ -996,6 +1023,21 @@ func dedupeCandidates(in []Candidate) []Candidate {
 			}
 			if out[idx].PassCode == "" && c.PassCode != "" {
 				out[idx].PassCode = c.PassCode
+			}
+			if out[idx].Sharer == "" && c.Sharer != "" {
+				setCandidateSharer(&out[idx], c.Sharer)
+			}
+			if c.RawMeta != nil {
+				for _, metaKey := range []string{"sharerId", "sharedAt"} {
+					if mv, ok := c.RawMeta[metaKey].(string); ok && strings.TrimSpace(mv) != "" {
+						if out[idx].RawMeta == nil {
+							out[idx].RawMeta = make(map[string]any)
+						}
+						if cur, exists := out[idx].RawMeta[metaKey].(string); !exists || strings.TrimSpace(cur) == "" {
+							out[idx].RawMeta[metaKey] = strings.TrimSpace(mv)
+						}
+					}
+				}
 			}
 			if out[idx].SizeBytes == 0 && c.SizeBytes > 0 {
 				out[idx].SizeBytes = c.SizeBytes
